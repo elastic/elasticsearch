@@ -145,7 +145,7 @@ public class NdJsonFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * {@code withDeclaredProvenanceBinding(true)} does not lift the field cap: an unpinned {@code metadata()} resolves
+     * {@code withDeclaredProvenanceBinding(true)} no longer lifts the field cap: an unpinned {@code metadata()} resolves
      * the file's schema and is held to {@code schema_max_fields} whatever the provenance.
      */
     public void testTheFieldCapBoundsADeclaredReadToo() throws IOException {
@@ -200,24 +200,19 @@ public class NdJsonFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * Below the ceiling the refusal points at raising the cap. At the ceiling raising it is refused too. A sample
-     * resolving the read's own schema is one a read with the columns declared never takes, so that refusal names
-     * declaring them. A sample taken to locate a settled schema's fields is bounded by the same number, which no
-     * setting raises, so that refusal states the width instead of offering a remedy that does not work.
+     * Below the ceiling the refusal points at raising the cap. At the ceiling raising it is refused too, and the same
+     * number bounds a sample taken to locate a settled schema's fields, which no setting raises, so the refusal states
+     * the width instead of offering a remedy that does not work.
      */
     public void testFieldCapAtCeilingDoesNotSuggestRaisingIt() throws IOException {
         int ceiling = ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS;
         FormatReader atCeiling = new NdJsonFormatReader(null, blockFactory).withConfigTrackingConsumedKeys(
             Map.of(NdJsonFormatReader.CONFIG_SCHEMA_MAX_FIELDS, ceiling)
         ).value();
-        byte[] wide = flatRecord(ceiling + 1);
-        ExternalClientException e = expectThrows(ExternalClientException.class, () -> atCeiling.metadata(new BytesObject(wide)));
-        assertThat(e.getMessage(), containsString("declare the dataset's columns with [dynamic: false] to skip inference"));
-        assertThat(e.getMessage(), not(containsString("the most that can be read")));
-        assertThat(e.getMessage(), not(containsString("raise")));
-
-        List<Attribute> pinned = List.of(new ReferenceAttribute(Source.EMPTY, null, "c1", DataType.LONG));
-        e = expectThrows(ExternalClientException.class, () -> atCeiling.withSchema(pinned).metadata(new BytesObject(wide)));
+        ExternalClientException e = expectThrows(
+            ExternalClientException.class,
+            () -> atCeiling.metadata(new BytesObject(flatRecord(ceiling + 1)))
+        );
         assertThat(e.getMessage(), containsString("the most that can be read"));
         assertThat(e.getMessage(), not(containsString("dynamic: false")));
         assertThat(e.getMessage(), not(containsString("raise")));

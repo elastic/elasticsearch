@@ -91,15 +91,12 @@ public class NdJsonSchemaInferrer {
     static final String BREAKER_LABEL = "ndjson_schema_inference";
 
     private final int maxFields;
-    /** Whether the sample locates a settled schema's fields rather than resolving the read's schema. */
-    private final boolean settled;
     private final DateFormatter dateFormatter;
     private final CircuitBreaker breaker;
     private long reservedBytes = 0;
 
-    private NdJsonSchemaInferrer(int maxFields, boolean settled, DateFormatter dateFormatter, CircuitBreaker breaker) {
+    private NdJsonSchemaInferrer(int maxFields, DateFormatter dateFormatter, CircuitBreaker breaker) {
         this.maxFields = maxFields;
-        this.settled = settled;
         this.dateFormatter = dateFormatter != null ? dateFormatter : STRICT_DATE_OPTIONAL_TIME;
         this.breaker = breaker;
     }
@@ -175,23 +172,7 @@ public class NdJsonSchemaInferrer {
         CircuitBreaker breaker,
         List<Widening> widenings
     ) throws IOException {
-        return inferSampledSchema(inputStream, maxLines, maxFields, false, datetimeFormatter, breaker, widenings);
-    }
-
-    /**
-     * As above, for a sample that may only locate a settled schema's fields ({@code settled}) rather than resolve the
-     * read's schema. That changes only the refusal's wording; see {@link #fieldCapMessage}.
-     */
-    public static SampledSchema inferSampledSchema(
-        InputStream inputStream,
-        int maxLines,
-        int maxFields,
-        boolean settled,
-        DateFormatter datetimeFormatter,
-        CircuitBreaker breaker,
-        List<Widening> widenings
-    ) throws IOException {
-        NdJsonSchemaInferrer inferrer = new NdJsonSchemaInferrer(maxFields, settled, datetimeFormatter, breaker);
+        NdJsonSchemaInferrer inferrer = new NdJsonSchemaInferrer(maxFields, datetimeFormatter, breaker);
         try {
             List<Attribute> schema = inferrer.doInferSchema(inputStream, maxLines, widenings);
             return new SampledSchema(schema, inferrer.lineCount);
@@ -252,7 +233,7 @@ public class NdJsonSchemaInferrer {
                     if (restOfRecordParses(parser)) {
                         // A deterministic limit, so a 400; typed rather than an IllegalArgumentException so that every
                         // rail keeps the message, and the same refusal CSV, TSV and Parquet give.
-                        throw ExternalClientException.schemaTooWide(fieldCapMessage(maxFields, settled));
+                        throw ExternalClientException.schemaTooWide(fieldCapMessage(maxFields));
                     }
                     logger.debug("Malformed NDJSON at line {} past the field cap", lineCount);
                     discardFieldsFrom(lineStart);
@@ -316,24 +297,14 @@ public class NdJsonSchemaInferrer {
 
     /**
      * The refusal for a width over {@code maxFields}. Below the ceiling only a read resolving its own schema can reach
-     * it, and raising the cap is the remedy. At the ceiling raising it is rejected too. A sample resolving the read's
-     * own schema is one a read with the columns declared never takes, sampling at most to locate them, so that refusal
-     * names declaring them. A sample taken to locate a settled schema's fields ({@code settled}) is bounded by
-     * {@code NdJsonFormatReader.MAX_SETTLED_SCHEMA_FIELDS}, which no setting raises, so that message states the width
-     * instead of offering a remedy that does not work. Kept in step with {@code CsvFormatReader.columnCapMessage}, so
-     * the two text readers refuse the same shape of file alike.
+     * it, and raising the cap is the remedy. At the ceiling raising it is rejected too, and the same number bounds a
+     * sample taken to locate a settled schema's fields ({@code NdJsonFormatReader.MAX_SETTLED_SCHEMA_FIELDS}), which no
+     * setting raises, so the message states the width instead of offering a remedy that does not work. Kept in step
+     * with {@code CsvFormatReader.columnCapMessage}, so the two text readers refuse the same shape of file alike.
      */
-    static String fieldCapMessage(int maxFields, boolean settled) {
+    static String fieldCapMessage(int maxFields) {
         if (maxFields >= ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS) {
-            if (settled) {
-                return LoggerMessageFormat.format("the file has more than [{}] fields, the most that can be read", maxFields);
-            }
-            return LoggerMessageFormat.format(
-                "NDJSON schema inference found more than [{}] fields, the most [{}] allows; declare the dataset's "
-                    + "columns with [dynamic: false] to skip inference",
-                maxFields,
-                NdJsonFormatReader.CONFIG_SCHEMA_MAX_FIELDS
-            );
+            return LoggerMessageFormat.format("the file has more than [{}] fields, the most that can be read", maxFields);
         }
         return LoggerMessageFormat.format(
             "NDJSON schema inference found more than [{}] fields; raise [esql.external.schema_max_fields] or the dataset's [{}] "

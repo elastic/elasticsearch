@@ -581,12 +581,7 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
      * inferred one arrive through the same field and are bounded alike.
      */
     private int widthBound() {
-        return schemaSettled() ? MAX_SETTLED_SCHEMA_FIELDS : schemaMaxFields;
-    }
-
-    /** Whether this reader carries a pinned schema, declared or inferred from an anchor file; see {@link #widthBound}. */
-    private boolean schemaSettled() {
-        return resolvedSchema != null && resolvedSchema.isEmpty() == false;
+        return resolvedSchema != null && resolvedSchema.isEmpty() == false ? MAX_SETTLED_SCHEMA_FIELDS : schemaMaxFields;
     }
 
     /**
@@ -617,7 +612,6 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
                 limited,
                 schemaSampleSize,
                 widthBound(),
-                schemaSettled(),
                 datetimeFormatter,
                 blockFactory.breaker(),
                 widenings

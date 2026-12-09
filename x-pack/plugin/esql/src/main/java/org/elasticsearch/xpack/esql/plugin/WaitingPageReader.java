@@ -22,10 +22,11 @@ import java.util.concurrent.Executor;
 /**
  * Reads the pages of a stream that may still be running. The stream index is not refreshed while a stream runs, so a read of the
  * current view can find nothing for a stream that has pages. When it does, and the result has not ended, this refreshes the shard and
- * reads again. A reader that may wait first waits for a write of the stream, so it refreshes when there is something to find.
+ * reads again. If that finds nothing and the wait time is not over, the reader waits for a write of the stream, then refreshes and
+ * reads again.
  * <p>
  * A read answers only if it finds pages or the end of the result. An empty read after a wake does not end the wait. When the wait time
- * is over, the last refresh and read answer with what they find, which may be nothing. The client then asks again.
+ * is over, the answer is what the last read finds, which may be nothing. The client then asks again.
  * <p>
  * A page written after a read but before the reader registers its wait is seen only after the next write of the stream or at the timeout.
  */
@@ -59,8 +60,8 @@ final class WaitingPageReader {
     }
 
     /**
-     * Answers with the pages found, waiting up to {@code waitTimeout} for them. Without a wait time, an empty read refreshes the shard
-     * and reads once more.
+     * Answers with the pages found, waiting up to {@code waitTimeout} for them. An empty read refreshes the shard and reads once more
+     * before any wait.
      */
     void read(ShardId shardId, String streamId, TimeValue waitTimeout, Source source, ActionListener<Response> listener) {
         readExecutor.execute(ActionRunnable.wrap(listener, l -> {
@@ -71,43 +72,40 @@ final class WaitingPageReader {
             }
             response.decRef();
             long deadline = threadPool.relativeTimeInMillis() + waitTimeout.millis();
-            awaitWrite(shardId, streamId, deadline, source, l);
+            refreshAndRead(shardId, streamId, deadline, source, l);
         }));
     }
 
-    private void awaitWrite(ShardId shardId, String streamId, long deadline, Source source, ActionListener<Response> listener) {
-        long remaining = deadline - threadPool.relativeTimeInMillis();
-        if (remaining <= 0) {
-            refreshAndRead(shardId, streamId, deadline, true, source, listener);
-            return;
-        }
-        notifier.awaitWrite(
-            shardId,
-            streamId,
-            TimeValue.timeValueMillis(remaining),
-            listener.delegateFailureAndWrap((l, written) -> refreshAndRead(shardId, streamId, deadline, written == false, source, l))
-        );
-    }
-
-    private void refreshAndRead(
-        ShardId shardId,
-        String streamId,
-        long deadline,
-        boolean lastRead,
-        Source source,
-        ActionListener<Response> listener
-    ) {
+    private void refreshAndRead(ShardId shardId, String streamId, long deadline, Source source, ActionListener<Response> listener) {
         refresher.refresh(shardId, source::refresh, listener.delegateFailureAndWrap((l, ignored) -> {
             // the refresh ends on its own thread pool
             readExecutor.execute(ActionRunnable.wrap(l, l2 -> {
                 Response response = source.read();
-                if (lastRead || isAnswer(response)) {
+                long remaining = deadline - threadPool.relativeTimeInMillis();
+                if (isAnswer(response) || remaining <= 0) {
                     ActionListener.respondAndRelease(l2, response);
                 } else {
                     response.decRef();
-                    awaitWrite(shardId, streamId, deadline, source, l2);
+                    awaitWrite(shardId, streamId, remaining, deadline, source, l2);
                 }
             }));
+        }));
+    }
+
+    private void awaitWrite(
+        ShardId shardId,
+        String streamId,
+        long remaining,
+        long deadline,
+        Source source,
+        ActionListener<Response> listener
+    ) {
+        notifier.awaitWrite(shardId, streamId, TimeValue.timeValueMillis(remaining), listener.delegateFailureAndWrap((l, written) -> {
+            if (written) {
+                refreshAndRead(shardId, streamId, deadline, source, l);
+            } else {
+                readExecutor.execute(ActionRunnable.wrap(l, l2 -> ActionListener.respondAndRelease(l2, source.read())));
+            }
         }));
     }
 

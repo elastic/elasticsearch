@@ -103,28 +103,39 @@ public class WaitingPageReaderTests extends ESTestCase {
         assertThat(source.reads.get(), equalTo(2));
     }
 
-    /**
-     * A reader that may wait does not refresh until a write of its stream, then reads the new pages.
-     */
-    public void testWaitsForWriteOfItsStream() {
+    public void testRefreshBeforeWaitFindsUnrefreshedPages() {
         ScriptedSource source = new ScriptedSource(Read.NOTHING, Read.PAGE);
+        assertThat(answer(read(source, LONG_WAIT)), equalTo(Answer.PAGE));
+        assertThat(source.refreshes.get(), equalTo(1));
+        assertThat(source.reads.get(), equalTo(2));
+    }
+
+    /**
+     * A reader that finds nothing after its refresh waits for a write of its stream, then refreshes and reads the new pages.
+     */
+    public void testWaitsForWriteOfItsStream() throws Exception {
+        ScriptedSource source = new ScriptedSource(Read.NOTHING, Read.NOTHING, Read.PAGE);
         PlainActionFuture<Response> future = read(source, LONG_WAIT);
-        assertFalse(future.isDone());
+        assertBusy(() -> assertThat(source.reads.get(), equalTo(2)));
 
         notifier.streamWritten("another stream");
         assertFalse(future.isDone());
-        assertThat(source.refreshes.get(), equalTo(0));
-
-        notifier.streamWritten(streamId);
-        assertThat(answer(future), equalTo(Answer.PAGE));
         assertThat(source.refreshes.get(), equalTo(1));
+
+        // the reader registers after its second read, so write until it answers
+        assertBusy(() -> {
+            notifier.streamWritten(streamId);
+            assertTrue(future.isDone());
+        });
+        assertThat(answer(future), equalTo(Answer.PAGE));
+        assertThat(source.refreshes.get(), equalTo(2));
     }
 
     /**
      * A write that brings nothing to read, such as the first metadata document, does not end the wait.
      */
     public void testReadFindingNothingAfterWriteKeepsWaiting() throws Exception {
-        ScriptedSource source = new ScriptedSource(Read.NOTHING, Read.NOTHING, Read.PAGE);
+        ScriptedSource source = new ScriptedSource(Read.NOTHING, Read.NOTHING, Read.NOTHING, Read.PAGE);
         PlainActionFuture<Response> future = read(source, LONG_WAIT);
         // a write between a read and the next wait is not seen, so write until the reader answers
         assertBusy(() -> {
@@ -132,32 +143,38 @@ public class WaitingPageReaderTests extends ESTestCase {
             assertTrue(future.isDone());
         });
         assertThat(answer(future), equalTo(Answer.PAGE));
-        assertThat(source.refreshes.get(), greaterThanOrEqualTo(2));
+        assertThat(source.refreshes.get(), greaterThanOrEqualTo(3));
     }
 
-    public void testWriteThatEndsResultAnswersEnd() {
-        ScriptedSource source = new ScriptedSource(Read.NOTHING, Read.END);
+    public void testWriteThatEndsResultAnswersEnd() throws Exception {
+        ScriptedSource source = new ScriptedSource(Read.NOTHING, Read.NOTHING, Read.END);
         PlainActionFuture<Response> future = read(source, LONG_WAIT);
-        notifier.streamWritten(streamId);
+        assertBusy(() -> {
+            notifier.streamWritten(streamId);
+            assertTrue(future.isDone());
+        });
         assertThat(answer(future), equalTo(Answer.END));
     }
 
     /**
-     * When the wait time is over the shard is refreshed and read one last time, and the answer may be empty.
+     * When the wait time is over the shard is read one last time without a refresh, and the answer may be empty.
      */
-    public void testTimeoutRefreshesAndAnswersWhatItFinds() {
-        ScriptedSource source = new ScriptedSource(Read.NOTHING, Read.NOTHING);
+    public void testTimeoutAnswersWhatItFindsWithoutAnotherRefresh() {
+        ScriptedSource source = new ScriptedSource(Read.NOTHING, Read.NOTHING, Read.NOTHING);
         assertThat(answer(read(source, TimeValue.timeValueMillis(between(1, 50)))), equalTo(Answer.NOTHING));
         assertThat(source.refreshes.get(), equalTo(1));
-        assertThat(source.reads.get(), equalTo(2));
+        assertThat(source.reads.get(), greaterThanOrEqualTo(2));
     }
 
-    public void testShardClosingFailsWaitingRead() {
-        ScriptedSource source = new ScriptedSource(Read.NOTHING, Read.PAGE);
+    public void testShardClosingFailsWaitingRead() throws Exception {
+        ScriptedSource source = new ScriptedSource(Read.NOTHING, Read.NOTHING);
         PlainActionFuture<Response> future = read(source, LONG_WAIT);
-        notifier.beforeIndexShardClosed(shardId, null, Settings.EMPTY);
+        assertBusy(() -> {
+            notifier.beforeIndexShardClosed(shardId, null, Settings.EMPTY);
+            assertTrue(future.isDone());
+        });
         expectThrows(IndexShardClosedException.class, containsString("Closed"), future::actionGet);
-        assertThat(source.refreshes.get(), equalTo(0));
+        assertThat(source.refreshes.get(), equalTo(1));
     }
 
     public void testReadFailureFailsRead() {

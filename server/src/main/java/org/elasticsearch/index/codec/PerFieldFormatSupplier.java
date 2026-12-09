@@ -475,12 +475,20 @@ public class PerFieldFormatSupplier {
             };
         }
 
-        /** The {@code bloom_filter} the named field's mapping sets, or {@code null} when it sets none, as for a field with no mapper. */
+        /**
+         * The Bloom filter choice of the named field: its {@code bloom_filter} mapping parameter, else {@code false} when the field has
+         * an index, which answers its term queries, else {@code null}, which leaves the choice to the index setting.
+         */
         @Nullable
         private Boolean bloomFilterOf(final String field) {
-            return mapperService.mappingLookup().getMapper(field) instanceof FieldMapper fieldMapper
-                ? fieldMapper.columnarBloomFilter()
-                : null;
+            if (mapperService.mappingLookup().getMapper(field) instanceof FieldMapper fieldMapper) {
+                final Boolean explicit = fieldMapper.columnarBloomFilter();
+                if (explicit != null) {
+                    return explicit;
+                }
+                return fieldMapper.fieldType().indexType().hasDenseIndex() ? Boolean.FALSE : null;
+            }
+            return null;
         }
 
         /**

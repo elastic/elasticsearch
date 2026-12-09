@@ -1059,11 +1059,13 @@ public class PerFieldMapperCodecTests extends ESTestCase {
             final StringColumnOptions primary = supplier.columnarFields().stringOptions("host", ColumnarFieldType.STRING);
             assertEquals(0, primary.membershipBitsPerValue());
             assertTrue(primary.enablePlainSkipIndex());
-            for (String field : List.of("category", "body")) {
-                final StringColumnOptions options = supplier.columnarFields().stringOptions(field, ColumnarFieldType.STRING);
-                assertEquals(field, enabled ? expectedBits : 0, options.membershipBitsPerValue());
-                assertFalse(field, options.enablePlainSkipIndex());
-            }
+            final StringColumnOptions category = supplier.columnarFields().stringOptions("category", ColumnarFieldType.STRING);
+            assertEquals(enabled ? expectedBits : 0, category.membershipBitsPerValue());
+            assertFalse(category.enablePlainSkipIndex());
+            // A text field is indexed, so the setting does not reach it.
+            final StringColumnOptions body = supplier.columnarFields().stringOptions("body", ColumnarFieldType.STRING);
+            assertEquals(0, body.membershipBitsPerValue());
+            assertFalse(body.enablePlainSkipIndex());
         }
     }
 
@@ -1078,7 +1080,12 @@ public class PerFieldMapperCodecTests extends ESTestCase {
                     "unset": { "type": "keyword" },
                     "ip_on": { "type": "ip", "bloom_filter": true },
                     "ip_off": { "type": "ip", "bloom_filter": false },
-                    "ip_unset": { "type": "ip" }
+                    "ip_unset": { "type": "ip" },
+                    "indexed": { "type": "keyword", "index": true },
+                    "indexed_on": { "type": "keyword", "index": true, "bloom_filter": true },
+                    "indexed_off": { "type": "keyword", "index": true, "bloom_filter": false },
+                    "ip_indexed": { "type": "ip", "index": true },
+                    "ip_indexed_on": { "type": "ip", "index": true, "bloom_filter": true }
                 }
             }
             """;
@@ -1104,19 +1111,19 @@ public class PerFieldMapperCodecTests extends ESTestCase {
             );
             mapperService.merge("type", new CompressedXContent(mapping), MapperService.MergeReason.MAPPING_UPDATE);
             final PerFieldFormatSupplier supplier = new PerFieldFormatSupplier(mapperService, BigArrays.NON_RECYCLING_INSTANCE, null);
-            final Map<String, Integer> expected = Map.of(
-                "on",
-                bits,
-                "off",
-                0,
-                "unset",
-                defaultEnabled ? bits : 0,
-                "ip_on",
-                bits,
-                "ip_off",
-                0,
-                "ip_unset",
-                defaultEnabled ? bits : 0
+            final Map<String, Integer> expected = Map.ofEntries(
+                Map.entry("on", bits),
+                Map.entry("off", 0),
+                Map.entry("unset", defaultEnabled ? bits : 0),
+                Map.entry("ip_on", bits),
+                Map.entry("ip_off", 0),
+                Map.entry("ip_unset", defaultEnabled ? bits : 0),
+                // A field with an index writes none unless its mapping asks, whatever the index setting says.
+                Map.entry("indexed", 0),
+                Map.entry("indexed_on", bits),
+                Map.entry("indexed_off", 0),
+                Map.entry("ip_indexed", 0),
+                Map.entry("ip_indexed_on", bits)
             );
             for (Map.Entry<String, Integer> field : expected.entrySet()) {
                 final StringColumnOptions options = supplier.columnarFields().stringOptions(field.getKey(), ColumnarFieldType.STRING);

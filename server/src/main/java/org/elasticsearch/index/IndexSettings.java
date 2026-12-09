@@ -1342,9 +1342,10 @@ public final class IndexSettings {
     /**
      * Whether the string columns of a strict columnar index keep Bloom filters, of each compressed chunk of a plain column and
      * of the escaped values of a dictionary column, which let a term or any-of query skip what cannot hold its values. On by
-     * default for an index created on or after {@link IndexVersions#COLUMNAR_MEMBERSHIP_FILTER}, so that benchmarks see them;
-     * older indices and other modes never write any. Only registered while the {@code columnar_membership_filter} feature
-     * flag is enabled.
+     * default for the fields without an index, so that benchmarks see them, on an index created on or after
+     * {@link IndexVersions#COLUMNAR_MEMBERSHIP_FILTER}; older indices and other modes never write any. A field with an index writes
+     * none unless its {@code bloom_filter} mapping parameter is {@code true}. Only registered while the
+     * {@code columnar_membership_filter} feature flag is enabled.
      */
     public static final Setting<Boolean> COLUMNAR_MEMBERSHIP_FILTER_ENABLED_SETTING = Setting.boolSetting(
         "index.mapping.bloom_filter.enabled",

@@ -360,14 +360,14 @@ Without term statistics, a document scores one point for each query term it matc
 Two index settings control the filters. You can set them only when you create the index:
 
 `index.mapping.bloom_filter.enabled`
-:   Whether `keyword` and `ip` fields write Bloom filters by default. Defaults to `true`. This setting requires a columnar index mode and an index created on or after 9.7.
+:   Whether `keyword` and `ip` fields that aren't indexed write Bloom filters by default. Defaults to `true`. This setting requires a columnar index mode and an index created on or after 9.7.
 
 `index.mapping.bloom_filter.bits_per_value`
 :   The bits each value uses in a filter, from `4` to `32`. Defaults to `10`. More bits lower the rate of false positives and use more disk space.
 
 Indices created before this feature write no filters.
 
-To choose per field, set the `bloom_filter` mapping parameter on a [`keyword`](/reference/elasticsearch/mapping-reference/keyword.md) or [`ip`](/reference/elasticsearch/mapping-reference/ip.md) field. A value of `true` or `false` wins over the index setting for that field. The number of bits per value stays the same for the whole index.
+To choose per field, set the `bloom_filter` mapping parameter on a [`keyword`](/reference/elasticsearch/mapping-reference/keyword.md) or [`ip`](/reference/elasticsearch/mapping-reference/ip.md) field. A value of `true` or `false` wins over the index setting for that field. Without it, a field that is indexed writes no filters, because its queries use the index. The number of bits per value stays the same for the whole index.
 
 ```console
 PUT my-index

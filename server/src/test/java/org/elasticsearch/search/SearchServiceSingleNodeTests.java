@@ -4016,6 +4016,53 @@ public class SearchServiceSingleNodeTests extends ESSingleNodeTestCase {
         }
     }
 
+    /// Reproduces a reader context leak when a PIT relocates back to the node that opened it (A -> B -> A).
+    ///
+    /// The PIT is opened on this node, so its context id carries this node's session id. When the shard relocates away, the
+    /// context is reaped here. When the shard relocates back, the handoff re-creates the context with
+    /// [SearchService#createAndPutRelocatedPitContext] using the original id. That stores the context under a fresh local
+    /// key plus a relocation mapping, but lookups and removals of an id with the local session id ignore the relocation mapping.
+    /// The context can then never be freed (not by an explicit close, the reaper, or index removal), and it keeps a store
+    /// reference, so the shard lock is never released.
+    public void testRelocatedPitContextBackToOriginNodeCanBeFreed() {
+        final var searchService = getInstanceFromNode(SearchService.class);
+        final var indexService = createIndex("index");
+        final var shard = indexService.getShard(0);
+
+        // The PIT is opened on this node, its id has this node's session id.
+        final var contextId = openReaderContext(searchService, shard.shardId());
+        assertEquals(1, searchService.getActivePITContexts());
+
+        // The shard relocates away, the source context is marked relocating and the reaper frees it.
+        assertTrue(searchService.freeReaderContext(contextId));
+        assertEquals(0, searchService.getActiveContexts());
+        final int storeRefsWithoutPit = shard.store().refCount();
+
+        // The shard relocates back, the PIT handoff re-creates the context with the original id.
+        final var relocated = searchService.createAndPutRelocatedPitContext(
+            contextId,
+            indexService,
+            shard,
+            shard.acquireExternalSearcherSupplier(SplitShardCountSummary.IRRELEVANT),
+            TimeValue.timeValueMinutes(1).millis(),
+            null,
+            SplitShardCountSummary.IRRELEVANT
+        );
+        try {
+            assertEquals(contextId, relocated.id());
+            assertEquals(1, searchService.getActivePITContexts());
+            assertThat("the relocated context holds a store reference", shard.store().refCount(), greaterThan(storeRefsWithoutPit));
+
+            // Closing the PIT, the reaper, and index removal all free the context by its id.
+            assertTrue("freeing the PIT id should free the relocated context", searchService.freeReaderContext(contextId));
+            assertEquals(0, searchService.getActiveContexts());
+            assertEquals(storeRefsWithoutPit, shard.store().refCount());
+        } finally {
+            // Release the leaked store reference, otherwise the test cluster can't close the shard.
+            relocated.close();
+        }
+    }
+
     public void testMinimalSearchSourceInShardRequests() {
         createIndex("test");
         int numDocs = between(0, 10);

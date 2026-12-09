@@ -557,9 +557,11 @@ public class SharedBlobCacheWarmingService {
             fetchExecutor
         );
         this.orderedWarmByteRangeThrottledTaskRunner = new PrioritizedThrottledAsyncTaskRunner<>(
-            "warm-byte-range-ordered-prewarming-cache",
+            "warm_byte_range_ordered",
             warmByteRangeThrottleLimit,
-            fetchExecutor
+            fetchExecutor,
+            telemetryProvider.getMeterRegistry(),
+            threadPool::relativeTimeInNanos
         );
         this.cacheWarmingPageAlignedBytesTotalMetric = telemetryProvider.getMeterRegistry()
             .registerLongCounter(BLOB_CACHE_WARMING_PAGE_ALIGNED_BYTES_TOTAL_METRIC, "Total bytes warmed in cache", "bytes");
@@ -601,7 +603,8 @@ public class SharedBlobCacheWarmingService {
         this.runningBccBlobsMetric = telemetryProvider.getMeterRegistry()
             .registerLongUpDownCounter(
                 BLOB_CACHE_WARMING_BCC_BLOBS_RUNNING_CURRENT_METRIC,
-                "Number of BCC blobs currently warming (picked up by the executor but not yet warmed to the desired ratio)",
+                "Number of BCC blobs currently warming (picked up by the executor but not yet warmed to the desired ratio), "
+                    + "including the ones whose regions are waiting to be fetched",
                 "count"
             );
         this.doneBccBlobsMetric = telemetryProvider.getMeterRegistry()

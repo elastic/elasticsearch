@@ -1,5 +1,0 @@
-area: ES|QL
-issues: []
-pr: 160870
-summary: Skip files on prefix listing filters
-type: enhancement

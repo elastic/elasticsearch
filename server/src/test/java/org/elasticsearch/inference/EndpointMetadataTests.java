@@ -43,7 +43,8 @@ public class EndpointMetadataTests extends AbstractBWCSerializationTestCase<Endp
         new EndpointMetadata.Capabilities(
             new EndpointMetadata.ReasoningCapability(List.of(ReasoningEffort.HIGH, ReasoningEffort.LOW), ReasoningEffort.HIGH),
             new EndpointMetadata.ContextWindow(100000, 8192),
-            new EndpointMetadata.TemplatesCapability(EndpointMetadata.TemplatePolicy.REQUIRED)
+            new EndpointMetadata.TemplatesCapability(EndpointMetadata.TemplatePolicy.REQUIRED),
+            new EndpointMetadata.RerankCapability(true)
         )
     );
 
@@ -81,6 +82,9 @@ public class EndpointMetadataTests extends AbstractBWCSerializationTestCase<Endp
             },
             "templates": {
               "policy": "required"
+            },
+            "rerank": {
+              "requires_single_request": true
             }
           }
         }
@@ -116,6 +120,9 @@ public class EndpointMetadataTests extends AbstractBWCSerializationTestCase<Endp
             },
             "templates": {
               "policy": "required"
+            },
+            "rerank": {
+              "requires_single_request": true
             }
           }
         }
@@ -164,10 +171,15 @@ public class EndpointMetadataTests extends AbstractBWCSerializationTestCase<Endp
         var reasoning = randomBoolean() ? randomReasoningCapability() : null;
         var contextWindow = randomBoolean() ? randomContextWindow() : null;
         var templates = randomBoolean() ? randomTemplatesCapability() : null;
-        if (reasoning == null && contextWindow == null && templates == null) {
+        var rerank = randomBoolean() ? randomRerankCapability() : null;
+        if (reasoning == null && contextWindow == null && templates == null && rerank == null) {
             return EndpointMetadata.Capabilities.EMPTY_INSTANCE;
         }
-        return new EndpointMetadata.Capabilities(reasoning, contextWindow, templates);
+        return new EndpointMetadata.Capabilities(reasoning, contextWindow, templates, rerank);
+    }
+
+    public static EndpointMetadata.RerankCapability randomRerankCapability() {
+        return new EndpointMetadata.RerankCapability(randomBoolean());
     }
 
     public static EndpointMetadata.TemplatesCapability randomTemplatesCapability() {
@@ -485,8 +497,10 @@ public class EndpointMetadataTests extends AbstractBWCSerializationTestCase<Endp
         }
         if (version.supports(EndpointMetadata.CAPABILITIES_ADDED) == false) {
             capabilities = EndpointMetadata.Capabilities.EMPTY_INSTANCE;
-        } else if (version.supports(EndpointMetadata.CAPABILITIES_TEMPLATES_ADDED) == false) {
-            capabilities = new EndpointMetadata.Capabilities(capabilities.reasoning(), capabilities.contextWindow(), null);
+        } else {
+            var templates = version.supports(EndpointMetadata.CAPABILITIES_TEMPLATES_ADDED) ? capabilities.templates() : null;
+            var rerank = version.supports(EndpointMetadata.CAPABILITIES_RERANK_ADDED) ? capabilities.rerank() : null;
+            capabilities = new EndpointMetadata.Capabilities(capabilities.reasoning(), capabilities.contextWindow(), templates, rerank);
         }
         return new EndpointMetadata(modelIdentity, heuristics, internal, display, regions, deniedByRegionPolicy, capabilities);
     }

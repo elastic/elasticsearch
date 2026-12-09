@@ -72,6 +72,9 @@ public record EndpointMetadata(
     public static final TransportVersion CAPABILITIES_TEMPLATES_ADDED = TransportVersion.fromName(
         "inference_api_chat_completion_template_added"
     );
+    public static final TransportVersion CAPABILITIES_RERANK_ADDED = TransportVersion.fromName(
+        "inference_endpoint_metadata_capabilities_rerank_added"
+    );
     public static final EndpointMetadata EMPTY_INSTANCE = new EndpointMetadata(
         ModelIdentity.EMPTY_INSTANCE,
         Heuristics.EMPTY_INSTANCE,
@@ -447,27 +450,43 @@ public record EndpointMetadata(
      * @param reasoning     reasoning effort capability; {@code null} when the endpoint does not support reasoning effort control
      * @param contextWindow context window limits; {@code null} when not advertised by the upstream service
      * @param templates     template policy; {@code null} when the endpoint accepts either messages or a template
+     * @param rerank        rerank request constraints; {@code null} when the endpoint has none (the default for pointwise rerankers)
      */
     public record Capabilities(
         @Nullable ReasoningCapability reasoning,
         @Nullable ContextWindow contextWindow,
-        @Nullable TemplatesCapability templates
+        @Nullable TemplatesCapability templates,
+        @Nullable RerankCapability rerank
     ) implements ToXContentObject, Writeable {
 
-        public static final Capabilities EMPTY_INSTANCE = new Capabilities(null, null, null);
+        public static final Capabilities EMPTY_INSTANCE = new Capabilities(null, null, null, null);
 
         public static final String REASONING_FIELD_NAME = "reasoning";
         public static final String CONTEXT_WINDOW_FIELD_NAME = "context_window";
         public static final String TEMPLATES_FIELD_NAME = "templates";
+        public static final String RERANK_FIELD_NAME = "rerank";
 
         private static final ConstructingObjectParser<Capabilities, Void> PARSER = new ConstructingObjectParser<>(
             "endpoint_metadata_capabilities",
             true,
-            args -> new Capabilities((ReasoningCapability) args[0], (ContextWindow) args[1], (TemplatesCapability) args[2])
+            args -> new Capabilities(
+                (ReasoningCapability) args[0],
+                (ContextWindow) args[1],
+                (TemplatesCapability) args[2],
+                (RerankCapability) args[3]
+            )
         );
 
         public Capabilities(@Nullable ReasoningCapability reasoning, @Nullable ContextWindow contextWindow) {
-            this(reasoning, contextWindow, null);
+            this(reasoning, contextWindow, null, null);
+        }
+
+        public Capabilities(
+            @Nullable ReasoningCapability reasoning,
+            @Nullable ContextWindow contextWindow,
+            @Nullable TemplatesCapability templates
+        ) {
+            this(reasoning, contextWindow, templates, null);
         }
 
         static {
@@ -486,6 +505,11 @@ public record EndpointMetadata(
                 (p, c) -> TemplatesCapability.parse(p),
                 new ParseField(TEMPLATES_FIELD_NAME)
             );
+            PARSER.declareObject(
+                ConstructingObjectParser.optionalConstructorArg(),
+                (p, c) -> RerankCapability.parse(p),
+                new ParseField(RERANK_FIELD_NAME)
+            );
         }
 
         public static Capabilities parse(XContentParser parser) throws IOException {
@@ -496,7 +520,8 @@ public record EndpointMetadata(
             this(
                 in.readOptionalWriteable(ReasoningCapability::new),
                 in.readOptionalWriteable(ContextWindow::new),
-                in.getTransportVersion().supports(CAPABILITIES_TEMPLATES_ADDED) ? in.readOptionalWriteable(TemplatesCapability::new) : null
+                in.getTransportVersion().supports(CAPABILITIES_TEMPLATES_ADDED) ? in.readOptionalWriteable(TemplatesCapability::new) : null,
+                in.getTransportVersion().supports(CAPABILITIES_RERANK_ADDED) ? in.readOptionalWriteable(RerankCapability::new) : null
             );
         }
 
@@ -512,6 +537,9 @@ public record EndpointMetadata(
             if (templates != null) {
                 builder.field(TEMPLATES_FIELD_NAME, templates);
             }
+            if (rerank != null) {
+                builder.field(RERANK_FIELD_NAME, rerank);
+            }
             builder.endObject();
             return builder;
         }
@@ -522,6 +550,9 @@ public record EndpointMetadata(
             out.writeOptionalWriteable(contextWindow);
             if (out.getTransportVersion().supports(CAPABILITIES_TEMPLATES_ADDED)) {
                 out.writeOptionalWriteable(templates);
+            }
+            if (out.getTransportVersion().supports(CAPABILITIES_RERANK_ADDED)) {
+                out.writeOptionalWriteable(rerank);
             }
         }
 
@@ -730,6 +761,51 @@ public record EndpointMetadata(
         @Override
         public void writeTo(StreamOutput out) throws IOException {
             out.writeEnum(policy);
+        }
+    }
+
+    /**
+     * Constraints on how rerank requests must be shaped for an endpoint. Pointwise rerankers score each document independently, so
+     * callers may split a large input into batches and merge the scores. Listwise rerankers score all documents of a request
+     * jointly, so scores from different requests are not comparable and splitting the input produces a wrong ranking. The block is
+     * present only for endpoints with such a constraint. Elasticsearch stores and displays it so callers can shape their requests;
+     * it never enforces it, because the upstream service may be ahead of the stored copy.
+     *
+     * @param requiresSingleRequest {@code true} when all documents to rerank must be sent in a single inference request
+     */
+    public record RerankCapability(boolean requiresSingleRequest) implements ToXContentObject, Writeable {
+
+        public static final String REQUIRES_SINGLE_REQUEST_FIELD_NAME = "requires_single_request";
+
+        private static final ConstructingObjectParser<RerankCapability, Void> PARSER = new ConstructingObjectParser<>(
+            "endpoint_metadata_rerank_capability",
+            true,
+            args -> new RerankCapability(args[0] != null && (Boolean) args[0])
+        );
+
+        static {
+            PARSER.declareBoolean(ConstructingObjectParser.optionalConstructorArg(), new ParseField(REQUIRES_SINGLE_REQUEST_FIELD_NAME));
+        }
+
+        public static RerankCapability parse(XContentParser parser) throws IOException {
+            return PARSER.apply(parser, null);
+        }
+
+        public RerankCapability(StreamInput in) throws IOException {
+            this(in.readBoolean());
+        }
+
+        @Override
+        public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
+            builder.startObject();
+            builder.field(REQUIRES_SINGLE_REQUEST_FIELD_NAME, requiresSingleRequest);
+            builder.endObject();
+            return builder;
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) throws IOException {
+            out.writeBoolean(requiresSingleRequest);
         }
     }
 

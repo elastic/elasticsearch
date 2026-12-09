@@ -21,6 +21,7 @@ import java.util.Map;
 import static org.elasticsearch.inference.metadata.EndpointMetadata.CAPABILITIES_FIELD_NAME;
 import static org.elasticsearch.inference.metadata.EndpointMetadata.Capabilities.CONTEXT_WINDOW_FIELD_NAME;
 import static org.elasticsearch.inference.metadata.EndpointMetadata.Capabilities.REASONING_FIELD_NAME;
+import static org.elasticsearch.inference.metadata.EndpointMetadata.Capabilities.RERANK_FIELD_NAME;
 import static org.elasticsearch.inference.metadata.EndpointMetadata.Capabilities.TEMPLATES_FIELD_NAME;
 import static org.elasticsearch.inference.metadata.EndpointMetadata.ContextWindow.MAX_INPUT_TOKENS_FIELD_NAME;
 import static org.elasticsearch.inference.metadata.EndpointMetadata.ContextWindow.MAX_OUTPUT_TOKENS_FIELD_NAME;
@@ -49,6 +50,7 @@ import static org.elasticsearch.inference.metadata.EndpointMetadata.ModelIdentit
 import static org.elasticsearch.inference.metadata.EndpointMetadata.REGIONS_FIELD_NAME;
 import static org.elasticsearch.inference.metadata.EndpointMetadata.ReasoningCapability.DEFAULT_EFFORT_LEVEL_FIELD_NAME;
 import static org.elasticsearch.inference.metadata.EndpointMetadata.ReasoningCapability.SUPPORTED_EFFORT_LEVELS_FIELD_NAME;
+import static org.elasticsearch.inference.metadata.EndpointMetadata.RerankCapability.REQUIRES_SINGLE_REQUEST_FIELD_NAME;
 import static org.elasticsearch.inference.metadata.EndpointMetadata.TemplatesCapability.POLICY_FIELD_NAME;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -544,6 +546,45 @@ public class EndpointMetadataParserTests extends ESTestCase {
 
         var e = expectThrows(IllegalArgumentException.class, () -> EndpointMetadataParser.templatesCapabilityFromMap(map, ROOT));
         assertThat(e.getMessage(), containsString(POLICY_FIELD_NAME));
+    }
+
+    public void testCapabilitiesFromMap_RerankOnly_IsNotCollapsedToEmpty() {
+        var rerankMap = new HashMap<String, Object>();
+        rerankMap.put(REQUIRES_SINGLE_REQUEST_FIELD_NAME, true);
+
+        var map = new HashMap<String, Object>();
+        map.put(RERANK_FIELD_NAME, rerankMap);
+
+        var result = EndpointMetadataParser.capabilitiesFromMap(map, ROOT);
+
+        assertThat(result.reasoning(), nullValue());
+        assertThat(result.contextWindow(), nullValue());
+        assertThat(result.templates(), nullValue());
+        assertThat(result.rerank(), equalTo(new EndpointMetadata.RerankCapability(true)));
+        assertFalse(result.isEmpty());
+    }
+
+    public void testRerankCapabilityFromMap_ReturnsNull_WhenMapIsNullOrEmpty() {
+        assertThat(EndpointMetadataParser.rerankCapabilityFromMap(null, ROOT), nullValue());
+        assertThat(EndpointMetadataParser.rerankCapabilityFromMap(new HashMap<>(), ROOT), nullValue());
+    }
+
+    /**
+     * The block is present only for endpoints with a constraint, so an explicit {@code false} carries no information and is dropped.
+     */
+    public void testRerankCapabilityFromMap_ReturnsNull_WhenNotRequired() {
+        var map = new HashMap<String, Object>();
+        map.put(REQUIRES_SINGLE_REQUEST_FIELD_NAME, false);
+
+        assertThat(EndpointMetadataParser.rerankCapabilityFromMap(map, ROOT), nullValue());
+    }
+
+    public void testRerankCapabilityFromMap_Throws_WhenRequiresSingleRequestWrongType() {
+        var map = new HashMap<String, Object>();
+        map.put(REQUIRES_SINGLE_REQUEST_FIELD_NAME, "yes");
+
+        var e = expectThrows(IllegalArgumentException.class, () -> EndpointMetadataParser.rerankCapabilityFromMap(map, ROOT));
+        assertThat(e.getMessage(), containsString(REQUIRES_SINGLE_REQUEST_FIELD_NAME));
     }
 
     public void testCapabilitiesFromMap_Throws_WhenTemplatesWrongType() {

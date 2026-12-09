@@ -175,12 +175,8 @@ public class SourceFunctionResolver {
                 // never answer its own listener. A function is not required to be no-throw, so the facility carries
                 // the cost of one that is not.
                 //
-                // notifyOnce around the ref, because throwing is not the only way to be badly behaved: a function
-                // that completes its listener and THEN throws would otherwise have its ref released twice -- once
-                // by the completion, once by ActionListener.run's failure path -- and RefCountingRunnable's
-                // once-only guard is an assertion, so in production the second release drops the count early,
-                // answers this method's listener before the other leaves are bound, and makes the next acquire()
-                // throw past a listener that has already been completed.
+                // notifyOnce around the ref: a function that completes and THEN throws would otherwise release it
+                // twice, answering this listener before the other leaves are bound.
                 int slot = i;
                 ActionListener<LeafPlan> bind = ActionListener.notifyOnce(refs.acquire(relation -> relations[slot] = relation));
                 ActionListener.run(bind, l -> function.toRelation(leaf.call(), leaf.metadataFields(), projectMetadata, l));
@@ -195,16 +191,6 @@ public class SourceFunctionResolver {
         LeafPlan[] relations,
         ProjectMetadata projectMetadata
     ) {
-        // Keyed by identity rather than by equality, and the difference is not hypothetical in the way it looks.
-        // Two calls the user WRITES do differ, because an invocation's first component is its Source and the
-        // parser gives each its own. A call that arrives through a view body does not inherit that guarantee: a
-        // body is parsed per reference and every Source in it is tagged with the view's name rather than with the
-        // reference's position, so two such calls can compare equal. What spares us today is one level up -- a
-        // repeated source name is one source, so FROM v, v expands one body and produces one leaf, which
-        // SourceFunctionFacilityIT.testOneViewNamedTwiceReadsItsRowsOnce pins. Identity costs nothing and does
-        // not depend on that staying true; an equality-keyed map would silently collapse two leaves onto one
-        // relation instance, installing the same attribute ids twice in one plan. Built here rather than filled
-        // by the binds: every write to it is on this thread, so it is a plain map.
         for (int i = 0; i < leaves.size(); i++) {
             // First, because everything after it dereferences the relation. A function that completes with
             // nothing is an author's mistake, and one worth naming here rather than as a null somewhere later.
@@ -217,8 +203,9 @@ public class SourceFunctionResolver {
             checkNoViewIsNamed(functions.get(i), relations[i], projectMetadata);
         }
         // Each place a call appears needs its own relation, for the reasons on SourceFunction#toRelation. Refused
-        // rather than repaired: freshening ids is the function's business. No kind is exempt, since what runs
-        // downstream is keyed by the leaf's identity.
+        // rather than repaired: freshening ids is the function's business. Keyed by identity, because two calls
+        // from one view body carry equal Sources and could compare equal, and collapsing them would install the
+        // same attribute ids twice.
         Map<LeafPlan, UnresolvedSourceFunctionRelation> installed = new IdentityHashMap<>(leaves.size());
         for (int i = 0; i < leaves.size(); i++) {
             if (installed.put(relations[i], leaves.get(i)) != null) {

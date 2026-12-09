@@ -612,6 +612,7 @@ public class EsqlSessionTests extends ESTestCase {
             // scope, exactly as for the ROW the relation stands in for here
             var plan = TEST_PARSER.parseQuery("FROM remote:index, (ROW key=1) | LOOKUP JOIN lookup ON key")
                 .transformUp(Row.class, row -> new LocalRelation(row.source(), row.output(), EmptyLocalSupplier.EMPTY));
+            assertFalse(plan.anyMatch(Row.class::isInstance));
             var resolution = createIndexResolution("remote:index");
             assertThat(
                 EsqlSession.computeLookupJoinIndexScope(plan, "lookup", resolution),

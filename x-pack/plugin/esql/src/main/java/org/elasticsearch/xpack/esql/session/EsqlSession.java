@@ -2878,8 +2878,9 @@ public class EsqlSession {
      * A {@code FROM a, b} union ({@code Fork}/{@code UnionAll}) instead reads from every branch, so all of its children are followed.
      * The behavior is validated by {@code CrossClusterInSubqueryIT.testMissingLookupIndexAfterWhereInSubquery}
      * <p>
-     * Each index source contributes the clusters its pattern resolved to; a {@link Row} - a coordinator-only source carrying no index
-     * relation - contributes the local cluster. The behavior is validated by
+     * Each index source contributes the clusters its pattern resolved to; a {@link Row} or a source function's
+     * {@link LocalRelation} - a coordinator-only source carrying no index relation - contributes the local
+     * cluster. The behavior is validated by
      * {@code CrossClusterInSubqueryIT.testMissingLookupIndexInsideWhereInSubquery} and
      * {@code CrossClusterSubqueryIT.testSubqueryWithRowAndLookupIndicesMissingOnClustersReferencedBySubquery}.
      */

@@ -310,14 +310,18 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
         // waits until the stream is stored
         storedHeaders(streamId);
 
-        Response response = getStream(USER_1, streamId);
-        assertThat(response.getStatusLine().getStatusCode(), equalTo(200));
-        List<String> lines = EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8).lines().toList();
-        Map<String, Object> first = XContentHelper.convertToMap(JsonXContent.jsonXContent, lines.getFirst(), false);
-        Map<String, Object> last = XContentHelper.convertToMap(JsonXContent.jsonXContent, lines.getLast(), false);
-        assertThat(first.get(STREAM_ID_FIELD), equalTo(streamId));
-        assertThat("every line between the first and the last is a row", lines.size() - 2, equalTo(docCount));
-        assertThat(last.get("complete"), equalTo(true));
+        // The metadata is read with a realtime get and the pages with a search, which sees them only after the refresh that is made with
+        // the final status. Until then the owner's read finds the stream but not all of its rows.
+        assertBusy(() -> {
+            Response response = getStream(USER_1, streamId);
+            assertThat(response.getStatusLine().getStatusCode(), equalTo(200));
+            List<String> lines = EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8).lines().toList();
+            Map<String, Object> first = XContentHelper.convertToMap(JsonXContent.jsonXContent, lines.getFirst(), false);
+            Map<String, Object> last = XContentHelper.convertToMap(JsonXContent.jsonXContent, lines.getLast(), false);
+            assertThat(first.get(STREAM_ID_FIELD), equalTo(streamId));
+            assertThat("every line between the first and the last is a row", lines.size() - 2, equalTo(docCount));
+            assertThat(last.get("complete"), equalTo(true));
+        });
 
         // a user with the same role, and a user that may read no index at all
         for (String other : List.of(USER_2, RUN_AS_USER)) {

@@ -33,6 +33,7 @@ import org.elasticsearch.index.shard.ShardId;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 /**
@@ -254,12 +255,21 @@ public class ReplicationSplitHelper<
             final ProjectMetadata project,
             ActionListener<Response> finalListener
         ) {
+            final AtomicBoolean possiblyExecuted = new AtomicBoolean();
             new RetryableAction<>(
                 logger,
                 clusterService.threadPool(),
                 initialRetryBackoffBound,
                 retryTimeout,
-                finalListener,
+                finalListener.delegateResponse((l, e) -> {
+                    if (possiblyExecuted.get()
+                        && ExceptionsHelper.unwrapCause(e) instanceof ReplicationOperation.RetryOnPrimaryException retryOnPrimary
+                        && retryOnPrimary.possiblyExecutedOnPrimary() == false) {
+                        l.onFailure(new ReplicationOperation.RetryOnPrimaryException(targetShardId, retryOnPrimary.getMessage(), e));
+                    } else {
+                        l.onFailure(e);
+                    }
+                }),
                 EsExecutors.DIRECT_EXECUTOR_SERVICE
             ) {
 
@@ -288,7 +298,17 @@ public class ReplicationSplitHelper<
                 public boolean shouldRetry(Exception e) {
                     // TODO: Consider if we should just route a coordinating version of the request which will automatically implement
                     // retries.
-                    return TransportReplicationAction.retryPrimaryException(ExceptionsHelper.unwrapCause(e));
+                    final Throwable cause = ExceptionsHelper.unwrapCause(e);
+                    if (TransportReplicationAction.retryPrimaryException(cause) == false) {
+                        return false;
+                    }
+                    if (cause instanceof ReplicationOperation.RetryOnPrimaryException retryOnPrimary
+                        && retryOnPrimary.possiblyExecutedOnPrimary() == false) {
+                        return true;
+                    }
+                    possiblyExecuted.set(true);
+                    splitRequest.onRetry(true);
+                    return true;
                 }
             }.run();
         }

@@ -9,6 +9,7 @@
 
 package org.elasticsearch.action.support.replication;
 
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.PlainActionFuture;
@@ -36,6 +37,7 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.shard.IndexShard;
+import org.elasticsearch.index.shard.IndexShardClosedException;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.test.ESTestCase;
@@ -47,9 +49,12 @@ import java.io.IOException;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
@@ -649,6 +654,99 @@ public class ReplicationSplitHelperTests extends ESTestCase {
         assertNotNull("Response should not be null", completionListener.get());
     }
 
+    public void testDelegateToTargetKeepsPossibleExecutionAcrossAttempts() throws Exception {
+        final String indexName = randomAlphaOfLength(10).toLowerCase(Locale.ROOT);
+        final ShardId sourceShardId = new ShardId(indexName, "test-uuid", 0);
+        final ShardId targetShardId = new ShardId(indexName, "test-uuid", 1);
+
+        var settings = indexSettings(IndexVersionUtils.randomCompatibleVersion(), 1, 0).build();
+        IndexMetadata indexMetadata = IndexMetadata.builder(indexName).settings(settings).build();
+        indexMetadata = IndexMetadata.builder(indexMetadata).reshardAddShards(2).build();
+        ShardRouting startedShardRouting = ShardRouting.newUnassigned(
+            targetShardId,
+            true,
+            RecoverySource.EmptyStoreRecoverySource.INSTANCE,
+            new UnassignedInfo(UnassignedInfo.Reason.NODE_LEFT, null),
+            ShardRouting.Role.DEFAULT,
+            RecoveryPriority.UNASSIGNED_NEW_PRIMARY
+        ).initialize("node-1", AllocationId.newInitializing().getId(), 0).moveToStarted(0);
+
+        var clusterService = mockClusterService();
+        ClusterState clusterState = mock(ClusterState.class);
+        when(clusterService.state()).thenReturn(clusterState);
+        ThreadPool threadPool = clusterService.threadPool();
+        final AtomicLong relativeTimeMillis = new AtomicLong();
+        when(threadPool.relativeTimeInMillis()).thenAnswer(inv -> relativeTimeMillis.get());
+        doAnswer(invocation -> {
+            Runnable runnable = invocation.getArgument(0);
+            runnable.run();
+            return null;
+        }).when(threadPool).schedule(any(), any(), any());
+        ProjectId projectId = mock(ProjectId.class);
+        ProjectMetadata project = mock(ProjectMetadata.class);
+        when(project.id()).thenReturn(projectId);
+        when(project.index(targetShardId.getIndex())).thenReturn(indexMetadata);
+        RoutingTable routingTable = mock(RoutingTable.class);
+        when(clusterState.routingTable(projectId)).thenReturn(routingTable);
+        IndexShardRoutingTable shardRoutingTable = mock(IndexShardRoutingTable.class);
+        when(routingTable.shardRoutingTable(targetShardId)).thenReturn(shardRoutingTable);
+        when(shardRoutingTable.primaryShard()).thenReturn(startedShardRouting);
+        DiscoveryNodes discoveryNodes = mock(DiscoveryNodes.class);
+        when(clusterState.nodes()).thenReturn(discoveryNodes);
+        when(discoveryNodes.get("node-1")).thenReturn(mock(DiscoveryNode.class));
+
+        final TestReplicationRequest request = new TestReplicationRequest(sourceShardId);
+        final AtomicInteger attempts = new AtomicInteger();
+        final boolean possiblyExecutedFirst = randomBoolean();
+        PlainActionFuture<TestResponse> completionListener = new PlainActionFuture<>();
+        @SuppressWarnings("unchecked")
+        ReplicationSplitHelper<TestReplicationRequest, TestReplicationRequest, TestResponse>.SplitCoordinator coordinator =
+            new ReplicationSplitHelper<TestReplicationRequest, TestReplicationRequest, TestResponse>(
+                logger,
+                clusterService,
+                TimeValue.timeValueSeconds(1),
+                TimeValue.timeValueSeconds(1),
+                (node, concreteRequest, listener) -> {
+                    final Exception notExecuted = new ReplicationOperation.RetryOnPrimaryException(
+                        targetShardId,
+                        "not executed",
+                        null,
+                        false
+                    );
+                    final Exception possiblyExecuted = new IndexShardClosedException(targetShardId);
+                    if (attempts.incrementAndGet() == 1) {
+                        listener.onFailure(possiblyExecutedFirst ? possiblyExecuted : notExecuted);
+                    } else {
+                        // the retry timeout elapses before the second attempt fails
+                        relativeTimeMillis.set(TimeValue.timeValueHours(1).millis());
+                        listener.onFailure(possiblyExecutedFirst ? notExecuted : possiblyExecuted);
+                    }
+                }
+            ).newSplitRequest(new TestTransportReplicationAction(clusterService) {
+                @Override
+                protected Map<ShardId, TestReplicationRequest> splitRequestOnPrimary(
+                    TestReplicationRequest request,
+                    ProjectMetadata project
+                ) {
+                    return Map.of(targetShardId, request);
+                }
+            }, null, project, mock(TransportReplicationAction.PrimaryShardReference.class), request, (shardRef, r, listener) -> {
+                throw new AssertionError("executePrimaryRequest must not be called when all documents route to target");
+            }, completionListener);
+
+        coordinator.coordinate();
+
+        assertThat(attempts.get(), equalTo(2));
+        assertTrue("a request that may have been executed must be marked as a retry", request.markedAsPossiblyExecutedRetry);
+        final Exception failure = expectThrows(Exception.class, completionListener::actionGet);
+        final Throwable cause = ExceptionsHelper.unwrapCause(failure);
+        if (cause instanceof ReplicationOperation.RetryOnPrimaryException retryOnPrimary) {
+            assertTrue(retryOnPrimary.possiblyExecutedOnPrimary());
+        } else {
+            assertThat(cause, instanceOf(IndexShardClosedException.class));
+        }
+    }
+
     private static ClusterService mockClusterService() {
         ClusterService clusterService = mock(ClusterService.class);
         ClusterSettings clusterSettings = new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
@@ -667,6 +765,12 @@ public class ReplicationSplitHelperTests extends ESTestCase {
             ReshardSplitAwareReplicationRequest {
 
         private final SplitShardCountSummary splitShardCountSummary;
+        volatile boolean markedAsPossiblyExecutedRetry;
+
+        @Override
+        public void onRetry(boolean possiblyExecuted) {
+            markedAsPossiblyExecutedRetry |= possiblyExecuted;
+        }
 
         TestReplicationRequest(ShardId shardId) {
             this(shardId, SplitShardCountSummary.UNSET);

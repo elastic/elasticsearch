@@ -53,6 +53,7 @@ public class ExternalParquetPartitionAggregateFoldIT extends AbstractExternalDat
         );
         assertFolded(fixture, "STATS min = MIN(dt), max = MAX(dt)", "the empty file's later date does not win MAX");
         assertFolded(fixture, "STATS d = COUNT_DISTINCT(service)", "the empty-only service is not a distinct value");
+        assertFolded(fixture, "STATS min = MIN(month), c = COUNT(*)", "COUNT(*) next to a partition MIN is the footer row count");
         assertFolded(fixture, "STATS c = COUNT(*) BY month, service", "row counts sum per partition, including the null month");
     }
 
@@ -73,15 +74,9 @@ public class ExternalParquetPartitionAggregateFoldIT extends AbstractExternalDat
     public void testPartitionFilterDropsMisses() throws Exception {
         internalCluster().ensureAtLeastNumDataNodes(2);
         Fixture fixture = writeFixture();
-        // month=2 is a miss. month=10 folds. The null month is undecidable, so that one file is scanned.
-        String pipeline = "WHERE month > 2 | STATS c = COUNT(*) BY month";
-        var request = syncEsqlQueryRequest("FROM " + fixture.hive + " | " + pipeline);
-        request.profile(true);
-        try (var response = run(request)) {
-            assertThat(sortedRows(response), equalTo(rows(fixture.flat, pipeline)));
-            assertThat("only the null month is scanned", splitsProcessed(response), equalTo(1));
-            assertThat(response.documentsFound(), equalTo(4L));
-        }
+        // month=2 is a miss and month=10 folds. The null month is UNKNOWN under the comparison, which
+        // WHERE drops, so nothing is scanned.
+        assertFolded(fixture, "WHERE month > 2 | STATS c = COUNT(*) BY month", "partition filter decides every file");
     }
 
     private void assertFolded(Fixture fixture, String pipeline, String reason) {

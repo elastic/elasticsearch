@@ -1773,21 +1773,34 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
         assertSame(kept, applyRule(kept));
     }
 
-    public void testPartitionFilterDropsMissAndScansNull() {
+    public void testPartitionFilterDropsMissAndNullPartition() {
         ReferenceAttribute month = referenceAttribute("month", DataType.INTEGER);
-        Map<String, Object> nullMonth = new HashMap<>();
-        nullMonth.put("month", null);
+        var agg = partitionAggregate(
+            new FilterExec(Source.EMPTY, monthSource(month, rowCount(3), rowCount(5), rowCount(4)), greaterThanOf(month, of(2))),
+            List.of(month),
+            countStarAlias()
+        );
+
+        // A null partition under a comparison is UNKNOWN, which WHERE drops: a miss, not a scan.
+        Page page = as(applyRule(agg), LocalSourceExec.class).supplier().peek();
+        assertEquals(1, page.getPositionCount());
+        assertEquals(10, as(page.getBlock(0), IntBlock.class).getInt(0));
+        assertEquals(5L, as(page.getBlock(1), LongBlock.class).getLong(0));
+    }
+
+    public void testPartitionOrDataFilterFoldsPartitionMatches() {
+        ReferenceAttribute month = referenceAttribute("month", DataType.INTEGER);
+        // month == 2 matches on the path; the other two files depend on age, which only month=10 misses.
         var agg = partitionAggregate(
             new FilterExec(
                 Source.EMPTY,
-                partitionSource(
-                    List.of("month"),
-                    List.of(month),
-                    partitionSplit(0, Map.of("month", 2), rowCount(3)),
-                    partitionSplit(1, Map.of("month", 10), rowCount(5)),
-                    partitionSplit(2, nullMonth, rowCount(4))
+                monthSource(
+                    month,
+                    buildSplitStatsWithMinMax("age", 1, 2, 3L, 0L),
+                    buildSplitStatsWithMinMax("age", 1, 2, 5L, 0L),
+                    buildSplitStatsWithMinMax("age", 1, 10, 4L, 0L)
                 ),
-                greaterThanOf(month, of(2))
+                new Or(Source.EMPTY, equalsOf(month, of(2)), greaterThanOf(AGE, of(5)))
             ),
             List.of(month),
             countStarAlias()
@@ -1798,8 +1811,81 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
         assertEquals(1, ext.splits().size());
         assertNull(as(ext.splits().get(0), FileSplit.class).partitionValues().get("month"));
         Page page = ext.matchInitialPage().peek();
-        assertEquals(10, as(page.getBlock(0), IntBlock.class).getInt(0));
-        assertEquals(5L, as(page.getBlock(1), LongBlock.class).getLong(0));
+        assertEquals(1, page.getPositionCount());
+        assertEquals(2, as(page.getBlock(0), IntBlock.class).getInt(0));
+        assertEquals(3L, as(page.getBlock(1), LongBlock.class).getLong(0));
+    }
+
+    public void testPartitionMissIsDroppedWhenNothingFolds() {
+        ReferenceAttribute month = referenceAttribute("month", DataType.INTEGER);
+        SplitStats undecided = buildSplitStatsWithMinMax("age", 1, 10, 4L, 0L);
+        var agg = partitionAggregate(
+            new FilterExec(
+                Source.EMPTY,
+                monthSource(month, undecided, undecided, undecided),
+                new And(Source.EMPTY, greaterThanOf(month, of(2)), greaterThanOf(AGE, of(5)))
+            ),
+            List.of(month),
+            countStarAlias()
+        );
+
+        AggregateExec kept = as(applyRule(agg), AggregateExec.class);
+        ExternalSourceExec ext = as(as(kept.child(), FilterExec.class).child(), ExternalSourceExec.class);
+        assertEquals(1, ext.splits().size());
+        assertEquals(10, as(ext.splits().get(0), FileSplit.class).partitionValues().get("month"));
+        assertNull(ext.matchInitialPage());
+        assertSame(kept, applyRule(kept));
+    }
+
+    public void testPartitionMinWithCountStarFoldsAndDataAggregateDoesNot() {
+        ReferenceAttribute month = referenceAttribute("month", DataType.INTEGER);
+        Alias min = alias("mn", new Min(Source.EMPTY, month));
+        ExternalSourceExec source = monthSource(month, rowCount(3), rowCount(5), rowCount(4));
+
+        Page page = as(applyRule(partitionAggregate(source, List.of(), min, countStarAlias())), LocalSourceExec.class).supplier().peek();
+        assertEquals(2, finalizeScalar(min.child(), slice(page, 0, 2)));
+        assertEquals(12L, as(page.getBlock(2), LongBlock.class).getLong(0));
+        assertTrue(as(page.getBlock(3), BooleanBlock.class).getBoolean(0));
+
+        as(applyRule(partitionAggregate(source, List.of(), min, alias("mx", new Max(Source.EMPTY, AGE)))), AggregateExec.class);
+    }
+
+    public void testPartitionMinWithCountStarFoldsMatchesAndScansAmbiguous() {
+        ReferenceAttribute month = referenceAttribute("month", DataType.INTEGER);
+        Alias min = alias("mn", new Min(Source.EMPTY, month));
+        // month=2 is undecided by age and month=10 matches. The null month has no footer, and misses on the path alone.
+        var agg = partitionAggregate(
+            new FilterExec(
+                Source.EMPTY,
+                monthSource(month, buildSplitStatsWithMinMax("age", 1, 10, 4L, 0L), buildSplitStatsWithMinMax("age", 6, 10, 5L, 0L), null),
+                new And(Source.EMPTY, greaterThanOf(month, of(1)), greaterThanOf(AGE, of(5)))
+            ),
+            List.of(),
+            min,
+            countStarAlias()
+        );
+
+        AggregateExec kept = as(applyRule(agg), AggregateExec.class);
+        ExternalSourceExec ext = as(as(kept.child(), FilterExec.class).child(), ExternalSourceExec.class);
+        assertEquals(1, ext.splits().size());
+        assertEquals(2, as(ext.splits().get(0), FileSplit.class).partitionValues().get("month"));
+        Page page = ext.matchInitialPage().peek();
+        assertEquals(10, finalizeScalar(min.child(), slice(page, 0, 2)));
+        assertEquals(5L, as(page.getBlock(2), LongBlock.class).getLong(0));
+        assertSame(kept, applyRule(kept));
+    }
+
+    /** month=2, month=10 and a null month, in that order. */
+    private static ExternalSourceExec monthSource(ReferenceAttribute month, SplitStats two, SplitStats ten, SplitStats absent) {
+        Map<String, Object> nullMonth = new HashMap<>();
+        nullMonth.put("month", null);
+        return partitionSource(
+            List.of("month"),
+            List.of(month, AGE),
+            partitionSplit(0, Map.of("month", 2), two),
+            partitionSplit(1, Map.of("month", 10), ten),
+            partitionSplit(2, nullMonth, absent)
+        );
     }
 
     public void testUngroupedCountStarStillFoldsWhenPartitionColumnsExist() {

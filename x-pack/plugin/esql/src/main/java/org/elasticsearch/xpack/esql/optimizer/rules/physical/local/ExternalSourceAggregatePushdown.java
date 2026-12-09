@@ -680,6 +680,10 @@ public final class ExternalSourceAggregatePushdown {
         @Nullable IdentityHashMap<Expression, ByteRunAutomaton> regexAutomata,
         boolean byPartition
     ) {
+        // A zero-row footer carries no column stats. Merged as a MATCH, it would make every column look unharvested.
+        if (stats != null && stats.rowCount() == 0) {
+            return SplitFilterClassifier.SplitMatch.MISS;
+        }
         if (byPartition) {
             return PartitionFilterClassification.classify(
                 filter,

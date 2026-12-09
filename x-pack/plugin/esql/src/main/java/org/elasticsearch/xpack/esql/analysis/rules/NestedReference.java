@@ -167,8 +167,9 @@ public final class NestedReference {
 
     /**
      * Replaces a leading collection column of {@code input} in an attribute's name by the collection it stands for, and returns the
-     * attribute itself when its name does not start with one. A column of {@code input} called exactly like a prefix of the name
-     * keeps its ordinary meaning, so a collection column never hides a column.
+     * attribute itself when its name does not start with one. A column of {@code input} that is no collection and has the name of a
+     * prefix does not stop the search: inside {@code NESTED_ANY} the members of a collection are read through the collection column,
+     * whatever other columns are called.
      */
     public static UnaryOperator<UnresolvedAttribute> dereferencer(@Nullable LogicalPlan input) {
         Map<NameId, String> references = input == null ? Map.of() : references(input);
@@ -180,12 +181,9 @@ public final class NestedReference {
             for (int end = name.length(); end > 0; end = name.lastIndexOf('.', end - 1)) {
                 String prefix = name.substring(0, end);
                 for (Attribute column : input.output()) {
-                    if (column.name().equals(prefix)) {
-                        String path = references.get(column.id());
-                        if (path == null || path.equals(prefix)) {
-                            return attribute;
-                        }
-                        return new UnresolvedAttribute(attribute.source(), path + name.substring(end));
+                    String path = column.name().equals(prefix) ? references.get(column.id()) : null;
+                    if (path != null) {
+                        return path.equals(prefix) ? attribute : new UnresolvedAttribute(attribute.source(), path + name.substring(end));
                     }
                 }
             }

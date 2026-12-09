@@ -239,6 +239,35 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         }
     }
 
+    public void testAnyReadsTheMemberOfTheCollectionNotAnOrdinaryColumnOfThatName() {
+        for (String mode : MODES) {
+            for (String query : List.of(
+                "FROM ne | EVAL o = items | EVAL o.qty = 100 | WHERE NESTED_ANY(o, o.sku == \"a\" AND o.qty > 2) | KEEP id",
+                "FROM ne | EVAL items.qty = 100 | WHERE NESTED_ANY(items, items.sku == \"a\" AND items.qty > 2) | KEEP id",
+                "FROM ne | EVAL items.qty = 100 | WHERE NESTED_ANY(items.sku == \"a\" AND items.qty > 2) | KEEP id",
+                "FROM ne | EVAL o = items | EVAL o.qty = 100 | WHERE NESTED_ANY(o.sku == \"a\" AND o.qty > 2) | KEEP id",
+                "FROM ne | EVAL o = items | EVAL o.qty = 100 | EVAL hit = NESTED_ANY(o, o.sku == \"a\" AND o.qty > 2) | KEEP id, hit",
+                "FROM ne | EVAL o = items, o.qty = 100 | WHERE NESTED_ANY(o, o.qty > 2) | KEEP id",
+                "FROM ne | RENAME id AS items.qty | WHERE NESTED_ANY(items, items.qty > 2)"
+            )) {
+                List<NestedPredicate> found = new ArrayList<>();
+                nestedAnalyzer().statement(mode + query).forEachExpressionDown(NestedPredicate.class, found::add);
+                assertThat(mode + query, found, hasSize(1));
+                assertThat(mode + query, found.getFirst().path(), equalTo("items"));
+                assertThat(mode + query, found.getFirst().inputs().stream().map(Attribute::dataType).toList(), hasItem(DataType.LONG));
+            }
+        }
+    }
+
+    public void testAnOrdinaryColumnNamedLikeAMemberKeepsItsMeaningOutsideNestedAny() {
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | EVAL o = items | EVAL o.qty = 100 | KEEP id, o.qty");
+        assertThat(types(plan), equalTo(List.of(DataType.KEYWORD, DataType.INTEGER)));
+    }
+
+    public void testAnyDoesNotReadAMemberOfACollectionThatTheSameEvalAssignedAgain() {
+        nestedAnalyzer().error("FROM ne | EVAL items = 1, h = NESTED_ANY(items.qty > 1)", containsString("Unknown column [items.qty]"));
+    }
+
     public void testTerminalKeepOfTheMappedParentLeavesItOutOfTheResultLikeKeepOfAnAlias() {
         for (String mode : MODES) {
             for (String query : List.of(

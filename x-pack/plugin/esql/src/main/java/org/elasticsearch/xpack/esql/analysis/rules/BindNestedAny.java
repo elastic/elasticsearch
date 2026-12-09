@@ -173,12 +173,26 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     }
 
     /**
+     * Whether the input has the column of the collection under its own name, and no earlier assignment of the same {@code EVAL}
+     * replaced it. A name under it is then a member of the collection, whatever other columns are called.
+     */
+    private static boolean isCollectionColumn(String path, Names names, Set<String> assigned) {
+        return names.input() != null && assignedAgain(path, assigned) == false && path.equals(names.collectionColumn(path));
+    }
+
+    /**
      * Whether the input has no column called {@code path} that is that collection, so a name under it is not a field of a nested
      * object that the rows have. A collection inside another collection has no column of its own, and is left to the check for one
      * nesting level.
      */
-    private static boolean isWithoutCollectionColumn(String path, Names names) {
-        if (names.input() == null || path.equals(names.collectionColumn(path))) {
+    private static boolean isWithoutCollectionColumn(String path, Names names, Set<String> assigned) {
+        if (names.input() == null) {
+            return false;
+        }
+        if (assignedAgain(path, assigned)) {
+            return true;
+        }
+        if (path.equals(names.collectionColumn(path))) {
             return false;
         }
         return names.output()
@@ -345,12 +359,13 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             if (candidate instanceof FieldAttribute field
                 && field.name().equals(scopedName)
                 && field.field() instanceof NestedScopeField scope) {
-                if (viaColumn == false
+                boolean member = viaColumn || isCollectionColumn(scope.path(), names, assigned);
+                if (member == false
                     && (assigned.contains(attribute.name())
                         || NestedReference.replacedByColumn(output, names.references().keySet(), attribute.name()))) {
                     throw error(attribute, "NESTED_ANY cannot use [" + attribute.name() + "]: a column of that name replaces it here");
                 }
-                if (viaColumn == false && isWithoutCollectionColumn(scope.path(), names)) {
+                if (member == false && isWithoutCollectionColumn(scope.path(), names, assigned)) {
                     return null;
                 }
                 if (scope.leaf() instanceof UnsupportedEsField unsupported) {

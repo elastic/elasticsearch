@@ -330,3 +330,90 @@ id:keyword | hit:boolean
 2          | false
 3          | true
 ;
+
+anyReadsTheMemberOfTheNamedCollectionNotAnOrdinaryColumnOfTheAliasName
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+
+FROM nested_orders
+| EVAL o = items
+| EVAL o.qty = 100
+| WHERE NESTED_ANY(o, o.sku == "a" AND o.qty > 1)
+| KEEP id
+;
+
+id:keyword
+;
+
+anyReadsTheMemberOfTheNamedCollectionAndTheOrdinaryColumnKeepsItsValue
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+
+FROM nested_orders
+| EVAL o = items
+| EVAL o.qty = 100
+| WHERE NESTED_ANY(o, o.sku == "b" AND o.qty > 1)
+| KEEP id, o.qty
+;
+
+id:keyword | o.qty:integer
+1          | 100
+;
+
+anyReadsTheMemberOfTheCollectionNotAnOrdinaryColumnOfTheParentName
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+
+FROM nested_orders
+| EVAL items.qty = 100
+| WHERE NESTED_ANY(items, items.sku == "a" AND items.qty > 1)
+| KEEP id
+;
+
+id:keyword
+;
+
+anyReadsTheMemberOfTheCollectionAndTheOrdinaryColumnOfTheParentNameKeepsItsValue
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+
+FROM nested_orders
+| EVAL items.qty = 100
+| WHERE NESTED_ANY(items, items.sku == "b" AND items.qty > 1)
+| KEEP id, items.qty
+;
+
+id:keyword | items.qty:integer
+1          | 100
+;
+
+anyWithoutACollectionArgumentReadsTheMemberNotTheOrdinaryColumn
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+
+FROM nested_orders
+| EVAL items.qty = 100
+| WHERE NESTED_ANY(items.sku == "a" AND items.qty > 1)
+| KEEP id
+;
+
+id:keyword
+;
+
+evalOfAnyReadsTheMemberOfTheNamedCollectionNotAnOrdinaryColumn
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+
+FROM nested_orders
+| EVAL o = items
+| EVAL o.qty = 100
+| EVAL a = NESTED_ANY(o, o.sku == "a" AND o.qty > 1), b = NESTED_ANY(o, o.sku == "b" AND o.qty > 1)
+| KEEP id, a, b
+| SORT id
+;
+
+id:keyword | a:boolean | b:boolean
+1          | false     | true
+2          | false     | false
+3          | false     | false
+;

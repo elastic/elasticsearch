@@ -377,7 +377,11 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 nodeId -> clusterService.state().nodes().get(nodeId),
                 transportService::getConnection
             );
-            ExternalDispatchResolution resolution = reassignUnreachableSplits(beforeReassign);
+            ExternalDispatchResolution resolution = keepEmptyAssignmentsForPagedListing(
+                beforeReassign,
+                reassignUnreachableSplits(beforeReassign),
+                ComputeService.hasListingContinuation(dataNodePlan)
+            );
             if (resolution.resolved().isEmpty()) {
                 if (resolution.unresolved().isEmpty() == false) {
                     LOGGER.warn(
@@ -636,6 +640,22 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             );
         }
         return withoutEmptyResolved(new ExternalDispatchResolution(List.copyOf(reassigned), List.of()));
+    }
+
+    /**
+     * {@link #reassignUnreachableSplits} drops resolved workers that still have no splits so
+     * the dispatcher does not send empty work. A 0-split first page with a listing continuation
+     * is still work: the operator must refill. Restore those empty targets.
+     */
+    static ExternalDispatchResolution keepEmptyAssignmentsForPagedListing(
+        ExternalDispatchResolution before,
+        ExternalDispatchResolution after,
+        boolean pagedListing
+    ) {
+        if (pagedListing && after.resolved().isEmpty() && before.resolved().isEmpty() == false) {
+            return before;
+        }
+        return after;
     }
 
     private static ExternalDispatchResolution withoutEmptyResolved(ExternalDispatchResolution resolution) {
@@ -1762,15 +1782,16 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
 
     /**
      * A plan that reads external data is refused when it comes in through the remote-cluster port ({@link #viaRemoteClusterPort}) or in a
-     * shape no coordinator sends; see {@link ReceivedExternalPlans} for why any other sender is trusted. A plan without an
-     * external node, the common case, skips both checks.
+     * shape no coordinator sends; see {@link ReceivedExternalPlans} for why any other sender is trusted. Empty shards and
+     * empty splits are allowed when the plan still holds a paged listing (0-split page 1 must hop to refill). A plan
+     * without an external node, the common case, skips both checks.
      * <p>
      * Every request, external or not, removes and fails its exchange sink as well as failing its listener if starting it
      * throws ({@link #start}), rather than leaving the sink for the inactive-sink reaper.
      * <p>
-     * An external-only request (splits, no shards) then waits for this node's first applied cluster state
-     * ({@link #awaitFirstClusterState}): unlike a shard, routed only once its node reported it started, external splits are
-     * routed by role, and decrypting a stored secret needs the project key that state carries.
+     * An external-only request (splits, no shards), and a 0-split paged listing, then waits for this node's first applied
+     * cluster state ({@link #awaitFirstClusterState}): unlike a shard, routed only once its node reported it started,
+     * external splits are routed by role, and decrypting a stored secret needs the project key that state carries.
      */
     @Override
     public void messageReceived(DataNodeRequest request, TransportChannel channel, Task task) {
@@ -1787,9 +1808,12 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             });
         final CancellableTask cancellableTask = (CancellableTask) task;
         final TransportVersion channelVersion = channel.getVersion();
+        boolean pagedEmptyExternal = request.shards().isEmpty()
+            && request.externalSplits().isEmpty()
+            && ComputeService.hasPagedListing(request.plan());
         if (ReceivedExternalPlans.readsExternalData(request.plan())) {
             final Exception refusal;
-            if (request.externalSplits().isEmpty() && request.shards().isEmpty()) {
+            if (request.externalSplits().isEmpty() && request.shards().isEmpty() && pagedEmptyExternal == false) {
                 refusal = ReceivedExternalPlans.unexpectedShapeRefusal("a data node request with neither shards nor external splits");
             } else if (viaRemoteClusterPort(channel.getProfileName(), threadPool.getThreadContext())) {
                 refusal = ReceivedExternalPlans.remoteClusterRefusal();
@@ -1802,7 +1826,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             }
         }
         final Runnable start = () -> start(request, channelVersion, cancellableTask, listener);
-        if (request.isExternalOnly()) {
+        if (request.isExternalOnly() || pagedEmptyExternal) {
             // The block is this node's own, cleared by the first state it applies; it says nothing about shards, so it
             // is the right signal for a node that holds none.
             final ClusterState state = clusterService.state();
@@ -1863,7 +1887,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             planTimeProfile = new PlanTimeProfile();
         }
 
-        if (request.externalSplits().isEmpty() == false && request.shards().isEmpty()) {
+        if (request.shards().isEmpty() && ComputeService.isExternalSourceCompute(request.externalSplits(), request.plan())) {
             handleExternalSourceRequest(request, task, listener, planTimeProfile);
             return;
         }
@@ -2181,6 +2205,12 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         // Splits are injected before physical optimization so rules like PushStatsToExternalSource see them.
         // Kept outside the ComputeListener below: a throw before any acquire, followed by close(), would
         // complete the request successfully and leave the sink registered when sourcesFinished was never sent.
+        try {
+            ComputeService.requirePagedListingHasContinuation(sinkExec);
+        } catch (IllegalStateException e) {
+            failWithoutStarting(request, listener, e);
+            return;
+        }
         final PhysicalPlan planWithSplits;
         try {
             planWithSplits = PlannerUtils.localPlan(
@@ -2201,6 +2231,12 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 sessionId,
                 e
             );
+            failWithoutStarting(request, listener, e);
+            return;
+        }
+        try {
+            ComputeService.requireListingContinuationAfterLocalPlan(sinkExec, planWithSplits);
+        } catch (IllegalStateException e) {
             failWithoutStarting(request, listener, e);
             return;
         }

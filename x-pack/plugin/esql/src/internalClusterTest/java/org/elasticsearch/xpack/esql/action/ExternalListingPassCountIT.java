@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.elasticsearch.Build;
 import org.elasticsearch.cluster.metadata.DatasetFieldMapping;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
@@ -444,6 +445,35 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
         // this counter demonstrably moves. Without it, a zero proves only that nothing was ever counted.
         assertThat("the fan-out asks for the prefix's children", largeChildListings, greaterThan(0L));
         assertThat("and a repeat asks for none", largeWarmChildListings, equalTo(0L));
+    }
+
+    /**
+     * A coordinator-only paged STATS issues one LIST page per listing page and does not relist.
+     */
+    public void testPagedStatsListsOncePerPage() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        Path dir = createTempDir();
+        int files = 6;
+        for (int f = 0; f < files; f++) {
+            Files.writeString(dir.resolve(String.format(Locale.ROOT, "part-%04d.csv", f)), "id,v\n" + f + ",x\n");
+        }
+        String glob = CountingStorageProvider.location(dir) + "/*.csv";
+        String dataset = registerDataset("paged_stats_list", glob, Map.of("format", "csv", "schema_resolution", "first_file_wins"));
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        QueryPragmas paged = new QueryPragmas(
+            Settings.builder()
+                .put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), true)
+                .put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only")
+                .build()
+        );
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | STATS c = COUNT(*)", paged)) {
+            assertThat(getValuesList(response).get(0).get(0), equalTo((long) files));
+        }
+        assertThat("one LIST per page, no relist", CountingStorageProvider.listingPages(), equalTo(3L));
     }
 
     /**

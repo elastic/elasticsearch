@@ -4,6 +4,7 @@
  * 2.0; you may not use this file except in compliance with the Elastic License
  * 2.0.
  */
+
 package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.action.ActionResponse;
@@ -11,8 +12,11 @@ import org.elasticsearch.action.ActionType;
 import org.elasticsearch.xpack.core.esql.EsqlStreamActionNames;
 
 /**
- * Reads the stored result of an ES|QL stream, the counterpart of {@code EsqlAsyncGetResultAction}. For now nothing is stored, so every id
- * is not found.
+ * Reads the stored result of an ES|QL stream, the counterpart of {@code EsqlAsyncGetResultAction}.
+ * <p>
+ * Like {@link EsqlStreamQueryAction}, it responds with {@link ActionResponse.Empty}: the pages go to the
+ * {@link org.elasticsearch.compute.operator.PageStreamPublisher} of the request's result stream listener, and the action completes
+ * when everything is published, not when the client has read it.
  */
 public class EsqlStreamGetResultAction extends ActionType<ActionResponse.Empty> {
 

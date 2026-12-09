@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.generator.command;
 
 import org.elasticsearch.xpack.esql.CsvTestsDataLoader;
+import org.elasticsearch.xpack.esql.LoadAllFromLoad;
 import org.elasticsearch.xpack.esql.generator.Column;
 import org.elasticsearch.xpack.esql.generator.EsqlQueryGenerator;
 import org.elasticsearch.xpack.esql.generator.GenerationContext;
@@ -118,6 +119,15 @@ public interface CommandGenerator {
         List<Column> columns,
         List<List<Object>> output
     );
+
+    /**
+     * The columns without the {@code _unmapped_fields} column that {@code unmapped_fields="load_all"} adds.
+     * That column always stays last, after the columns a command adds, so a validator that expects "previous columns, then the
+     * columns this command adds" has to compare both sides without it. Without that column the list is returned as is.
+     */
+    static List<Column> withoutUnmappedFieldsColumn(List<Column> columns) {
+        return columns.stream().filter(c -> LoadAllFromLoad.UNMAPPED_FIELDS_COLUMN.equals(c.name()) == false).toList();
+    }
 
     static ValidationResult expectSameRowCount(
         List<CommandDescription> previousCommands,

@@ -37,7 +37,7 @@ import org.elasticsearch.xpack.stateless.StatelessThreadPools;
 import org.elasticsearch.xpack.stateless.TestUtils;
 import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReader;
 import org.elasticsearch.xpack.stateless.cache.reader.SequentialRangeMissingHandler;
-import org.elasticsearch.xpack.stateless.commits.BlobFile;
+import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.BlobLocation;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitCleaner;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
@@ -146,7 +146,7 @@ public class StatelessBlobCacheServiceIT extends AbstractStatelessPluginIntegTes
             // let's have an empty cache
             cacheService.forceEvict(key -> true);
             FileCacheKey cacheKey = new FileCacheKey(indexShard.shardId(), maxBlobLocation.primaryTerm(), maxBlobLocation.blobName());
-            CacheBlobReader blobReader = searchDirectory.getCacheBlobReaderForWarming(maxBlobLocation.blobFile());
+            CacheBlobReader blobReader = searchDirectory.getCacheBlobReaderForWarming(maxBlobLocation.blob());
             // aligning the writer offset to be a factor of page size when writing to the cache
             int writerOffset = randomFrom(PAGE_SIZE, 2 * PAGE_SIZE, 3 * PAGE_SIZE);
             logger.info("-> writer offset: {}, blob file: {}", writerOffset, maxBlobLocation);
@@ -201,6 +201,7 @@ public class StatelessBlobCacheServiceIT extends AbstractStatelessPluginIntegTes
                 },
                 threadPool.executor(PREWARM_THREAD_POOL),
                 randomRegionTimestampMillis(),
+                false,
                 future
             );
             future.get(10, TimeUnit.SECONDS);
@@ -271,6 +272,7 @@ public class StatelessBlobCacheServiceIT extends AbstractStatelessPluginIntegTes
             ),
             threadPool.executor(PREWARM_THREAD_POOL),
             randomRegionTimestampMillis(),
+            false,
             future
         );
         future.get(10, TimeUnit.SECONDS);
@@ -329,14 +331,24 @@ public class StatelessBlobCacheServiceIT extends AbstractStatelessPluginIntegTes
                 searchRecoveryTimeoutCalculationService
             ) {
                 @Override
-                protected void warmCache(
+                protected void warmCacheForShardOpen(
                     Type type,
                     IndexShard indexShard,
                     StatelessCompoundCommit commit,
                     BlobStoreCacheDirectory directory,
-                    WarmingRatioProvider warmingRatioProvider,
-                    @Nullable Map<BlobFile, WarmTarget> endTargetsToWarm,
                     boolean preWarmForIdLookup,
+                    ActionListener<Void> listener
+                ) {
+                    listener.onResponse(null);
+                }
+
+                @Override
+                protected void warmSearchCacheOffline(
+                    IndexShard indexShard,
+                    StatelessCompoundCommit commit,
+                    BlobStoreCacheDirectory directory,
+                    WarmingRatioProvider warmingRatioProvider,
+                    @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
                     ActionListener<Void> listener
                 ) {
                     listener.onResponse(null);

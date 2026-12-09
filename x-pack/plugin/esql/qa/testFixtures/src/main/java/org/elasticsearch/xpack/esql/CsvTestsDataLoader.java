@@ -39,6 +39,7 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.view.RestPutViewAction;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
@@ -57,6 +58,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -198,12 +200,17 @@ public class CsvTestsDataLoader {
         new TestDataset("unmapped_object_data", "mapping-unmapped_object_data.json", "unmapped_object_data.csv"),
         new TestDataset("nested_paths_mapped", "mapping-nested_paths_mapped.json", "nested_paths_mapped.csv"),
         new TestDataset("nested_paths_unmapped", "mapping-nested_paths_unmapped.json", "nested_paths_unmapped.csv"),
+        new TestDataset("nested_orders", "mapping-nested_orders.json", "nested_orders.csv"),
         new TestDataset("mv_expand_mapped", "mapping-mv_expand_mapped.json", "mv_expand_mapped.csv"),
         new TestDataset("mv_expand_unmapped", "mapping-mv_expand_unmapped.json", "mv_expand_unmapped.csv"),
         new TestDataset("change_point_mapped", "mapping-change_point_mapped.json", "change_point_mapped.csv"),
         new TestDataset("change_point_unmapped", "mapping-change_point_unmapped.json", "change_point_unmapped.csv"),
         new TestDataset("flattened_paths_mapped", "mapping-flattened_paths_mapped.json", "flattened_paths_mapped.csv"),
         new TestDataset("flattened_paths_unmapped", "mapping-flattened_paths_unmapped.json", "flattened_paths_unmapped.csv"),
+        new TestDataset("flattened_paths_keyword", "mapping-flattened_paths_keyword.json", "flattened_paths_keyword.csv"),
+        new TestDataset("flattened_paths_lookup", "mapping-flattened_paths_lookup.json", "flattened_paths_lookup.csv").withSetting(
+            "lookup-settings.json"
+        ),
         new TestDataset("unmapped_compound_outputs", "mapping-unmapped_compound_outputs.json", "unmapped_compound_outputs.csv"),
         new TestDataset("unmapped_compound_inputs", "mapping-unmapped_compound_inputs.json", "unmapped_compound_inputs.csv"),
         // Four indices that give the same conceptual "unmapped" field a different shape each, for LOAD_ALL multi-index expansion:
@@ -321,11 +328,25 @@ public class CsvTestsDataLoader {
         new TestDataset("date_nanos"),
         new TestDataset("date_nanos_union_types"),
         new TestDataset("k8s", "k8s-mappings.json", "k8s.csv").withSetting("k8s-settings.json"),
+        new TestDataset(
+            "metric_floating_point_dims",
+            "metric-floating-point-dims-mappings.json",
+            "metric-floating-point-dims.csv",
+            "k8s-settings.json"
+        ),
         // The flavor of k8s dataset ingested via Prometheus Remote Write.
         new TestDataset("prometheus-k8s", "prometheus-k8s-mappings.json", "prometheus-k8s.csv", "prometheus-k8s-settings.json")
             .withRequiredCapabilities(EsqlCapabilities.Cap.FIX_TS_BLOCK_LOADER_PASSTHROUGH_ALIASING),
         new TestDataset("k8s_unmapped", "k8s-mappings.json", "k8s.csv").withSetting("k8s-settings.json")
             .withTypeMapping(removeFields("region", "event", "network.bytes_in", "network.cost", "network.eth0.tx"))
+            .withDynamic("false"),
+        // The same unmapped fields as k8s_unmapped, but in an index that stores its _source (the fields are read from it directly,
+        // not rebuilt from _ignored_source) and in a downsampled-shaped one.
+        new TestDataset("k8s_unmapped_stored_source", "k8s-mappings.json", "k8s.csv").withSetting("k8s-stored-source-settings.json")
+            .withTypeMapping(removeFields("region", "event", "network.bytes_in", "network.cost", "network.eth0.tx"))
+            .withDynamic("false"),
+        new TestDataset("k8s_downsampled_unmapped", "k8s-downsampled-mappings.json", "k8s-downsampled.csv", "k8s-downsampled-settings.json")
+            .withTypeMapping(removeFields("event", "network.bytes_in", "network.cost"))
             .withDynamic("false"),
         new TestDataset("k8s_nonexistent", "k8s-mappings.json", "k8s_nonexistent.csv").withSetting("k8s-settings.json")
             .withTypeMapping(removeFields("region", "event", "network.bytes_in", "network.cost", "network.eth0.tx"))
@@ -359,19 +380,19 @@ public class CsvTestsDataLoader {
             "otel-exemplar-source-metrics-mappings.json",
             "exemplar-source-metrics.csv",
             "otel-metrics-settings.json"
-        ).asDataStream().withRequiredCapabilities(EsqlCapabilities.Cap.EXEMPLARS_SETTING_DEVELOPMENT_V8),
+        ).asDataStream().withRequiredCapabilities(EsqlCapabilities.Cap.EXEMPLARS_SETTING_RELEASE),
         new TestDataset("exemplars-cpu", "otel-exemplars-mappings.json", "exemplars.csv", "otel-metrics-settings.json").asDataStream()
-            .withRequiredCapabilities(EsqlCapabilities.Cap.EXEMPLARS_SETTING_DEVELOPMENT_V8),
+            .withRequiredCapabilities(EsqlCapabilities.Cap.EXEMPLARS_SETTING_RELEASE),
         new TestDataset(
             "metrics-noexemplars",
             "otel-exemplar-source-metrics-mappings.json",
             "exemplar-source-metrics.csv",
             "otel-metrics-settings.json"
-        ).asDataStream().withRequiredCapabilities(EsqlCapabilities.Cap.EXEMPLARS_SETTING_DEVELOPMENT_V8),
+        ).asDataStream().withRequiredCapabilities(EsqlCapabilities.Cap.EXEMPLARS_SETTING_RELEASE),
         // Metrics with different fields than metrics-cpu and without an exemplar data stream (no exemplars-k8s data stream)
         new TestDataset("metrics-k8s", "k8s-mappings.json", "k8s.csv").asDataStream()
             .withSetting("k8s-settings.json")
-            .withRequiredCapabilities(EsqlCapabilities.Cap.EXEMPLARS_SETTING_DEVELOPMENT_V8),
+            .withRequiredCapabilities(EsqlCapabilities.Cap.EXEMPLARS_SETTING_RELEASE),
         new TestDataset(
             "promql-long-dimension",
             "promql-long-dimension-mappings.json",
@@ -441,6 +462,7 @@ public class CsvTestsDataLoader {
         new TestDataset("dense_vector_bfloat16").withRequiredCapabilities(EsqlCapabilities.Cap.GENERIC_VECTOR_FORMAT),
         new TestDataset("dense_vector_arithmetic"),
         new TestDataset("knn_hex_vectors"),
+        new TestDataset("knn_hex_flattened"),
         new TestDataset("web_logs"),
         new TestDataset("employees_no_mv", "mapping-default.json", "employees_no_mv.csv").noSubfields(),
         new TestDataset("mv_sample", "mapping-mv_sample.json", "mv_sample.csv"),
@@ -462,6 +484,20 @@ public class CsvTestsDataLoader {
             .withRequiredCapabilities(EsqlCapabilities.Cap.EXPONENTIAL_HISTOGRAM_TECH_PREVIEW),
         new TestDataset("tdigest_standard_index").withRequiredCapabilities(EsqlCapabilities.Cap.TDIGEST_TECH_PREVIEW),
         new TestDataset("histogram_standard_index").withRequiredCapabilities(EsqlCapabilities.Cap.HISTOGRAM_RELEASE_VERSION),
+        new TestDataset("eql_test").withRequiredCapabilities(EsqlCapabilities.Cap.EQL_COMMAND),
+        // EQL engine golden corpora, ported for differential validation of the EQL source command's typed pipeline.
+        new TestDataset("endgame-140", "mapping-endgame-140.json", "endgame-140.csv", "endgame-140-settings.json").withRequiredCapabilities(
+            EsqlCapabilities.Cap.EQL_COMMAND
+        ),
+        new TestDataset("sample1", "mapping-sample1.json", "sample1.csv", "sample-settings.json").withRequiredCapabilities(
+            EsqlCapabilities.Cap.EQL_COMMAND
+        ),
+        new TestDataset("sample2", "mapping-sample2.json", "sample2.csv", "sample-settings.json").withRequiredCapabilities(
+            EsqlCapabilities.Cap.EQL_COMMAND
+        ),
+        new TestDataset("sample3", "mapping-sample3.json", "sample3.csv", "sample-settings.json").withRequiredCapabilities(
+            EsqlCapabilities.Cap.EQL_COMMAND
+        ),
         new TestDataset(
             "tdigest_timeseries_index",
             "tdigest_timeseries_index-mappings.json",
@@ -475,6 +511,7 @@ public class CsvTestsDataLoader {
             "settings-histogram_time_series_index.json"
         ).withRequiredCapabilities(EsqlCapabilities.Cap.HISTOGRAM_RELEASE_VERSION),
         new TestDataset("many_numbers").withSetting("many_numbers-settings.json"),
+        new TestDataset("many_series").withSetting("many_series-settings.json").withGeneratedData(ManySeriesData::generate),
         new TestDataset("mmr_text_vector_keyword"),
         new TestDataset("json_logs"),
         new TestDataset("network_direction_networks"),
@@ -551,12 +588,16 @@ public class CsvTestsDataLoader {
         new ViewConfig("employees_rehired"),
         new ViewConfig("employees_not_rehired"),
         new ViewConfig("employees_all"),
+        new ViewConfig("fillnull_employees", List.of(EsqlCapabilities.Cap.FILLNULL)),
         new ViewConfig("employees_extra"),
         new ViewConfig("employees_via_alias"),
         new ViewConfig("partial_mapping_view"),
         new ViewConfig("partial_mapping_view_message_wildcard"),
         new ViewConfig("partial_mapping_mv_view"),
         new ViewConfig("view_with_subquery"),
+        new ViewConfig("view_fork_sample_data"),
+        new ViewConfig("view_fork_employees"),
+        new ViewConfig("view_in_subquery_with_fork", List.of(WHERE_IN_SUBQUERY_WITH_VIEW)),
         new ViewConfig("view_row_constants", List.of(EsqlCapabilities.Cap.SUBQUERY_WITH_ROW)),
         new ViewConfig("view_row_eval", List.of(EsqlCapabilities.Cap.SUBQUERY_WITH_ROW)),
         new ViewConfig("view_row_employees_subquery", List.of(EsqlCapabilities.Cap.SUBQUERY_WITH_ROW)),
@@ -565,6 +606,11 @@ public class CsvTestsDataLoader {
         new ViewConfig("view_k8s_downsampled_low_tx_count", List.of(EsqlCapabilities.Cap.SUBQUERY_WITH_TS)),
         new ViewConfig("view_k8s_early_window", List.of(EsqlCapabilities.Cap.SUBQUERY_WITH_TS)),
         new ViewConfig("view_k8s_downsampled_first_bucket", List.of(EsqlCapabilities.Cap.SUBQUERY_WITH_TS)),
+        new ViewConfig("view_k8s_promql_absent_label", List.of(EsqlCapabilities.Cap.PROMQL_ABSENT_LABEL_MATCHING)),
+        new ViewConfig(
+            "view_k8s_bare_rate_by_tbucket",
+            List.of(EsqlCapabilities.Cap.SUBQUERY_WITH_TS, EsqlCapabilities.Cap.METRICS_GROUP_BY_ALL_WITH_TS_DIMENSIONS)
+        ),
         new ViewConfig("view_k8s_mixed_subqueries", List.of(EsqlCapabilities.Cap.SUBQUERY_WITH_TS, EsqlCapabilities.Cap.SUBQUERY_WITH_ROW)),
         new ViewConfig("employees_in_subquery", List.of(WHERE_IN_SUBQUERY_WITHOUT_VIEW)),
         new ViewConfig("employees_in_eval_subquery", List.of(WHERE_IN_SUBQUERY_WITH_VIEW, EVAL_IN_SUBQUERY)),
@@ -584,6 +630,7 @@ public class CsvTestsDataLoader {
         new ViewConfig("drop_unmapped_duration_wildcard_partial_mapping_view", List.of(EsqlCapabilities.Cap.SET_IN_VIEW_DEFINITIONS)),
         new ViewConfig("view_partial_mapping_loads_event_duration", List.of(EsqlCapabilities.Cap.SET_IN_VIEW_DEFINITIONS)),
         new ViewConfig("nested_partial_mapping_view"),
+        new ViewConfig("view_flattened_paths_mapped"),
         new ViewConfig("view_partially_unmapped_sample_data"),
         new ViewConfig("view_partially_unmapped_conflicting_sample_data"),
         new ViewConfig("view_languages"),
@@ -1221,7 +1268,11 @@ public class CsvTestsDataLoader {
     }
 
     private static void load(RestClient client, TestDataset dataset, IndexCreator indexCreator) throws IOException {
-        logger.debug("Loading dataset [{}] into ES index [{}]", dataset.dataFileName, dataset.indexName);
+        logger.debug(
+            "Loading dataset [{}] into ES index [{}]",
+            dataset.dataGenerator != null ? "generated data" : dataset.dataFileName,
+            dataset.indexName
+        );
         if (dataset.dataStream()) {
             createDataStream(client, dataset);
         } else {
@@ -1229,7 +1280,7 @@ public class CsvTestsDataLoader {
         }
 
         // Some examples only test that the query and mappings are valid, and don't need example data. Use .noData() for those
-        if (dataset.dataFileName != null) {
+        if (dataset.hasData()) {
             loadCsvData(client, dataset.indexName, dataset.streamData(), dataset.allowSubFields, dataset.dataStream());
         }
     }
@@ -1617,7 +1668,8 @@ public class CsvTestsDataLoader {
         @Nullable Map<String, String> dynamicTypeMapping,
         @Nullable String dynamic,
         List<String> inferenceEndpoints,
-        List<EsqlCapabilities.Cap> requiredCapabilities
+        List<EsqlCapabilities.Cap> requiredCapabilities,
+        @Nullable Supplier<String> dataGenerator
     ) {
 
         public TestDataset(String indexName) {
@@ -1632,16 +1684,17 @@ public class CsvTestsDataLoader {
                 null,
                 null,
                 List.of(),
-                List.of()
+                List.of(),
+                null
             );
         }
 
         public TestDataset(String indexName, String mappingFileName, String dataFileName) {
-            this(indexName, mappingFileName, dataFileName, null, true, false, null, null, null, List.of(), List.of());
+            this(indexName, mappingFileName, dataFileName, null, true, false, null, null, null, List.of(), List.of(), null);
         }
 
         public TestDataset(String indexName, String mappingFileName, String dataFileName, String settingFileName) {
-            this(indexName, mappingFileName, dataFileName, settingFileName, true, false, null, null, null, List.of(), List.of());
+            this(indexName, mappingFileName, dataFileName, settingFileName, true, false, null, null, null, List.of(), List.of(), null);
         }
 
         public TestDataset withIndex(String indexName) {
@@ -1656,7 +1709,8 @@ public class CsvTestsDataLoader {
                 dynamicTypeMapping,
                 dynamic,
                 inferenceEndpoints,
-                requiredCapabilities
+                requiredCapabilities,
+                dataGenerator
             );
         }
 
@@ -1672,7 +1726,8 @@ public class CsvTestsDataLoader {
                 dynamicTypeMapping,
                 dynamic,
                 inferenceEndpoints,
-                requiredCapabilities
+                requiredCapabilities,
+                null
             );
         }
 
@@ -1688,7 +1743,29 @@ public class CsvTestsDataLoader {
                 dynamicTypeMapping,
                 dynamic,
                 inferenceEndpoints,
-                requiredCapabilities
+                requiredCapabilities,
+                null
+            );
+        }
+
+        /**
+         * Generates the data instead of reading it from a CSV file. Use this for large data sets that follow simple rules, which
+         * would be unreviewable as a CSV file. The generator returns the CSV content, in the same format as the CSV files.
+         */
+        public TestDataset withGeneratedData(Supplier<String> dataGenerator) {
+            return new TestDataset(
+                indexName,
+                mappingFileName,
+                null,
+                settingFileName,
+                allowSubFields,
+                dataStream,
+                typeMapping,
+                dynamicTypeMapping,
+                dynamic,
+                inferenceEndpoints,
+                requiredCapabilities,
+                dataGenerator
             );
         }
 
@@ -1704,7 +1781,8 @@ public class CsvTestsDataLoader {
                 dynamicTypeMapping,
                 dynamic,
                 inferenceEndpoints,
-                requiredCapabilities
+                requiredCapabilities,
+                dataGenerator
             );
         }
 
@@ -1720,7 +1798,8 @@ public class CsvTestsDataLoader {
                 dynamicTypeMapping,
                 dynamic,
                 inferenceEndpoints,
-                requiredCapabilities
+                requiredCapabilities,
+                dataGenerator
             );
         }
 
@@ -1744,7 +1823,8 @@ public class CsvTestsDataLoader {
                 dynamicTypeMapping,
                 dynamic,
                 inferenceEndpoints,
-                requiredCapabilities
+                requiredCapabilities,
+                dataGenerator
             );
         }
 
@@ -1778,7 +1858,8 @@ public class CsvTestsDataLoader {
                 dynamicTypeMapping,
                 dynamic,
                 inferenceEndpoints,
-                requiredCapabilities
+                requiredCapabilities,
+                dataGenerator
             );
         }
 
@@ -1817,7 +1898,8 @@ public class CsvTestsDataLoader {
                 dynamicTypeMapping,
                 dynamic,
                 inferenceEndpoints,
-                requiredCapabilities
+                requiredCapabilities,
+                dataGenerator
             );
         }
 
@@ -1833,7 +1915,8 @@ public class CsvTestsDataLoader {
                 dynamicTypeMapping,
                 dynamic,
                 List.of(inferenceEndpoints),
-                requiredCapabilities
+                requiredCapabilities,
+                dataGenerator
             );
         }
 
@@ -1849,7 +1932,8 @@ public class CsvTestsDataLoader {
                 dynamicTypeMapping,
                 dynamic,
                 inferenceEndpoints,
-                List.of(requiredCapabilities)
+                List.of(requiredCapabilities),
+                dataGenerator
             );
         }
 
@@ -1868,7 +1952,8 @@ public class CsvTestsDataLoader {
                 dynamicTypeMapping,
                 dynamic,
                 inferenceEndpoints,
-                requiredCapabilities
+                requiredCapabilities,
+                dataGenerator
             );
         }
 
@@ -1888,7 +1973,17 @@ public class CsvTestsDataLoader {
             return getResourceStream("/index/mappings/" + mappingFileName);
         }
 
+        /**
+         * Whether this dataset has data to load, either from a CSV file or generated.
+         */
+        public boolean hasData() {
+            return dataFileName != null || dataGenerator != null;
+        }
+
         public InputStream streamData() {
+            if (dataGenerator != null) {
+                return new ByteArrayInputStream(dataGenerator.get().getBytes(StandardCharsets.UTF_8));
+            }
             return getResourceStream("/data/" + dataFileName);
         }
     }

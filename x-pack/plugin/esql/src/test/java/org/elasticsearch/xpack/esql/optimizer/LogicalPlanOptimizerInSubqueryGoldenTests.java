@@ -10,7 +10,6 @@ package org.elasticsearch.xpack.esql.optimizer;
 import com.carrotsearch.randomizedtesting.annotations.Name;
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.DimensionValues;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 
@@ -136,7 +135,6 @@ public class LogicalPlanOptimizerInSubqueryGoldenTests extends GoldenTestCase {
     // into the subquery (RHS) relation as well. After the fix only the main (left) relation carries _timeseries;
     // the subquery relation keeps just its own _tsid. The SUM overflow fix is this query's floor; `pack_dims_agg` is its newer boundary.
     public void testTsWithoutAndRateWithInSubquery() {
-        assumeTrue("Requires WITHOUT grouping support", EsqlCapabilities.Cap.ESQL_WITHOUT_GROUPING.isEnabled());
         builder("""
             TS k8s
             | WHERE cluster IN (TS k8s
@@ -147,7 +145,6 @@ public class LogicalPlanOptimizerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testTsWithoutAndRateWithNotInSubquery() {
-        assumeTrue("Requires WITHOUT grouping support", EsqlCapabilities.Cap.ESQL_WITHOUT_GROUPING.isEnabled());
         builder("""
             TS k8s
             | WHERE cluster NOT IN (TS k8s
@@ -324,6 +321,23 @@ public class LogicalPlanOptimizerInSubqueryGoldenTests extends GoldenTestCase {
             | WHERE emp_no IN (FROM employees | SORT emp_no | LIMIT 3 | KEEP emp_no)
             | EVAL language_code = languages
             | LOOKUP JOIN languages_lookup ON language_code
+            """, STAGES);
+    }
+
+    /**
+     * The {@code LOOKUP JOIN _coordinator:} stays in the subquery and the full-text filter stays on the main query, above the IN.
+     */
+    public void testFullTextFilterAboveInSubqueryWithCoordinatorLookupJoin() {
+        runGoldenTest("""
+            FROM books
+            | WHERE book_no IN (
+                FROM books
+                | EVAL language_code = year % 4
+                | LOOKUP JOIN _coordinator:languages_lookup ON language_code
+                | WHERE language_name == "English"
+                | KEEP book_no
+              )
+            | WHERE MATCH(author, "Faulkner")
             """, STAGES);
     }
 
@@ -1036,7 +1050,6 @@ public class LogicalPlanOptimizerInSubqueryGoldenTests extends GoldenTestCase {
     // -- EVAL IN subquery: name-collision --
 
     public void testInSubqueryInEvalNameCollisionInterveningAlias() {
-        assumeTrue("Requires IN subquery in EVAL support", EsqlCapabilities.Cap.EVAL_IN_SUBQUERY.isEnabled());
         runGoldenTest("""
             FROM employees
             | EVAL a = emp_no + 10000, z = a * 2, a = salary IN (FROM employees | KEEP salary)
@@ -1044,7 +1057,6 @@ public class LogicalPlanOptimizerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testInSubqueryInEvalNameCollisionNoInterveningField() {
-        assumeTrue("Requires IN subquery in EVAL support", EsqlCapabilities.Cap.EVAL_IN_SUBQUERY.isEnabled());
         runGoldenTest("""
             FROM employees
             | EVAL a = emp_no + 10000, a = salary IN (FROM employees | KEEP salary)
@@ -1052,7 +1064,6 @@ public class LogicalPlanOptimizerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testInSubqueryInEvalNameCollisionBothInSubquery() {
-        assumeTrue("Requires IN subquery in EVAL support", EsqlCapabilities.Cap.EVAL_IN_SUBQUERY.isEnabled());
         runGoldenTest("""
             FROM employees
             | EVAL a = emp_no IN (FROM employees | KEEP emp_no), a = salary IN (FROM employees | KEEP salary)
@@ -1552,5 +1563,346 @@ public class LogicalPlanOptimizerInSubqueryGoldenTests extends GoldenTestCase {
                 (WHERE "Georgi" IN (ROW x = "Georgi") OR false)
             | EVAL y = does_not_exist_field
             """, STAGES);
+    }
+
+    // -- FORK inside an IN subquery, with a FORK in the host query before or after it: separate FORK scopes --
+
+    public void testForkInsideInSubqueryInWhere() {
+        runGoldenTest("""
+            FROM employees
+            | WHERE emp_no IN (FROM employees
+                               | FORK (WHERE salary > 70000) (WHERE salary <= 70000)
+                               | KEEP emp_no)
+            """, STAGES);
+    }
+
+    public void testForkBeforeInSubqueryWithForkInWhere() {
+        runGoldenTest("""
+            FROM employees
+            | FORK (WHERE emp_no > 10000) (WHERE emp_no <= 10000)
+            | WHERE emp_no IN (FROM employees
+                               | FORK (WHERE salary > 70000) (WHERE salary <= 70000)
+                               | KEEP emp_no)
+            """, STAGES);
+    }
+
+    public void testForkAfterInSubqueryWithForkInWhere() {
+        runGoldenTest("""
+            FROM employees
+            | WHERE emp_no IN (FROM employees | FORK (WHERE salary > 70000) (WHERE salary <= 70000) | KEEP emp_no)
+            | FORK (WHERE emp_no > 0) (WHERE emp_no <= 0)
+            """, STAGES);
+    }
+
+    public void testForkBranchWithInSubqueryWithForkInWhere() {
+        runGoldenTest("""
+            FROM employees
+            | FORK (WHERE emp_no IN (FROM employees
+                                     | FORK (WHERE salary > 70000) (WHERE salary <= 70000)
+                                     | KEEP emp_no)) (WHERE true)
+            """, STAGES);
+    }
+
+    public void testForkInsideInSubqueryNotInWhere() {
+        runGoldenTest("""
+            FROM employees
+            | WHERE emp_no NOT IN (FROM employees | FORK (WHERE salary > 70000) (WHERE salary <= 70000) | KEEP emp_no)
+            """, STAGES);
+    }
+
+    public void testForkBeforeInSubqueryWithForkNotInWhere() {
+        runGoldenTest("""
+            FROM employees
+            | FORK (WHERE emp_no > 10000) (WHERE emp_no <= 10000)
+            | WHERE emp_no NOT IN (FROM employees | FORK (WHERE salary > 70000) (WHERE salary <= 70000) | KEEP emp_no)
+            """, STAGES);
+    }
+
+    public void testForkAfterInSubqueryWithForkNotInWhere() {
+        runGoldenTest("""
+            FROM employees
+            | WHERE emp_no NOT IN (FROM employees | FORK (WHERE salary > 70000) (WHERE salary <= 70000) | KEEP emp_no)
+            | FORK (WHERE emp_no > 0) (WHERE emp_no <= 0)
+            """, STAGES);
+    }
+
+    public void testForkBranchWithInSubqueryWithForkNotInWhere() {
+        runGoldenTest("""
+            FROM employees
+            | FORK (WHERE emp_no NOT IN (FROM employees
+                                         | FORK (WHERE salary > 70000) (WHERE salary <= 70000)
+                                         | KEEP emp_no))
+                   (WHERE true)
+            """, STAGES);
+    }
+
+    public void testForkInsideInSubqueryInEval() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL m = emp_no IN (
+                FROM employees | FORK (WHERE salary > 70000) (WHERE salary <= 70000) | KEEP emp_no
+            )
+            """, STAGES);
+    }
+
+    public void testForkBeforeInSubqueryWithForkInEval() {
+        runGoldenTest("""
+            FROM employees
+            | FORK (WHERE emp_no > 10000) (WHERE emp_no <= 10000)
+            | EVAL m = emp_no IN (
+                FROM employees | FORK (WHERE salary > 70000) (WHERE salary <= 70000) | KEEP emp_no
+            )
+            """, STAGES);
+    }
+
+    public void testForkAfterInSubqueryWithForkInEval() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL m = emp_no IN (
+                FROM employees | FORK (WHERE salary > 70000) (WHERE salary <= 70000) | KEEP emp_no
+            )
+            | FORK (WHERE emp_no > 0) (WHERE emp_no <= 0)
+            """, STAGES);
+    }
+
+    public void testForkBranchWithInSubqueryWithForkInEval() {
+        runGoldenTest("""
+            FROM employees
+            | FORK (EVAL m = emp_no IN (FROM employees
+                                        | FORK (WHERE salary > 70000) (WHERE salary <= 70000)
+                                        | KEEP emp_no))
+                   (WHERE true)
+            """, STAGES);
+    }
+
+    public void testForkInsideInSubqueryInStatsWhere() {
+        runGoldenTest("""
+            FROM employees
+            | STATS c = COUNT(*) WHERE emp_no IN (
+                FROM employees | FORK (WHERE salary > 70000) (WHERE salary <= 70000) | KEEP emp_no
+            )
+            """, STAGES);
+    }
+
+    public void testForkBeforeInSubqueryWithForkInStatsWhere() {
+        runGoldenTest("""
+            FROM employees
+            | FORK (WHERE emp_no > 10000) (WHERE emp_no <= 10000)
+            | STATS c = COUNT(*) WHERE emp_no IN (
+                FROM employees | FORK (WHERE salary > 70000) (WHERE salary <= 70000) | KEEP emp_no
+            )
+            """, STAGES);
+    }
+
+    public void testForkAfterInSubqueryWithForkInStatsWhere() {
+        runGoldenTest("""
+            FROM employees
+            | STATS c = COUNT(*) WHERE emp_no IN (
+                FROM employees | FORK (WHERE salary > 70000) (WHERE salary <= 70000) | KEEP emp_no
+            )
+            | FORK (WHERE c > 0) (WHERE c <= 0)
+            """, STAGES);
+    }
+
+    public void testForkBranchWithInSubqueryWithForkInStatsWhere() {
+        runGoldenTest("""
+            FROM employees
+            | FORK (STATS c = COUNT(*) WHERE emp_no IN (FROM employees
+                                                        | FORK (WHERE salary > 70000) (WHERE salary <= 70000)
+                                                        | KEEP emp_no))
+                   (WHERE true)
+            """, STAGES);
+    }
+
+    public void testForkInsideInSubqueryInInlineStatsWhere() {
+        runGoldenTest("""
+            FROM employees
+            | INLINE STATS c = COUNT(*) WHERE emp_no IN (
+                FROM employees | FORK (WHERE salary > 70000) (WHERE salary <= 70000) | KEEP emp_no
+            )
+            """, STAGES);
+    }
+
+    public void testForkBeforeInSubqueryWithForkInInlineStatsWhere() {
+        runGoldenTest("""
+            FROM employees
+            | FORK (WHERE emp_no > 10000) (WHERE emp_no <= 10000)
+            | INLINE STATS c = COUNT(*) WHERE emp_no IN (
+                FROM employees | FORK (WHERE salary > 70000) (WHERE salary <= 70000) | KEEP emp_no
+            )
+            """, STAGES);
+    }
+
+    public void testForkAfterInSubqueryWithForkInInlineStatsWhere() {
+        runGoldenTest("""
+            FROM employees
+            | INLINE STATS c = COUNT(*) WHERE emp_no IN (
+                FROM employees | FORK (WHERE salary > 70000) (WHERE salary <= 70000) | KEEP emp_no
+            )
+            | FORK (WHERE emp_no > 0) (WHERE emp_no <= 0)
+            """, STAGES);
+    }
+
+    public void testForkBranchWithInSubqueryWithForkInInlineStatsWhere() {
+        runGoldenTest("""
+            FROM employees
+            | FORK (INLINE STATS c = COUNT(*) WHERE emp_no IN (FROM employees
+                                                               | FORK (WHERE salary > 70000) (WHERE salary <= 70000)
+                                                               | KEEP emp_no))
+                   (WHERE true)
+            """, STAGES);
+    }
+
+    public void testForkInsideInSubqueryInMultiColumnWhere() {
+        runGoldenTest("""
+            FROM employees
+            | WHERE (emp_no, salary) IN (
+                FROM employees | FORK (WHERE salary > 70000) (WHERE salary <= 70000) | KEEP emp_no, salary
+            )
+            """, STAGES);
+    }
+
+    public void testForkBeforeInSubqueryWithForkInMultiColumnWhere() {
+        runGoldenTest("""
+            FROM employees
+            | FORK (WHERE emp_no > 10000) (WHERE emp_no <= 10000)
+            | WHERE (emp_no, salary) IN (
+                FROM employees | FORK (WHERE salary > 70000) (WHERE salary <= 70000) | KEEP emp_no, salary
+            )
+            """, STAGES);
+    }
+
+    public void testForkAfterInSubqueryWithForkInMultiColumnWhere() {
+        runGoldenTest("""
+            FROM employees
+            | WHERE (emp_no, salary) IN (
+                FROM employees | FORK (WHERE salary > 70000) (WHERE salary <= 70000) | KEEP emp_no, salary
+            )
+            | FORK (WHERE emp_no > 0) (WHERE emp_no <= 0)
+            """, STAGES);
+    }
+
+    public void testForkBranchWithInSubqueryWithForkInMultiColumnWhere() {
+        runGoldenTest("""
+            FROM employees
+            | FORK (WHERE (emp_no, salary) IN (FROM employees
+                                               | FORK (WHERE salary > 70000) (WHERE salary <= 70000)
+                                               | KEEP emp_no, salary))
+                   (WHERE true)
+            """, STAGES);
+    }
+
+    // -- views and LET named subqueries that contain a FORK, read from or around an IN subquery --
+
+    public void testForkAfterViewWithInSubqueryContainingFork() {
+        runGoldenTest(
+            "FROM in_fork_view | FORK (WHERE emp_no > 10000) (WHERE emp_no <= 10000)",
+            STAGES,
+            Map.of(
+                "in_fork_view",
+                "FROM employees | WHERE emp_no IN (FROM employees | FORK (WHERE salary > 70000) (WHERE salary <= 70000) | KEEP emp_no)"
+            )
+        );
+    }
+
+    public void testForkAfterInSubqueryOverViewWithFork() {
+        runGoldenTest("""
+            FROM employees
+            | WHERE emp_no IN (FROM fork_view | KEEP emp_no)
+            | FORK (WHERE emp_no > 10000) (WHERE emp_no <= 10000)
+            """, STAGES, Map.of("fork_view", "FROM employees | FORK (WHERE salary > 70000) (WHERE salary <= 70000)"));
+    }
+
+    public void testForkOverViewWithForkInsideInSubquery() {
+        runGoldenTest("""
+            FROM employees
+            | WHERE emp_no IN (FROM fork_view | FORK (WHERE emp_no > 10000) (WHERE emp_no <= 10000) | KEEP emp_no)
+            """, STAGES, Map.of("fork_view", "FROM employees | FORK (WHERE salary > 70000) (WHERE salary <= 70000)"));
+    }
+
+    public void testForkOverViewWithForkInsideInSubqueryInEval() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL m = emp_no IN (FROM fork_view | FORK (WHERE emp_no > 5) (WHERE emp_no <= 5) | KEEP emp_no)
+            """, STAGES, Map.of("fork_view", "FROM employees | FORK (WHERE emp_no > 10000) (WHERE emp_no <= 10000)"));
+    }
+
+    public void testForkOverViewWithForkInsideInSubqueryInStatsWhere() {
+        runGoldenTest("""
+            FROM employees
+            | STATS c = COUNT(*) WHERE emp_no IN (FROM fork_view | FORK (WHERE emp_no > 5) (WHERE emp_no <= 5) | KEEP emp_no)
+            """, STAGES, Map.of("fork_view", "FROM employees | FORK (WHERE emp_no > 10000) (WHERE emp_no <= 10000)"));
+    }
+
+    public void testForkOverViewWithForkInsideInSubqueryInInlineStatsWhere() {
+        runGoldenTest("""
+            FROM employees
+            | INLINE STATS c = COUNT(*) WHERE emp_no IN (FROM fork_view | FORK (WHERE emp_no > 5) (WHERE emp_no <= 5) | KEEP emp_no)
+            """, STAGES, Map.of("fork_view", "FROM employees | FORK (WHERE emp_no > 10000) (WHERE emp_no <= 10000)"));
+    }
+
+    public void testForkViewReadingInSubqueryWithForkOverViewFork() {
+        runGoldenTest("""
+            FROM fork_view
+            | WHERE emp_no IN (FROM fork_view | FORK (WHERE emp_no > 5) (WHERE emp_no <= 5) | KEEP emp_no)
+            """, STAGES, Map.of("fork_view", "FROM employees | FORK (WHERE emp_no > 10000) (WHERE emp_no <= 10000)"));
+    }
+
+    public void testForkAfterLetWithInSubqueryContainingFork() {
+        runGoldenTest("""
+            LET q = (
+                FROM employees
+                | WHERE emp_no IN (FROM employees | FORK (WHERE salary > 70000) (WHERE salary <= 70000) | KEEP emp_no)
+            );
+            FROM q
+            | FORK (WHERE emp_no > 10000) (WHERE emp_no <= 10000)
+            """, STAGES);
+    }
+
+    public void testForkAfterInSubqueryOverLetWithFork() {
+        runGoldenTest("""
+            LET q = (FROM employees | FORK (WHERE salary > 70000) (WHERE salary <= 70000));
+            FROM employees
+            | WHERE emp_no IN (FROM q | KEEP emp_no)
+            | FORK (WHERE emp_no > 10000) (WHERE emp_no <= 10000)
+            """, STAGES);
+    }
+
+    public void testForkOverLetWithForkInsideInSubquery() {
+        runGoldenTest("""
+            LET q = (FROM employees | FORK (WHERE salary > 70000) (WHERE salary <= 70000));
+            FROM employees
+            | WHERE emp_no IN (FROM q | FORK (WHERE emp_no > 10000) (WHERE emp_no <= 10000) | KEEP emp_no)
+            """, STAGES);
+    }
+
+    // a time series subquery with a FORK, in an IN subquery
+
+    public void testForkInsideTimeSeriesInSubqueryInWhere() {
+        builder("""
+            TS k8s
+            | STATS m = MAX(network.bytes_in) BY cluster
+            | WHERE cluster IN (TS k8s | STATS m = MAX(network.bytes_in) BY cluster | FORK (WHERE m > 0) (WHERE m <= 0) | KEEP cluster)
+            """).stages(STAGES).since(DimensionValues.DIMENSION_VALUES_VERSION).expectationChangesAt(PACK_DIMS_AGG).run();
+    }
+
+    public void testForkAfterTimeSeriesInSubqueryWithForkInWhere() {
+        builder("""
+            TS k8s
+            | STATS m = MAX(network.bytes_in) BY cluster
+            | WHERE cluster IN (TS k8s | STATS m = MAX(network.bytes_in) BY cluster | FORK (WHERE m > 0) (WHERE m <= 0) | KEEP cluster)
+            | FORK (WHERE m > 5) (WHERE m <= 5)
+            """).stages(STAGES).since(DimensionValues.DIMENSION_VALUES_VERSION).expectationChangesAt(PACK_DIMS_AGG).run();
+    }
+
+    public void testForkInsideTimeSeriesInSubqueryInStatsWhere() {
+        builder("""
+            TS k8s
+            | STATS m = MAX(network.bytes_in) BY cluster
+            | STATS c = COUNT(*) WHERE cluster IN (TS k8s
+                                                   | STATS m = MAX(network.bytes_in) BY cluster
+                                                   | FORK (WHERE m > 0) (WHERE m <= 0)
+                                                   | KEEP cluster)
+            """).stages(STAGES).since(DimensionValues.DIMENSION_VALUES_VERSION).expectationChangesAt(PACK_DIMS_AGG).run();
     }
 }

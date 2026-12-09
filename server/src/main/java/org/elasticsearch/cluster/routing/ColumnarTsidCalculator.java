@@ -235,7 +235,10 @@ public final class ColumnarTsidCalculator {
         ObjectTupleCursor<BytesRef> cursor = col.bytesRefCursor(false);
         int r;
         while ((r = cursor.nextDoc()) != DocIdSetIterator.NO_MORE_DOCS) {
-            addUnionRow(col, r, cursor.value(), dc, pathGroup, accumulator, valueHash);
+            // addUnionRow rejects values that cannot be dimensions, which must not fail the rows that are being routed.
+            if (accumulator.includes(r)) {
+                addUnionRow(col, r, cursor.value(), dc, pathGroup, accumulator, valueHash);
+            }
         }
     }
 

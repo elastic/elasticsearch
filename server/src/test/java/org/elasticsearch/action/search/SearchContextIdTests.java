@@ -25,6 +25,7 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.search.SearchPhaseResult;
 import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.search.internal.AliasFilter;
+import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.transport.BytesRefRecycler;
@@ -36,6 +37,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.equalTo;
@@ -105,7 +107,7 @@ public class SearchContextIdTests extends ESTestCase {
             queryResults.asList(),
             aliasFilters,
             version,
-            shardSearchFailures.values().toArray(ShardSearchFailure[]::new)
+            List.copyOf(shardSearchFailures.values())
         );
         final SearchContextId context = SearchContextId.decode(namedWriteableRegistry, id);
         assertThat(context.shards().keySet(), hasSize(3));
@@ -160,12 +162,7 @@ public class SearchContextIdTests extends ESTestCase {
 
     public void testDecodingWithUnknownTransportIdThrows() {
         TransportVersion unknownTransportVersion = TransportVersionUtils.getNextVersion(TransportVersion.current(), true);
-        BytesReference id = SearchContextId.encode(
-            Collections.emptyMap(),
-            Collections.emptyMap(),
-            unknownTransportVersion,
-            ShardSearchFailure.EMPTY_ARRAY
-        );
+        BytesReference id = SearchContextId.encode(Collections.emptyMap(), Collections.emptyMap(), unknownTransportVersion, List.of());
 
         NamedWriteableRegistry registry = new NamedWriteableRegistry(Collections.emptyList());
 
@@ -198,7 +195,7 @@ public class SearchContextIdTests extends ESTestCase {
                 Collections.emptyMap(),
                 Collections.emptyMap(),
                 TransportVersion.current(),
-                ShardSearchFailure.EMPTY_ARRAY
+                List.of()
             );
             id.writeTo(output);
             output.writeBoolean(true);
@@ -211,12 +208,7 @@ public class SearchContextIdTests extends ESTestCase {
 
     public void testDecodeIndicesWithUnknownTransportVersionThrows() {
         TransportVersion unknownTransportVersion = TransportVersionUtils.getNextVersion(TransportVersion.current(), true);
-        BytesReference id = SearchContextId.encode(
-            Collections.emptyMap(),
-            Collections.emptyMap(),
-            unknownTransportVersion,
-            ShardSearchFailure.EMPTY_ARRAY
-        );
+        BytesReference id = SearchContextId.encode(Collections.emptyMap(), Collections.emptyMap(), unknownTransportVersion, List.of());
 
         IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> SearchContextId.decodeIndices(id));
         assertThat(e.getMessage(), equalTo("unknown transport version [" + unknownTransportVersion.id() + "] reading search context id"));
@@ -278,11 +270,11 @@ public class SearchContextIdTests extends ESTestCase {
         List<SearchPhaseResult> queryResults = TransportSearchHelperTests.generateQueryResults().asList();
         TransportVersion version = TransportVersion.current();
 
-        BytesReference validId = SearchContextId.encode(queryResults, randomAliasFilters(), version, ShardSearchFailure.EMPTY_ARRAY);
+        BytesReference validId = SearchContextId.encode(queryResults, randomAliasFilters(), version, List.of());
         SearchContextId.decode(registry, validId);
 
         // the shards section ends right before the alias filter map, whose size marker is a single byte when empty
-        int shardsSectionEnd = SearchContextId.encode(queryResults, Map.of(), version, ShardSearchFailure.EMPTY_ARRAY).length() - 1;
+        int shardsSectionEnd = SearchContextId.encode(queryResults, Map.of(), version, List.of()).length() - 1;
 
         byte[] validBytes = BytesReference.toBytes(validId);
         // truncate bytes at random position, so due to randomization we will fail at every position over time
@@ -305,7 +297,7 @@ public class SearchContextIdTests extends ESTestCase {
             TransportSearchHelperTests.generateQueryResults().asList(),
             randomAliasFilters(),
             version,
-            ShardSearchFailure.EMPTY_ARRAY
+            List.of()
         );
         SearchContextId.decode(registry, validId);
         byte[] validBytes = BytesReference.toBytes(validId);
@@ -329,5 +321,20 @@ public class SearchContextIdTests extends ESTestCase {
 
         final BytesReference data = corruptedId;
         expectThrows(IllegalArgumentException.class, () -> SearchContextId.decode(registry, data));
+    }
+
+    public void testUnavailableShardIdsReadsNullNodeEntries() {
+        ShardId open = new ShardId("logs", "_na_", 0);
+        ShardId lost = new ShardId("logs", "_na_", 1);
+        Map<ShardId, SearchContextIdForNode> opened = Map.of(
+            open,
+            new SearchContextIdForNode(null, "n1", new ShardSearchContextId("s", 1))
+        );
+        ShardSearchFailure failure = new ShardSearchFailure(
+            new NoShardAvailableActionException(lost),
+            new SearchShardTarget(null, lost, "remote")
+        );
+        BytesReference id = SearchContextId.encode(opened, Map.of(), TransportVersion.current(), List.of(failure));
+        assertThat(SearchContextId.unavailableShardIds(id), equalTo(Map.of("remote", Set.of(lost.toString()))));
     }
 }

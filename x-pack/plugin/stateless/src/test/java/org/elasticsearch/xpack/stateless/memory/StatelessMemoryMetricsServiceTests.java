@@ -25,6 +25,7 @@ import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.cluster.routing.GlobalRoutingTable;
 import org.elasticsearch.cluster.routing.IndexRoutingTable;
+import org.elasticsearch.cluster.routing.MoveReason;
 import org.elasticsearch.cluster.routing.RecoveryPriority;
 import org.elasticsearch.cluster.routing.RoutingChangesObserver;
 import org.elasticsearch.cluster.routing.RoutingNode;
@@ -57,12 +58,14 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static org.elasticsearch.cluster.routing.TestShardRouting.shardRoutingBuilder;
 import static org.elasticsearch.indices.ShardLimitValidator.SETTING_CLUSTER_MAX_SHARDS_PER_NODE;
+import static org.elasticsearch.xpack.stateless.memory.ShardHeapEstimator.ADAPTIVE_SHARD_MEMORY_OVERHEAD;
 import static org.elasticsearch.xpack.stateless.memory.ShardMappingSize.UNDEFINED_SHARD_MEMORY_OVERHEAD_BYTES;
 import static org.elasticsearch.xpack.stateless.memory.StatelessMemoryMetricsService.estimateIndexMetadataHeapBytes;
 import static org.elasticsearch.xpack.stateless.memory.StatelessMemoryMetricsServiceTestUtils.computeShardHeapEstimate;
@@ -117,6 +120,88 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
         terminate(threadPool);
     }
 
+    public void testLargestRecentIndexingOpSizeIsZeroWhenIndexingOperationMetricsDisabled() {
+        long recorded = randomLongBetween(1, 10_000_000);
+        service.updateLargestIndexingOperationSize(recorded);
+        assertThat(service.largestRecentIndexingOpSize(), equalTo(recorded));
+
+        clusterSettings.applySettings(
+            Settings.builder()
+                .put(StatelessMemoryMetricsService.INDEXING_OPERATIONS_MEMORY_REQUIREMENTS_ENABLED_SETTING.getKey(), false)
+                .build()
+        );
+        assertThat(service.largestRecentIndexingOpSize(), equalTo(0L));
+    }
+
+    public void testLargestIndexingOperationSizeKeepsLargerValueUntilExpiry() {
+        final long validityNanos = randomLongBetween(1_000L, 1_000_000L);
+        clusterSettings.applySettings(
+            Settings.builder()
+                .put(
+                    StatelessMemoryMetricsService.INDEXING_OPERATIONS_MEMORY_REQUIREMENTS_VALIDITY_SETTING.getKey(),
+                    validityNanos + "nanos"
+                )
+                .build()
+        );
+        final AtomicLong now = new AtomicLong(randomLongBetween(0L, 1_000_000_000L));
+        final StatelessMemoryMetricsService timed = new StatelessMemoryMetricsService(now::get, clusterService);
+        final long start = now.get();
+        final long larger = randomLongBetween(2L, 1_000_000L);
+        final long smaller = randomLongBetween(1L, larger - 1);
+
+        timed.updateLargestIndexingOperationSize(larger);
+        assertThat(timed.largestRecentIndexingOpSize(), equalTo(larger));
+
+        now.set(start + randomLongBetween(0L, validityNanos));
+        timed.updateLargestIndexingOperationSize(smaller);
+        assertThat(timed.largestRecentIndexingOpSize(), equalTo(larger));
+
+        // Do not read the expired sample first. A read would clear it, so a smaller update would land even if expiry were ignored.
+        now.set(start + validityNanos + 1 + randomLongBetween(0L, 1_000L));
+        timed.updateLargestIndexingOperationSize(smaller);
+        assertThat(timed.largestRecentIndexingOpSize(), equalTo(smaller));
+    }
+
+    public void testClusterChangedClearsLargestIndexingOperationSizeWhenNodeLosesMastership() {
+        final String localNodeId = randomIdentifier();
+        final String otherNodeId = randomValueOtherThan(localNodeId, ESTestCase::randomIdentifier);
+        final DiscoveryNode localNode = DiscoveryNodeUtils.create(localNodeId);
+        final DiscoveryNode otherNode = DiscoveryNodeUtils.create(otherNodeId);
+        final ClusterState masterState = ClusterState.builder(new ClusterName(randomIdentifier()))
+            .nodes(DiscoveryNodes.builder().add(localNode).add(otherNode).localNodeId(localNodeId).masterNodeId(localNodeId))
+            .build();
+        final ClusterState demotedState = ClusterState.builder(new ClusterName(randomIdentifier()))
+            .nodes(DiscoveryNodes.builder().add(localNode).add(otherNode).localNodeId(localNodeId).masterNodeId(otherNodeId))
+            .build();
+
+        final long rawSize = randomLongBetween(1L, 10_000_000L);
+        service.updateLargestIndexingOperationSize(rawSize);
+        service.clusterChanged(new ClusterChangedEvent(randomIdentifier(), masterState, ClusterState.EMPTY_STATE));
+        assertThat(service.largestRecentIndexingOpSize(), equalTo(rawSize));
+
+        service.clusterChanged(new ClusterChangedEvent(randomIdentifier(), demotedState, masterState));
+        assertThat(service.largestRecentIndexingOpSize(), equalTo(0L));
+    }
+
+    public void testLargestIndexingOperationAndLegacyHeapStayIndependent() {
+        final long heap = randomLongBetween(0L, 500_000L);
+        final long rawSize = randomValueOtherThan(heap, () -> randomLongBetween(0L, 500_000L));
+        service.updateIndexingOperationsHeapMemoryRequirements(heap);
+        service.updateLargestIndexingOperationSize(rawSize);
+        assertThat(service.minimumRequiredHeapForAcceptingLargeIndexingOps(), equalTo(heap));
+        assertThat(service.largestRecentIndexingOpSize(), equalTo(rawSize));
+
+        final long largerRawSize = Math.max(rawSize, heap) + randomLongBetween(1L, 10_000L);
+        service.updateLargestIndexingOperationSize(largerRawSize);
+        assertThat(service.largestRecentIndexingOpSize(), equalTo(largerRawSize));
+        assertThat(service.minimumRequiredHeapForAcceptingLargeIndexingOps(), equalTo(heap));
+
+        final long largerHeap = largerRawSize + randomLongBetween(1L, 10_000L);
+        service.updateIndexingOperationsHeapMemoryRequirements(largerHeap);
+        assertThat(service.minimumRequiredHeapForAcceptingLargeIndexingOps(), equalTo(largerHeap));
+        assertThat(service.largestRecentIndexingOpSize(), equalTo(largerRawSize));
+    }
+
     public void testGetShardHeapUsageEstimates() {
         // Set up shard memory metrics
         var shardMemoryMetrics1 = new StatelessMemoryMetricsService.ShardMemoryMetrics(
@@ -166,6 +251,68 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
             assertThat(shardHeapUsages.get(shardId2).shardHeapUsageBytes(), equalTo(estimate.shardHeapUsageBytes()));
             assertThat(shardHeapUsages.get(shardId2).indexHeapUsageBytes(), equalTo(estimate.indexHeapUsageBytes()));
         }
+    }
+
+    /**
+     * Tests that the shard heap usage returned to the allocation decider
+     * ({@link StatelessMemoryMetricsService#getShardHeapUsageEstimates()}) is the plain adaptive estimate.
+     * The adaptive minimum threshold is an autoscaling floor only and must not affect per-shard allocation decisions.
+     * {@link StatelessMemoryMetricsService#aggregateShardMetrics} (since it's used by autoscaling) should still apply this floor.
+     */
+    public void testShardHeapUsageForAllocationDeciderIsNotInflatedByAdaptiveFloorEstimate() {
+        clusterSettings.applySettings(
+            Settings.builder()
+                .put(StatelessMemoryMetricsService.FIXED_SHARD_MEMORY_OVERHEAD_SETTING.getKey(), "-1b")
+                .put(StatelessMemoryMetricsService.ADAPTIVE_EXTRA_OVERHEAD_SETTING.getKey(), "0%")
+                .put(StatelessMemoryMetricsService.ADAPTIVE_SHARD_MEMORY_ESTIMATION_MIN_THRESHOLD_ENABLED_SETTING.getKey(), true)
+                .put(SETTING_CLUSTER_MAX_SHARDS_PER_NODE.getKey(), 1_000)
+                .build()
+        );
+
+        // Firstly, a sanity check that the autoscaling floor is greater than the default adaptive overhead
+        long adaptiveOverhead = ADAPTIVE_SHARD_MEMORY_OVERHEAD.getBytes();
+        int totalIndices = between(1, 100);
+        long floor = service.getAdaptiveShardMemoryEstimationMinThreshold(totalIndices);
+        assertThat(floor, greaterThan(adaptiveOverhead));
+
+        // This creates a shard with no segments, fields, postings, live-docs, or points.
+        // The adaptive estimate should be just ADAPTIVE_SHARD_MEMORY_OVERHEAD (75 KB), well below the autoscaling floor.
+        var emptyShardMetrics = new StatelessMemoryMetricsService.ShardMemoryMetrics(
+            0L,
+            0,
+            0,
+            0L,
+            0L,
+            0L,
+            UNDEFINED_SHARD_MEMORY_OVERHEAD_BYTES,
+            0L,
+            MetricQuality.EXACT,
+            "node-0",
+            System.nanoTime()
+        );
+        var shardId = new ShardId(new Index(randomIdentifier(), randomUUID()), 0);
+        service.getShardMemoryMetrics().put(shardId, emptyShardMetrics);
+
+        var shardHeapUsages = service.getShardHeapUsageEstimates();
+        assertThat(shardHeapUsages.perShard().get(shardId).shardHeapUsageBytes(), equalTo(adaptiveOverhead));
+        assertThat(shardHeapUsages.defaultForShardsWithoutMetrics().shardHeapUsageBytesExcludingPostings(), equalTo(adaptiveOverhead));
+        assertThat(computeShardHeapEstimate(service, emptyShardMetrics).shardHeapUsageBytesExcludingPostings(), equalTo(adaptiveOverhead));
+
+        // Now check that the autoscaling estimates are inflated
+        var tierAggregate = service.aggregateShardMetrics(
+            totalIndices,
+            StatelessMemoryMetricsService.PostingsInEstimate.EXCLUDE,
+            StatelessMemoryMetricsService.SelfReportedShardOverhead.DISABLE
+        );
+        assertThat(tierAggregate.totalShardHeapInBytes(), equalTo(floor));
+
+        // Changing only the caller's index count must change the autoscaling floor.
+        var aggregateWithMoreIndices = service.aggregateShardMetrics(
+            totalIndices + between(1, 100),
+            StatelessMemoryMetricsService.PostingsInEstimate.EXCLUDE,
+            StatelessMemoryMetricsService.SelfReportedShardOverhead.DISABLE
+        );
+        assertThat(aggregateWithMoreIndices.totalShardHeapInBytes(), lessThan(tierAggregate.totalShardHeapInBytes()));
     }
 
     public void testShardHeapUsageIncludesPointsMemory() {
@@ -365,7 +512,9 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
         for (var nodeMetrics : perNodeMemoryMetrics.entrySet()) {
             final long mergeMemoryEstimate = service.mergeMemoryEstimation();
             final long minimumRequiredHeapForHandlingLargeIndexingOps = service.minimumRequiredHeapForAcceptingLargeIndexingOps();
-            final long indicesAndWorkloadOverheads = service.getNodeBaseHeapEstimateInBytes();
+            final long indicesAndWorkloadOverheads = service.getNodeBaseHeapEstimateInBytes(
+                clusterState.metadata().getTotalNumberOfIndices()
+            );
             final long miscNodeUsage = mergeMemoryEstimate + minimumRequiredHeapForHandlingLargeIndexingOps + indicesAndWorkloadOverheads;
             final DiscoveryNode discoveryNodeForEstimate = clusterState.nodes().get(nodeMetrics.getKey());
             if (discoveryNodeForEstimate != null && discoveryNodeForEstimate.getRoles().contains(DiscoveryNodeRole.INDEX_ROLE)) {
@@ -412,6 +561,26 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
                     greaterThanOrEqualTo(hostedShardsOnly),
                     lessThanOrEqualTo(hostedShardsOnly + getLastMaxTotalPostingsInMemoryBytes(service))
                 )
+            );
+        }
+    }
+
+    public void testPerNodeMemoryMetricsUsesCallerIndexCount() {
+        final int initialIndices = between(1, 10);
+        final ClusterState appliedState = randomInitialTwoNodeClusterState(initialIndices);
+        service.clusterChanged(new ClusterChangedEvent("init", appliedState, ClusterState.EMPTY_STATE));
+        final var baseline = service.getPerNodeMemoryMetrics(appliedState);
+
+        final int extraIndices = between(1, 10);
+        final ClusterState callerState = randomInitialTwoNodeClusterState(initialIndices + extraIndices);
+        // Do not deliver another listener event: the estimate must use the caller's snapshot.
+        final var updated = service.getPerNodeMemoryMetrics(callerState);
+        assertThat(updated.keySet(), equalTo(baseline.keySet()));
+        assertThat(updated.size(), equalTo(2));
+        for (var entry : updated.entrySet()) {
+            assertThat(
+                entry.getValue().nonShardHeapUsage() - baseline.get(entry.getKey()).nonShardHeapUsage(),
+                equalTo(extraIndices * StatelessMemoryMetricsService.INDEX_MEMORY_OVERHEAD)
             );
         }
     }
@@ -497,7 +666,7 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
             onlyShard,
             otherNode.getId(),
             randomNegativeLong(),
-            "relocate",
+            MoveReason.CANNOT_REMAIN,
             RoutingChangesObserver.NOOP,
             RecoveryPriority.RELOCATION_CAN_REMAIN_NO
         );
@@ -713,7 +882,8 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
     }
 
     /**
-     * Same parity with every shard sitting at the adaptive per-shard floor, as they do for projects with many small indices.
+     * Same parity when the autoscaling floor is enabled and every shard's adaptive estimate is below that floor.
+     * Neither the master's per-node estimate nor the recovery-gate self-estimate may be raised to the floor.
      */
     public void testEstimateNodeHeapUsageMatchesMasterPerNodeEstimateAtAdaptiveMinThreshold() {
         runEstimateNodeHeapUsageMatchesMasterPerNodeEstimate(true, true);
@@ -738,7 +908,7 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
         final Map<ShardId, ShardMappingSize> shardMappingSizes = randomMemoryMetrics(
             node0,
             clusterState,
-            // Few segments keep each shard's adaptive estimate below the floor
+            // Few segments keep each shard's adaptive estimate below the autoscaling floor
             shardsAtAdaptiveMinThreshold ? 10 : 1_000
         );
         service.updateShardsMappingSize(new HeapMemoryUsage(1, shardMappingSizes));
@@ -746,9 +916,13 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
         final NodeHeapEstimates masterEstimate = service.getPerNodeMemoryMetrics(clusterState).get(node0.getId());
         if (shardsAtAdaptiveMinThreshold) {
             assertThat(
-                "shards should be small enough to sit at the adaptive floor",
+                "allocation estimates must not be inflated to the adaptive floor",
                 masterEstimate.hostedShardsHeapUsage(),
-                greaterThanOrEqualTo(shardMappingSizes.size() * service.getAdaptiveShardMemoryEstimationMinThreshold())
+                lessThan(
+                    shardMappingSizes.size() * service.getAdaptiveShardMemoryEstimationMinThreshold(
+                        clusterState.metadata().getTotalNumberOfIndices()
+                    )
+                )
             );
         }
 
@@ -901,7 +1075,7 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
         Metadata oneIndex = randomInitialTwoNodeClusterState(1).metadata();
         long oneIndexHeapBytes = estimateIndexMetadataHeapBytes(oneIndex);
         assertThat(oneIndexHeapBytes, greaterThan(0L));
-        // Object-size estimate is expected below the fixed per-index constant used by getIndexMemoryOverhead().
+        // Object-size estimate is expected below the fixed per-index constant used by getNodeBaseHeapEstimateInBytes(int).
         assertThat(oneIndexHeapBytes, lessThan(StatelessMemoryMetricsService.INDEX_MEMORY_OVERHEAD));
 
         final int manyIndices = 10;
@@ -924,7 +1098,6 @@ public class StatelessMemoryMetricsServiceTests extends ESTestCase {
         ClusterServiceUtils.setState(clusterService, emptyClusterState);
         service.clusterChanged(new ClusterChangedEvent("test", emptyClusterState, ClusterState.EMPTY_STATE));
         assertThat(service.getIndexMetadataEstimatedHeapBytes(), equalTo(0L));
-        assertThat(service.getIndexMemoryOverhead(), equalTo(0L));
 
         ClusterState clusterState = randomInitialTwoNodeClusterState(between(1, 10));
         ClusterServiceUtils.setState(clusterService, clusterState);

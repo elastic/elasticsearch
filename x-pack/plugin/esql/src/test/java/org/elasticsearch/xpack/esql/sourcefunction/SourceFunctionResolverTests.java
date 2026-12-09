@@ -51,6 +51,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
@@ -410,6 +411,61 @@ public class SourceFunctionResolverTests extends ESTestCase {
 
         assertThat(future.actionGet(10, TimeUnit.SECONDS), instanceOf(LocalRelation.class));
         assertThat(seen.get(), equalTo(List.of("the function warned")));
+    }
+
+    /**
+     * Two functions completing on different threads each keep their warning. Restoring the caller's context keeps only the
+     * headers of the thread that completed last, so the first function's warning has to be carried across on its own.
+     */
+    public void testEachFunctionsWarningSurvivesWhenTheyCompleteOnDifferentThreads() throws Exception {
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        SourceFunction warnsInline = new SourceFunction() {
+            @Override
+            public String name() {
+                return "left";
+            }
+
+            @Override
+            public SourceFunctionSignature signature() {
+                return SourceFunctionSignature.of(SourceFunctionSignature.string("x"));
+            }
+
+            @Override
+            public void toRelation(
+                SourceFunctionInvocation call,
+                List<NamedExpression> metadataFields,
+                ProjectMetadata projectMetadata,
+                ActionListener<LeafPlan> listener
+            ) {
+                threadContext.addResponseHeader("Warning", "left warned");
+                listener.onResponse(counting(call.source(), 1));
+            }
+        };
+        Deferred later = new Deferred("right");
+        SourceFunctionResolver resolver = new SourceFunctionResolver(
+            new SourceFunctionRegistry(List.of(warnsInline, later)),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            threadContext
+        );
+        AtomicReference<List<String>> seen = new AtomicReference<>();
+        PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
+
+        try (var ignored = threadContext.stashContext()) {
+            resolver.resolveSourceFunctions(
+                new UnionAll(Source.EMPTY, List.of(named("left"), named("right")), List.of()),
+                null,
+                ActionListener.runBefore(future, () -> seen.set(threadContext.getResponseHeaders().get("Warning")))
+            );
+        }
+        Thread elsewhere = new Thread(() -> {
+            threadContext.addResponseHeader("Warning", "right warned");
+            later.release();
+        });
+        elsewhere.start();
+        elsewhere.join();
+
+        future.actionGet(10, TimeUnit.SECONDS);
+        assertThat(seen.get(), containsInAnyOrder("left warned", "right warned"));
     }
 
     /** And a query naming no function never leaves the caller's thread, so it pays nothing for that fork. */

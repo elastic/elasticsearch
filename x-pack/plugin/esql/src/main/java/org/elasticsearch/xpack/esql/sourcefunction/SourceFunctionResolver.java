@@ -27,6 +27,7 @@ import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -145,6 +146,10 @@ public class SourceFunctionResolver {
         // the alternative is a shared structure and a lock around it; distinct slots of an array need neither,
         // which is why the collection is positional and the lookup substitute needs is built from it afterwards.
         LeafPlan[] relations = new LeafPlan[leaves.size()];
+        // What each function added to the response, read on the thread that completed it. Restoring the context
+        // below keeps only the headers of the thread that completed last, so a warning raised by any other function
+        // would be lost; these are added back once planning resumes, as AllocationActionListener does.
+        List<Map<String, List<String>>> raised = new ArrayList<>(Collections.nCopies(leaves.size(), null));
         // Forked here and not on the early return above: a query naming no function never leaves the caller's
         // thread, so it pays nothing for this.
         //
@@ -152,15 +157,15 @@ public class SourceFunctionResolver {
         // last ref, so anything run before the fork runs on that function's thread - a transport worker, for a
         // function backed by a client call - and outside the metering this listener installs. Walking the plan is
         // planning work, so it belongs on the pool planning continues on, which is what the executor names.
-        // The caller's context is restored around the continuation, whichever thread released the last ref, keeping
-        // the response headers added since, so a warning a function raised still reaches the user.
+        // The caller's context is restored around the continuation, whichever thread released the last ref.
         ActionListener<Void> onPlanningPool = new ThreadedActionListener<>(
             executor,
             new ContextPreservingActionListener<>(
                 threadContext.newRestorableContext(true),
-                PlanningCpuTracker.inheritMeteredCpu(
-                    listener.map(ignored -> substitute(parsed, leaves, functions, relations, projectMetadata))
-                )
+                PlanningCpuTracker.inheritMeteredCpu(listener.map(ignored -> {
+                    raised.forEach(this::addResponseHeaders);
+                    return substitute(parsed, leaves, functions, relations, projectMetadata);
+                }))
             )
         );
         try (var refs = new RefCountingListener(onPlanningPool)) {
@@ -178,9 +183,18 @@ public class SourceFunctionResolver {
                 // notifyOnce around the ref: a function that completes and THEN throws would otherwise release it
                 // twice, answering this listener before the other leaves are bound.
                 int slot = i;
-                ActionListener<LeafPlan> bind = ActionListener.notifyOnce(refs.acquire(relation -> relations[slot] = relation));
+                ActionListener<LeafPlan> bind = ActionListener.notifyOnce(refs.acquire(relation -> {
+                    relations[slot] = relation;
+                    raised.set(slot, threadContext.getResponseHeaders());
+                }));
                 ActionListener.run(bind, l -> function.toRelation(leaf.call(), leaf.metadataFields(), projectMetadata, l));
             }
+        }
+    }
+
+    private void addResponseHeaders(Map<String, List<String>> headers) {
+        if (headers != null) {
+            headers.forEach((key, values) -> values.forEach(value -> threadContext.addResponseHeader(key, value)));
         }
     }
 

@@ -1010,7 +1010,9 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
      * fetch what is missing. Like the other forced evictions it bypasses the {@link EvictionPolicy}.
      * <p>
      * Only the regions of the indices that the manifest is about are considered. The regions of any
-     * other index are left alone, whether or not the manifest describes them.
+     * other index are not evicted here, whether or not the manifest describes them. Fetching the
+     * ranges that are missing afterwards can still evict them if the cache is full, so a caller
+     * that needs them to stay must make sure that there is room for both.
      *
      * @return the number of regions evicted
      */

@@ -32,8 +32,10 @@ import java.util.TreeMap;
  * A manifest lets a caller put the cache back into a known state: {@link SharedBlobCacheService#evictNotCoveredBy} removes whatever the
  * manifest does not describe, and the caller (for example {@code BlobCacheManifestService}) then fetches the ranges that are missing.
  * <p>
- * A manifest can be restricted to a subset of indices: it will only record regions from those indices,
- * and a corresponding reinstate will only touch regions used by those indices.
+ * A manifest can be restricted to a subset of indices: it will only record regions from those
+ * indices, and a corresponding reinstate will only evict regions of those indices. Refilling the
+ * cache can still evict the regions of other indices if the cache is full, as nothing keeps room
+ * for them.
  *
  * @param <KeyType> the cache key type
  */

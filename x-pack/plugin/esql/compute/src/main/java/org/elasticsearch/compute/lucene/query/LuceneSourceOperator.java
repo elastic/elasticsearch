@@ -248,6 +248,10 @@ public class LuceneSourceOperator extends LuceneOperator {
          * segments land on one driver. DOC splits finer but rebuilds a segment's scorer in every slice, so it is used only
          * when the rows are narrow and {@link #pointClausesFillSegment}, or when {@code wideRowsOptIn} is set: the caller
          * then knows each match is expensive enough to outweigh the extra CPU.
+         * <p>
+         * A point clause under {@code MUST_NOT} is not costly here. It only removes docs from the scan that the other clauses
+         * define, and in a measured scan DOC cost no more CPU with such a clause than without it, so a query that is costly
+         * only that way follows the cost threshold.
          */
         private static PartitioningStrategy unlimitedScanAutoStrategy(
             ShardContext ctx,
@@ -256,11 +260,11 @@ public class LuceneSourceOperator extends LuceneOperator {
             boolean narrowRows,
             boolean wideRowsOptIn
         ) {
-            if (containsCostlyClause(query)
-                && (wideRowsOptIn || (narrowRows && pointClausesFillSegment(ctx, query, minCostForDoc * POINT_RANGE_MIN_SLICES)))) {
+            boolean costly = containsCostlyClause(query, false);
+            if (costly && (wideRowsOptIn || (narrowRows && pointClausesFillSegment(ctx, query, minCostForDoc * POINT_RANGE_MIN_SLICES)))) {
                 return DOC;
             }
-            return autoPartitioning(ctx, query, DOC, minCostForDoc, SEGMENT);
+            return autoPartitioning(ctx, query, DOC, minCostForDoc, SEGMENT, costly);
         }
 
         /**
@@ -383,6 +387,18 @@ public class LuceneSourceOperator extends LuceneOperator {
             long minCostForDoc,
             PartitioningStrategy cheap
         ) {
+            return autoPartitioning(ctx, query, matchAll, minCostForDoc, cheap, containsCostlyClause(query));
+        }
+
+        /** The same, with {@code costly} decided by the caller. */
+        private static PartitioningStrategy autoPartitioning(
+            ShardContext ctx,
+            Query query,
+            PartitioningStrategy matchAll,
+            long minCostForDoc,
+            PartitioningStrategy cheap,
+            boolean costly
+        ) {
             Query unwrapped = unwrapQuery(query);
             if (unwrapped instanceof MatchAllDocsQuery) {
                 return matchAll;
@@ -390,7 +406,7 @@ public class LuceneSourceOperator extends LuceneOperator {
             if (unwrapped instanceof MatchNoDocsQuery) {
                 return cheap;
             }
-            if (containsCostlyClause(query)) {
+            if (costly) {
                 return SEGMENT;
             }
             try {
@@ -450,13 +466,30 @@ public class LuceneSourceOperator extends LuceneOperator {
          * walk via {@link Query#visit}.
          */
         static boolean containsCostlyClause(Query query) {
-            return containsClause(query, Factory::isCostlyToBuildScorer);
+            return containsCostlyClause(query, true);
         }
 
-        /** {@code true} if {@code predicate} matches any sub-query, including under {@code MUST_NOT}. */
-        private static boolean containsClause(Query query, Predicate<Query> predicate) {
+        /**
+         * As {@link #containsCostlyClause(Query)}, but with {@code countNegatedPoints} {@code false} a point clause under
+         * {@code MUST_NOT} is left out. A costly multi-term clause under {@code MUST_NOT} still counts.
+         */
+        static boolean containsCostlyClause(Query query, boolean countNegatedPoints) {
+            return containsClause(
+                query,
+                Factory::isCostlyToBuildScorer,
+                countNegatedPoints ? Factory::isCostlyToBuildScorer : CostlyMultiTermQueries::isCostlyMultiTermQuery
+            );
+        }
+
+        /** {@code true} if {@code predicate} matches any sub-query, or {@code negated} matches one under {@code MUST_NOT}. */
+        private static boolean containsClause(Query query, Predicate<Query> predicate, Predicate<Query> negated) {
             boolean[] found = { false };
-            query.visit(new QueryVisitor() {
+            query.visit(clauseFinder(predicate, negated, found));
+            return found[0];
+        }
+
+        private static QueryVisitor clauseFinder(Predicate<Query> predicate, Predicate<Query> negated, boolean[] found) {
+            return new QueryVisitor() {
                 @Override
                 public void consumeTerms(Query q, Term... terms) {
                     if (predicate.test(q)) {
@@ -483,12 +516,11 @@ public class LuceneSourceOperator extends LuceneOperator {
                     if (predicate.test(parent)) {
                         found[0] = true;
                     }
-                    // Visit every branch including MUST_NOT — a costly negated clause still has to be
-                    // resolved at scorer-build time, so it should still steer us to SEGMENT.
-                    return this;
+                    // Visit every branch including MUST_NOT, where everything below is negated. A costly negated clause
+                    // still has to be resolved at scorer-build time.
+                    return occur == BooleanClause.Occur.MUST_NOT ? clauseFinder(negated, negated, found) : this;
                 }
-            });
-            return found[0];
+            };
         }
 
         static boolean isCostlyToBuildScorer(Query query) {

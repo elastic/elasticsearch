@@ -232,6 +232,99 @@ public class LuceneSourceOperatorCostAwareStrategyTests extends ESTestCase {
         assertThat(pick(mustNot, NO_LIMIT), equalTo(SEGMENT));
     }
 
+    public void testStatsNegatedPointClausesPickDoc() throws IOException {
+        // A point clause under MUST_NOT only removes docs from a scan that the other clauses define, so it is not costly.
+        Query scan = SortedNumericDocValuesField.newSlowRangeQuery("dv", 0, NUM_DOCS / 2);
+        Query negatedIndexOrDocValues = new IndexOrDocValuesQuery(
+            LongPoint.newExactQuery("pt", 7),
+            SortedNumericDocValuesField.newSlowExactQuery("pt", 7)
+        );
+        Query negatedConjunction = new BooleanQuery.Builder().add(nearlyAllDocsRange(), BooleanClause.Occur.FILTER)
+            .add(new TermQuery(new Term("kw", "v7")), BooleanClause.Occur.FILTER)
+            .build();
+        for (Query negated : new Query[] { nearlyAllDocsRange(), negatedIndexOrDocValues, negatedConjunction }) {
+            Query query = new BooleanQuery.Builder().add(scan, BooleanClause.Occur.FILTER)
+                .add(negated, BooleanClause.Occur.MUST_NOT)
+                .build();
+            assertCostlyAfterRewrite(reader, query);
+            // Narrow and wide rows alike, as for the scan without the negated clause.
+            assertThat(pick(reader, query, NO_LIMIT, MIN_COST_FOR_DOC, true, false), equalTo(DOC));
+            assertThat(pick(reader, query, NO_LIMIT, MIN_COST_FOR_DOC, false, false), equalTo(DOC));
+            // The cost threshold still applies.
+            assertThat(pick(reader, query, NO_LIMIT, 10 * NUM_DOCS, true, false), equalTo(SEGMENT));
+        }
+    }
+
+    public void testStatsNegatedMultiTermClauseStillPicksSegment() throws IOException {
+        // A multi-term clause under MUST_NOT still enumerates the terms in every DOC slice.
+        Query query = new BooleanQuery.Builder().add(
+            SortedNumericDocValuesField.newSlowRangeQuery("dv", 0, NUM_DOCS / 2),
+            BooleanClause.Occur.FILTER
+        ).add(new WildcardQuery(new Term("kw", "v1*")), BooleanClause.Occur.MUST_NOT).build();
+        assertCostlyAfterRewrite(reader, query);
+        assertThat(pick(reader, query, NO_LIMIT, MIN_COST_FOR_DOC, true, false), equalTo(SEGMENT));
+        assertThat(pick(reader, query, NO_LIMIT, MIN_COST_FOR_DOC, false, false), equalTo(SEGMENT));
+    }
+
+    public void testStatsNegatedPointClauseKeepsTheRequiredPointRule() throws IOException {
+        // The required range is costly, so the rows decide, with or without the negated clause.
+        Query query = new BooleanQuery.Builder().add(nearlyAllDocsRange(), BooleanClause.Occur.FILTER)
+            .add(LongPoint.newExactQuery("pt", 7), BooleanClause.Occur.MUST_NOT)
+            .build();
+        assertThat(pick(reader, query, NO_LIMIT, MIN_COST_FOR_DOC, true, false), equalTo(DOC));
+        assertThat(pick(reader, query, NO_LIMIT, MIN_COST_FOR_DOC, false, false), equalTo(SEGMENT));
+        assertThat(pick(reader, query, NO_LIMIT, MIN_COST_FOR_DOC, false, true), equalTo(DOC));
+    }
+
+    /**
+     * A detection rule with an exception list: a term that matches every doc and a time range that covers the whole shard, which
+     * is rewritten away, and the exceptions under {@code MUST_NOT}. One is an {@code IndexOrDocValuesQuery} with a point branch,
+     * another a plain point clause in a conjunction with selective terms. Nothing the scan needs is costly, so it takes DOC.
+     */
+    public void testStatsExceptionListUnderMustNotPicksDoc() throws IOException {
+        try (Directory dir = newDirectory()) {
+            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig())) {
+                for (int i = 0; i < NUM_DOCS; i++) {
+                    Document doc = new Document();
+                    doc.add(new KeywordField("ds", "panw.panos", Field.Store.NO));
+                    doc.add(new LongPoint("ts", i));
+                    doc.add(new SortedNumericDocValuesField("ts", i));
+                    doc.add(new LongPoint("ip", i % 100));
+                    doc.add(new SortedNumericDocValuesField("ip", i % 100));
+                    doc.add(new LongPoint("sev", i % 4));
+                    doc.add(new KeywordField("rule", "r" + (i % 50), Field.Store.NO));
+                    doc.add(new KeywordField("action", "a" + (i % 3), Field.Store.NO));
+                    writer.addDocument(doc);
+                }
+            }
+            try (IndexReader r = DirectoryReader.open(dir)) {
+                Query ipException = new IndexOrDocValuesQuery(
+                    LongPoint.newExactQuery("ip", 7),
+                    SortedNumericDocValuesField.newSlowExactQuery("ip", 7)
+                );
+                Query severityException = new BooleanQuery.Builder().add(LongPoint.newExactQuery("sev", 3), BooleanClause.Occur.FILTER)
+                    .add(new TermQuery(new Term("rule", "r3")), BooleanClause.Occur.FILTER)
+                    .add(new TermQuery(new Term("action", "a1")), BooleanClause.Occur.FILTER)
+                    .build();
+                Query query = new BooleanQuery.Builder().add(new TermQuery(new Term("ds", "panw.panos")), BooleanClause.Occur.FILTER)
+                    .add(
+                        new IndexOrDocValuesQuery(
+                            LongPoint.newRangeQuery("ts", 0, NUM_DOCS - 1),
+                            SortedNumericDocValuesField.newSlowRangeQuery("ts", 0, NUM_DOCS - 1)
+                        ),
+                        BooleanClause.Occur.FILTER
+                    )
+                    .add(ipException, BooleanClause.Occur.MUST_NOT)
+                    .add(severityException, BooleanClause.Occur.MUST_NOT)
+                    .build();
+                // Only the exceptions are left to be costly.
+                assertCostlyAfterRewrite(r, query);
+                assertThat(pick(r, query, NO_LIMIT, MIN_COST_FOR_DOC, true, false), equalTo(DOC));
+                assertThat(pick(r, query, NO_LIMIT, MIN_COST_FOR_DOC, false, false), equalTo(DOC));
+            }
+        }
+    }
+
     public void testStatsWideRowsKeepSegmentUnlessOptedIn() throws IOException {
         // A range that fills the segment takes DOC for narrow rows, but wide rows pay too much CPU for it.
         Query range = nearlyAllDocsRange();

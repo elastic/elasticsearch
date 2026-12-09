@@ -1557,8 +1557,37 @@ public class RestEsqlIT extends RestEsqlTestCase {
         assertLuceneSourceStrategy(runWithLuceneSourceProfile(narrow, 10), "DOC");
     }
 
+    /**
+     * A point range under {@code NOT} only removes docs from the scan, so it does not keep the scan on {@code SEGMENT}. The
+     * negation comes from the request filter, where a detection rule puts its exception list.
+     */
+    public void testAutoPartitioningNegatedPointRange() throws IOException {
+        indexTimestampData(1);
+        assumeTrue("require pragmas", Build.current().isSnapshot());
+        String query = fromIndex() + " | STATS AVG(value)";
+        CheckedConsumer<XContentBuilder, IOException> notInRange = b -> {
+            b.startObject("bool").startObject("must_not").startObject("range");
+            b.startObject("value").field("gte", 100).field("lt", 900).endObject();
+            b.endObject().endObject().endObject();
+        };
+        assertLuceneSourceStrategy(runWithLuceneSourceProfile(query, 10, notInRange), "DOC");
+        // The same query with a cost threshold above the 1,000 docs of the index.
+        assertLuceneSourceStrategy(runWithLuceneSourceProfile(query, 2000, notInRange), "SEGMENT");
+    }
+
     private Map<String, Object> runWithLuceneSourceProfile(String query, int minDocsPerSlice) throws IOException {
+        return runWithLuceneSourceProfile(query, minDocsPerSlice, null);
+    }
+
+    private Map<String, Object> runWithLuceneSourceProfile(
+        String query,
+        int minDocsPerSlice,
+        CheckedConsumer<XContentBuilder, IOException> filter
+    ) throws IOException {
         RequestObjectBuilder builder = requestObjectBuilder().query(query);
+        if (filter != null) {
+            builder.filter(filter);
+        }
         builder.profile(true);
         builder.pragmas(
             Settings.builder()

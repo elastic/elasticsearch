@@ -75,7 +75,6 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
-import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 
@@ -332,11 +331,10 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
     }
 
     /**
-     * The pages sent to the client are not stored, so when the limit falls after the first page the stored pages do not start at the
-     * sequence number 0, while the number of pages in the metadata counts the sent ones too. A stream delete has to know this: it should
-     * not delete the sequence numbers that were never stored.
+     * The pages sent to the client are not stored and not counted: the stored pages are numbered from 0, so the number of pages in
+     * the metadata is the number of stored pages.
      */
-    public void testStoreOverflowStartsAfterTheSentPages() throws Exception {
+    public void testStoreOverflowNumbersStoredPagesFromZero() throws Exception {
         int docCount = indexDocs();
         int pageSize = 10;
         // more rows than the first page holds are sent, so the first page is sent and not stored
@@ -358,10 +356,13 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
 
         List<Map<String, Object>> stored = getPageDocuments(streamId);
         assertThat(stored, not(empty()));
-        int firstSeq = ((Number) stored.getFirst().get(PAGE_SEQ_FIELD)).intValue();
-        assertThat("the first page was sent and is not stored", firstSeq, greaterThan(0));
-        assertThat("the pages in the metadata count the sent pages too", stored.size(), lessThan(pages));
-        assertThat(firstSeq + stored.size(), equalTo(pages));
+        assertThat(((Number) stored.getFirst().get(PAGE_SEQ_FIELD)).intValue(), equalTo(0));
+        assertThat(
+            "the first page was sent and is not stored",
+            ((Number) stored.getFirst().get(PAGE_OFFSET_FIELD)).longValue(),
+            greaterThan(0L)
+        );
+        assertThat(stored.size(), equalTo(pages));
     }
 
     public void testStoreOverflowWhenResultFitsTheLimit() throws Exception {

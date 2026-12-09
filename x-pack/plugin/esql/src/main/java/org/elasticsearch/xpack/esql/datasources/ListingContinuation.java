@@ -29,14 +29,37 @@ public record ListingContinuation(
     SplitDiscoveryContext seed,
     ListingResume resume,
     @Nullable ExternalPlanningIo planningIo,
-    @Nullable Releasable planningReservation
+    @Nullable Releasable planningReservation,
+    boolean reducing
 ) {
     public ListingContinuation(SplitDiscoveryContext seed, ListingResume resume) {
-        this(seed, resume, ExternalPlanningIo.current(), null);
+        this(seed, resume, ExternalPlanningIo.current(), null, false);
     }
 
     public ListingContinuation(SplitDiscoveryContext seed, ListingResume resume, @Nullable ExternalPlanningIo planningIo) {
-        this(seed, resume, planningIo, null);
+        this(seed, resume, planningIo, null, false);
+    }
+
+    public ListingContinuation(
+        SplitDiscoveryContext seed,
+        ListingResume resume,
+        @Nullable ExternalPlanningIo planningIo,
+        @Nullable Releasable planningReservation
+    ) {
+        this(seed, resume, planningIo, planningReservation, false);
+    }
+
+    /** Coordinator stamp: this listing is a paged reducing scan, not LIMIT. */
+    public ListingContinuation withReducing(boolean reducing) {
+        return this.reducing == reducing ? this : new ListingContinuation(seed, resume, planningIo, planningReservation, reducing);
+    }
+
+    public ListingContinuation withResume(ListingResume resume) {
+        return new ListingContinuation(seed, resume, planningIo, planningReservation, reducing);
+    }
+
+    public ListingContinuation withoutPlanningReservation() {
+        return planningReservation == null ? this : new ListingContinuation(seed, resume, planningIo, null, reducing);
     }
 
     public ListingContinuation {

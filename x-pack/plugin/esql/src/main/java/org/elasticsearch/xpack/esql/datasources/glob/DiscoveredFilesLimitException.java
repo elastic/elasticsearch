@@ -20,6 +20,10 @@ public final class DiscoveredFilesLimitException extends IllegalArgumentExceptio
         this(discoveredCount, maxDiscoveredFiles, null, false);
     }
 
+    public DiscoveredFilesLimitException(int discoveredCount, int maxDiscoveredFiles, boolean midStream) {
+        this(discoveredCount, maxDiscoveredFiles, null, midStream);
+    }
+
     DiscoveredFilesLimitException(int discoveredCount, int maxDiscoveredFiles, @Nullable WalkDiagnostics walk) {
         this(discoveredCount, maxDiscoveredFiles, walk, false);
     }

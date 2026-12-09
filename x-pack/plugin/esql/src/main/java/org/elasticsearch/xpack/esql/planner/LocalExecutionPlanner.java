@@ -2664,11 +2664,12 @@ public class LocalExecutionPlanner {
         int lowWater = 0;
         int coalesceFloor = 0;
         // The scan fragment often has no AggregateExec/TopNExec (those sit above the exchange),
-        // so reducingExternalScan is false there. The pragma is the coordinator-time gate that
-        // this listing is a paged reducer; LIMIT paging does not set it.
+        // so reducingExternalScan is false there. ListingContinuation.reducing is the coordinator
+        // stamp from requestPagedListing; the request pragma is not a reducer signal (unpushed
+        // WHERE | LIMIT also has a continuation and NO_LIMIT).
         if (listingContinuation != null
             && pushedLimit == FormatReader.NO_LIMIT
-            && (context.reducingExternalScan() || context.queryPragmas().externalPagedReducers())) {
+            && (context.reducingExternalScan() || listingContinuation.reducing())) {
             instanceCount = Math.max(1, taskConcurrency);
             lowWater = instanceCount;
             // Page 1 was coalesced with ComputeService.externalCoalesceFloor (task_concurrency

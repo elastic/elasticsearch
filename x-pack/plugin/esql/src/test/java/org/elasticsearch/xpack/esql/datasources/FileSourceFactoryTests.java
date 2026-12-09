@@ -291,6 +291,21 @@ public class FileSourceFactoryTests extends ESTestCase {
         assertSame(page, limit);
     }
 
+    public void testPrefetchCapPriorIsCumulativeForLimitAndZeroForReducers() {
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "csv", "s3://bucket/*.csv"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        ListingContinuation continuation = new ListingContinuation(seed, new ListingResume("tok-2", 2, 2));
+        ExternalSliceQueue limit = new ExternalSliceQueue(List.of(), continuation);
+        ExternalSliceQueue reducer = new ExternalSliceQueue(List.of(), continuation, 1, 1);
+        assertEquals(FileSplitProvider.CUMULATIVE_DISCOVERED_CAP, FileSourceFactory.prefetchCapPrior(limit));
+        assertEquals(0, FileSourceFactory.prefetchCapPrior(reducer));
+    }
+
     /**
      * A refill {@link SplitDiscoveryResult#warnings()} must land in {@link DriverContext} after operator
      * close. Exclusion notices do not: a listing that still has files logs them and does not carry them.

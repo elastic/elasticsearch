@@ -806,12 +806,16 @@ final class FileSourceFactory implements ExternalSourceFactory {
         }));
         if (provider instanceof FileSplitProvider files) {
             queue.setPrefetch((cont, cancelled, listener) -> runPagedIo(io, restorable, cancelled, cont, listener, () -> {
-                // Prefetch is LIST+filter only. Those files are not resident until planned, so the
-                // streamed discovered-files cap is this page alone (prior 0), not page N + N+1.
-                FileSplitProvider.ListedPage listed = files.listListingPage(cont.refillContext(cancelled, cont.seed().listingMemory()), 0);
+                // LIMIT keeps cumulative keptSoFar. Streamed reducers LIST with prior 0 (files are
+                // not resident until planned); planPage checks remainder plus this page.
+                FileSplitProvider.ListedPage listed = files.listListingPage(
+                    cont.refillContext(cancelled, cont.seed().listingMemory()),
+                    prefetchCapPrior(queue)
+                );
                 listener.onResponse(listed.toPrefetch(cont.resume()));
             }));
             queue.setPlanPage((page, cont, cancelled, listener) -> runPagedIo(io, restorable, cancelled, cont, listener, () -> {
+                files.enforceResidentDiscoveredCap(discoveredCapPrior(queue), page.files().fileCount());
                 listener.onResponse(
                     coalesceRefillPage(
                         files.planListedPage(cont.refillContext(cancelled, cont.seed().listingMemory()), page),
@@ -829,6 +833,15 @@ final class FileSourceFactory implements ExternalSourceFactory {
      */
     private static int discoveredCapPrior(ExternalSliceQueue queue) {
         return queue.lowWater() > 0 ? queue.residentFiles() : FileSplitProvider.CUMULATIVE_DISCOVERED_CAP;
+    }
+
+    /**
+     * Prefetch LIST for LIMIT uses the cumulative cap. Reducers LIST with prior 0 so page N's
+     * remainder does not trip before the page is planned; {@link FileSplitProvider#enforceResidentDiscoveredCap}
+     * then checks remainder plus the prefetched page.
+     */
+    static int prefetchCapPrior(ExternalSliceQueue queue) {
+        return queue.lowWater() > 0 ? 0 : FileSplitProvider.CUMULATIVE_DISCOVERED_CAP;
     }
 
     /**

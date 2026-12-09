@@ -509,7 +509,9 @@ public class ComputeService {
                     ActionListener.wrap(result -> {
                         try {
                             recordExternalScanStats(execInfo, result);
-                            l.onResponse(coalesceSplits(result.plan(), () -> externalCoalesceFloor(configuration)));
+                            l.onResponse(
+                                coalesceSplits(stampReducingContinuations(plan, result.plan()), () -> externalCoalesceFloor(configuration))
+                            );
                         } catch (TaskCancelledException e) {
                             l.onFailure(e);
                         } catch (Exception e) {
@@ -721,6 +723,29 @@ public class ComputeService {
                 && canSkipSplitDiscovery(plan, formatReaderRegistry) == false;
         }
         return hasLimit(plan);
+    }
+
+    /**
+     * Stamps {@link ListingContinuation#reducing()} on discovered sources so the scan fragment,
+     * which has no AggregateExec, still starts low-water refill. The request pragma is not this
+     * signal: unpushed WHERE | LIMIT also pages with {@code pushedLimit == NO_LIMIT}.
+     */
+    static PhysicalPlan stampReducingContinuations(PhysicalPlan originalPlan, PhysicalPlan discovered) {
+        if (ExternalDistributionStrategy.hasReducingOperator(originalPlan) == false) {
+            return discovered;
+        }
+        return discovered.transformDown(ExternalSourceExec.class, exec -> stampReducingContinuation(true, exec));
+    }
+
+    static ExternalSourceExec stampReducingContinuation(boolean reducing, ExternalSourceExec exec) {
+        if (reducing == false) {
+            return exec;
+        }
+        ListingContinuation continuation = exec.listingContinuation();
+        if (continuation == null || continuation.reducing()) {
+            return exec;
+        }
+        return exec.withListingContinuation(continuation.withReducing(true));
     }
 
     /**
@@ -1033,6 +1058,7 @@ public class ComputeService {
                 clusterService.localNode(),
                 formatReaderRegistry
             ),
+            ExternalDistributionStrategy.hasReducingOperator(plan),
             ActionListener.wrap(rewritten -> {
                 if (keepListingOrder(rewritten) == false && SplitCoalescer.shouldCoalesce(splits.size())) {
                     List<ExternalSplit> coalesced = SplitCoalescer.coalesce(splits, externalCoalesceFloor(configuration));
@@ -1243,6 +1269,7 @@ public class ComputeService {
         ExternalPlanningReservation.Run run,
         int taskConcurrency,
         boolean pagedListing,
+        boolean reducingScan,
         ActionListener<PhysicalPlan> listener
     ) {
         if (operatorFactoryRegistry == null) {
@@ -1276,6 +1303,7 @@ public class ComputeService {
             run,
             taskConcurrency,
             pagedListing,
+            reducingScan,
             ioExecutor,
             ActionListener.wrap(ignored -> listener.onResponse(rewriteSettledFragments(plan, settled)), listener::onFailure)
         );
@@ -1292,6 +1320,7 @@ public class ComputeService {
         ExternalPlanningReservation.Run run,
         int taskConcurrency,
         boolean pagedListing,
+        boolean reducingScan,
         Executor ioExecutor,
         ActionListener<Void> listener
     ) {
@@ -1323,6 +1352,7 @@ public class ComputeService {
                 ActionListener.wrap(result -> {
                     try {
                         if (result.plan() instanceof ExternalSourceExec withSplits) {
+                            withSplits = stampReducingContinuation(reducingScan, withSplits);
                             splits.addAll(withSplits.splits());
                             settled.computeIfAbsent(work.fragment(), k -> new ArrayList<>())
                                 .add(settledListing(work.guarded().relation(), withSplits));
@@ -1343,6 +1373,7 @@ public class ComputeService {
                         run,
                         taskConcurrency,
                         pagedListing,
+                        reducingScan,
                         ioExecutor,
                         listener
                     );

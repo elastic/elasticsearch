@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -15,8 +16,10 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.datasources.glob.DiscoveredFilesLimitException;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.glob.ListingWalkHarness;
+import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
@@ -31,6 +34,8 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Paged split discovery: one LIST page plus resume, chained pages matching eager, ineligible
@@ -379,6 +384,40 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         }
     }
 
+    public void testPlanPrefetchedPageTripsWhenResidentPlusPageExceedsCap() {
+        Settings settings = Settings.builder().put("esql.external.max_discovered_files", 3).build();
+        FileSplitProvider provider = new FileSplitProvider(
+            FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE,
+            null,
+            new StorageProviderRegistry(settings),
+            null,
+            settings
+        );
+        DiscoveredFilesLimitException e = expectThrows(
+            DiscoveredFilesLimitException.class,
+            () -> provider.enforceResidentDiscoveredCap(2, 2)
+        );
+        assertTrue(e.getMessage().contains("esql.external.max_discovered_files"));
+        provider.enforceResidentDiscoveredCap(1, 2);
+    }
+
+    public void testStreamedListingFloorRefundsWhenThePageIsPlanned() throws Exception {
+        AtomicLong held = new AtomicLong();
+        PlanningMemory memory = countingPageMemory(held);
+        ListingWalkHarness harness = new ListingWalkHarness(csvFiles(4), 2);
+        try (StorageProviderRegistry registry = registry(harness)) {
+            FileSplitProvider provider = provider(registry);
+            SplitDiscoveryContext ctx = pagedContext().withLive(() -> false, memory);
+            FileSplitProvider.ListedPage listed = provider.listListingPage(ctx, 0);
+            long afterList = held.get();
+            assertTrue("streamed LIST charges the listing floor", afterList > 0);
+            SplitDiscoveryResult result = provider.planListedPage(ctx, listed);
+            assertTrue("planning refunds the listing FileList", held.get() < afterList);
+            result.planningReservation().close();
+            assertEquals(0, held.get());
+        }
+    }
+
     public void testEagerDiscoveredFilesCapIsCumulative() throws Exception {
         Settings settings = Settings.builder().put("esql.external.max_discovered_files", 3).build();
         List<StorageEntry> files = csvFiles(8);
@@ -631,5 +670,25 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
 
     private static FileSplitProvider provider(StorageProviderRegistry registry) {
         return new FileSplitProvider(FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE, null, registry, null, Settings.EMPTY);
+    }
+
+    private static PlanningMemory countingPageMemory(AtomicLong held) {
+        return new PlanningMemory() {
+            @Override
+            public void reserve(long bytes) {
+                held.addAndGet(bytes);
+            }
+
+            @Override
+            public Releasable reservePage(long bytes) {
+                held.addAndGet(bytes);
+                AtomicBoolean closed = new AtomicBoolean();
+                return () -> {
+                    if (closed.compareAndSet(false, true)) {
+                        held.addAndGet(-bytes);
+                    }
+                };
+            }
+        };
     }
 }

@@ -646,6 +646,30 @@ public class ExternalSliceQueueTests extends ESTestCase {
         assertEquals("second kick is a no-op while a page is stored", 1, prefetches.get());
     }
 
+    public void testKickPrefetchSeesSeedCancelWithoutSetCancelled() {
+        AtomicBoolean cancelled = new AtomicBoolean(true);
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "csv", "s3://bucket/*.csv"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true).withLive(cancelled::get, null);
+        ExternalSliceQueue queue = new ExternalSliceQueue(
+            List.of(fileSplit("s3://bucket/a.csv")),
+            new ListingContinuation(seed, new ListingResume("tok-1", 0, 0)),
+            1,
+            0
+        );
+        AtomicBoolean sawCancel = new AtomicBoolean();
+        queue.setPrefetch((cont, isCancelled, listener) -> {
+            sawCancel.set(isCancelled.getAsBoolean());
+            listener.onResponse(prefetched("tok-2", "tok-1"));
+        });
+        queue.kickPrefetch();
+        assertTrue("seed isCancelled is the task signal; setCancelled is not required", sawCancel.get());
+    }
+
     public void testNoRefillWithoutContinuation() {
         ExternalSliceQueue queue = new ExternalSliceQueue(List.of(fileSplit("s3://bucket/a.csv")), continuation("tok-1"), 1, 0);
         AtomicInteger loads = new AtomicInteger();

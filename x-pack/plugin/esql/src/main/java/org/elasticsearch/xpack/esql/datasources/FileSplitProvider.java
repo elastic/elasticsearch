@@ -5353,7 +5353,13 @@ public class FileSplitProvider implements SplitProvider {
         return evaluateFilter(filter, partitionValues, new IdentityHashMap<>());
     }
 
-    private static Boolean evaluateFilter(
+    /**
+     * Three-valued evaluation of {@code filter} against constant partition values.
+     * {@code true} and {@code false} are exact. {@code null} means the matcher cannot decide: SQL UNKNOWN
+     * (a null partition value) or a shape it does not evaluate. {@code regexAutomata} caches compiled
+     * LIKE/RLIKE runs for one filter instance shared across splits.
+     */
+    public static Boolean evaluateFilter(
         Expression filter,
         Map<String, Object> partitionValues,
         IdentityHashMap<Expression, ByteRunAutomaton> regexAutomata

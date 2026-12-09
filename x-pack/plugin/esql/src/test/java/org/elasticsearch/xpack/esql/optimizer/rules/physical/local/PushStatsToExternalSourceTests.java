@@ -52,9 +52,11 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Max;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Min;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.Abs;
+import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.ToLower;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.WildcardLike;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
@@ -94,6 +96,7 @@ import static org.hamcrest.Matchers.instanceOf;
 
 public class PushStatsToExternalSourceTests extends ESTestCase {
 
+    private static final ReferenceAttribute DATE = referenceAttribute("date", DataType.KEYWORD);
     private static final ReferenceAttribute AGE = referenceAttribute("age", DataType.INTEGER);
     private static final ReferenceAttribute SCORE = referenceAttribute("score", DataType.DOUBLE);
     private static final ReferenceAttribute SALARY = referenceAttribute("salary", DataType.INTEGER);
@@ -1106,6 +1109,293 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
         }
     }
 
+    public void testPartitionEqualityFoldsCountMinMax() {
+        SplitStats first = buildSplitStatsWithMinMax("age", 10, 20, 100L, 0L);
+        SplitStats second = buildSplitStatsWithMinMax("age", 30, 40, 50L, 0L);
+        ExternalSourceExec ext = partitionedSource(
+            partitionedSplit(0, first, Map.of("date", "2026-12-01")),
+            partitionedSplit(1, second, Map.of("date", "2026-12-01"))
+        );
+        LocalSourceExec local = as(applyRule(minMaxCount(ext, dateEquals("2026-12-01"))), LocalSourceExec.class);
+        Page page = local.supplier().get();
+        assertEquals(10, as(page.getBlock(0), IntBlock.class).getInt(0));
+        assertEquals(40, as(page.getBlock(1), IntBlock.class).getInt(0));
+        assertEquals(150L, as(page.getBlock(2), LongBlock.class).getLong(0));
+    }
+
+    public void testPartitionMissDroppedFromFold() {
+        SplitStats keep = buildSplitStatsWithMinMax("age", 10, 20, 100L, 0L);
+        SplitStats drop = buildSplitStatsWithMinMax("age", 1, 2, 999L, 0L);
+        ExternalSourceExec ext = partitionedSource(
+            partitionedSplit(0, keep, Map.of("date", "2026-12-01")),
+            partitionedSplit(1, drop, Map.of("date", "2026-12-02"))
+        );
+        LocalSourceExec local = as(applyRule(minMaxCount(ext, dateEquals("2026-12-01"))), LocalSourceExec.class);
+        assertEquals(100L, as(local.supplier().get().getBlock(2), LongBlock.class).getLong(0));
+    }
+
+    public void testPartitionAllMissFoldsZero() {
+        ExternalSourceExec ext = partitionedSource(
+            partitionedSplit(0, buildSplitStatsWithMinMax("age", 10, 20, 100L, 0L), Map.of("date", "2026-12-02"))
+        );
+        LocalSourceExec local = as(applyRule(countOnly(ext, dateEquals("2026-12-01"))), LocalSourceExec.class);
+        assertEquals(0L, as(local.supplier().get().getBlock(0), LongBlock.class).getLong(0));
+    }
+
+    public void testNullPartitionEqualityAndItsNegationAreMiss() {
+        Map<String, Object> hiveDefault = new HashMap<>();
+        hiveDefault.put("date", null);
+        SplitStats rows = buildSplitStatsWithMinMax("age", 10, 20, 40L, 0L);
+        for (Expression filter : List.of(dateEquals("2026-12-01"), new Not(Source.EMPTY, dateEquals("2026-12-01")))) {
+            ExternalSourceExec ext = partitionedSource(partitionedSplit(0, rows, hiveDefault));
+            LocalSourceExec local = as(applyRule(countOnly(ext, filter)), LocalSourceExec.class);
+            assertEquals(filter.toString(), 0L, as(local.supplier().get().getBlock(0), LongBlock.class).getLong(0));
+        }
+    }
+
+    public void testStrippedNullPartitionValueIsStillNull() {
+        // A retained layout omits explicit nulls, so the hive default file arrives with an empty map.
+        SplitStats rows = buildSplitStatsWithMinMax("age", 10, 20, 40L, 0L);
+        ExternalSourceExec ext = partitionedSource(
+            partitionedSplit(0, rows, Map.of()),
+            partitionedSplit(1, buildSplitStatsWithMinMax("age", 1, 2, 7L, 0L), Map.of("date", "2026-12-01"))
+        );
+        LocalSourceExec missed = as(applyRule(countOnly(ext, dateEquals("2026-12-01"))), LocalSourceExec.class);
+        assertEquals(7L, as(missed.supplier().get().getBlock(0), LongBlock.class).getLong(0));
+        LocalSourceExec isNull = as(applyRule(countOnly(ext, new IsNull(Source.EMPTY, DATE))), LocalSourceExec.class);
+        assertEquals(40L, as(isNull.supplier().get().getBlock(0), LongBlock.class).getLong(0));
+    }
+
+    public void testNullPartitionIsNullFolds() {
+        Map<String, Object> hiveDefault = new HashMap<>();
+        hiveDefault.put("date", null);
+        ExternalSourceExec ext = partitionedSource(partitionedSplit(0, buildSplitStatsWithMinMax("age", 10, 20, 40L, 0L), hiveDefault));
+        LocalSourceExec local = as(applyRule(countOnly(ext, new IsNull(Source.EMPTY, DATE))), LocalSourceExec.class);
+        assertEquals(40L, as(local.supplier().get().getBlock(0), LongBlock.class).getLong(0));
+    }
+
+    public void testMixedPartitionAndDataFoldsMatchAndScansAmbiguous() {
+        SplitStats match = buildSplitStatsWithMinMax("age", 30, 50, 100L, 0L);
+        SplitStats ambiguous = buildSplitStatsWithMinMax("age", 10, 80, 40L, 0L);
+        SplitStats miss = buildSplitStatsWithMinMax("age", 30, 50, 999L, 0L);
+        Expression filter = new And(Source.EMPTY, dateEquals("2026-12-01"), greaterThanOf(AGE, of(20)));
+        ExternalSourceExec ext = partitionedSource(
+            partitionedSplit(0, match, Map.of("date", "2026-12-01")),
+            partitionedSplit(1, ambiguous, Map.of("date", "2026-12-01")),
+            partitionedSplit(2, miss, Map.of("date", "2026-12-02"))
+        );
+        PhysicalPlan result = applyRule(coveringMinMaxCount(AggregatorMode.INITIAL, ext, filter));
+        ExternalSourceExec source = ExternalSourceAggregatePushdown.findExternalSource(((AggregateExec) result).child());
+        assertEquals(1, source.splits().size());
+        assertEquals(40L, source.splits().getFirst().splitStats().rowCount());
+        Page page = source.matchInitialPage().get();
+        assertEquals(30, as(page.getBlock(0), IntBlock.class).getInt(0));
+        assertEquals(50, as(page.getBlock(2), IntBlock.class).getInt(0));
+        assertEquals(100L, as(page.getBlock(4), LongBlock.class).getLong(0));
+    }
+
+    public void testPartitionMissBesideAmbiguousIsNotScanned() {
+        SplitStats ambiguous = buildSplitStatsWithMinMax("age", 10, 80, 40L, 0L);
+        SplitStats miss = buildSplitStatsWithMinMax("age", 30, 50, 999L, 0L);
+        Expression filter = new And(Source.EMPTY, dateEquals("2026-12-01"), greaterThanOf(AGE, of(20)));
+        ExternalSourceExec ext = partitionedSource(
+            partitionedSplit(0, ambiguous, Map.of("date", "2026-12-01")),
+            partitionedSplit(1, miss, Map.of("date", "2026-12-02"))
+        );
+        PhysicalPlan result = applyRule(coveringCount(ext, filter));
+        assertNull(matchInitialPage(result));
+        assertEquals(1, remainingSplits(result).size());
+        assertEquals(40L, remainingSplits(result).getFirst().splitStats().rowCount());
+    }
+
+    public void testSingleModeDropsPartitionMissWithoutFoldingMatch() {
+        SplitStats match = buildSplitStatsWithMinMax("age", 30, 50, 100L, 0L);
+        SplitStats ambiguous = buildSplitStatsWithMinMax("age", 10, 80, 40L, 0L);
+        SplitStats miss = buildSplitStatsWithMinMax("age", 30, 50, 999L, 0L);
+        Expression filter = new And(Source.EMPTY, dateEquals("2026-12-01"), greaterThanOf(AGE, of(20)));
+        ExternalSourceExec ext = partitionedSource(
+            partitionedSplit(0, match, Map.of("date", "2026-12-01")),
+            partitionedSplit(1, ambiguous, Map.of("date", "2026-12-01")),
+            partitionedSplit(2, miss, Map.of("date", "2026-12-02"))
+        );
+        PhysicalPlan result = applyRule(coveringMinMaxCount(AggregatorMode.SINGLE, ext, filter));
+        assertNull(matchInitialPage(result));
+        assertEquals(2, remainingSplits(result).size());
+        long rows = 0;
+        for (ExternalSplit split : remainingSplits(result)) {
+            rows += split.splitStats().rowCount();
+        }
+        assertEquals(140L, rows);
+    }
+
+    public void testUndecidablePartitionFunctionDoesNotFold() {
+        ExternalSourceExec ext = partitionedSource(
+            partitionedSplit(0, buildSplitStatsWithMinMax("age", 10, 20, 100L, 0L), Map.of("date", "2026-12-01"))
+        );
+        Expression filter = equalsOf(new ToLower(Source.EMPTY, DATE, TEST_CFG), Literal.keyword(Source.EMPTY, "2026-12-01"));
+        AggregateExec agg = countOnly(ext, filter);
+        assertSame(agg, applyRule(agg));
+    }
+
+    public void testMinOfPartitionColumnDoesNotFold() {
+        ExternalSourceExec ext = partitionedSource(
+            partitionedSplit(0, buildSplitStatsWithMinMax("age", 10, 20, 100L, 0L), Map.of("date", "2026-12-01"))
+        );
+        AggregateExec agg = aggregateExec(
+            new FilterExec(Source.EMPTY, ext, dateEquals("2026-12-01")),
+            alias("mn", new Min(Source.EMPTY, DATE))
+        );
+        assertSame(agg, applyRule(agg));
+    }
+
+    public void testPartitionMissAndDoesNotNeedStats() {
+        SplitStats keep = buildSplitStatsWithMinMax("age", 10, 20, 15L, 0L);
+        Expression filter = new And(Source.EMPTY, dateEquals("2026-12-01"), greaterThanOf(AGE, of(0)));
+        ExternalSourceExec ext = partitionedSource(
+            partitionedSplit(0, null, Map.of("date", "2026-12-02")),
+            partitionedSplit(1, keep, Map.of("date", "2026-12-01"))
+        );
+        LocalSourceExec local = as(applyRule(countOnly(ext, filter)), LocalSourceExec.class);
+        assertEquals(15L, as(local.supplier().get().getBlock(0), LongBlock.class).getLong(0));
+    }
+
+    public void testPartitionAllMissMinMaxFoldsNull() {
+        ExternalSourceExec ext = partitionedSource(
+            partitionedSplit(0, buildSplitStatsWithMinMax("age", 10, 20, 100L, 0L), Map.of("date", "2026-12-02"))
+        );
+        LocalSourceExec local = as(applyRule(minMaxCount(ext, dateEquals("2026-12-01"))), LocalSourceExec.class);
+        Page page = local.supplier().get();
+        assertTrue(page.getBlock(0).areAllValuesNull());
+        assertTrue(page.getBlock(1).areAllValuesNull());
+        assertEquals(0L, as(page.getBlock(2), LongBlock.class).getLong(0));
+    }
+
+    public void testPartitionMatchWithoutStatsScansOnlyThatSplit() {
+        SplitStats keep = buildSplitStatsWithMinMax("age", 10, 20, 15L, 0L);
+        ExternalSourceExec ext = partitionedSource(
+            partitionedSplit(0, keep, Map.of("date", "2026-12-01")),
+            partitionedSplit(1, null, Map.of("date", "2026-12-01"))
+        );
+        PhysicalPlan result = applyRule(coveringMinMaxCount(AggregatorMode.INITIAL, ext, dateEquals("2026-12-01")));
+        assertNotNull(matchInitialPage(result));
+        assertEquals(1, remainingSplits(result).size());
+        assertNull(remainingSplits(result).get(0).splitStats());
+    }
+
+    public void testDataConjunctBeforePartitionMissDoesNotNeedStats() {
+        SplitStats keep = buildSplitStatsWithMinMax("age", 10, 20, 15L, 0L);
+        Expression filter = new And(Source.EMPTY, greaterThanOf(AGE, of(0)), dateEquals("2026-12-01"));
+        ExternalSourceExec ext = partitionedSource(
+            partitionedSplit(0, null, Map.of("date", "2026-12-02")),
+            partitionedSplit(1, keep, Map.of("date", "2026-12-01"))
+        );
+        LocalSourceExec local = as(applyRule(countOnly(ext, filter)), LocalSourceExec.class);
+        assertEquals(15L, as(local.supplier().get().getBlock(0), LongBlock.class).getLong(0));
+    }
+
+    public void testMixedMatchWithoutStatsDoesNotAbortSiblings() {
+        SplitStats keep = buildSplitStatsWithMinMax("age", 30, 50, 15L, 0L);
+        Expression filter = new And(Source.EMPTY, dateEquals("2026-12-01"), greaterThanOf(AGE, of(20)));
+        ExternalSourceExec ext = partitionedSource(
+            partitionedSplit(0, keep, Map.of("date", "2026-12-01")),
+            partitionedSplit(1, null, Map.of("date", "2026-12-01"))
+        );
+        PhysicalPlan result = applyRule(coveringMinMaxCount(AggregatorMode.INITIAL, ext, filter));
+        LocalSupplier supplier = matchInitialPage(result);
+        assertNotNull(supplier);
+        Page page = supplier.get();
+        assertEquals(30, as(page.getBlock(0), IntBlock.class).getInt(0));
+        assertEquals(15L, as(page.getBlock(4), LongBlock.class).getLong(0));
+        assertEquals(1, remainingSplits(result).size());
+        assertNull(remainingSplits(result).get(0).splitStats());
+    }
+
+    /** An integer bound against a long column stays AMBIGUOUS until the data subtree is rewritten. */
+    public void testMixedIntegerBoundOnLongColumnFolds() {
+        ReferenceAttribute ts = referenceAttribute("ts", DataType.LONG);
+        SplitStats match = buildSplitStatsWithMinMax("ts", 100L, 110L, 2L, 0L);
+        Expression filter = new And(Source.EMPTY, dateEquals("2026-12-01"), greaterThanOf(ts, of(50)));
+        ExternalSourceExec ext = partitionedSource(List.of(ts), partitionedSplit(0, match, Map.of("date", "2026-12-01")));
+        LocalSourceExec local = as(applyRule(countOnly(ext, filter)), LocalSourceExec.class);
+        assertEquals(2L, as(local.supplier().get().getBlock(0), LongBlock.class).getLong(0));
+    }
+
+    public void testCoalescedPartitionMissChildIsFoldedAway() {
+        ExternalSourceExec ext = partitionedSource(
+            new CoalescedSplit(
+                "parquet",
+                List.of(
+                    partitionedSplit(0, buildSplitStatsWithMinMax("age", 10, 20, 15L, 0L), Map.of("date", "2026-12-01")),
+                    partitionedSplit(1, buildSplitStatsWithMinMax("age", 10, 20, 99L, 0L), Map.of("date", "2026-12-02"))
+                )
+            )
+        );
+        LocalSourceExec local = as(applyRule(countOnly(ext, dateEquals("2026-12-01"))), LocalSourceExec.class);
+        assertEquals(15L, as(local.supplier().get().getBlock(0), LongBlock.class).getLong(0));
+    }
+
+    public void testCoalescedPartitionAmbiguousChildScansTheGroup() {
+        SplitStats matchChild = buildSplitStatsWithMinMax("age", 30, 50, 100L, 0L);
+        CoalescedSplit glue = new CoalescedSplit(
+            "parquet",
+            List.of(
+                partitionedSplit(0, matchChild, Map.of("date", "2026-12-01")),
+                partitionedSplit(1, buildSplitStatsWithMinMax("age", 10, 80, 40L, 0L), Map.of("date", "2026-12-01"))
+            )
+        );
+        Expression filter = new And(Source.EMPTY, dateEquals("2026-12-01"), greaterThanOf(AGE, of(20)));
+        ExternalSourceExec ext = partitionedSource(glue, partitionedSplit(2, matchChild, Map.of("date", "2026-12-02")));
+        PhysicalPlan result = applyRule(coveringCount(ext, filter));
+        assertNull(matchInitialPage(result));
+        assertEquals(List.of(glue), remainingSplits(result));
+    }
+
+    public void testSingleModeScansCoalescedMatchChildrenOnly() {
+        SplitStats matchChild = buildSplitStatsWithMinMax("age", 30, 50, 100L, 0L);
+        FileSplit match = partitionedSplit(0, matchChild, Map.of("date", "2026-12-01"));
+        FileSplit ambiguous = partitionedSplit(2, buildSplitStatsWithMinMax("age", 10, 80, 40L, 0L), Map.of("date", "2026-12-01"));
+        Expression filter = new And(Source.EMPTY, dateEquals("2026-12-01"), greaterThanOf(AGE, of(20)));
+        ExternalSourceExec ext = partitionedSource(
+            new CoalescedSplit(
+                "parquet",
+                List.of(match, partitionedSplit(1, buildSplitStatsWithMinMax("age", 30, 50, 99L, 0L), Map.of("date", "2026-12-02")))
+            ),
+            ambiguous
+        );
+        PhysicalPlan result = applyRule(coveringMinMaxCount(AggregatorMode.SINGLE, ext, filter));
+        assertNull(matchInitialPage(result));
+        assertEquals(List.of(match, ambiguous), remainingSplits(result));
+    }
+
+    public void testMvContainsOfNullPartition() {
+        Map<String, Object> hiveDefault = new HashMap<>();
+        hiveDefault.put("date", null);
+        ExternalSourceExec ext = partitionedSource(partitionedSplit(0, buildSplitStatsWithMinMax("age", 10, 20, 40L, 0L), hiveDefault));
+        Expression literal = new MvContains(Source.EMPTY, DATE, Literal.keyword(Source.EMPTY, "2026-12-01"));
+        LocalSourceExec missed = as(applyRule(countOnly(ext, literal)), LocalSourceExec.class);
+        assertEquals(0L, as(missed.supplier().get().getBlock(0), LongBlock.class).getLong(0));
+
+        // mv_contains(null, null) is true, and NOT of that is false. Neither may be folded from "empty set".
+        Expression self = new MvContains(Source.EMPTY, DATE, DATE);
+        AggregateExec scan = countOnly(ext, self);
+        assertSame(scan, applyRule(scan));
+        AggregateExec scanNot = countOnly(ext, new Not(Source.EMPTY, self));
+        assertSame(scanNot, applyRule(scanNot));
+    }
+
+    public void testPartitionMissOrScansTheUndecidedSplit() {
+        SplitStats keep = buildSplitStatsWithMinMax("age", 10, 20, 15L, 0L);
+        Expression filter = new Or(Source.EMPTY, dateEquals("2026-12-01"), greaterThanOf(AGE, of(0)));
+        FileSplit undecided = partitionedSplit(0, null, Map.of("date", "2026-12-02"));
+        ExternalSourceExec ext = partitionedSource(undecided, partitionedSplit(1, keep, Map.of("date", "2026-12-01")));
+        PhysicalPlan result = applyRule(coveringCount(ext, filter));
+        LocalSupplier supplier = matchInitialPage(result);
+        assertNotNull(supplier);
+        Page page = supplier.get();
+        assertEquals(15L, as(page.getBlock(0), LongBlock.class).getLong(0));
+        assertEquals(List.of(undecided), remainingSplits(result));
+    }
+
     // --- helpers ---
 
     private static void assertCoveringMatchRefusesPerAggFilter(NamedExpression agg) {
@@ -1242,6 +1532,51 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
 
     private static List<Attribute> defaultAttrs() {
         return List.of(referenceAttribute("x", DataType.INTEGER), AGE, SCORE, SALARY);
+    }
+
+    private static AggregateExec minMaxCount(ExternalSourceExec ext, Expression filter) {
+        return aggregateExec(
+            new FilterExec(Source.EMPTY, ext, filter),
+            alias("mn", new Min(Source.EMPTY, AGE)),
+            alias("mx", new Max(Source.EMPTY, AGE)),
+            countStarAlias()
+        );
+    }
+
+    private static AggregateExec countOnly(ExternalSourceExec ext, Expression filter) {
+        return aggregateExec(new FilterExec(Source.EMPTY, ext, filter), countStarAlias());
+    }
+
+    private static Expression dateEquals(String value) {
+        return equalsOf(DATE, Literal.keyword(Source.EMPTY, value));
+    }
+
+    private static ExternalSourceExec partitionedSource(ExternalSplit... splits) {
+        return partitionedSource(List.of(), splits);
+    }
+
+    private static ExternalSourceExec partitionedSource(List<Attribute> extra, ExternalSplit... splits) {
+        List<Attribute> attrs = new ArrayList<>(defaultAttrs());
+        attrs.add(DATE);
+        attrs.addAll(extra);
+        return new ExternalSourceExec(
+            Source.EMPTY,
+            "file:///test.parquet",
+            "parquet",
+            attrs,
+            Map.of(),
+            Map.of(SourceStatisticsSerializer.PARTITION_COLUMNS_KEY, List.of("date")),
+            null,
+            null
+        ).withSplits(List.of(splits));
+    }
+
+    private static FileSplit partitionedSplit(int index, SplitStats stats, Map<String, Object> partitionValues) {
+        StoragePath path = StoragePath.of("file:///split" + (index + 1) + ".parquet");
+        if (stats != null) {
+            return FileSplit.withSplitStats("parquet", path, 0, 100, "parquet", Map.of(), partitionValues, null, stats);
+        }
+        return new FileSplit("parquet", path, 0, 100, "parquet", Map.of(), partitionValues, null, null);
     }
 
     private static FileSplit fileSplit(int index, SplitStats stats) {

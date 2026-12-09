@@ -300,6 +300,10 @@ public class TextFieldTypeTests extends FieldTypeTestCase {
         // max_chars counts code points (3), not UTF-16 chars (6) or UTF-8 bytes (12)
         BytesRef emoji = new BytesRef("😀😀😀");
         assertEquals(Intervals.fixField("field._index_prefix", Intervals.term(emoji)), ft.prefixIntervals(emoji, MOCK_CONTEXT));
+
+        ft.setIndexPrefixes(19, 19);
+        // One clause per field, even when many token lengths are shorter than min_chars.
+        assertEquals(2, ft.prefixIntervals(new BytesRef("a"), MOCK_CONTEXT).pullUpDisjunctions().size());
     }
 
     public void testWildcardIntervalsWithIndexedPrefixes() {

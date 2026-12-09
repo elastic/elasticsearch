@@ -59,6 +59,7 @@ import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IOFunction;
 import org.apache.lucene.util.automaton.Automata;
 import org.apache.lucene.util.automaton.Automaton;
+import org.apache.lucene.util.automaton.CompiledAutomaton;
 import org.apache.lucene.util.automaton.Operations;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.columnar.string.DictionaryPolicy;
@@ -818,16 +819,21 @@ public final class TextFieldMapper extends FieldMapper {
             }
             // escape wildcard characters to match the prefix literally
             String escaped = prefix.replaceAll("[*?\\\\]", "\\\\$0");
-            List<IntervalsSource> sources = new ArrayList<>();
             // tokens of at least min_chars, by their min_chars long prefix in the prefix subfield
-            String wildcardTerm = escaped + "?".repeat(minChars - length);
-            sources.add(Intervals.fixField(name(), Intervals.wildcard(new BytesRef(wildcardTerm), IndexSearcher.getMaxClauseCount())));
-            // shorter tokens, on the parent field
-            sources.add(Intervals.term(term));
-            for (int extra = 1; extra < minChars - length; extra++) {
-                sources.add(Intervals.wildcard(new BytesRef(escaped + "?".repeat(extra)), IndexSearcher.getMaxClauseCount()));
+            int missing = minChars - length;
+            int maxExpansions = IndexSearcher.getMaxClauseCount();
+            String wildcardTerm = escaped + "?".repeat(missing);
+            IntervalsSource indexedPrefixes = Intervals.fixField(name(), Intervals.wildcard(new BytesRef(wildcardTerm), maxExpansions));
+            if (missing == 1) {
+                return Intervals.or(indexedPrefixes, Intervals.term(term));
             }
-            return Intervals.or(sources);
+            // Match all shorter tokens in a single clause on the parent field.
+            Automaton suffix = Operations.repeat(Automata.makeAnyChar(), 0, missing - 1);
+            Automaton shortTokens = Operations.concatenate(Automata.makeString(prefix), suffix);
+            return Intervals.or(
+                indexedPrefixes,
+                Intervals.multiterm(new CompiledAutomaton(shortTokens, true, false), maxExpansions, prefix + "*")
+            );
         }
 
         @Override

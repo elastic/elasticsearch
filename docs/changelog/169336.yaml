@@ -12,8 +12,8 @@ breaking:
     `mappings` or by the first file under `first_file_wins`, a later file is read with it even if
     the file has more columns than the limit. Under `first_file_wins`, a later compressed NDJSON
     file that wide read in parallel was previously refused, and so was a later CSV or TSV file that wide with a
-    header row, or without one when it was compressed with gzip or zstd or had
-    `multi_value_syntax` set to `brackets`.
+    header row, or without one when it was read in parallel and was compressed with gzip or zstd
+    or had `multi_value_syntax` set to `brackets`.
   impact: >-
     Under `first_file_wins`, a later file with more columns or fields than
     `esql.external.schema_max_fields` allows, behind a narrower first file, is now read rather

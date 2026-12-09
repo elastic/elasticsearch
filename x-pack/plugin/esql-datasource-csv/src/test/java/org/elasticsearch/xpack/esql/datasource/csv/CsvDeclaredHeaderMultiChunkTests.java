@@ -147,8 +147,9 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
     }
 
     /**
-     * A declared read is not capped by the file's width, so every chunk after the first charges the scratch it builds to
-     * bind the declaration against the header names chunk 0 passed down, and releases it once bound.
+     * A declared read is not held to {@code schema_max_fields}, only to {@code CsvFormatReader.MAX_HEADER_SPLIT_COLUMNS},
+     * so every chunk after the first charges the scratch it builds to bind the declaration against the header names
+     * chunk 0 passed down, and releases it once bound.
      */
     public void testLaterChunksChargeTheDeclaredHeaderBinding() throws Exception {
         int columns = ExternalSourceSettings.DEFAULT_SCHEMA_MAX_FIELDS * 5;

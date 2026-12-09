@@ -2843,7 +2843,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * {@code withDeclaredProvenanceBinding(true)} no longer lifts the column cap: an unpinned {@code metadata()}
+     * {@code withDeclaredProvenanceBinding(true)} does not lift the column cap: an unpinned {@code metadata()}
      * resolves the footer's schema and is held to {@code schema_max_fields} whatever the provenance.
      */
     public void testTheWidthCapBoundsADeclaredReadToo() throws Exception {

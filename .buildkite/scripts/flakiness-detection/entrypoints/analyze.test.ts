@@ -203,12 +203,13 @@ describe("summarizeJobReport", () => {
       batches: [batch(3), batch(4)],
       perTest: [row("Real", 1), row("Mixed", 3, "listed"), row("Mixed", 1), row("Passed", 0), row("Listed", 2, "listed")],
       tempDirExhaustedClasses: [],
-      totals: { iterations: 0, realFailures: 4, exemptedFailures: 2, suiteTimeoutMarkers: 3, tempDirExhaustedMarkers: 0, successfulCases: 0 },
+      totals: { iterations: 0, realFailures: 4, exemptedFailures: 2, suiteTimeoutMarkers: 3, tempDirExhaustedMarkers: 1, successfulCases: 0 },
     };
     expect(summarizeJobReport(report)).toEqual({
       realFailures: 4,
       exemptedFailures: 2,
       suiteTimeouts: 3,
+      tempDirExhaustedMarkers: 1,
       totalCases: 7,
       failingClasses: ["Real", "Mixed"],
     });
@@ -225,7 +226,14 @@ describe("payloadFromSummary", () => {
     oomDetected: false,
     taskSkipped: false,
   });
-  const exemptedOnly: JobReportSummary = { realFailures: 0, exemptedFailures: 2, suiteTimeouts: 0, totalCases: 3, failingClasses: [] };
+  const exemptedOnly: JobReportSummary = {
+    realFailures: 0,
+    exemptedFailures: 2,
+    suiteTimeouts: 0,
+    tempDirExhaustedMarkers: 0,
+    totalCases: 3,
+    failingClasses: [],
+  };
 
   test("a job whose only failures are exempted is exempted and carries their count", () => {
     expect(payloadFromSummary(status(1), exemptedOnly)).toEqual({
@@ -244,9 +252,18 @@ describe("payloadFromSummary", () => {
     });
   });
 
-  test("the exempted count is kept when a timeout or a real failure decides the outcome", () => {
+  test("the exempted count is kept when a timeout, a marker or a real failure decides the outcome", () => {
     expect(payloadFromSummary(status(124), exemptedOnly)).toMatchObject({ outcome: "timeout", timedOut: true, exemptedFailures: 2 });
-    const mixed: JobReportSummary = { realFailures: 1, exemptedFailures: 2, suiteTimeouts: 1, totalCases: 5, failingClasses: ["org.acme.FlakyIT"] };
+    expect(payloadFromSummary(status(1), { ...exemptedOnly, suiteTimeouts: 1 })).toMatchObject({ outcome: "infra_fail", exemptedFailures: 2 });
+    expect(payloadFromSummary(status(1), { ...exemptedOnly, tempDirExhaustedMarkers: 1 })).toMatchObject({ outcome: "infra_fail", exemptedFailures: 2 });
+    const mixed: JobReportSummary = {
+      realFailures: 1,
+      exemptedFailures: 2,
+      suiteTimeouts: 1,
+      tempDirExhaustedMarkers: 0,
+      totalCases: 5,
+      failingClasses: ["org.acme.FlakyIT"],
+    };
     expect(payloadFromSummary(status(1), mixed)).toMatchObject({
       outcome: "flaky_detected",
       realFailures: 1,

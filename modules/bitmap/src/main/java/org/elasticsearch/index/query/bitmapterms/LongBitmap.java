@@ -9,19 +9,18 @@
 
 package org.elasticsearch.index.query.bitmapterms;
 
+import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.NumericUtils;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.roaringbitmap.longlong.PeekableLongIterator;
 import org.roaringbitmap.longlong.Roaring64Bitmap;
 
-import java.io.ByteArrayInputStream;
-import java.io.DataInputStream;
+import java.io.DataInput;
 import java.io.EOFException;
 import java.io.IOException;
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.util.Arrays;
 
 /**
  * This wraps {@link Roaring64Bitmap} to make a 64-bit roaring bitmap safe to hand to a
@@ -110,11 +109,17 @@ public final class LongBitmap implements BitmapValues {
      * @throws IllegalArgumentException if a valid bitmap is followed by trailing bytes
      */
     public static LongBitmap deserializePortable(byte[] bytes, int minHigh, int maxHigh) throws IOException {
-        byte[] kept = keptBuckets(bytes, minHigh, maxHigh);
+        ByteBuffer kept = keptBuckets(bytes, minHigh, maxHigh);
         Roaring64Bitmap bitmap = new Roaring64Bitmap();
-        // deserializePortable, never deserialize: the latter reads Roaring64Bitmap's own layout, not
-        // the cross-language format clients send.
-        bitmap.deserializePortable(new DataInputStream(new ByteArrayInputStream(kept)));
+        try {
+            // deserializePortable, never deserialize: the latter reads Roaring64Bitmap's own layout, not
+            // the cross-language format clients send.
+            bitmap.deserializePortable(new ByteBufferDataInput(kept));
+        } catch (BufferUnderflowException e) {
+            EOFException eof = new EOFException("truncated or malformed 64-bit RoaringBitmap");
+            eof.initCause(e);
+            throw eof;
+        }
         return new LongBitmap(bitmap);
     }
 
@@ -123,9 +128,11 @@ public final class LongBitmap implements BitmapValues {
      * the buckets {@link #keepsBucket} keeps. The library's reader then builds just those, and has no
      * means of its own to step over a bucket without decoding it.
      */
-    private static byte[] keptBuckets(byte[] bytes, int minHigh, int maxHigh) throws IOException {
+    private static ByteBuffer keptBuckets(byte[] bytes, int minHigh, int maxHigh) throws IOException {
         ByteBuffer buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
-        ByteBuffer kept;
+        // Start and end offsets of each kept bucket, key included, so the copy can be sized exactly.
+        int[] keptRanges = new int[16];
+        int keptBytes = 0;
         long keptCount = 0;
         long bucketCount;
         try {
@@ -133,8 +140,6 @@ public final class LongBitmap implements BitmapValues {
             if (bucketCount < 0 || bucketCount > 0xFFFFFFFFL) {
                 throw new IOException("invalid bucket count " + bucketCount);
             }
-            kept = ByteBuffer.allocate(bytes.length).order(ByteOrder.LITTLE_ENDIAN);
-            kept.position(Long.BYTES);
             long previousHigh = -1;
             for (long i = 0; i < bucketCount; i++) {
                 int start = buffer.position();
@@ -147,7 +152,10 @@ public final class LongBitmap implements BitmapValues {
                 // way, as a skipped one.
                 skipSerializedBitmap(buffer);
                 if (keepsBucket(high, minHigh, maxHigh)) {
-                    kept.put(bytes, start, buffer.position() - start);
+                    keptRanges = ArrayUtil.grow(keptRanges, 2 * (int) keptCount + 2);
+                    keptRanges[2 * (int) keptCount] = start;
+                    keptRanges[2 * (int) keptCount + 1] = buffer.position();
+                    keptBytes += buffer.position() - start;
                     keptCount++;
                 }
             }
@@ -165,10 +173,104 @@ public final class LongBitmap implements BitmapValues {
             );
         }
         if (keptCount == bucketCount) {
-            return bytes;
+            return ByteBuffer.wrap(bytes);
         }
-        kept.putLong(0, keptCount);
-        return Arrays.copyOf(kept.array(), kept.position());
+        ByteBuffer kept = ByteBuffer.allocate(Long.BYTES + keptBytes).order(ByteOrder.LITTLE_ENDIAN).putLong(keptCount);
+        for (int i = 0; i < keptCount; i++) {
+            int start = keptRanges[2 * i];
+            kept.put(bytes, start, keptRanges[2 * i + 1] - start);
+        }
+        return kept.flip();
+    }
+
+    /**
+     * Feeds {@link Roaring64Bitmap#deserializePortable}, which only reads a {@link DataInput}, straight
+     * from memory. Through a {@code DataInputStream} every 16-bit value costs a {@code readFully} call,
+     * which made decoding several times slower. Reads big-endian, as {@link DataInput} specifies.
+     */
+    private static final class ByteBufferDataInput implements DataInput {
+        private final ByteBuffer buffer;
+
+        ByteBufferDataInput(ByteBuffer buffer) {
+            this.buffer = buffer.duplicate().order(ByteOrder.BIG_ENDIAN);
+        }
+
+        @Override
+        public void readFully(byte[] b) {
+            buffer.get(b);
+        }
+
+        @Override
+        public void readFully(byte[] b, int off, int len) {
+            buffer.get(b, off, len);
+        }
+
+        @Override
+        public int skipBytes(int n) {
+            int skipped = Math.min(Math.max(n, 0), buffer.remaining());
+            buffer.position(buffer.position() + skipped);
+            return skipped;
+        }
+
+        @Override
+        public boolean readBoolean() {
+            return buffer.get() != 0;
+        }
+
+        @Override
+        public byte readByte() {
+            return buffer.get();
+        }
+
+        @Override
+        public int readUnsignedByte() {
+            return Byte.toUnsignedInt(buffer.get());
+        }
+
+        @Override
+        public short readShort() {
+            return buffer.getShort();
+        }
+
+        @Override
+        public int readUnsignedShort() {
+            return Short.toUnsignedInt(buffer.getShort());
+        }
+
+        @Override
+        public char readChar() {
+            return buffer.getChar();
+        }
+
+        @Override
+        public int readInt() {
+            return buffer.getInt();
+        }
+
+        @Override
+        public long readLong() {
+            return buffer.getLong();
+        }
+
+        @Override
+        public float readFloat() {
+            return buffer.getFloat();
+        }
+
+        @Override
+        public double readDouble() {
+            return buffer.getDouble();
+        }
+
+        @Override
+        public String readLine() {
+            throw new UnsupportedOperationException("the portable format holds no text");
+        }
+
+        @Override
+        public String readUTF() {
+            throw new UnsupportedOperationException("the portable format holds no text");
+        }
     }
 
     /**

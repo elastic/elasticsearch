@@ -13,6 +13,7 @@ import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.search.ReferenceManager;
 import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.ElasticsearchParseException;
 import org.elasticsearch.action.admin.indices.create.AutoCreateAction;
 import org.elasticsearch.action.termvectors.EnsureDocsSearchableAction;
 import org.elasticsearch.blobcache.BlobCacheMetrics;
@@ -27,8 +28,11 @@ import org.elasticsearch.cluster.coordination.PreVoteCollector;
 import org.elasticsearch.cluster.coordination.stateless.AtomicRegisterPreVoteCollector;
 import org.elasticsearch.cluster.coordination.stateless.SingleNodeReconfigurator;
 import org.elasticsearch.cluster.coordination.stateless.StoreHeartbeatService;
+import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.DataStreamLifecycle;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
+import org.elasticsearch.cluster.metadata.MappingMetadata;
 import org.elasticsearch.cluster.metadata.MetadataCreateDataStreamService;
 import org.elasticsearch.cluster.metadata.MetadataCreateIndexService;
 import org.elasticsearch.cluster.metadata.MetadataMappingService;
@@ -95,6 +99,7 @@ import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.PostRecoveryMerger;
 import org.elasticsearch.indices.breaker.BreakerSettings;
 import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
+import org.elasticsearch.indices.cluster.IndicesClusterStateService;
 import org.elasticsearch.indices.recovery.DataNodeRecoveryThrottlingSettings;
 import org.elasticsearch.indices.recovery.RecoveryGate;
 import org.elasticsearch.indices.recovery.RecoveryGateMonitor;
@@ -1433,8 +1438,6 @@ public class StatelessPlugin extends Plugin
             TimeSlottedAccumulator.TIME_SLOTS_GRANULARITY_SETTING,
             TimeSlottedAccumulator.TIME_SLOTS_PAST_COUNT_SETTING,
             TimeSlottedAccumulator.TIME_SLOTS_FUTURE_COUNT_SETTING,
-            SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING,
-            SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_PREFETCH_COMMITS_ENABLED_SETTING,
             SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_OPEN_ENGINE_DURING_WARMING_ENABLED_SETTING,
             SharedBlobCacheWarmingService.UPLOAD_PREWARM_MAX_SIZE_SETTING,
             SharedBlobCacheWarmingService.WARM_BYTE_RANGE_THROTTLE_RATIO_SETTING,
@@ -1512,7 +1515,9 @@ public class StatelessPlugin extends Plugin
             RecoveryDirectCancellationService.ENABLE_DIRECT_RECOVERY_CANCELLATIONS_SETTING,
             RecoveryDirectCancellationService.ENABLE_DIRECT_CANCELLATIONS_FOR_SNAPSHOTS_SETTING,
             RecoveryGateMonitor.ENABLE_RECOVERY_GATES_SETTING,
-            RecoveryGateMonitor.RECHECK_INTERVAL_SETTING
+            RecoveryGateMonitor.RECHECK_INTERVAL_SETTING,
+            IndicesClusterStateService.INDICES_RECOVERY_LOCAL_RETRY_ENABLED_SETTING,
+            IndicesClusterStateService.INDICES_RECOVERY_LOCAL_RETRY_MAX_ATTEMPTS_SETTING
         );
     }
 
@@ -2033,6 +2038,12 @@ public class StatelessPlugin extends Plugin
      * Resolves whether this shard's mapping has a {@code @timestamp} field.
      * The result is frozen at search-directory creation; mapping changes after shard open are intentionally stale until
      * relocation or restart.
+     * <p>
+     * An open index asks {@link MapperService}. A closed index has no mapper service, so any stored {@code @timestamp}
+     * field counts. We mostly care about closed data streams, which require that field to be a date. A regular closed
+     * index whose {@code @timestamp} is not a date has no timestamp range, so backfill uses
+     * {@link SharedBlobCacheService#MINIMAL_CACHE_TIMESTAMP} instead of unknown. That edge case is left unhandled on
+     * purpose, so the check stays simple.
      */
     static boolean hasTimestampField(IndicesService indicesService, ShardId shardId) {
         final IndexService indexService = indicesService.indexService(shardId.getIndex());
@@ -2040,7 +2051,33 @@ public class StatelessPlugin extends Plugin
             return false;
         }
         final MapperService mapperService = indexService.mapperService();
-        return mapperService != null && mapperService.mappingLookup().getTimestampFieldType() != null;
+        if (mapperService != null) {
+            return mapperService.mappingLookup().getTimestampFieldType() != null;
+        }
+        final IndexMetadata indexMetadata = indexService.getMetadata();
+        return indexMetadata.getState() == IndexMetadata.State.CLOSE && hasTimestampFieldInMapping(indexMetadata.mapping());
+    }
+
+    /**
+     * Whether the stored mapping declares a {@code @timestamp} field, of any type.
+     * <p>
+     * Closed data streams require this field to be a date. A regular closed index whose {@code @timestamp} is not a
+     * date is an edge case: backfill stores {@link SharedBlobCacheService#MINIMAL_CACHE_TIMESTAMP} instead of unknown.
+     * The type is not checked, so the check stays simple.
+     */
+    static boolean hasTimestampFieldInMapping(@Nullable MappingMetadata mapping) {
+        if (mapping == null) {
+            return false;
+        }
+        final Map<String, Object> source;
+        try {
+            source = mapping.sourceAsMap();
+        } catch (ElasticsearchParseException e) {
+            // The stored mapping was validated when it was put, so it is expected to parse
+            assert false : e;
+            return false;
+        }
+        return source.get("properties") instanceof Map<?, ?> properties && properties.containsKey(DataStream.TIMESTAMP_FIELD_NAME);
     }
 
     protected IndexBlobStoreCacheDirectory createIndexBlobStoreCacheDirectory(

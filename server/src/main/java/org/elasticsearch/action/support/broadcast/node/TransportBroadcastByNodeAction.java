@@ -112,10 +112,7 @@ public abstract class TransportBroadcastByNodeAction<
         Executor executor,
         boolean canTripCircuitBreaker
     ) {
-        // DIRECT + manual fork: NodeRequest shares the parent request, so we DIY-retain across our fork.
-        // (TransportAction.doExecuteForking now retains across the framework fork; we still avoid using it
-        // here so we don't framework-fork and then DIY-fork again.)
-        super(actionName, canTripCircuitBreaker, transportService, actionFilters, request, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        super(actionName, canTripCircuitBreaker, transportService, actionFilters, request, executor);
 
         this.clusterService = clusterService;
         this.transportService = transportService;
@@ -247,11 +244,6 @@ public abstract class TransportBroadcastByNodeAction<
 
     @Override
     protected void doExecute(Task task, Request request, ActionListener<Response> listener) {
-        request.mustIncRef();
-        executor.execute(ActionRunnable.wrapReleasing(listener, request::decRef, l -> doExecuteForked(task, request, l)));
-    }
-
-    private void doExecuteForked(Task task, Request request, ActionListener<Response> listener) {
         assert Transports.assertNotTransportThread("O(#shards) work must always fork to an appropriate executor");
         final var clusterState = clusterService.state();
 

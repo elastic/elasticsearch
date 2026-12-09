@@ -84,7 +84,8 @@ EXPORT void vec_ash_fastscan_bulk_2(const int8_t* codes, const int8_t* tables, c
 }
 
 // int4 rows x int8 query with VPDPBUSD: a 64-byte load is a whole chunk of 128 dimensions, its low nibbles against query
-// dimensions 0-63 of the chunk and its high nibbles against 64-127; a final 64-dimension chunk uses the 256-bit form.
+// dimensions 0-63 of the chunk and its high nibbles against 64-127; a final half chunk of 64 dimensions uses the 256-bit
+// form.
 template <int N>
 static inline void d4q8_vectors_2(const uint8_t* const* as, const int8_t* q, const int32_t dims, int32_t* out) {
     const __m512i mask = _mm512_set1_epi8(0x0F);

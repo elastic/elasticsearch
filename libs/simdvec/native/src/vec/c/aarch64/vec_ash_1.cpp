@@ -90,11 +90,11 @@ EXPORT void vec_ash_fastscan_bulk(const int8_t* codes, const int8_t* tables, con
 }
 
 // --- int4 rows x int8 query (see org.elasticsearch.simdvec.AshInt4Row) ---
-// Each vector is dims / 2 bytes: chunks of 128 dimensions where byte i holds dimension i (low nibble) and 64 + i (high
-// nibble), and a final chunk of 64 dimensions where byte i holds i and 32 + i. SDOT multiplies the nibbles, 0..15, with the
-// signed query bytes and sums four products per 32-bit lane.
+// Each row is dims / 2 bytes: chunks of 128 dimensions where byte i holds dimension i (low nibble) and 64 + i (high
+// nibble), and a final half chunk of 64 dimensions where byte i holds i and 32 + i. SDOT multiplies the nibbles, 0..15,
+// with the signed query bytes and sums four products per 32-bit lane.
 
-// Adds the dot product of the 16 code bytes at `a` with the query slices `qlo` (low nibbles) and `qhi` (high nibbles).
+// Adds the dot product of the 16 row bytes at `a` with the query slices `qlo` (low nibbles) and `qhi` (high nibbles).
 static inline int32x4_t d4q8_step(int32x4_t acc, const uint8_t* a, const int8_t* qlo, const int8_t* qhi) {
     const uint8x16_t x = vld1q_u8(a);
     acc = vdotq_s32(acc, vreinterpretq_s8_u8(vandq_u8(x, vdupq_n_u8(0x0F))), vld1q_s8(qlo));

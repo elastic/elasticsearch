@@ -1063,8 +1063,8 @@ public abstract class SimdVecLibrary {
 
     // --- ASH int4 rows x int8 query ---
     //
-    // `count` consecutive vectors in the AshInt4Row layout, `dims` (a multiple of 64) nibbles each, scored against an int8
-    // query of `dims` bytes. The masked variant scores only the vectors whose bit is set in `mask`, at their positions.
+    // `count` consecutive rows in the AshInt4Row layout, `dims` (a multiple of 64) nibbles each, scored against an int8 query
+    // of `dims` bytes. The masked variant scores only the rows whose bit is set in `mask`, at their positions.
 
     @Function("vec_ash_d4q8_bulk")
     @Critical(fallbackAdapter = Critical.UnsupportedFallback.class)

@@ -22,7 +22,7 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 
 /**
- * Scores rows in the {@link AshInt4Row} layout with the native {@code vec_ash_d4q8} kernels, which give the same dot products
+ * Scores rows in the {@link AshInt4Row} layout with the native {@code vec_ash_d4q8} kernels, which give the same raw scores
  * as {@link AshInt4RowScorer}.
  */
 public final class NativeAshInt4RowScorer implements AshBlockScorer {

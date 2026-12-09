@@ -76,10 +76,10 @@ EXPORT void vec_ash_fastscan_bulk(const int8_t* codes, const int8_t* tables, con
 }
 
 // --- int4 rows x int8 query (see org.elasticsearch.simdvec.AshInt4Row) ---
-// Each vector is dims / 2 bytes: chunks of 128 dimensions where byte i holds dimension i (low nibble) and 64 + i (high
-// nibble), and a final chunk of 64 dimensions where byte i holds i and 32 + i. VPMADDUBSW multiplies the unsigned nibbles,
-// 0..15, with the signed query bytes and adds pairs into i16 (at most 2 * 15 * 127, so it never saturates); the low and
-// high nibble products are added in i16 too (at most 7620), then VPMADDWD widens them into i32 lanes.
+// Each row is dims / 2 bytes: chunks of 128 dimensions where byte i holds dimension i (low nibble) and 64 + i (high
+// nibble), and a final half chunk of 64 dimensions where byte i holds i and 32 + i. VPMADDUBSW multiplies the unsigned
+// nibbles, 0..15, with the signed query bytes and adds pairs into i16 (at most 2 * 15 * 127, so it never saturates); the
+// low and high nibble products are added in i16 too (at most 7620), then VPMADDWD widens them into i32 lanes.
 
 static inline __m256i d4q8_step(__m256i acc, const uint8_t* a, const int8_t* qlo, const int8_t* qhi) {
     const __m256i mask = _mm256_set1_epi8(0x0F);

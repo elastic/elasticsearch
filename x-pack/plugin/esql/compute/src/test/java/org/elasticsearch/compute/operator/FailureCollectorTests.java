@@ -38,6 +38,7 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
 
 public class FailureCollectorTests extends ESTestCase {
+    // Throw-away change to trigger flakiness detection; do not merge.
 
     public void testCollect() throws Exception {
         int maxExceptions = between(1, 100);

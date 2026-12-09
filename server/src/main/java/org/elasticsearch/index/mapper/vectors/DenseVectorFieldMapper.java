@@ -3202,7 +3202,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     VectorIndexType.BBQ_DISK.name
                 );
             }
-            if (indexVersionCreated.onOrAfter(IndexVersions.DISKBBQ_ES970_FORMAT) && experimentalFeaturesEnabled
+            if (indexVersionCreated.onOrAfter(IndexVersions.DISKBBQ_ES970_FORMAT)
+                && experimentalFeaturesEnabled
                 && Build.current().isSnapshot()) {
                 if (usesAshFormat()) {
                     return new ESNextDiskASHVectorsFormat(

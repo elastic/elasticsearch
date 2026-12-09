@@ -113,6 +113,55 @@ count:long   | avg:double | t:datetime               | group:keyword | _approxim
 ;
 
 
+Exact stats with windows by group and time bucket
+required_capability: approximation_v7
+required_capability: approximation_time_series
+required_capability: time_series_window_v1
+required_capability: ts_stats_binary_ops
+request_stored: skip
+
+SET approximation=false\;
+TS many_series
+| STATS count=COUNT(COUNT_OVER_TIME(value, 1h)), avg=AVG(AVG_OVER_TIME(value, 1h)), rate=ROUND(AVG(RATE(requests, 1h)), 6)
+    BY t = TBUCKET(30 minutes), group
+| SORT t, group
+;
+
+documents_found: 240000
+approximation_applied: null
+
+// The 1 hour windows end at the end of each 30 minute time bucket, so the first time bucket only
+// covers the first half hour of points, and the second time bucket covers all points.
+count:long | avg:double | rate:double | t:datetime               | group:keyword
+20000      | 75.5       | 29.361111   | 2024-05-10T00:00:00.000Z | high
+20000      | 25.5       | 9.916667    | 2024-05-10T00:00:00.000Z | low
+20000      | 80.5       | 68.159722   | 2024-05-10T00:30:00.000Z | high
+20000      | 30.5       | 23.020833   | 2024-05-10T00:30:00.000Z | low
+;
+
+
+Approximate stats with windows by group and time bucket
+required_capability: approximation_v7
+required_capability: approximation_time_series
+required_capability: time_series_window_v1
+request_stored: skip
+
+SET approximation={"rows":20000}\;
+TS many_series
+| STATS count=COUNT(COUNT_OVER_TIME(value, 1h)), avg=AVG(AVG_OVER_TIME(value, 1h)) BY t = TBUCKET(30 minutes), group
+| SORT t, group
+;
+
+documents_found: 240000..240100
+approximation_applied: true
+
+count:long   | avg:double | t:datetime               | group:keyword | _approximation_confidence_interval(count):long | _approximation_certified(count):boolean | _approximation_confidence_interval(avg):double | _approximation_certified(avg):boolean
+13000..27000 | 68.0..83.0 | 2024-05-10T00:00:00.000Z | high          | [13000..27000,13000..27000]                    | {any}                                   | [68.0..83.0,68.0..83.0]                        | {any}
+13000..27000 | 18.0..33.0 | 2024-05-10T00:00:00.000Z | low           | [13000..27000,13000..27000]                    | {any}                                   | [18.0..33.0,18.0..33.0]                        | {any}
+13000..27000 | 73.0..88.0 | 2024-05-10T00:30:00.000Z | high          | [13000..27000,13000..27000]                    | {any}                                   | [73.0..88.0,73.0..88.0]                        | {any}
+13000..27000 | 23.0..38.0 | 2024-05-10T00:30:00.000Z | low           | [13000..27000,13000..27000]                    | {any}                                   | [23.0..38.0,23.0..38.0]                        | {any}
+;
+
 Approximate stats by group
 required_capability: approximation_v7
 required_capability: approximation_time_series
@@ -343,4 +392,55 @@ warning:line 3:13: approximation not supported: aggregation function [MAX(RATE(r
 
 m:double
 100.0
+;
+
+
+Warn on no outer aggregation
+required_capability: approximation_v7
+required_capability: approximation_time_series
+request_stored: skip
+
+// The default outer agg is VALUES, which is not approximable.
+SET approximation={"rows":20000}\;
+TS many_series
+| WHERE host == "h00001"
+| STATS rate = RATE(requests) BY t = TBUCKET(30 minutes)
+| KEEP rate, t
+| SORT t
+;
+
+documents_found: 6
+warning:line 4:16: approximation not supported: aggregation function [RATE(requests)] cannot be approximated; in time-series queries, use an outer aggregation function that can be approximated, such as SUM or AVG
+approximation_applied: false
+
+rate:double        | t:datetime
+1.0                | 2024-05-10T00:00:00.000Z
+0.7777777777777778 | 2024-05-10T00:30:00.000Z
+;
+
+
+Warn on no stats
+required_capability: approximation_v7
+required_capability: approximation_time_series
+request_stored: skip
+
+SET approximation={"rows":20000}\;
+TS many_series
+| WHERE host == "h00001"
+| KEEP @timestamp, value
+| SORT @timestamp
+| LIMIT 10
+;
+
+documents_found: 6
+warning:line 2:1: approximation not supported: query must have [STATS] with aggregation function(s) that can be approximated
+approximation_applied: false
+
+@timestamp:datetime      | value:double
+2024-05-10T00:00:00.000Z | 1.0
+2024-05-10T00:10:00.000Z | 0.75
+2024-05-10T00:20:00.000Z | 1.25
+2024-05-10T00:30:00.000Z | 11.0
+2024-05-10T00:40:00.000Z | 10.75
+2024-05-10T00:50:00.000Z | 11.25
 ;

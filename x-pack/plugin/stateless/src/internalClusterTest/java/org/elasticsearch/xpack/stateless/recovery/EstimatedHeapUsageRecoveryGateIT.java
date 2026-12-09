@@ -7,14 +7,13 @@
 
 package org.elasticsearch.xpack.stateless.recovery;
 
+import org.apache.logging.log4j.Level;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.ActiveShardCount;
 import org.elasticsearch.cluster.ClusterInfo;
 import org.elasticsearch.cluster.InternalClusterInfoService;
 import org.elasticsearch.cluster.NodeHeapMetrics;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
-import org.elasticsearch.cluster.routing.allocation.allocator.DesiredBalanceShardsAllocator;
-import org.elasticsearch.cluster.routing.allocation.allocator.ShardsAllocator;
 import org.elasticsearch.cluster.routing.allocation.decider.EnableAllocationDecider;
 import org.elasticsearch.cluster.routing.allocation.decider.ThrottlingAllocationDecider;
 import org.elasticsearch.common.settings.Settings;
@@ -37,10 +36,12 @@ import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.TestTelemetryPlugin;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.MockIndexEventListener;
+import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.AbstractStatelessPluginIntegTestCase;
 import org.elasticsearch.xpack.stateless.allocation.EstimatedHeapUsageAllocationDecider;
+import org.elasticsearch.xpack.stateless.allocation.EstimatedHeapUsageMonitor;
 import org.elasticsearch.xpack.stateless.memory.ShardsMappingSizeCollector;
 import org.elasticsearch.xpack.stateless.memory.StatelessMemoryMetricsService;
 
@@ -251,9 +252,8 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
     /// master never sees the drop. The master must still reroute on its next refresh while the node remains above the high
     /// watermark, or the node's gate will be stuck holding its queued recoveries.
     @TestLogging(
-        value = "org.elasticsearch.xpack.stateless.allocation.EstimatedHeapUsageMonitor:DEBUG,"
-            + "org.elasticsearch.xpack.stateless.recovery.EstimatedHeapUsageRecoveryGateIT:INFO",
-        reason = "show the monitor's reroutes"
+        value = "org.elasticsearch.xpack.stateless.allocation.EstimatedHeapUsageMonitor:DEBUG",
+        reason = "assert the monitor's reroute log"
     )
     public void testMasterReroutesAfterMissedDropBelowHighWatermark() throws Exception {
         // Higher than the 95% default: on a 512MB test heap, a narrower gap between the watermarks leaves the second
@@ -402,10 +402,23 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
         waitNoPendingTasksOnAll();
         assertFalse(gateDecision(nodeA).mayRun());
 
-        // The next ClusterInfo refresh, node A is still (or again) above the high watermark, node B has headroom.
+        // On the next ClusterInfo refresh, node A is still (or again) above the high watermark and node B has headroom, so the
+        // monitor must reroute. Another reroute, such as a late shard-started task, could also pick up the fresh ClusterInfo and
+        // release the gate, so check for the monitor's own reroute. ClusterInfo listeners run before the refresh returns.
         final var blockedCounts = recoveryCounts(nodeA);
-        final long computationsBefore = desiredBalanceAllocator().getStats().computationSubmitted();
-        final ClusterInfo blocked = refreshClusterInfo();
+        final ClusterInfo blocked;
+        try (MockLog mockLog = MockLog.capture(EstimatedHeapUsageMonitor.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "reroute for node A remaining above the high watermark",
+                    EstimatedHeapUsageMonitor.class.getCanonicalName(),
+                    Level.DEBUG,
+                    "estimated heap usages exceeded the high watermark * for nodes [" + nodeAId + "], triggering reroute"
+                )
+            );
+            blocked = refreshClusterInfo();
+            mockLog.assertAllExpectationsMatched();
+        }
         logger.info(
             "--> gate blocked: node A master view [{}%] gate [{}%], {} started, {} queued; node B master view [{}%], {} started",
             percent(blocked, nodeAId),
@@ -418,10 +431,7 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
         assertThat(percent(blocked, nodeAId), greaterThan(highWatermarkPercent));
         assertThat(percent(blocked, nodeBId), lessThan(lowWatermarkPercent));
 
-        // The monitor reroutes because node A remains above the high watermark. The reroute recomputes with the current
-        // ClusterInfo and moves more shards off node A, so its gate opens again.
-        waitNoPendingTasksOnAll();
-        assertThat(desiredBalanceAllocator().getStats().computationSubmitted(), greaterThan(computationsBefore));
+        // The reroute recomputes with the current ClusterInfo and moves more shards off node A, so its gate opens again.
         awaitRecoveryCountStats(Map.of(nodeA, stats -> stats.currentFromStoreQueued() < blockedCounts.queued()));
         logger.info("--> after the refresh: node A {}, node B {}", recoveryCounts(nodeA), recoveryCounts(nodeB));
 
@@ -537,10 +547,6 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
         final NodeHeapMetrics metrics = clusterInfo.getNodeHeapMetrics().get(nodeId);
         assertNotNull("no heap metrics for " + nodeId, metrics);
         return metrics.estimatedUsageAsPercentage();
-    }
-
-    private DesiredBalanceShardsAllocator desiredBalanceAllocator() {
-        return asInstanceOf(DesiredBalanceShardsAllocator.class, internalCluster().getCurrentMasterNodeInstance(ShardsAllocator.class));
     }
 
     private record RecoveryCounts(int started, int active, int queued) {}

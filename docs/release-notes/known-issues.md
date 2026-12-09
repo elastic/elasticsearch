@@ -34,6 +34,10 @@ Known issues are significant defects or limitations that may impact your impleme
 
   Refer to [#163402](https://github.com/elastic/elasticsearch/issues/163402) for further details.
 
+* In a `bool` query, a `term` filter on a term that does not exist in a segment no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, is run against every document in the segment even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0. 
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
+
 ## 9.5.2 [elasticsearch-9.5.2-known-issues]
 
 * A node that doesn't have the [cluster state encryption](/reference/elasticsearch/cluster-state-encryption-key.md) password (`cluster.state.encryption.active_password_id` and the matching `cluster.state.encryption.password.<id>`) can't save cluster state to disk once the cluster state encryption key exists. The elected master creates the key as soon as it has a password, even if no feature uses encryption. A node can be missing the password when, for example:

@@ -118,6 +118,17 @@ public class FieldSemanticsTests extends ESTestCase {
         );
     }
 
+    public void testAnySemanticOutlivesMixedRoles() {
+        IndexFieldCapabilities semantic = caps("body", "semantic_text", false, true, false, true, false, null, Map.of());
+        IndexFieldCapabilities text = caps("body", "text", false, null, Map.of());
+        IndexFieldCapabilities keyword = caps("body", "keyword", false, null, Map.of());
+        assertTrue(of(semantic).anySemantic());
+        assertTrue(of(semantic, text).anySemantic());
+        assertFalse(of(text, keyword).anySemantic());
+        assertTrue(FieldSemantics.merge(of(text, keyword), of(semantic)).anySemantic());
+        assertFalse(FieldSemantics.merge(of(text), of(keyword)).anySemantic());
+    }
+
     public void testSemanticInEveryIndexThatMapsTheField() {
         FieldCapabilitiesResponse response = FieldCapabilitiesResponse.builder()
             .withIndexResponses(

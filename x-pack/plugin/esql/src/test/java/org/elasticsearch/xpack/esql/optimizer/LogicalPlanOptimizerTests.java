@@ -26,6 +26,7 @@ import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -47,6 +48,7 @@ import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.predicate.operator.comparison.BinaryComparison;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.SemanticChunksEsField;
 import org.elasticsearch.xpack.esql.core.util.DateUtils;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
@@ -194,10 +196,12 @@ import static org.elasticsearch.test.MapMatcher.assertMap;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.L;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.ONE;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.THREE;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TWO;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.asLimit;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.assertEqualsIgnoringIds;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.containsIgnoringIds;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.emptySource;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.fieldAttribute;
@@ -12098,6 +12102,49 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
         assertThat(
             e.getMessage(),
             containsString("second argument of [TOP_SNIPPETS(first_name, last_name)] must be a constant, received [last_name]")
+        );
+    }
+
+    /**
+     * {@code TOP_SNIPPETS} returning chunks after {@code SORT | LIMIT}, and an {@code EVAL} of only the call before them, plan the
+     * same: the aliasing {@code EVAL} becomes part of the top projection, so the chunk column is read above the {@code TopN}.
+     */
+    public void testTopSnippetsChunksAreReadAboveTheTopN() {
+        assumeTrue(
+            "requires capability fn_top_snippets_semantic_chunks",
+            EsqlCapabilities.capabilities(TEST_FUNCTION_REGISTRY, false).capabilities().contains("fn_top_snippets_semantic_chunks")
+        );
+        LogicalPlan after = semanticChunksPlan("""
+            FROM semantic_chunks
+            | SORT title
+            | LIMIT 10
+            | EVAL chunks = TOP_SNIPPETS(body, "dragons")
+            | KEEP title, chunks
+            """);
+        LogicalPlan before = semanticChunksPlan("""
+            FROM semantic_chunks
+            | EVAL chunks = TOP_SNIPPETS(body, "dragons")
+            | SORT title
+            | LIMIT 10
+            | KEEP title, chunks
+            """);
+        assertEqualsIgnoringIds(after, before);
+
+        Project project = as(after, Project.class);
+        TopN topN = as(project.child(), TopN.class);
+        EsRelation relation = as(topN.child(), EsRelation.class);
+        Alias chunks = as(project.projections().get(1), Alias.class);
+        FieldAttribute column = as(chunks.child(), FieldAttribute.class);
+        assertThat(column.field(), instanceOf(SemanticChunksEsField.class));
+        assertThat(relation.output(), hasItem(column));
+    }
+
+    private LogicalPlan semanticChunksPlan(String query) {
+        TransportVersion floor = SemanticChunksEsField.ESQL_SEMANTIC_CHUNKS_COLUMN;
+        return optimize(
+            analyzer().minimumTransportVersion(minimumVersion.supports(floor) ? minimumVersion : floor)
+                .addIndex(AnalyzerTestUtils.loadMappingWithSemanticText("mapping-semantic_chunks.json", "semantic_chunks"))
+                .query(query)
         );
     }
 

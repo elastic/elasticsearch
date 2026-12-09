@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Locale;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.getFieldAttribute;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.nullValue;
 
@@ -49,13 +50,21 @@ public class TopSnippetsTypeTests extends ESTestCase {
         }
     }
 
-    /** Reject semantic mode before a caller can fold a type-resolved function. */
-    public void testSemanticIsNotAvailableYet() {
+    /** A constant field has no stored chunks. It must fail type resolution, before a caller can fold the call lexically. */
+    public void testSemanticRejectsAConstantField() {
         assumeSemanticChunksCapability();
         assertThat(
             snippets(options("type", "semantic")).typeResolved().message(),
-            equalTo("'type' option value 'semantic' of [] is not available yet")
+            equalTo("[TOP_SNIPPETS] with \"type\": \"semantic\" cannot return the stored chunks of []: it is computed in the query.")
         );
+    }
+
+    /** Other fields are checked against the mapping by {@code ResolveTopSnippetsChunks}, so type resolution accepts them. */
+    public void testSemanticResolvesForAField() {
+        assumeSemanticChunksCapability();
+        TopSnippets snippets = snippets(getFieldAttribute("body", DataType.KEYWORD), options("type", "semantic"));
+        assertFalse(snippets.typeResolved().unresolved());
+        assertThat(snippets.type(), equalTo(Type.SEMANTIC));
     }
 
     public void testUnknownTypeValue() {
@@ -163,7 +172,11 @@ public class TopSnippetsTypeTests extends ESTestCase {
     }
 
     private static TopSnippets snippets(MapExpression options) {
-        return new TopSnippets(Source.EMPTY, Literal.keyword(Source.EMPTY, "some text"), Literal.keyword(Source.EMPTY, "query"), options);
+        return snippets(Literal.keyword(Source.EMPTY, "some text"), options);
+    }
+
+    private static TopSnippets snippets(Expression field, MapExpression options) {
+        return new TopSnippets(Source.EMPTY, field, Literal.keyword(Source.EMPTY, "query"), options);
     }
 
     /** Builds an options map from alternating names and {@link String}, {@link Integer}, {@link Boolean} or {@code null} values. */

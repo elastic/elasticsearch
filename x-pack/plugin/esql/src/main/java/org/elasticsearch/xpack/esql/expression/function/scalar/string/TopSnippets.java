@@ -135,8 +135,7 @@ public class TopSnippets extends EsqlScalarFunction
     /**
      * How snippets are picked from a {@code semantic_text} field: {@code lexical} scores pieces of the text by words (the original
      * behavior), {@code semantic} returns the chunks stored at index time ranked by the field's embeddings, and {@code auto} picks
-     * chunks when it can. For other fields, {@code auto} uses lexical snippets and {@code semantic} fails verification.
-     * Nothing consumes the choice yet: {@code semantic} fails type resolution.
+     * chunks when it can. Every other field is always lexical. {@code ResolveTopSnippetsChunks} makes the choice on the coordinator.
      */
     public enum Type {
         AUTO("auto"),
@@ -362,13 +361,14 @@ public class TopSnippets extends EsqlScalarFunction
         return resolve(options(), source(), THIRD, allowedOptions(), opts -> {
             validateOptions(opts);
             topSnippetsOptions = topSnippetsOptions(opts);
-            // Implicit casting can fold this call, or an enclosing expression, before post-analysis verification.
-            if (TYPE_OPTION_ENABLED && topSnippetsOptions.type() == Type.SEMANTIC) {
+            // A constant field has no stored chunks. Implicit casting can fold this call, or an enclosing expression, before
+            // ResolveTopSnippetsChunks sees it, so the check cannot wait for that rule. Any other computed field fails there.
+            if (TYPE_OPTION_ENABLED && topSnippetsOptions.type() == Type.SEMANTIC && field().foldable()) {
                 throw new InvalidArgumentException(
-                    "'{}' option value '{}' of [{}] is not available yet",
+                    "[TOP_SNIPPETS] with \"{}\": \"{}\" cannot return the stored chunks of [{}]: it is computed in the query.",
                     TYPE,
                     Type.SEMANTIC.optionValue,
-                    sourceText()
+                    field().sourceText()
                 );
             }
         });
@@ -396,7 +396,7 @@ public class TopSnippets extends EsqlScalarFunction
 
     @Override
     public void postAnalysisVerification(Failures failures) {
-        // The constant-query check lives in postOptimizationVerification, which runs after folding.
+        // Checks live in the AnalysisRegistry overload, and in postOptimizationVerification once the query has folded.
     }
 
     @Override
@@ -596,11 +596,11 @@ public class TopSnippets extends EsqlScalarFunction
         return NodeInfo.create(this, TopSnippets::new, field, query, options);
     }
 
-    Expression field() {
+    public Expression field() {
         return field;
     }
 
-    Expression query() {
+    public Expression query() {
         return query;
     }
 
@@ -631,6 +631,15 @@ public class TopSnippets extends EsqlScalarFunction
     public boolean hasLexicalOnlyOptions() {
         TopSnippetsOptions opts = topSnippetsOptions();
         return opts.highlight() || opts.analyzerName() != null;
+    }
+
+    /**
+     * This call without its {@code type} option, for once the coordinator has settled on lexical snippets. The plan then reads
+     * back from the wire equal to what was sent, and data nodes never see {@code type}.
+     */
+    public TopSnippets withoutTypeOption() {
+        Expression kept = withoutType(options);
+        return kept == options ? this : new TopSnippets(source(), field, query, kept);
     }
 
     /** Older nodes reject {@code type}, and the method is settled before a plan is serialized, so it is not sent. */

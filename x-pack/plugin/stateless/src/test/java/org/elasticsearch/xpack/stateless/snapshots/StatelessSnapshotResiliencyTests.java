@@ -416,6 +416,7 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
             res.add(SharedBlobCacheWarmingService.PREWARMING_RANGE_MINIMIZATION_STEP);
             res.add(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING);
             res.add(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_PREFETCH_COMMITS_ENABLED_SETTING);
+            res.add(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_OPEN_ENGINE_DURING_WARMING_ENABLED_SETTING);
             res.add(SharedBlobCacheWarmingService.UPLOAD_PREWARM_MAX_SIZE_SETTING);
             res.add(SharedBlobCacheWarmingService.WARM_BYTE_RANGE_THROTTLE_RATIO_SETTING);
             res.add(SharedBlobCacheWarmingService.WARM_BYTE_RANGE_PER_FILE_CONCURRENCY_SETTING);
@@ -625,7 +626,8 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
                         searchService,
                         new PITRelocationService(),
                         new StatelessComponents(mock(TranslogReplicator.class), testStatelessPlugin.objectStoreService),
-                        new PitRelocationMetrics(MeterRegistry.NOOP)
+                        new PitRelocationMetrics(MeterRegistry.NOOP),
+                        testStatelessPlugin.cacheWarmingService
                     ),
                     TransportShardRefreshAction.TYPE,
                     new TransportShardRefreshAction(

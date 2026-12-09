@@ -22,38 +22,6 @@ import java.io.IOException;
 public class ValueConversions {
 
     /**
-     * Shorten ipv6-mapped ipv4 IP addresses to 4 bytes
-     */
-    public static BytesRef shortenIpV4Addresses(BytesRef value, BytesRef scratch) {
-        // Same logic as sun.net.util.IPAddressUtil#isIPv4MappedAddress
-        // See https://datatracker.ietf.org/doc/html/rfc4291#section-2.5.5.2
-        if (value.length == 16) {
-            int pos = value.offset;
-            byte[] bytes = value.bytes;
-            boolean isIpV4 = bytes[pos++] == 0
-                && bytes[pos++] == 0
-                && bytes[pos++] == 0
-                && bytes[pos++] == 0
-                && bytes[pos++] == 0
-                && bytes[pos++] == 0
-                && bytes[pos++] == 0
-                && bytes[pos++] == 0
-                && bytes[pos++] == 0
-                && bytes[pos++] == 0
-                && bytes[pos++] == (byte) 0xFF
-                && bytes[pos] == (byte) 0xFF;
-
-            if (isIpV4) {
-                scratch.bytes = value.bytes;
-                scratch.offset = value.offset + 12;
-                scratch.length = 4;
-                return scratch;
-            }
-        }
-        return value;
-    }
-
-    /**
      * Convert binary-encoded versions to strings
      */
     public static BytesRef versionToString(BytesRef value, BytesRef scratch) {

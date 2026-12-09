@@ -1231,7 +1231,11 @@ public class Security extends Plugin
         dlsFlsEnabled.set(XPackSettings.DLS_FLS_ENABLED.get(settings));
         Set<RequestInterceptor> requestInterceptors = Sets.newHashSet(
             new ResizeRequestInterceptor(threadPool, auditTrailService, dlsFlsEnabled.get()),
-            new DownsampleRequestInterceptor(threadPool.getThreadContext(), auditTrailService),
+            new DownsampleRequestInterceptor(
+                threadPool.getThreadContext(),
+                auditTrailService,
+                () -> projectResolver.getProjectMetadata(clusterService.state())
+            ),
             new IndicesAliasesRequestInterceptor(threadPool.getThreadContext(), auditTrailService, dlsFlsEnabled.get()),
             new DatasetDatasourceRequestInterceptor(threadPool.getThreadContext(), auditTrailService)
         );

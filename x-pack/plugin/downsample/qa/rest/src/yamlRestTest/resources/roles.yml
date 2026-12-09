@@ -13,3 +13,10 @@ downsample_unreadable_source_role:
       privileges: [ "manage" ]
     - names: [ "readable-target-*" ]
       privileges: [ "read" ]
+
+# The same privileges on a data stream and on the targets. Its backing indices are only covered through the data stream.
+# Used by downsample-with-security/10_basic.yml.
+downsample_data_stream_role:
+  indices:
+    - names: [ "inherited-metrics-*", "downsample-*" ]
+      privileges: [ "all" ]

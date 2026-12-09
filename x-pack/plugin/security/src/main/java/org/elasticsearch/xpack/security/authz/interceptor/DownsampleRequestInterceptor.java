@@ -9,6 +9,9 @@ package org.elasticsearch.xpack.security.authz.interceptor;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.downsample.DownsampleAction;
 import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.cluster.metadata.DataStream;
+import org.elasticsearch.cluster.metadata.IndexAbstraction;
+import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.xpack.core.security.authz.AuthorizationEngine;
 import org.elasticsearch.xpack.core.security.authz.AuthorizationEngine.AuthorizationInfo;
@@ -20,6 +23,7 @@ import org.elasticsearch.xpack.security.audit.AuditTrailService;
 
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 import static org.elasticsearch.action.support.ContextPreservingActionListener.wrapPreservingContext;
 import static org.elasticsearch.xpack.security.audit.AuditUtil.extractRequestId;
@@ -38,10 +42,16 @@ public final class DownsampleRequestInterceptor implements RequestInterceptor {
 
     private final ThreadContext threadContext;
     private final AuditTrailService auditTrailService;
+    private final Supplier<ProjectMetadata> projectSupplier;
 
-    public DownsampleRequestInterceptor(ThreadContext threadContext, AuditTrailService auditTrailService) {
+    public DownsampleRequestInterceptor(
+        ThreadContext threadContext,
+        AuditTrailService auditTrailService,
+        Supplier<ProjectMetadata> projectSupplier
+    ) {
         this.threadContext = threadContext;
         this.auditTrailService = auditTrailService;
+        this.projectSupplier = projectSupplier;
     }
 
     @Override
@@ -63,19 +73,26 @@ public final class DownsampleRequestInterceptor implements RequestInterceptor {
                 wrapPreservingContext(ActionListener.wrap(authzResult -> {
                     if (authzResult.isGranted()) {
                         listener.onResponse(null);
+                        return;
+                    }
+                    final IndexAbstraction abstraction = projectSupplier.get().getIndicesLookup().get(request.getSourceIndex());
+                    DataStream parentDataStream = abstraction == null ? null : abstraction.getParentDataStream();
+                    // The source inherits the privileges of its parent data stream, so the target can still be within them.
+                    if (parentDataStream != null) {
+                        authorizationEngine.validateIndexPermissionsAreSubset(
+                            requestInfo,
+                            authorizationInfo,
+                            Map.of(parentDataStream.getName(), List.of(request.getTargetIndex())),
+                            wrapPreservingContext(ActionListener.wrap(parentResult -> {
+                                if (parentResult.isGranted()) {
+                                    listener.onResponse(null);
+                                } else {
+                                    accessDenied(requestInfo, authorizationInfo, request, auditTrail, listener);
+                                }
+                            }, listener::onFailure), threadContext)
+                        );
                     } else {
-                        auditTrail.accessDenied(
-                            extractRequestId(threadContext),
-                            requestInfo.getAuthentication(),
-                            requestInfo.getAction(),
-                            request,
-                            authorizationInfo
-                        );
-                        listener.onFailure(
-                            Exceptions.authorizationError(
-                                "Downsampling an index is not allowed when the target index has more permissions than the source index"
-                            )
-                        );
+                        accessDenied(requestInfo, authorizationInfo, request, auditTrail, listener);
                     }
                 }, listener::onFailure), threadContext)
             );
@@ -83,5 +100,26 @@ public final class DownsampleRequestInterceptor implements RequestInterceptor {
         } else {
             return SubscribableListener.nullSuccess();
         }
+    }
+
+    private void accessDenied(
+        RequestInfo requestInfo,
+        AuthorizationInfo authorizationInfo,
+        DownsampleAction.Request request,
+        AuditTrail auditTrail,
+        SubscribableListener<Void> listener
+    ) {
+        auditTrail.accessDenied(
+            extractRequestId(threadContext),
+            requestInfo.getAuthentication(),
+            requestInfo.getAction(),
+            request,
+            authorizationInfo
+        );
+        listener.onFailure(
+            Exceptions.authorizationError(
+                "Downsampling an index is not allowed when the target index has more permissions than the source index"
+            )
+        );
     }
 }

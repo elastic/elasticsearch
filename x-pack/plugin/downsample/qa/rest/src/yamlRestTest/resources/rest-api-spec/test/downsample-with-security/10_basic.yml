@@ -597,3 +597,82 @@ setup:
       indices.get:
         index: .security-7
         expand_wildcards: all
+
+---
+"Downsample a backing index is allowed when the user has the same privileges on the data stream and on the target":
+  - requires:
+      cluster_features: ["downsample.target_index_checks"]
+      test_runner_features: [ headers, allowed_warnings_regex ]
+      reason: "the privileges on the source backing index are inherited from its data stream"
+
+  - do:
+      allowed_warnings_regex:
+        - "index template \\[inherited-metrics-template\\] has index patterns .*"
+      indices.put_index_template:
+        name: inherited-metrics-template
+        body:
+          index_patterns: [ "inherited-metrics-*" ]
+          data_stream: {}
+          template:
+            settings:
+              index:
+                mode: time_series
+            mappings:
+              properties:
+                "@timestamp":
+                  type: date
+                metricset:
+                  type: keyword
+                  time_series_dimension: true
+                value:
+                  type: double
+                  time_series_metric: gauge
+
+  - do:
+      indices.create_data_stream:
+        name: inherited-metrics-foo
+  - is_true: acknowledged
+
+  - do:
+      indices.get_data_stream:
+        name: inherited-metrics-foo
+  - set: { data_streams.0.indices.0.index_name: backing-index }
+
+  - do:
+      indices.put_settings:
+        index: $backing-index
+        body:
+          index.blocks.write: true
+
+  # Control: the user can search the data stream, but its privileges do not match the name of the backing index.
+  - do:
+      headers:
+        Authorization: "Basic ZG93bnNhbXBsZV9kYXRhX3N0cmVhbV91c2VyOmRhdGEtc3RyZWFtLXBhc3N3b3Jk" # downsample_data_stream_user:data-stream-password
+      search:
+        index: inherited-metrics-foo
+  - is_true: hits
+
+  # The effective privileges on the backing index and on the target are the same, so this is what the index lifecycle management
+  # does for a policy stored by this user.
+  - do:
+      headers:
+        Authorization: "Basic ZG93bnNhbXBsZV9kYXRhX3N0cmVhbV91c2VyOmRhdGEtc3RyZWFtLXBhc3N3b3Jk" # downsample_data_stream_user:data-stream-password
+      indices.downsample:
+        index: $backing-index
+        target_index: downsample-1h-$backing-index
+        body: >
+          {
+            "fixed_interval": "1h"
+          }
+  - is_true: acknowledged
+
+---
+teardown:
+  - do:
+      indices.delete_data_stream:
+        name: inherited-metrics-foo
+        ignore: 404
+  - do:
+      indices.delete_index_template:
+        name: inherited-metrics-template
+        ignore: 404

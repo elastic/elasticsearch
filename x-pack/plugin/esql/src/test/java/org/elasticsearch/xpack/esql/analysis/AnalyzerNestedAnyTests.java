@@ -490,6 +490,18 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         );
     }
 
+    public void testCastOfConflictingChildrenThatIsAlsoARuntimeFieldIsRejected() {
+        for (String body : List.of("TO_LONG(items.calc) == 1", "TO_STRING(items.calc) == \"1\"")) {
+            nestedAnalyzer().error(
+                "FROM ne_rt_cast | WHERE NESTED_ANY(" + body + ") | KEEP id",
+                containsString(
+                    "NESTED_ANY cannot read [items.calc]: it is a runtime field of type [long] in some indices and a field of "
+                        + "nested [items] of several types in others"
+                )
+            );
+        }
+    }
+
     public void testRuntimeFieldCannotShareAPredicateWithAnotherChild() {
         nestedAnalyzer().error(
             "FROM ne_rt_mix | WHERE NESTED_ANY(items.calc == 1 AND items.sku == \"a\")",

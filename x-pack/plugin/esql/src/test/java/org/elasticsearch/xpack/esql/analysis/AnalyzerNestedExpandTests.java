@@ -37,8 +37,10 @@ import org.junit.Before;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils.mergedResolution;
@@ -71,6 +73,9 @@ import static org.hamcrest.Matchers.startsWith;
  *     <li>{@code ne_rt_types}: as {@code ne_rt_mix}, but the child is a {@code keyword} and the runtime field a {@code long}.</li>
  *     <li>{@code ne_rt_cross}: two indices, one defines {@code items.a} as a runtime field and maps {@code items.b} as a child of
  *     nested {@code items}, and the other the other way around.</li>
+ *     <li>{@code ne_rt_names}: as {@code ne_rt_mix}, for two names, {@code items.v} and {@code items.v$1}.</li>
+ *     <li>{@code ne_rt_cast}: three indices, one defines {@code items.calc} as a runtime {@code long} and the others map it as a
+ *     child of nested {@code items}, a {@code keyword} and a {@code long}.</li>
  *     <li>{@code ne_ts}: a time-series index with nested {@code items}.</li>
  *     <li>{@code ne_types}: two indices that disagree on the type of {@code v} and {@code items.v} ({@code integer} and
  *     {@code keyword}), and of {@code n} and {@code items.n} ({@code short} and {@code integer}); {@code items.small} is a
@@ -468,6 +473,21 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         assertConsistent(plan);
     }
 
+    public void testTheParentValuesKeptForTwoMergedNamesHaveDifferentNames() {
+        String taken = Attribute.rawTemporaryName("nested_expand", "parent", "items.v");
+        LogicalPlan plan = nestedAnalyzer().query(
+            "FROM ne_rt_names | EVAL `" + taken + "` = \"keep me\" | NESTED_EXPAND items | KEEP id, `" + taken + "`, items.v, `items.v$1`"
+        );
+        List<Eval> evals = new ArrayList<>();
+        plan.forEachDown(Eval.class, evals::add);
+        assertThat(evals, hasSize(3));
+        Set<String> parentValues = new HashSet<>(names(evals.get(1).output()));
+        parentValues.removeAll(names(evals.get(2).output()));
+        assertThat(parentValues, hasSize(2));
+        assertThat(types(plan.output()), contains(DataType.KEYWORD, DataType.KEYWORD, DataType.LONG, DataType.LONG));
+        assertConsistent(plan);
+    }
+
     public void testNamesOnlyOneIndexOwnsAreNotMerged() {
         LogicalPlan plan = nestedAnalyzer().query("FROM ne_rt | NESTED_EXPAND items");
         List<Eval> evals = new ArrayList<>();
@@ -646,6 +666,49 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
                         field("items.a", "long"),
                         new IndexFieldCapabilitiesBuilder("items.b", "long").isRuntimeField(true).build()
                     )
+                )
+            )
+            .addIndex(
+                "ne_rt_names",
+                resolution(
+                    "ne_rt_names",
+                    index(
+                        "ne_rt_names_a",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        new IndexFieldCapabilitiesBuilder("items.v", "long").isRuntimeField(true).build(),
+                        new IndexFieldCapabilitiesBuilder("items.v$1", "long").isRuntimeField(true).build()
+                    ),
+                    index(
+                        "ne_rt_names_b",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.v", "long"),
+                        field("items.v$1", "long")
+                    )
+                )
+            )
+            .addIndex(
+                "ne_rt_cast",
+                resolution(
+                    "ne_rt_cast",
+                    index(
+                        "ne_rt_cast_a",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        new IndexFieldCapabilitiesBuilder("items.calc", "long").isRuntimeField(true).build()
+                    ),
+                    index(
+                        "ne_rt_cast_b",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.calc", "keyword")
+                    ),
+                    index("ne_rt_cast_c", IndexMode.STANDARD, field("id", "keyword"), field("items", "nested"), field("items.calc", "long"))
                 )
             )
             .addIndex("ne_ts", resolution("ne_ts", timeSeriesIndex()))

@@ -138,7 +138,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             null,
             configuration
         );
-        return orRuntimeParents(nested, body, reads, input, predicate);
+        return orRuntimeParents(nested, body, reads, schema, input, predicate);
     }
 
     /**
@@ -151,29 +151,33 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         NestedAny nested,
         Expression body,
         Reads reads,
+        Schema schema,
         LogicalPlan input,
         NestedPredicate predicate
     ) {
         Map<NameId, FieldAttribute> parents = new LinkedHashMap<>();
         List<String> onlyChildren = new ArrayList<>();
-        for (Attribute child : reads.children().values()) {
-            FieldAttribute parent = runtimeParent(input, child.name());
+        for (Attribute attribute : reads.children().values()) {
+            FieldAttribute child = (FieldAttribute) attribute;
+            String name = publicName(schemaOf(child, schema.byName()));
+            FieldAttribute parent = runtimeParent(input, name);
             if (parent == null) {
-                onlyChildren.add(child.name());
+                onlyChildren.add(name);
                 continue;
             }
-            if (parent.dataType() != child.dataType()) {
+            boolean castOfSeveralTypes = child.field() instanceof UnionTypeEsField;
+            if (castOfSeveralTypes || parent.dataType() != child.dataType()) {
                 throw error(
                     nested,
                     "NESTED_ANY cannot read ["
-                        + child.name()
+                        + name
                         + "]: it is a runtime field of type ["
                         + parent.dataType().typeName()
                         + "] in some indices and a field of nested ["
                         + reads.path()
-                        + "] of type ["
-                        + child.dataType().typeName()
-                        + "] in others"
+                        + "] of "
+                        + (castOfSeveralTypes ? "several types" : "type [" + child.dataType().typeName() + "]")
+                        + " in others"
                 );
             }
             parents.put(child.id(), parent);

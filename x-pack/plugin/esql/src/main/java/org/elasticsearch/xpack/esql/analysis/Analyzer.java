@@ -2071,6 +2071,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             List<Alias> parentValues = new ArrayList<>();
             List<Alias> merged = new ArrayList<>();
             Map<String, FieldAttribute> runtimeParents = runtimeFieldsOfTheParent(childrenOutput, path, expand.child());
+            Set<String> takenNames = new HashSet<>();
+            expand.child().output().forEach(attribute -> takenNames.add(attribute.name()));
             for (FieldAttribute child : children) {
                 String relative = child.name().substring(NestedScopeField.PREFIX.length() + path.length() + 1);
                 String childName = path + "." + relative;
@@ -2099,7 +2101,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                             )
                         );
                     }
-                    Alias parentValue = new Alias(expand.source(), parentValueName(expand.child(), childName), parentField, null, true);
+                    Alias parentValue = new Alias(expand.source(), parentValueName(takenNames, childName), parentField, null, true);
                     parentValues.add(parentValue);
                     merged.add(
                         new Alias(
@@ -2121,15 +2123,13 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         }
 
         /**
-         * A name for the parent's value of {@code childName} that no column of {@code input} has. An {@code Eval} replaces a column
-         * of the same name, and the {@code $$} prefix does not keep a query from using it.
+         * A name for the parent's value of {@code childName} that is not in {@code takenNames}, and is added to them. An
+         * {@code Eval} replaces a column of the same name, and the {@code $$} prefix does not keep a query from using it.
          */
-        private static String parentValueName(LogicalPlan input, String childName) {
-            Set<String> names = new HashSet<>();
-            input.output().forEach(attribute -> names.add(attribute.name()));
+        private static String parentValueName(Set<String> takenNames, String childName) {
             String base = Attribute.rawTemporaryName("nested_expand", "parent", childName);
             String name = base;
-            for (int suffix = 1; names.contains(name); suffix++) {
+            for (int suffix = 1; takenNames.add(name) == false; suffix++) {
                 name = base + "$" + suffix;
             }
             return name;

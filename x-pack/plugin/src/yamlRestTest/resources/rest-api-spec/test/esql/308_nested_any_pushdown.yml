@@ -595,6 +595,76 @@ setup:
   - match: { values: [["a"], ["b"]] }
 
 ---
+"a cast of children of several types cannot read a name that is also a runtime field":
+  - do:
+      indices.create:
+        index: na_runtime_cast_a
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            runtime:
+              items.calc:
+                type: long
+                script:
+                  source: "emit(5L)"
+            properties:
+              id: { type: keyword }
+              items:
+                type: nested
+                properties:
+                  sku: { type: keyword }
+  - do:
+      indices.create:
+        index: na_runtime_cast_b
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              id: { type: keyword }
+              items:
+                type: nested
+                properties:
+                  calc: { type: keyword }
+  - do:
+      indices.create:
+        index: na_runtime_cast_c
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              id: { type: keyword }
+              items:
+                type: nested
+                properties:
+                  calc: { type: long }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "na_runtime_cast_a", "_id": "a" } }
+          - { "id": "a", "items": [ { "sku": "x" } ] }
+          - { "index": { "_index": "na_runtime_cast_b", "_id": "b" } }
+          - { "id": "b", "items": [ { "calc": "5" } ] }
+          - { "index": { "_index": "na_runtime_cast_c", "_id": "c" } }
+          - { "id": "c", "items": [ { "calc": 5 } ] }
+  - match: { errors: false }
+  - do:
+      catch: '/NESTED_ANY cannot read \[items.calc\]: it is a runtime field of type \[long\] in some indices and a field of nested \[items\] of several types in others/'
+      esql.query:
+        allow_partial_results: false
+        body:
+          query: 'FROM na_runtime_cast_* | WHERE NESTED_ANY(TO_LONG(items.calc) == 5) | KEEP id | LIMIT 10'
+  - do:
+      esql.query:
+        allow_partial_results: false
+        body:
+          query: 'FROM na_runtime_cast_b, na_runtime_cast_c | WHERE NESTED_ANY(TO_LONG(items.calc) == 5) | KEEP id | SORT id | LIMIT 10'
+  - match: { values: [["b"], ["c"]] }
+
+---
 "A LOOKUP JOIN column named like a nested child is not the runtime field of the parent":
   - do:
       indices.create:

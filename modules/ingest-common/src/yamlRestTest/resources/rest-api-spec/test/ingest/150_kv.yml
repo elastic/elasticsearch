@@ -141,7 +141,7 @@ teardown:
   - match: { items.0.index.status: 500 }
   - match: { items.0.index.error.type: "generation_exception" }
   - match: { items.0.index.error.reason: "Failed to generate the source document" }
-  - match: { items.0.index.error.caused_by.type: "stream_constraints_exception" }
+  - match: { items.0.index.error.caused_by.reason: "/.*nesting.depth.*/" }
 
   - do:
       index:

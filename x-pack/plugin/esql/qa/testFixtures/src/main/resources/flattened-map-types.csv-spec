@@ -145,8 +145,8 @@ f1         | a
 f2         | c
 ;
 
-// Changes a released result: the name is an expression on [attributes], which is null for the index that does not map it. Before
-// children, load read the name from _source there, and u1 had "d".
+// The name is an expression on [attributes], which is null for the index that does not map it. Without children, load reads
+// the name from _source there, where u1 has "d".
 loadOverIndicesWhereOnlySomeMapTheMap
 required_capability: map_value_reads
 
@@ -235,7 +235,7 @@ k1
 ;
 
 // EVAL makes the child from the lookup index a column
-// The map in scope answers: after the command that is the [attributes] it brings in, and no longer the one of FROM. f2 has no match
+// The map in scope answers: after the command that is the [attributes] it brings in, and not the one of FROM. f2 has no match
 keysOfAMapFromALookupIndexKept
 required_capability: map_value_reads
 required_capability: join_lookup_v12

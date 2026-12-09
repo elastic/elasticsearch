@@ -586,7 +586,7 @@ public class IndexResolver {
             if (namedFields == null || flattenedDataTypeEnabled == false || minTransportVersion == null) {
                 return Set.of();
             }
-            if (minTransportVersion.supports(Configuration.ESQL_FLATTENED_KEYS) == false) {
+            if (Configuration.supportsFlattenedKeys(minTransportVersion) == false) {
                 return Set.of();
             }
             Set<String> keys = new HashSet<>();

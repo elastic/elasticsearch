@@ -887,7 +887,8 @@ public class ViewSettingsIT extends AbstractEsqlIntegTestCase {
     /**
      * Where a name under a flattened field is not its key, loading a subfield of a flattened field is rejected under
      * {@code load}, and a view that SETs {@code load} must reject it the same way when the caller set nothing. Where it is its key,
-     * both read it. {@code foo} is flattened in {@code flat_a}; {@code foo.bar} is a keyword in
+     * both read it in an expression, and both reject it in a {@code KEEP}, which takes columns.
+     * {@code foo} is flattened in {@code flat_a}; {@code foo.bar} is a keyword in
      * {@code flat_b}, so {@code foo} is type-conflicted over both; {@code flat_c} maps neither, so over {@code flat_a, flat_c}
      * {@code foo} is flattened in only one index.
      */
@@ -911,9 +912,23 @@ public class ViewSettingsIT extends AbstractEsqlIntegTestCase {
             String error = cases.get(i).get(1) + " is of flattened field type is not supported with unmapped_fields=\"load\"";
             String viewName = "flat_view_" + i;
             if (EsqlCapabilities.Cap.FLATTENED_KEYS.isEnabled()) {
-                run("SET unmapped_fields=\"load\"; " + body).close();
                 assertAcked(createView(viewName, "SET unmapped_fields=\"load\"; " + body));
-                run("FROM " + viewName).close();
+                if (body.endsWith("KEEP foo.a")) {
+                    String unknown = "Unknown column [foo.a]";
+                    expectThrows(
+                        VerificationException.class,
+                        containsString(unknown),
+                        () -> run("SET unmapped_fields=\"load\"; " + body).close()
+                    );
+                    expectThrows(VerificationException.class, containsString(unknown), () -> run("FROM " + viewName).close());
+                    String asExpression = "SET unmapped_fields=\"load\"; " + body.replace("KEEP foo.a", "EVAL a = foo.a | KEEP a");
+                    run(asExpression).close();
+                    assertAcked(createView(viewName + "_eval", asExpression));
+                    run("FROM " + viewName + "_eval").close();
+                } else {
+                    run("SET unmapped_fields=\"load\"; " + body).close();
+                    run("FROM " + viewName).close();
+                }
                 continue;
             }
             expectThrows(VerificationException.class, containsString(error), () -> run("SET unmapped_fields=\"load\"; " + body).close());

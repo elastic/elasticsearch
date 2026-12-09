@@ -206,7 +206,7 @@ id:keyword | host:keyword | missing:keyword | nope:null
 f1         | a            | null            | null
 ;
 
-// Changes a released result: without children the name is loaded from _source, where u1 has "d". Now the map that the join brings
+// Without children the name is loaded from _source, where u1 has "d". With them the map that the join brings
 // in answers, and it has no row for u1.
 loadReadsTheMapOfALookupIndexAndNotSource
 required_capability: flattened_keys

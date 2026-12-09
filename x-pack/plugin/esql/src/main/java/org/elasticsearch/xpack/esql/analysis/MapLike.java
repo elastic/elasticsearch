@@ -15,7 +15,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.FieldExtract;
 
 /**
- * A data type whose value has children: a {@code flattened} field has its keys, a {@code nested} field the fields of its objects.
+ * A data type whose value has children, as a {@code flattened} field has its keys. {@code flattened} is the only such type for now.
  * A column of such a type is a column like any other. A dotted name under it that no column has is a child of it.
  * <p>
  * What a name {@code p.x} means is decided in one place for every map-like type, in this order:

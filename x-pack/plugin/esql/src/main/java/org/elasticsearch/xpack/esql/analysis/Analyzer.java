@@ -2812,12 +2812,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
          * type conflict, so the branch contributes nulls there.
          */
         private static boolean siblingColumnMayBeAChild(Attribute attr) {
-            return attr instanceof UnsupportedAttribute == false
-                && attr instanceof MetadataAttribute == false
-                && MetadataAttribute.isSupported(attr.name()) == false
-                && attr.synthetic() == false
-                && attr.dataType() != NULL
-                && attr.dataType() != UNSUPPORTED;
+            // The same columns that a branch can load from its own _source
+            return siblingColumnMayBeInSource(attr);
         }
 
         /**

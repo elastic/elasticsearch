@@ -748,7 +748,7 @@ id:keyword | attributes.zone:keyword
 k1         | L
 ;
 
-// The map in scope answers: after the command that is the [attributes] it brings in, and no longer the one of FROM. f2 has no match
+// The map in scope answers: after the command that is the [attributes] it brings in, and not the one of FROM. f2 has no match
 keyAlsoTheOldFieldHoldsLookupJoin
 required_capability: flattened_keys
 required_capability: map_value_reads
@@ -965,7 +965,7 @@ id:keyword | attributes.zone:keyword
 k1         | L
 ;
 
-// The map in scope answers: after the command that is the [attributes] it brings in, and no longer the one of FROM. f2 has no match
+// The map in scope answers: after the command that is the [attributes] it brings in, and not the one of FROM. f2 has no match
 keyAlsoTheOldFieldHoldsEnrich
 skip_flattened_rewrite: enrich_on_rejects_flattened
 required_capability: flattened_keys

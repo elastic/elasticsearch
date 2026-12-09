@@ -154,11 +154,11 @@ public abstract class EsqlFetchPhaseTestCase extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * A name under a {@code flattened} field is a field, the key of that name. The node that loads the fetched columns reads
-     * it the way the query phase does, so the key keeps its values.
+     * A name under a {@code flattened} field is the key of that name, read from the field. The node that loads the fetched
+     * columns reads it the way the query phase does, so the key keeps its values.
      */
     public void testFetchesTheKeyOfAFlattenedField() {
-        assumeTrue("a name under a flattened field is a field", EsqlCapabilities.Cap.FLATTENED_KEYS.isEnabled());
+        assumeTrue("a name under a flattened field is its key", EsqlCapabilities.Cap.FLATTENED_KEYS.isEnabled());
         String index = indexName + "_flattened";
         assertAcked(
             indicesAdmin().prepareCreate(index)
@@ -171,7 +171,9 @@ public abstract class EsqlFetchPhaseTestCase extends AbstractEsqlIntegTestCase {
         }
         bulk.setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get();
 
-        Run run = runBoth("FROM " + index + " | SORT unique_sort DESC | LIMIT 3 | KEEP unique_sort, attributes.host.name");
+        Run run = runBoth(
+            "FROM " + index + " | SORT unique_sort DESC | LIMIT 3 | EVAL host = attributes.host.name | KEEP unique_sort, host"
+        );
 
         assertThat(run.rows(), equalTo(List.of(List.of(63L, "host-63"), List.of(62L, "host-62"), List.of(61L, "host-61"))));
         assertFetched(run, 3);

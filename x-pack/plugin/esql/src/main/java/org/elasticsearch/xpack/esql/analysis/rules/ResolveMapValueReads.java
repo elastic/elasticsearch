@@ -35,8 +35,10 @@ import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeSet;
 
 /**
@@ -56,9 +58,8 @@ import java.util.TreeSet;
  * a child, and the name stays an unknown column there. {@code EVAL h = a.host} makes the child a column.
  * <p>
  * The map in scope answers in every mode of {@code unmapped_fields}, and before it: {@link ResolveUnmapped}, which this rule wraps,
- * leaves a name under a map-like column of the input alone. Only a name with no such map is unmapped. That changes released results
- * of {@code nullify}, where the name was a {@code null}, and of {@code load} and {@code load_all}, where it was read from
- * {@code _source}.
+ * leaves a name under a map-like column of the input alone. Only a name with no such map is unmapped, so a name under a map is
+ * never nullified and never loaded from {@code _source}.
  * <p>
  * A column that is map-like in some indices and has another type in others has a type conflict, and is no map until the conflict is
  * resolved. A name under it is not a child, and it is not unmapped either: it is an error in every mode of {@code unmapped_fields}.
@@ -172,24 +173,41 @@ public final class ResolveMapValueReads extends ParameterizedRule<LogicalPlan, L
     /**
      * The fields of one {@code EVAL} are evaluated one after the other, like a chain of {@code EVAL}s, so in
      * {@code EVAL a = attrs, h = a.host} the second field reads from the {@code a} of the first.
+     * <p>
+     * A field that does not resolve, as {@code x} in {@code EVAL x = nope, h = attrs.host}, hides a column of its name from the
+     * fields after it, and what it is itself is not known: a name that is it or is under it is left alone. Every other name is
+     * read, so that the query fails for the field that is wrong and not for a child after it.
      */
     private static LogicalPlan inEval(Eval eval) {
         List<Attribute> scope = new ArrayList<>(eval.child().output());
+        Set<String> unknown = new HashSet<>();
         List<Alias> fields = new ArrayList<>(eval.fields().size());
         boolean changed = false;
         for (Alias field : eval.fields()) {
-            Alias withReads = (Alias) field.transformDown(UnresolvedAttribute.class, name -> read(name, scope));
+            Alias withReads = (Alias) field.transformDown(
+                UnresolvedAttribute.class,
+                name -> isOrIsUnder(name.name(), unknown) ? name : read(name, scope)
+            );
             changed |= withReads != field;
             fields.add(withReads);
-            if (withReads.resolved() == false) {
-                // What a later field sees under this name is not known yet. The fields up to here are resolved in this pass, and
-                // the rest in a later one.
-                fields.addAll(eval.fields().subList(fields.size(), eval.fields().size()));
-                break;
+            if (withReads.resolved()) {
+                define(scope, withReads);
+                unknown.remove(withReads.name());
+            } else {
+                scope.removeIf(a -> a.name().equals(withReads.name()));
+                unknown.add(withReads.name());
             }
-            define(scope, withReads);
         }
         return changed ? new Eval(eval.source(), eval.child(), fields) : eval;
+    }
+
+    private static boolean isOrIsUnder(String name, Set<String> parents) {
+        for (String parent : parents) {
+            if (name.equals(parent) || name.startsWith(parent + ".")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

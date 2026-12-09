@@ -294,8 +294,8 @@ public final class QueryPragmas implements Writeable {
     public static final Setting<Boolean> FETCH_PHASE = Setting.boolSetting("fetch_phase", false);
 
     /**
-     * Whether a name under a {@code flattened} field is a child of it. Turning it off gives one query the behavior from before
-     * children existed, so that a test can compare the two on the same data.
+     * Whether a name under a {@code flattened} field is a child of it. Turning it off for one query makes such a name follow
+     * {@code unmapped_fields} like any other name, so that a test can compare the two on the same data.
      */
     public static final Setting<Boolean> FLATTENED_KEYS = Setting.boolSetting("flattened_keys", true);
 

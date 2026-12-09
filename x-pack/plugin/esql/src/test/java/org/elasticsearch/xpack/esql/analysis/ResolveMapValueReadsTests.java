@@ -36,6 +36,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.analyzer;
+import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
@@ -148,6 +149,14 @@ public class ResolveMapValueReadsTests extends ESTestCase {
         // A field before it that is nullified in the same pass does not hide the map
         plan = flat().statement("SET unmapped_fields=\"nullify\"; FROM flat | EVAL x = nope, h = attrs.host | KEEP h");
         assertThat(mapOf(singleRead(plan)).name(), equalTo("attrs"));
+
+        // A field before it that does not resolve does not make the child an unknown column as well
+        flat().error(
+            "FROM flat | EVAL x = nope, h = attrs.host",
+            allOf(containsString("Unknown column [nope]"), not(containsString("Unknown column [attrs.host]")))
+        );
+        // But a name under a field that does not resolve is left alone, also when a map of that name is in the input
+        flat().error("FROM flat | EVAL attrs = nope, h = attrs.host", containsString("Unknown column [nope]"));
     }
 
     public void testStatsNamesAGroupingByItsText() {
@@ -265,8 +274,8 @@ public class ResolveMapValueReadsTests extends ESTestCase {
 
     /**
      * A {@code PROMQL} command is translated to commands that filter and group, and the names in them are resolved like any other.
-     * A label matcher on a name under a map-like column therefore reads the child, where the label was absent before children
-     * existed. A label that is only grouped by is not read.
+     * A label matcher on a name under a map-like column therefore reads the child, where a name under no map is an absent label.
+     * A label that is only grouped by is not read.
      */
     public void testALabelMatcherInPromqlReadsAChild() {
         EsIndex metrics = new EsIndex(

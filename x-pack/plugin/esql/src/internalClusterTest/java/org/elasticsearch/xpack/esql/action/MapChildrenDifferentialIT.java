@@ -36,7 +36,8 @@ import static org.hamcrest.Matchers.containsString;
  * A differential test for the children of map-like columns, see {@code MapLike}. It runs each query twice and compares.
  * <p>
  * {@link #testQueriesMeanWhatTheyMeantWithoutChildren}: every query of a generated matrix runs once with the pragma
- * {@code flattened_keys=false}, which is the behavior from before children existed, and once as it runs now. A query that fails
+ * {@code flattened_keys=false}, where a name under a map follows {@code unmapped_fields} like any other, and once with
+ * children. A query that fails
  * without children is free to mean anything. A query that succeeds must return the same with them, with four exceptions that are
  * deliberate:
  * <ul>
@@ -319,8 +320,8 @@ public class MapChildrenDifferentialIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * Whether {@code query} reads a name that {@code unmapped_fields="load"} took from {@code _source} before children existed, and
-     * that is now under a map in scope: one that a {@code LOOKUP JOIN} brought in, or one that the query renamed or copied to
+     * Whether {@code query} reads a name that {@code unmapped_fields="load"} takes from {@code _source} without children, and
+     * that is under a map in scope with them: one that a {@code LOOKUP JOIN} brought in, or one that the query renamed or copied to
      * {@code a}. The map answers, whatever {@code _source} has under the name. When the map is a field of the {@code FROM} itself
      * and keeps its name, the released query is an error, so nothing changes there.
      */

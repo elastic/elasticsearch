@@ -88,7 +88,7 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
     /**
      * The transport version that adds {@link #silentMissingKey} to the wire.
      */
-    private static final TransportVersion SILENT_MISSING_KEY = TransportVersion.fromName("esql_field_extract_silent_missing_key");
+    public static final TransportVersion SILENT_MISSING_KEY = TransportVersion.fromName("esql_field_extract_silent_missing_key");
 
     private final Expression field;
     private final Expression path;

@@ -9,22 +9,33 @@ breaking:
   details: >-
     `esql.external.schema_max_fields` and a dataset's `schema_max_fields` now limit the schema a
     query reads with, rather than every file's width. When that schema is already fixed, by
-    `mappings` or by the first file under `first_file_wins`, a later file is read with it even if
-    the file has more columns than the limit. Under `first_file_wins`, a later compressed NDJSON
-    file that wide read in parallel was previously refused, and so was a later CSV or TSV file that wide with a
-    header row, or without one when it was read in parallel and was compressed with gzip or zstd
-    or had `multi_value_syntax` set to `brackets`.
+    `mappings` or by the first file under `first_file_wins`, a later file with more columns than
+    the limit is no longer refused for its width, and is read with that schema. A CSV or TSV file
+    with a header row, and an NDJSON file, skip the columns or fields the schema doesn't name. Under
+    `first_file_wins`, each row of a CSV or TSV file without a header row that has more fields than
+    the schema is a malformed row, which `error_mode` handles. Under `first_file_wins`, a later
+    compressed NDJSON file that wide read in parallel was previously refused, and so was a later
+    CSV or TSV file that wide with a header row, or without one when it was read in parallel and
+    was compressed with gzip or zstd or had `multi_value_syntax` set to `brackets`.
   impact: >-
     Under `first_file_wins`, a later file with more columns or fields than
-    `esql.external.schema_max_fields` allows, behind a narrower first file, is now read rather
-    than refused when it is an NDJSON file compressed with gzip or zstd and parsed in parallel, a
+    `esql.external.schema_max_fields` allows, behind a narrower first file, is no longer refused
+    for its width when it is an NDJSON file compressed with gzip or zstd and parsed in parallel, a
     CSV or TSV file that has a header row, or a headerless CSV or TSV file parsed in parallel that
-    is compressed with gzip or zstd or has `multi_value_syntax` set to `brackets`. In the
+    is compressed with gzip or zstd or has `multi_value_syntax` set to `brackets`. The NDJSON file
+    and the CSV or TSV file with a header row are read, skipping the fields and columns the first
+    file's schema doesn't name. Each row of the headerless file that has more fields than the first
+    file's schema is handled like any row longer than the schema: `fail_fast` fails the query,
+    while `skip_row` and `null_field` drop the row and count it against the error limit. In the
     other direction, a dataset that declares its columns is now refused over a file wider than
     `esql.external.schema_max_fields` can be set to (100,000), where the file was previously
     read: a CSV or TSV file whose header has more than 100,000 columns, a headerless CSV or TSV
     file whose sampled rows have more than 100,000 columns, when it is parsed in parallel and is
     compressed with gzip or zstd or has `multi_value_syntax` set to `brackets`, and an NDJSON file
-    compressed with gzip or zstd and parsed in parallel that has more than 100,000 fields. Affects deployments where
-    ES|QL Data Federation is enabled.
+    compressed with gzip or zstd and parsed in parallel that has more than 100,000 fields. No
+    setting raises 100,000. A compressed headerless CSV or TSV file, or a compressed NDJSON file,
+    can be stored uncompressed instead, since an uncompressed file read with a declared schema
+    isn't sampled, except a CSV or TSV file with `multi_value_syntax` set to `brackets`; otherwise,
+    reduce the file to at most 100,000 columns or fields. Affects deployments where ES|QL Data
+    Federation is enabled.
   notable: false

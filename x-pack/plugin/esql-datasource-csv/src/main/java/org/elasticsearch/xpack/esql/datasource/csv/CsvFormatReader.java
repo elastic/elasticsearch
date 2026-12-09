@@ -3595,8 +3595,9 @@ public class CsvFormatReader implements SegmentableFormatReader {
 
     /**
      * Charges the circuit breaker for the names and attributes a headerless file's schema synthesizes, one per column of
-     * the widest sampled row. The callers cap them at {@link #widthBound}, so this charge bounds the memory and that
-     * bound the count. Release the result once the schema is built.
+     * the widest sampled row. The callers cap the count first, at {@link #widthBound} for {@code metadata()} and at
+     * {@code schema_max_fields} for a read resolving its own schema, so this charge bounds the memory and that cap the
+     * count. Release the result once the schema is built.
      */
     private Releasable chargeSyntheticColumns(int columns) {
         long bytes = (long) columns * HeapEstimates.columnBytes(options.columnPrefix().length() + SYNTHETIC_INDEX_DIGITS);

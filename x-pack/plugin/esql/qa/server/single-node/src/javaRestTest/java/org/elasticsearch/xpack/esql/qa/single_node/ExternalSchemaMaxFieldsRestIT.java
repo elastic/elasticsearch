@@ -203,16 +203,26 @@ public class ExternalSchemaMaxFieldsRestIT extends ESRestTestCase {
 
     /**
      * The same glob gzipped. Parsed in parallel, a compressed file is read by the streaming parse coordinator, which
-     * resolves the first chunk's schema with the anchor's schema already pinned; only {@code COUNT(*)} on a node with
-     * more than one processor goes that way, since a pushed {@code LIMIT} reads single-threaded. Either way the wide
-     * file is read as the uncompressed one is: how a file is compressed does not decide whether it can be read.
+     * resolves the first chunk's schema with the anchor's schema already pinned. Both queries force parallel parsing
+     * with the {@code external_parsing_parallelism} pragma, so the outcome does not depend on the node's processor
+     * count, and neither pushes a {@code LIMIT} into the read, which would read single-threaded: the projected query
+     * sorts instead. The wide file is read as the uncompressed one is: how a file is compressed does not decide whether
+     * it can be read.
      */
     public void testMultiFileFirstFileWinsWithWideLaterGzippedFile() throws IOException {
         for (String ext : List.of("csv", "tsv", "ndjson")) {
             String dataset = datasetName("multi_later_ffw_gz", ext);
             putGlobDataset(dataset, "wide_last_gz_" + ext, ext + ".gz", "first_file_wins", Map.of());
-            assertThat(ext, values(esql("FROM " + dataset + " | STATS c = COUNT(*)")), equalTo(List.of(List.of(3))));
-            assertThat(ext, values(esql("FROM " + dataset + " | KEEP a, b | LIMIT 100")), hasSize(3));
+            assertThat(ext, values(esqlParallel("FROM " + dataset + " | STATS c = COUNT(*)")), equalTo(List.of(List.of(3))));
+            // The wide file has neither a nor b, so its row reads as nulls and sorts last.
+            List<Object> wideRow = new ArrayList<>();
+            wideRow.add(null);
+            wideRow.add(null);
+            assertThat(
+                ext,
+                values(esqlParallel("FROM " + dataset + " | KEEP a, b | SORT a, b")),
+                equalTo(List.of(List.of(1, "foo"), List.of(2, "bar"), wideRow))
+            );
             assertNodeStillServes();
         }
     }
@@ -311,10 +321,11 @@ public class ExternalSchemaMaxFieldsRestIT extends ESRestTestCase {
     }
 
     /**
-     * The same declared read of a gzipped file. Parsed in parallel, which only {@code COUNT(*)} on a node with more
-     * than one processor is here, a compressed file is read by the streaming parse coordinator, whose resolve of the
-     * first chunk runs after the planner has settled the declared schema, so the file's own width must not decide the
-     * read there either. {@code COUNT(*)} runs first, with every column pruned and
+     * The same declared read of a gzipped file. Parsed in parallel, a compressed file is read by the streaming parse
+     * coordinator, whose resolve of the first chunk runs after the planner has settled the declared schema, so the
+     * file's own width must not decide the read there either. Both queries force parallel parsing with the
+     * {@code external_parsing_parallelism} pragma and push no {@code LIMIT} into the read, so both take that path
+     * whatever the node's processor count. {@code COUNT(*)} runs first, with every column pruned and
      * nothing warmed: the state in which the reader carries no schema of its own, so only the schema the planner
      * settled can bound that resolve. The first-file-wins twin above guards the inferred side of the same decision;
      * this one guards the declared side against a change to how the pin travels.
@@ -330,8 +341,12 @@ public class ExternalSchemaMaxFieldsRestIT extends ESRestTestCase {
             String dataset = datasetName("declared_wide_gz", ext);
             DatasetRegistry.putDataset(client(), dataset, DATA_SOURCE, uri("wide." + ext + ".gz"), Map.of(), mappings);
             datasets.add(dataset);
-            assertThat(ext, values(esql("FROM " + dataset + " | STATS c = COUNT(*)")), equalTo(List.of(List.of(1))));
-            assertThat(ext, values(esql("FROM " + dataset + " | KEEP c5, c1000 | LIMIT 10")), equalTo(List.of(List.of(1, 1))));
+            assertThat(ext, values(esqlParallel("FROM " + dataset + " | STATS c = COUNT(*)")), equalTo(List.of(List.of(1))));
+            assertThat(
+                ext,
+                values(esqlParallel("FROM " + dataset + " | KEEP c5, c1000 | SORT c5, c1000")),
+                equalTo(List.of(List.of(1, 1)))
+            );
         }
     }
 
@@ -430,6 +445,18 @@ public class ExternalSchemaMaxFieldsRestIT extends ESRestTestCase {
     private Response esql(String query) throws IOException {
         Request request = new Request("POST", "/_query");
         request.setJsonEntity("{\"query\":\"" + query + "\"}");
+        request.setOptions(RequestOptions.DEFAULT.toBuilder().setWarningsHandler(WarningsHandler.PERMISSIVE));
+        return client().performRequest(request);
+    }
+
+    /**
+     * As {@link #esql}, with parsing parallelism forced above one by the snapshot-only {@code external_parsing_parallelism}
+     * pragma, so a compressed file is read by the streaming parse coordinator whatever the node's processor count. A
+     * {@code LIMIT} pushed into the read still reads single-threaded, so a query meant for that path pushes none.
+     */
+    private Response esqlParallel(String query) throws IOException {
+        Request request = new Request("POST", "/_query");
+        request.setJsonEntity("{\"query\":\"" + query + "\",\"pragma\":{\"external_parsing_parallelism\":\"4\"}}");
         request.setOptions(RequestOptions.DEFAULT.toBuilder().setWarningsHandler(WarningsHandler.PERMISSIVE));
         return client().performRequest(request);
     }

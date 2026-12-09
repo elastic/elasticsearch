@@ -31,6 +31,7 @@ import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Locale;
 
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -1046,8 +1047,13 @@ public class ObjectMapperTests extends MapperServiceTestCase {
                 b.endObject();
             }));
             assertWarnings(
-                ("[enabled: false] is not supported on object [%s] in [%s] index mode and is ignored; "
-                    + "the setting is removed from the mapping").formatted("meta", indexMode)
+                String.format(
+                    Locale.ROOT,
+                    "[enabled: false] is not supported on object [%s] in [%s] index mode and "
+                        + "is ignored; the setting is removed from the mapping",
+                    "meta",
+                    indexMode
+                )
             );
             assertNotNull(mapperService.fieldType("comments.meta.host"));
             String src = mapperService.documentMapper().mappingSource().string();
@@ -1512,8 +1518,13 @@ public class ObjectMapperTests extends MapperServiceTestCase {
                 b.endObject();
             }));
             assertWarnings(
-                ("[enabled: false] is not supported on object [%s] in [%s] index mode and is ignored; "
-                    + "the setting is removed from the mapping").formatted("attributes", indexMode)
+                String.format(
+                    Locale.ROOT,
+                    "[enabled: false] is not supported on object [%s] in [%s] index mode and "
+                        + "is ignored; the setting is removed from the mapping",
+                    "attributes",
+                    indexMode
+                )
             );
             // The setting is ignored, so the children are indexed and the mapping no longer mentions it.
             assertNotNull(mapperService.fieldType("attributes.host"));

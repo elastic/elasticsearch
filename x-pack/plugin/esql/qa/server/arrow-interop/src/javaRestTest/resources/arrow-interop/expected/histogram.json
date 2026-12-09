@@ -1,0 +1,13 @@
+[
+  { "name": "hi", "type": "struct<values: list<double>, counts: list<int64>>", "nullable": true,
+    "metadata": {"elastic:type": "histogram"},
+    "children": [
+      {"name": "values", "type": "list<double>", "nullable": false, "metadata": {}, "children": [{"name": "$data$", "type": "double", "nullable": false, "metadata": {}}]},
+      {"name": "counts", "type": "list<int64>", "nullable": false, "metadata": {}, "children": [{"name": "$data$", "type": "int64", "nullable": false, "metadata": {}}]}
+    ],
+    "values": [
+      { "values": [1, 2.5], "counts": [2, 4] },
+      null,
+      { "values": [], "counts": [] }
+    ] }
+]

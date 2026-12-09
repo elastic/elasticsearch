@@ -747,6 +747,8 @@ DELETE /_query/async/FmdMX2pIang3UWhLRU5QS0lqdlppYncaMUpYQ05oSkpTc3kwZ21EdC1tbFJ
 ::::{note}
 You will also receive the async ID and running status in the `X-Elasticsearch-Async-Id` and `X-Elasticsearch-Async-Is-Running` HTTP headers of the response, respectively.
 Useful if you use a tabular text format like `txt`, `csv` or `tsv`, as you won't receive those fields in the body there.
+
+If your client only exposes the response body, submit `POST /_query/async` with `"wait_for_completion_timeout": 0` and omit `format` to receive the query `id` in the JSON response. Then use that `id` in `GET /_query/async/{id}?format=csv` to retrieve the results as CSV.
 ::::
 
 ## `documents_found` and `values_loaded` [esql-rest-documents-found]

@@ -39,6 +39,7 @@ import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.lucene.search.AutomatonQueries;
 import org.elasticsearch.common.unit.Fuzziness;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.escf.ColumnarOffsetsBuilder;
 import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfColumnBuilder;
 import org.elasticsearch.escf.EscfColumnBuilder.CollisionPolicy;
@@ -47,6 +48,7 @@ import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.EscfColumnTransforms;
 import org.elasticsearch.escf.LuceneBinaryColumn;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.analysis.NamedAnalyzer;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.fielddata.IndexFieldData;
@@ -55,6 +57,7 @@ import org.elasticsearch.index.mapper.BatchMappingContext;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.CompositeSyntheticFieldLoader;
 import org.elasticsearch.index.mapper.DocumentParserContext;
+import org.elasticsearch.index.mapper.FieldArrayContext;
 import org.elasticsearch.index.mapper.FieldMapper;
 import org.elasticsearch.index.mapper.ImmenseTerms;
 import org.elasticsearch.index.mapper.IndexType;
@@ -63,6 +66,7 @@ import org.elasticsearch.index.mapper.Mapper;
 import org.elasticsearch.index.mapper.MapperBuilderContext;
 import org.elasticsearch.index.mapper.SearchAfterTermsEnum;
 import org.elasticsearch.index.mapper.SortedSetDocValuesSyntheticFieldLoaderLayer;
+import org.elasticsearch.index.mapper.SortedSetWithOffsetsDocValuesSyntheticFieldLoaderLayer;
 import org.elasticsearch.index.mapper.SourceValueFetcher;
 import org.elasticsearch.index.mapper.SubFieldPath;
 import org.elasticsearch.index.mapper.TermBasedFieldType;
@@ -121,9 +125,11 @@ public class VersionStringFieldMapper extends FieldMapper {
     static class Builder extends FieldMapper.Builder {
 
         private final Parameter<Map<String, String>> meta = Parameter.metaParam();
+        private final IndexSettings indexSettings;
 
-        Builder(String name) {
+        Builder(String name, IndexSettings indexSettings) {
             super(name);
+            this.indexSettings = indexSettings;
         }
 
         private VersionStringFieldType buildFieldType(MapperBuilderContext context, FieldType fieldtype) {
@@ -138,7 +144,22 @@ public class VersionStringFieldMapper extends FieldMapper {
         @Override
         public VersionStringFieldMapper build(MapperBuilderContext context) {
             FieldType fieldtype = new FieldType(Defaults.FIELD_TYPE);
-            return new VersionStringFieldMapper(leafName(), fieldtype, buildFieldType(context, fieldtype), builderParams(this, context));
+            return new VersionStringFieldMapper(
+                leafName(),
+                fieldtype,
+                buildFieldType(context, fieldtype),
+                builderParams(this, context),
+                offsetsFieldName(context)
+            );
+        }
+
+        @Nullable
+        private String offsetsFieldName(MapperBuilderContext context) {
+            if (indexSettings.getIndexVersionCreated().before(IndexVersions.COLUMNAR_PRESERVES_ARRAY_ORDER)) {
+                return null;
+            }
+            // Version fields have no multi_value parameter, so they always accept arrays.
+            return FieldArrayContext.getOffsetsFieldName(context, indexSettings.getMode().isStrictColumnar(), true, true, this);
         }
 
         @Override
@@ -147,7 +168,7 @@ public class VersionStringFieldMapper extends FieldMapper {
         }
     }
 
-    public static final TypeParser PARSER = new TypeParser((n, c) -> new Builder(n));
+    public static final TypeParser PARSER = new TypeParser((n, c) -> new Builder(n, c.getIndexSettings()));
 
     public static final class VersionStringFieldType extends TermBasedFieldType {
 
@@ -400,10 +421,24 @@ public class VersionStringFieldMapper extends FieldMapper {
     }
 
     private final FieldType fieldType;
+    @Nullable
+    private final String offsetsFieldName;
 
-    private VersionStringFieldMapper(String simpleName, FieldType fieldType, MappedFieldType mappedFieldType, BuilderParams buildParams) {
+    private VersionStringFieldMapper(
+        String simpleName,
+        FieldType fieldType,
+        MappedFieldType mappedFieldType,
+        BuilderParams buildParams,
+        @Nullable String offsetsFieldName
+    ) {
         super(simpleName, mappedFieldType, buildParams);
         this.fieldType = freezeAndDeduplicateFieldType(fieldType);
+        this.offsetsFieldName = offsetsFieldName;
+    }
+
+    @Override
+    public String getOffsetFieldName() {
+        return offsetsFieldName;
     }
 
     @Override
@@ -497,6 +532,18 @@ public class VersionStringFieldMapper extends FieldMapper {
                 ctx.addResource(data);
                 ctx.addColumn(LuceneBinaryColumn.of(data, fieldType().name(), fieldType));
                 ctx.addColumn(LuceneBinaryColumn.of(data, fieldType().name(), SortedSetDocValuesField.TYPE));
+                if (offsetsFieldName != null && data.kind() == EscfColumnKind.ARRAY) {
+                    // The encoded versions sort by their bytes, like the SORTED_SET doc values the ordinals point into.
+                    LuceneBinaryColumn offsets = ColumnarOffsetsBuilder.build(
+                        EscfColumn.from(data),
+                        offsetsFieldName,
+                        ctx.recycler(),
+                        ctx::addResource
+                    );
+                    if (offsets != null) {
+                        ctx.addColumn(offsets);
+                    }
+                }
             }
         }
     }
@@ -521,6 +568,9 @@ public class VersionStringFieldMapper extends FieldMapper {
         ImmenseTerms.checkTerm(fieldType().name(), encodedVersion);
         context.doc().add(new Field(fieldType().name(), encodedVersion, fieldType));
         context.doc().add(new SortedSetDocValuesField(fieldType().name(), encodedVersion));
+        if (FieldArrayContext.shouldRecordOffsets(context, offsetsFieldName, true)) {
+            context.getOffSetContext().recordOffset(offsetsFieldName, encodedVersion);
+        }
     }
 
     @Override
@@ -559,6 +609,15 @@ public class VersionStringFieldMapper extends FieldMapper {
 
     @Override
     protected SyntheticSourceSupport syntheticSourceSupport() {
+        if (offsetsFieldName != null) {
+            return new SyntheticSourceSupport.Native(
+                () -> new CompositeSyntheticFieldLoader(
+                    leafName(),
+                    fullPath(),
+                    new SortedSetWithOffsetsDocValuesSyntheticFieldLoaderLayer(fullPath(), offsetsFieldName, VersionEncoder::decodeVersion)
+                )
+            );
+        }
         return new SyntheticSourceSupport.Native(
             () -> new CompositeSyntheticFieldLoader(leafName(), fullPath(), new SortedSetDocValuesSyntheticFieldLoaderLayer(fullPath()) {
                 @Override

@@ -34,7 +34,9 @@ public class VersionStringFieldTypeTests extends FieldTypeTestCase {
      * and both must produce equivalent queries.
      */
     public void testFuzzyQueryWithStringAndBytesRef() {
-        MappedFieldType ft = new VersionStringFieldMapper.Builder("field").build(MapperBuilderContext.root(false, false)).fieldType();
+        MappedFieldType ft = new VersionStringFieldMapper.Builder("field", defaultIndexSettings()).build(
+            MapperBuilderContext.root(false, false)
+        ).fieldType();
         // String value — the path that used to throw ClassCastException (from MatchQueryParser)
         FuzzyQuery fromString = (FuzzyQuery) ft.fuzzyQuery("2.1", Fuzziness.ONE, 0, 50, true, MOCK_CONTEXT, null);
         // BytesRef value — the pre-existing path
@@ -47,7 +49,9 @@ public class VersionStringFieldTypeTests extends FieldTypeTestCase {
 
     /** With a request breaker in the context, the pattern is built step by step on it, as it is for keyword fields. */
     public void testRegexpQueryIsChargedToTheBreaker() {
-        MappedFieldType ft = new VersionStringFieldMapper.Builder("field").build(MapperBuilderContext.root(false, false)).fieldType();
+        MappedFieldType ft = new VersionStringFieldMapper.Builder("field", defaultIndexSettings()).build(
+            MapperBuilderContext.root(false, false)
+        ).fieldType();
         // A mock context, because the field type reads only the expensive-queries setting and the breaker from it.
         SearchExecutionContext context = mock(SearchExecutionContext.class);
         when(context.allowExpensiveQueries()).thenReturn(true);
@@ -61,7 +65,9 @@ public class VersionStringFieldTypeTests extends FieldTypeTestCase {
     }
 
     public void testFetchSourceValue() throws IOException {
-        MappedFieldType mapper = new VersionStringFieldMapper.Builder("field").build(MapperBuilderContext.root(false, false)).fieldType();
+        MappedFieldType mapper = new VersionStringFieldMapper.Builder("field", defaultIndexSettings()).build(
+            MapperBuilderContext.root(false, false)
+        ).fieldType();
         assertEquals(List.of("value"), fetchSourceValue(mapper, "value"));
         assertEquals(List.of("42"), fetchSourceValue(mapper, 42L));
         assertEquals(List.of("true"), fetchSourceValue(mapper, true));

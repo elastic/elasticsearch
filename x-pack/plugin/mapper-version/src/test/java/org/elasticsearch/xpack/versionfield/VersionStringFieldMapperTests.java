@@ -14,7 +14,12 @@ import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.index.IndexableFieldType;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Tuple;
+import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.DocumentParsingException;
 import org.elasticsearch.index.mapper.MappedFieldType;
@@ -22,6 +27,7 @@ import org.elasticsearch.index.mapper.MapperTestCase;
 import org.elasticsearch.index.mapper.ParsedDocument;
 import org.elasticsearch.index.mapper.SourceToParse;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentType;
@@ -35,6 +41,7 @@ import java.util.List;
 import java.util.stream.Collectors;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 
 public class VersionStringFieldMapperTests extends MapperTestCase {
@@ -144,6 +151,32 @@ public class VersionStringFieldMapperTests extends MapperTestCase {
                 + "Preview of field's value: '{array_name=[inner_field_first, inner_field_second]}'",
             ex.getMessage()
         );
+    }
+
+    public void testColumnarKeepsArrayOrder() throws IOException {
+        DocumentMapper mapper = columnarDocumentMapper(IndexVersions.COLUMNAR_PRESERVES_ARRAY_ORDER);
+        assertThat(mapper.mappers().getMapper("field").getOffsetFieldName(), equalTo("field.offsets"));
+        assertThat(
+            syntheticSource(mapper, b -> b.array("field", "9.6.2", "4.8.7", "4.8.7", "1.2.7")),
+            equalTo("{\"field\":[\"9.6.2\",\"4.8.7\",\"4.8.7\",\"1.2.7\"]}")
+        );
+    }
+
+    /** An index created before {@link IndexVersions#COLUMNAR_PRESERVES_ARRAY_ORDER} keeps returning the values sorted and deduplicated. */
+    public void testColumnarBeforeArrayOrderSortsValues() throws IOException {
+        DocumentMapper mapper = columnarDocumentMapper(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_PRESERVES_ARRAY_ORDER));
+        assertNull(mapper.mappers().getMapper("field").getOffsetFieldName());
+        ParsedDocument doc = mapper.parse(source(b -> b.array("field", "9.6.2", "4.8.7", "4.8.7", "1.2.7")));
+        assertThat(doc.rootDoc().getFields("field.offsets"), empty());
+        assertThat(
+            syntheticSource(mapper, b -> b.array("field", "9.6.2", "4.8.7", "4.8.7", "1.2.7")),
+            equalTo("{\"field\":[\"1.2.7\",\"4.8.7\",\"9.6.2\"]}")
+        );
+    }
+
+    private DocumentMapper columnarDocumentMapper(IndexVersion version) throws IOException {
+        Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
+        return createMapperService(version, settings, fieldMapping(this::minimalMapping)).documentMapper();
     }
 
     @Override

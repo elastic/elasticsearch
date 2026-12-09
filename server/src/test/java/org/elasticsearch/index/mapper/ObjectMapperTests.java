@@ -1046,7 +1046,8 @@ public class ObjectMapperTests extends MapperServiceTestCase {
                 b.endObject();
             }));
             assertWarnings(
-                "[enabled: false] is not supported on object [%s] in [%s] index mode and is ignored; the setting is removed from the mapping"
+                ("[enabled: false] is not supported on object [%s] in [%s] index mode and is ignored; " +
+                    "the setting is removed from the mapping")
                     .formatted("meta", indexMode)
             );
             assertNotNull(mapperService.fieldType("comments.meta.host"));
@@ -1512,7 +1513,8 @@ public class ObjectMapperTests extends MapperServiceTestCase {
                 b.endObject();
             }));
             assertWarnings(
-                "[enabled: false] is not supported on object [%s] in [%s] index mode and is ignored; the setting is removed from the mapping"
+                ("[enabled: false] is not supported on object [%s] in [%s] index mode and is ignored; " +
+                    "the setting is removed from the mapping")
                     .formatted("attributes", indexMode)
             );
             // The setting is ignored, so the children are indexed and the mapping no longer mentions it.

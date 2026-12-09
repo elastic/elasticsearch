@@ -45,8 +45,8 @@ setup:
   - do:
       esql.query:
         body:
-          query: 'FROM main_kw | LOOKUP JOIN lk ON k | KEEP attrs.baz | LIMIT 10'
-  - match: { columns: [ { name: attrs.baz, type: keyword } ] }
+          query: 'FROM main_kw | LOOKUP JOIN lk ON k | EVAL baz = attrs.baz | KEEP baz | LIMIT 10'
+  - match: { columns: [ { name: baz, type: keyword } ] }
   - match: { values: [ [ "L" ] ] }
 
 ---
@@ -54,6 +54,6 @@ setup:
   - do:
       esql.query:
         body:
-          query: 'FROM main_kw | LOOKUP JOIN lk ON k | KEEP attrs.bar, attrs.baz | LIMIT 10'
-  - match: { columns: [ { name: attrs.bar, type: keyword }, { name: attrs.baz, type: keyword } ] }
+          query: 'FROM main_kw | LOOKUP JOIN lk ON k | EVAL baz = attrs.baz | KEEP attrs.bar, baz | LIMIT 10'
+  - match: { columns: [ { name: attrs.bar, type: keyword }, { name: baz, type: keyword } ] }
   - match: { values: [ [ "M", "L" ] ] }

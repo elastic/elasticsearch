@@ -2155,11 +2155,13 @@ public class EsqlSecurityIT extends ESRestTestCase {
 
         String from = "FROM " + INDEX_FLATTENED_KEYS;
         assertMap(
-            entityAsMap(runESQLCommand("test-admin", from + " | KEEP attrs.bar, attrs.baz | LIMIT 10")),
+            entityAsMap(runESQLCommand("test-admin", from + " | EVAL bar = attrs.bar, baz = attrs.baz | KEEP bar, baz | LIMIT 10")),
             matchesMap().extraOk().entry("values", List.of(List.of("a", "b")))
         );
         assertMap(
-            entityAsMap(runESQLCommand("fls_flattened_key_user", from + " | KEEP attrs.bar, attrs.baz | LIMIT 10")),
+            entityAsMap(
+                runESQLCommand("fls_flattened_key_user", from + " | EVAL bar = attrs.bar, baz = attrs.baz | KEEP bar, baz | LIMIT 10")
+            ),
             matchesMap().extraOk().entry("values", List.of(Arrays.asList(null, "b")))
         );
         assertMap(
@@ -2171,7 +2173,9 @@ public class EsqlSecurityIT extends ESRestTestCase {
         createIndex(INDEX_FLATTENED_KEYS + "-other", Settings.EMPTY, "\"dynamic\": false, \"properties\": {}");
         String load = "SET unmapped_fields=\"load\"; FROM " + INDEX_FLATTENED_KEYS + "*";
         assertMap(
-            entityAsMap(runESQLCommand("fls_flattened_key_user", load + " | KEEP attrs.bar, attrs.baz | LIMIT 10")),
+            entityAsMap(
+                runESQLCommand("fls_flattened_key_user", load + " | EVAL bar = attrs.bar, baz = attrs.baz | KEEP bar, baz | LIMIT 10")
+            ),
             matchesMap().extraOk().entry("values", List.of(Arrays.asList(null, "b")))
         );
         assertMap(

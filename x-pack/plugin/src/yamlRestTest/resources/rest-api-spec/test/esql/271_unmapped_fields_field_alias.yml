@@ -342,15 +342,15 @@ setup:
   - do:
       esql.query:
         body:
-          query: 'SET unmapped_fields="load"; FROM fa-flat | KEEP attributes.sub, attributes_alias.sub | LIMIT 10'
-  - match: { columns.0: { name: attributes.sub, type: keyword } }
-  - match: { columns.1: { name: attributes_alias.sub, type: keyword } }
+          query: 'SET unmapped_fields="load"; FROM fa-flat | EVAL sub = attributes.sub, alias_sub = attributes_alias.sub | KEEP sub, alias_sub | LIMIT 10'
+  - match: { columns.0: { name: sub, type: keyword } }
+  - match: { columns.1: { name: alias_sub, type: keyword } }
   - match: { values: [ [ "v", "v" ] ] }
   - do:
       esql.query:
         body:
-          query: 'SET unmapped_fields="nullify"; FROM fa-flat | KEEP attributes_alias.sub | LIMIT 10'
-  - match: { columns.0: { name: attributes_alias.sub, type: keyword } }
+          query: 'SET unmapped_fields="nullify"; FROM fa-flat | EVAL alias_sub = attributes_alias.sub | KEEP alias_sub | LIMIT 10'
+  - match: { columns.0: { name: alias_sub, type: keyword } }
   - match: { values: [ [ "v" ] ] }
   - do:
       esql.query:

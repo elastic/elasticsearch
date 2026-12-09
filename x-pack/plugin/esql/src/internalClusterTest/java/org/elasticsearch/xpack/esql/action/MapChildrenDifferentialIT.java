@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.junit.Before;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.EnumMap;
 import java.util.HashSet;
 import java.util.List;
@@ -29,6 +30,7 @@ import java.util.TreeMap;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
+import static org.hamcrest.Matchers.containsString;
 
 /**
  * A differential test for the children of map-like columns, see {@code MapLike}. It runs each query twice and compares.
@@ -90,6 +92,39 @@ public class MapChildrenDifferentialIT extends AbstractEsqlIntegTestCase {
         "kw, flat, src",
         "deep, flat"
     );
+
+    /**
+     * A join does not take a child of a map in its {@code ON}. Before children existed, {@code unmapped_fields} decided for a name
+     * there that no side has as a column: {@code nullify} made the key a {@code null}, so that the join matched nothing, and
+     * {@code load} read it from {@code _source}, so that the join worked. Both queries are an unknown column now, because the name
+     * could be the child of a map of one side of the join. This changes released queries, see {@code MapLike}.
+     */
+    public void testAJoinDoesNotTakeAChildInItsOn() {
+        assumeTrue("requires keys of flattened fields", EsqlCapabilities.Cap.FLATTENED_KEYS.isEnabled());
+        createIndex("lk_map", true, """
+            "lname": {"type": "keyword"}, "matched": {"type": "keyword"}, "attrs": {"type": "flattened"}""");
+        BulkRequestBuilder bulk = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+        index(bulk, "lk_map", """
+            {"lname": "s1", "matched": "yes", "attrs": {"zone": "z"}}""");
+        assertFalse(bulk.get().hasFailures());
+
+        // The map is on the left, and the lookup index has a field of that name: the key was a null, and nothing matched
+        String nullified = """
+            SET unmapped_fields="nullify"; FROM flat | LOOKUP JOIN lk_kw ON attrs.host | KEEP id | SORT id | LIMIT 10""";
+        Result without = run(nullified, false);
+        assertNull(without.error, without.error);
+        // [id] is the one of the lookup index after the join, and null for both rows of [flat]: nothing matched
+        assertEquals(List.of(Arrays.asList((Object) null), Arrays.asList((Object) null)), without.rows);
+        assertThat(run(nullified, true).error, containsString("Unknown column [attrs.host]"));
+
+        // The map is on the right, and the left index has the name only in _source: the key was loaded, and the join matched
+        String loaded = """
+            SET unmapped_fields="load"; FROM src | LOOKUP JOIN lk_map ON attrs.host == lname | KEEP id, matched | SORT id | LIMIT 10""";
+        without = run(loaded, false);
+        assertNull(without.error, without.error);
+        assertEquals(List.of(Arrays.asList(1, "yes"), Arrays.asList(5, null)), without.rows);
+        assertThat(run(loaded, true).error, containsString("Unknown column [attrs.host]"));
+    }
 
     private static final String RENAME_OF_A_CHILD = "| RENAME attrs.host AS h";
 

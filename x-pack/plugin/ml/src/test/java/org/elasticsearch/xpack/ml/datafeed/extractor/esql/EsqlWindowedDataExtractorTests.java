@@ -15,6 +15,7 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.index.query.RangeQueryBuilder;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.transport.RemoteTransportException;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
 import org.elasticsearch.xpack.core.esql.action.EsqlClusterInfo;
 import org.elasticsearch.xpack.core.esql.action.EsqlQueryResponse;
@@ -403,7 +404,11 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
                 if (sent.equals(EsqlDataExtractorQueryUtils.summaryQuery(query))) {
                     summaryReads.add(new SearchInterval(from, to));
                     if (breakerFromSummary > 0 && summaryReads.size() >= breakerFromSummary) {
-                        throw new CircuitBreakingException("too big", CircuitBreaker.Durability.TRANSIENT);
+                        // On a multi-node cluster the breaker failure arrives wrapped.
+                        throw new RemoteTransportException(
+                            "wrapper",
+                            new CircuitBreakingException("too big", CircuitBreaker.Durability.TRANSIENT)
+                        );
                     }
                     return summaryResponse(from, to, summaryReads.size() == skippedOnSummary);
                 }

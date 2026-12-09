@@ -74,6 +74,7 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
     private final AtomicInteger defaultPageLimit = new AtomicInteger(1_000);
     private final MockGcsBlobStore mockGcsBlobStore;
     private final String bucket;
+    private final ListFieldsMode listFieldsMode;
 
     // track delete failures for individual blobs to avoid unbounded retries
     private final Map<String, Integer> batchDeleteFailureCounters = new HashMap<>();
@@ -86,8 +87,30 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
     private static final DateTimeFormatter ISO_MILLIS_UTC = DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss.SSS'Z'")
         .withZone(ZoneOffset.UTC);
 
+    /**
+     * Whether a list request must have a {@code fields} parameter. Either way, any {@code fields} parameter a list request
+     * does have must ask for exactly the fields the snapshot repository asks for.
+     */
+    public enum ListFieldsMode {
+        /**
+         * A list request may leave out {@code fields} and get every field back. Some code that lists through this fixture
+         * doesn't send one, such as the ES|QL GCS data source.
+         */
+        OPTIONAL,
+        /**
+         * Every list request must have a {@code fields} parameter. The snapshot repository tests use this, so that a listing
+         * that stops asking for only the fields it reads fails the test.
+         */
+        REQUIRED
+    }
+
     public GoogleCloudStorageHttpHandler(final String bucket) {
+        this(bucket, ListFieldsMode.OPTIONAL);
+    }
+
+    public GoogleCloudStorageHttpHandler(final String bucket, final ListFieldsMode listFieldsMode) {
         this.bucket = Objects.requireNonNull(bucket);
+        this.listFieldsMode = Objects.requireNonNull(listFieldsMode);
         this.mockGcsBlobStore = new MockGcsBlobStore();
     }
 
@@ -130,8 +153,12 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
                 final String delimiter = params.getOrDefault("delimiter", "");
                 final String pageToken = params.get("pageToken");
                 final String fields = params.get("fields");
-                if (isSupportedListFields(fields) == false) {
-                    throw failAndThrow("unsupported fields parameter [" + fields + "], expected these fields in any order: " + LIST_FIELDS);
+                if (isSupportedListFields(fields, listFieldsMode) == false) {
+                    throw failAndThrow(
+                        (fields == null ? "list request has no fields parameter" : "unsupported fields parameter [" + fields + "]")
+                            + ", expected these fields in any order: "
+                            + LIST_FIELDS
+                    );
                 }
 
                 final MockGcsBlobStore.PageOfBlobs pageOfBlobs;
@@ -603,11 +630,15 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
     private static final Set<String> LIST_ITEM_FIELDS = Set.of("bucket", "name", "size");
 
     /**
-     * Whether the fixture can answer a list request with this {@code fields} parameter: either none, which asks for every
-     * field, or exactly {@link #LIST_FIELDS}, in any order.
+     * Whether the fixture can answer a list request with this {@code fields} parameter: exactly {@link #LIST_FIELDS}, in any
+     * order, or no {@code fields} parameter at all, which asks for every field, but only when {@code listFieldsMode} is
+     * {@link ListFieldsMode#OPTIONAL}.
      */
-    static boolean isSupportedListFields(@Nullable String fields) {
-        return fields == null || LIST_FIELDS.equals(Sets.newHashSet(fields.split(",", -1)));
+    static boolean isSupportedListFields(@Nullable String fields, ListFieldsMode listFieldsMode) {
+        if (fields == null) {
+            return listFieldsMode == ListFieldsMode.OPTIONAL;
+        }
+        return LIST_FIELDS.equals(Sets.newHashSet(fields.split(",", -1)));
     }
 
     /**

@@ -9,6 +9,8 @@
 
 package fixture.gcs;
 
+import fixture.gcs.GoogleCloudStorageHttpHandler.ListFieldsMode;
+
 import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpContext;
 import com.sun.net.httpserver.HttpExchange;
@@ -741,19 +743,26 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
     public void testSupportedListFields() {
         // for any other mask, failAndThrow fails the whole test from another thread, so expectThrows can't check it; test the rule directly
-        assertTrue(GoogleCloudStorageHttpHandler.isSupportedListFields(null));
-        assertTrue(GoogleCloudStorageHttpHandler.isSupportedListFields("nextPageToken,prefixes,items/bucket,items/name,items/size"));
-        assertTrue(GoogleCloudStorageHttpHandler.isSupportedListFields("items/size,items/name,items/bucket,prefixes,nextPageToken"));
-        for (String fields : List.of(
-            "*",
-            "",
-            "items/name",
-            "nextPageToken,items/name",
-            "nextPageToken,prefixes,items/bucket,items/name,items/size,items/updated",
-            "nextPageToken,prefixes,items/bucket,items/name,items/size,",
-            "nextPageToken,prefixes,items(bucket,name,size)"
-        )) {
-            assertFalse(fields, GoogleCloudStorageHttpHandler.isSupportedListFields(fields));
+        assertTrue(GoogleCloudStorageHttpHandler.isSupportedListFields(null, ListFieldsMode.OPTIONAL));
+        assertFalse(GoogleCloudStorageHttpHandler.isSupportedListFields(null, ListFieldsMode.REQUIRED));
+        for (ListFieldsMode mode : ListFieldsMode.values()) {
+            assertTrue(
+                GoogleCloudStorageHttpHandler.isSupportedListFields("nextPageToken,prefixes,items/bucket,items/name,items/size", mode)
+            );
+            assertTrue(
+                GoogleCloudStorageHttpHandler.isSupportedListFields("items/size,items/name,items/bucket,prefixes,nextPageToken", mode)
+            );
+            for (String fields : List.of(
+                "*",
+                "",
+                "items/name",
+                "nextPageToken,items/name",
+                "nextPageToken,prefixes,items/bucket,items/name,items/size,items/updated",
+                "nextPageToken,prefixes,items/bucket,items/name,items/size,",
+                "nextPageToken,prefixes,items(bucket,name,size)"
+            )) {
+                assertFalse(fields, GoogleCloudStorageHttpHandler.isSupportedListFields(fields, mode));
+            }
         }
     }
 

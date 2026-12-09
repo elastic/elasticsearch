@@ -143,6 +143,11 @@ public abstract class AbstractEntitlementsIT extends ESRestTestCase {
                 }
             } catch (ResponseException exception) {
                 assertThat(exception, statusCodeMatcher(403));
+                assertNotEquals(
+                    "Action [" + actionName + "] is denied quietly, so it must return and not throw",
+                    "true",
+                    exception.getResponse().getHeader("deniedQuietly")
+                );
             }
         }
     }

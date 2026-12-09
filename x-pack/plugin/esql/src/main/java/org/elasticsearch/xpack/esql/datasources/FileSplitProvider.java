@@ -4294,29 +4294,9 @@ public class FileSplitProvider implements SplitProvider {
 
                 List<SplitRange> ranges = rangeReader.discoverSplitRanges(object);
                 if (ranges.isEmpty()) {
-                    // No row groups, and the harvest did not already say 0. Keep a footer row count of 0
-                    // when one exists; otherwise the whole-file fallback has no count and this split is scanned.
-                    ExternalSplit empty = zeroRowSplit(
-                        filePath,
-                        fileLength,
-                        format,
-                        config,
-                        partitionValues,
-                        columnMapping,
-                        readSchema,
-                        reconciledTypes,
-                        declaredReadSpec,
-                        inferredFileTypes,
-                        fileStatistics,
-                        foldedSourceMetadata,
-                        implicitNullsFor(reader),
-                        unknownNativeTypes
-                    );
-                    if (empty == null) {
-                        return false;
-                    }
-                    splits.add(empty);
-                    return true;
+                    // The harvest did not already say 0 rows. Ranges carry no row count of their own,
+                    // so this file falls through to a whole-file split.
+                    return false;
                 }
                 addRangeAwareSplits(
                     filePath,
@@ -4457,23 +4437,9 @@ public class FileSplitProvider implements SplitProvider {
             rangeReader.discoverSplitRangesAsync(object, fanOut, ActionListener.wrap(ranges -> {
                 runRecordingDiscoveryCpu(() -> {
                     if (ranges == null || ranges.isEmpty()) {
-                        ExternalSplit empty = zeroRowSplit(
-                            task.filePath(),
-                            task.fileLength(),
-                            task.format(),
-                            task.config(),
-                            task.partitionValues(),
-                            task.columnMapping(),
-                            task.readSchema(),
-                            task.reconciledTypes(),
-                            task.declaredReadSpec(),
-                            task.inferredFileTypes(),
-                            task.statistics(),
-                            task.foldedSourceMetadata(),
-                            implicitNullsFor(reader),
-                            task.unknownNativeTypes()
-                        );
-                        closing.onResponse(empty == null ? null : List.of(empty));
+                        // Same harvest as knownEmpty above, which already returned null to reach here.
+                        // Ranges do not carry a row count, so there is nothing further to stamp.
+                        closing.onResponse(null);
                         return;
                     }
                     try {
@@ -5505,12 +5471,25 @@ public class FileSplitProvider implements SplitProvider {
     }
 
     /**
+     * LIKE/RLIKE automata for one classification pass. Compiling the same predicate once per file
+     * dominates planning on a large listing.
+     */
+    public static final class PartitionFilterCache {
+        private final IdentityHashMap<Expression, ByteRunAutomaton> regexAutomata = new IdentityHashMap<>();
+    }
+
+    /**
      * Three-valued match of {@code filter} against one file's partition values.
      * {@code true} keeps the file, {@code false} drops it, {@code null} is undecidable.
      */
     @Nullable
     public static Boolean partitionFilterMatches(Expression filter, Map<String, Object> partitionValues) {
-        return evaluateFilter(filter, partitionValues);
+        return partitionFilterMatches(filter, partitionValues, new PartitionFilterCache());
+    }
+
+    @Nullable
+    public static Boolean partitionFilterMatches(Expression filter, Map<String, Object> partitionValues, PartitionFilterCache cache) {
+        return evaluateFilter(filter, partitionValues, cache.regexAutomata);
     }
 
     private static Boolean evaluateFilter(

@@ -125,7 +125,8 @@ final class PartitionAggregateFold {
 
         List<FileSplit> matched = new ArrayList<>();
         List<ExternalSplit> ambiguous = new ArrayList<>();
-        if (classify(externalExec.splits(), parts, implicitNullsForAbsentColumn, matched, ambiguous) == false) {
+        FileSplitProvider.PartitionFilterCache partitionFilters = new FileSplitProvider.PartitionFilterCache();
+        if (classify(externalExec.splits(), parts, implicitNullsForAbsentColumn, partitionFilters, matched, ambiguous) == false) {
             return null;
         }
         // Nothing folded, but some splits still need a scan: attaching an empty page on a later pass
@@ -150,6 +151,7 @@ final class PartitionAggregateFold {
         List<? extends ExternalSplit> splits,
         FilterParts parts,
         boolean implicitNulls,
+        FileSplitProvider.PartitionFilterCache partitionFilters,
         List<FileSplit> matched,
         List<ExternalSplit> ambiguous
     ) {
@@ -158,7 +160,7 @@ final class PartitionAggregateFold {
                 List<FileSplit> group = new ArrayList<>();
                 for (var child : coalesced.children()) {
                     if (child instanceof FileSplit file) {
-                        Decision decision = decide(file, parts, implicitNulls);
+                        Decision decision = decide(file, parts, implicitNulls, partitionFilters);
                         if (decision == Decision.AMBIGUOUS) {
                             ambiguous.add(coalesced);
                             group = null;
@@ -175,7 +177,7 @@ final class PartitionAggregateFold {
                     matched.addAll(group);
                 }
             } else if (split instanceof FileSplit file) {
-                Decision decision = decide(file, parts, implicitNulls);
+                Decision decision = decide(file, parts, implicitNulls, partitionFilters);
                 if (decision == Decision.MATCH) {
                     matched.add(file);
                 } else if (decision == Decision.AMBIGUOUS) {
@@ -188,7 +190,12 @@ final class PartitionAggregateFold {
         return true;
     }
 
-    private static Decision decide(FileSplit file, FilterParts parts, boolean implicitNulls) {
+    private static Decision decide(
+        FileSplit file,
+        FilterParts parts,
+        boolean implicitNulls,
+        FileSplitProvider.PartitionFilterCache partitionFilters
+    ) {
         SplitStats stats = file.splitStats();
         // Unknown row count: scan this split. Refusing the whole fold would also drop files that do have one.
         if (stats == null || stats.rowCount() < 0) {
@@ -203,7 +210,7 @@ final class PartitionAggregateFold {
         Map<String, Object> partitionValues = file.partitionValues() == null ? Map.of() : file.partitionValues();
         Boolean partition = parts.partition() == null
             ? Boolean.TRUE
-            : FileSplitProvider.partitionFilterMatches(parts.partition(), partitionValues);
+            : FileSplitProvider.partitionFilterMatches(parts.partition(), partitionValues, partitionFilters);
         if (Boolean.FALSE.equals(partition)) {
             return Decision.MISS;
         }

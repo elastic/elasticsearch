@@ -52,7 +52,6 @@ export interface DerivedOutcome {
   // Set independently of `outcome`, which can be:
   // - `timeout`: no test failed, so this is a false positive.
   // - `flaky_detected`: a test failed before the timeout, so flakiness is already proven.
-  // - `exempted`: only tests on the non-blocking list failed before the timeout.
   // - `infra_fail`/`oom`: a test JVM ran out of heap and got stuck until the timeout.
   timedOut: boolean;
   // "oom_killed": the kernel OOM-killer sent SIGKILL (rc 137 on a short run).
@@ -67,8 +66,9 @@ export interface DerivedOutcome {
  * counts, in priority order (see README "Outcome taxonomy"). A proven flaky
  * failure outranks everything, including a concurrent timeout, because that is
  * what matters for the false-positive metric. A failure of a test on the
- * non-blocking list comes next, so a job whose only failures are exempted reads
- * as `exempted` rather than as a timeout or an infra failure.
+ * non-blocking list proves nothing, so it only replaces the outcomes it causes
+ * itself: the plain `infra_fail` of Gradle's non-zero exit and `clean_pass`.
+ * A timeout or an OOM keeps its outcome, and `exempted` never has `timedOut`.
  */
 export function deriveOutcome({
   rc,
@@ -86,9 +86,6 @@ export function deriveOutcome({
   if (realFailures > 0) {
     return { outcome: "flaky_detected", timedOut };
   }
-  if (exemptedFailures > 0) {
-    return { outcome: "exempted", timedOut };
-  }
   if (timedOut && oomDetected) {
     // A test JVM that runs out of heap often gets stuck instead of exiting, so the job only ends at the
     // wrapper's timeout. The heap dump shows the OOM is the root cause; `timedOut` keeps the timeout visible.
@@ -102,12 +99,18 @@ export function deriveOutcome({
       ? { outcome: "timeout", timedOut: true }
       : { outcome: "infra_fail", timedOut: false, infraSubtype: "oom_killed" };
   }
-  if (rc !== 0) {
+  if (rc !== 0 && oomDetected) {
     // A JVM-heap OutOfMemoryError exits here (rc=1, not SIGKILL); the heap-dump
     // signal lets us subtype it as `oom` instead of a generic infra_fail.
-    return oomDetected
-      ? { outcome: "infra_fail", timedOut: false, infraSubtype: "oom" }
-      : { outcome: "infra_fail", timedOut: false };
+    return { outcome: "infra_fail", timedOut: false, infraSubtype: "oom" };
+  }
+  if (exemptedFailures > 0) {
+    // Gradle exits 1 when a test fails, so the listed failures explain a non-zero rc here; with rc 0 they
+    // still have to be reported, so this is not a clean pass either.
+    return { outcome: "exempted", timedOut: false };
+  }
+  if (rc !== 0) {
+    return { outcome: "infra_fail", timedOut: false };
   }
   if (totalCases !== 0) {
     return { outcome: "clean_pass", timedOut: false };

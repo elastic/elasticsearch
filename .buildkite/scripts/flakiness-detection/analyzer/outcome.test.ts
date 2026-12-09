@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 
-import { deriveOutcome } from "./outcome.ts";
+import { deriveOutcome, type DerivedOutcome, type OutcomeInput } from "./outcome.ts";
 
 // Inner `timeout` kill-after for the default 60m batch step minus the 2m
 // never-fail grace = 58m = 3480s. Production derives this from config (see
@@ -160,43 +160,32 @@ describe("deriveOutcome", () => {
 });
 
 describe("deriveOutcome: exempted failures", () => {
-  const base = { rc: 0, durationSec: 30, realFailures: 0, exemptedFailures: 1, totalCases: 5, timeoutThresholdSec: THRESHOLD };
+  const base = { rc: 1, durationSec: 30, realFailures: 0, exemptedFailures: 2, totalCases: 5, timeoutThresholdSec: THRESHOLD };
 
-  test("only exempted failures on a clean exit are exempted, not clean_pass", () => {
-    expect(deriveOutcome(base)).toEqual({ outcome: "exempted", timedOut: false });
-  });
-
-  test("a plain timeout with only exempted failures is exempted and keeps timedOut", () => {
-    expect(deriveOutcome({ ...base, rc: 124, durationSec: 3400 })).toEqual({ outcome: "exempted", timedOut: true });
-  });
-
-  test("rc 137 boundary: timedOut follows the threshold exactly as it does for a real failure", () => {
-    expect(deriveOutcome({ ...base, rc: 137, durationSec: THRESHOLD })).toEqual({ outcome: "exempted", timedOut: true });
-    expect(deriveOutcome({ ...base, rc: 137, durationSec: THRESHOLD - 1 })).toEqual({ outcome: "exempted", timedOut: false });
-  });
-
-  test("an exempted outcome carries no infra subtype, even with a heap dump", () => {
-    expect(deriveOutcome({ ...base, rc: 1, oomDetected: true }).infraSubtype).toBeUndefined();
-  });
-
-  test("the skipped-task signal does not override exempted failures", () => {
-    expect(deriveOutcome({ ...base, taskSkipped: true }).outcome).toBe("exempted");
-  });
-
-  test("a real failure alongside exempted ones is flaky_detected", () => {
-    expect(deriveOutcome({ ...base, rc: 1, realFailures: 1 })).toEqual({ outcome: "flaky_detected", timedOut: false });
-  });
-
-  test("a heap dump does not turn an exempted job into an infra failure, timed out or not", () => {
-    expect(deriveOutcome({ ...base, rc: 1, oomDetected: true })).toEqual({ outcome: "exempted", timedOut: false });
-    expect(deriveOutcome({ ...base, rc: 124, oomDetected: true })).toEqual({ outcome: "exempted", timedOut: true });
-  });
-
-  test("a real failure alongside exempted ones on a timed-out run is flaky_detected and keeps timedOut", () => {
-    expect(deriveOutcome({ ...base, rc: 124, durationSec: 3400, realFailures: 1, exemptedFailures: 5 })).toEqual({
-      outcome: "flaky_detected",
-      timedOut: true,
-    });
+  // Exempted failures prove nothing, so they only replace what they explain themselves: Gradle's rc 1 and a clean pass.
+  test.each<{ name: string; input: Partial<OutcomeInput>; expected: DerivedOutcome }>([
+    { name: "rc 1 is exempted, not infra_fail", input: {}, expected: { outcome: "exempted", timedOut: false } },
+    { name: "rc 0 is exempted, not clean_pass", input: { rc: 0 }, expected: { outcome: "exempted", timedOut: false } },
+    { name: "rc 124 stays a timeout", input: { rc: 124, durationSec: 3400 }, expected: { outcome: "timeout", timedOut: true } },
+    { name: "rc 137 at the threshold stays a timeout", input: { rc: 137, durationSec: THRESHOLD }, expected: { outcome: "timeout", timedOut: true } },
+    {
+      name: "a short rc 137 stays an OOM-kill",
+      input: { rc: 137, durationSec: 20 },
+      expected: { outcome: "infra_fail", timedOut: false, infraSubtype: "oom_killed" },
+    },
+    { name: "a heap dump stays an oom", input: { oomDetected: true }, expected: { outcome: "infra_fail", timedOut: false, infraSubtype: "oom" } },
+    {
+      name: "a heap dump on a timeout stays an oom that keeps timedOut",
+      input: { rc: 124, durationSec: 3400, oomDetected: true },
+      expected: { outcome: "infra_fail", timedOut: true, infraSubtype: "oom" },
+    },
+    {
+      name: "a real failure next to them is flaky_detected, even on a timeout with a heap dump",
+      input: { rc: 124, durationSec: 3400, realFailures: 1, oomDetected: true },
+      expected: { outcome: "flaky_detected", timedOut: true },
+    },
+  ])("$name", ({ input, expected }) => {
+    expect(deriveOutcome({ ...base, ...input })).toEqual(expected);
   });
 });
 

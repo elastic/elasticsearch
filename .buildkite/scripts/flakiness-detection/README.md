@@ -162,7 +162,7 @@ Runs **after** the batches complete. Reads JUnit XML written by Gradle (`*/build
 
 | File                                 | Responsibility                                                                                                                                                                                                                                                                                                                                             |
 |--------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `analyzer/junit-reports-analyzer.ts` | Walk the workspace for JUnit XML, stream-parse via `sax`, classify failures, produce `FlakinessReport`. Streaming keeps peak memory bounded by test count (not file size), so the analyze step survives K8s agents even when a report grows into the hundreds of MiB. Pure; takes an optional `minMtimeMs` to skip pre-existing reports during local runs, and an optional list of non-blocking tests (defaults to `NON_BLOCKING_TESTS`) whose failures it counts as exempted rather than real. |
+| `analyzer/junit-reports-analyzer.ts` | Walk the workspace for JUnit XML, stream-parse via `sax`, classify failures, produce `FlakinessReport`. Streaming keeps peak memory bounded by test count (not file size), so the analyze step survives K8s agents even when a report grows into the hundreds of MiB. Pure; takes an optional `minMtimeMs` to skip pre-existing reports during local runs, and an optional non-blocking list (defaults to `NON_BLOCKING_TESTS`; see below). |
 | `analyzer/render.ts`                 | `FlakinessReport → markdown`, with a "Non-blocking failures" section for failing tests on that list and a note under each table naming its iteration-dependent rows. `severity()` derives the Buildkite annotation style. |
 
 Failure classification (`classifyFailure`):
@@ -255,10 +255,10 @@ Derived in priority order by `analyzer/outcome.ts` (`deriveOutcome`):
 
 | outcome         | how it is decided                                                              |
 | --------------- | ------------------------------------------------------------------------------ |
-| `flaky_detected`| `realFailures > 0` (failing test cases, excluding suite-timeout and temp-dir-exhausted markers and failures of tests on the non-blocking list) |
-| `exempted`      | `exemptedFailures > 0`: the only failing test cases belong to tests on the non-blocking list (see "Blocking"); like `flaky_detected`, it outranks everything below it and sets `timedOut` the same way |
+| `flaky_detected`| `realFailures > 0` (failing test cases, excluding suite-timeout and temp-dir-exhausted markers and exempted failures) |
 | `timeout`       | `rc == 124`, or `rc == 137` with duration at/after the inner timeout, and no heap dump (with one it is `infra_fail`/`oom`) |
 | `infra_fail`    | `rc == 137` short run (`oom_killed`), a non-zero `rc` or a timeout with a heap dump (`oom`), or any other non-zero `rc` with no real or exempted failures |
+| `exempted`      | `exemptedFailures > 0` and none of the above: it only replaces what the listed failures cause themselves, the plain `infra_fail` of Gradle's non-zero exit and `clean_pass`; `timedOut` is always false |
 | `hang`          | `rc == 0`, zero recorded test cases, and at least one requested task actually ran |
 | `clean_pass`    | `rc == 0` with recorded cases and no real or exempted failures                  |
 | `not_applicable`| two sources, both meaning "nothing to re-run" and both excluded from the false-failure metric. **Upstream** (not by `deriveOutcome`): the resolver found no enabled `Test` task (`no-runnable-task`) or only destructive packaging tasks (`requires-packaging-host`). A re-homed subclass carries whichever of those its *owning* source set reported, not the base target's. Two more come from the resolver: `not-a-test-class` for something a `Test` task cannot address (a helper sharing a test source set, or an inner/anonymous subclass surfaced by bytecode expansion), and `subclass-outside-target-output`, a fallback for a class directory no project claimed a source set for - reachable in principle since `main` outputs are scanned but carry no disposition, though not in practice because `main` cannot depend on a test source set. **By `deriveOutcome`** (`task-skipped`): `rc == 0`, zero test cases, and gradle-runner's `task-status.json` reports *every* task the batch asked for as `SKIPPED` - Gradle's verdict for a task rejected by `onlyIf` or with no source. This is the only way to catch `onlyIf`, which is an execution-time `Spec` the resolver cannot introspect |
@@ -266,9 +266,9 @@ Derived in priority order by `analyzer/outcome.ts` (`deriveOutcome`):
 
 `timedOut` is reported alongside `outcome` so the timeout shapes stay distinguishable.
 A job that times out **with** a real failure is `flaky_detected` + `timedOut=true` (flakiness proven, so it is not a false positive).
-A job that times out after only exempted failures is `exempted` + `timedOut=true`.
-A job that times out with **no** failing run is `timeout` (`timedOut=true`) - the false positive we want to drive down.
-A job that times out with no failing run but left a test-JVM heap dump is `infra_fail`/`oom` + `timedOut=true` (see below).
+A job that times out with **no** real failure is `timeout` (`timedOut=true`) - the false positive we want to drive down.
+That includes a job where only tests on the non-blocking list failed before the timeout: an exempted failure proves nothing, so it does not hide the timeout.
+A job that times out with no real failure but left a test-JVM heap dump is `infra_fail`/`oom` + `timedOut=true` (see below).
 
 `infraSubtype` is `oom_killed` (rc 137 + short run, the kernel OOM-killer) or `oom` (a JVM-heap `OutOfMemoryError`: a `*/build/heapdump/*.hprof` file present, detected by the never-fail wrapper; the analyze step does not read the job log).
 `oom` is set in two cases: the OOM makes the tests fail and Gradle exits with rc != 0, or the test JVM gets stuck after the OOM and the job runs until the wrapper's timeout (then `timedOut=true`).
@@ -308,18 +308,14 @@ Nothing else about the run changes: detection, resolution, batching and reportin
 
 **Only `flaky_detected` blocks** - a test case that actually failed on a re-run.
 `timeout`, `infra_fail`, `hang` and `not_applicable` do not, because they are the false failures the outcome taxonomy exists to separate; neither does `build_failed`, since the PR's own main build is already red for the same compile error.
-`exempted` does not block either (see below).
 
 **Some tests never block.**
 `NON_BLOCKING_TESTS` in `domain.ts`, next to `BLOCKING_LABELS`, lists tests whose failures never fail the build, whatever their count, pattern or kind.
 It is an escape hatch for tests that fail here for reasons other than flakiness, such as a test that leaves state behind and so fails every repeat, or a detection bug nobody understands yet.
-Each entry is `{ className, method?, reason }`.
-`className` is the fully qualified class name and must equal the JUnit `classname` attribute exactly.
-Without `method`, the entry covers every method of the class.
-With it, the entry matches the seed-stripped testcase name exactly, plus its parameterised variants (`testFoo {p0=x}` matches `testFoo`), but not another method that shares its prefix (`testFooBar` does not match `testFoo`).
-`reason` is required and is shown in the annotation's "Non-blocking failures" table.
-The analyzer counts a listed test's failures as exempted rather than real, so a job whose only failures are exempted gets the `exempted` outcome, and `shouldBlock` never has to know about the list.
-A job that also has a real failure stays `flaky_detected` and is blocked under the rules above, like any other proven flakiness.
+Each entry is `{ className, method?, reason }`, and `className` must equal the JUnit `classname` attribute exactly.
+Without `method`, the entry covers every method of the class; with it, the entry matches that seed-stripped testcase name and its parameterised variants (`testFoo {p0=x}`), but not another method sharing its prefix (`testFooBar`).
+`reason` is shown in the annotation's "Non-blocking failures" table, so keep it to one line without `|`.
+A listed test's failures are counted as exempted rather than real, so they never make a job `flaky_detected` (see "Outcome taxonomy") and `shouldBlock` never has to know about the list; a real failure in the same job still blocks under the rules above.
 To add a test, append an entry with a short factual `reason` saying why its failures here are not flakiness, and remove it once the test survives repeated runs.
 
 **The verdict lives in the analyze step**, which is why the batch steps keep their unconditional `exit 0` even on a blocking build.

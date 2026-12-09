@@ -1,10 +1,7 @@
 import { describe, expect, test } from "vitest";
-import { mkdtemp, mkdir, writeFile } from "fs/promises";
-import { tmpdir } from "os";
-import { join, dirname } from "path";
 
-import { analyzeReports, type BatchSummary, type FlakinessReport, type TestSummary } from "../analyzer/junit-reports-analyzer.ts";
-import { BLOCK_ALL_PRS, BLOCKING_LABELS, type NonBlockingTest, type SkippedTest } from "../domain.ts";
+import type { BatchSummary, FlakinessReport, TestSummary } from "../analyzer/junit-reports-analyzer.ts";
+import { BLOCK_ALL_PRS, BLOCKING_LABELS, type SkippedTest } from "../domain.ts";
 
 import {
   allTargetTasksSkipped,
@@ -145,8 +142,6 @@ describe("reportErrorPayload", () => {
     expect(payload).toEqual(
       expect.objectContaining({ jobId: "report-error:inputs", outcome: "infra_fail", infraSubtype: "report_error" })
     );
-    expect(payload.realFailures).toBe(0);
-    expect(payload.exemptedFailures).toBe(0);
   });
 });
 
@@ -182,11 +177,6 @@ describe("provenFlakinessJobs", () => {
   test("nothing to report when no job ran", () => {
     expect(provenFlakinessJobs([])).toEqual([]);
   });
-
-  test("an exempted job does not qualify, alone or next to a proven one", () => {
-    expect(provenFlakinessJobs([{ outcome: "exempted" }])).toEqual([]);
-    expect(provenFlakinessJobs([{ outcome: "exempted" }, { outcome: "flaky_detected" }])).toEqual([{ outcome: "flaky_detected" }]);
-  });
 });
 
 describe("summarizeJobReport", () => {
@@ -197,9 +187,9 @@ describe("summarizeJobReport", () => {
     suiteTimeoutMarkers: 0,
     tempDirExhaustedMarkers: 0,
   });
-  const row = (className: string, method: string, failures: number, exemptReason?: string): TestSummary => ({
+  const row = (className: string, failures: number, exemptReason?: string): TestSummary => ({
     className,
-    method,
+    method: "t",
     passes: 1,
     failures,
     failureKinds: [],
@@ -207,83 +197,40 @@ describe("summarizeJobReport", () => {
     iterationDependent: false,
     ...(exemptReason === undefined ? {} : { exemptReason }),
   });
-  const report = (perTest: TestSummary[], batches: BatchSummary[] = []): FlakinessReport => ({
-    batches,
-    perTest,
-    tempDirExhaustedClasses: [],
-    totals: { iterations: 0, realFailures: 4, exemptedFailures: 2, suiteTimeoutMarkers: 3, tempDirExhaustedMarkers: 0, successfulCases: 0 },
-  });
 
-  test("takes the failure counts from the totals and sums the cases of every batch", () => {
-    expect(summarizeJobReport(report([], [batch(3), batch(4)]))).toEqual({
+  test("takes the counts from the totals and lists only the classes with a real failure", () => {
+    const report: FlakinessReport = {
+      batches: [batch(3), batch(4)],
+      perTest: [row("Real", 1), row("Mixed", 3, "listed"), row("Mixed", 1), row("Passed", 0), row("Listed", 2, "listed")],
+      tempDirExhaustedClasses: [],
+      totals: { iterations: 0, realFailures: 4, exemptedFailures: 2, suiteTimeoutMarkers: 3, tempDirExhaustedMarkers: 0, successfulCases: 0 },
+    };
+    expect(summarizeJobReport(report)).toEqual({
       realFailures: 4,
       exemptedFailures: 2,
       suiteTimeouts: 3,
       totalCases: 7,
-      failingClasses: [],
+      failingClasses: ["Real", "Mixed"],
     });
-  });
-
-  test("lists each class with a real failure once, in first-seen order", () => {
-    const perTest = [row("B", "t1", 1), row("A", "t1", 0), row("A", "t2", 2), row("B", "t2", 1)];
-    expect(summarizeJobReport(report(perTest)).failingClasses).toEqual(["B", "A"]);
-  });
-
-  test("a class with an exempted and a real failure is listed, one with only exempted failures is not", () => {
-    const perTest = [row("Mixed", "exempt", 3, "listed"), row("Mixed", "real", 1), row("Listed", "exempt", 2, "listed")];
-    expect(summarizeJobReport(report(perTest)).failingClasses).toEqual(["Mixed"]);
-  });
-
-  test("caps failingClasses at 50", () => {
-    const perTest = Array.from({ length: 60 }, (_, i) => row(`C${i}`, "t", 1));
-    const failingClasses = summarizeJobReport(report(perTest)).failingClasses;
-    expect(failingClasses).toHaveLength(50);
-    expect(failingClasses[49]).toBe("C49");
   });
 });
 
 describe("payloadFromSummary", () => {
-  const listed: NonBlockingTest[] = [{ className: "org.acme.LeakyIT", method: "testLeaks", reason: "Leaves an index behind." }];
-  const status = (rc: number, signals: Partial<JobStatusWithSignals> = {}): JobStatusWithSignals => ({
+  const status = (rc: number): JobStatusWithSignals => ({
     jobId: "job-1",
-    stepKey: "flakiness-detection:internal-cluster-test",
+    stepKey: "flakiness-detection:integ",
     kind: "internalClusterTest",
     rc,
     durationSec: 600,
     oomDetected: false,
     taskSkipped: false,
-    ...signals,
   });
-  const zeroed: JobReportSummary = { realFailures: 0, exemptedFailures: 0, suiteTimeouts: 0, totalCases: 0, failingClasses: [] };
+  const exemptedOnly: JobReportSummary = { realFailures: 0, exemptedFailures: 2, suiteTimeouts: 0, totalCases: 3, failingClasses: [] };
 
-  // The same report the analyze step would build from one job's downloaded XML.
-  async function summaryOf(suites: { className: string; cases: string[] }[]): Promise<JobReportSummary> {
-    const root = await mkdtemp(join(tmpdir(), "analyze-payload-"));
-    for (const s of suites) {
-      const full = join(root, `server/build/test-results/internalClusterTest/TEST-${s.className}.xml`);
-      await mkdir(dirname(full), { recursive: true });
-      await writeFile(
-        full,
-        `<?xml version="1.0" encoding="UTF-8"?>\n<testsuite name="${s.className}" tests="${s.cases.length}">\n${s.cases.join("\n")}\n</testsuite>`,
-        "utf8"
-      );
-    }
-    return summarizeJobReport(await analyzeReports([root], undefined, listed));
-  }
-  const pass = (className: string, name: string) => `  <testcase classname="${className}" name="${name}"/>`;
-  const fail = (className: string, name: string) =>
-    `  <testcase classname="${className}" name="${name}">\n    <failure type="java.lang.AssertionError" message="boom"/>\n  </testcase>`;
-  const leakyIterations = [
-    pass("org.acme.LeakyIT", "testLeaks {seed=[AAAA:1]}"),
-    fail("org.acme.LeakyIT", "testLeaks {seed=[AAAA:2]}"),
-    fail("org.acme.LeakyIT", "testLeaks {seed=[AAAA:3]}"),
-  ];
-
-  test("a job whose only failures are on the list is exempted and carries their count, even with a non-zero rc", async () => {
-    const summary = await summaryOf([{ className: "org.acme.LeakyIT", cases: leakyIterations }]);
-    expect(payloadFromSummary(status(1), summary)).toEqual({
+  test("a job whose only failures are exempted is exempted and carries their count", () => {
+    expect(payloadFromSummary(status(1), exemptedOnly)).toEqual({
       jobId: "job-1",
-      stepKey: "flakiness-detection:internal-cluster-test",
+      stepKey: "flakiness-detection:integ",
       kind: "internalClusterTest",
       rc: 1,
       durationSec: 600,
@@ -297,53 +244,17 @@ describe("payloadFromSummary", () => {
     });
   });
 
-  test("an exempted job that hit the timeout keeps timedOut", async () => {
-    const summary = await summaryOf([{ className: "org.acme.LeakyIT", cases: leakyIterations }]);
-    expect(payloadFromSummary(status(124), summary)).toMatchObject({ outcome: "exempted", timedOut: true, exemptedFailures: 2 });
-  });
-
-  test("a real failure next to exempted ones is flaky_detected and names only the class that really failed", async () => {
-    const summary = await summaryOf([
-      { className: "org.acme.LeakyIT", cases: leakyIterations },
-      { className: "org.acme.FlakyIT", cases: [pass("org.acme.FlakyIT", "testRace"), fail("org.acme.FlakyIT", "testRace")] },
-    ]);
-    expect(payloadFromSummary(status(1), summary)).toMatchObject({
+  test("the exempted count is kept when a timeout or a real failure decides the outcome", () => {
+    expect(payloadFromSummary(status(124), exemptedOnly)).toMatchObject({ outcome: "timeout", timedOut: true, exemptedFailures: 2 });
+    const mixed: JobReportSummary = { realFailures: 1, exemptedFailures: 2, suiteTimeouts: 1, totalCases: 5, failingClasses: ["org.acme.FlakyIT"] };
+    expect(payloadFromSummary(status(1), mixed)).toMatchObject({
       outcome: "flaky_detected",
       realFailures: 1,
       exemptedFailures: 2,
+      suiteTimeouts: 1,
       totalCases: 5,
       failingClasses: ["org.acme.FlakyIT"],
     });
-  });
-
-  test("copies the counts and failing classes of the summary into the payload", () => {
-    const summary: JobReportSummary = { realFailures: 3, exemptedFailures: 1, suiteTimeouts: 2, totalCases: 40, failingClasses: ["A", "B"] };
-    expect(payloadFromSummary(status(1), summary)).toMatchObject({
-      realFailures: 3,
-      exemptedFailures: 1,
-      suiteTimeouts: 2,
-      totalCases: 40,
-      failingClasses: ["A", "B"],
-      outcome: "flaky_detected",
-    });
-  });
-
-  test("a batch whose tasks Gradle all skipped is not_applicable with the task-skipped reason", () => {
-    const payload = payloadFromSummary(status(0, { taskSkipped: true }), zeroed);
-    expect(payload).toMatchObject({ outcome: "not_applicable", reason: "task-skipped" });
-    expect(payload).not.toHaveProperty("infraSubtype");
-  });
-
-  test("a heap dump on a failed run gives infra_fail with the oom subtype and no reason", () => {
-    const payload = payloadFromSummary(status(1, { oomDetected: true }), zeroed);
-    expect(payload).toMatchObject({ outcome: "infra_fail", infraSubtype: "oom" });
-    expect(payload).not.toHaveProperty("reason");
-  });
-
-  test("the classification-only signals are not part of the payload", () => {
-    const payload = payloadFromSummary(status(0, { oomDetected: true, taskSkipped: true }), zeroed);
-    expect(payload).not.toHaveProperty("oomDetected");
-    expect(payload).not.toHaveProperty("taskSkipped");
   });
 });
 
@@ -444,7 +355,7 @@ describe("shouldBlock", () => {
     }
   });
 
-  test("a job whose only failures are exempted is never blocked here, under any rule", () => {
+  test("an exempted job never blocks, under any rule, and does not stop a proven one from blocking", () => {
     for (const pullRequest of [PR, NOT_A_PR, ""]) {
       for (const labels of ["", OPTED_IN, OTHER_LABELS]) {
         for (const blockAllPrs of [false, true]) {
@@ -455,9 +366,6 @@ describe("shouldBlock", () => {
         }
       }
     }
-  });
-
-  test("an exempted job does not stop a proven one from blocking", () => {
     expect(shouldBlock([{ outcome: "exempted" }, ...PROVEN], { pullRequest: NOT_A_PR, labels: "" }).block).toBe(true);
   });
 

@@ -59,6 +59,9 @@ plugins {
  * With the configuration cache and parallel execution enabled, Gradle runs tasks of one project concurrently, so
  * buildDeb and buildAarch64Deb overwrite each other's control file and one package ends up with the wrong
  * Architecture. Limiting the service to one concurrent user serializes the Deb tasks.
+ *
+ * TEMPORARY WORKAROUND: remove once the ospackage plugin stages Deb control files in a per-task directory and we
+ * have upgraded to a release containing that fix, see https://github.com/nebula-plugins/gradle-ospackage-plugin/pull/510
  */
 abstract class DebStagingDirLock implements BuildService<BuildServiceParameters.None> {}
 

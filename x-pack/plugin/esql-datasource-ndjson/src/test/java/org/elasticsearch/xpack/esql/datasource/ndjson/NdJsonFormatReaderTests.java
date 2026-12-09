@@ -51,6 +51,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.not;
 
 /**
@@ -145,7 +146,7 @@ public class NdJsonFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * {@code withDeclaredProvenanceBinding(true)} no longer lifts the field cap: an unpinned {@code metadata()} resolves
+     * {@code withDeclaredProvenanceBinding(true)} does not lift the field cap: an unpinned {@code metadata()} resolves
      * the file's schema and is held to {@code schema_max_fields} whatever the provenance.
      */
     public void testTheFieldCapBoundsADeclaredReadToo() throws IOException {
@@ -200,19 +201,25 @@ public class NdJsonFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * Below the ceiling the refusal points at raising the cap. At the ceiling raising it is refused too, and the same
-     * number bounds a sample taken to locate a settled schema's fields, which no setting raises, so the refusal states
-     * the width instead of offering a remedy that does not work.
+     * Below the ceiling the refusal points at raising the cap. At the ceiling raising it is refused too: a sample
+     * resolving an unpinned schema states what inference found, and a sample locating a settled schema's fields, which
+     * no setting raises, states the file's width. Neither offers a remedy.
      */
     public void testFieldCapAtCeilingDoesNotSuggestRaisingIt() throws IOException {
         int ceiling = ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS;
         FormatReader atCeiling = new NdJsonFormatReader(null, blockFactory).withConfigTrackingConsumedKeys(
             Map.of(NdJsonFormatReader.CONFIG_SCHEMA_MAX_FIELDS, ceiling)
         ).value();
-        ExternalClientException e = expectThrows(
-            ExternalClientException.class,
-            () -> atCeiling.metadata(new BytesObject(flatRecord(ceiling + 1)))
+        byte[] wide = flatRecord(ceiling + 1);
+        ExternalClientException e = expectThrows(ExternalClientException.class, () -> atCeiling.metadata(new BytesObject(wide)));
+        assertThat(
+            e.getMessage(),
+            endsWith("NDJSON schema inference found more than [" + ceiling + "] fields, the most [schema_max_fields] allows")
         );
+        assertThat(e.getMessage(), not(containsString("dynamic: false")));
+
+        List<Attribute> pinned = List.of(new ReferenceAttribute(Source.EMPTY, null, "c1", DataType.LONG));
+        e = expectThrows(ExternalClientException.class, () -> atCeiling.withSchema(pinned).metadata(new BytesObject(wide)));
         assertThat(e.getMessage(), containsString("the most that can be read"));
         assertThat(e.getMessage(), not(containsString("dynamic: false")));
         assertThat(e.getMessage(), not(containsString("raise")));

@@ -93,6 +93,7 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThan;
@@ -463,6 +464,42 @@ public class CsvFormatReaderTests extends ESTestCase {
     }
 
     /**
+     * At the ceiling a headerless file's sampled rows resolving an unpinned schema are refused as a limit of inference,
+     * both from {@code schema()} and from a read resolving its schema, with no remedy. A header too wide is refused
+     * with the file's width.
+     */
+    public void testAnUnpinnedRefusalAtTheCeilingNamesInferenceOnlyForSampledRows() throws Exception {
+        int ceiling = ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS;
+        int width = ceiling + 1;
+        String row = "1,".repeat(width - 1) + "1\n";
+        Map<String, Object> headerless = Map.of("header_row", false);
+        CsvFormatReader headerlessReader = (CsvFormatReader) new CsvFormatReader(blockFactory).withSchemaMaxFields(ceiling)
+            .withConfigTrackingConsumedKeys(headerless)
+            .value();
+        List<Attribute> headerlessOutput = List.of(new ReferenceAttribute(Source.EMPTY, null, "column1", DataType.INTEGER));
+        for (Exception e : List.of(
+            expectThrows(ExternalClientException.class, () -> headerlessReader.schema(createStorageObject(row + row))),
+            expectThrows(
+                ExternalClientException.class,
+                () -> readResolvingSchema(headerlessReader.withSchema(headerlessOutput), createStorageObject(row + row))
+            )
+        )) {
+            assertThat(
+                e.getMessage(),
+                endsWith("schema inference found more than [" + ceiling + "] columns, the most [schema_max_fields] allows")
+            );
+            assertThat(e.getMessage(), not(containsString("dynamic: false")));
+        }
+
+        CsvFormatReader headered = (CsvFormatReader) new CsvFormatReader(blockFactory).withSchemaMaxFields(ceiling)
+            .withConfigTrackingConsumedKeys(Map.of())
+            .value();
+        Exception e = expectThrows(ExternalClientException.class, () -> headered.schema(createStorageObject(header(width) + "\n" + row)));
+        assertThat(e.getMessage(), containsString("the most that can be read"));
+        assertThat(e.getMessage(), not(containsString("dynamic: false")));
+    }
+
+    /**
      * A read with no read schema resolves its own from the file it opens, so {@code schema_max_fields} bounds it, as it
      * bounds {@code schema()}. The reader's {@code withSchema} is the query's output there, not a pin
      * ({@code FileSourceFactory} sets it on every read), so it lifts nothing. All three places the read resolves a
@@ -694,19 +731,34 @@ public class CsvFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * Below the ceiling the refusal points at raising the cap. At the ceiling raising it is refused too, and the same
-     * number bounds a header split, which no setting raises, so the refusal states the width instead of offering a
-     * remedy that does not work.
+     * Below the ceiling the refusal points at raising the cap. At the ceiling raising it is refused too: sampled rows
+     * resolving an unpinned schema state what inference found, and a split, which no setting raises, states the file's
+     * width. Neither offers a remedy.
      */
     public void testColumnCapMessageAtTheCeiling() {
         int ceiling = ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS;
         assertEquals(ceiling, CsvFormatReader.MAX_HEADER_SPLIT_COLUMNS);
-        ExternalClientException e = expectThrows(ExternalClientException.class, () -> CsvFormatReader.checkColumnCap(ceiling + 1, ceiling));
+        ExternalClientException e = expectThrows(
+            ExternalClientException.class,
+            () -> CsvFormatReader.checkColumnCap(ceiling + 1, ceiling, false)
+        );
         assertThat(e.getMessage(), containsString("the most that can be read"));
         assertThat(e.getMessage(), not(containsString("dynamic: false")));
         assertThat(e.getMessage(), not(containsString("raise [esql.external.schema_max_fields]")));
-        assertThat(CsvFormatReader.columnCapMessage(ceiling - 1), containsString("raise [esql.external.schema_max_fields]"));
-        assertThat(CsvFormatReader.columnCapMessage(ceiling - 1), not(containsString("the most that can be read")));
+
+        e = expectThrows(ExternalClientException.class, () -> CsvFormatReader.checkColumnCap(ceiling + 1, ceiling, true));
+        assertThat(
+            e.getMessage(),
+            endsWith("schema inference found more than [" + ceiling + "] columns, the most [schema_max_fields] allows")
+        );
+        assertThat(e.getMessage(), not(containsString("dynamic: false")));
+
+        for (boolean inferringFromSamples : new boolean[] { false, true }) {
+            String below = CsvFormatReader.columnCapMessage(ceiling - 1, inferringFromSamples);
+            assertThat(below, containsString("raise [esql.external.schema_max_fields]"));
+            assertThat(below, not(containsString("the most that can be read")));
+            assertThat(below, not(containsString("dynamic: false")));
+        }
     }
 
     private static String header(int columns) {

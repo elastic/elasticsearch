@@ -97,7 +97,9 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
     }
 
     private void doExecuteForking(Task task, Request request, ActionListener<Response> listener) {
-        executor.execute(ActionRunnable.wrap(listener, l -> doExecute(task, request, listener)));
+        // handleExecution releases its request ref when this method returns (submit), so retain across the fork
+        request.mustIncRef();
+        executor.execute(ActionRunnable.wrapReleasing(listener, request::decRef, l -> doExecute(task, request, l)));
     }
 
     protected abstract void doExecute(Task task, Request request, ActionListener<Response> listener);

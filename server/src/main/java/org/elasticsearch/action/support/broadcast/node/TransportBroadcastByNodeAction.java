@@ -112,9 +112,9 @@ public abstract class TransportBroadcastByNodeAction<
         Executor executor,
         boolean canTripCircuitBreaker
     ) {
-        // We use a DIRECT executor and fork manually in doExecute because we need to retain the request
-        // for longer than TransportAction.handleExecution allows when running on the node-local path with
-        // a non-DIRECT executor.
+        // DIRECT + manual fork: NodeRequest shares the parent request, so we DIY-retain across our fork.
+        // (TransportAction.doExecuteForking now retains across the framework fork; we still avoid using it
+        // here so we don't framework-fork and then DIY-fork again.)
         super(actionName, canTripCircuitBreaker, transportService, actionFilters, request, EsExecutors.DIRECT_EXECUTOR_SERVICE);
 
         this.clusterService = clusterService;

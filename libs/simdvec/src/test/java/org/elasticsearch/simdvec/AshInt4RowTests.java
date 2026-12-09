@@ -17,7 +17,7 @@ import static org.hamcrest.Matchers.equalTo;
 
 public class AshInt4RowTests extends ESTestCase {
 
-    /** The int8 dot product maps back to the query's dot product with the centered levels to within the query rounding. */
+    /** A vector's raw score maps back to the dot product of the query with its centered levels, to within the query rounding. */
     public void testQueryApproximatesDotProduct() {
         int nDims = randomIntBetween(1, 1100);
         float center = ((1 << AshInt4Row.BITS_PER_DIM) - 1) / 2f;

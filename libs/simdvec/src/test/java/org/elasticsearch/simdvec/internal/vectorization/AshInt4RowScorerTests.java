@@ -33,7 +33,7 @@ import static org.hamcrest.Matchers.instanceOf;
 
 /**
  * Tests that the scalar and native {@link AshInt4RowScorer}s give, for rows packed by {@link AshInt4Row}, in bulk and masked,
- * exactly the int8 dot product a scalar reference computes from the unpacked levels.
+ * exactly the raw scores a scalar reference computes from the levels.
  */
 public class AshInt4RowScorerTests extends BaseVectorizationTests {
 

@@ -170,7 +170,39 @@ public final class GlobExpander {
      * that it is not the dataset.
      */
     public static FileList truncatedFileListOf(List<StorageEntry> entries, String pattern) {
-        return new GenericFileList(entries, pattern, null, List.of(), true);
+        return truncatedFileListOf(entries, pattern, null);
+    }
+
+    /**
+     * A truncated listing that still carries partition columns (and, until construction strips
+     * per-file evidence, values). Paged discovery uses this so {@code warnIfPartitionValuesDoNotFit}
+     * sees the resolver schema instead of treating a page as "listing agrees with none".
+     */
+    public static FileList truncatedFileListOf(List<StorageEntry> entries, String pattern, @Nullable PartitionMetadata partitionMetadata) {
+        return new GenericFileList(entries, pattern, partitionMetadata, List.of(), true);
+    }
+
+    /**
+     * One LIST page as a {@link FileList}. Partition columns and types come from the resolver
+     * {@code schema}; per-file values are reparsed from each path with the same parser
+     * {@link #detectPartitions} uses. The page does not re-detect the schema.
+     */
+    public static FileList pageFileListOf(
+        List<StorageEntry> entries,
+        String pattern,
+        @Nullable PartitionMetadata schema,
+        @Nullable PartitionConfig partitionConfig,
+        boolean truncated
+    ) {
+        FileList names = truncated ? truncatedFileListOf(entries, pattern) : fileListOf(entries, pattern);
+        // An empty page must not inherit the resolver sample's fileCount: valuedOver returns
+        // that sample unchanged, and GenericFileList then fails coversFileCount. The fit
+        // warning also treats missing metadata as "listing agrees with none".
+        if (schema == null || schema.isEmpty() || entries.isEmpty()) {
+            return names;
+        }
+        PartitionMetadata values = schema.valuedOver(names, partitionConfig);
+        return truncated ? truncatedFileListOf(entries, pattern, values) : fileListOf(entries, pattern, values);
     }
 
     /**
@@ -291,9 +323,10 @@ public final class GlobExpander {
     /**
      * Files one LIST page keeps, plus the counters a later page resumes from. Not a cacheable listing.
      */
-    public record FilteredListing(List<StorageEntry> kept, int listed, int keptCount, @Nullable String nextToken) {
+    public record FilteredListing(List<StorageEntry> kept, int listed, int keptCount, @Nullable String nextToken, List<String> warnings) {
         public FilteredListing {
             kept = List.copyOf(kept);
+            warnings = warnings == null ? List.of() : List.copyOf(warnings);
         }
     }
 
@@ -341,7 +374,7 @@ public final class GlobExpander {
                 kept.add(entry);
             }
         }
-        return new FilteredListing(kept, drain.listed, drain.keptFiles(), page.nextToken());
+        return new FilteredListing(kept, drain.listed, drain.keptFiles(), page.nextToken(), List.of());
     }
 
     /** Compresses a raw file list into a compact representation (dictionary or Hive-partitioned). */
@@ -3793,7 +3826,8 @@ public final class GlobExpander {
 
     /**
      * True when listing this glob would walk or fan out instead of one prefix LIST.
-     * Paged discovery declines those shapes.
+     * Paged discovery declines those shapes. A leading globstar with a literal prefix is
+     * one recursive LIST, not a walk: {@link #needsRecursiveListing} already sets that flag.
      */
     public static boolean wouldWalkOrFanOut(
         @Nullable StoragePath prefix,
@@ -3801,23 +3835,41 @@ public final class GlobExpander {
         @Nullable List<PartitionFilterHint> hints,
         PartitionConfig partitionConfig
     ) {
-        if (globstarLeads(glob) || wouldWalk(prefix, glob, hints, partitionConfig, null)) {
+        return wouldWalkOrFanOut(prefix, glob, hints, partitionConfig, null);
+    }
+
+    /**
+     * Same as {@link #wouldWalkOrFanOut(StoragePath, String, List, PartitionConfig)}, with a
+     * folder range that wouldWalk treats as a closed prune over the whole listing.
+     */
+    public static boolean wouldWalkOrFanOut(
+        @Nullable StoragePath prefix,
+        String glob,
+        @Nullable List<PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        @Nullable FolderRangePredicate folderRange
+    ) {
+        if (wouldWalk(prefix, glob, hints, partitionConfig, folderRange)) {
             return true;
         }
-        return new GlobMatcher(glob).enumerateKeys(1) != null;
+        return wouldFanOut(glob);
+    }
+
+    /**
+     * Brace / fully-concrete expansion that lists by probing keys or prefix fan-out rather than
+     * one prefix LIST. A globstar or wildcard after a single literal prefix is not fan-out.
+     */
+    static boolean wouldFanOut(String glob) {
+        GlobMatcher matcher = new GlobMatcher(glob);
+        if (matcher.enumerateKeys(1) != null) {
+            return true;
+        }
+        return matcher.enumeratesMultiplePrefixes();
     }
 
     /** Whether a prefix LIST must recurse to satisfy {@code glob}. */
     public static boolean needsRecursiveListing(String glob) {
         return new GlobMatcher(glob).needsRecursion();
-    }
-
-    /**
-     * True when {@code glob} names a Hive {@code key=} folder. Finish-listing (detectPartitions,
-     * folder post-filter, value filter) still needs the whole prefix, so paged discovery declines.
-     */
-    public static boolean needsHivePartitionListing(String glob) {
-        return hiveKeyedGlob(glob);
     }
 
     /**

@@ -13,9 +13,13 @@ import org.apache.lucene.util.BytesRef;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 import static org.elasticsearch.columnar.ColumnarTestUtils.randomValidBlockSize;
 import static org.hamcrest.Matchers.greaterThan;
@@ -464,6 +468,100 @@ public class StringBlockReadTests extends ColumnarStringTestCase {
         withColumn(docValues, randomValidBlockSize(), randomChunkCodec(), randomTargetChunkBytes(), ROOMY, (metadata, reader) -> {
             assertPage(reader, docValues, docs, 0, docs.length, Shape.ANY);
         });
+    }
+
+    public void testRunsCutByEscapesKeepOneSlotATerm() throws IOException {
+        final String[] terms = { "alpha", "bravo", "charlie" };
+        final BytesRef[] docValues = new BytesRef[between(1500, 4000)];
+        for (int d = 0; d < docValues.length; d++) {
+            docValues[d] = new BytesRef(terms[(d / 400) % terms.length]);
+        }
+        for (int d = 7; d < docValues.length; d += between(40, 90)) {
+            docValues[d] = new BytesRef("escaped-" + d);
+            if (d + 1 < docValues.length && random().nextBoolean()) {
+                docValues[d + 1] = new BytesRef("escaped-" + d);
+            }
+        }
+        docValues[100] = new BytesRef("only-one");
+        docValues[101] = new BytesRef("only-two");
+        docValues[102] = new BytesRef("only-three");
+        withColumn(docValues, randomValidBlockSize(), randomChunkCodec(), randomTargetChunkBytes(), ROOMY, (metadata, reader) -> {
+            assertThat("the escapes in a row escaped", reader.escapeCount(), greaterThanOrEqualTo(3L));
+            final int[] docs = new int[docValues.length];
+            for (int d = 0; d < docs.length; d++) {
+                docs[d] = d;
+            }
+            for (int page : new int[] { 64, 500, 2000 }) {
+                for (int from = 0; from < docs.length; from += page) {
+                    assertPage(reader, docValues, docs, from, Math.min(page, docs.length - from), Shape.ANY);
+                }
+            }
+            assertDistinctPageDictionaries(reader, docValues, docs, 1000);
+        });
+    }
+
+    private void assertDistinctPageDictionaries(StringColumnReader reader, BytesRef[] docValues, int[] docs, int page) throws IOException {
+        final boolean[] sawOrdinals = { false };
+        for (int from = 0; from < docs.length; from += page) {
+            final int pageStart = from;
+            final int count = Math.min(page, docs.length - from);
+            assertTrue("page served", reader.readBlock(docs, from, count, new ValuesSink() {
+                @Override
+                public void appendOrdinals(
+                    int[] ordinals,
+                    int valueCount,
+                    int[] valueCounts,
+                    int docCount,
+                    BytesRef[] dictionary,
+                    int size
+                ) {
+                    sawOrdinals[0] = true;
+                    final Set<String> seen = new HashSet<>();
+                    for (int i = 0; i < size; i++) {
+                        final String entry = dictionary[i].utf8ToString();
+                        assertTrue("[" + entry + "] holds two slots in the page at " + pageStart, seen.add(entry));
+                    }
+                    assertEquals("one ordinal a document", docCount, valueCount);
+                    for (int i = 0; i < valueCount; i++) {
+                        assertEquals(
+                            "document " + docs[pageStart + i],
+                            docValues[docs[pageStart + i]].utf8ToString(),
+                            dictionary[ordinals[i]].utf8ToString()
+                        );
+                    }
+                }
+
+                @Override
+                protected void page(List<BytesRef> values, int[] valueCounts, int docCount) {}
+            }));
+        }
+        assertTrue("some page was handed over as ordinals", sawOrdinals[0]);
+    }
+
+    public void testRandomSortedColumns() throws IOException {
+        final int terms = between(1, 2000);
+        final BytesRef[] docValues = new BytesRef[between(1, 8000)];
+        final int[] cuts = new int[docValues.length];
+        for (int d = 0; d < docValues.length; d++) {
+            cuts[d] = between(0, terms - 1);
+        }
+        Arrays.sort(cuts);
+        for (int d = 0; d < docValues.length; d++) {
+            docValues[d] = new BytesRef(String.format(Locale.ROOT, "k-%05d", cuts[d]));
+        }
+        for (DictionaryPolicy policy : List.of(DictionaryPolicy.NONE, new DictionaryPolicy(8 << 20, 0.5, 0.9))) {
+            withColumn(docValues, randomValidBlockSize(), randomChunkCodec(), randomTargetChunkBytes(), policy, (metadata, reader) -> {
+                final int[] docs = new int[docValues.length];
+                for (int d = 0; d < docs.length; d++) {
+                    docs[d] = d;
+                }
+                for (int from = 0; from < docs.length;) {
+                    final int count = Math.min(randomFrom(1, 16, 128, between(1, 5000)), docs.length - from);
+                    assertPage(reader, docValues, docs, from, count, Shape.ANY);
+                    from += count;
+                }
+            });
+        }
     }
 
     private enum Shape {

@@ -175,8 +175,8 @@ public class DatafeedJobBuilder {
         }, e -> {
             Exception enriched = DatafeedProjectRoutingDiagnostics.enrichIfNoMatchingProject(
                 datafeedConfig.getId(),
-                effectiveDatafeedConfig.getProjectRouting(),
-                e
+                e,
+                DatafeedProjectRoutingDiagnostics.Action.RUN
             );
             auditor.error(job.getId(), enriched.getMessage());
             listener.onFailure(enriched);
@@ -273,7 +273,6 @@ public class DatafeedJobBuilder {
         );
         DatafeedJob datafeedJob = new DatafeedJob(
             datafeedConfig.getId(),
-            effectiveDatafeedConfig.getProjectRouting(),
             job.getId(),
             cloudCredentialId,
             buildDataDescription(job),

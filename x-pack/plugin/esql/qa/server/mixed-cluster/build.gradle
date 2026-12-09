@@ -11,7 +11,6 @@ import org.elasticsearch.gradle.util.GradleUtils
 
 apply plugin: 'elasticsearch.internal-test-artifact'
 apply plugin: 'elasticsearch.internal-java-rest-test'
-apply plugin: 'elasticsearch.esql-csv-spec-tests'
 apply plugin: 'elasticsearch.internal-yaml-rest-test'
 apply plugin: 'elasticsearch.bwc-test'
 apply plugin: 'elasticsearch.bc-upgrade-test'
@@ -47,13 +46,17 @@ dependencies {
 
 GradleUtils.extendSourceSet(project, "javaRestTest", "yamlRestTest")
 
+// Generates one JUnit class per csv-spec file plus a Suite class per variant in category-execution order.
+apply plugin: 'elasticsearch.esql-csv-spec-tests'
+
 esqlCsvSpecTests {
-    specFilesDir = project(xpackModule('esql:qa:testFixtures')).file('src/main/resources')
-    packageName = 'org.elasticsearch.xpack.esql.qa.mixed'
-    // AbstractMixedClusterEsqlSpecIT is the shared base and supplies no addresses, so each variant names the
-    // leaf that pins its coordinator version.
-    variant 'MixedClusterEsqlCurrentCoordinatorSpec', 'AbstractMixedClusterEsqlCurrCoordSpecIT'
-    variant 'MixedClusterEsqlOldCoordinatorSpec', 'AbstractMixedClusterEsqlOldCoordSpecIT'
+  specFilesDir = project(xpackModule('esql:qa:testFixtures')).file('src/main/resources')
+  specDataYml  = project(xpackModule('esql:qa:testFixtures')).file('src/main/resources/spec_data.yml')
+  packageName  = 'org.elasticsearch.xpack.esql.qa.mixed'
+  // AbstractMixedClusterEsqlSpecIT is the shared base and supplies no addresses, so each variant names the
+  // leaf that pins its coordinator version.
+  variant 'MixedClusterEsqlCurrentCoordinatorSpec', 'AbstractMixedClusterEsqlCurrCoordSpecIT'
+  variant 'MixedClusterEsqlOldCoordinatorSpec', 'AbstractMixedClusterEsqlOldCoordSpecIT'
 }
 
 def dataSourcesBwcVersion = Version.fromString("9.5.0")
@@ -83,11 +86,24 @@ buildParams.bwcVersions.withWireCompatible(supportedVersion) { bwcVersion, baseN
     systemProperty("tests.old_cluster_version", bwcVersion)
     // AbstractMixedClusterEsqlSpecIT declares its cluster with shared(true), which is incompatible with parallel forks
     maxParallelForks = 1
+    forkEvery = 0
+    // Every variant's tests share this JVM, so the default 512m test heap is not enough to hold them all.
+    jvmArgs('-Xmx2g', '-Xms2g')
     testClassesDirs = sourceSets.csvSpecTest.output.classesDirs
     classpath = sourceSets.csvSpecTest.runtimeClasspath
     dependsOn generateEsqlSpecTests
-    // Restrict to the current-coordinator variant; the old-coordinator classes run under csvSpecTestsOldCoordinator.
-    include '**/MixedClusterEsqlCurrentCoordinatorSpec*IT.class'
+    // Run only this variant's Suite; the old-coordinator Suite runs under csvSpecTestsOldCoordinator.
+    // Per-file classes run as children of the Suite, so muting granularity is preserved.
+    filter {
+      includeTestsMatching '*.MixedClusterEsqlCurrentCoordinatorSpecSuiteIT'
+    }
+    // Gradle ANDs --tests with the include above, so a per-file class could never be selected. When --tests is given,
+    // drop the Suite include and run exactly what was asked for.
+    doFirst {
+      if (filter.commandLineIncludePatterns.isEmpty() == false) {
+        filter.includePatterns = [] as Set
+      }
+    }
   }
 
   def csvSpecTestOldCoordinator = restTests.register("v${bwcVersion}#csvSpecTestsOldCoordinator") {
@@ -95,10 +111,22 @@ buildParams.bwcVersions.withWireCompatible(supportedVersion) { bwcVersion, baseN
     systemProperty("tests.old_cluster_version", bwcVersion)
     // AbstractMixedClusterEsqlOldCoordSpecIT also uses shared(true), incompatible with parallel forks
     maxParallelForks = 1
+    forkEvery = 0
+    // Every variant's tests share this JVM, so the default 512m test heap is not enough to hold them all.
+    jvmArgs('-Xmx2g', '-Xms2g')
     testClassesDirs = sourceSets.csvSpecTest.output.classesDirs
     classpath = sourceSets.csvSpecTest.runtimeClasspath
     dependsOn generateEsqlSpecTests
-    include '**/MixedClusterEsqlOldCoordinatorSpec*IT.class'
+    filter {
+      includeTestsMatching '*.MixedClusterEsqlOldCoordinatorSpecSuiteIT'
+    }
+    // Gradle ANDs --tests with the include above, so a per-file class could never be selected. When --tests is given,
+    // drop the Suite include and run exactly what was asked for.
+    doFirst {
+      if (filter.commandLineIncludePatterns.isEmpty() == false) {
+        filter.includePatterns = [] as Set
+      }
+    }
   }
 
   def yamlRestTest = restTests.register("v${bwcVersion}#yamlRestTest") {

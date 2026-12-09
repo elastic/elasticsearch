@@ -77,6 +77,23 @@ public abstract class AbstractEsqlSpecExemplarsSmokeIT extends AbstractEsqlSpecI
         super(fileName, groupName, testName, lineNumber, testCase, instructions);
     }
 
+    /**
+     * The redirected queries read the {@code metrics-k8s} data stream, which no category declares because only the exemplars
+     * specs name it. Load it next to whatever the file's category declares, so a {@code TS k8s} query of any category can be
+     * redirected. This variant does not compare result tables, so the extra index cannot change what a bare {@code FROM *}
+     * is expected to return.
+     */
+    @Override
+    protected List<String> indicesToLoad() {
+        List<String> indices = super.indicesToLoad();
+        if (indices == null || indices.contains(METRICS_K8S_INDEX)) {
+            return indices;
+        }
+        List<String> withMetricsK8s = new ArrayList<>(indices);
+        withMetricsK8s.add(METRICS_K8S_INDEX);
+        return withMetricsK8s;
+    }
+
     @Override
     protected void shouldSkipTest(String testName) throws IOException {
         super.shouldSkipTest(testName);

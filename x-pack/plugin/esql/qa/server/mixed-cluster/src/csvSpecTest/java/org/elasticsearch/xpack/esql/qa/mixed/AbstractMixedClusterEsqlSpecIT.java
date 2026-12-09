@@ -47,11 +47,10 @@ import static org.elasticsearch.xpack.esql.qa.rest.RestEsqlTestCase.hasCapabilit
  * within one version and the client keeps a spare host.
  * <p>
  * The cluster is declared with {@code shared(true)}, so it starts once per JVM and is reused by every
- * generated subclass; test data is ingested exactly once, guarded by the {@code INGEST} lock in
- * {@link EsqlSpecTestCase}. The two suites run under separate Gradle tasks, hence separate JVMs, so each
- * gets its own cluster from this one {@code @ClassRule}.
+ * generated subclass. Test data is loaded per category and swapped on category change (see
+ * {@link EsqlSpecTestCase#ensureCategoryLoaded}). The two suites run under separate Gradle tasks, hence
+ * separate JVMs, so each gets its own cluster from this one {@code @ClassRule}.
  */
-// Each generated class covers one csv-spec file and should complete in a few minutes at most
 @ThreadLeakFilters(filters = TestClustersThreadFilter.class)
 public abstract class AbstractMixedClusterEsqlSpecIT extends EsqlSpecTestCase {
     private static final Path CSV_DATA_PATH = CsvTestUtils.createCsvDataDirectory();

@@ -18,6 +18,7 @@ import org.apache.lucene.search.join.BitSetProducer;
 import org.apache.lucene.search.join.DiversifyingChildrenByteKnnVectorQuery;
 import org.apache.lucene.search.join.DiversifyingChildrenFloatKnnVectorQuery;
 import org.apache.lucene.search.knn.KnnSearchStrategy;
+import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.IndexSettings;
@@ -103,6 +104,14 @@ public class DenseVectorFieldTypeTests extends FieldTypeTestCase {
         return randomFrom(
             new DenseVectorFieldMapper.HnswIndexOptions(randomIntBetween(1, 100), randomIntBetween(1, 3199), -1, randomBoolean()),
             new DenseVectorFieldMapper.Int8HnswIndexOptions(
+                randomIntBetween(1, 100),
+                randomIntBetween(1, 3199),
+                randomBoolean(),
+                randomFrom((DenseVectorFieldMapper.RescoreVector) null, randomRescoreVector()),
+                -1,
+                randomBoolean()
+            ),
+            new DenseVectorFieldMapper.BBQHnswIndexOptions(
                 randomIntBetween(1, 100),
                 randomIntBetween(1, 3199),
                 randomBoolean(),
@@ -1027,7 +1036,7 @@ public class DenseVectorFieldTypeTests extends FieldTypeTestCase {
      */
     public void testBBQIVFIgnoresSlicesWhenIndexHasNone() {
         BitSetProducer parentFilter = random().nextBoolean() ? null : context -> null;
-        SliceSelection slices = randomFrom(SliceSelection.UNSPECIFIED, SliceSelection.ALL, SliceSelection.of(List.of("s1")));
+        SliceSelection slices = randomFrom(SliceSelection.UNSPECIFIED, SliceSelection.of(List.of("s1")));
         Query query = createSliceAwareKnnQuery(createBBQIVFFloatFieldType(), null, parentFilter, false, slices);
         assertThat(query, not(instanceOf(IVFKnnFloatSlicedVectorQuery.class)));
         assertThat(query, not(instanceOf(SLICED_NESTED_QUERY)));
@@ -1080,13 +1089,16 @@ public class DenseVectorFieldTypeTests extends FieldTypeTestCase {
             createHnswFieldType(FLOAT),
             createHnswFieldType(BYTE)
         )) {
-            IllegalArgumentException e = expectThrows(
-                IllegalArgumentException.class,
-                () -> createSliceAwareKnnQuery(fieldType, null, null, true, randomFrom(SliceSelection.UNSPECIFIED, SliceSelection.ALL))
+            SearchSliceMissingException e = expectThrows(
+                SearchSliceMissingException.class,
+                () -> createSliceAwareKnnQuery(fieldType, null, null, true, SliceSelection.UNSPECIFIED)
             );
             assertThat(
                 e.getMessage(),
-                equalTo("to perform knn search on field [f], the slices to search must be selected by name: its index is slice-enabled")
+                equalTo(
+                    "[_slice] is required when [index.slice.enabled] is true for knn search on field [f]: "
+                        + "at least one targeted index is slice-enabled"
+                )
             );
         }
     }

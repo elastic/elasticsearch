@@ -203,7 +203,7 @@ public final class BytesRefArrowBufBlock extends AbstractArrowBufBlock<BytesRefV
         int start = valueOffsetsBuffer.getInt((long) valueIndex * Integer.BYTES);
         int end = valueOffsetsBuffer.getInt((long) (valueIndex + 1) * Integer.BYTES);
         int length = end - start;
-        byte[] buf = new byte[length];
+        byte[] buf = scratch.scratchBytes(length);
         valueBuffer.getBytes(start, buf, 0, length);
         scratch.init(buf, 0, length);
         return scratch;
@@ -229,6 +229,14 @@ public final class BytesRefArrowBufBlock extends AbstractArrowBufBlock<BytesRefV
     @Override
     public OrdinalBytesRefBlock asOrdinals() {
         return null;
+    }
+
+    @Override
+    public long estimateTotalValueBytes() {
+        // Null values take no bytes in the Arrow layout, so the span of the values' offsets is their sum.
+        final int first = getFirstValueIndex(0);
+        final int end = getFirstValueIndex(valueCount);
+        return valueOffsetsBuffer.getInt((long) end * Integer.BYTES) - valueOffsetsBuffer.getInt((long) first * Integer.BYTES);
     }
 
     @Override

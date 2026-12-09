@@ -11,6 +11,8 @@ package org.elasticsearch.indices.recovery;
 
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
+import org.elasticsearch.cluster.routing.allocation.decider.ConcurrentRebalanceAllocationDecider;
+import org.elasticsearch.cluster.routing.allocation.decider.ThrottlingAllocationDecider;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
@@ -34,7 +36,19 @@ import java.util.function.IntConsumer;
 /// [org.elasticsearch.cluster.routing.allocation.decider.ConcurrentRebalanceAllocationDecider] and
 /// `StatelessThrottlingConcurrentRecoveriesAllocationDecider`).
 ///
-/// TODO: register [#settings()] in `BUILT_IN_CLUSTER_SETTINGS` once DNRT is ready for stateful (elasticsearch-team#2805).
+/// #### ⚠ WARNING: DNRT is not yet ready for stateful
+///
+/// TODO: only register [#settings()] in `BUILT_IN_CLUSTER_SETTINGS` once DNRT is fully ready for stateful.
+/// See elasticsearch-team#5535 for the full list of blockers. Until they are resolved, `DataNodeRecoveryThrottlingSettingsTests`
+/// guards against registering these settings in stateful by mistake.
+///
+/// #### ⚠ WARNING: The master side throttling cannot yet be fully unbounded
+///
+/// This applies to both stateful and stateless clusters. A cluster state that assigns too many shards to a single node
+/// stalls that node's cluster state applier (elasticsearch-team#5797). Until that is resolved, the master-side recovery
+/// limits ([#CAPPED_MASTER_SIDE_RECOVERY_THROTTLING_SETTINGS]) must stay at or below [#MAX_DEFAULT_MASTER_SIDE_RECOVERY_LIMIT]
+/// by default. `DataNodeRecoveryThrottlingSettingsTests` checks the built-in defaults, and serverless checks its own
+/// default settings.
 ///
 /// Target (incoming) and source (outgoing) recovery throttling each use distinct levers.
 ///
@@ -44,14 +58,18 @@ import java.util.function.IntConsumer;
 /// [#INDICES_RECOVERY_MAX_CONCURRENT_INCOMING_RECOVERIES_PER_HEAP_GB_SETTING] defines the max number of target recoveries
 /// that can run concurrently on the data node, as `min(fixed, ceil(heapGb * perHeapGb))`.
 /// This bound is applied by [ThrottlingRecoveryService], which then queues the recoveries that exceed it in
-/// [org.elasticsearch.cluster.routing.ShardRouting.RecoveryPriority] order.
+/// [org.elasticsearch.cluster.routing.RecoveryPriority] order.
 ///
 /// The heap-based limit does not apply to stateless search nodes, whose incoming recoveries are only bounded by
 /// [#INDICES_RECOVERY_MAX_CONCURRENT_INCOMING_RECOVERIES_SETTING]. This mirrors the master behavior, where
 /// `StatelessThrottlingConcurrentRecoveriesAllocationDecider` only applies its heap-based limit to indexing shards.
 ///
-/// The additional [#INDICES_RECOVERY_INCOMING_RECOVERIES_MAX_RELOCATION_PROPORTION_SETTING] defines which proportion of
-/// this max limit can be used specifically for relocations.
+/// The additional [#INDICES_RECOVERY_MAX_NON_CRITICAL_INCOMING_RECOVERIES_PROPORTION_SETTING] defines the proportion of
+/// this max limit that non-critical recoveries may use. These are recoveries whose delay does not cause additional
+/// unavailability: relocations, recoveries of unassigned shards added for performance reasons, reshard split target
+/// primaries (whose source keeps serving the whole index until the handoff), and snapshot restores (which may take a
+/// long time, and whose index is expected to be unavailable until they complete). See
+/// [org.elasticsearch.cluster.routing.RecoveryPriority#isCritical()].
 ///
 /// ## Source (outgoing) side
 ///
@@ -78,8 +96,8 @@ public final class DataNodeRecoveryThrottlingSettings {
     /// [#INDICES_RECOVERY_MAX_CONCURRENT_INCOMING_RECOVERIES_PER_HEAP_GB_SETTING] when applicable (see [#appliesIncomingHeapBasedLimit]).
     /// See [#incomingRecoveryLimits] and [ThrottlingRecoveryService].
     ///
-    /// See also [#INDICES_RECOVERY_INCOMING_RECOVERIES_MAX_RELOCATION_PROPORTION_SETTING] which imposes an additional
-    /// throttle on relocations only.
+    /// See also [#INDICES_RECOVERY_MAX_NON_CRITICAL_INCOMING_RECOVERIES_PROPORTION_SETTING] which imposes an additional
+    /// throttle on non-critical recoveries only.
     ///
     /// Applies to: target side, stateful and stateless. Currently only registered by the stateless plugin, elsewhere disabled.
     public static final Setting<Integer> INDICES_RECOVERY_MAX_CONCURRENT_INCOMING_RECOVERIES_SETTING = Setting.intSetting(
@@ -100,8 +118,8 @@ public final class DataNodeRecoveryThrottlingSettings {
     /// is then `min(max_concurrent_incoming_recoveries, ceil(heapGb * max_concurrent_incoming_recoveries_per_heap_gb))`.
     /// See [ThrottlingRecoveryService].
     ///
-    /// See also [#INDICES_RECOVERY_INCOMING_RECOVERIES_MAX_RELOCATION_PROPORTION_SETTING] which imposes an additional
-    /// throttle on relocations only.
+    /// See also [#INDICES_RECOVERY_MAX_NON_CRITICAL_INCOMING_RECOVERIES_PROPORTION_SETTING] which imposes an additional
+    /// throttle on non-critical recoveries only.
     ///
     /// Applies to: target side, stateful and stateless, except on stateless search nodes (see the class documentation).
     /// Currently only registered by the stateless plugin, elsewhere disabled.
@@ -113,7 +131,9 @@ public final class DataNodeRecoveryThrottlingSettings {
         Setting.Property.NodeScope
     );
 
-    /// Controls the max proportion of the max allowed concurrent recoveries count that may be used for relocation recoveries.
+    /// Controls the max proportion of the max allowed concurrent recoveries count that may be used for non-critical recoveries,
+    /// i.e. relocations, restores and recoveries of unassigned shards which are only needed for performance. Slots above
+    /// this limit are kept free for critical recoveries.
     /// The max allowed concurrent recovery count is derived from [#INDICES_RECOVERY_MAX_CONCURRENT_INCOMING_RECOVERIES_SETTING]
     /// and [#INDICES_RECOVERY_MAX_CONCURRENT_INCOMING_RECOVERIES_PER_HEAP_GB_SETTING], when applicable.
     /// See [ThrottlingRecoveryService].
@@ -122,8 +142,8 @@ public final class DataNodeRecoveryThrottlingSettings {
     /// the other recovery throttle settings).
     ///
     /// Applies to: target side, stateful and stateless. Currently only registered by the stateless plugin, elsewhere disabled.
-    public static final Setting<RatioValue> INDICES_RECOVERY_INCOMING_RECOVERIES_MAX_RELOCATION_PROPORTION_SETTING = Setting.ratioSetting(
-        "indices.recovery.incoming_recoveries_max_relocation_proportion",
+    public static final Setting<RatioValue> INDICES_RECOVERY_MAX_NON_CRITICAL_INCOMING_RECOVERIES_PROPORTION_SETTING = Setting.ratioSetting(
+        "indices.recovery.max_non_critical_incoming_recoveries_proportion",
         RatioValue.ONE_HUNDRED_PERCENT,
         RatioValue.ofPercent(Double.MIN_NORMAL),
         RatioValue.ONE_HUNDRED_PERCENT,
@@ -166,11 +186,32 @@ public final class DataNodeRecoveryThrottlingSettings {
         Setting.Property.NodeScope
     );
 
+    /// Highest default value allowed for each of the [#CAPPED_MASTER_SIDE_RECOVERY_THROTTLING_SETTINGS]. See: elasticsearch-team#5797.
+    ///
+    /// This is not a maximum on the settings themselves, both because the limit is temporary and so that individual projects
+    /// may still override these limits beyond it (for example, as a mitigation). Only the defaults we ship are checked
+    /// against it, by `DataNodeRecoveryThrottlingSettingsTests` and by serverless for its default settings.
+    public static final int MAX_DEFAULT_MASTER_SIDE_RECOVERY_LIMIT = 64;
+
+    /// The master-side recovery limits that must stay at or below [#MAX_DEFAULT_MASTER_SIDE_RECOVERY_LIMIT] by default.
+    /// Negative values mean unbounded for the rebalance settings, so they are not allowed either.
+    ///
+    /// This does not include the settings of the stateless-only `StatelessThrottlingConcurrentRecoveriesAllocationDecider`,
+    /// which live in the stateless plugin. This is fine, the decider can only throttle tighter than [ThrottlingAllocationDecider].
+    public static final List<Setting<Integer>> CAPPED_MASTER_SIDE_RECOVERY_THROTTLING_SETTINGS = List.of(
+        ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_CONCURRENT_RECOVERIES_SETTING,
+        ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_INITIAL_PRIMARIES_RECOVERIES_SETTING,
+        ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_CONCURRENT_INCOMING_RECOVERIES_SETTING,
+        ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_CONCURRENT_OUTGOING_RECOVERIES_SETTING,
+        ConcurrentRebalanceAllocationDecider.CLUSTER_ROUTING_ALLOCATION_CLUSTER_CONCURRENT_REBALANCE_SETTING,
+        ConcurrentRebalanceAllocationDecider.CLUSTER_ROUTING_ALLOCATION_CLUSTER_CONCURRENT_FROZEN_REBALANCE_SETTING
+    );
+
     /// The target (incoming) side settings that jointly determine the [IncomingRecoveryLimits].
     private static final List<Setting<?>> INCOMING_RECOVERY_LIMITS_SETTINGS = List.of(
         INDICES_RECOVERY_MAX_CONCURRENT_INCOMING_RECOVERIES_SETTING,
         INDICES_RECOVERY_MAX_CONCURRENT_INCOMING_RECOVERIES_PER_HEAP_GB_SETTING,
-        INDICES_RECOVERY_INCOMING_RECOVERIES_MAX_RELOCATION_PROPORTION_SETTING
+        INDICES_RECOVERY_MAX_NON_CRITICAL_INCOMING_RECOVERIES_PROPORTION_SETTING
     );
 
     /// The source (outgoing) side settings that jointly determine the max outgoing recovery limit (See [#watchOutgoingRecoveryLimit]).
@@ -182,21 +223,20 @@ public final class DataNodeRecoveryThrottlingSettings {
     /// Effective target (incoming) side recovery limits of a data node, derived from the incoming throttle settings and
     /// the node's max heap.
     ///
-    /// @param maxConcurrentRecoveries max number of recoveries (unassigned shards and relocations) that can run
-    ///                                concurrently on the node.
-    /// @param maxConcurrentRelocationRecoveries max number of relocation recoveries that can run concurrently on the node,
-    ///                                          never more than `maxConcurrentRecoveries`.
-    public record IncomingRecoveryLimits(int maxConcurrentRecoveries, int maxConcurrentRelocationRecoveries) {
+    /// @param maxConcurrentRecoveries max number of recoveries (critical and non-critical) that can run concurrently on the node.
+    /// @param maxConcurrentNonCriticalRecoveries max number of non-critical recoveries (including all relocations) that can run
+    ///                                           concurrently on the node, never more than `maxConcurrentRecoveries`.
+    public record IncomingRecoveryLimits(int maxConcurrentRecoveries, int maxConcurrentNonCriticalRecoveries) {
 
         public static final IncomingRecoveryLimits UNBOUNDED = new IncomingRecoveryLimits(Integer.MAX_VALUE, Integer.MAX_VALUE);
 
         public IncomingRecoveryLimits {
             assert maxConcurrentRecoveries > 0 : "maxConcurrentRecoveries must be positive but was " + maxConcurrentRecoveries;
-            assert maxConcurrentRelocationRecoveries > 0
-                : "maxConcurrentRelocationRecoveries must be positive but was " + maxConcurrentRelocationRecoveries;
-            assert maxConcurrentRelocationRecoveries <= maxConcurrentRecoveries
-                : "maxConcurrentRelocationRecoveries: "
-                    + maxConcurrentRelocationRecoveries
+            assert maxConcurrentNonCriticalRecoveries > 0
+                : "maxConcurrentNonCriticalRecoveries must be positive but was " + maxConcurrentNonCriticalRecoveries;
+            assert maxConcurrentNonCriticalRecoveries <= maxConcurrentRecoveries
+                : "maxConcurrentNonCriticalRecoveries: "
+                    + maxConcurrentNonCriticalRecoveries
                     + " cannot be higher than maxConcurrentRecoveries: "
                     + maxConcurrentRecoveries;
         }
@@ -227,7 +267,7 @@ public final class DataNodeRecoveryThrottlingSettings {
             incomingRecoveryLimits(
                 clusterSettings.get(INDICES_RECOVERY_MAX_CONCURRENT_INCOMING_RECOVERIES_SETTING),
                 clusterSettings.get(INDICES_RECOVERY_MAX_CONCURRENT_INCOMING_RECOVERIES_PER_HEAP_GB_SETTING),
-                clusterSettings.get(INDICES_RECOVERY_INCOMING_RECOVERIES_MAX_RELOCATION_PROPORTION_SETTING),
+                clusterSettings.get(INDICES_RECOVERY_MAX_NON_CRITICAL_INCOMING_RECOVERIES_PROPORTION_SETTING),
                 maxHeap,
                 applyHeapBasedLimit
             )
@@ -237,7 +277,7 @@ public final class DataNodeRecoveryThrottlingSettings {
                 incomingRecoveryLimits(
                     INDICES_RECOVERY_MAX_CONCURRENT_INCOMING_RECOVERIES_SETTING.get(settings),
                     INDICES_RECOVERY_MAX_CONCURRENT_INCOMING_RECOVERIES_PER_HEAP_GB_SETTING.get(settings),
-                    INDICES_RECOVERY_INCOMING_RECOVERIES_MAX_RELOCATION_PROPORTION_SETTING.get(settings),
+                    INDICES_RECOVERY_MAX_NON_CRITICAL_INCOMING_RECOVERIES_PROPORTION_SETTING.get(settings),
                     maxHeap,
                     applyHeapBasedLimit
                 )
@@ -297,13 +337,13 @@ public final class DataNodeRecoveryThrottlingSettings {
     static IncomingRecoveryLimits incomingRecoveryLimits(
         int maxConcurrent,
         double perHeapGb,
-        RatioValue relocationProportion,
+        RatioValue nonCriticalProportion,
         ByteSizeValue maxHeap,
         boolean applyHeapBasedLimit
     ) {
         final int maxConcurrentRecoveries = effectiveMaxConcurrentRecoveries(maxConcurrent, perHeapGb, maxHeap, applyHeapBasedLimit);
-        final int maxConcurrentRelocationRecoveries = (int) Math.ceil(maxConcurrentRecoveries * relocationProportion.getAsRatio());
-        return new IncomingRecoveryLimits(maxConcurrentRecoveries, maxConcurrentRelocationRecoveries);
+        final int maxConcurrentNonCriticalRecoveries = (int) Math.ceil(maxConcurrentRecoveries * nonCriticalProportion.getAsRatio());
+        return new IncomingRecoveryLimits(maxConcurrentRecoveries, maxConcurrentNonCriticalRecoveries);
     }
 
     /// Computes the effective max concurrent recoveries, on either the target or the source side, as
@@ -327,7 +367,7 @@ public final class DataNodeRecoveryThrottlingSettings {
         return List.of(
             INDICES_RECOVERY_MAX_CONCURRENT_INCOMING_RECOVERIES_SETTING,
             INDICES_RECOVERY_MAX_CONCURRENT_INCOMING_RECOVERIES_PER_HEAP_GB_SETTING,
-            INDICES_RECOVERY_INCOMING_RECOVERIES_MAX_RELOCATION_PROPORTION_SETTING,
+            INDICES_RECOVERY_MAX_NON_CRITICAL_INCOMING_RECOVERIES_PROPORTION_SETTING,
             INDICES_RECOVERY_MAX_CONCURRENT_OUTGOING_RECOVERIES_SETTING,
             INDICES_RECOVERY_MAX_CONCURRENT_OUTGOING_RECOVERIES_PER_HEAP_GB_SETTING
         );

@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
+import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.admin.cluster.node.tasks.get.GetTaskRequest;
 import org.elasticsearch.action.admin.cluster.node.tasks.get.GetTaskResponse;
@@ -81,9 +83,13 @@ public class TransportEsqlGetQueryAction extends HandledTransportAction<EsqlGetQ
 
                 @Override
                 public void onFailure(Exception e) {
-                    // The underlying root cause is meaningless to the user, but that is what will be shown, so we remove it.
-                    var withoutCause = new Exception(e.getMessage());
-                    listener.onFailure(withoutCause);
+                    var notFound = ExceptionsHelper.unwrap(e, ResourceNotFoundException.class);
+                    if (notFound != null) {
+                        // The underlying root cause is meaningless to the user, but that is what will be shown, so we remove it.
+                        listener.onFailure(new ResourceNotFoundException(notFound.getMessage()));
+                    } else {
+                        listener.onFailure(e);
+                    }
                 }
             }
         );

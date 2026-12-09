@@ -13,8 +13,11 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.datageneration.Mapping;
+import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.BinaryDVBlockLoaderTestCase;
+import org.elasticsearch.index.mapper.BlockLoaderTestCase;
 import org.elasticsearch.index.mapper.BlockLoaderTestRunner;
+import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 
@@ -25,6 +28,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.stream.Collectors;
@@ -108,6 +112,9 @@ public class FlattenedFieldRootBlockLoaderTests extends BinaryDVBlockLoaderTestC
         if (nullValue != null) {
             value = applyFlattenedNullValue(value, nullValue);
         }
+        if (ColumnarNullPolicy.dropsNulls(params.indexMode(), IndexVersion.current())) {
+            value = dropNulls(value);
+        }
         ValuesMode mode = ValuesMode.from(fieldMapping, params);
         var ignoreAboveRaw = fieldMapping.get("ignore_above");
         int ignoreAbove = (ignoreAboveRaw instanceof Number n && params.indexMode().isStrictColumnar() == false)
@@ -118,13 +125,12 @@ public class FlattenedFieldRootBlockLoaderTests extends BinaryDVBlockLoaderTestC
 
     private enum ValuesMode {
         /**
-         * Columnar inline ordering (strict-columnar + exact): non-ignored values in source order,
-         * ignored values (exceeding ignore_above) tail-appended per key in sorted byte order.
+         * Columnar inline ordering (strict-columnar + exact): values in source order.
          */
         AS_IS_INLINE,
         /**
-         * Offsets-sidecar ordering (non-columnar + exact): all values including those exceeding
-         * ignore_above are restored to their original source order via the offsets sidecar.
+         * Offsets-sidecar ordering (non-columnar + exact): values are restored to their original
+         * source order via the offsets sidecar.
          */
         AS_IS_OFFSETS,
         /** Sort values and remove duplicates. Both SortedSetDocValues and SortableBinaryDocValues
@@ -136,14 +142,40 @@ public class FlattenedFieldRootBlockLoaderTests extends BinaryDVBlockLoaderTestC
         }
 
         static ValuesMode from(Map<String, Object> fieldMapping, Params params) {
+            boolean indexKeepsArray = BlockLoaderTestCase.indexKeepsArray(params.blTestCaseParams());
             var configuredValue = fieldMapping.get("preserve_leaf_arrays");
-            boolean isExact = "exact".equals(configuredValue) || (configuredValue == null && params.indexMode().isStrictColumnar());
+
+            boolean exactByDefault = params.indexMode().isStrictColumnar() || indexKeepsArray;
+            boolean isExact = configuredValue == null ? exactByDefault : "exact".equals(configuredValue);
             if (isExact == false) {
                 return SORTED_UNIQUE;
             }
             // Inline ordering requires columnar index mode AND binary doc values.
             return params.indexMode().isStrictColumnar() && params.binaryDocValues() ? AS_IS_INLINE : AS_IS_OFFSETS;
         }
+    }
+
+    /**
+     * Removes the nulls that remain after {@code null_value}, as an index created on or after
+     * {@link org.elasticsearch.index.IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS} does: a null leaf has no key, and a null
+     * array element has no slot.
+     */
+    private static Object dropNulls(Object value) {
+        return switch (value) {
+            case null -> null;
+            case Map<?, ?> map -> {
+                LinkedHashMap<String, Object> kept = new LinkedHashMap<>();
+                for (Map.Entry<?, ?> entry : map.entrySet()) {
+                    Object entryValue = dropNulls(entry.getValue());
+                    if (entryValue != null) {
+                        kept.put((String) entry.getKey(), entryValue);
+                    }
+                }
+                yield kept;
+            }
+            case List<?> list -> list.stream().map(FlattenedFieldRootBlockLoaderTests::dropNulls).filter(Objects::nonNull).toList();
+            default -> value;
+        };
     }
 
     /**
@@ -198,10 +230,15 @@ public class FlattenedFieldRootBlockLoaderTests extends BinaryDVBlockLoaderTestC
         for (Map<String, Object> map : maps) {
             flattenSource("", map, flat, mode);
         }
+        // Like a keyword field, the root has no value that ignore_above left out
+        for (List<BytesRef> values : flat.values()) {
+            values.removeIf(v -> v != null && v.utf8ToString().length() > ignoreAbove);
+        }
+        flat.values().removeIf(List::isEmpty);
         if (flat.isEmpty()) {
             return null;
         }
-        collapseValues(flat, mode, ignoreAbove);
+        collapseValues(flat, mode);
         // Convert to a LinkedHashMap preserving the BytesRef key order
         LinkedHashMap<String, Object> result = new LinkedHashMap<>();
         for (Map.Entry<BytesRef, List<BytesRef>> e : flat.entrySet()) {
@@ -244,34 +281,10 @@ public class FlattenedFieldRootBlockLoaderTests extends BinaryDVBlockLoaderTestC
         }
     }
 
-    private static void collapseValues(TreeMap<BytesRef, List<BytesRef>> result, ValuesMode mode, int ignoreAbove) {
+    private static void collapseValues(TreeMap<BytesRef, List<BytesRef>> result, ValuesMode mode) {
         switch (mode) {
-            case AS_IS_INLINE -> {
-                // Ignored values (exceeding ignore_above) are stored separately and tail-appended
-                // per key in sorted byte order; non-ignored values stay in document order.
-                if (ignoreAbove < Integer.MAX_VALUE) {
-                    for (List<BytesRef> list : result.values()) {
-                        List<BytesRef> notIgnored = new ArrayList<>();
-                        List<BytesRef> ignored = new ArrayList<>();
-                        for (BytesRef v : list) {
-                            if (v == null || v.utf8ToString().length() <= ignoreAbove) {
-                                notIgnored.add(v);
-                            } else {
-                                ignored.add(v);
-                            }
-                        }
-                        if (ignored.isEmpty() == false) {
-                            Collections.sort(ignored);
-                            list.clear();
-                            list.addAll(notIgnored);
-                            list.addAll(ignored);
-                        }
-                    }
-                }
-            }
-            case AS_IS_OFFSETS -> {
-                // The offsets sidecar restores original document order for all values including
-                // those that exceeded ignore_above, so no reordering is needed.
+            case AS_IS_INLINE, AS_IS_OFFSETS -> {
+                // Values stay in document order
             }
             case SORTED_UNIQUE -> {
                 for (Map.Entry<BytesRef, List<BytesRef>> entry : result.entrySet()) {
@@ -297,7 +310,7 @@ public class FlattenedFieldRootBlockLoaderTests extends BinaryDVBlockLoaderTestC
         );
 
         var settings = getSettingsForParams();
-        runner.mapperService(createMapperService(settings.build(), XContentFactory.jsonBuilder().map(mapping.raw())));
+        runner.mapperService(createMapperServiceWithParams(settings.build(), mapping));
         runner.run(new BytesRef("{\"a\":[\"1\",\"4\"],\"b\":\"2\",\"c\":\"3\"}"));
     }
 
@@ -326,7 +339,7 @@ public class FlattenedFieldRootBlockLoaderTests extends BinaryDVBlockLoaderTestC
         String expected = "{\"key\":[\"b\",\"a\",\"c\"]}";
 
         var settings = getSettingsForParams();
-        runner.mapperService(createMapperService(settings.build(), XContentFactory.jsonBuilder().map(mapping.raw())));
+        runner.mapperService(createMapperServiceWithParams(settings.build(), mapping));
         runner.run(new BytesRef(expected));
     }
 
@@ -349,7 +362,7 @@ public class FlattenedFieldRootBlockLoaderTests extends BinaryDVBlockLoaderTestC
         String expected = "{\"a.b\":[\"cat\",\"dog\"]}";
 
         var settings = getSettingsForParams();
-        runner.mapperService(createMapperService(settings.build(), XContentFactory.jsonBuilder().map(mapping.raw())));
+        runner.mapperService(createMapperServiceWithParams(settings.build(), mapping));
         runner.run(new BytesRef(expected));
     }
 
@@ -366,7 +379,7 @@ public class FlattenedFieldRootBlockLoaderTests extends BinaryDVBlockLoaderTestC
         String expected = "{\"a.x\":\"10\",\"b.y\":\"20\"}";
 
         var settings = getSettingsForParams();
-        runner.mapperService(createMapperService(settings.build(), XContentFactory.jsonBuilder().map(mapping.raw())));
+        runner.mapperService(createMapperServiceWithParams(settings.build(), mapping));
         runner.run(new BytesRef(expected));
     }
 
@@ -394,7 +407,7 @@ public class FlattenedFieldRootBlockLoaderTests extends BinaryDVBlockLoaderTestC
         String expected = "{\"env\":\"prod\",\"message\":\"hello\",\"status_code\":\"200\"}";
 
         var settings = getSettingsForParams();
-        runner.mapperService(createMapperService(settings.build(), XContentFactory.jsonBuilder().map(mapping.raw())));
+        runner.mapperService(createMapperServiceWithParams(settings.build(), mapping));
         runner.run(new BytesRef(expected));
     }
 
@@ -418,7 +431,7 @@ public class FlattenedFieldRootBlockLoaderTests extends BinaryDVBlockLoaderTestC
         String expected = "{\"code\":\"200\",\"status\":\"ok\",\"unmapped_key\":\"some_value\"}";
 
         var settings = getSettingsForParams();
-        runner.mapperService(createMapperService(settings.build(), XContentFactory.jsonBuilder().map(mapping.raw())));
+        runner.mapperService(createMapperServiceWithParams(settings.build(), mapping));
         runner.run(new BytesRef(expected));
     }
 
@@ -439,7 +452,7 @@ public class FlattenedFieldRootBlockLoaderTests extends BinaryDVBlockLoaderTestC
         String expected = "{\"status\":\"active\"}";
 
         var settings = getSettingsForParams();
-        runner.mapperService(createMapperService(settings.build(), XContentFactory.jsonBuilder().map(mapping.raw())));
+        runner.mapperService(createMapperServiceWithParams(settings.build(), mapping));
         runner.run(new BytesRef(expected));
     }
 

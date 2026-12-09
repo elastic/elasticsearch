@@ -20,6 +20,7 @@ import org.elasticsearch.common.io.Streams;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.CheckedConsumer;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.ListMatcher;
 import org.elasticsearch.test.MapMatcher;
 import org.elasticsearch.test.TestClustersThreadFilter;
@@ -57,6 +58,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static org.elasticsearch.test.ListMatcher.matchesList;
@@ -146,15 +148,29 @@ public class RestEsqlIT extends RestEsqlTestCase {
         assertThat(EntityUtils.toString(re.getResponse().getEntity()), containsString("[pragma] only allowed in snapshot builds"));
     }
 
-    public void testStreamingNotAllowed() throws IOException {
-        assumeFalse("streaming is disabled on release builds", Build.current().isSnapshot());
+    public void testStreamingParameterNotAcceptedOnQuery() {
         Request request = new Request("POST", "/_query");
         request.addParameter("streaming", "true");
         request.addParameter("format", "ndjson");
         request.setJsonEntity("{\"query\": \"ROW a = 1\"}");
-        ResponseException re = expectThrows(ResponseException.class, () -> client().performRequest(request));
+        ResponseException re = expectThrows(
+            ResponseException.class,
+            containsString("contains unrecognized parameter: [streaming]"),
+            () -> client().performRequest(request)
+        );
         assertThat(re.getResponse().getStatusLine().getStatusCode(), equalTo(400));
-        assertThat(EntityUtils.toString(re.getResponse().getEntity()), containsString("contains unrecognized parameter: [streaming]"));
+    }
+
+    public void testStreamingEndpointNotAvailableOnReleaseBuilds() {
+        assumeFalse("streaming is disabled on release builds", Build.current().isSnapshot());
+        Request request = new Request("POST", "/_query/stream");
+        request.setJsonEntity("{\"query\": \"ROW a = 1\"}");
+        ResponseException re = expectThrows(
+            ResponseException.class,
+            containsString("no handler found for uri"),
+            () -> client().performRequest(request)
+        );
+        assertThat(re.getResponse().getStatusLine().getStatusCode(), equalTo(400));
     }
 
     public void testDoNotLogWithInfo() throws IOException {
@@ -364,9 +380,9 @@ public class RestEsqlIT extends RestEsqlTestCase {
             switch (description) {
                 case "data" -> assertMap(
                     sig,
+                    // No EvalOperator: the sum reads the long itself, instead of a TO_DOUBLE of it.
                     matchesList().item("LuceneSourceOperator")
                         .item("ValuesSourceReaderOperator")
-                        .item("EvalOperator")
                         .item("AggregationOperator")
                         .item("ExchangeSinkOperator")
                 );
@@ -727,7 +743,13 @@ public class RestEsqlIT extends RestEsqlTestCase {
             fromIndex() + " | STATS AVG(value), MAX(value), MIN(value) BY group1, group2 | SORT group1, group2 ASC | LIMIT 10"
         );
         // Lock to shard level partitioning, so we get consistent profile output
-        builder.pragmas(Settings.builder().put("data_partitioning", "shard").put("page_size", 10).build());
+        builder.pragmas(
+            Settings.builder()
+                .put("data_partitioning", "shard")
+                .put("page_size", 10)
+                .put("esql.agg.partitioning_count_threshold", 1_000_000)
+                .build()
+        );
         builder.profile(true);
         Map<String, Object> result = runEsql(builder);
         List<List<?>> expectedValues = new ArrayList<>();
@@ -886,15 +908,21 @@ public class RestEsqlIT extends RestEsqlTestCase {
                 }
                 """);
         }
-        Set<DataType> shouldBeSupported = Stream.of(DataType.values()).filter(DataType::isRepresentable).collect(Collectors.toSet());
+        Set<DataType> shouldBeSupported = Stream.of(DataType.values())
+            .filter(DataType::isRepresentableInOutput)
+            .collect(Collectors.toSet());
         shouldBeSupported.remove(DataType.CARTESIAN_POINT);
         shouldBeSupported.remove(DataType.CARTESIAN_SHAPE);
         shouldBeSupported.remove(DataType.GEOHASH);
         shouldBeSupported.remove(DataType.GEOTILE);
         shouldBeSupported.remove(DataType.GEOHEX);
         shouldBeSupported.remove(DataType.NULL);
-        shouldBeSupported.remove(DataType.DOC_DATA_TYPE);
+        // These response types require metadata, time-series mappings, or unsupported fields rather than ordinary mapped fields.
+        shouldBeSupported.remove(DataType.SOURCE);
+        shouldBeSupported.remove(DataType.UNSUPPORTED);
+        shouldBeSupported.removeIf(type -> type.isCounter());
         shouldBeSupported.remove(DataType.TSID_DATA_TYPE);
+        shouldBeSupported.remove(DataType.TIME_SERIES_METADATA_DATA_TYPE);
         shouldBeSupported.remove(DataType.DENSE_VECTOR);
         shouldBeSupported.remove(DataType.EXPONENTIAL_HISTOGRAM); // TODO(b/133393): add support when blockloader is implemented
         shouldBeSupported.remove(DataType.DATE_RANGE);
@@ -1269,6 +1297,7 @@ public class RestEsqlIT extends RestEsqlTestCase {
             .entry("description", any(String.class))
             .entry("cluster_name", any(String.class))
             .entry("node_name", any(String.class))
+            .entry("kind", any(String.class))
             .entry("start_millis", greaterThan(0L))
             .entry("stop_millis", greaterThan(0L))
             .entry("iterations", greaterThan(0L))
@@ -1283,7 +1312,9 @@ public class RestEsqlIT extends RestEsqlTestCase {
             .entry("rows_emitted", greaterThanOrEqualTo(0L))
             .entry("bytes_read", greaterThanOrEqualTo(0L))
             .entry("read_nanos", greaterThanOrEqualTo(0L))
-            .entry("read_cpu_nanos", greaterThanOrEqualTo(0L));
+            .entry("read_cpu_nanos", greaterThanOrEqualTo(0L))
+            // The labels of a driver of a FORK or UNION (branch) or of a query that runs in several phases (phase, phase_kind)
+            .extraOk();
     }
 
     public void testProfileConditionalBlockLoader() throws IOException {
@@ -1432,7 +1463,7 @@ public class RestEsqlIT extends RestEsqlTestCase {
                         MapMatcher status = matchesMap().entry("total_slices", equalTo(1))
                             .entry("partitioning_strategies", matchesMap().entry("rest-esql-test:0", "SHARD"))
                             .extraOk();
-                        assertMap(o, matchesMap().entry("operator", startsWith(name)).entry("status", status));
+                        assertMap(o, matchesMap().entry("operator", startsWith(name)).entry("status", status).extraOk());
                     }
                 }
             }
@@ -1464,11 +1495,183 @@ public class RestEsqlIT extends RestEsqlTestCase {
                         MapMatcher status = matchesMap().entry("total_slices", equalTo(1))
                             .entry("partitioning_strategies", matchesMap().entry("rest-esql-test:0", "DOC"))
                             .extraOk();
-                        assertMap(o, matchesMap().entry("operator", startsWith(name)).entry("status", status));
+                        assertMap(o, matchesMap().entry("operator", startsWith(name)).entry("status", status).extraOk());
                     }
                 }
             }
         }
+    }
+
+    /**
+     * {@code LOAD_ALL} and {@code LOAD} read {@code _source} for the fields that are not mapped, and the profile counts what they read.
+     * A {@code KEEP} with a wildcard makes {@code LOAD_ALL} build the {@code _unmapped_fields} column, which reads the whole
+     * {@code _source} of each document, while naming the field reads just that field, so the first reads far more. The counters
+     * must not stay at zero if the column stops being backed by {@code _source}.
+     */
+    public void testSourceLoadCountersForUnmappedFields() throws IOException {
+        String index = "source_load_counters";
+        int docs = 100;
+        int fields = 100;
+        Request create = new Request("PUT", index);
+        create.setJsonEntity("""
+            {
+              "settings": { "index": { "number_of_shards": 1 } },
+              "mappings": { "dynamic": false, "properties": { "mapped": { "type": "keyword" } } }
+            }""");
+        client().performRequest(create);
+        try {
+            StringBuilder bulk = new StringBuilder();
+            for (int d = 0; d < docs; d++) {
+                bulk.append("{\"create\":{\"_index\":\"").append(index).append("\"}}\n{\"mapped\":\"m").append(d).append('"');
+                for (int f = 0; f < fields; f++) {
+                    bulk.append(String.format(Locale.ROOT, ",\"u%03d\":\"value-%d-%03d\"", f, d, f));
+                }
+                bulk.append("}\n");
+            }
+            Request bulkRequest = new Request("POST", "/_bulk");
+            bulkRequest.addParameter("refresh", "true");
+            // _bulk answers 200 also when an item failed, so check the errors flag.
+            bulkRequest.addParameter("filter_path", "errors");
+            bulkRequest.setJsonEntity(bulk.toString());
+            Response bulkResponse = client().performRequest(bulkRequest);
+            assertEquals("{\"errors\":false}", EntityUtils.toString(bulkResponse.getEntity(), StandardCharsets.UTF_8));
+
+            // Naming the field reads only that field. The wildcard reads the whole _source, though it matches the same field. A wildcard
+            // that matches every unmapped field reads it once per document too. Each query must return every document, and the
+            // _unmapped_fields column, where there is one, must hold the fields that the wildcard matches, so that the counters are
+            // read for the fields that were materialized and not for a column that is empty.
+            Set<String> allKeys = IntStream.range(0, fields)
+                .mapToObj(f -> String.format(Locale.ROOT, "u%03d", f))
+                .collect(Collectors.toSet());
+            Map<String, Object> named = sourceReadProfile("load_all", index, "KEEP mapped, u099", docs, null);
+            Map<String, Object> wildcard = sourceReadProfile("load_all", index, "KEEP mapped, u099*", docs, Set.of("u099"));
+            Map<String, Object> allFields = sourceReadProfile("load_all", index, "KEEP mapped, u*", docs, allKeys);
+            Map<String, Object> load = sourceReadProfile("load", index, "KEEP mapped, u099", docs, null);
+
+            assertThat(sourceCounter(named, "source_docs_loaded"), equalTo((long) docs));
+            assertThat(sourceCounter(named, "source_bytes_loaded"), greaterThan(0L));
+            assertThat(sourceCounter(named, "source_field_reads"), equalTo((long) docs));
+            assertThat(sourceCounter(wildcard, "source_docs_loaded"), equalTo((long) docs));
+            // One read of _source per document, whatever the number of fields in it: it does not scale with them.
+            assertThat(sourceCounter(wildcard, "source_field_reads"), equalTo((long) docs));
+            assertThat(sourceCounter(allFields, "source_docs_loaded"), equalTo((long) docs));
+            assertThat(sourceCounter(allFields, "source_field_reads"), equalTo((long) docs));
+            assertThat(
+                "the wildcard reads the whole _source, the named field only itself",
+                sourceCounter(wildcard, "source_bytes_loaded"),
+                greaterThan(10 * sourceCounter(named, "source_bytes_loaded"))
+            );
+            assertThat(sourceCounter(load, "source_docs_loaded"), equalTo((long) docs));
+            assertThat(sourceCounter(load, "source_bytes_loaded"), greaterThan(0L));
+            assertThat(sourceCounter(load, "source_field_reads"), equalTo((long) docs));
+        } finally {
+            client().performRequest(new Request("DELETE", index));
+        }
+    }
+
+    /**
+     * {@code DEDUP} compares a {@code _source} column by the bytes loaded for it, so documents whose JSON holds the same keys and values in
+     * a different order are not duplicates. With stored {@code _source} the keys come back in the order they were indexed, and the
+     * {@code _unmapped_fields} column of {@code LOAD_ALL} writes its keys in the order the fields are found in the document. This is a
+     * documented limitation (see the {@code DEDUP} docs), not a goal: the test pins it so that a change of this behavior is deliberate.
+     * It does not mean the behavior is desired. See https://github.com/elastic/elasticsearch/issues/167199.
+     * <p>
+     * This is a Java test and not a YAML one because the YAML runner does not keep the order of the keys of a document it indexes.
+     */
+    public void testDedupKeepsARowForEachKeyOrderOfSource() throws IOException {
+        assumeTrue("DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        String index = "dedup_key_order";
+        Request create = new Request("PUT", index);
+        create.setJsonEntity("""
+            {
+              "settings": { "index": { "number_of_shards": 1, "mapping.source.mode": "stored" } },
+              "mappings": { "dynamic": false }
+            }""");
+        client().performRequest(create);
+        try {
+            // Three documents with the same object: two spell it with a first, one with b first. Nothing is mapped, so both the keys and
+            // their order are only in _source.
+            Request bulk = new Request("POST", "/_bulk");
+            bulk.addParameter("refresh", "true");
+            bulk.addParameter("filter_path", "errors");
+            bulk.setJsonEntity(String.format(Locale.ROOT, """
+                {"create":{"_index":"%1$s","_id":"1"}}
+                {"a": 1, "b": 2}
+                {"create":{"_index":"%1$s","_id":"2"}}
+                {"b": 2, "a": 1}
+                {"create":{"_index":"%1$s","_id":"3"}}
+                {"a": 1, "b": 2}
+                """, index));
+            Response bulkResponse = client().performRequest(bulk);
+            assertEquals("{\"errors\":false}", EntityUtils.toString(bulkResponse.getEntity(), StandardCharsets.UTF_8));
+
+            assertThat(dedupRows("FROM " + index + " METADATA _source | KEEP _source | DEDUP | LIMIT 1000"), equalTo(2));
+            // The control: the same key order is one group.
+            assertThat(
+                dedupRows("FROM " + index + " METADATA _source, _id | WHERE _id IN (\"1\", \"3\") | KEEP _source | DEDUP | LIMIT 1000"),
+                equalTo(1)
+            );
+            if (EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_V2.isEnabled()
+                && EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_DEDUP_COMPARES_UNMAPPED_FIELDS.isEnabled()) {
+                assertThat(dedupRows("SET unmapped_fields=\"LOAD_ALL\"; FROM " + index + " | DEDUP | LIMIT 1000"), equalTo(2));
+            }
+        } finally {
+            client().performRequest(new Request("DELETE", index));
+        }
+    }
+
+    private int dedupRows(String query) throws IOException {
+        return ((List<?>) runEsql(requestObjectBuilder().query(query)).get("values")).size();
+    }
+
+    /**
+     * Runs a query under {@code unmapped_fields}, pins what the profile reports for the setting and that the query returned
+     * {@code expectedRows} rows, and returns its {@code data} reader. When {@code expectedUnmappedKeys} is not {@code null}, every
+     * row must have an {@code _unmapped_fields} object with exactly those keys, and when it is {@code null} the query must not return
+     * that column.
+     */
+    private Map<String, Object> sourceReadProfile(
+        String setting,
+        String index,
+        String projection,
+        int expectedRows,
+        @Nullable Set<String> expectedUnmappedKeys
+    ) throws IOException {
+        RequestObjectBuilder builder = requestObjectBuilder().query(
+            "SET unmapped_fields=\"" + setting.toUpperCase(Locale.ROOT) + "\"; FROM " + index + " | " + projection + " | LIMIT 1000"
+        ).profile(true);
+        builder.pragmas(Settings.builder().put("data_partitioning", "shard").build());
+        builder.pragmasOk();
+        Map<String, Object> result = runEsql(builder);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> profile = (Map<String, Object>) result.get("profile");
+        assertThat(profile.get("unmapped_fields"), equalTo(setting));
+        List<?> rows = (List<?>) result.get("values");
+        assertThat(rows.size(), equalTo(expectedRows));
+        int unmappedColumn = -1;
+        List<?> columns = (List<?>) result.get("columns");
+        for (int c = 0; c < columns.size(); c++) {
+            if ("_unmapped_fields".equals(((Map<?, ?>) columns.get(c)).get("name"))) {
+                unmappedColumn = c;
+            }
+        }
+        if (expectedUnmappedKeys == null) {
+            assertThat("the query returned an _unmapped_fields column", unmappedColumn, equalTo(-1));
+        } else {
+            assertThat("the query did not return an _unmapped_fields column", unmappedColumn, greaterThanOrEqualTo(0));
+            for (Object row : rows) {
+                Object unmapped = ((List<?>) row).get(unmappedColumn);
+                assertThat(unmapped, instanceOf(Map.class));
+                assertThat(((Map<?, ?>) unmapped).keySet(), equalTo(expectedUnmappedKeys));
+            }
+        }
+        return findSingleReaderProfile("data", result);
+    }
+
+    private static long sourceCounter(Map<String, Object> reader, String name) {
+        @SuppressWarnings("unchecked")
+        Map<String, Object> status = (Map<String, Object>) reader.get("status");
+        return ((Number) status.get(name)).longValue();
     }
 
     private Map<String, Object> findSingleReaderProfile(String driverDescription, Map<String, Object> result) {
@@ -1539,6 +1742,7 @@ public class RestEsqlIT extends RestEsqlTestCase {
                 .entry("pages_emitted", greaterThan(0))
                 .entry("values_loaded", greaterThanOrEqualTo(0))
                 .entry("bytes_read", greaterThanOrEqualTo(0))
+                .entry("bytes_decoded", greaterThanOrEqualTo(0))
                 .entry("readers_built", matchesMap().extraOk())
                 .entry("source_docs_loaded", greaterThanOrEqualTo(0))
                 .entry("source_field_reads", greaterThanOrEqualTo(0))
@@ -1590,7 +1794,8 @@ public class RestEsqlIT extends RestEsqlTestCase {
             expectedOp = expectedOp.entry("status", status);
         }
 
-        assertMap(o, expectedOp);
+        // Operators built from a plan node also report its id, and exchange operators their exchange
+        assertMap(o, expectedOp.extraOk());
     }
 
     private MapMatcher basicProfile() {
@@ -1631,12 +1836,13 @@ public class RestEsqlIT extends RestEsqlTestCase {
             // Verify columns
             @SuppressWarnings("unchecked")
             List<Map<String, String>> columns = (List<Map<String, String>>) result.get("columns");
-            assertThat(columns.size(), equalTo(5));
+            assertThat(columns.size(), equalTo(6));
             assertThat(columns.get(0).get("name"), equalTo("cluster"));
             assertThat(columns.get(1).get("name"), equalTo("node"));
             assertThat(columns.get(2).get("name"), equalTo("role"));
             assertThat(columns.get(3).get("name"), equalTo("type"));
             assertThat(columns.get(4).get("name"), equalTo("plan"));
+            assertThat(columns.get(5).get("name"), equalTo("plan_json"));
 
             // Verify we have plan rows
             @SuppressWarnings("unchecked")

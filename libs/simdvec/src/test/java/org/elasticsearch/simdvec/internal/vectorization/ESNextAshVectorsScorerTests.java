@@ -16,13 +16,11 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
-import org.apache.lucene.store.MMapDirectory;
-import org.apache.lucene.store.NIOFSDirectory;
 import org.elasticsearch.common.util.ArrayUtils;
 import org.elasticsearch.simdvec.AshScorer;
 import org.elasticsearch.simdvec.BaseVectorizationTests;
 import org.elasticsearch.simdvec.BulkMask;
-import org.elasticsearch.xpack.searchablesnapshots.store.SearchableSnapshotDirectoryFactory;
+import org.elasticsearch.simdvec.ScoringQuery;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -42,12 +40,6 @@ public class ESNextAshVectorsScorerTests extends BaseVectorizationTests {
     private final DirectoryType directoryType;
     private final int bitsPerDim;
     private final int queryBitsPerDim;
-
-    public enum DirectoryType {
-        NIOFS,
-        MMAP,
-        SNAP
-    }
 
     public ESNextAshVectorsScorerTests(DirectoryType directoryType, int bitsPerDim, int queryBitsPerDim) {
         this.directoryType = directoryType;
@@ -116,7 +108,7 @@ public class ESNextAshVectorsScorerTests extends BaseVectorizationTests {
             queryQuantized = randomByteArrayOfLength(queryBitsPerDim * planeBytes);
         }
 
-        try (Directory dir = newParametrizedDirectory()) {
+        try (Directory dir = newParametrizedDirectory(directoryType)) {
             try (IndexOutput out = dir.createOutput("test_ash.bin", IOContext.DEFAULT)) {
                 for (int i = 0; i < numVectors; i++) {
                     out.writeBytes(packedCodes[i], 0, packedCodeBytes);
@@ -134,20 +126,20 @@ public class ESNextAshVectorsScorerTests extends BaseVectorizationTests {
                 if (queryBitsPerDim > 0) {
                     // Integer path: compare scalar, Panama, and native
                     IndexInput scalarSlice = in.slice("scalar", 0, dataLength);
-                    AshScorer<byte[]> scalarScorer = defaultProvider().getVectorScorerFactory()
+                    AshScorer<ScoringQuery> scalarScorer = defaultProvider().getVectorScorerFactory()
                         .newESNextAshIntegerVectorsScorer(scalarSlice, nDims, bitsPerDim, queryBitsPerDim);
                     IndexInput panamaInput = in.clone();
-                    AshScorer<byte[]> panamaScorer = panamaProvider().getVectorScorerFactory()
+                    AshScorer<ScoringQuery> panamaScorer = panamaProvider().getVectorScorerFactory()
                         .newESNextAshIntegerVectorsScorer(panamaInput, nDims, bitsPerDim, queryBitsPerDim);
                     IndexInput nativeInput = in.clone();
-                    AshScorer<byte[]> nativeScorer = nativeProvider().getVectorScorerFactory()
+                    AshScorer<ScoringQuery> nativeScorer = nativeProvider().getVectorScorerFactory()
                         .newESNextAshIntegerVectorsScorer(nativeInput, nDims, bitsPerDim, queryBitsPerDim);
 
                     for (int offset = 0; offset < numVectors; offset += BULK_SIZE) {
                         int blockSize = Math.min(BULK_SIZE, numVectors - offset);
-                        scalarScorer.scoreBulk(queryQuantized, blockSize, scalarScores);
-                        panamaScorer.scoreBulk(queryQuantized, blockSize, panamaScores);
-                        nativeScorer.scoreBulk(queryQuantized, blockSize, nativeScores);
+                        scalarScorer.scoreBulk(new ScoringQuery(queryQuantized), blockSize, scalarScores);
+                        panamaScorer.scoreBulk(new ScoringQuery(queryQuantized), blockSize, panamaScores);
+                        nativeScorer.scoreBulk(new ScoringQuery(queryQuantized), blockSize, nativeScores);
                         assertScoresMatch("scalar vs panama", scalarScores, panamaScores, blockSize, offset);
                         assertScoresMatch("scalar vs native", scalarScores, nativeScores, blockSize, offset);
                     }
@@ -194,7 +186,7 @@ public class ESNextAshVectorsScorerTests extends BaseVectorizationTests {
         }
         byte[] queryQuantized = queryBitsPerDim > 0 ? randomByteArrayOfLength(queryBitsPerDim * planeBytes) : null;
 
-        try (Directory dir = newParametrizedDirectory()) {
+        try (Directory dir = newParametrizedDirectory(directoryType)) {
             try (IndexOutput out = dir.createOutput("test_ash_masked.bin", IOContext.DEFAULT)) {
                 for (int i = 0; i < numVectors; i++) {
                     out.writeBytes(randomByteArrayOfLength(packedCodeBytes), 0, packedCodeBytes);
@@ -212,7 +204,7 @@ public class ESNextAshVectorsScorerTests extends BaseVectorizationTests {
                         assertMaskedMatchBulk(
                             factory.newESNextAshIntegerVectorsScorer(bulkInput, nDims, bitsPerDim, queryBitsPerDim),
                             factory.newESNextAshIntegerVectorsScorer(maskedInput, nDims, bitsPerDim, queryBitsPerDim),
-                            queryQuantized,
+                            new ScoringQuery(queryQuantized),
                             numVectors
                         );
                     } else {
@@ -288,7 +280,7 @@ public class ESNextAshVectorsScorerTests extends BaseVectorizationTests {
             queryQuantized = randomByteArrayOfLength(queryBitsPerDim * planeBytes);
         }
 
-        try (Directory dir = newParametrizedDirectory()) {
+        try (Directory dir = newParametrizedDirectory(directoryType)) {
             // Write the same vector twice (one for single, one for bulk)
             try (IndexOutput out = dir.createOutput("test_ash_single.bin", IOContext.DEFAULT)) {
                 out.writeBytes(packedCode, 0, packedCodeBytes);
@@ -300,16 +292,16 @@ public class ESNextAshVectorsScorerTests extends BaseVectorizationTests {
                 try (IndexInput in = dir.openInput("test_ash_single.bin", IOContext.DEFAULT)) {
                     if (queryBitsPerDim > 0) {
                         IndexInput singleInput = in.clone();
-                        AshScorer<byte[]> singleScorer = provider.getVectorScorerFactory()
+                        AshScorer<ScoringQuery> singleScorer = provider.getVectorScorerFactory()
                             .newESNextAshIntegerVectorsScorer(singleInput, nDims, bitsPerDim, queryBitsPerDim);
 
                         IndexInput bulkInput = in.clone();
-                        AshScorer<byte[]> bulkScorer = provider.getVectorScorerFactory()
+                        AshScorer<ScoringQuery> bulkScorer = provider.getVectorScorerFactory()
                             .newESNextAshIntegerVectorsScorer(bulkInput, nDims, bitsPerDim, queryBitsPerDim);
 
-                        float singleScore = singleScorer.score(queryQuantized);
+                        float singleScore = singleScorer.score(new ScoringQuery(queryQuantized));
                         float[] bulkScores = new float[1];
-                        bulkScorer.scoreBulk(queryQuantized, 1, bulkScores);
+                        bulkScorer.scoreBulk(new ScoringQuery(queryQuantized), 1, bulkScores);
                         assertEquals("Single vs bulk mismatch", singleScore, bulkScores[0], 0f);
                     } else {
                         IndexInput singleInput = in.clone();
@@ -340,11 +332,4 @@ public class ESNextAshVectorsScorerTests extends BaseVectorizationTests {
         return "(directoryType=" + directoryType + ", D" + bitsPerDim + "Q" + queryBitsPerDim + ")";
     }
 
-    private Directory newParametrizedDirectory() throws IOException {
-        return switch (directoryType) {
-            case NIOFS -> new NIOFSDirectory(createTempDir());
-            case MMAP -> new MMapDirectory(createTempDir());
-            case SNAP -> SearchableSnapshotDirectoryFactory.newDirectory(createTempDir());
-        };
-    }
 }

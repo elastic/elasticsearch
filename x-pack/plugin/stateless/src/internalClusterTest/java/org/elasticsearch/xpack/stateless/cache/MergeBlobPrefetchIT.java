@@ -310,7 +310,6 @@ public class MergeBlobPrefetchIT extends AbstractStatelessPluginIntegTestCase {
         // recovery only waits for offline warming on the internal replicated-files path, and the suite randomises both settings
         final var nodeSettings = Settings.builder()
             .put(SearchCommitPrefetcherDynamicSettings.STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT.getKey(), true)
-            .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING.getKey(), true)
             .build();
         final String indexNode = startMasterAndIndexNode(nodeSettings);
         final String sourceSearchNode = startSearchNode(nodeSettings);

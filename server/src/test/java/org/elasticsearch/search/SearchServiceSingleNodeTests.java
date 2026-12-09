@@ -80,6 +80,7 @@ import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.engine.Engine.SearcherSupplier;
+import org.elasticsearch.index.query.InnerHitBuilder;
 import org.elasticsearch.index.query.LeafQueryBuilder;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
 import org.elasticsearch.index.query.MatchNoneQueryBuilder;
@@ -126,6 +127,7 @@ import org.elasticsearch.search.fetch.ShardFetchRequest;
 import org.elasticsearch.search.fetch.ShardFetchSearchRequest;
 import org.elasticsearch.search.fetch.subphase.FetchFieldsContext;
 import org.elasticsearch.search.fetch.subphase.FieldAndFormat;
+import org.elasticsearch.search.fetch.subphase.highlight.HighlightBuilder;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.internal.ContextIndexSearcher;
 import org.elasticsearch.search.internal.ReaderContext;
@@ -151,6 +153,7 @@ import org.elasticsearch.search.rank.feature.RankFeatureResult;
 import org.elasticsearch.search.rank.feature.RankFeatureShardRequest;
 import org.elasticsearch.search.rank.feature.RankFeatureShardResult;
 import org.elasticsearch.search.scheduling.QueryLoad;
+import org.elasticsearch.search.sort.FieldSortBuilder;
 import org.elasticsearch.search.suggest.SuggestBuilder;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelHelper;
@@ -907,6 +910,99 @@ public class SearchServiceSingleNodeTests extends ESSingleNodeTestCase {
             }
             throw ex;
         }
+    }
+
+    /**
+     * The coordinating node takes over the charge that a local shard's fetch made for its hits and adds only what the fetch left out,
+     * so the two must add up to the estimate of the hits. Fields, highlights and inner hits each reach the fetch's charge differently,
+     * and inner hits get their sort values only after it.
+     */
+    public void testFetchChargePlusWhatItLeavesOutIsTheEstimateOfTheHits() throws Exception {
+        IndexService indexService = createIndex(
+            "index",
+            Settings.EMPTY,
+            "body",
+            "type=text",
+            "tag",
+            "type=keyword",
+            "comments",
+            "type=nested"
+        );
+        int docs = between(1, 5);
+        for (int i = 0; i < docs; i++) {
+            XContentBuilder doc = JsonXContent.contentBuilder()
+                .startObject()
+                .field("body", "quick brown fox " + randomAlphaOfLength(between(1, 100)))
+                .field("tag", "tag-" + i)
+                .startArray("comments");
+            int comments = between(1, 3);
+            for (int c = 0; c < comments; c++) {
+                doc.startObject().field("text", randomAlphaOfLength(between(1, 100))).endObject();
+            }
+            prepareIndex("index").setId(Integer.toString(i)).setSource(doc.endArray().endObject()).get();
+        }
+        indicesAdmin().prepareRefresh("index").get();
+        SearchSourceBuilder source = new SearchSourceBuilder().size(docs)
+            .query(
+                QueryBuilders.boolQuery()
+                    .must(QueryBuilders.matchQuery("body", "quick"))
+                    .must(
+                        // Fully qualified because ScoreMode above is the collector one.
+                        QueryBuilders.nestedQuery("comments", QueryBuilders.matchAllQuery(), org.apache.lucene.search.join.ScoreMode.None)
+                            .innerHit(
+                                new InnerHitBuilder().addFetchField("comments.text").addSort(new FieldSortBuilder("comments.text.keyword"))
+                            )
+                    )
+            )
+            .fetchField("tag")
+            .highlighter(new HighlightBuilder().field("body"));
+        // One shard, so the query phase runs the fetch too.
+        ShardSearchRequest request = new ShardSearchRequest(
+            OriginalIndices.NONE,
+            new SearchRequest().allowPartialSearchResults(true).source(source),
+            indexService.getShard(0).shardId(),
+            0,
+            1,
+            AliasFilter.EMPTY,
+            1.0f,
+            -1,
+            null
+        );
+        SearchService service = getInstanceFromNode(SearchService.class);
+        SearchShardTask task = new SearchShardTask(123L, "", "", "", new TaskId("coordinator", 1), emptyMap());
+        AtomicLong charged = new AtomicLong(-1L);
+        AtomicLong notCharged = new AtomicLong();
+        AtomicLong estimated = new AtomicLong();
+        AtomicInteger hitsWithEverything = new AtomicInteger();
+        PlainActionFuture<Void> done = new PlainActionFuture<>();
+        service.executeQueryPhase(request, task, new ActionListener<>() {
+            @Override
+            public void onResponse(SearchPhaseResult result) {
+                // The shard gives its charge back once this returns.
+                FetchSearchResult fetchResult = result.fetchResult();
+                charged.set(fetchResult.getSearchHitsSizeBytes());
+                for (SearchHit hit : fetchResult.hits().getHits()) {
+                    notCharged.addAndGet(SearchHitRamUsageEstimator.estimateNotChargedByFetch(hit));
+                    estimated.addAndGet(SearchHitRamUsageEstimator.estimate(hit));
+                    if (hit.getDocumentFields().containsKey("tag")
+                        && hit.getHighlightFields().containsKey("body")
+                        && hit.getInnerHits().get("comments").getHits().length > 0
+                        && hit.getInnerHits().get("comments").getAt(0).getSortValues().length > 0) {
+                        hitsWithEverything.incrementAndGet();
+                    }
+                }
+                done.onResponse(null);
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                done.onFailure(e);
+            }
+        });
+        done.get();
+        assertThat(hitsWithEverything.get(), equalTo(docs));
+        assertThat(charged.get(), greaterThan(0L));
+        assertThat(charged.get() + notCharged.get(), equalTo(estimated.get()));
     }
 
     /**

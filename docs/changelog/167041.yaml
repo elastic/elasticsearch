@@ -1,0 +1,5 @@
+area: Machine Learning
+issues: []
+pr: 167041
+summary: Setting 3 max retry rounds for downloading models in `ModelLoaderUtils`
+type: bug

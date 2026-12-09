@@ -13,6 +13,7 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.inference.SettingsConfiguration;
 import org.elasticsearch.inference.TaskType;
+import org.elasticsearch.inference.configuration.AuthenticationMethod;
 import org.elasticsearch.inference.configuration.SettingsConfigurationFieldType;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xpack.inference.common.oauth2.OAuth2Secrets;
@@ -92,6 +93,7 @@ public class AzureOpenAiOAuth2Secrets extends AzureOpenAiSecretSettings {
                 .setSensitive(true)
                 .setUpdatable(true)
                 .setType(SettingsConfigurationFieldType.STRING)
+                .setAuthenticationMethod(AuthenticationMethod.OAUTH2)
                 .build()
         );
     }

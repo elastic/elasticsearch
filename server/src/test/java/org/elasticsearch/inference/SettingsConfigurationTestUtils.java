@@ -9,12 +9,14 @@
 
 package org.elasticsearch.inference;
 
+import org.elasticsearch.inference.configuration.AuthenticationMethod;
 import org.elasticsearch.inference.configuration.SettingsConfigurationFieldType;
 
 import java.util.EnumSet;
 
 import static org.elasticsearch.test.ESTestCase.randomAlphaOfLength;
 import static org.elasticsearch.test.ESTestCase.randomBoolean;
+import static org.elasticsearch.test.ESTestCase.randomFrom;
 import static org.elasticsearch.test.ESTestCase.randomInt;
 
 public class SettingsConfigurationTestUtils {
@@ -28,6 +30,7 @@ public class SettingsConfigurationTestUtils {
             .setSensitive(randomBoolean())
             .setUpdatable(randomBoolean())
             .setType(getRandomConfigurationFieldType())
+            .setAuthenticationMethod(randomBoolean() ? null : randomFrom(AuthenticationMethod.values()))
             .build();
     }
 

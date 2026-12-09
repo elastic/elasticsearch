@@ -1,0 +1,5 @@
+area: Machine Learning
+issues: []
+pr: 169398
+summary: Add `authentication_method` to inference service configuration fields
+type: enhancement

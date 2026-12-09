@@ -10,12 +10,14 @@
 package org.elasticsearch.inference;
 
 import org.elasticsearch.ElasticsearchParseException;
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.inference.configuration.AuthenticationMethod;
 import org.elasticsearch.inference.configuration.SettingsConfigurationFieldType;
 import org.elasticsearch.xcontent.ConstructingObjectParser;
 import org.elasticsearch.xcontent.ObjectParser;
@@ -54,6 +56,8 @@ public class SettingsConfiguration implements Writeable, ToXContentObject {
     private final boolean updatable;
     private final SettingsConfigurationFieldType type;
     private final EnumSet<TaskType> supportedTaskTypes;
+    @Nullable
+    private final AuthenticationMethod authenticationMethod;
 
     /**
      * Constructs a new {@link SettingsConfiguration} instance with specified properties.
@@ -66,6 +70,7 @@ public class SettingsConfiguration implements Writeable, ToXContentObject {
      * @param updatable      A boolean indicating whether the configuration can be updated.
      * @param type           The type of the configuration field, defined by {@link SettingsConfigurationFieldType}.
      * @param supportedTaskTypes The task types that support this field.
+     * @param authenticationMethod The authentication method this field belongs to, or null if it is not specific to one.
      */
     private SettingsConfiguration(
         Object defaultValue,
@@ -75,7 +80,8 @@ public class SettingsConfiguration implements Writeable, ToXContentObject {
         boolean sensitive,
         boolean updatable,
         SettingsConfigurationFieldType type,
-        EnumSet<TaskType> supportedTaskTypes
+        EnumSet<TaskType> supportedTaskTypes,
+        AuthenticationMethod authenticationMethod
     ) {
         this.defaultValue = defaultValue;
         this.description = description;
@@ -85,6 +91,7 @@ public class SettingsConfiguration implements Writeable, ToXContentObject {
         this.updatable = updatable;
         this.type = type;
         this.supportedTaskTypes = supportedTaskTypes;
+        this.authenticationMethod = authenticationMethod;
     }
 
     public SettingsConfiguration(StreamInput in) throws IOException {
@@ -96,7 +103,16 @@ public class SettingsConfiguration implements Writeable, ToXContentObject {
         this.updatable = in.readBoolean();
         this.type = in.readEnum(SettingsConfigurationFieldType.class);
         this.supportedTaskTypes = in.readEnumSet(TaskType.class);
+        if (in.getTransportVersion().supports(INFERENCE_SETTINGS_CONFIGURATION_AUTHENTICATION_METHOD)) {
+            this.authenticationMethod = in.readOptionalEnum(AuthenticationMethod.class);
+        } else {
+            this.authenticationMethod = null;
+        }
     }
+
+    public static final TransportVersion INFERENCE_SETTINGS_CONFIGURATION_AUTHENTICATION_METHOD = TransportVersion.fromName(
+        "inference_settings_configuration_authentication_method"
+    );
 
     static final ParseField DEFAULT_VALUE_FIELD = new ParseField("default_value");
     static final ParseField DESCRIPTION_FIELD = new ParseField("description");
@@ -106,6 +122,7 @@ public class SettingsConfiguration implements Writeable, ToXContentObject {
     static final ParseField UPDATABLE_FIELD = new ParseField("updatable");
     static final ParseField TYPE_FIELD = new ParseField("type");
     static final ParseField SUPPORTED_TASK_TYPES = new ParseField("supported_task_types");
+    static final ParseField AUTHENTICATION_METHOD_FIELD = new ParseField("authentication_method");
 
     @SuppressWarnings("unchecked")
     private static final ConstructingObjectParser<SettingsConfiguration, Void> PARSER = new ConstructingObjectParser<>(
@@ -128,6 +145,7 @@ public class SettingsConfiguration implements Writeable, ToXContentObject {
                 .setSensitive((Boolean) args[i++])
                 .setUpdatable((Boolean) args[i++])
                 .setType((SettingsConfigurationFieldType) args[i++])
+                .setAuthenticationMethod((AuthenticationMethod) args[i++])
                 .build();
         }
     );
@@ -157,10 +175,38 @@ public class SettingsConfiguration implements Writeable, ToXContentObject {
             TYPE_FIELD,
             ObjectParser.ValueType.STRING_OR_NULL
         );
+        PARSER.declareField(
+            optionalConstructorArg(),
+            (p, c) -> p.currentToken() == XContentParser.Token.VALUE_NULL ? null : AuthenticationMethod.fromString(p.text()),
+            AUTHENTICATION_METHOD_FIELD,
+            ObjectParser.ValueType.STRING_OR_NULL
+        );
     }
 
     public Object getDefaultValue() {
         return defaultValue;
+    }
+
+    @Nullable
+    public AuthenticationMethod getAuthenticationMethod() {
+        return authenticationMethod;
+    }
+
+    /**
+     * Returns a copy of this configuration that belongs to the given authentication method, or to none if it is null.
+     */
+    public SettingsConfiguration withAuthenticationMethod(AuthenticationMethod authenticationMethod) {
+        return new SettingsConfiguration(
+            defaultValue,
+            description,
+            label,
+            required,
+            sensitive,
+            updatable,
+            type,
+            supportedTaskTypes,
+            authenticationMethod
+        );
     }
 
     public String getDescription() {
@@ -210,6 +256,9 @@ public class SettingsConfiguration implements Writeable, ToXContentObject {
                 builder.field(TYPE_FIELD.getPreferredName(), type.toString());
             }
             builder.field(SUPPORTED_TASK_TYPES.getPreferredName(), supportedTaskTypes);
+            if (authenticationMethod != null) {
+                builder.field(AUTHENTICATION_METHOD_FIELD.getPreferredName(), authenticationMethod.toString());
+            }
         }
         builder.endObject();
         return builder;
@@ -237,6 +286,9 @@ public class SettingsConfiguration implements Writeable, ToXContentObject {
         out.writeBoolean(updatable);
         out.writeEnum(type);
         out.writeEnumSet(supportedTaskTypes);
+        if (out.getTransportVersion().supports(INFERENCE_SETTINGS_CONFIGURATION_AUTHENTICATION_METHOD)) {
+            out.writeOptionalEnum(authenticationMethod);
+        }
     }
 
     public Map<String, Object> toMap() {
@@ -254,6 +306,7 @@ public class SettingsConfiguration implements Writeable, ToXContentObject {
         Optional.ofNullable(type).ifPresent(t -> map.put(TYPE_FIELD.getPreferredName(), t.toString()));
 
         map.put(SUPPORTED_TASK_TYPES.getPreferredName(), supportedTaskTypes);
+        Optional.ofNullable(authenticationMethod).ifPresent(m -> map.put(AUTHENTICATION_METHOD_FIELD.getPreferredName(), m.toString()));
         return map;
     }
 
@@ -269,12 +322,23 @@ public class SettingsConfiguration implements Writeable, ToXContentObject {
             && Objects.equals(description, that.description)
             && Objects.equals(label, that.label)
             && type == that.type
-            && Objects.equals(supportedTaskTypes, that.supportedTaskTypes);
+            && Objects.equals(supportedTaskTypes, that.supportedTaskTypes)
+            && authenticationMethod == that.authenticationMethod;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(defaultValue, description, label, required, sensitive, updatable, type, supportedTaskTypes);
+        return Objects.hash(
+            defaultValue,
+            description,
+            label,
+            required,
+            sensitive,
+            updatable,
+            type,
+            supportedTaskTypes,
+            authenticationMethod
+        );
     }
 
     public static class Builder {
@@ -287,6 +351,7 @@ public class SettingsConfiguration implements Writeable, ToXContentObject {
         private boolean updatable;
         private SettingsConfigurationFieldType type;
         private final EnumSet<TaskType> supportedTaskTypes;
+        private AuthenticationMethod authenticationMethod;
 
         public Builder(EnumSet<TaskType> supportedTaskTypes) {
             this.supportedTaskTypes = TaskType.copyOf(Objects.requireNonNull(supportedTaskTypes));
@@ -327,8 +392,23 @@ public class SettingsConfiguration implements Writeable, ToXContentObject {
             return this;
         }
 
+        public Builder setAuthenticationMethod(AuthenticationMethod authenticationMethod) {
+            this.authenticationMethod = authenticationMethod;
+            return this;
+        }
+
         public SettingsConfiguration build() {
-            return new SettingsConfiguration(defaultValue, description, label, required, sensitive, updatable, type, supportedTaskTypes);
+            return new SettingsConfiguration(
+                defaultValue,
+                description,
+                label,
+                required,
+                sensitive,
+                updatable,
+                type,
+                supportedTaskTypes,
+                authenticationMethod
+            );
         }
     }
 }

@@ -369,6 +369,49 @@ public class SourceFunctionResolverTests extends ESTestCase {
         assertThat(seen.get(), equalTo("the-callers-value"));
     }
 
+    /** Restoring the caller's context keeps what a function added to the response, such as a warning. */
+    public void testAFunctionsWarningSurvivesTheContextRestore() {
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        SourceFunction warning = new SourceFunction() {
+            @Override
+            public String name() {
+                return "left";
+            }
+
+            @Override
+            public SourceFunctionSignature signature() {
+                return SourceFunctionSignature.of(SourceFunctionSignature.string("x"));
+            }
+
+            @Override
+            public void toRelation(
+                SourceFunctionInvocation call,
+                List<NamedExpression> metadataFields,
+                ProjectMetadata projectMetadata,
+                ActionListener<LeafPlan> listener
+            ) {
+                threadContext.addResponseHeader("Warning", "the function warned");
+                listener.onResponse(counting(call.source(), 1));
+            }
+        };
+        SourceFunctionResolver resolver = new SourceFunctionResolver(
+            new SourceFunctionRegistry(List.of(warning)),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            threadContext
+        );
+        AtomicReference<List<String>> seen = new AtomicReference<>();
+        PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
+
+        resolver.resolveSourceFunctions(
+            named("left"),
+            null,
+            ActionListener.runBefore(future, () -> seen.set(threadContext.getResponseHeaders().get("Warning")))
+        );
+
+        assertThat(future.actionGet(10, TimeUnit.SECONDS), instanceOf(LocalRelation.class));
+        assertThat(seen.get(), equalTo(List.of("the function warned")));
+    }
+
     /** And a query naming no function never leaves the caller's thread, so it pays nothing for that fork. */
     public void testNoFunctionMeansNoFork() {
         AtomicInteger forks = new AtomicInteger();

@@ -152,11 +152,12 @@ public class SourceFunctionResolver {
         // last ref, so anything run before the fork runs on that function's thread - a transport worker, for a
         // function backed by a client call - and outside the metering this listener installs. Walking the plan is
         // planning work, so it belongs on the pool planning continues on, which is what the executor names.
-        // The caller's context is restored around the continuation, whichever thread released the last ref.
+        // The caller's context is restored around the continuation, whichever thread released the last ref, keeping
+        // the response headers added since, so a warning a function raised still reaches the user.
         ActionListener<Void> onPlanningPool = new ThreadedActionListener<>(
             executor,
             new ContextPreservingActionListener<>(
-                threadContext.newRestorableContext(false),
+                threadContext.newRestorableContext(true),
                 PlanningCpuTracker.inheritMeteredCpu(
                     listener.map(ignored -> substitute(parsed, leaves, functions, relations, projectMetadata))
                 )

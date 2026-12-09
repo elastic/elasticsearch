@@ -68,6 +68,9 @@ public class SigtermTerminationHandler implements TerminationHandler {
     /// Timestamps that have not been observed yet.
     private static final long UNSET = -1L;
 
+    /// How long a node may keep running after its shard migration completed before we warn about it.
+    static final TimeValue LINGERING_NODE_WARN_THRESHOLD = TimeValue.timeValueMinutes(5);
+
     private final Client client;
     private final ThreadPool threadPool;
     private final ClusterService clusterService;
@@ -466,6 +469,30 @@ public class SigtermTerminationHandler implements TerminationHandler {
         return request;
     }
 
+    /**
+     * Once the shard migration is complete the node has nothing left to hand over, so it should stop soon. If it is still running after
+     * {@link #LINGERING_NODE_WARN_THRESHOLD}, something is holding it up and each such case needs investigating. The task is not
+     * cancelled when the handler returns, since the hang may be in the rest of the shutdown; if the node stops, the task never runs.
+     */
+    private void scheduleLingeringNodeWarning(AtomicReference<SingleNodeShutdownStatus> lastStatus) {
+        threadPool.schedule(() -> {
+            logger.warn(
+                new ESLogMessage(
+                    "node [{}] is still running [{}] after its shard migration for shutdown completed, last polled shutdown status [{}]",
+                    nodeId,
+                    LINGERING_NODE_WARN_THRESHOLD,
+                    lastStatus.get()
+                ).withFields(Map.of("elasticsearch.shutdown.lingering", true))
+            );
+            HotThreads.logLocalHotThreads(
+                logger,
+                Level.WARN,
+                "hot threads of node still running after shutdown shard migration completed",
+                ReferenceDocs.LOGGING
+            );
+        }, LINGERING_NODE_WARN_THRESHOLD, threadPool.generic());
+    }
+
     private void pollStatusAndLoop(
         int poll,
         CountDownLatch latch,
@@ -488,7 +515,9 @@ public class SigtermTerminationHandler implements TerminationHandler {
             SingleNodeShutdownStatus status = statuses.get(0);
             lastStatus.set(status);
             if (status.migrationStatus().getStatus() == SingleNodeShutdownMetadata.Status.COMPLETE) {
-                migrationCompleteMillis.compareAndSet(UNSET, threadPool.rawRelativeTimeInMillis());
+                if (migrationCompleteMillis.compareAndSet(UNSET, threadPool.rawRelativeTimeInMillis())) {
+                    scheduleLingeringNodeWarning(lastStatus);
+                }
             }
             if (status.overallStatus().equals(SingleNodeShutdownMetadata.Status.COMPLETE)) {
                 logger.debug("node ready for shutdown with status [{}]: {}", status.overallStatus(), status);

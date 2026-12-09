@@ -63,6 +63,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 
 import static org.elasticsearch.action.support.master.MasterNodeRequest.INFINITE_MASTER_NODE_TIMEOUT;
 import static org.elasticsearch.cluster.node.DiscoveryNodeRole.INDEX_ROLE;
@@ -74,6 +75,7 @@ import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.mockito.ArgumentMatchers.any;
@@ -356,10 +358,16 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
             taskQueue.advanceTime();
             taskQueue.runAllRunnableTasks();
         }
-        assertFalse("no further deferred polls after overall COMPLETE", taskQueue.hasDeferredTasks());
-        assertFalse(taskQueue.hasRunnableTasks());
+        // Join before moving the clock again, the handler reads it to compute the durations asserted below.
         safeJoin(handlerThread);
         assertThat(outcome.get(), equalTo(TerminationHandler.Outcome.READY));
+        // The only deferred task left is the lingering node warning, which stays scheduled after the handler returns. Run it, the poll
+        // count verified below shows that nothing polls again.
+        assertTrue("the lingering node warning stays scheduled", taskQueue.hasDeferredTasks());
+        taskQueue.advanceTime();
+        taskQueue.runAllRunnableTasks();
+        assertFalse("no further deferred polls after overall COMPLETE", taskQueue.hasDeferredTasks());
+        assertFalse(taskQueue.hasRunnableTasks());
 
         verify(client, times(totalPolls)).execute(eq(GetShutdownStatusAction.INSTANCE), any(), any());
 
@@ -381,6 +389,108 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
             equalTo(SigtermTerminationHandler.ShutdownStatus.COMPLETE.name().toLowerCase(Locale.ROOT))
         );
         assertThat(shutdownMeasurements.getFirst().attributes().get(SigtermShutdownMetrics.ATTRIBUTE_NAME_TIMED_OUT), equalTo(false));
+    }
+
+    /**
+     * Once the shard migration is complete, a node that is still running after
+     * {@link SigtermTerminationHandler#LINGERING_NODE_WARN_THRESHOLD} logs one warning that includes the last polled shutdown status.
+     * The warning outlives the handler, since the hang may be later in the shutdown.
+     */
+    public void testWarnsWhenNodeStillRunningLongAfterMigrationComplete() throws Exception {
+        final var taskQueue = new DeterministicTaskQueue(new Random(random().nextLong()));
+        taskQueue.setExecutionDelayVariabilityMillis(0);
+        final var deterministicThreadPool = taskQueue.getThreadPool();
+        final TimeValue pollInterval = TimeValue.timeValueMillis(5);
+        final TimeValue timeout = timeValueSeconds(10);
+        final String nodeId = randomAlphaOfLength(10);
+        final String reason = getTestName();
+
+        // Migration is complete on both polls and the handler finishes on the second, so the warning is scheduled once, by the first poll.
+        final var polls = new AtomicInteger();
+
+        final var client = mock(Client.class);
+        when(client.threadPool()).thenReturn(deterministicThreadPool);
+        doAnswer(invocation -> {
+            ActionListener<AcknowledgedResponse> listener = invocation.getArgument(2);
+            listener.onResponse(AcknowledgedResponse.TRUE);
+            return null;
+        }).when(client).execute(eq(PutShutdownNodeAction.INSTANCE), any(), any());
+        doAnswer(invocation -> {
+            final boolean pluginsReady = polls.incrementAndGet() > 1;
+            ActionListener<GetShutdownStatusAction.Response> listener = invocation.getArgument(2);
+            listener.onResponse(
+                new GetShutdownStatusAction.Response(
+                    Collections.singletonList(
+                        new SingleNodeShutdownStatus(
+                            SingleNodeShutdownMetadata.builder()
+                                .setNodeId(nodeId)
+                                .setNodeEphemeralId(nodeId)
+                                .setType(SingleNodeShutdownMetadata.Type.SIGTERM)
+                                .setReason(reason)
+                                .setStartedAtMillis(randomNonNegativeLong())
+                                .setGracePeriod(timeout)
+                                .build(),
+                            new ShutdownShardMigrationStatus(SingleNodeShutdownMetadata.Status.COMPLETE, 0, 0, 0),
+                            ShutdownPersistentTasksStatus.fromRemainingTasks(0, 0),
+                            new ShutdownPluginsStatus(pluginsReady),
+                            ShutdownShardSnapshotsStatus.fromShardCounts(0, 0, 0)
+                        )
+                    )
+                )
+            );
+            return null;
+        }).when(client).execute(eq(GetShutdownStatusAction.INSTANCE), any(), any());
+
+        final var handler = new SigtermTerminationHandler(
+            client,
+            deterministicThreadPool,
+            null,
+            null,
+            pollInterval,
+            timeout,
+            nodeId,
+            new SigtermShutdownMetrics(new RecordingMeterRegistry())
+        );
+
+        try (var mockLog = MockLog.capture(SigtermTerminationHandler.class)) {
+            mockLog.addExpectation(
+                new MockLog.PatternSeenEventExpectation(
+                    "lingering node warning with last status",
+                    SigtermTerminationHandler.class.getCanonicalName(),
+                    Level.WARN,
+                    "(?s).*node \\["
+                        + nodeId
+                        + "\\] is still running \\[5m\\] after its shard migration for shutdown completed, "
+                        + "last polled shutdown status \\[.*"
+                        + Pattern.quote(reason)
+                        + ".*\\].*"
+                )
+            );
+
+            final var outcome = new AtomicReference<TerminationHandler.Outcome>();
+            final var handlerThread = new Thread(() -> outcome.set(handler.handleTermination()), "sigterm-handler");
+            handlerThread.start();
+            assertBusy(() -> assertTrue("first poll should have scheduled the next poll", taskQueue.hasDeferredTasks()));
+            taskQueue.advanceTime();
+            taskQueue.runAllRunnableTasks();
+            safeJoin(handlerThread);
+            assertThat(outcome.get(), equalTo(TerminationHandler.Outcome.READY));
+            assertThat(
+                "the warning must not fire before the threshold",
+                taskQueue.getCurrentTimeMillis(),
+                lessThan(SigtermTerminationHandler.LINGERING_NODE_WARN_THRESHOLD.millis())
+            );
+
+            assertTrue("the warning stays scheduled after the handler returns", taskQueue.hasDeferredTasks());
+            taskQueue.advanceTime();
+            taskQueue.runAllRunnableTasks();
+            assertThat(
+                taskQueue.getCurrentTimeMillis(),
+                greaterThanOrEqualTo(SigtermTerminationHandler.LINGERING_NODE_WARN_THRESHOLD.millis())
+            );
+            assertFalse("the warning is scheduled only once", taskQueue.hasDeferredTasks());
+            mockLog.assertAllExpectationsMatched();
+        }
     }
 
     public void testShutdownTimeoutRecordsTimedOutMetrics() {

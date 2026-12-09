@@ -47,7 +47,7 @@ public final class AshTestUtils {
         return sum;
     }
 
-    /** The dot product of a vector's {@link AshInt4Row} levels with the int8 query {@code q8}. */
+    /** The {@link AshInt4Row} raw score of a vector's levels: their dot product with the int8 query {@code q8}. */
     public static long int4RowDot(byte[] levels, int offset, int nDims, byte[] q8) {
         long sum = 0;
         for (int j = 0; j < nDims; j++) {

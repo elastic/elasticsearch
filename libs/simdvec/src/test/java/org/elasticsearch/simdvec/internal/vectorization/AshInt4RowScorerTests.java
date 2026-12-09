@@ -26,8 +26,8 @@ import static org.elasticsearch.index.codec.vectors.VectorTestUtils.randomFloatV
 import static org.hamcrest.Matchers.equalTo;
 
 /**
- * Tests that {@link AshInt4RowScorer} gives, for rows packed by {@link AshInt4Row}, in bulk and masked, exactly the int8 dot
- * product a scalar reference computes from the unpacked levels.
+ * Tests that {@link AshInt4RowScorer} gives, for rows packed by {@link AshInt4Row}, in bulk and masked, exactly the raw
+ * scores a scalar reference computes from the levels.
  */
 public class AshInt4RowScorerTests extends BaseVectorizationTests {
 

@@ -19,7 +19,8 @@ import org.elasticsearch.simdvec.internal.HeapBufferScratch;
 import java.io.IOException;
 
 /**
- * Scores 4-bit ASH codes in the {@link AshInt4Row} layout against an int8 query, returning {@code sum_j q8[j] * level[j]}.
+ * Scores the rows of the {@link AshInt4Row} layout against an int8 query, returning the raw score
+ * {@code sum_j q8[j] * level[j]} of each row.
  */
 public final class AshInt4RowScorer implements AshBlockScorer {
 

@@ -12,14 +12,22 @@ package org.elasticsearch.simdvec;
 /**
  * Encoding and scoring of 4-bit ASH document codes as rows of nibbles, scored against a symmetric int8 query with
  * dot-product instructions ({@code SDOT} on ARM, {@code VPMADDUBSW} / {@code VPDPBUSD} on x86). With one dimension per
- * 4-bit value a {@link AshFastScan} lookup is just a multiply, which these instructions do faster.
+ * nibble, an {@link AshFastScan} group would hold a single level, and its table lookup would only replace a multiply, which
+ * these instructions do faster.
+ *
+ * <h2>Terms</h2>
+ * Levels, codes, nibbles and raw scores are as in {@link AshFastScan}. In addition:
+ * <ul>
+ *   <li><b>row</b>: the code of one vector, {@link #rowBytes} bytes, one nibble per dimension.</li>
+ *   <li><b>chunk</b>: {@link #CHUNK_DIMS} consecutive dimensions of a row, the 64 bytes of one load. A row ends in a full
+ *       chunk or in a half chunk of {@link #PAD_DIMS} dimensions.</li>
+ * </ul>
  *
  * <h2>Document layout</h2>
- * Vectors are stored one after the other, {@link #rowBytes} each: the dimensions, padded with zeros to a multiple of
- * {@link #PAD_DIMS}, in chunks of {@link #CHUNK_DIMS} dimensions, where byte {@code i} of the chunk holds dimension
- * {@code i} of the chunk in its low nibble and dimension {@code CHUNK_DIMS / 2 + i} in its high nibble. A final chunk of only
- * {@link #PAD_DIMS} dimensions has byte {@code i} holding dimensions {@code i} and {@code PAD_DIMS / 2 + i}, see
- * {@link #chunkHalf}.
+ * Rows are stored one after the other: the levels of the vector, padded with zeros to a multiple of {@link #PAD_DIMS}, in
+ * chunks, where byte {@code i} of a chunk holds dimension {@code i} of the chunk in its low nibble and dimension
+ * {@code CHUNK_DIMS / 2 + i} in its high nibble. In a final half chunk, byte {@code i} holds dimensions {@code i} and
+ * {@code PAD_DIMS / 2 + i}, see {@link #chunkHalf}.
  * <p>
  * This is not the packed-nibble layout of Lucene's int4 vectors, which pairs dimension {@code i} with {@code dims / 2 + i}
  * across the whole vector, high nibble first. Its kernels score an unsigned 4-bit query, which cannot hold this layout's
@@ -30,8 +38,8 @@ package org.elasticsearch.simdvec;
  * <h2>Query</h2>
  * The projected query is quantized symmetrically, {@code q[j] ~= scale * q8[j]} with {@code q8} in
  * {@code [-}{@link #MAX_QUERY_VALUE}{@code , }{@link #MAX_QUERY_VALUE}{@code ]}, in dimension order and padded like the
- * documents. The kernels return {@code raw = sum_j q8[j] * level[j]} over the unsigned levels, so
- * {@code <q, code - center> ~= scale * raw - center * sum_j q[j]}, and no per-document sum of levels is needed.
+ * rows. The kernels return the raw score {@code raw = sum_j q8[j] * level[j]} of a row, so
+ * {@code <q, levels - center> ~= scale * raw - center * sum_j q[j]}, and no per-document sum of levels is needed.
  */
 public final class AshInt4Row {
 
@@ -58,7 +66,7 @@ public final class AshInt4Row {
         return (nDims + PAD_DIMS - 1) / PAD_DIMS * PAD_DIMS;
     }
 
-    /** Bytes per vector. */
+    /** Bytes per row. */
     public static int rowBytes(int nDims) {
         return paddedDims(nDims) / 2;
     }
@@ -71,7 +79,7 @@ public final class AshInt4Row {
         return Math.min(CHUNK_DIMS, paddedDims - chunkStart) / 2;
     }
 
-    /** Packs the {@code nDims} unsigned levels of one vector, from {@code levels[offset]}, into {@code out[outOffset ..]}. */
+    /** Packs the {@code nDims} levels of one vector, from {@code levels[offset]}, into its row at {@code out[outOffset ..]}. */
     public static void packRow(byte[] levels, int offset, int nDims, byte[] out, int outOffset) {
         int padded = paddedDims(nDims);
         for (int chunk = 0; chunk < padded; chunk += CHUNK_DIMS) {

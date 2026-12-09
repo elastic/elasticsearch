@@ -277,10 +277,10 @@ public class EstimatedHeapUsageAllocationDeciderIT extends AbstractStatelessPlug
             mockLog.assertAllExpectationsMatched();
 
             // Stop injecting for one node so it drops below the high watermark.
-            // The set of nodes exceeding the high watermark has changed, but it has not grown, so no reroute should be triggered.
+            // No node newly exceeds the high watermark, but the other node remains above it, so the monitor reroutes again.
             mockLog.addExpectation(
-                new MockLog.UnseenEventExpectation(
-                    "no reroute when a node drops below the high watermark",
+                new MockLog.SeenEventExpectation(
+                    "reroute for the node remaining above the high watermark",
                     EstimatedHeapUsageMonitor.class.getCanonicalName(),
                     Level.DEBUG,
                     "estimated heap usages exceeded the high watermark * triggering reroute"

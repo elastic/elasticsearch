@@ -15,6 +15,7 @@ import org.elasticsearch.cluster.NodeHeapEstimates;
 import org.elasticsearch.cluster.NodeHeapMetrics;
 import org.elasticsearch.cluster.block.ClusterBlocks;
 import org.elasticsearch.cluster.routing.RerouteService;
+import org.elasticsearch.common.Priority;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
@@ -34,8 +35,13 @@ import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 
 @TestLogging(value = "org.elasticsearch.xpack.stateless.allocation.EstimatedHeapUsageMonitor:TRACE", reason = "trace log for test")
 public class EstimatedHeapUsageMonitorTests extends ESTestCase {
@@ -194,13 +200,17 @@ public class EstimatedHeapUsageMonitorTests extends ESTestCase {
             monitor.onNewInfo(ClusterInfo.builder().nodeHeapMetrics(moreUsages).build());
             mockLog.assertAllExpectationsMatched();
 
-            // One node drops below the high watermark — no reroute (set shrank, not grew).
+            // One node drops below the high watermark while the other remains above — reroute again for the remaining node.
             mockLog.addExpectation(
-                new MockLog.UnseenEventExpectation(
-                    "no reroute when a node drops below the high watermark",
+                new MockLog.SeenEventExpectation(
+                    "reroute for the node remaining above the high watermark",
                     EstimatedHeapUsageMonitor.class.getCanonicalName(),
                     Level.DEBUG,
-                    "estimated heap usages exceeded the high watermark * triggering reroute"
+                    Strings.format(
+                        "estimated heap usages exceeded the high watermark [%.2f] for nodes [%s], triggering reroute",
+                        (double) highWatermarkPercentage,
+                        nodeIds.get(1)
+                    )
                 )
             );
             final Map<String, NodeHeapMetrics> reducedUsages = new HashMap<>(moreUsages);
@@ -215,6 +225,46 @@ public class EstimatedHeapUsageMonitorTests extends ESTestCase {
             monitor.onNewInfo(ClusterInfo.builder().nodeHeapMetrics(reducedUsages).build());
             mockLog.assertAllExpectationsMatched();
         }
+    }
+
+    public void testRerouteCalledOnEveryRefreshWhileNodeRemainsAboveHighWatermark() {
+        final int highWatermarkPercentage = between(2, 97);
+        final int lowWatermarkPercentage = between(1, highWatermarkPercentage - 1);
+        final EstimatedHeapUsageMonitor monitor = createMonitor(
+            true,
+            lowWatermarkPercentage,
+            true,
+            highWatermarkPercentage,
+            () -> ClusterState.EMPTY_STATE
+        );
+
+        final var nodeIds = randNodeIds(between(1, 3));
+        final var belowLowWatermark = ClusterInfo.builder()
+            .nodeHeapMetrics(heapMetricsAtPercent(nodeIds, () -> between(0, lowWatermarkPercentage - 1)))
+            .build();
+        final var aboveHighWatermark = ClusterInfo.builder()
+            .nodeHeapMetrics(heapMetricsAtPercent(nodeIds, () -> between(highWatermarkPercentage + 1, 100)))
+            .build();
+
+        // All nodes below the low watermark, nothing to reroute.
+        monitor.onNewInfo(belowLowWatermark);
+        verifyNoInteractions(rerouteService);
+
+        // Nodes exceed the high watermark, then remain above it for several refreshes, one reroute per refresh.
+        final int refreshesAboveHighWatermark = between(2, 5);
+        for (int i = 0; i < refreshesAboveHighWatermark; i++) {
+            monitor.onNewInfo(aboveHighWatermark);
+        }
+        verify(rerouteService, times(refreshesAboveHighWatermark)).reroute(
+            eq("estimated heap usages exceeded high watermark"),
+            eq(Priority.NORMAL),
+            any()
+        );
+
+        // Back below the low watermark, the single reroute is for the low watermark, and none for the high watermark.
+        monitor.onNewInfo(belowLowWatermark);
+        verify(rerouteService, times(1)).reroute(eq("estimated heap usages drop below low watermark"), eq(Priority.NORMAL), any());
+        verifyNoMoreInteractions(rerouteService);
     }
 
     public void testRerouteBasedOnEstimatedHeapUsage() {
@@ -361,6 +411,20 @@ public class EstimatedHeapUsageMonitorTests extends ESTestCase {
 
     private List<String> randOtherNodeIds(int n) {
         return IntStream.range(0, n).mapToObj(id -> "other-node-" + id).toList();
+    }
+
+    private Map<String, NodeHeapMetrics> heapMetricsAtPercent(List<String> nodeIds, Supplier<Integer> usagePercent) {
+        return nodeIds.stream()
+            .collect(
+                Collectors.toUnmodifiableMap(
+                    nodeId -> nodeId,
+                    nodeId -> new NodeHeapMetrics(
+                        nodeId,
+                        totalBytesPerNode,
+                        validHeapEstimate(totalBytesPerNode * usagePercent.get() / 100)
+                    )
+                )
+            );
     }
 
     private NodeHeapEstimates validHeapEstimate(long totalHeapUsageBytes) {

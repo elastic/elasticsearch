@@ -60,7 +60,6 @@ public class EstimatedHeapUsageMonitor {
     private volatile RatioValue lowWatermark;
     private volatile RatioValue highWatermark;
     private final AtomicReference<Set<String>> lastKnownNodeIdsExceedingLowWatermark = new AtomicReference<>(Set.of());
-    private final AtomicReference<Set<String>> lastKnownNodeIdsExceedingHighWatermark = new AtomicReference<>(Set.of());
 
     /**
      * Creates a monitor for the resource described by {@code configuration}.
@@ -130,15 +129,17 @@ public class EstimatedHeapUsageMonitor {
                 .map(Map.Entry::getKey)
                 .collect(Collectors.toUnmodifiableSet());
 
-            final var previousHighWatermarkNodeIds = lastKnownNodeIdsExceedingHighWatermark.getAndSet(nodeIdsExceedingHighWatermark);
-            if (previousHighWatermarkNodeIds.containsAll(nodeIdsExceedingHighWatermark) == false) {
+            // Reroute on every refresh while any node stays above the high watermark, not only when it first crosses it.
+            // A node's estimate can dip below the high watermark and come back above it between two refreshes. This monitor
+            // would not see that as a new crossing, so an edge-triggered reroute would never fire again.
+            if (nodeIdsExceedingHighWatermark.isEmpty() == false) {
                 if (logger.isDebugEnabled()) {
                     logger.debug(
                         Strings.format(
                             "%s usages exceeded the high watermark [%.2f] for nodes %s, triggering reroute",
                             description,
                             highWatermark.getAsPercent(),
-                            Sets.difference(nodeIdsExceedingHighWatermark, previousHighWatermarkNodeIds)
+                            nodeIdsExceedingHighWatermark
                         )
                     );
                 }
@@ -152,8 +153,6 @@ public class EstimatedHeapUsageMonitor {
                     )
                 );
             }
-        } else {
-            lastKnownNodeIdsExceedingHighWatermark.set(Set.of());
         }
     }
 }

@@ -332,6 +332,48 @@ setup:
         body:
           index.blocks.write: true
 
+  - do:
+      indices.create:
+        index: unreadable-source
+        body:
+          settings:
+            number_of_shards: 1
+            number_of_replicas: 0
+            index:
+              mode: time_series
+              routing_path: [ metricset ]
+              time_series:
+                start_time: 2021-04-28T00:00:00Z
+                end_time: 2021-04-29T00:00:00Z
+          mappings:
+            properties:
+              "@timestamp":
+                type: date
+              metricset:
+                type: keyword
+                time_series_dimension: true
+              label:
+                type: keyword
+              gauge:
+                type: long
+                time_series_metric: gauge
+
+  - do:
+      bulk:
+        refresh: true
+        index: unreadable-source
+        body:
+          - '{"index": {}}'
+          - '{"@timestamp": "2021-04-28T18:50:04.467Z", "metricset": "pod", "label": "not-for-this-user", "gauge": 10}'
+          - '{"index": {}}'
+          - '{"@timestamp": "2021-04-28T18:50:24.467Z", "metricset": "pod", "label": "not-for-this-user", "gauge": 20}'
+
+  - do:
+      indices.put_settings:
+        index: unreadable-source
+        body:
+          index.blocks.write: true
+
 ---
 "Downsample index":
   - requires:
@@ -462,3 +504,68 @@ setup:
         index: limited-target
         filter_path: metadata.indices.limited-target.downsample
   - match: { metadata.indices.limited-target.downsample.completed_shards: "0" }
+
+---
+"Downsample is rejected when the user has more privileges on the target than on the source":
+  - requires:
+      cluster_features: ["security.downsample_target_privileges_check"]
+      test_runner_features: [ headers ]
+      reason: "the privileges on the target index are checked against those on the source index"
+
+  # Control: the user can manage the source but not read it.
+  - do:
+      catch: forbidden
+      headers:
+        Authorization: "Basic ZG93bnNhbXBsZV91bnJlYWRhYmxlX3NvdXJjZV91c2VyOnVucmVhZGFibGUtcGFzc3dvcmQ=" # downsample_unreadable_source_user:unreadable-password
+      search:
+        index: unreadable-source
+
+  # The user can read the target, so downsampling into it would expose the data of the source.
+  - do:
+      catch: forbidden
+      headers:
+        Authorization: "Basic ZG93bnNhbXBsZV91bnJlYWRhYmxlX3NvdXJjZV91c2VyOnVucmVhZGFibGUtcGFzc3dvcmQ=" # downsample_unreadable_source_user:unreadable-password
+      indices.downsample:
+        index: unreadable-source
+        target_index: readable-target-1
+        body: >
+          {
+            "fixed_interval": "1h"
+          }
+  - match: { error.reason: "Downsampling an index is not allowed when the target index has more permissions than the source index" }
+
+  - do:
+      catch: missing
+      indices.get:
+        index: readable-target-1
+
+---
+"Downsample is allowed when the user has no privileges on the target":
+  - requires:
+      test_runner_features: [ headers ]
+      reason: "the request is sent as a user with limited privileges"
+
+  # This is what the index lifecycle management relies on: the user that stored the policy has no privileges on the generated name.
+  - do:
+      headers:
+        Authorization: "Basic ZG93bnNhbXBsZV91bnJlYWRhYmxlX3NvdXJjZV91c2VyOnVucmVhZGFibGUtcGFzc3dvcmQ=" # downsample_unreadable_source_user:unreadable-password
+      indices.downsample:
+        index: unreadable-source
+        target_index: downsample-1h-unreadable-source
+        body: >
+          {
+            "fixed_interval": "1h"
+          }
+  - is_true: acknowledged
+
+  - do:
+      catch: forbidden
+      headers:
+        Authorization: "Basic ZG93bnNhbXBsZV91bnJlYWRhYmxlX3NvdXJjZV91c2VyOnVucmVhZGFibGUtcGFzc3dvcmQ=" # downsample_unreadable_source_user:unreadable-password
+      search:
+        index: downsample-1h-unreadable-source
+
+  - do:
+      search:
+        index: downsample-1h-unreadable-source
+  - match: { hits.total.value: 1 }

@@ -35,6 +35,12 @@ public class SecurityFeatures implements FeatureSpecification {
      */
     public static final NodeFeature USER_MANAGED_SERVICE_ACCOUNT_ATTRIBUTION = new NodeFeature("user_managed_service_account_attribution");
 
+    /**
+     * Marks the nodes that reject a downsample request when the caller has privileges on the target index that it lacks on the
+     * source index. Only used by tests to tell whether the fix is present.
+     */
+    public static final NodeFeature DOWNSAMPLE_TARGET_PRIVILEGES_CHECK = new NodeFeature("security.downsample_target_privileges_check");
+
     @Override
     public Set<NodeFeature> getFeatures() {
         return Set.of(
@@ -44,5 +50,10 @@ public class SecurityFeatures implements FeatureSpecification {
             USER_MANAGED_SERVICE_ACCOUNTS,
             USER_MANAGED_SERVICE_ACCOUNT_ATTRIBUTION
         );
+    }
+
+    @Override
+    public Set<NodeFeature> getTestFeatures() {
+        return Set.of(DOWNSAMPLE_TARGET_PRIVILEGES_CHECK);
     }
 }

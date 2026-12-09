@@ -170,6 +170,22 @@ public class IndexingPressure implements IndexingPressureMonitor {
         return coordinating;
     }
 
+    /**
+     * Accounts for the bytes of a response that the coordinating node retains after the operations that produced it have completed,
+     * until the returned {@link Releasable} is closed. The work behind the response is already done, so this never rejects: the bytes
+     * count towards the current coordinating bytes, which makes later operations more likely to be rejected while the response is
+     * still held. They are not counted in the totals, which describe the requests.
+     */
+    public Releasable markCoordinatingResponseRetained(long bytes) {
+        assert bytes >= 0 : bytes;
+        currentCombinedCoordinatingAndPrimaryBytes.getAndAdd(bytes);
+        currentCoordinatingBytes.getAndAdd(bytes);
+        return wrapReleasable(() -> {
+            currentCombinedCoordinatingAndPrimaryBytes.getAndAdd(-bytes);
+            currentCoordinatingBytes.getAndAdd(-bytes);
+        });
+    }
+
     public Coordinating createCoordinatingOperation(boolean forceExecution) {
         return new Coordinating(forceExecution);
     }

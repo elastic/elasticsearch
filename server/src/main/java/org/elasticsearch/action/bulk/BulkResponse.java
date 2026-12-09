@@ -100,7 +100,7 @@ public class BulkResponse extends ActionResponse implements Iterable<BulkItemRes
      * Has anything failed with the execution.
      */
     public boolean hasFailures() {
-        for (BulkItemResponse response : responses) {
+        for (BulkItemResponse response : this) {
             if (response.isFailed()) {
                 return true;
             }
@@ -111,8 +111,9 @@ public class BulkResponse extends ActionResponse implements Iterable<BulkItemRes
     public String buildFailureMessage() {
         StringBuilder sb = new StringBuilder();
         sb.append("failure in bulk execution:");
-        for (int i = 0; i < responses.length; i++) {
-            BulkItemResponse response = responses[i];
+        int i = -1;
+        for (BulkItemResponse response : this) {
+            i++;
             if (response.isFailed()) {
                 sb.append("\n[")
                     .append(i)
@@ -135,6 +136,13 @@ public class BulkResponse extends ActionResponse implements Iterable<BulkItemRes
         return responses;
     }
 
+    /**
+     * The number of items, without materializing them.
+     */
+    int itemCount() {
+        return responses.length;
+    }
+
     @Override
     public Iterator<BulkItemResponse> iterator() {
         return Iterators.forArray(responses);
@@ -142,7 +150,10 @@ public class BulkResponse extends ActionResponse implements Iterable<BulkItemRes
 
     @Override
     public void writeTo(StreamOutput out) throws IOException {
-        out.writeArray(responses);
+        out.writeVInt(itemCount());
+        for (BulkItemResponse response : this) {
+            response.writeTo(out);
+        }
         out.writeVLong(tookInMillis);
         out.writeZLong(ingestTookInMillis);
         incrementalState.writeTo(out);
@@ -158,7 +169,7 @@ public class BulkResponse extends ActionResponse implements Iterable<BulkItemRes
                 builder.field(INGEST_TOOK, ingestTookInMillis);
             }
             return builder.startArray(ITEMS);
-        }), Iterators.forArray(responses), Iterators.<ToXContent>single((builder, p) -> builder.endArray().endObject()));
+        }), iterator(), Iterators.<ToXContent>single((builder, p) -> builder.endArray().endObject()));
     }
 
     /**

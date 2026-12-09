@@ -13,17 +13,24 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.DocWriteResponse;
 import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.action.index.IndexResponse;
+import org.elasticsearch.action.support.ActionTestUtils;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.common.xcontent.ChunkedToXContent;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexingPressure;
+import org.elasticsearch.index.engine.VersionConflictEngineException;
+import org.elasticsearch.index.mapper.DocumentParsingException;
+import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
@@ -31,16 +38,23 @@ import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.xcontent.XContentLocation;
 import org.elasticsearch.xcontent.XContentType;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -77,6 +91,16 @@ public class IncrementalBulkServiceTests extends ESTestCase {
         TaskManager taskManager,
         IndexingPressure indexingPressure
     ) {
+        return newService(threadPool, requestTimeout, taskManager, indexingPressure, mock(Client.class));
+    }
+
+    private static IncrementalBulkService newService(
+        ThreadPool threadPool,
+        TimeValue requestTimeout,
+        TaskManager taskManager,
+        IndexingPressure indexingPressure,
+        Client client
+    ) {
         CancellableTask task = new CancellableTask(
             1L,
             IncrementalBulkService.BULK_SESSION_TASK_TYPE,
@@ -94,14 +118,7 @@ public class IncrementalBulkServiceTests extends ESTestCase {
         }
         ClusterSettings clusterSettings = ClusterSettings.createBuiltInClusterSettings(settings.build());
 
-        return new IncrementalBulkService(
-            mock(Client.class),
-            indexingPressure,
-            MeterRegistry.NOOP,
-            taskManager,
-            threadPool,
-            clusterSettings
-        );
+        return new IncrementalBulkService(client, indexingPressure, MeterRegistry.NOOP, taskManager, threadPool, clusterSettings);
     }
 
     /**
@@ -317,9 +334,188 @@ public class IncrementalBulkServiceTests extends ESTestCase {
         assertThat(items.length, equalTo(3));
         assertFalse(items[0].isFailed());
         assertThat(items[1].getFailure().getId(), equalTo("2"));
-        assertThat(items[1].getFailure().getCause(), sameInstance(failure));
+        // the failures are retained in their serialized form, so the cause is an equivalent of the original and not the same instance
+        assertThat(items[1].getFailure().getCause().getMessage(), containsString("bulk failed"));
         assertThat(items[2].getFailure().getId(), equalTo("3"));
-        assertThat(items[2].getFailure().getCause(), sameInstance(failure));
+        assertThat(items[2].getFailure().getCause().getMessage(), containsString("bulk failed"));
+        // an exception that the items share is serialized once, so they still share it
+        assertThat(items[2].getFailure().getCause(), sameInstance(items[1].getFailure().getCause()));
+    }
+
+    /**
+     * The response of a bulk request is retained until it has been written to the client, which is for as long as the client takes to
+     * read it, and long after the handler has been closed and the request's own bytes released. Item failures must therefore be held
+     * in their serialized form, and accounted for in the indexing pressure until the last reference to the response is released.
+     */
+    public void testFailuresAreSerializedAndAccountedForUntilResponseIsReleased() {
+        DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
+        Client client = mock(Client.class);
+        IndexingPressure indexingPressure = new IndexingPressure(Settings.EMPTY);
+        IncrementalBulkService service = new IncrementalBulkService(
+            client,
+            indexingPressure,
+            MeterRegistry.NOOP,
+            newTaskManager(taskQueue.getThreadPool()),
+            taskQueue.getThreadPool(),
+            ClusterSettings.createBuiltInClusterSettings(Settings.EMPTY)
+        );
+
+        final int itemCount = between(2, 100);
+        final BulkResponse actionResponse = new BulkResponse(randomItems(itemCount, 0), randomNonNegativeLong(), randomNonNegativeLong());
+        final String expectedBody = Strings.toString(ChunkedToXContent.wrapAsToXContent(actionResponse));
+        doAnswer(invocation -> {
+            ActionListener<BulkResponse> listener = invocation.getArgument(1);
+            listener.onResponse(actionResponse);
+            return null;
+        }).when(client).bulk(any(), any());
+
+        // retains the response beyond the call to the listener, as the REST layer does while it writes the response to the channel
+        final AtomicReference<BulkResponse> retained = new AtomicReference<>();
+        try (var handler = service.newBulkRequest()) {
+            handler.lastItems(randomRequests(itemCount, 0), () -> {}, ActionTestUtils.assertNoFailureListener(response -> {
+                response.mustIncRef();
+                retained.set(response);
+            }));
+        }
+
+        final BulkResponse response = retained.get();
+        assertTrue(response.hasReferences());
+        final long accountedBytes = indexingPressure.stats().getCurrentCoordinatingBytes();
+        assertThat("failures must stay accounted for after the handler is closed", accountedBytes, greaterThan(0L));
+        assertThat(indexingPressure.stats().getCurrentCombinedCoordinatingAndPrimaryBytes(), equalTo(accountedBytes));
+
+        assertTrue(response.hasFailures());
+        assertThat(Strings.toString(ChunkedToXContent.wrapAsToXContent(response)), equalTo(expectedBody));
+        int i = 0;
+        for (BulkItemResponse item : response) {
+            final BulkItemResponse expected = actionResponse.getItems()[i++];
+            assertThat(item.getItemId(), equalTo(expected.getItemId()));
+            assertThat(item.isFailed(), equalTo(expected.isFailed()));
+            if (expected.isFailed()) {
+                assertThat(item.getFailure(), not(sameInstance(expected.getFailure())));
+                assertThat(item.getFailure().getCause(), instanceOf(expected.getFailure().getCause().getClass()));
+                assertThat(item.getFailure().getStatus(), equalTo(expected.getFailure().getStatus()));
+                // stack traces are never rendered for an item, and are most of the size of a serialized exception
+                for (Throwable t = item.getFailure().getCause(); t != null; t = t.getCause()) {
+                    assertThat(t.getStackTrace().length, equalTo(0));
+                }
+                assertThat(item.getFailure().getId(), equalTo(expected.getFailure().getId()));
+            } else {
+                assertThat(item, sameInstance(expected));
+            }
+        }
+        assertThat(i, equalTo(itemCount));
+
+        assertTrue(response.decRef());
+        assertThat(indexingPressure.stats().getCurrentCoordinatingBytes(), equalTo(0L));
+        assertThat(indexingPressure.stats().getCurrentCombinedCoordinatingAndPrimaryBytes(), equalTo(0L));
+    }
+
+    /**
+     * The responses of the sub-requests of a streamed bulk are retained while the handler waits for more of the request. Their
+     * failures add up in the indexing pressure, and are released if the request ends without ever getting a response.
+     */
+    public void testFailuresOfEachChunkAreAccountedForAndReleasedOnClose() {
+        DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
+        Client client = mock(Client.class);
+        // split after every chunk so that each one is submitted by addItems
+        IndexingPressure indexingPressure = new IndexingPressure(
+            Settings.builder()
+                .put(IndexingPressure.SPLIT_BULK_LOW_WATERMARK.getKey(), "1b")
+                .put(IndexingPressure.SPLIT_BULK_LOW_WATERMARK_SIZE.getKey(), "1b")
+                .build()
+        );
+        // the TaskManager is mocked for the reason given on newService: closing the handler early cancels its task
+        IncrementalBulkService service = newService(taskQueue.getThreadPool(), null, mock(TaskManager.class), indexingPressure, client);
+
+        final int itemsPerChunk = between(2, 20);
+        final AtomicInteger chunks = new AtomicInteger();
+        doAnswer(invocation -> {
+            ActionListener<BulkResponse> listener = invocation.getArgument(1);
+            listener.onResponse(new BulkResponse(randomItems(itemsPerChunk, chunks.getAndIncrement() * itemsPerChunk), 1L));
+            return null;
+        }).when(client).bulk(any(), any());
+
+        final boolean complete = randomBoolean();
+        final AtomicReference<BulkResponse> retained = new AtomicReference<>();
+        try (var handler = service.newBulkRequest()) {
+            long previous = 0;
+            final int chunkCount = between(2, 5);
+            for (int chunk = 0; chunk < chunkCount; chunk++) {
+                handler.addItems(randomRequests(itemsPerChunk, chunk * itemsPerChunk), () -> {}, () -> {});
+                final long current = indexingPressure.stats().getCurrentCoordinatingBytes();
+                assertThat("each chunk's failures must add to the indexing pressure", current, greaterThan(previous));
+                previous = current;
+            }
+            if (complete) {
+                handler.lastItems(
+                    randomRequests(itemsPerChunk, chunkCount * itemsPerChunk),
+                    () -> {},
+                    ActionTestUtils.assertNoFailureListener(response -> {
+                        response.mustIncRef();
+                        retained.set(response);
+                    })
+                );
+                assertThat(indexingPressure.stats().getCurrentCoordinatingBytes(), greaterThan(previous));
+            }
+        }
+
+        if (complete) {
+            final BulkResponse response = retained.get();
+            assertThat(indexingPressure.stats().getCurrentCoordinatingBytes(), greaterThan(0L));
+            final BulkItemResponse[] items = response.getItems();
+            assertThat(items.length, equalTo(chunks.get() * itemsPerChunk));
+            for (int i = 0; i < items.length; i++) {
+                assertThat(items[i].getItemId(), equalTo(i));
+            }
+            assertTrue(response.decRef());
+        }
+        assertThat(indexingPressure.stats().getCurrentCoordinatingBytes(), equalTo(0L));
+    }
+
+    /**
+     * Item responses where every other item, starting with the first, is a failure: either a version conflict, which has no stack
+     * trace, or a parsing failure, which has a stack trace and a cause.
+     */
+    private static BulkItemResponse[] randomItems(int count, int firstItemId) {
+        final ShardId shardId = new ShardId("index", randomUUID(), 0);
+        final BulkItemResponse[] items = new BulkItemResponse[count];
+        for (int i = 0; i < count; i++) {
+            final int itemId = firstItemId + i;
+            final String id = Integer.toString(itemId);
+            if (i % 2 == 0) {
+                items[i] = BulkItemResponse.failure(
+                    itemId,
+                    DocWriteRequest.OpType.CREATE,
+                    new BulkItemResponse.Failure(
+                        "index",
+                        id,
+                        randomBoolean()
+                            ? new VersionConflictEngineException(shardId, id, "document already exists (current version [1])")
+                            : new DocumentParsingException(
+                                XContentLocation.UNKNOWN,
+                                "failed to parse [" + id + "]",
+                                new IllegalArgumentException("malformed value")
+                            )
+                    )
+                );
+            } else {
+                items[i] = BulkItemResponse.success(
+                    itemId,
+                    DocWriteRequest.OpType.CREATE,
+                    new IndexResponse(shardId, id, itemId, 1, 1, true)
+                );
+            }
+        }
+        return items;
+    }
+
+    private static List<DocWriteRequest<?>> randomRequests(int count, int firstItemId) {
+        final List<DocWriteRequest<?>> requests = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            requests.add(new IndexRequest("index").id(Integer.toString(firstItemId + i)).create(true).source("{}", XContentType.JSON));
+        }
+        return requests;
     }
 
     private static TaskManager newTaskManager(ThreadPool threadPool) {

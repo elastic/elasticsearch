@@ -391,18 +391,25 @@ public class ElasticsearchException extends RuntimeException implements ToXConte
     }
 
     private static Writer<Throwable> createNestingFunction(int thisLevel, Runnable nestedExceptionLimitCallback) {
-        return createNestingFunction(thisLevel, nestedExceptionLimitCallback, NO_ADDITIONAL_SUPPRESSED);
+        return createNestingFunction(thisLevel, nestedExceptionLimitCallback, NO_ADDITIONAL_SUPPRESSED, false);
     }
 
     private static Writer<Throwable> createNestingFunction(
         int thisLevel,
         Runnable nestedExceptionLimitCallback,
-        Throwable[] additionalSuppressed
+        Throwable[] additionalSuppressed,
+        boolean skipStackTraces
     ) {
         int nextLevel = thisLevel + 1;
         return (o, t) -> {
-            writeException(t.getCause(), o, nextLevel, nestedExceptionLimitCallback);
-            writeStackTraces(t, o, (no, nt) -> writeException(nt, no, nextLevel, nestedExceptionLimitCallback), additionalSuppressed);
+            writeException(t.getCause(), o, nextLevel, nestedExceptionLimitCallback, NO_ADDITIONAL_SUPPRESSED, skipStackTraces);
+            writeStackTraces(
+                t,
+                o,
+                (no, nt) -> writeException(nt, no, nextLevel, nestedExceptionLimitCallback, NO_ADDITIONAL_SUPPRESSED, skipStackTraces),
+                additionalSuppressed,
+                skipStackTraces
+            );
         };
     }
 
@@ -938,14 +945,20 @@ public class ElasticsearchException extends RuntimeException implements ToXConte
         Throwable throwable,
         StreamOutput out,
         Writer<Throwable> exceptionWriter,
-        Throwable[] additionalSuppressed
+        Throwable[] additionalSuppressed,
+        boolean skipStackTraces
     ) throws IOException {
-        out.writeArray((o, v) -> {
-            o.writeString(v.getClassName());
-            o.writeOptionalString(v.getFileName());
-            o.writeString(v.getMethodName());
-            o.writeVInt(v.getLineNumber());
-        }, throwable.getStackTrace());
+        if (skipStackTraces) {
+            // an empty array, without materializing the stack trace
+            out.writeVInt(0);
+        } else {
+            out.writeArray((o, v) -> {
+                o.writeString(v.getClassName());
+                o.writeOptionalString(v.getFileName());
+                o.writeString(v.getMethodName());
+                o.writeVInt(v.getLineNumber());
+            }, throwable.getStackTrace());
+        }
         Throwable[] suppressed = throwable.getSuppressed();
         if (additionalSuppressed.length == 0) {
             out.writeArray(exceptionWriter, suppressed);
@@ -974,7 +987,17 @@ public class ElasticsearchException extends RuntimeException implements ToXConte
      * entries.
      */
     public static void writeException(Throwable throwable, StreamOutput output, Throwable[] additionalSuppressed) throws IOException {
-        writeException(throwable, output, 0, () -> {}, additionalSuppressed);
+        writeException(throwable, output, 0, () -> {}, additionalSuppressed, false);
+    }
+
+    /**
+     * Like {@link #writeException(Throwable, StreamOutput)} but writes the {@code throwable}, its causes and its suppressed exceptions
+     * as if their stack traces were empty. Reading it back gives exceptions that have no stack trace, and that are otherwise the same.
+     * Use this for an exception that is kept in its serialized form only to be rendered later without its stack trace, as the stack
+     * trace is most of the size of a serialized exception.
+     */
+    public static void writeExceptionWithoutStackTrace(Throwable throwable, StreamOutput output) throws IOException {
+        writeException(throwable, output, 0, () -> {}, NO_ADDITIONAL_SUPPRESSED, true);
     }
 
     static void writeException(Throwable throwable, StreamOutput output, Runnable nestedExceptionLimitCallback) throws IOException {
@@ -985,7 +1008,7 @@ public class ElasticsearchException extends RuntimeException implements ToXConte
 
     private static void writeException(Throwable throwable, StreamOutput output, int nestedLevel, Runnable nestedExceptionLimitCallback)
         throws IOException {
-        writeException(throwable, output, nestedLevel, nestedExceptionLimitCallback, NO_ADDITIONAL_SUPPRESSED);
+        writeException(throwable, output, nestedLevel, nestedExceptionLimitCallback, NO_ADDITIONAL_SUPPRESSED, false);
     }
 
     private static void writeException(
@@ -993,7 +1016,8 @@ public class ElasticsearchException extends RuntimeException implements ToXConte
         StreamOutput output,
         int nestedLevel,
         Runnable nestedExceptionLimitCallback,
-        Throwable[] additionalSuppressed
+        Throwable[] additionalSuppressed,
+        boolean skipStackTraces
     ) throws IOException {
         if (nestedLevel > MAX_NESTED_EXCEPTION_LEVEL) {
             nestedExceptionLimitCallback.run();
@@ -1106,7 +1130,7 @@ public class ElasticsearchException extends RuntimeException implements ToXConte
             }
             output.writeVInt(0);
             output.writeVInt(getId(ex.getClass()));
-            ex.writeTo(output, createNestingFunction(nestedLevel, nestedExceptionLimitCallback, additionalSuppressed));
+            ex.writeTo(output, createNestingFunction(nestedLevel, nestedExceptionLimitCallback, additionalSuppressed, skipStackTraces));
             return;
         }
 
@@ -1114,13 +1138,21 @@ public class ElasticsearchException extends RuntimeException implements ToXConte
             output.writeOptionalString(throwable.getMessage());
         }
         if (writeCause) {
-            writeException(throwable.getCause(), output, nestedLevel + 1, nestedExceptionLimitCallback);
+            writeException(
+                throwable.getCause(),
+                output,
+                nestedLevel + 1,
+                nestedExceptionLimitCallback,
+                NO_ADDITIONAL_SUPPRESSED,
+                skipStackTraces
+            );
         }
         writeStackTraces(
             throwable,
             output,
-            (o, t) -> writeException(t, o, nestedLevel + 1, nestedExceptionLimitCallback),
-            additionalSuppressed
+            (o, t) -> writeException(t, o, nestedLevel + 1, nestedExceptionLimitCallback, NO_ADDITIONAL_SUPPRESSED, skipStackTraces),
+            additionalSuppressed,
+            skipStackTraces
         );
     }
 

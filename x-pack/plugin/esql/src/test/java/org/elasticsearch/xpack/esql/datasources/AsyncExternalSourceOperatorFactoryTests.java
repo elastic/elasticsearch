@@ -1474,6 +1474,21 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         assertNull("the resolve must not carry the projection", unconfigured.schemaCarriedAtMetadata());
     }
 
+    /**
+     * The copy minted only to resolve the schema of an unpinned non-leading split is closed once the resolve is done, and
+     * the reader it was minted from is left to its owner.
+     */
+    public void testEmptyProjectionNonLeadingSplitClosesTheResolveCopy() throws Exception {
+        CountingBindAndSplitReader reader = new CountingBindAndSplitReader();
+        runEmptyProjectionNonLeadingMacroSplit((List<Attribute>) null, reader);
+
+        CountingBindAndSplitReader resolving = reader.metadataReader();
+        assertNotNull("the split resolves its schema", resolving);
+        assertNotSame("the resolve runs on a minted copy", reader, resolving);
+        assertEquals("the resolve copy is closed once", 1, resolving.closes.get());
+        assertEquals("the resolve closes only its copy; the operator closes the query reader once", 1, reader.closes.get());
+    }
+
     private CountingBindAndSplitReader runEmptyProjectionNonLeadingMacroSplit(List<Attribute> readSchema) throws Exception {
         return runEmptyProjectionNonLeadingMacroSplit(readSchema, new CountingBindAndSplitReader());
     }
@@ -8482,6 +8497,9 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         private final AtomicInteger readCalls;
         /** The schema the instance {@code metadata()} ran on carried, shared with every {@code withSchema} copy. */
         private final AtomicReference<List<Attribute>> schemaCarriedAtMetadata;
+        /** The instance {@code metadata()} last ran on, shared with every {@code withSchema} copy. */
+        private final AtomicReference<CountingBindAndSplitReader> metadataReader;
+        final AtomicInteger closes = new AtomicInteger();
         private volatile List<Attribute> withSchemaReceived;
         private volatile boolean replaced;
 
@@ -8490,17 +8508,23 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         }
 
         CountingBindAndSplitReader(AtomicInteger metadataCalls, AtomicInteger readCalls) {
-            this(metadataCalls, readCalls, new AtomicReference<>());
+            this(metadataCalls, readCalls, new AtomicReference<>(), new AtomicReference<>());
         }
 
         private CountingBindAndSplitReader(
             AtomicInteger metadataCalls,
             AtomicInteger readCalls,
-            AtomicReference<List<Attribute>> schemaCarriedAtMetadata
+            AtomicReference<List<Attribute>> schemaCarriedAtMetadata,
+            AtomicReference<CountingBindAndSplitReader> metadataReader
         ) {
             this.metadataCalls = metadataCalls;
             this.readCalls = readCalls;
             this.schemaCarriedAtMetadata = schemaCarriedAtMetadata;
+            this.metadataReader = metadataReader;
+        }
+
+        CountingBindAndSplitReader metadataReader() {
+            return metadataReader.get();
         }
 
         List<Attribute> schemaCarriedAtMetadata() {
@@ -8523,6 +8547,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         public SourceMetadata metadata(StorageObject object) {
             metadataCalls.incrementAndGet();
             schemaCarriedAtMetadata.set(withSchemaReceived);
+            metadataReader.set(this);
             return new SourceMetadata() {
                 @Override
                 public List<Attribute> schema() {
@@ -8546,7 +8571,12 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             withSchemaReceived = schema;
             // A distinct instance: production must assign fileReader = withSchema(...). Returning this
             // would let a dropped assignment still pass, because the original would both record and read.
-            CountingBindAndSplitReader next = new CountingBindAndSplitReader(metadataCalls, readCalls, schemaCarriedAtMetadata);
+            CountingBindAndSplitReader next = new CountingBindAndSplitReader(
+                metadataCalls,
+                readCalls,
+                schemaCarriedAtMetadata,
+                metadataReader
+            );
             next.withSchemaReceived = schema;
             replaced = true;
             return next;
@@ -8597,7 +8627,9 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         }
 
         @Override
-        public void close() {}
+        public void close() {
+            closes.incrementAndGet();
+        }
     }
 
     /**

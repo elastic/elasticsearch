@@ -5424,6 +5424,36 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
     }
 
+    /**
+     * The copy minted only to resolve the first chunk's schema is closed once the resolve is done, and the caller's
+     * reader is not.
+     */
+    public void testTheFirstChunkResolveClosesItsCopy() throws Exception {
+        LineFormatReader reader = new LineFormatReader(64);
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(16));
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try (
+            CloseableIterator<Page> it = parallelReadBoundWithBreaker(
+                reader,
+                "a\nb\n".getBytes(StandardCharsets.UTF_8),
+                null,
+                breaker,
+                executor
+            )
+        ) {
+            while (it.hasNext()) {
+                it.next().releaseBlocks();
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+        LineFormatReader resolving = reader.metadataReader.get();
+        assertNotNull("the first chunk is resolved", resolving);
+        assertNotSame("the resolve runs on a minted copy", reader, resolving);
+        assertEquals("the resolve copy is closed once", 1, resolving.closes.get());
+        assertEquals("the caller's reader is not closed", 0, reader.closes.get());
+    }
+
     private static CloseableIterator<Page> parallelReadWithBreaker(
         SegmentableFormatReader reader,
         InputStream stream,
@@ -6163,6 +6193,9 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         final AtomicInteger metadataCalls;
         /** The schema this reader carried at its last {@link #metadata} call, shared with every {@code withSchema} copy. */
         final AtomicReference<List<Attribute>> metadataSchema;
+        /** The instance {@link #metadata} last ran on, shared with every {@code withSchema} copy. */
+        final AtomicReference<LineFormatReader> metadataReader;
+        final AtomicInteger closes = new AtomicInteger();
         final AtomicInteger boundReadCalls;
         final AtomicInteger unboundReadCalls;
         final List<FormatReadContext> seenContexts;
@@ -6177,6 +6210,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
                 null,
                 new AtomicInteger(),
                 new AtomicReference<>(),
+                new AtomicReference<>(),
                 new AtomicInteger(),
                 new AtomicInteger(),
                 Collections.synchronizedList(new ArrayList<>())
@@ -6188,6 +6222,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
             List<Attribute> resolvedSchema,
             AtomicInteger metadataCalls,
             AtomicReference<List<Attribute>> metadataSchema,
+            AtomicReference<LineFormatReader> metadataReader,
             AtomicInteger boundReadCalls,
             AtomicInteger unboundReadCalls,
             List<FormatReadContext> seenContexts
@@ -6196,6 +6231,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
             this.resolvedSchema = resolvedSchema;
             this.metadataCalls = metadataCalls;
             this.metadataSchema = metadataSchema;
+            this.metadataReader = metadataReader;
             this.boundReadCalls = boundReadCalls;
             this.unboundReadCalls = unboundReadCalls;
             this.seenContexts = seenContexts;
@@ -6215,6 +6251,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         public SourceMetadata metadata(StorageObject object) {
             metadataCalls.incrementAndGet();
             metadataSchema.set(resolvedSchema);
+            metadataReader.set(this);
             List<Attribute> schema = List.of(
                 new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)
             );
@@ -6228,6 +6265,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
                 schema,
                 metadataCalls,
                 metadataSchema,
+                metadataReader,
                 boundReadCalls,
                 unboundReadCalls,
                 seenContexts
@@ -6325,7 +6363,9 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
 
         @Override
-        public void close() {}
+        public void close() {
+            closes.incrementAndGet();
+        }
     }
 
     /**

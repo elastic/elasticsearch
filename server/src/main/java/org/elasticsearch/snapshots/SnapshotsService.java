@@ -2062,7 +2062,7 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
                 if (taskContext.getTask() instanceof CreateSnapshotTask task) {
                     try {
                         final var projectMetadata = state.metadata().getProject(task.snapshot.getProjectId());
-                        final var repoMeta = RepositoriesMetadata.get(projectMetadata).repository(task.snapshot.getRepository());
+                        final var repoMeta = SnapshotsServiceUtils.ensureRepositoryExists(task.snapshot.getRepository(), projectMetadata);
                         if (RepositoriesService.isReadOnly(repoMeta.settings())) {
                             taskContext.onFailure(new IllegalArgumentException("[" + repoMeta.name() + "] repository is readonly"));
                             continue;
@@ -2127,11 +2127,10 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
             final String repositoryName = snapshot.getRepository();
             final String snapshotName = snapshot.getSnapshotId().getName();
             final var projectState = currentState.projectState(snapshot.getProjectId());
-            SnapshotsServiceUtils.ensureRepositoryExists(repositoryName, projectState.metadata());
             final Repository repository = createSnapshotTask.repository;
             SnapshotsServiceUtils.ensureSnapshotNameAvailableInRepo(repositoryData, snapshotName, repository);
             SnapshotsServiceUtils.ensureSnapshotNameNotRunning(snapshotsInProgress, snapshot.getProjectId(), repositoryName, snapshotName);
-            SnapshotsServiceUtils.validate(repositoryName, snapshotName, projectState.metadata());
+            SnapshotsServiceUtils.validate(repositoryName, snapshotName);
             final SnapshotDeletionsInProgress deletionsInProgress = SnapshotDeletionsInProgress.get(currentState);
             SnapshotsServiceUtils.ensureNoCleanupInProgress(currentState, repositoryName, snapshotName, "create snapshot");
             ensureBelowConcurrencyLimit(repositoryName, snapshotName, snapshotsInProgress, deletionsInProgress);

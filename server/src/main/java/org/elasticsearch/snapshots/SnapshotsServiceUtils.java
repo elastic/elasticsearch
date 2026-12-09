@@ -27,6 +27,7 @@ import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.metadata.RepositoriesMetadata;
+import org.elasticsearch.cluster.metadata.RepositoryMetadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.cluster.routing.IndexRoutingTable;
@@ -142,12 +143,14 @@ public class SnapshotsServiceUtils {
     }
 
     /**
-     * Throws {@link RepositoryMissingException} if no repository by the given name is found in the given cluster state.
+     * Returns the metadata for the named repository, or throws {@link RepositoryMissingException} if it is absent.
      */
-    public static void ensureRepositoryExists(String repoName, ProjectMetadata projectMetadata) {
-        if (RepositoriesMetadata.get(projectMetadata).repository(repoName) == null) {
+    public static RepositoryMetadata ensureRepositoryExists(String repoName, ProjectMetadata projectMetadata) {
+        final var repositoryMetadata = RepositoriesMetadata.get(projectMetadata).repository(repoName);
+        if (repositoryMetadata == null) {
             throw new RepositoryMissingException(repoName);
         }
+        return repositoryMetadata;
     }
 
     /**

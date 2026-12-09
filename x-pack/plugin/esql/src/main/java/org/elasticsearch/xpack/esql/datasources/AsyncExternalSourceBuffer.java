@@ -36,6 +36,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Consumer;
 import java.util.function.ToLongFunction;
 
 /**
@@ -344,11 +345,23 @@ public final class AsyncExternalSourceBuffer {
      * @return the next page, or {@code null} if no pages available
      */
     public Page pollPage() {
+        return pollPage(null);
+    }
+
+    /**
+     * Like {@link #pollPage()}, then runs {@code beforeVisibleEmpty} after the page leaves the
+     * queue and before {@link #size()} drops. Outstanding-emitted can increment while
+     * caught-up still sees this page in the buffer.
+     */
+    public Page pollPage(@Nullable Consumer<Page> beforeVisibleEmpty) {
         Page page = queue.poll();
         if (page == null) {
             signalCompletionIfDrained();
             assert invariantsHold() : "buffer invariants violated after pollPage (empty)";
             return null;
+        }
+        if (beforeVisibleEmpty != null) {
+            beforeVisibleEmpty.accept(page);
         }
         queueSize.decrementAndGet();
         long pageBytes = page.ramBytesUsedByBlocks();
@@ -709,7 +722,10 @@ public final class AsyncExternalSourceBuffer {
         }
     }
 
-    /** Sets the total number of splits the producer expects to process; callable once when known. */
+    /**
+     * Sets the number of splits the producer has discovered so far. Paged listing bumps this as
+     * later pages append; the last value is the final total when the listing is exhausted.
+     */
     public void setSplitsTotal(int total) {
         this.splitsTotal = total;
     }

@@ -12,6 +12,7 @@ import org.apache.lucene.store.IOContext;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.ThreadedActionListener;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexReshardingMetadata;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.routing.RecoverySource;
@@ -143,11 +144,12 @@ public class StatelessIndexNodeRecoveryListener extends AbstractStatelessRecover
         final Store store = indexShard.store();
         // Store ref is held by IndicesService for the recovery lifetime.
         assert store.hasReferences();
+        final IndexMetadata indexMetadata = indexSettings.getIndexMetadata();
         try {
             final var existingBlobContainer = initializeBlobContainer(indexShard, store);
             assert indexShard.routingEntry().isSearchable() == false;
-            if (IndexReshardingMetadata.isSplitTarget(indexShard.shardId(), indexSettings.getIndexMetadata().getReshardingMetadata())) {
-                beforeRecoveryOnSplitTarget(indexShard, existingBlobContainer, listener, indexSettings);
+            if (IndexReshardingMetadata.isSplitTarget(indexShard.shardId(), indexMetadata.getReshardingMetadata())) {
+                beforeRecoveryOnSplitTarget(indexShard, indexMetadata, existingBlobContainer, listener);
             } else {
                 beforeRecoveryOnIndexingShard(indexShard, existingBlobContainer, listener);
             }
@@ -158,13 +160,13 @@ public class StatelessIndexNodeRecoveryListener extends AbstractStatelessRecover
 
     private void beforeRecoveryOnSplitTarget(
         final IndexShard indexShard,
+        final IndexMetadata indexMetadata,
         final BlobContainer existingBlobContainer,
-        final ActionListener<Void> listener,
-        final IndexSettings indexSettings
+        final ActionListener<Void> listener
     ) {
         splitTargetService.startSplitTargetShardRecovery(
             indexShard,
-            indexSettings.getIndexMetadata(),
+            indexMetadata,
             new ThreadedActionListener<>(
                 threadPool.generic(),
                 listener.delegateFailureAndWrap(

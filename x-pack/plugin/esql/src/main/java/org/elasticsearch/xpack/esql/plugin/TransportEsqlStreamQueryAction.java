@@ -12,8 +12,10 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesFailure;
+import org.elasticsearch.action.fieldcaps.FieldCapabilitiesIndexResponse;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesRequest;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
+import org.elasticsearch.action.fieldcaps.IndexFieldCapabilities;
 import org.elasticsearch.action.fieldcaps.TransportFieldCapabilitiesAction;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.TransportAction;
@@ -29,6 +31,7 @@ import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.compute.operator.PlanTimeProfile;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
@@ -81,6 +84,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -257,8 +261,9 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         ActionListener<ActionResponse.Empty> streamListener
     ) {
         // The coordination part lives until the query completes, so planning charges the query's breaker too.
+        // Close it before the caller listener, so work that listener starts does not observe this part as still open.
         QueryScheduler.QueryPart coordination = computeService.coordinate(task);
-        ActionListener<ActionResponse.Empty> listener = ActionListener.releaseAfter(streamListener, coordination);
+        ActionListener<ActionResponse.Empty> listener = ActionListener.releaseBefore(coordination, streamListener);
         EsqlFlags flags = computeService.createFlags();
         String sessionId = getOrCreateSessionID(task);
         AtomicBoolean streamStarted = new AtomicBoolean(false);
@@ -375,7 +380,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                 if (request.dropNullColumns()) {
                     boolean[] noColumnsDropped = new boolean[columns.size()];
                     AttributeMap<Attribute> aliasSources = collectAliasSources(plan);
-                    String[] fieldNames = resolveIndexFieldNames(plan.output(), aliasSources);
+                    String[] fieldNames = resolveIndexFieldNames(plan.output(), aliasSources, collectIndexFieldIds(plan));
                     Set<String> indexNames = collectIndexNames(plan);
                     Set<String> indexFieldNames = new HashSet<>();
                     for (String name : fieldNames) {
@@ -386,17 +391,34 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                     if (indexFieldNames.isEmpty() || indexNames.isEmpty()) {
                         startCompute.accept(noColumnsDropped);
                     } else {
-                        FieldCapabilitiesRequest fieldCapsRequest = new FieldCapabilitiesRequest();
-                        fieldCapsRequest.indices(indexNames.toArray(String[]::new));
-                        fieldCapsRequest.fields(indexFieldNames.toArray(String[]::new));
-                        fieldCapsRequest.includeEmptyFields(false);
-                        fieldCapsRequest.indicesOptions(IndexResolver.DEFAULT_OPTIONS);
-                        fieldCapsRequest.returnLocalAll(false);
-                        fieldCapsRequest.filters("-nested");
                         client.execute(
                             TransportFieldCapabilitiesAction.TYPE,
-                            fieldCapsRequest,
-                            ActionListener.wrap(response -> startCompute.accept(computeNullColumns(response, fieldNames)), ex -> {
+                            probeRequest(indexNames, indexFieldNames, false, true),
+                            ActionListener.wrap(response -> {
+                                boolean[] nullColumns = computeNullColumns(response, fieldNames);
+                                // A flattened key is not reported by field caps, and its field can look empty too, so the names
+                                // flagged as empty that are under another field are checked against the mapping of each index:
+                                // an index that maps the name itself does not read it as a key
+                                Set<String> lookupFields = flattenedKeyLookupFields(nullColumns, fieldNames);
+                                if (lookupFields.isEmpty()) {
+                                    startCompute.accept(nullColumns);
+                                } else {
+                                    client.execute(
+                                        TransportFieldCapabilitiesAction.TYPE,
+                                        probeRequest(indexNames, lookupFields, true, false),
+                                        ActionListener.wrap(
+                                            mapping -> startCompute.accept(keepFlattenedKeys(mapping, nullColumns, fieldNames)),
+                                            ex -> {
+                                                logger.warn(
+                                                    "drop_null_columns: failed to look up flattened fields; keys will be shown",
+                                                    ex
+                                                );
+                                                startCompute.accept(keepNamesUnderOtherFields(nullColumns, fieldNames));
+                                            }
+                                        )
+                                    );
+                                }
+                            }, ex -> {
                                 logger.warn("drop_null_columns: failed to check for empty fields; all columns will be shown", ex);
                                 startCompute.accept(noColumnsDropped);
                             })
@@ -441,6 +463,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                         result.completionInfo(),
                         QueryMetricsListener.Outcome.CANCELLED
                     );
+                    executionInfo.addFailedWork(result.completionInfo());
                     throw cancelled;
                 }
                 transportEsqlQueryAction.recordCCSTelemetry(task, executionInfo, request, null);
@@ -532,7 +555,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
      * Otherwise it is what the computes that failed and the sub-plans that completed before them did, see
      * {@link EsqlExecutionInfo#addFailedWork}.
      */
-    static DriverCompletionInfo workDoneBeforeFailure(EsqlExecutionInfo executionInfo, @Nullable Result finalResult) {
+    public static DriverCompletionInfo workDoneBeforeFailure(EsqlExecutionInfo executionInfo, @Nullable Result finalResult) {
         return finalResult != null ? finalResult.completionInfo() : executionInfo.failedWork();
     }
 
@@ -621,12 +644,25 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         return builder.build();
     }
 
-    static String[] resolveIndexFieldNames(List<Attribute> output, AttributeMap<Attribute> aliasSources) {
+    /**
+     * The index field behind each output column, or {@code null} for a column that must not be dropped.
+     *
+     * <p>A column is a candidate only if it is a field of an index relation whose indices the probe asks, see
+     * {@code indexFieldIds}. Other sources also produce {@link FieldAttribute}s, such as {@code EQL} and
+     * {@code NESTED_EXPAND}, but field caps of the probed indices says nothing about them (the probe hides nested fields), so
+     * reading their absence as "empty" would drop columns that have values.
+     *
+     * @param indexFieldIds the ids of the fields of the index relations in the plan, see {@link #collectIndexFieldIds}
+     */
+    static String[] resolveIndexFieldNames(List<Attribute> output, AttributeMap<Attribute> aliasSources, Set<NameId> indexFieldIds) {
         String[] fieldNames = new String[output.size()];
         for (int i = 0; i < output.size(); i++) {
-            Attribute terminal = aliasSources.resolve(output.get(i), output.get(i));
-            if (terminal instanceof FieldAttribute fa && (terminal instanceof UnsupportedAttribute) == false
-            // field_caps only sees mappings, so it cannot vouch that a field loaded from _source is empty
+            Attribute terminal = resolveAliasChain(output.get(i), aliasSources);
+            if (terminal instanceof FieldAttribute fa
+                && (terminal instanceof UnsupportedAttribute) == false
+                && indexFieldIds.contains(fa.id())
+                // field_caps only sees mappings, so it cannot vouch that a field loaded from _source is empty
+                // A key of a flattened field is resolved as a keyword and passes here; computeNullColumns vets it through its root
                 && fa.isPotentiallyUnmapped() == false
                 && fa.field().isAggregatable()
                 && FIELD_CAPS_EMPTINESS_IS_TRUSTWORTHY.contains(fa.dataType())) {
@@ -636,6 +672,37 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         return fieldNames;
     }
 
+    /**
+     * Follows {@code aliasSources} from {@code attribute} to the attribute it is a copy of. Unlike
+     * {@link AttributeMap#resolve}, a chain that loops back on itself is not an error: it returns {@code null}, so the column is
+     * kept instead of the query failing.
+     */
+    private static Attribute resolveAliasChain(Attribute attribute, AttributeMap<Attribute> aliasSources) {
+        Set<NameId> visited = new HashSet<>();
+        Attribute current = attribute;
+        while (true) {
+            Attribute next = aliasSources.get(current);
+            if (next == null || next.id().equals(current.id())) {
+                return current;
+            }
+            if (visited.add(current.id()) == false) {
+                return null;
+            }
+            current = next;
+        }
+    }
+
+    /** The ids of the fields of the index relations in {@code plan}, the only columns that the probe can vouch for. */
+    static Set<NameId> collectIndexFieldIds(PhysicalPlan plan) {
+        Set<NameId> ids = new HashSet<>();
+        plan.forEachDown(FragmentExec.class, frag -> frag.fragment().forEachDown(EsRelation.class, rel -> {
+            for (Attribute attribute : rel.output()) {
+                ids.add(attribute.id());
+            }
+        }));
+        return ids;
+    }
+
     static Set<String> collectIndexNames(PhysicalPlan plan) {
         Set<String> names = new HashSet<>();
         plan.forEachDown(
@@ -643,6 +710,30 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
             frag -> frag.fragment().forEachDown(EsRelation.class, rel -> names.addAll(rel.concreteQualifiedIndices()))
         );
         return names;
+    }
+
+    /**
+     * A field caps request for the {@code drop_null_columns} probes.
+     *
+     * @param includeEmptyFields {@code false} for the emptiness probe, which reports only fields that have values;
+     *                           {@code true} to read the mapping of fields whether or not they have values
+     * @param mergeResults       {@code false} to get the fields of each index separately, to tell which index maps what
+     */
+    private static FieldCapabilitiesRequest probeRequest(
+        Set<String> indices,
+        Set<String> fields,
+        boolean includeEmptyFields,
+        boolean mergeResults
+    ) {
+        FieldCapabilitiesRequest fieldCapsRequest = new FieldCapabilitiesRequest();
+        fieldCapsRequest.setMergeResults(mergeResults);
+        fieldCapsRequest.indices(indices.toArray(String[]::new));
+        fieldCapsRequest.fields(fields.toArray(String[]::new));
+        fieldCapsRequest.includeEmptyFields(includeEmptyFields);
+        fieldCapsRequest.indicesOptions(IndexResolver.DEFAULT_OPTIONS);
+        fieldCapsRequest.returnLocalAll(false);
+        fieldCapsRequest.filters("-nested");
+        return fieldCapsRequest;
     }
 
     /**
@@ -658,6 +749,10 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
      * listener's failure handler. Reading a field's absence from an incomplete map as "empty" would
      * drop columns that are populated in exactly the index we could not reach, so an incomplete probe
      * drops nothing, matching the total-failure fallback.
+     *
+     * <p>Field caps does not report the keys of a {@code flattened} field, and can omit the field itself even when its
+     * keys have values. So a flagged name that is under another field may be such a key; {@link #keepFlattenedKeys}
+     * vets those names against the mapping of each index.
      *
      * @param response   the emptiness-probe {@link FieldCapabilitiesResponse}
      * @param fieldNames one entry per output column: the underlying index field name, or {@code null}
@@ -684,6 +779,136 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
             }
         }
         return nullColumns;
+    }
+
+    /**
+     * The fields {@link #keepFlattenedKeys} needs the mapping of, for the columns flagged as empty that may be a key of a
+     * flattened field: every path above each such name, and the name itself, to tell the indices that map it from those
+     * that may read it as a key.
+     *
+     * @return the flagged names that are under another field and the paths above them; empty if there is no such name
+     */
+    static Set<String> flattenedKeyLookupFields(boolean[] nullColumns, String[] fieldNames) {
+        Set<String> lookupFields = new HashSet<>();
+        for (int i = 0; i < fieldNames.length; i++) {
+            if (nullColumns[i] && fieldNames[i] != null) {
+                List<String> parents = parentPaths(fieldNames[i]);
+                if (parents.isEmpty() == false) {
+                    lookupFields.addAll(parents);
+                    lookupFields.add(fieldNames[i]);
+                }
+            }
+        }
+        return lookupFields;
+    }
+
+    /**
+     * Keeps the columns flagged as empty that may be keys of a {@code flattened} field.
+     *
+     * <p>The emptiness probe can omit a {@code flattened} field that has values: with {@code index: false} on an index
+     * created without root doc values, the values are stored only in {@code <field>._keyed}, and values over
+     * {@code ignore_above} only in {@code <field>._keyed._ignored}. Field caps never reports the keys either. So a
+     * flagged name under a field that an index maps as {@code flattened} may be a key with values, and is kept.
+     *
+     * <p>An index reads a name as a key only if it does not map the name itself, as an explicit mapping wins over the key.
+     * So the name is kept only if some index maps a flattened parent and not the name. Indices that share a mapping share one
+     * map, so each distinct mapping is checked once, not each index.
+     *
+     * <p>An incomplete {@code mapping} can not rule a flattened parent out, so it falls back to
+     * {@link #keepNamesUnderOtherFields}.
+     *
+     * @param mapping     the unmerged response to a request for {@link #flattenedKeyLookupFields}, with empty fields included
+     * @param nullColumns the flags from {@link #computeNullColumns}
+     * @param fieldNames  one entry per output column, parallel to {@code nullColumns}
+     * @return a copy of {@code nullColumns} without the columns that may be flattened keys
+     */
+    static boolean[] keepFlattenedKeys(FieldCapabilitiesResponse mapping, boolean[] nullColumns, String[] fieldNames) {
+        List<FieldCapabilitiesFailure> failures = mapping.getFailures();
+        if (failures.isEmpty() == false) {
+            logger.warn(
+                "drop_null_columns: flattened-field check did not reach [{}] index(es), first failed {}; keys will be shown",
+                mapping.getFailedIndicesCount(),
+                Arrays.toString(failures.get(0).getIndices()),
+                failures.get(0).getException()
+            );
+            return keepNamesUnderOtherFields(nullColumns, fieldNames);
+        }
+        // Indices with the same mapping share one map, so each distinct mapping is checked once
+        Map<Map<String, IndexFieldCapabilities>, Set<String>> flattenedByMapping = new IdentityHashMap<>();
+        for (FieldCapabilitiesIndexResponse index : mapping.getIndexResponses()) {
+            flattenedByMapping.computeIfAbsent(index.get(), TransportEsqlStreamQueryAction::flattenedNames);
+        }
+        // A mapping with no flattened field holds no keys
+        flattenedByMapping.values().removeIf(Set::isEmpty);
+        boolean[] trimmable = nullColumns.clone();
+        if (flattenedByMapping.isEmpty()) {
+            return trimmable;
+        }
+        for (int i = 0; i < fieldNames.length; i++) {
+            if (trimmable[i] && mayBeKeyInSomeMapping(flattenedByMapping, fieldNames[i], parentPaths(fieldNames[i]))) {
+                trimmable[i] = false;
+            }
+        }
+        return trimmable;
+    }
+
+    /** The names that a mapping maps as {@code flattened}. */
+    private static Set<String> flattenedNames(Map<String, IndexFieldCapabilities> fields) {
+        Set<String> names = new HashSet<>();
+        for (Map.Entry<String, IndexFieldCapabilities> field : fields.entrySet()) {
+            if (FlattenedFieldMapper.CONTENT_TYPE.equals(field.getValue().type())) {
+                names.add(field.getKey());
+            }
+        }
+        return names;
+    }
+
+    /**
+     * The fallback when the flattened-field mapping is unknown for some index: a flagged name under another field
+     * may be a key there, so it is kept; a name with no parent can not be a key, and stays flagged.
+     *
+     * @return a copy of {@code nullColumns} without the columns whose names are under another field
+     */
+    static boolean[] keepNamesUnderOtherFields(boolean[] nullColumns, String[] fieldNames) {
+        boolean[] trimmable = nullColumns.clone();
+        for (int i = 0; i < fieldNames.length; i++) {
+            if (trimmable[i] && parentPaths(fieldNames[i]).isEmpty() == false) {
+                trimmable[i] = false;
+            }
+        }
+        return trimmable;
+    }
+
+    /**
+     * Whether a mapping maps a path in {@code parents} as {@code flattened} and does not map {@code name} itself.
+     *
+     * @param flattenedByMapping each distinct mapping, with the names it maps as {@code flattened}
+     */
+    private static boolean mayBeKeyInSomeMapping(
+        Map<Map<String, IndexFieldCapabilities>, Set<String>> flattenedByMapping,
+        String name,
+        List<String> parents
+    ) {
+        for (Map.Entry<Map<String, IndexFieldCapabilities>, Set<String>> mapping : flattenedByMapping.entrySet()) {
+            if (mapping.getKey().containsKey(name)) {
+                continue;
+            }
+            for (String parent : parents) {
+                if (mapping.getValue().contains(parent)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Every path above {@code name}, the shortest first: {@code a.b.c} is under {@code a} and {@code a.b}. */
+    static List<String> parentPaths(String name) {
+        List<String> parents = new ArrayList<>();
+        for (int dot = name.indexOf('.'); dot > 0; dot = name.indexOf('.', dot + 1)) {
+            parents.add(name.substring(0, dot));
+        }
+        return parents;
     }
 
     static void markPartialFromCompletionInfo(Result result) {

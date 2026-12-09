@@ -15,7 +15,7 @@
 * [`KEEP`](/reference/query-languages/esql/commands/keep.md)
 * [`LIMIT`](/reference/query-languages/esql/commands/limit.md)
 * [`LOOKUP JOIN`](/reference/query-languages/esql/commands/lookup-join.md) {applies_to}`stack: preview 9.0` {applies_to}`stack: ga 9.1`
-* [`METRICS_INFO`](/reference/query-languages/esql/commands/metrics-info.md) {applies_to}`stack: ga 9.4` {applies_to}`serverless: preview`
+* [`METRICS_INFO`](/reference/query-languages/esql/commands/metrics-info.md) {applies_to}`stack: ga 9.4`
 * [`INLINE STATS`](/reference/query-languages/esql/commands/inlinestats-by.md) {applies_to}`stack: preview 9.2` {applies_to}`stack: ga 9.3`
 * [`IP_LOCATION`](/reference/query-languages/esql/commands/ip-location.md) {applies_to}`stack: preview 9.5` {applies_to}`serverless: preview`
 * [`MMR`](/reference/query-languages/esql/commands/mmr.md) {applies_to}`stack: preview 9.4` {applies_to}`serverless: preview`
@@ -26,7 +26,7 @@
 * [`SAMPLE`](/reference/query-languages/esql/commands/sample.md) {applies_to}`stack: preview 9.1-9.4` {applies_to}`stack: ga 9.5`
 * [`SORT`](/reference/query-languages/esql/commands/sort.md)
 * [`STATS`](/reference/query-languages/esql/commands/stats-by.md)
-* [`TS_INFO`](/reference/query-languages/esql/commands/ts-info.md) {applies_to}`stack: ga 9.4` {applies_to}`serverless: preview`
+* [`TS_INFO`](/reference/query-languages/esql/commands/ts-info.md) {applies_to}`stack: ga 9.4`
 * [`TS_COLLAPSE`](/reference/query-languages/esql/commands/ts_collapse.md) {applies_to}`stack: preview 9.5` {applies_to}`serverless: preview`
 * [`USER_AGENT`](/reference/query-languages/esql/commands/user-agent.md) {applies_to}`stack: preview 9.4` {applies_to}`serverless: preview`
 * [`URI_PARTS`](/reference/query-languages/esql/commands/uri-parts.md) {applies_to}`stack: preview 9.4` {applies_to}`serverless: preview`

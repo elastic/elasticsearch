@@ -16,7 +16,7 @@
 * [`DELTA`](../../functions-operators/time-series-aggregation-functions/delta.md) {applies_to}`stack: preview 9.2` {applies_to}`stack: ga 9.4`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/delta.md
   :::
-* [`DERIV`](../../functions-operators/time-series-aggregation-functions/deriv.md) {applies_to}`stack: preview 9.3`
+* [`DERIV`](../../functions-operators/time-series-aggregation-functions/deriv.md) {applies_to}`stack: preview 9.3` {applies_to}`stack: ga 9.4`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/deriv.md
   :::
 * [`FIRST_OVER_TIME`](../../functions-operators/time-series-aggregation-functions/first_over_time.md) {applies_to}`stack: preview 9.2` {applies_to}`stack: ga 9.4`
@@ -40,7 +40,7 @@
 * [`MIN_OVER_TIME`](../../functions-operators/time-series-aggregation-functions/min_over_time.md) {applies_to}`stack: preview 9.2` {applies_to}`stack: ga 9.4`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/min_over_time.md
   :::
-* [`PERCENTILE_OVER_TIME`](../../functions-operators/time-series-aggregation-functions/percentile_over_time.md) {applies_to}`stack: preview 9.3`
+* [`PERCENTILE_OVER_TIME`](../../functions-operators/time-series-aggregation-functions/percentile_over_time.md) {applies_to}`stack: preview 9.3` {applies_to}`stack: ga 9.4`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/percentile_over_time.md
   :::
 * [`PRESENT_OVER_TIME`](../../functions-operators/time-series-aggregation-functions/present_over_time.md) {applies_to}`stack: preview 9.2` {applies_to}`stack: ga 9.4`
@@ -49,12 +49,12 @@
 * [`RATE`](../../functions-operators/time-series-aggregation-functions/rate.md) {applies_to}`stack: preview 9.2` {applies_to}`stack: ga 9.4`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/rate.md
   :::
-* [`STDDEV_OVER_TIME`](../../functions-operators/time-series-aggregation-functions/stddev_over_time.md) {applies_to}`stack: preview 9.3`
+* [`STDDEV_OVER_TIME`](../../functions-operators/time-series-aggregation-functions/stddev_over_time.md) {applies_to}`stack: preview 9.3` {applies_to}`stack: ga 9.4`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/stddev_over_time.md
   :::
 * [`SUM_OVER_TIME`](../../functions-operators/time-series-aggregation-functions/sum_over_time.md) {applies_to}`stack: preview 9.2` {applies_to}`stack: ga 9.4`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/sum_over_time.md
   :::
-* [`VARIANCE_OVER_TIME`](../../functions-operators/time-series-aggregation-functions/variance_over_time.md) {applies_to}`stack: preview 9.3`
+* [`VARIANCE_OVER_TIME`](../../functions-operators/time-series-aggregation-functions/variance_over_time.md) {applies_to}`stack: preview 9.3` {applies_to}`stack: ga 9.4`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/variance_over_time.md
   :::

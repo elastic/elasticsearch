@@ -309,11 +309,9 @@ List entries in [`_snippets/lists/`](https://github.com/elastic/elasticsearch/tr
 > [!IMPORTANT]
 > `stack` tags are cumulative — never remove a `stack: preview` tag when adding a `stack: ga` tag. The `serverless: preview` tag is different: drop it when the feature becomes GA.
 
-A few formatting rules:
-- Use `9.x` format, not `9.x.0` — strip the patch version
-- Omit `serverless: ga` — GA is the default on serverless
-- Drop `serverless: preview` only when the feature is GA, then add `stack: ga X.Y`
-- No tag needed for anything that was GA before 9.0
+Tag list entries as described in the [`applies_to` tagging skill](https://github.com/elastic/elastic-docs-skills/blob/main/skills/authoring/docs-applies-to-tagging/SKILL.md), which is the source of truth. A list entry inherits the `applies_to` of the page that includes the list, so tag only what differs from that page. For example, an entry that has been GA in Stack since 9.0 and is GA on Serverless needs no tag when the page says `stack: ga` and `serverless: ga`.
+
+Use `9.x` format, not `9.x.0`.
 
 #### Promote a feature to GA
 

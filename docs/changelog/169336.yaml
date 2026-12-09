@@ -17,8 +17,9 @@ breaking:
   impact: >-
     Under `first_file_wins`, a later file with more columns or fields than
     `esql.external.schema_max_fields` allows, behind a narrower first file, is now read rather
-    than refused when it is a compressed NDJSON file, or a CSV or TSV file that has a header
-    row, is compressed with gzip or zstd, or has `multi_value_syntax` set to `brackets`. In the
+    than refused when it is an NDJSON file compressed with gzip or zstd and parsed in parallel, a
+    CSV or TSV file that has a header row, or a headerless CSV or TSV file parsed in parallel that
+    is compressed with gzip or zstd or has `multi_value_syntax` set to `brackets`. In the
     other direction, a dataset that declares its columns is now refused over a file wider than
     `esql.external.schema_max_fields` can be set to (100,000), where the file was previously
     read: a CSV or TSV file whose header has more than 100,000 columns, a headerless CSV or TSV

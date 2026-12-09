@@ -20,12 +20,3 @@ dependencies {
   testImplementation(testArtifact(project(xpackModule('core'))))
   testImplementation(testArtifact(project(':server')))
 }
-
-if (buildParams.snapshotBuild == false) {
-  // ASH is only available in snapshot builds.
-  tasks.named("yamlRestTest").configure {
-    systemProperty 'tests.rest.blacklist', [
-      'search.vectors/48_knn_search_ash_disk_slice/*'
-    ].join(',')
-  }
-}

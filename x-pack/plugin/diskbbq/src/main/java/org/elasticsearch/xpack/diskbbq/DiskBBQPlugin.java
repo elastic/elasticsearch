@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.diskbbq;
 
 import org.apache.lucene.codecs.KnnVectorsFormat;
+import org.elasticsearch.Build;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexSettings;
@@ -22,6 +23,8 @@ import org.elasticsearch.index.codec.vectors.diskbbq.es94.ES940DiskBBQVectorsFor
 import org.elasticsearch.index.codec.vectors.diskbbq.es95.ES950DiskBBQVectorsFormat;
 import org.elasticsearch.index.codec.vectors.diskbbq.es97.ES970DiskASHVectorsFormat;
 import org.elasticsearch.index.codec.vectors.diskbbq.es97.ES970DiskBBQVectorsFormat;
+import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskASHVectorsFormat;
+import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskBBQVectorsFormat;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.index.mapper.vectors.VectorsFormatProvider;
 import org.elasticsearch.license.License;
@@ -84,7 +87,47 @@ public class DiskBBQPlugin extends Plugin implements InternalVectorFormatProvide
                     int flatIndexThreshold = diskbbq.getFlatIndexThreshold();
                     final String sliceField = indexSettings.isSliceEnabled() ? SliceIndexing.SLICE_KEY_FIELD_NAME : null;
                     IndexVersion indexVersionCreated = indexSettings.getIndexVersionCreated();
-                    if (indexVersionCreated.onOrAfter(IndexVersions.DISKBBQ_ES970_FORMAT)) {
+                    boolean experimentalFeaturesEnabled = IndexSettings.DENSE_VECTOR_EXPERIMENTAL_FEATURES_SETTING.get(
+                        indexSettings.getSettings()
+                    );
+                    if (Build.current().isSnapshot() && experimentalFeaturesEnabled) {
+                        if (diskbbq.usesAshFormat()) {
+                            return new ESNextDiskASHVectorsFormat(
+                                diskbbq.ashConfigResolver(),
+                                clusterSize,
+                                ESNextDiskASHVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
+                                elementType,
+                                onDiskRescore,
+                                mergingExecutorService,
+                                maxMergingWorkers,
+                                quantizerExecutorService,
+                                flatIndexThreshold,
+                                sliceField,
+                                IvfFlushConfigSource.empty(),
+                                IvfMergeConfigResolver.useCodecDefault(),
+                                onDiskMerge
+                            );
+                        }
+                        IvfMergeConfigResolver nextMergeConfigResolver = diskbbq.autoCalibrate()
+                            ? IvfAutoCalibration.mergeConfigResolver(clusterSize, diskbbq.autoCalibrationProfile())
+                            : IvfMergeConfigResolver.useCodecDefault();
+                        return new ESNextDiskBBQVectorsFormat(
+                            QuantEncoding.fromBits((byte) diskbbq.resolve(null).bits()),
+                            clusterSize,
+                            ESNextDiskBBQVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
+                            elementType,
+                            onDiskRescore,
+                            mergingExecutorService,
+                            maxMergingWorkers,
+                            doPrecondition,
+                            ESNextDiskBBQVectorsFormat.DEFAULT_PRECONDITIONING_BLOCK_DIMENSION,
+                            flatIndexThreshold,
+                            sliceField,
+                            IvfFlushConfigSource.empty(),
+                            nextMergeConfigResolver,
+                            onDiskMerge
+                        );
+                    } else if (indexVersionCreated.onOrAfter(IndexVersions.DISKBBQ_ES970_FORMAT)) {
                         if (diskbbq.usesAshFormat()) {
                             return new ES970DiskASHVectorsFormat(
                                 diskbbq.ashConfigResolver(),

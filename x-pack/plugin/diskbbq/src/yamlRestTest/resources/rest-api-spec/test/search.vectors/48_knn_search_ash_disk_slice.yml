@@ -13,6 +13,8 @@ setup:
               number_of_shards: 1
               number_of_replicas: 1
               slice.enabled: true
+              # ASH also needs the experimental features, which are only on by default in snapshot builds
+              dense_vector.experimental_features: true
           mappings:
             properties:
               vector:

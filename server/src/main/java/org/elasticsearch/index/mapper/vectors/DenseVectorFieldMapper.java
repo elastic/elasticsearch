@@ -42,7 +42,6 @@ import org.apache.lucene.search.knn.KnnSearchStrategy;
 import org.apache.lucene.util.BitUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
-import org.elasticsearch.Build;
 import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.common.ParsingException;
@@ -50,6 +49,7 @@ import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.ByteUtils;
+import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.common.xcontent.support.XContentMapValues;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.EscfColumn;
@@ -73,6 +73,8 @@ import org.elasticsearch.index.codec.vectors.diskbbq.es94.ES940DiskBBQVectorsFor
 import org.elasticsearch.index.codec.vectors.diskbbq.es95.ES950DiskBBQVectorsFormat;
 import org.elasticsearch.index.codec.vectors.diskbbq.es97.ES970DiskASHVectorsFormat;
 import org.elasticsearch.index.codec.vectors.diskbbq.es97.ES970DiskBBQVectorsFormat;
+import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskASHVectorsFormat;
+import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskBBQVectorsFormat;
 import org.elasticsearch.index.codec.vectors.es93.ES93BinaryQuantizedVectorsFormat;
 import org.elasticsearch.index.codec.vectors.es93.ES93FlatVectorFormat;
 import org.elasticsearch.index.codec.vectors.es93.ES93HnswBinaryQuantizedVectorsFormat;
@@ -2243,8 +2245,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 boolean onDiskRescore = XContentMapValues.nodeBooleanValue(onDiskRescoreNode, false);
 
                 BBQIVFIndexOptions.QuantizationType quantizationType;
-                if (Build.current().isSnapshot()) {
-                    // TODO: update this to the index version that supports ASH quantization, once it is released
+                if (BBQIVFIndexOptions.ASH_QUANTIZATION_FEATURE_FLAG.isEnabled()) {
                     // Parse quantization_type before bits so we can set the correct default
                     String quantizationTypeString = XContentMapValues.nodeStringValue(indexOptionsMap.remove("quantization_type"), "osq");
                     quantizationType = BBQIVFIndexOptions.QuantizationType.fromString(quantizationTypeString);
@@ -2252,7 +2253,6 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     quantizationType = BBQIVFIndexOptions.QuantizationType.OSQ;
                 }
                 if (quantizationType == BBQIVFIndexOptions.QuantizationType.ASH
-                    // TODO: eventually update this to the index version that supports ASH quantization, once it is released
                     && indexVersion.onOrAfter(IndexVersions.DISKBBQ_ES970_FORMAT) == false) {
                     throw new IllegalArgumentException(
                         "quantization_type 'ash' is not supported on indices created before version "
@@ -3095,6 +3095,15 @@ public class DenseVectorFieldMapper extends FieldMapper {
     }
 
     public static class BBQIVFIndexOptions extends QuantizedIndexOptions {
+
+        /**
+         * Gates {@code quantization_type: ash}, which also needs {@code index.dense_vector.experimental_features}.
+         * The flag is on in snapshot builds and can be turned on in release builds with
+         * {@code -Des.ash_quantization_feature_flag_enabled=true}.
+         * TODO: consider dropping this feature flag before 9.7.0 is released, making ASH available to all 970 indices.
+         */
+        public static final FeatureFlag ASH_QUANTIZATION_FEATURE_FLAG = new FeatureFlag("ash_quantization");
+
         final int clusterSize;
         final int flatIndexThreshold;
         final double defaultVisitPercentage;
@@ -3183,7 +3192,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
             ExecutorService quantizerExecutorService,
             @Nullable String sliceField
         ) {
-            assert elementType == ElementType.FLOAT || elementType == ElementType.BFLOAT16;
+            assert elementType == ElementType.FLOAT || elementType == ElementType.BFLOAT16 || elementType == ElementType.BYTE;
             if (indexVersionCreated.onOrAfter(IndexVersions.DISK_BBQ_LICENSE_ENFORCEMENT)) {
                 // if we got here, this means we didn't get the plugin installed, so we should throw an exception
                 throw new ElasticsearchSecurityException(
@@ -3192,10 +3201,47 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     VectorIndexType.BBQ_DISK.name
                 );
             }
-            if (indexVersionCreated.onOrAfter(IndexVersions.DISKBBQ_ES970_FORMAT)) {
-                if (quantizationType == QuantizationType.ASH && !Build.current().isSnapshot()) {
-                    throw new IllegalArgumentException("quantization_type 'ash' is only available in snapshot builds");
+            if (indexVersionCreated.onOrAfter(IndexVersions.DISKBBQ_ES970_FORMAT) && experimentalFeaturesEnabled) {
+                if (quantizationType == QuantizationType.ASH && ASH_QUANTIZATION_FEATURE_FLAG.isEnabled() == false) {
+                    throw new IllegalArgumentException("quantization_type 'ash' is not enabled");
                 }
+                if (usesAshFormat()) {
+                    return new ESNextDiskASHVectorsFormat(
+                        ashConfigResolver(),
+                        clusterSize,
+                        ESNextDiskASHVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
+                        elementType,
+                        onDiskRescore,
+                        mergingExecutorService,
+                        numMergeWorkers,
+                        quantizerExecutorService,
+                        flatIndexThreshold,
+                        sliceField,
+                        IvfFlushConfigSource.empty(),
+                        IvfMergeConfigResolver.useCodecDefault(),
+                        onDiskMerge
+                    );
+                }
+                IvfMergeConfigResolver nextMergeConfigResolver = autoCalibrate()
+                    ? IvfAutoCalibration.mergeConfigResolver(clusterSize, autoCalibrationProfile())
+                    : IvfMergeConfigResolver.useCodecDefault();
+                return new ESNextDiskBBQVectorsFormat(
+                    QuantEncoding.fromBits((byte) resolve(null).bits()),
+                    clusterSize,
+                    ESNextDiskBBQVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
+                    elementType,
+                    onDiskRescore,
+                    mergingExecutorService,
+                    numMergeWorkers,
+                    doPrecondition,
+                    ESNextDiskBBQVectorsFormat.DEFAULT_PRECONDITIONING_BLOCK_DIMENSION,
+                    flatIndexThreshold,
+                    sliceField,
+                    IvfFlushConfigSource.empty(),
+                    nextMergeConfigResolver,
+                    onDiskMerge
+                );
+            } else if (indexVersionCreated.onOrAfter(IndexVersions.DISKBBQ_ES970_FORMAT)) {
                 if (usesAshFormat()) {
                     return new ES970DiskASHVectorsFormat(
                         ashConfigResolver(),
@@ -3376,13 +3422,13 @@ public class DenseVectorFieldMapper extends FieldMapper {
 
         /**
          * Returns whether the field is written with the ASH format. An ASH mapping falls back to an OSQ format when
-         * ASH is not available to the index: outside snapshot builds or without experimental features. Both the server
+         * ASH is not available to the index: without the ASH feature flag or without experimental features. Both the server
          * and the {@code DiskBBQPlugin} format selection go through this, so that the bits used at write time and at
          * query time agree.
          */
         public boolean usesAshFormat() {
             return quantizationType == QuantizationType.ASH
-                && Build.current().isSnapshot()
+                && ASH_QUANTIZATION_FEATURE_FLAG.isEnabled()
                 && experimentalFeaturesEnabled
                 && indexVersionCreated.onOrAfter(IndexVersions.DISKBBQ_ES970_FORMAT);
         }

@@ -58,8 +58,8 @@ import java.util.function.BooleanSupplier;
  *
  * <p>When every worker there is has just joined, which is only possible on a coordinator that is not itself a worker, the
  * query waits here for one of them ({@link #awaitEligibleWorker}), bounded by {@code esql.external.worker_ready_timeout}.
- * A node that is behind a later state, a dataset change, say, is not held back; the worker-side wait in
- * {@code DataNodeComputeHandler} covers that.
+ * A node that is behind a later state, a dataset change, say, is not held back and needs no wait: it executes the read
+ * the coordinator bound and carried in the plan.
  */
 public final class ExternalWorkerReadiness implements ClusterStateApplier, ClusterStateListener {
 

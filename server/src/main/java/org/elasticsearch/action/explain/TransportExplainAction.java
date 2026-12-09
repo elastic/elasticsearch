@@ -115,6 +115,9 @@ public class TransportExplainAction extends TransportSingleShardAction<ExplainRe
             null,
             false
         );
+        // _explain dispatches the rewritten query to the single shard that holds the document, so its lookups reserve one copy of their
+        // values for that shard, not one per shard of the index.
+        rewriteContext.setSingleShardRequest(true);
         ActionListener<QueryBuilder> rewriteListener = rewriteContext.holdLookupsUntilCompleted(listener)
             .delegateFailureAndWrap((l, rewrittenQuery) -> {
                 request.query(rewrittenQuery);

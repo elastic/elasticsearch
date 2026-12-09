@@ -157,6 +157,17 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
     }
 
     /**
+     * The _explain endpoint sends the query to the single shard that holds the document, so a lookup in an explain reserves one copy of
+     * its values however many shards the index has, unlike a search that fans out to all of them.
+     */
+    public void testExplainChargesForOneShardRegardlessOfIndexShardCount() throws Exception {
+        startCluster();
+        long twoShards = explainChargedForOneLookupOn(2);
+        assertThat(twoShards, greaterThan(0L));
+        assertThat(explainChargedForOneLookupOn(3), equalTo(twoShards));
+    }
+
+    /**
      * Explain, validate query and search shards also send the rewritten query on to the shards, so they keep the values of its lookups
      * charged in the same way, until they respond.
      */
@@ -424,6 +435,31 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
         prepareIndex(index).setId("1").setSource("id", "id-0").get();
         refresh(index);
         return chargedWhileTheQueryWaits(index, lookups(1)) - chargedWhileTheQueryWaits(index, QueryBuilders.termQuery("id", "id-0"));
+    }
+
+    /**
+     * Creates a target index of {@code shards} shards and returns what one lookup in an {@code _explain} against it charges the
+     * coordinating node, beyond what the same explain without a lookup charges.
+     */
+    private long explainChargedForOneLookupOn(int shards) throws Exception {
+        String index = "explain_target_" + shards + "_shards";
+        assertAcked(
+            prepareCreate(index).setSettings(
+                Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, shards).put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+            ).setMapping("id", "type=keyword")
+        );
+        prepareIndex(index).setId("1").setSource("id", "id-0").get();
+        refresh(index);
+        String shardAction = TransportExplainAction.TYPE.name() + "[s]";
+        long withoutLookup = chargedWhileTheShardRequestWaits(
+            shardAction,
+            () -> client(coordinatingNode).prepareExplain(index, "1").setQuery(QueryBuilders.termQuery("id", "id-0")).execute()
+        );
+        long withLookup = chargedWhileTheShardRequestWaits(
+            shardAction,
+            () -> client(coordinatingNode).prepareExplain(index, "1").setQuery(lookups(1)).execute()
+        );
+        return withLookup - withoutLookup;
     }
 
     /**

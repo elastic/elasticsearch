@@ -449,8 +449,9 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
     /**
      * Resolves how many copies of the lookup values the coordinating node sends while it fans the rewritten query out: one to each shard
      * of the resolved local indices, and one to each remote cluster. It keeps one further copy of its own, which the reservation already
-     * holds. Returns {@code 0} when there are no resolved indices, such as when a stored query is rewritten at index time, where the query
-     * is not fanned out from here.
+     * holds. A single-shard request, such as the {@code _explain} endpoint, sends the query to one shard and so counts one. Returns
+     * {@code 0} when there are no resolved indices, such as when a stored query is rewritten at index time, where the query is not fanned
+     * out from here.
      * <p>
      * The shard count is an upper bound on the copies that are on the heap at once: with the batched query phase the coordinating node
      * sends one request per data node rather than per shard, so this never undercounts them.
@@ -459,6 +460,9 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
         ResolvedIndices resolvedIndices = context.getResolvedIndices();
         if (resolvedIndices == null) {
             return 0;
+        }
+        if (context.isSingleShardRequest()) {
+            return 1;
         }
         int fanOut = resolvedIndices.getRemoteClusterIndices().size();
         for (IndexMetadata indexMetadata : resolvedIndices.getConcreteLocalIndicesMetadata().values()) {

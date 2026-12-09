@@ -1,0 +1,35 @@
+---
+version: ${xpack.oteldata.template.version}
+index_patterns:
+  - "traces-browser.otel-*"
+  - "traces-android.otel-*"
+  - "traces-ios.otel-*"
+  - "traces-react_native.otel-*"
+priority: 130
+data_stream: {}
+allow_auto_create: true
+_meta:
+  description: OpenTelemetry client traces sorted by service and session
+  managed: true
+composed_of:
+  - traces@mappings
+  - traces@settings
+  - otel@mappings
+  - otel@settings
+  - traces-otel@mappings
+  - semconv-resource-to-ecs@mappings
+  - otel-client-session@settings
+  - traces@custom
+  - traces-otel@custom
+  - otel-client@custom
+  - ecs@mappings
+ignore_missing_component_templates:
+  - traces@custom
+  - traces-otel@custom
+  - otel-client@custom
+template:
+  mappings:
+    properties:
+      data_stream.type:
+        type: constant_keyword
+        value: traces

@@ -2777,10 +2777,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                 } else {
                     final RepositoryData loaded = getRepositoryData(genToLoad);
                     if (cached == null || cached.getGenId() < genToLoad) {
-                        // We can cache in the most recent version here without regard to the actual repository metadata version since
-                        // we're only caching the information that we just wrote and thus won't accidentally cache any information that
-                        // isn't safe
-                        cacheRepositoryData(loaded, IndexVersion.current());
+                        cacheRepositoryData(loaded);
                     }
                     if (loaded.getUuid().equals(metadata.uuid())) {
                         listener.onResponse(loaded);
@@ -2840,31 +2837,18 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
      * Cache repository data if repository data caching is enabled.
      *
      * @param repositoryData repository data to cache
-     * @param version        repository metadata version used when writing the data to the repository
      */
-    private void cacheRepositoryData(RepositoryData repositoryData, IndexVersion version) {
+    private void cacheRepositoryData(RepositoryData repositoryData) {
         if (cacheRepositoryData == false) {
             return;
         }
-        final RepositoryData toCache;
-        if (SnapshotsServiceUtils.useShardGenerations(version)) {
-            toCache = repositoryData;
-        } else {
-            // don't cache shard generations here as they may be unreliable
-            toCache = repositoryData.withoutShardGenerations();
-            assert repositoryData.indexMetaDataGenerations().equals(IndexMetaDataGenerations.EMPTY)
-                : "repository data should not contain index generations at version ["
-                    + version.toReleaseVersion()
-                    + "] but saw ["
-                    + repositoryData.indexMetaDataGenerations()
-                    + "]";
-        }
-        assert toCache.getGenId() >= 0 : "No need to cache abstract generations but attempted to cache [" + toCache.getGenId() + "]";
+        assert repositoryData.getGenId() >= 0
+            : "No need to cache abstract generations but attempted to cache [" + repositoryData.getGenId() + "]";
         latestKnownRepositoryData.updateAndGet(known -> {
-            if (known.getGenId() > toCache.getGenId()) {
+            if (known.getGenId() > repositoryData.getGenId()) {
                 return known;
             }
-            return toCache;
+            return repositoryData;
         });
     }
 
@@ -3266,8 +3250,12 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                 @Override
                 public void clusterStateProcessed(ClusterState oldState, ClusterState newState) {
                     logger.trace("[{}] successfully set safe repository generation to [{}]", metadata.name(), newGen);
-                    cacheRepositoryData(newRepositoryData, version);
-                    delegate.onResponse(newRepositoryData);
+                    // Legacy root blobs omit shard generations, so expose the same generations a reader would see.
+                    final RepositoryData writtenRepositoryData = SnapshotsServiceUtils.useShardGenerations(version)
+                        ? newRepositoryData
+                        : newRepositoryData.withoutShardGenerations();
+                    cacheRepositoryData(writtenRepositoryData);
+                    delegate.onResponse(writtenRepositoryData);
                 }
 
                 @Override
@@ -3284,6 +3272,13 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
     }
 
     private RepositoryData updateRepositoryData(RepositoryData repositoryData, IndexVersion repositoryMetaversion, long newGen) {
+        assert SnapshotsServiceUtils.useShardGenerations(repositoryMetaversion)
+            || repositoryData.indexMetaDataGenerations().equals(IndexMetaDataGenerations.EMPTY)
+            : "repository data should not contain index generations at version ["
+                + repositoryMetaversion.toReleaseVersion()
+                + "] but saw ["
+                + repositoryData.indexMetaDataGenerations()
+                + "]";
         if (SnapshotsServiceUtils.includesUUIDs(repositoryMetaversion)) {
             final String clusterUUID = clusterService.state().metadata().clusterUUID();
             if (repositoryData.getClusterUUID().equals(clusterUUID) == false) {

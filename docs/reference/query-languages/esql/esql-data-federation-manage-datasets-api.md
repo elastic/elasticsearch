@@ -83,7 +83,7 @@ Datasets registered before this validation was introduced continue to work witho
 
 ### Verify the inferred schema
 
-After creating a dataset, verify the inferred schema by [checking its field mappings](esql-data-federation-quickstart.md#check-field-mappings).
+After creating a dataset, verify the inferred schema with `FROM <dataset> | DESCRIBE`, as shown in [check field mappings](esql-data-federation-quickstart.md#check-field-mappings).
 
 ## Get a dataset
 

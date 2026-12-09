@@ -236,7 +236,9 @@ The new dataset appears on the **Datasets** tab, showing its data source and res
 ::::::
 
 ::::::{step} Check field mappings
-Before writing queries, check the column names and types {{es}} inferred from the Parquet files. Run [`DESCRIBE`](commands/describe.md) on the dataset, and keep the `name` and `type` columns: {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga`
+Before writing queries, check the column names and types {{es}} inferred from the Parquet files.
+
+{applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` Run [`DESCRIBE`](commands/describe.md) on the dataset, and keep the `name` and `type` columns:
 
 ::::{tab-set}
 :group: surface
@@ -274,7 +276,7 @@ FROM speedtest_fixed
 
 ::::
 
-{applies_to}`stack: preview =9.6, experimental =9.5` In earlier versions, query the dataset with `FROM speedtest_fixed | LIMIT 1`. The `columns` array in the response lists each column's name and type.
+{applies_to}`stack: preview =9.6, experimental =9.5` Query the dataset with `FROM speedtest_fixed | LIMIT 1`. The `columns` array in the response lists each column's name and type.
 
 The dataset has the following columns:
 

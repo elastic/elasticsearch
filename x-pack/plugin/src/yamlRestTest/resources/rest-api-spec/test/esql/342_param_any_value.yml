@@ -1,0 +1,146 @@
+setup:
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ param_any_value, query_settings_request_body ]
+      reason: "requires the param_any_value setting and the settings request body block"
+
+  - do:
+      indices.create:
+        index: any_params
+        body:
+          mappings:
+            properties:
+              id:
+                type: long
+              lang:
+                type: long
+              tag:
+                type: keyword
+
+  - do:
+      bulk:
+        index: any_params
+        refresh: true
+        body:
+          - { "index": { } }
+          - { "id": 1, "lang": 1, "tag": "a" }
+          - { "index": { } }
+          - { "id": 2, "lang": 2, "tag": "b" }
+          - { "index": { } }
+          - { "id": 3, "lang": 2, "tag": "c" }
+
+---
+"an Any parameter in a WHERE condition matches everything":
+  - do:
+      esql.query:
+        body:
+          query: 'FROM any_params | WHERE id == ?id | STATS c = COUNT(*) | LIMIT 10'
+          params: [ { "id": "__ANY__" } ]
+
+  - match: { values: [ [ 3 ] ] }
+
+---
+"an Any parameter is dropped from the other conditions of a WHERE":
+  - do:
+      esql.query:
+        body:
+          query: 'FROM any_params | WHERE id == ?id AND lang == ?lang | STATS c = COUNT(*) | LIMIT 10'
+          params: [ { "id": "__ANY__" }, { "lang": 2 } ]
+
+  - match: { values: [ [ 2 ] ] }
+
+---
+"a normal value is compared as usual":
+  - do:
+      esql.query:
+        body:
+          query: 'FROM any_params | WHERE id == ?id | STATS c = COUNT(*) | LIMIT 10'
+          params: [ { "id": 2 } ]
+
+  - match: { values: [ [ 1 ] ] }
+
+---
+"an Any grouping key is dropped":
+  - do:
+      esql.query:
+        body:
+          query: 'FROM any_params | STATS c = COUNT(*) BY ??g | LIMIT 10'
+          params: [ { "g": "__ANY__" } ]
+
+  - match: { columns: [ { "name": "c", "type": "long" } ] }
+  - match: { values: [ [ 3 ] ] }
+
+---
+"param_any_value in the request body changes the reserved value":
+  - do:
+      esql.query:
+        body:
+          settings:
+            param_any_value: "*"
+          query: 'FROM any_params | WHERE id == ?id | STATS c = COUNT(*) | LIMIT 10'
+          params: [ { "id": "*" } ]
+
+  - match: { values: [ [ 3 ] ] }
+
+  # the default is no longer reserved
+  - do:
+      esql.query:
+        body:
+          settings:
+            param_any_value: "*"
+          query: 'FROM any_params | WHERE tag == ?tag | STATS c = COUNT(*) | LIMIT 10'
+          params: [ { "tag": "__ANY__" } ]
+
+  - match: { values: [ [ 0 ] ] }
+
+---
+"param_any_value with SET changes the reserved value":
+  - do:
+      esql.query:
+        body:
+          query: 'SET param_any_value="*"; FROM any_params | WHERE id == ?id | STATS c = COUNT(*) | LIMIT 10'
+          params: [ { "id": "*" } ]
+
+  - match: { values: [ [ 3 ] ] }
+
+---
+"an Any parameter in an EVAL is an error":
+  - do:
+      catch: /Query parameter \[\?id\] has the value \[__ANY__\], which stands for "Any" and can't be used/
+      esql.query:
+        body:
+          query: 'FROM any_params | EVAL x = id == ?id | LIMIT 10'
+          params: [ { "id": "__ANY__" } ]
+
+---
+"a negated Any parameter is an error":
+  - do:
+      catch: /Query parameter \[\?id\] has the value \[__ANY__\], which stands for "Any" and can't be used/
+      esql.query:
+        body:
+          query: 'FROM any_params | WHERE id != ?id | LIMIT 10'
+          params: [ { "id": "__ANY__" } ]
+
+---
+"an empty param_any_value is rejected":
+  - do:
+      catch: '/Error validating setting \[param_any_value\]: must not be empty/'
+      esql.query:
+        body:
+          settings:
+            param_any_value: ""
+          query: 'FROM any_params | LIMIT 10'
+
+---
+"a parameter used as the value of a SET is not Any":
+  - do:
+      esql.query:
+        body:
+          query: 'SET param_any_value=?v; FROM any_params | WHERE id == ?id | STATS c = COUNT(*) | LIMIT 10'
+          params: [ { "v": "__ANY__" }, { "id": 2 } ]
+
+  - match: { values: [ [ 1 ] ] }

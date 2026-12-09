@@ -41,10 +41,10 @@ package org.elasticsearch.simdvec;
  *
  * <h3>Group 0</h3>
  * <ul>
- *     <li>{@code 0000 -> float0*-0.5 + float1*-0.5 + ...}</li>
- *     <li>{@code 0001 -> float0*+0.5 + float1*-0.5 + ...}</li>
- *     <li>{@code 0010 -> float0*-0.5 + float1*+0.5 + ...}</li>
- *     <li>{@code 0011 -> float0*+0.5 + float1*+0.5 + ...}</li>
+ *     <li>{@code 0000 -> float0*-0.5 + float1*-0.5 + float2*-0.5 + float3*-0.5}</li>
+ *     <li>{@code 0001 -> float0*+0.5 + float1*-0.5 + float2*-0.5 + float3*-0.5}</li>
+ *     <li>{@code 0010 -> float0*-0.5 + float1*+0.5 + float2*-0.5 + float3*-0.5}</li>
+ *     <li>{@code 0011 -> float0*+0.5 + float1*+0.5 + float2*-0.5 + float3*-0.5}</li>
  *     <li>...</li>
  *     <li>{@code 1101 -> float0*+0.5 + float1*-0.5 + float2*+0.5 + float3*+0.5}</li>
  *     <li>...</li>
@@ -66,7 +66,7 @@ package org.elasticsearch.simdvec;
  * <ol>
  *     <li>Each group has a <em>bias</em> added to make every value positive, based on the lowest value in that group's table.</li>
  *     <li>
- *         The values are scaled to int7 values using the <em>maximum single group span across all groups</em>.
+ *         The values are scaled to uint7 values using the <em>maximum single group span across all groups</em>.
  *         This is the <em>tableScale</em>.
  *     </li>
  * </ol>
@@ -119,12 +119,13 @@ public final class AshFastScan {
     }
 
     private static int computePairs(int nDims, int bitsPerDim) {
+        // round up to a whole number of bytes (extra bits will be left as zero)
         int groups = (nDims * bitsPerDim + GROUP_BITS - 1) / GROUP_BITS;
         return (groups + 1) / 2;
     }
 
     /**
-     * Packs the levels of a block of vectors into their codes in {@code out}, interleaved as in the class documentation.
+     * Packs the levels of a block of vectors into their codes in {@code out}.
      * <p>
      * As in the BBQ packing of {@link ESVectorUtil#pack1BitValues} and {@link ESVectorUtil#pack2BitValues}, several levels
      * share a byte. Here a byte is a pair of one vector, and the codes of the block's vectors are interleaved pair by pair,
@@ -165,7 +166,7 @@ public final class AshFastScan {
         // dimensions past nDims (padding of the last group) are left at 0
         for (int s = 0; s < dimsPerGroup && firstDim + s < nDims; s++) {
             int level = levels[base + firstDim + s] & 0xFF;
-            assert level < 1 << bitsPerDim : "level " + level + " does not fit in " + bitsPerDim + " bits";
+            assert level < (1 << bitsPerDim) : "level " + level + " does not fit in " + bitsPerDim + " bits";
             v |= level << (s * bitsPerDim);
         }
         return v;
@@ -181,8 +182,11 @@ public final class AshFastScan {
         final int mask = (1 << bitsPerDim) - 1;
         final float center = mask / 2.0f;
         final int groups = 2 * computePairs(nDims, bitsPerDim);
+        // contains the tables for all the groups, concatenated together
         final float[] tables = new float[groups * TABLE_ENTRIES];
+        // the minimum value of each group
         final float[] mins = new float[groups];
+        // the maximum group span across all groups
         float maxSpan = 0;
         // first the exact tables: entry e of group m is the group's contribution to <q, levels - center> when the group's
         // nibble is e, the sum over its dimensions s of q times the centered level that nibble e holds in bits s * bitsPerDim
@@ -204,19 +208,20 @@ public final class AshFastScan {
             mins[m] = min;
             maxSpan = Math.max(maxSpan, max - min);
         }
+
         // then quantize every table relative to its own minimum, with one scale for all of them so that entries of different
         // groups add up; the minimums, which every raw score includes once per group, add up to the bias
         final float tableScale = maxSpan > 0 ? MAX_ENTRY / maxSpan : 1f;
-        final byte[] quantized = new byte[groups * TABLE_ENTRIES];
+        final byte[] quantizedTables = new byte[groups * TABLE_ENTRIES];
         double bias = 0;
         for (int m = 0; m < groups; m++) {
             bias += mins[m];
             for (int e = 0; e < TABLE_ENTRIES; e++) {
                 int v = Math.round(tableScale * (tables[m * TABLE_ENTRIES + e] - mins[m]));
-                quantized[m * TABLE_ENTRIES + e] = (byte) Math.clamp(v, 0, MAX_ENTRY);
+                quantizedTables[m * TABLE_ENTRIES + e] = (byte) Math.clamp(v, 0, MAX_ENTRY);
             }
         }
-        return new AshPreparedQuery(new ScoringQuery(quantized), 1f / tableScale, (float) bias);
+        return new AshPreparedQuery(new ScoringQuery(quantizedTables), 1f / tableScale, (float) bias);
     }
 
     private static void checkBits(int bitsPerDim) {

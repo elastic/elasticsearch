@@ -65,10 +65,11 @@ You can inspect your index mappings in the following ways:
   2. Select the index you want to work with and then the **Mappings** tab.
 
 * By API: Use the [get mapping API]({{es-apis}}operation/operation-indices-get-mapping).
-You can manually **edit** the mappings and settings via the {{es}} APIs:
 
-  * Use the [put mapping API]({{es-apis}}operation/operation-indices-put-mapping) to update index mappings.
-  * Use the [update index settings API]({{es-apis}}operation/operation-indices-put-settings) to update index settings.
+You can manually **edit** the mappings and settings with {{es}} APIs:
+
+* Use the [put mapping API]({{es-apis}}operation/operation-indices-put-mapping) to update index mappings.
+* Use the [update index settings API]({{es-apis}}operation/operation-indices-put-settings) to update index settings.
 
 It's important to note that these updates are more complex when the index already contains data.
 

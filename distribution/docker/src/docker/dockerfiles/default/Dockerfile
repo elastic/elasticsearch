@@ -19,10 +19,11 @@
   frequently changing. Wildcards are allowed: the distribution only contains the machine learning
   libraries of the architecture being built.
 
-  The Docker Hub image does not split any layers: it is built by the Docker Official Images build system,
-  which does not normalize timestamps and so does not reuse these layers between builds.
+  Only the image we build ourselves, from the internal `docker-image-build-context`, splits layers. The published
+  contexts are submitted to Docker Hub, whose Official Images build system does not normalize timestamps and so
+  does not reuse these layers between builds.
 */
-def separateLayers = docker_context == 'docker-hub-build-context' ? [] : ['jdk', 'modules/x-pack-ml/platform/*/lib'] %>
+def separateLayers = docker_context == 'docker-image-build-context' ? ['jdk', 'modules/x-pack-ml/platform/*/lib'] : [] %>
 
 
 ################################################################################

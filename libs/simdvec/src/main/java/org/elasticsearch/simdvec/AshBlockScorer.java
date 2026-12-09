@@ -13,7 +13,7 @@ import java.io.IOException;
 
 /**
  * Scores blocks of ASH document codes, read from an {@link org.apache.lucene.store.IndexInput}, against the query of an
- * {@link AshPreparedQuery}. Scores are the raw integers its {@link AshPreparedQuery#dotProduct} maps to approximate dot
+ * {@link AshPreparedQuery}. Scores are the raw scores its {@link AshPreparedQuery#dotProduct} maps to approximate dot
  * products; the caller applies the per-vector corrections. Codes are only scored a block at a time, as the vectors of a
  * block can be interleaved.
  */

@@ -16,7 +16,7 @@
 #include <algorithm>
 #include "vec.h"
 
-// FastScan over a block of 32 vectors. A 64-byte load holds two pairs of groups (lanes 0-1: pair p for vectors 0-15 and
+// FastScan over a block of 32 vectors. A 64-byte load holds two pairs (lanes 0-1: pair p for vectors 0-15 and
 // 16-31; lanes 2-3: pair p + 1), so the tables of the two pairs are broadcast into the matching lanes. The accumulation is the
 // tier 1 one, on twice the width; lanes 0 + 2 and 1 + 3 are folded at each flush. Per two pairs a vector's even/odd byte sums
 // grow by at most 2 * 254, so 128 iterations (256 pairs) keep the folded sums below 65536.

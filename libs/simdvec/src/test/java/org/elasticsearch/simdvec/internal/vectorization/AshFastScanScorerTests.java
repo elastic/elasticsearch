@@ -33,7 +33,7 @@ import static org.hamcrest.Matchers.instanceOf;
 
 /**
  * Tests that the scalar and native {@link AshFastScanScorer}s give, for blocks packed by {@link AshFastScan}, full and tail
- * ones, exactly the sum of table entries a scalar reference computes from the unpacked levels.
+ * ones, exactly the raw scores a scalar reference computes from the levels.
  */
 public class AshFastScanScorerTests extends BaseVectorizationTests {
 

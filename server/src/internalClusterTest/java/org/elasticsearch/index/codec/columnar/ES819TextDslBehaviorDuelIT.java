@@ -30,6 +30,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
+import java.util.function.BiFunction;
 
 /**
  * DSL behavior duel of {@code text} and {@code match_only_text} fields in a columnar-mode index created just before
@@ -108,7 +109,16 @@ public class ES819TextDslBehaviorDuelIT extends ESIntegTestCase {
         runDuel(TextScenarios.randomizedMixed());
     }
 
+    /** A ColumNAR contender at the current version, with documents whose arrays hold no null element. */
+    public void testSentencesDenseOnCurrentVersion() {
+        runDuel(TextScenarios.sentencesDense(), DuelIndexConfig::columnarAtCurrentVersion);
+    }
+
     private void runDuel(final DuelScenario scenario) {
+        runDuel(scenario, DuelIndexConfig::columnar);
+    }
+
+    private void runDuel(final DuelScenario scenario, final BiFunction<String, IndexMode, DuelIndexConfig> contender) {
         final BehaviorDuelHarness harness = new BehaviorDuelHarness(client(), this::indexSettings, this::docValuesFormats);
         for (final IndexMode mode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             harness.run(
@@ -116,7 +126,7 @@ public class ES819TextDslBehaviorDuelIT extends ESIntegTestCase {
                 scenario,
                 BehaviorWritePlan.multiSegmentCheckedBeforeAndAfterMerge(randomIntBetween(2, 4)),
                 DuelIndexConfig.es819("text_baseline", mode),
-                DuelIndexConfig.columnar("text_contender", mode),
+                contender.apply("text_contender", mode),
                 fields()
             );
         }

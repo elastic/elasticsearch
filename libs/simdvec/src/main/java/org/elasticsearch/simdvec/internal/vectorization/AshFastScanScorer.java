@@ -12,7 +12,6 @@ package org.elasticsearch.simdvec.internal.vectorization;
 import org.apache.lucene.store.IndexInput;
 import org.elasticsearch.simdvec.AshBlockScorer;
 import org.elasticsearch.simdvec.AshFastScan;
-import org.elasticsearch.simdvec.BulkMask;
 import org.elasticsearch.simdvec.ScoringQuery;
 import org.elasticsearch.simdvec.internal.HeapBufferScratch;
 
@@ -20,11 +19,9 @@ import java.io.IOException;
 
 /**
  * Scores blocks of ASH document codes in the {@link AshFastScan} layout against a query's lookup tables, returning the raw
- * integer sum of the looked-up entries per document. This is the scalar implementation; {@link NativeAshFastScanScorer}
- * scores blocks with native kernels.
- * <p>
- * The layout interleaves the vectors of a block, so masked scoring scores the whole block. A block is stored with a stride
- * of its own size, so {@code blockSize} must be the count the block was packed with.
+ * integer sum of the looked-up entries per document. {@code blockSize} must be the count the block was packed with, see the
+ * {@link AshFastScan} document layout. This is the scalar implementation; {@link NativeAshFastScanScorer} scores blocks with
+ * native kernels.
  */
 public final class AshFastScanScorer implements AshBlockScorer {
 
@@ -56,11 +53,5 @@ public final class AshFastScanScorer implements AshBlockScorer {
             }
             scores[i] = sum;
         }
-    }
-
-    @Override
-    public void scoreBulkMasked(ScoringQuery query, int mask, float[] scores, int blockSize) throws IOException {
-        assert BulkMask.validate(mask, blockSize);
-        scoreBulk(query, blockSize, scores);
     }
 }

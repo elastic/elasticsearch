@@ -371,11 +371,6 @@ tests:
   - :test:external-modules:test-esql-heap-attack:javaRestTest
   method: testGiantTextFieldInSubqueryIntermediateResultsWithSort
   issue: https://github.com/elastic/elasticsearch/issues/164383
-- class: org.elasticsearch.xpack.stateless.StatelessRecoveryIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testIndexAfterRelocation
-  issue: https://github.com/elastic/elasticsearch/issues/165081
 - class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
   tasks:
   - :qa:mixed-cluster:v8.19.26#yamlRestTest
@@ -456,6 +451,11 @@ tests:
   - :x-pack:plugin:ml:test
   method: testValidateDatafeedCreateEsqlDatafeedOnUpgradedClusterShouldSucceed
   issue: https://github.com/elastic/elasticsearch/issues/168946
+- class: org.elasticsearch.xpack.esql.action.SubqueryIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testNestedSubqueryOuterLimitWithQueuedLeaves
+  issue: https://github.com/elastic/elasticsearch/issues/168913
 - class: org.elasticsearch.xpack.ml.datafeed.DatafeedManagerTests
   tasks:
   - :x-pack:plugin:ml:test
@@ -491,3 +491,18 @@ tests:
   - :x-pack:plugin:vector-tile:test
   method: testDegeneratedPolygon
   issue: https://github.com/elastic/elasticsearch/issues/165844
+- class: org.elasticsearch.xpack.ml.inference.ingest.IngestModelMemoryServiceTests
+  tasks:
+  - :x-pack:plugin:ml:test
+  method: testTransientFirstFetchFailureShouldStayInexactUntilIngestChangeRetries
+  issue: https://github.com/elastic/elasticsearch/issues/169357
+- class: org.elasticsearch.xpack.esql.ccq.MultiClusterSpecChangePointIT
+  tasks:
+  - :x-pack:plugin:esql:qa:server:multi-clusters:v9.2.8#csvSpecTests#newToOld
+  method: test {csv-spec:change_point.null keys}
+  issue: https://github.com/elastic/elasticsearch/issues/169361
+- class: org.elasticsearch.action.admin.indices.diskusage.IndexDiskUsageAnalyzerTests
+  tasks:
+  - :server:test
+  method: testMixedFields
+  issue: https://github.com/elastic/elasticsearch/issues/169378

@@ -60,8 +60,9 @@ public class Into extends UnaryPlan
     private static final Set<DataType> ID_TYPES = Set.of(DataType.KEYWORD, DataType.TEXT, DataType.NULL);
 
     /**
-     * The write runs on the data nodes that hold the shards, and a remote cluster's nodes cannot bulk-write into the local destination.
-     * Remote sources are rejected until the write is planned on the coordinator for them, as it already is below a FORK or a subquery.
+     * Remote sources are rejected because the write runs in the data-node fragment, which would execute on the remote cluster's nodes
+     * and write there. Supporting them needs a coordinator-side write for data that exists only on the remote cluster, so INTO accepts
+     * local sources only until every path for reading from a remote cluster supports that.
      */
     private static final Set<String> LOCAL_ONLY = Set.of(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
 

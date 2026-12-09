@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageObjectMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.junit.After;
@@ -333,6 +334,18 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         assertEquals(1L, (long) cache.counters().snapshot().get("fallbacks"));
     }
 
+    /** The storage requests an async fill makes for a read are the read's own, so the query profile shows them. */
+    public void testAsyncFillRequestsCountInTheReadersMetrics() throws Exception {
+        startCache(EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        FakeStore store = new FakeStore();
+        store.put("s3://bucket/l.parquet", REGION_SIZE, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/l.parquet"));
+        readAsync(object, 0, 1000);
+        assertEquals(store.fetches.get(), object.metrics().requestCount());
+        assertTrue(object.metrics().requestCount() > 0);
+        object.close();
+    }
+
     private static byte[] readAsync(StorageObject object, long position, int length) {
         PlainActionFuture<DirectReadBuffer> future = new PlainActionFuture<>();
         object.startReadBytesAsync(position, length, HEAP, EsExecutors.DIRECT_EXECUTOR_SERVICE, future);
@@ -448,6 +461,8 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         private final byte[] content;
         private final String version;
         private final CountDownLatch closed = new CountDownLatch(1);
+        /** The requests made through this object, as a metered provider object counts them. */
+        private final AtomicInteger requests = new AtomicInteger();
 
         FakeObject(FakeStore store, StoragePath path, byte[] content, String version) {
             this.store = store;
@@ -459,6 +474,7 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         @Override
         public InputStream newStream(long position, long length) throws IOException {
             store.fetches.incrementAndGet();
+            requests.incrementAndGet();
             int end = length == READ_TO_END ? content.length : (int) Math.min(content.length, position + length);
             if (store.blockStreams) {
                 // Parks until the stream itself or its object is closed, as a provider stream stuck on the network does.
@@ -544,6 +560,11 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
 
         @Override
         public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+        @Override
+        public StorageObjectMetrics metrics() {
+            return new StorageObjectMetrics(requests.get(), 0, 0, 0);
+        }
 
         @Override
         public void close() {

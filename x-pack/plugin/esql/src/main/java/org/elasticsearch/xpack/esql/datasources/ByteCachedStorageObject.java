@@ -68,6 +68,8 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
     private final DatasetByteCache cache;
     private final Waits waits = new Waits();
     private volatile StorageObject fillObject;
+    private volatile ExternalSourceMetrics attachedMetrics;
+    private volatile String attachedScheme;
 
     ByteCachedStorageObject(StorageObject delegate, ByteCachedStorageProvider provider, DatasetByteCache cache) {
         this.delegate = delegate;
@@ -239,6 +241,9 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
                 object = fillObject;
                 if (object == null) {
                     object = provider.openFillObject(delegate.path(), key);
+                    if (attachedMetrics != null) {
+                        object.attachMetrics(attachedMetrics, attachedScheme);
+                    }
                     fillObject = object;
                 }
             }
@@ -677,7 +682,17 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
         try {
             waits.close();
         } finally {
-            delegate.close();
+            StorageObject fill;
+            synchronized (this) {
+                fill = fillObject;
+            }
+            try {
+                if (fill != null) {
+                    fill.close();
+                }
+            } finally {
+                delegate.close();
+            }
         }
     }
 
@@ -748,11 +763,20 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
 
     @Override
     public StorageObjectMetrics metrics() {
-        return delegate.metrics();
+        // The requests async fills make on this read's behalf go through the fill object; they are this read's storage requests too.
+        StorageObject fill = fillObject;
+        return fill == null ? delegate.metrics() : delegate.metrics().add(fill.metrics());
     }
 
     @Override
     public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {
+        synchronized (this) {
+            attachedMetrics = metrics;
+            attachedScheme = scheme;
+            if (fillObject != null) {
+                fillObject.attachMetrics(metrics, scheme);
+            }
+        }
         delegate.attachMetrics(metrics, scheme);
     }
 

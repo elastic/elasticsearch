@@ -169,7 +169,8 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         FederationLicense federationLicense,
         ExternalWorkerReadiness externalWorkerReadiness,
         EscfBulkService escfBulkService,
-        SearchTransportService searchTransportService
+        SearchTransportService searchTransportService,
+        ReplicaSelectionStats replicaSelectionStats
     ) {
         // TODO replace SAME when removing workaround for https://github.com/elastic/elasticsearch/issues/97916
         super(EsqlQueryAction.NAME, transportService, actionFilters, EsqlQueryRequest::new, EsExecutors.DIRECT_EXECUTOR_SERVICE);
@@ -279,7 +280,8 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
             client,
             externalWorkerReadiness,
             escfBulkService,
-            searchTransportService
+            searchTransportService,
+            replicaSelectionStats
         );
 
         var queryLogger = new QueryLogger<>(
@@ -442,8 +444,9 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         ActionListener<EsqlQueryResponse> queryListener
     ) {
         // The coordination part lives until the query completes, so planning charges the query's breaker too.
+        // Close it before the caller listener, so work that listener starts does not observe this part as still open.
         QueryScheduler.QueryPart coordination = computeService.coordinate(task);
-        ActionListener<EsqlQueryResponse> listener = ActionListener.releaseAfter(queryListener, coordination);
+        ActionListener<EsqlQueryResponse> listener = ActionListener.releaseBefore(coordination, queryListener);
         if (request.allowPartialResults() == null) {
             request.defaultAllowPartialResults(defaultAllowPartialResults);
         }

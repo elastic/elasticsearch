@@ -1868,10 +1868,16 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         return originalTypes;
     }
 
+    /**
+     * Large datasets that the random queries shouldn't use, because they make the queries slow.
+     */
+    private static final Set<String> EXCLUDED_DATASETS = Set.of("many_numbers", "many_series");
+
     protected List<String> availableIndices() throws IOException {
         List<String> indices = new ArrayList<>(
             availableDatasetsForEs(true, supportsSourceFieldMapping(), false, requiresTimeSeries(), cap -> false).stream()
                 .filter(x -> x.inferenceEndpoints().isEmpty())
+                .filter(x -> EXCLUDED_DATASETS.contains(x.indexName()) == false)
                 .map(x -> x.indexName())
                 .toList()
         );

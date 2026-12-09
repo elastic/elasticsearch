@@ -295,10 +295,24 @@ public abstract class ESRestTestCase extends ESTestCase {
     static boolean clusterUnavailable;
 
     /**
+     * Whether {@code test-clusters} is on the classpath. It is missing in Gradle-based tests.
+     */
+    private static final boolean TEST_CLUSTERS_AVAILABLE = isTestClustersAvailable();
+
+    /**
      * The clusters this suite runs against, gathered from its {@code @ClassRule} fields before any test runs. Used by
      * {@link #clusterDeadRule} to check whether a node has died after a test failure.
      */
-    static List<ElasticsearchCluster> testClusters = List.of();
+    static List<?> testClusters = List.of();
+
+    private static boolean isTestClustersAvailable() {
+        try {
+            Class.forName("org.elasticsearch.test.cluster.ElasticsearchCluster", false, ESRestTestCase.class.getClassLoader());
+            return true;
+        } catch (ClassNotFoundException e) {
+            return false;
+        }
+    }
 
     /**
      * Gathers the suite's {@link ElasticsearchCluster} instances so {@link #clusterDeadRule} can check them for dead nodes.
@@ -307,7 +321,7 @@ public abstract class ESRestTestCase extends ESTestCase {
     public static final TestRule gatherClustersRule = (base, description) -> new Statement() {
         @Override
         public void evaluate() throws Throwable {
-            testClusters = gatherClusters(description.getTestClass());
+            testClusters = TEST_CLUSTERS_AVAILABLE ? gatherClusters(description.getTestClass()) : List.of();
             try {
                 base.evaluate();
             } finally {
@@ -508,9 +522,9 @@ public abstract class ESRestTestCase extends ESTestCase {
                 throw e;
             } catch (Throwable originalFailure) {
                 // check the node processes first, since a dead node gives a far more precise diagnosis than a failed request
-                for (ElasticsearchCluster cluster : testClusters) {
+                for (Object cluster : testClusters) {
                     try {
-                        cluster.checkHealth();
+                        ((ElasticsearchCluster) cluster).checkHealth();
                     } catch (IOException e) {
                         throw markClusterUnavailable(e, originalFailure);
                     }

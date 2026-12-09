@@ -92,7 +92,7 @@ public class EsqlSearchLoadIT extends AbstractExternalDataSourceIT {
         }
         assertNoFailures(bulk.get());
 
-        for (int i = between(1, 5); i > 0; i--) {
+        for (int i = between(5, 10); i > 0; i--) {
             var request = syncEsqlQueryRequest(randomFrom("FROM read | STATS c = COUNT(*) BY k", "FROM read | SORT v DESC | LIMIT 10"));
             if (randomBoolean()) {
                 StreamQueryTestUtils.executeStreamRequest(

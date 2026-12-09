@@ -10,7 +10,6 @@ package org.elasticsearch.xpack.stateless.commits;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.codecs.CodecUtil;
-import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.index.IndexFileNames;
 import org.apache.lucene.store.InputStreamDataInput;
 import org.apache.lucene.store.OutputStreamDataOutput;
@@ -23,7 +22,6 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.translog.BufferedChecksumStreamInput;
 import org.elasticsearch.index.translog.BufferedChecksumStreamOutput;
@@ -48,6 +46,9 @@ import java.util.stream.Collectors;
 
 import static org.elasticsearch.xcontent.ConstructingObjectParser.constructorArg;
 import static org.elasticsearch.xcontent.ConstructingObjectParser.optionalConstructorArg;
+import static org.elasticsearch.xpack.stateless.commits.BlobHeaders.SHARD_ID_PARSER;
+import static org.elasticsearch.xpack.stateless.commits.BlobHeaders.shardIdXContent;
+import static org.elasticsearch.xpack.stateless.commits.BlobHeaders.verifyChecksum;
 
 /**
  * Represents a Lucene commit point with additional information required to manage this commit in the object store as well as locally. Such
@@ -66,7 +67,8 @@ public record StatelessCompoundCommit(
     Map<String, BlobLocation> commitFiles,
     // the size of the compound commit including codec, header, checksums, replicated content and all internal files and extra content
     long sizeInBytes,
-    // the additional internal files that are part of this commit
+    // the files stored inside this CC: the new files of the commit and, for the first CC of a BCC, copies of the generational files that
+    // are not new. The other files of the commit are referenced from the blobs that already store them.
     Set<String> internalFiles,
     long headerSizeInBytes,
     InternalFilesReplicatedRanges internalFilesReplicatedRanges,
@@ -519,20 +521,6 @@ public record StatelessCompoundCommit(
         }
     }
 
-    private static void verifyChecksum(BufferedChecksumStreamInput input) throws IOException {
-        long actualChecksum = input.getChecksum();
-        long expectedChecksum = Integer.toUnsignedLong(input.readInt());
-        if (actualChecksum != expectedChecksum) {
-            throw new CorruptIndexException(
-                "checksum verification failed - expected: 0x"
-                    + Long.toHexString(expectedChecksum)
-                    + ", got: 0x"
-                    + Long.toHexString(actualChecksum),
-                input.getSource()
-            );
-        }
-    }
-
     private static StatelessCompoundCommit readXContentHeader(
         StreamInput is,
         long headerSize,
@@ -732,20 +720,6 @@ public record StatelessCompoundCommit(
         }
 
         return new CombinedCommitFilesResult(Collections.unmodifiableMap(commitFiles), Collections.unmodifiableMap(extraContentMap));
-    }
-
-    private static void shardIdXContent(ShardId shardId, XContentBuilder b) throws IOException {
-        // Can't use Shard#toXContent because it loses index_uuid
-        b.startObject("shard_id").field("index", shardId.getIndex()).field("id", shardId.id()).endObject();
-    }
-
-    private static final ConstructingObjectParser<ShardId, Void> SHARD_ID_PARSER = new ConstructingObjectParser<>(
-        "shard_id",
-        args -> new ShardId((Index) args[0], (int) args[1])
-    );
-    static {
-        SHARD_ID_PARSER.declareObject(constructorArg(), (p, c) -> Index.fromXContent(p), new ParseField("index"));
-        SHARD_ID_PARSER.declareInt(constructorArg(), new ParseField("id"));
     }
 
     private static boolean assertSortedBySize(Iterable<InternalFile> files) {

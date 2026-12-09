@@ -9,8 +9,11 @@ package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.fieldcaps.FieldCapabilitiesBuilder;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesFailure;
+import org.elasticsearch.action.fieldcaps.FieldCapabilitiesIndexResponse;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
+import org.elasticsearch.action.fieldcaps.IndexFieldCapabilities;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
@@ -27,6 +30,7 @@ import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
+import org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeMap;
@@ -55,10 +59,12 @@ import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.session.Result;
 import org.elasticsearch.xpack.esql.session.Versioned;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
+import java.util.stream.Collectors;
 
 import static org.elasticsearch.xpack.esql.plugin.TransportEsqlQueryAction.workDoneBeforeFailure;
 import static org.hamcrest.Matchers.equalTo;
@@ -219,7 +225,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             "f",
             new EsField("f", DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
         );
-        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(List.of(fa), AttributeMap.emptyAttributeMap());
+        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(List.of(fa), AttributeMap.emptyAttributeMap(), ids(fa));
         assertEquals(1, names.length);
         assertEquals("f", names[0]);
     }
@@ -230,14 +236,14 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             "noidx",
             new EsField("noidx", DataType.KEYWORD, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
         );
-        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(List.of(fa), AttributeMap.emptyAttributeMap());
+        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(List.of(fa), AttributeMap.emptyAttributeMap(), ids(fa));
         assertEquals(1, names.length);
         assertNull("non-aggregatable field must not be a drop candidate", names[0]);
     }
 
     public void testResolveIndexFieldNamesPotentiallyUnmappedIsNotDroppable() {
         FieldAttribute fa = new FieldAttribute(Source.EMPTY, "unmapped_message", new PotentiallyUnmappedKeywordEsField("unmapped_message"));
-        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(List.of(fa), AttributeMap.emptyAttributeMap());
+        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(List.of(fa), AttributeMap.emptyAttributeMap(), ids(fa));
         assertEquals(1, names.length);
         assertNull("a field loaded from _source is invisible to field_caps and must not be a drop candidate", names[0]);
     }
@@ -248,14 +254,14 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             "metric",
             new EsField("metric", DataType.AGGREGATE_METRIC_DOUBLE, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
         );
-        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(List.of(fa), AttributeMap.emptyAttributeMap());
+        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(List.of(fa), AttributeMap.emptyAttributeMap(), ids(fa));
         assertEquals(1, names.length);
         assertNull("AGGREGATE_METRIC_DOUBLE must not be a drop candidate regardless of isAggregatable()", names[0]);
     }
 
     public void testResolveIndexFieldNamesBareReferenceAttributeIsNull() {
         ReferenceAttribute ref = new ReferenceAttribute(Source.EMPTY, "derived", DataType.KEYWORD);
-        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(List.of(ref), AttributeMap.emptyAttributeMap());
+        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(List.of(ref), AttributeMap.emptyAttributeMap(), Set.of());
         assertEquals(1, names.length);
         assertNull("bare ReferenceAttribute with no mapping must resolve to null", names[0]);
     }
@@ -268,7 +274,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
         );
         Alias alias = new Alias(Source.EMPTY, "s", fa);
         AttributeMap<Attribute> aliasSources = AttributeMap.<Attribute>of(alias.toAttribute(), fa);
-        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(List.of(alias.toAttribute()), aliasSources);
+        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(List.of(alias.toAttribute()), aliasSources, ids(fa));
         assertEquals(1, names.length);
         assertEquals("alias of a FieldAttribute must resolve to the field name", "f", names[0]);
     }
@@ -277,7 +283,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
         UnsupportedAttribute ua = new UnsupportedAttribute(Source.EMPTY, "bad", new UnsupportedEsField("bad", List.of("geo_shape")));
         Alias alias = new Alias(Source.EMPTY, "renamed", ua);
         AttributeMap<Attribute> aliasSources = AttributeMap.<Attribute>of(alias.toAttribute(), ua);
-        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(List.of(alias.toAttribute()), aliasSources);
+        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(List.of(alias.toAttribute()), aliasSources, ids(ua));
         assertEquals(1, names.length);
         assertNull("alias of an UnsupportedAttribute must resolve to null at the terminal", names[0]);
     }
@@ -286,28 +292,28 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
         ReferenceAttribute enrichAttr = new ReferenceAttribute(Source.EMPTY, "enrich_field", DataType.KEYWORD);
         Alias alias = new Alias(Source.EMPTY, "output", enrichAttr);
         AttributeMap<Attribute> aliasSources = AttributeMap.<Attribute>of(alias.toAttribute(), enrichAttr);
-        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(List.of(alias.toAttribute()), aliasSources);
+        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(List.of(alias.toAttribute()), aliasSources, Set.of());
         assertEquals(1, names.length);
         assertNull("alias of a ReferenceAttribute (enrich shape) must resolve to null", names[0]);
     }
 
     public void testResolveIndexFieldNamesMetadataAttributeIsNull() {
         MetadataAttribute attr = new MetadataAttribute(Source.EMPTY, "_index", DataType.KEYWORD, false);
-        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(List.of(attr), AttributeMap.emptyAttributeMap());
+        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(List.of(attr), AttributeMap.emptyAttributeMap(), Set.of());
         assertEquals(1, names.length);
         assertNull("MetadataAttribute must not be a drop candidate", names[0]);
     }
 
     public void testResolveIndexFieldNamesExternalMetadataAttributeIsNull() {
         ExternalMetadataAttribute attr = new ExternalMetadataAttribute(Source.EMPTY, "_file.name", DataType.KEYWORD);
-        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(List.of(attr), AttributeMap.emptyAttributeMap());
+        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(List.of(attr), AttributeMap.emptyAttributeMap(), Set.of());
         assertEquals(1, names.length);
         assertNull("ExternalMetadataAttribute (_file.*) must not be a drop candidate", names[0]);
     }
 
     public void testResolveIndexFieldNamesUnsupportedAttributeIsNull() {
         UnsupportedAttribute ua = new UnsupportedAttribute(Source.EMPTY, "unsup", new UnsupportedEsField("unsup", List.of("geo_shape")));
-        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(List.of(ua), AttributeMap.emptyAttributeMap());
+        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(List.of(ua), AttributeMap.emptyAttributeMap(), ids(ua));
         assertEquals(1, names.length);
         assertNull("UnsupportedAttribute must not be a drop candidate", names[0]);
     }
@@ -326,7 +332,8 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
         ReferenceAttribute bareRef = new ReferenceAttribute(Source.EMPTY, "ref", DataType.LONG);
         String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(
             List.of(droppable, notDroppable, bareRef),
-            AttributeMap.emptyAttributeMap()
+            AttributeMap.emptyAttributeMap(),
+            ids(droppable, notDroppable)
         );
         assertEquals(3, names.length);
         assertEquals("kept", names[0]);
@@ -335,7 +342,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
     }
 
     public void testResolveIndexFieldNamesEmptyOutput() {
-        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(List.of(), AttributeMap.emptyAttributeMap());
+        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(List.of(), AttributeMap.emptyAttributeMap(), Set.of());
         assertEquals(0, names.length);
     }
 
@@ -353,9 +360,70 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
         );
         AttributeMap<Attribute> aliasSources = TransportEsqlStreamQueryAction.collectAliasSources(plan);
         assertTrue("alias over a Literal must not appear in aliasSources", aliasSources.isEmpty());
-        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(List.of(alias.toAttribute()), aliasSources);
+        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(List.of(alias.toAttribute()), aliasSources, Set.of());
         assertEquals(1, names.length);
         assertNull("alias over a Literal (ROW output shape) must not be a drop candidate", names[0]);
+    }
+
+    public void testResolveIndexFieldNamesFieldNotFromIndexRelationIsNull() {
+        // EQL and NESTED_EXPAND produce plain, aggregatable FieldAttributes that no probed index relation has
+        FieldAttribute fa = aggregatableKeyword("items.sku");
+        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(
+            List.of(fa),
+            AttributeMap.emptyAttributeMap(),
+            ids(aggregatableKeyword("other"))
+        );
+        assertEquals(1, names.length);
+        assertNull("a field that does not come from a probed index relation must not be a drop candidate", names[0]);
+    }
+
+    public void testResolveIndexFieldNamesAliasCycleIsNull() {
+        FieldAttribute x = aggregatableKeyword("x");
+        FieldAttribute y = aggregatableKeyword("y");
+        AttributeMap.Builder<Attribute> builder = AttributeMap.builder();
+        builder.put(x, y);
+        builder.put(y, x);
+        AttributeMap<Attribute> aliasSources = builder.build();
+        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(List.of(x), aliasSources, ids(x, y));
+        assertEquals(1, names.length);
+        assertNull("an alias chain that loops must keep the column instead of failing the query", names[0]);
+    }
+
+    public void testResolveIndexFieldNamesSelfAliasResolves() {
+        FieldAttribute x = aggregatableKeyword("x");
+        AttributeMap<Attribute> aliasSources = AttributeMap.<Attribute>of(x, x);
+        String[] names = TransportEsqlStreamQueryAction.resolveIndexFieldNames(List.of(x), aliasSources, ids(x));
+        assertEquals(1, names.length);
+        assertEquals("x", names[0]);
+    }
+
+    public void testCollectIndexFieldIdsPlanWithoutRelationIsEmpty() {
+        EsSourceExec plan = new EsSourceExec(Source.EMPTY, "irrelevant", IndexMode.STANDARD, List.of(), null);
+        assertEquals(Set.of(), TransportEsqlStreamQueryAction.collectIndexFieldIds(plan));
+    }
+
+    public void testCollectIndexFieldIdsFragmentExec() {
+        FieldAttribute a = aggregatableKeyword("a");
+        FieldAttribute b = aggregatableKeyword("b");
+        EsRelation relation = new EsRelation(
+            Source.EMPTY,
+            "idx",
+            IndexMode.STANDARD,
+            Map.of(),
+            Map.of(),
+            Map.of("idx", new IndexProperties(IndexMode.STANDARD, 0)),
+            List.of(a, b)
+        );
+        assertEquals(ids(a, b), TransportEsqlStreamQueryAction.collectIndexFieldIds(new FragmentExec(relation)));
+    }
+
+    private static FieldAttribute aggregatableKeyword(String name) {
+        EsField field = new EsField(name, DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
+        return new FieldAttribute(Source.EMPTY, name, field);
+    }
+
+    private static Set<NameId> ids(Attribute... attributes) {
+        return Arrays.stream(attributes).map(Attribute::id).collect(Collectors.toSet());
     }
 
     public void testCollectIndexNamesPlanWithoutRelationIsEmpty() {
@@ -652,6 +720,172 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
         boolean[] failedResult = TransportEsqlStreamQueryAction.computeNullColumns(failedResponse, fieldNames);
         assertFalse("no column must be dropped on an incomplete probe", failedResult[0]);
         assertFalse("null fieldName must never be dropped on an incomplete probe", failedResult[1]);
+    }
+
+    public void testComputeNullColumnsFlagsUnreportedKey() {
+        FieldCapabilitiesResponse response = responseWithField("attributes", "flattened");
+        boolean[] result = TransportEsqlStreamQueryAction.computeNullColumns(response, new String[] { "attributes.host" });
+        assertTrue("a key is never reported by field caps, so it is flagged here and vetted by keepFlattenedKeys", result[0]);
+    }
+
+    public void testFlattenedKeyLookupFieldsOnlyOfFlaggedColumns() {
+        String[] fieldNames = new String[] { "a.b.c", "d.e", null, "plain", "f.g" };
+        boolean[] nullColumns = new boolean[] { true, false, false, true, true };
+        assertEquals(
+            Set.of("a", "a.b", "a.b.c", "f", "f.g"),
+            TransportEsqlStreamQueryAction.flattenedKeyLookupFields(nullColumns, fieldNames)
+        );
+    }
+
+    public void testFlattenedKeyLookupFieldsEmptyWithoutDottedFlaggedColumn() {
+        String[] fieldNames = new String[] { "plain", "d.e" };
+        boolean[] nullColumns = new boolean[] { true, false };
+        assertTrue(TransportEsqlStreamQueryAction.flattenedKeyLookupFields(nullColumns, fieldNames).isEmpty());
+    }
+
+    public void testKeepFlattenedKeysDropsExplicitlyMappedSubfieldOfFlattenedParent() {
+        // The index maps the name itself, so it reads that mapping and not a key: the column is empty
+        FieldCapabilitiesResponse mapping = unmergedResponse(
+            indexMapping("a", Map.of("attributes", "flattened", "attributes.status_code", "long"))
+        );
+        boolean[] result = TransportEsqlStreamQueryAction.keepFlattenedKeys(
+            mapping,
+            new boolean[] { true },
+            new String[] { "attributes.status_code" }
+        );
+        assertTrue("an index that maps the name does not read it as a key", result[0]);
+    }
+
+    public void testKeepFlattenedKeysKeepsKeyWhenAnotherIndexMapsTheSubfield() {
+        // Index a reads the name as a key of its flattened parent, though index b maps it
+        FieldCapabilitiesResponse mapping = unmergedResponse(
+            indexMapping("a", Map.of("attributes", "flattened")),
+            indexMapping("b", Map.of("attributes", "object", "attributes.status_code", "long"))
+        );
+        boolean[] result = TransportEsqlStreamQueryAction.keepFlattenedKeys(
+            mapping,
+            new boolean[] { true },
+            new String[] { "attributes.status_code" }
+        );
+        assertFalse("an index that does not map the name may read it as a key", result[0]);
+    }
+
+    public void testKeepFlattenedKeysWithIndicesSharingAMapping() {
+        // Indices a and b share one map, as indices with the same mapping hash do in a field caps response
+        Map<String, IndexFieldCapabilities> shared = AnalyzerTestUtils.fieldResponseMap(Map.of("attributes", "flattened"));
+        FieldCapabilitiesResponse mapping = unmergedResponse(
+            AnalyzerTestUtils.fieldCapabilitiesIndexResponse("a", shared),
+            AnalyzerTestUtils.fieldCapabilitiesIndexResponse("b", shared),
+            indexMapping("c", Map.of("attributes", "object", "attributes.status_code", "long"))
+        );
+        boolean[] result = TransportEsqlStreamQueryAction.keepFlattenedKeys(
+            mapping,
+            new boolean[] { true, true },
+            new String[] { "attributes.status_code", "plain.x" }
+        );
+        assertFalse("the shared mapping flattens the parent and does not map the name", result[0]);
+        assertTrue("a name with no mapped parent is not a key", result[1]);
+    }
+
+    public void testKeepFlattenedKeysKeepsKeyOfMappedFlattenedRoot() {
+        // The root has no footprint with index:false, so the emptiness probe flagged the key; the mapping has the root
+        FieldCapabilitiesResponse mapping = unmergedResponse(indexMapping("a", Map.of("attributes", "flattened")));
+        boolean[] result = TransportEsqlStreamQueryAction.keepFlattenedKeys(
+            mapping,
+            new boolean[] { true },
+            new String[] { "attributes.host" }
+        );
+        assertFalse("a key of a flattened field that the mapping reports must be kept", result[0]);
+    }
+
+    public void testKeepFlattenedKeysKeepsDeepKeyOfMappedFlattenedRoot() {
+        FieldCapabilitiesResponse mapping = unmergedResponse(indexMapping("a", Map.of("attributes", "flattened")));
+        boolean[] result = TransportEsqlStreamQueryAction.keepFlattenedKeys(
+            mapping,
+            new boolean[] { true },
+            new String[] { "attributes.host.name" }
+        );
+        assertFalse("a key at any depth under a flattened field must be kept", result[0]);
+    }
+
+    public void testKeepFlattenedKeysDropsChildOfNonFlattenedParent() {
+        FieldCapabilitiesResponse mapping = unmergedResponse(indexMapping("a", Map.of("attributes", "keyword")));
+        boolean[] result = TransportEsqlStreamQueryAction.keepFlattenedKeys(
+            mapping,
+            new boolean[] { true },
+            new String[] { "attributes.host" }
+        );
+        assertTrue("only a flattened parent holds the names below it as keys", result[0]);
+    }
+
+    public void testKeepFlattenedKeysDropsWhenParentIsNotMapped() {
+        // Index a has a flattened field, so the names are checked against its mapping; it does not map attributes
+        FieldCapabilitiesResponse mapping = unmergedResponse(indexMapping("a", Map.of("labels", "flattened")));
+        boolean[] result = TransportEsqlStreamQueryAction.keepFlattenedKeys(
+            mapping,
+            new boolean[] { true, true },
+            new String[] { "attributes.host", "labels.env" }
+        );
+        assertTrue("a name with no mapped parent is not a key", result[0]);
+        assertFalse("a key of the flattened field in the same mapping is kept", result[1]);
+    }
+
+    public void testKeepFlattenedKeysKeepsDottedNamesWhenMappingIsIncomplete() {
+        FieldCapabilitiesFailure failure = new FieldCapabilitiesFailure(new String[] { "b" }, new IllegalStateException("injected"));
+        FieldCapabilitiesResponse mapping = new FieldCapabilitiesResponse(new String[] { "a" }, Map.of(), List.of(failure));
+        boolean[] result = TransportEsqlStreamQueryAction.keepFlattenedKeys(
+            mapping,
+            new boolean[] { true, true },
+            new String[] { "attributes.host", "plain" }
+        );
+        assertFalse("the failed index may map a flattened parent, so a dotted name must be kept", result[0]);
+        assertTrue("an undotted name can not be a key", result[1]);
+    }
+
+    public void testKeepNamesUnderOtherFieldsKeepsOnlyDottedNames() {
+        // The fallback for a lookup that failed outright: the same result as for an incomplete mapping
+        boolean[] result = TransportEsqlStreamQueryAction.keepNamesUnderOtherFields(
+            new boolean[] { true, true, false },
+            new String[] { "attributes.host", "plain", "x.y" }
+        );
+        assertFalse("a dotted name may be a flattened key", result[0]);
+        assertTrue("an undotted name can not be a key", result[1]);
+        assertFalse("a column that was not flagged stays kept", result[2]);
+    }
+
+    public void testKeepFlattenedKeysNeverFlagsAColumn() {
+        FieldCapabilitiesResponse mapping = unmergedResponse(indexMapping("a", Map.of("attributes", "flattened")));
+        boolean[] result = TransportEsqlStreamQueryAction.keepFlattenedKeys(
+            mapping,
+            new boolean[] { false, true },
+            new String[] { "attributes.host", "x.y" }
+        );
+        assertFalse("a column that was not flagged stays kept", result[0]);
+        assertTrue("a name with no flattened parent stays flagged", result[1]);
+    }
+
+    public void testParentPaths() {
+        assertEquals(List.of("a", "a.b"), TransportEsqlStreamQueryAction.parentPaths("a.b.c"));
+        assertEquals(List.of("a"), TransportEsqlStreamQueryAction.parentPaths("a.b"));
+        assertEquals(List.of(), TransportEsqlStreamQueryAction.parentPaths("x"));
+    }
+
+    /** The mapping of one index, as the unmerged field caps of that index reports it. */
+    private static FieldCapabilitiesIndexResponse indexMapping(String index, Map<String, String> fieldTypes) {
+        return AnalyzerTestUtils.fieldCapabilitiesIndexResponse(index, AnalyzerTestUtils.fieldResponseMap(fieldTypes));
+    }
+
+    /** A response of unmerged field caps, which tells which index maps what. */
+    private static FieldCapabilitiesResponse unmergedResponse(FieldCapabilitiesIndexResponse... indices) {
+        return new FieldCapabilitiesResponse(List.of(indices), List.of());
+    }
+
+    private static FieldCapabilitiesResponse responseWithField(String name, String type) {
+        return new FieldCapabilitiesResponse(
+            new String[] { "a" },
+            Map.of(name, Map.of(type, new FieldCapabilitiesBuilder(name, type).build())),
+            List.of()
+        );
     }
 
     public void testTookMillisUsesOverallTookWhenSet() {

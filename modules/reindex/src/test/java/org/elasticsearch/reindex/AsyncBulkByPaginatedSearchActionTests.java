@@ -568,7 +568,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         var maxDocs = between(1, 100);
         testRequest.setMaxDocs(maxDocs);
 
-        // Stay under max_docs so only the no-cursor check can finish the job
+        // Stay under maxDocs so only the no-cursor check can finish the job
         var responses = randomArray(0, maxDocs - 1, BulkItemResponse[]::new, AsyncBulkByPaginatedSearchActionTests::createBulkResponse);
         var action = new DummyAsyncBulkByPaginatedSearchAction();
         var usedUpPage = new AbstractAsyncBulkByPaginatedSearchAction.PaginatedSearchConsumableHitsResponse(
@@ -616,7 +616,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
 
         action.notifyDone(System.nanoTime(), usedUpPage, 0);
 
-        assertThat(safeGet(listener).getTaskResumeInfo().isPresent(), equalTo(false));
+        assertFalse(safeGet(listener).getTaskResumeInfo().isPresent());
     }
 
     public void testHandlesBulkWhenMaxDocsIsReached() {

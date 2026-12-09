@@ -11,7 +11,9 @@ package org.elasticsearch.columnar.string;
 
 import org.apache.lucene.store.DataInput;
 import org.apache.lucene.store.DataOutput;
+import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.numeric.LongBlocks;
+import org.elasticsearch.columnar.substrate.DiskSpans;
 import org.elasticsearch.columnar.substrate.MonotonicWriter;
 
 import java.io.IOException;
@@ -42,18 +44,27 @@ public record SlotAddressing(LongBlocks.Metadata counts, MonotonicWriter.Table b
         return (numDocsWithField + blockSize - 1L) / blockSize;
     }
 
-    void writeTo(DataOutput out) throws IOException {
+    /** Adds the addressing to {@code spans}: the counts of each document's slots, and the table of where its slots begin. */
+    void addSpans(DiskSpans spans) {
+        if (counts == null) {
+            return;
+        }
+        counts.addSpans(spans, DiskSpans.File.ADDRESSING);
+        spans.add(DiskSpans.File.NAVIGATION, bases);
+    }
+
+    void writeTo(DataOutput out, FormatVersion formatVersion) throws IOException {
         out.writeByte((byte) (someDocumentHoldsSeveral ? 1 : 0));
-        counts.writeTo(out);
+        counts.writeTo(out, formatVersion);
         out.writeVLong(bases.dataOffset());
         out.writeVLong(bases.dataLength());
         out.writeVInt(bases.meta().length);
         out.writeBytes(bases.meta(), 0, bases.meta().length);
     }
 
-    static SlotAddressing readFrom(DataInput in) throws IOException {
+    static SlotAddressing readFrom(DataInput in, FormatVersion formatVersion) throws IOException {
         final boolean someDocumentHoldsSeveral = in.readByte() != 0;
-        final LongBlocks.Metadata counts = LongBlocks.Metadata.readFrom(in);
+        final LongBlocks.Metadata counts = LongBlocks.Metadata.readFrom(in, formatVersion);
         final long dataOffset = in.readVLong();
         final long dataLength = in.readVLong();
         final byte[] meta = new byte[in.readVInt()];

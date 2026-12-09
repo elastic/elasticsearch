@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.apache.lucene.util.Constants;
 import org.elasticsearch.Build;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionFuture;
@@ -14,6 +15,8 @@ import org.elasticsearch.action.admin.cluster.node.tasks.cancel.CancelTasksReque
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.TransportCancelTasksAction;
 import org.elasticsearch.action.admin.cluster.node.tasks.list.ListTasksResponse;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.compute.operator.DriverStatus;
+import org.elasticsearch.compute.operator.DriverTaskRunner;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.plugins.ExtensiblePlugin;
 import org.elasticsearch.plugins.Plugin;
@@ -26,6 +29,8 @@ import org.elasticsearch.xpack.core.async.AsyncExecutionId;
 import org.elasticsearch.xpack.core.async.AsyncStopRequest;
 import org.elasticsearch.xpack.core.async.DeleteAsyncResultRequest;
 import org.elasticsearch.xpack.core.async.TransportDeleteAsyncResultAction;
+import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
+import org.elasticsearch.xpack.core.esql.QueryMetricsListener.Outcome;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.StorageIterator;
@@ -53,10 +58,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.singleValue;
 import static org.elasticsearch.xpack.esql.action.EsqlAsyncTestUtils.deleteAsyncId;
 import static org.elasticsearch.xpack.esql.action.EsqlAsyncTestUtils.startAsyncQueryWithPragmas;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.EXTERNAL_COMMAND;
@@ -106,7 +114,7 @@ public class ExternalAsyncStopAndCancelIT extends AbstractEsqlIntegTestCase {
      *  Non-zero means the source was actually slow at STOP / cancel time, not just slow on paper. */
     static final AtomicInteger trickleBytesServed = new AtomicInteger();
     /** When non-null, the first trickle read parks here so a test can cancel or trip the breaker before
-     *  natural EOF. Null in this class: STOP/cancel tests rely on the timed trickle window. */
+     *  natural EOF. Null in the tests that rely on the timed trickle window. */
     static volatile CountDownLatch trickleHold;
     /** When non-null, {@link SlowFileObject#exists()} / {@link SlowFileStorageProvider#exists} wait here so a test can
      *  issue STOP during planning, before any compute or exchange exists. */
@@ -123,6 +131,26 @@ public class ExternalAsyncStopAndCancelIT extends AbstractEsqlIntegTestCase {
         @Override
         public void loadExtensions(ExtensiblePlugin.ExtensionLoader loader) {
             super.loadExtensions(loader);
+            loadMetricsCollectors(loader);
+        }
+    }
+
+    /** How the queries the metering listener was called for ended, in order; written by the SPI-instantiated collector. */
+    static final List<QueryMetricsListener.Outcome> meteredOutcomes = new CopyOnWriteArrayList<>();
+    /** The metrics of the last query the metering listener was called for. */
+    static volatile Map<String, Long> lastMeteredMetrics;
+
+    /** Wants every outcome, to check that a query that is cancelled is metered with the outcome that says so. */
+    public static final class OutcomeCollector implements QueryMetricsListener {
+        @Override
+        public void onQueryCompleted(Map<String, Long> metrics) {
+            throw new AssertionError("a listener that implements the outcome is called with the outcome");
+        }
+
+        @Override
+        public void onQueryCompleted(Outcome outcome, Map<String, Long> metrics) {
+            lastMeteredMetrics = metrics;
+            meteredOutcomes.add(outcome);
         }
     }
 
@@ -467,6 +495,8 @@ public class ExternalAsyncStopAndCancelIT extends AbstractEsqlIntegTestCase {
         planningHold = null;
         planningArrived = null;
         trickleBytesServed.set(0);
+        meteredOutcomes.clear();
+        lastMeteredMetrics = null;
 
         slowFile = createTempFile("external-slow-", ".csv");
         StringBuilder body = new StringBuilder("id:integer,value:integer\n");
@@ -660,7 +690,8 @@ public class ExternalAsyncStopAndCancelIT extends AbstractEsqlIntegTestCase {
     /**
      * Sync task-cancel: hard-fails with {@link TaskCancelledException}, no response body. Same path a client
      * disconnect takes via {@code RestCancellableNodeClient}. {@code setWaitForCompletion(true)} sequences cancel
-     * after task teardown so the queryFuture has observably failed before we release the trickle.
+     * after task teardown so the queryFuture has observably failed before we release the trickle. The query is metered, as
+     * cancelled, with the work it did before it was cancelled.
      */
     public void testSyncTaskCancelHardFailsWithNoRows() throws Exception {
         assumeTrue("requires EXTERNAL command capability", EXTERNAL_COMMAND.isEnabled());
@@ -675,6 +706,8 @@ public class ExternalAsyncStopAndCancelIT extends AbstractEsqlIntegTestCase {
             new QueryPragmas(Settings.builder().put(QueryPragmas.PARSING_PARALLELISM.getKey(), 1).build())
         );
 
+        // Keeps the query from finishing on its own while the test waits for the driver below.
+        trickleHold = new CountDownLatch(1);
         ActionFuture<EsqlQueryResponse> queryFuture = client().execute(EsqlQueryAction.INSTANCE, request);
         try {
             assertTrue("storage fixture must receive the EXTERNAL read request", requestArrived.await(30, TimeUnit.SECONDS));
@@ -688,6 +721,8 @@ public class ExternalAsyncStopAndCancelIT extends AbstractEsqlIntegTestCase {
 
             TaskId esqlTaskId = findEsqlTask(marker);
             assertThat("the EsqlQueryAction task must be cancellable while the source is still trickling", esqlTaskId, notNullValue());
+            // Driver time is published at status updates, and a cancelled driver loses the time since its last one.
+            assertBusy(() -> assertThat(publishedDriverNanos(esqlTaskId), greaterThan(0L)), 30, TimeUnit.SECONDS);
 
             // setWaitForCompletion(true): cancel does not return until the task is dead. That gives us a deterministic
             // ordering — when cancel returns, the queryFuture has already failed (or is about to fail) with the cancel
@@ -695,6 +730,10 @@ public class ExternalAsyncStopAndCancelIT extends AbstractEsqlIntegTestCase {
             CancelTasksRequest cancel = new CancelTasksRequest().setTargetTaskId(esqlTaskId).setReason("test cancel");
             cancel.setWaitForCompletion(true);
             ActionFuture<?> cancelFuture = client().admin().cluster().execute(TransportCancelTasksAction.TYPE, cancel);
+            // A read held past the storage progress window fails once it resumes, so the driver must be cancelled first.
+            assertBusy(() -> assertTrue(driverTask(esqlTaskId).cancelled()));
+            // The cancel waits for the reader, which is parked on the hold.
+            trickleHold.countDown();
             cancelFuture.actionGet(60, TimeUnit.SECONDS);
 
             Exception thrown = expectThrows(Exception.class, () -> {
@@ -715,7 +754,19 @@ public class ExternalAsyncStopAndCancelIT extends AbstractEsqlIntegTestCase {
                 trickleBytesServed.get(),
                 greaterThan(0)
             );
+            assertThat("the cancelled query is metered once, as cancelled", meteredOutcomes, equalTo(List.of(Outcome.CANCELLED)));
+            assertThat(lastMeteredMetrics.get(QueryMetricsListener.PLANNING_NANOS), greaterThan(0L));
+            if (Constants.WINDOWS == false) { // thread CPU time advances in ~15.6 ms ticks on Windows
+                assertThat(lastMeteredMetrics.get(QueryMetricsListener.PLANNING_CPU_NANOS), greaterThan(0L));
+            }
+            assertThat(
+                "what the source read before the cancellation is reported",
+                lastMeteredMetrics.get(QueryMetricsListener.READ_NANOS),
+                greaterThan(0L)
+            );
+            assertThat(lastMeteredMetrics.get(QueryMetricsListener.DRIVER_NANOS), greaterThan(0L));
         } finally {
+            trickleHold.countDown();
             releaseHandler.countDown();
         }
     }
@@ -895,6 +946,24 @@ public class ExternalAsyncStopAndCancelIT extends AbstractEsqlIntegTestCase {
             Thread.sleep(50);
         }
         return null;
+    }
+
+    /** The driver time that the one driver of {@code queryTask} has published so far. */
+    private long publishedDriverNanos(TaskId queryTask) {
+        return as(driverTask(queryTask).status(), DriverStatus.class).driverNanos();
+    }
+
+    /** The task of the one driver of {@code queryTask}. */
+    private TaskInfo driverTask(TaskId queryTask) {
+        List<TaskInfo> drivers = client().admin()
+            .cluster()
+            .prepareListTasks()
+            .setActions(DriverTaskRunner.ACTION_NAME)
+            .setTargetParentTaskId(queryTask)
+            .setDetailed(true)
+            .get()
+            .getTasks();
+        return singleValue("the driver tasks of the query", drivers);
     }
 
     /** Returns true if the cluster's task registry currently lists the given task id. Used by the async tests to

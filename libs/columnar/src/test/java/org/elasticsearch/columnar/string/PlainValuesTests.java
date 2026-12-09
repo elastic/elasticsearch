@@ -20,6 +20,8 @@ import org.elasticsearch.test.ESTestCase;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
@@ -51,6 +53,105 @@ public class PlainValuesTests extends ESTestCase {
                 }
             }
             assertReadsBack(values, -1, valuesPerBlock, lengthBlockSize);
+        }
+    }
+
+    public void testTheChunkOwningEachSlotIsTheOneTheChunkWriterIsFilling() throws IOException {
+        final String[] values = { "aaaa", "bbbbbbbbbb", "cc", "dddddddd", "eeeeeeeeee", "", null, "ffffffffff", "ffffffffff", "g" };
+        final int[] expected = { 0, 0, 1, 1, 2, 3, 3, 3, 4, 4 };
+        final int[] actual = new int[values.length];
+        final int chunks = writeChunks(values.length, new ChunkBounds(10, Integer.MAX_VALUE), 128, 128, (writer, slot) -> {
+            if (values[slot] == null) {
+                writer.addNull();
+            } else {
+                writer.add(new BytesRef(values[slot]));
+            }
+            actual[slot] = writer.ownerChunk();
+        });
+        assertArrayEquals(expected, actual);
+        assertEquals(5, chunks);
+    }
+
+    public void testASlotAfterAnExactFillIsOwnedByTheNextChunk() throws IOException {
+        final String[] values = { "aaaaaaaaaa", null, "bbb", "cccccccccccccccccccccccccccccc", "d" };
+        final int[] expected = { 0, 1, 1, 1, 4 };
+        final int[] actual = new int[values.length];
+        writeChunks(values.length, new ChunkBounds(10, Integer.MAX_VALUE), 128, 128, (writer, slot) -> {
+            if (values[slot] == null) {
+                writer.addNull();
+            } else {
+                writer.add(new BytesRef(values[slot]));
+            }
+            actual[slot] = writer.ownerChunk();
+        });
+        assertArrayEquals(expected, actual);
+    }
+
+    public void testTheValueCapStartsAChunkAtABlockStart() throws IOException {
+        final int numValues = 300;
+        final int[] owner = new int[numValues];
+        writeChunks(numValues, new ChunkBounds(4096, 128), 128, 128, (writer, slot) -> {
+            writer.add(new BytesRef(new byte[] { (byte) ('a' + slot % 26) }));
+            owner[slot] = writer.ownerChunk();
+        });
+        for (int slot = 0; slot < numValues; slot++) {
+            assertEquals("slot " + slot, slot / 128, owner[slot]);
+        }
+    }
+
+    public void testTheOwnerOfEverySlotFollowsTheRulesOfTheChunkWriter() throws IOException {
+        for (int iter = 0; iter < 30; iter++) {
+            final ChunkBounds bounds = new ChunkBounds(between(8, 64), randomBoolean() ? Integer.MAX_VALUE : between(1, 300));
+            final int valuesPerBlock = 1 << between(3, 9);
+            final int lengthBlockSize = Math.max(128, valuesPerBlock << between(0, 2));
+            final int numValues = between(1, 1500);
+            final List<BytesRef> values = new ArrayList<>();
+            while (values.size() < numValues) {
+                final BytesRef value = switch (between(0, 9)) {
+                    case 0 -> null;
+                    case 1 -> new BytesRef("");
+                    case 2 -> new BytesRef(randomAlphaOfLength(between(bounds.targetBytes(), bounds.targetBytes() * 4)));
+                    default -> new BytesRef(randomAlphaOfLength(between(1, 12)));
+                };
+                for (int repeat = randomBoolean() ? 1 : between(1, 6); repeat > 0 && values.size() < numValues; repeat--) {
+                    values.add(value);
+                }
+            }
+            final PlainChunkModel model = new PlainChunkModel(bounds, valuesPerBlock, lengthBlockSize, numValues, true);
+            final int chunks = writeChunks(numValues, bounds, valuesPerBlock, lengthBlockSize, (writer, slot) -> {
+                final BytesRef value = values.get(slot);
+                if (value == null) {
+                    writer.addNull();
+                } else {
+                    writer.add(value);
+                }
+                assertEquals("owner of slot " + slot, model.next(value, slot > 0 ? values.get(slot - 1) : null), writer.ownerChunk());
+            });
+            assertEquals(model.emittedChunks(), chunks);
+        }
+    }
+
+    private interface SlotWriter {
+        void write(PlainValues.Writer writer, int slot) throws IOException;
+    }
+
+    private int writeChunks(int numValues, ChunkBounds bounds, int valuesPerBlock, int lengthBlockSize, SlotWriter slots)
+        throws IOException {
+        try (Directory dir = newDirectory(); ColumnTestFiles.Outputs out = ColumnTestFiles.create(dir, "plain", SEGMENT_ID)) {
+            final PlainValues.Writer writer = new PlainValues.Writer(
+                ChunkCodec.IDENTITY,
+                bounds,
+                valuesPerBlock,
+                lengthBlockSize,
+                numValues,
+                -1,
+                out.outputs(),
+                true
+            );
+            for (int slot = 0; slot < numValues; slot++) {
+                slots.write(writer, slot);
+            }
+            return writer.finish().chunks().numChunks();
         }
     }
 
@@ -106,7 +207,8 @@ public class PlainValuesTests extends ESTestCase {
                         lengthBlockSize,
                         values.size(),
                         -1,
-                        out.outputs()
+                        out.outputs(),
+                        false
                     );
                     final PiecewiseValue piecewise = new PiecewiseValue();
                     for (int i = 0; i < values.size(); i++) {
@@ -178,7 +280,8 @@ public class PlainValuesTests extends ESTestCase {
                     valuesPerBlock,
                     values.size(),
                     -1,
-                    out.outputs()
+                    out.outputs(),
+                    false
                 );
                 for (BytesRef value : values) {
                     writer.add(value);
@@ -273,7 +376,8 @@ public class PlainValuesTests extends ESTestCase {
                     lengthBlockSize,
                     values.size(),
                     constantLength,
-                    out.outputs()
+                    out.outputs(),
+                    false
                 );
                 long runs = 0;
                 for (int i = 0; i < values.size(); i++) {
@@ -304,6 +408,7 @@ public class PlainValuesTests extends ESTestCase {
                 for (int probe = 0; probe < 2 * n; probe++) {
                     assertSlot(label, reader, values, between(0, n - 1));
                 }
+                assertLengthsAt(label, reader, values);
                 // A repeat read right after the value it repeats answers with that value's stored bytes.
                 final BytesRef scratch = new BytesRef();
                 for (int i = 1; i < n; i++) {
@@ -320,6 +425,51 @@ public class PlainValuesTests extends ESTestCase {
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * The lengths of a page of ranks, read without the byte offsets: they are what {@code length} answers for every
+     * non-null slot, in pages of any size that ascend, repeat a rank, skip a rank, or run backwards, whatever
+     * blocks of lengths the runs of repeats cross. A negative rank is left alone.
+     */
+    private static void assertLengthsAt(String label, PlainValues.Reader reader, List<BytesRef> values) throws IOException {
+        final List<Integer> asked = new ArrayList<>();
+        for (int i = 0; i < values.size(); i++) {
+            if (values.get(i) == null || randomInt(3) == 0) {
+                continue;
+            }
+            asked.add(i);
+            if (randomInt(20) == 0) {
+                asked.add(i);
+            }
+            if (randomInt(30) == 0) {
+                asked.add(-1);
+            }
+        }
+        if (randomBoolean()) {
+            Collections.reverse(asked);
+        }
+        int from = 0;
+        while (from < asked.size()) {
+            final int count = Math.min(asked.size() - from, randomFrom(1, 7, 128, between(1, 4096)));
+            final int[] ranks = new int[count];
+            final int[] lengths = new int[count];
+            final int untouched = -7;
+            Arrays.fill(lengths, untouched);
+            for (int i = 0; i < count; i++) {
+                ranks[i] = asked.get(from + i);
+            }
+            reader.lengthsAt(ranks, count, lengths);
+            for (int i = 0; i < count; i++) {
+                if (ranks[i] < 0) {
+                    assertEquals(label + " skipped rank at " + (from + i), untouched, lengths[i]);
+                } else {
+                    assertEquals(label + " length of rank " + ranks[i], values.get(ranks[i]).length, lengths[i]);
+                    assertEquals(label + " length of rank " + ranks[i] + " against length()", reader.length(ranks[i]), lengths[i]);
+                }
+            }
+            from += count;
         }
     }
 

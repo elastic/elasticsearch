@@ -56,8 +56,10 @@ import org.elasticsearch.index.codec.vectors.es93.ES93HnswBinaryQuantizedVectors
 import org.elasticsearch.index.codec.vectors.es93.ES93HnswVectorsFormat;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.DocumentParsingException;
+import org.elasticsearch.index.mapper.IgnoredSourceFieldMapper;
 import org.elasticsearch.index.mapper.LuceneDocument;
 import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.index.mapper.Mapper;
 import org.elasticsearch.index.mapper.MapperBuilderContext;
 import org.elasticsearch.index.mapper.MapperFeatures;
 import org.elasticsearch.index.mapper.MapperParsingException;
@@ -99,6 +101,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -1663,6 +1666,77 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
                 )
         );
         assertThat(e.getMessage(), containsString("different dimensions"));
+    }
+
+    /**
+     * The byte length of an encoded vector doesn't determine its dimensions, e.g. a float field accepts both float32 and
+     * bfloat16 encodings, so a field without dimensions rejects an encoded vector rather than guessing them.
+     */
+    public void testEncodedVectorWithoutDimensionsIsRejected() throws IOException {
+        MapperService mapperService = createMapperService(fieldMapping(this::dimensionlessMapping));
+        Object encoded = switch (elementType) {
+            case FLOAT, BFLOAT16 -> getSampleValueForDocument(true);
+            // byte and bit fields also accept hex
+            case BYTE, BIT -> randomBoolean()
+                ? getSampleValueForDocument(true)
+                : HexFormat.of().formatHex(randomByteArrayOfLength(elementType.vectorLength(dims)));
+        };
+
+        Exception e = expectThrows(
+            DocumentParsingException.class,
+            () -> mapperService.documentMapper().parse(source(b -> b.field("field", encoded)))
+        );
+        assertThat(
+            e.getMessage(),
+            containsString("Field [field] of type [dense_vector] has no [dims] and cannot infer them from an encoded vector")
+        );
+    }
+
+    /**
+     * Indices created before encoded vectors required dimensions keep inferring them from the decoded byte length.
+     */
+    public void testEncodedVectorInfersDimensionsOnOlderIndices() throws IOException {
+        IndexVersion version = IndexVersionUtils.getPreviousVersion(IndexVersions.DENSE_VECTOR_ENCODED_VECTOR_REQUIRES_DIMS);
+        MapperService mapperService = createMapperService(version, fieldMapping(this::dimensionlessMapping));
+        Object encoded = switch (elementType) {
+            // older indices infer the dimensions of float and bfloat16 fields assuming float32 values
+            case FLOAT, BFLOAT16 -> {
+                ByteBuffer buffer = ByteBuffer.allocate(Float.BYTES * dims);
+                buffer.asFloatBuffer().put(randomNormalizedVector(dims));
+                yield Base64.getEncoder().encodeToString(buffer.array());
+            }
+            case BYTE, BIT -> getSampleValueForDocument(true);
+        };
+
+        ParsedDocument doc = mapperService.documentMapper().parse(source(b -> b.field("field", encoded)));
+        assertNotNull(doc.dynamicMappingsUpdate());
+        merge(mapperService, MapperService.MergeReason.MAPPING_AUTO_UPDATE, doc.dynamicMappingsUpdate().string());
+
+        assertThat(((DenseVectorFieldType) mapperService.fieldType("field")).getVectorDimensions(), equalTo(dims));
+    }
+
+    /**
+     * Indexing an array of numbers first, as the error for an encoded vector suggests, lets later documents use encoded vectors.
+     */
+    public void testEncodedVectorIsAcceptedOnceDimensionsAreInferredFromAnArray() throws IOException {
+        MapperService mapperService = createMapperService(fieldMapping(this::dimensionlessMapping));
+
+        ParsedDocument doc = mapperService.documentMapper().parse(source(b -> b.field("field", getSampleValueForDocument(false))));
+        assertNotNull(doc.dynamicMappingsUpdate());
+        merge(mapperService, MapperService.MergeReason.MAPPING_AUTO_UPDATE, doc.dynamicMappingsUpdate().string());
+        assertThat(((DenseVectorFieldType) mapperService.fieldType("field")).getVectorDimensions(), equalTo(dims));
+
+        doc = mapperService.documentMapper().parse(source(b -> b.field("field", getSampleValueForDocument(true))));
+        assertNull(doc.dynamicMappingsUpdate());
+        assertThat(doc.rootDoc().getFields("field"), hasSize(1));
+    }
+
+    private void dimensionlessMapping(XContentBuilder b) throws IOException {
+        var mapping = new DenseVectorMappingBuilder().index(indexed);
+        if (elementType != ElementType.FLOAT) {
+            mapping.elementType(elementType);
+        }
+        mapping.build(b);
     }
 
     /**
@@ -3272,6 +3346,70 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
     @Override
     public void testSyntheticSourceKeepArrays() {
         // The mapper expects to parse an array of values by default, it's not compatible with array of arrays.
+    }
+
+    /**
+     * With {@code index.mapping.exclude_source_vectors}, on by default, {@code synthetic_source_keep} on a vector field itself is
+     * ignored, as the vector is rebuilt from the index. A vector inside a kept object, nested object, or array of objects kept by the
+     * index-level {@code arrays} setting stays in {@code _ignored_source} with it, as indexed and in place. This holds for existing
+     * indices too, as the keep mode is only read when indexing.
+     */
+    public void testSyntheticSourceKeepOnExcludedVectorField() throws IOException {
+        // from the version that writes _ignored_source in the coalesced format decoded below, also without its feature flag
+        IndexVersion version = IndexVersionUtils.randomVersionBetween(
+            IndexVersions.IGNORED_SOURCE_COALESCED_ENTRIES,
+            IndexVersion.current()
+        );
+        Settings settings = Settings.builder()
+            .put(IndexSettings.INDEX_MAPPER_SOURCE_MODE_SETTING.getKey(), SourceFieldMapper.Mode.SYNTHETIC)
+            .put(Mapper.SYNTHETIC_SOURCE_KEEP_INDEX_SETTING.getKey(), "arrays")
+            .build();
+        DocumentMapper mapper = createMapperService(version, settings, mapping(b -> {
+            b.startObject("arr").startObject("properties");
+            b.startObject("k").field("type", "keyword").endObject();
+            b.startObject("vector").field("type", "dense_vector").field("dims", 3).endObject();
+            b.endObject().endObject();
+            b.startObject("vector").field("type", "dense_vector").field("dims", 3).field("synthetic_source_keep", "all").endObject();
+            b.startObject("obj").field("synthetic_source_keep", "all").startObject("properties");
+            b.startObject("k").field("type", "keyword").endObject();
+            b.startObject("vector").field("type", "dense_vector").field("dims", 3).endObject();
+            b.endObject().endObject();
+            b.startObject("nested").field("type", "nested").field("synthetic_source_keep", "all").startObject("properties");
+            b.startObject("k").field("type", "keyword").endObject();
+            b.startObject("vector").field("type", "dense_vector").field("dims", 3).endObject();
+            b.endObject().endObject();
+        })).documentMapper();
+        ParsedDocument doc = mapper.parse(source(b -> {
+            b.startArray("arr");
+            b.startObject().field("k", "first").endObject();
+            b.startObject().field("k", "second").field("vector", List.of(1, 2, 3)).endObject();
+            b.endArray();
+            b.field("vector", List.of(1, 2, 3));
+            b.startObject("obj").field("k", "foo").field("vector", List.of(1, 2, 3)).endObject();
+            b.startArray("nested");
+            b.startObject().field("k", "first").endObject();
+            b.startObject().field("k", "second").field("vector", List.of(1, 2, 3)).endObject();
+            b.endArray();
+        }));
+        Map<String, Object> ignoredSource = new HashMap<>();
+        for (IndexableField field : doc.rootDoc().getFields(IgnoredSourceFieldMapper.NAME)) {
+            for (var entry : IgnoredSourceFieldMapper.CoalescedIgnoredSourceEncoding.decodeAsMap(field.binaryValue())) {
+                ignoredSource.putAll(entry.map());
+            }
+        }
+        assertThat(
+            ignoredSource,
+            equalTo(
+                Map.of(
+                    "arr",
+                    List.of(Map.of("k", "first"), Map.of("k", "second", "vector", List.of(1, 2, 3))),
+                    "obj",
+                    Map.of("k", "foo", "vector", List.of(1, 2, 3)),
+                    "nested",
+                    List.of(Map.of("k", "first"), Map.of("k", "second", "vector", List.of(1, 2, 3)))
+                )
+            )
+        );
     }
 
     /** The post-filter threshold is user-settable, so it must reject anything outside [0, 1], including NaN. */

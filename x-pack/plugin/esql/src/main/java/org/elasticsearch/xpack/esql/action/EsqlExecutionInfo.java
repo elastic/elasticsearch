@@ -16,6 +16,7 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.xcontent.ChunkedToXContentHelper;
 import org.elasticsearch.common.xcontent.ChunkedToXContentObject;
+import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.rest.action.RestActions;
@@ -41,6 +42,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
@@ -97,6 +99,8 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     public final ConcurrentMap<String, Cluster> clusterInfo;
     // Is the clusterInfo map initialization in progress? If so, we should not try to serialize it.
     private transient volatile boolean clusterInfoInitializing;
+    private transient volatile Map<String, Cluster.Status> planningClusterStatuses;
+    private final transient Set<String> clustersReturningEvents = ConcurrentHashMap.newKeySet();
     // Are we doing subplans? No need to serialize this because it is only relevant for the coordinator node.
     private transient boolean inSubplan = false;
     // Is the current subplan a subquery-join (IN-subquery) subplan? Used to distinguish from INLINE STATS subplans.
@@ -145,6 +149,20 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
      * metering independently of the scan counters, so an external-source query that ends up scanning nothing is still metered.
      */
     private transient volatile boolean externalSource;
+    // The data source of each dataset the query resolved, for the query log. Coordinator-only, not serialized.
+    private final transient Map<String, String> dataSourceByDataset = new ConcurrentHashMap<>();
+    // What the computes that failed did: a failure carries no DriverCompletionInfo, unlike a compute that succeeds. Created when
+    // the first one is added, which is never for most queries.
+    private final transient AtomicReference<DriverCompletionInfo.AtomicAccumulator> failedWork = new AtomicReference<>();
+    /**
+     * The index expression each source pattern contributed to a cluster, one entry per pattern. {@link Cluster#getIndexExpression()}
+     * joins them with commas for display, which loses where one pattern ends and the next starts. Exclusions only apply within
+     * their own pattern, so checking whether a cluster was asked for a concrete index needs them apart. Coordinator-only, not
+     * serialized.
+     */
+    private final transient Map<String, List<String>> indexExpressionsByCluster = new ConcurrentHashMap<>();
+
+    private final transient Set<String> clustersWithSearchTook = ConcurrentHashMap.newKeySet();
 
     private final EsqlQueryProfile queryProfile;
 
@@ -247,6 +265,15 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         return queryProfile.total().timeTook();
     }
 
+    /**
+     * The {@link #overallTook()} of a query that has ended, or the time since it started for one that has not reached
+     * {@link #markEndQuery()}, such as a query that failed during planning. Used where a duration is needed on every outcome.
+     */
+    public TimeValue tookOrElapsed() {
+        TimeValue took = overallTook();
+        return took != null ? took : queryProfile.total().timeSinceStarted();
+    }
+
     public Set<String> clusterAliases() {
         return clusterInfo.keySet();
     }
@@ -271,6 +298,55 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     /** @return whether the analyzed plan contained an external relation, whether or not anything was scanned */
     public boolean externalSource() {
         return externalSource;
+    }
+
+    /** Records a dataset the query resolved, and its data source. */
+    public void addDataset(String dataset, String dataSource) {
+        dataSourceByDataset.put(dataset, dataSource);
+    }
+
+    /** @return the datasets the query resolved */
+    public Set<String> datasets() {
+        return Set.copyOf(dataSourceByDataset.keySet());
+    }
+
+    /** @return the data sources of the datasets the query resolved */
+    public Set<String> dataSources() {
+        return Set.copyOf(dataSourceByDataset.values());
+    }
+
+    /**
+     * Adds what a compute that failed did before it failed. A failure carries no {@link DriverCompletionInfo}, so this is where the
+     * work of a query that failed or was cancelled is kept, to be reported with it. Each compute that fails adds its own work
+     * once. Only the counters are kept. Not serialized.
+     */
+    public void addFailedWork(DriverCompletionInfo work) {
+        DriverCompletionInfo counters = new DriverCompletionInfo(
+            work.documentsFound(),
+            work.valuesLoaded(),
+            work.rowsEmitted(),
+            work.bytesRead(),
+            work.externalBytesRead(),
+            work.readNanos(),
+            work.readCpuNanos(),
+            work.cpuNanos(),
+            work.driverNanos(),
+            work.searchLoad(),
+            List.of(),
+            List.of(),
+            Map.of(),
+            false,
+            false,
+            Set.of()
+        );
+        failedWork.updateAndGet(accumulator -> accumulator == null ? new DriverCompletionInfo.AtomicAccumulator() : accumulator)
+            .accumulate(counters);
+    }
+
+    /** @return the work added by {@link #addFailedWork}, which is nothing for a query that did not fail */
+    public DriverCompletionInfo failedWork() {
+        DriverCompletionInfo.AtomicAccumulator accumulator = failedWork.get();
+        return accumulator == null ? DriverCompletionInfo.EMPTY : accumulator.finish();
     }
 
     /** @return the reservation installed for this query, or {@code null} when planning has nothing to charge */
@@ -310,8 +386,41 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
             || (isPartial && clusterInfo.values().stream().anyMatch(c -> c.getFailures().isEmpty() == false));
     }
 
+    /**
+     * Forgets every cluster and the index expressions registered for them, so the clusters can be registered again from scratch.
+     */
+    public void clearClusters() {
+        clusterInfo.clear();
+        indexExpressionsByCluster.clear();
+    }
+
     public Cluster getCluster(String clusterAlias) {
         return clusterInfo.get(clusterAlias);
+    }
+
+    public void capturePlanningClusterStatuses(Map<String, Cluster.Status> statuses) {
+        planningClusterStatuses = Map.copyOf(statuses);
+    }
+
+    public void clearClustersReturningEvents() {
+        clustersReturningEvents.clear();
+    }
+
+    public boolean hasPlanningClusterStatuses() {
+        return planningClusterStatuses != null;
+    }
+
+    public Cluster.Status planningClusterStatus(String clusterAlias) {
+        Map<String, Cluster.Status> snapshot = planningClusterStatuses;
+        return snapshot == null ? null : snapshot.get(clusterAlias);
+    }
+
+    public void noteClusterReturnedEvents(String clusterAlias) {
+        clustersReturningEvents.add(clusterAlias);
+    }
+
+    public boolean clusterReturnedEvents(String clusterAlias) {
+        return clustersReturningEvents.contains(clusterAlias);
     }
 
     public Map<String, Cluster> getClusters() {
@@ -322,6 +431,9 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
      * This creates an initial Cluster object with indexExpression and skipUnavailable.
      */
     public void initCluster(String clusterAlias, String localCusterName, String indexExpression) {
+        if (Strings.isNullOrBlank(indexExpression) == false) {
+            indexExpressionsByCluster.computeIfAbsent(clusterAlias, k -> new CopyOnWriteArrayList<>()).add(indexExpression);
+        }
         swapCluster(clusterAlias, (ca, previous) -> {
             var expr = indexExpression;
             if (previous != null) {
@@ -332,6 +444,27 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
             var displayClusterAlias = Objects.equals(clusterAlias, RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY) ? localCusterName : null;
             return new Cluster(clusterAlias, displayClusterAlias, expr);
         });
+    }
+
+    public void markClusterSearchTook(String clusterAlias) {
+        clustersWithSearchTook.add(clusterAlias);
+    }
+
+    public boolean clusterReportsSearchTook(String clusterAlias) {
+        return clustersWithSearchTook.contains(clusterAlias);
+    }
+
+    /**
+     * The index expressions registered for the cluster through {@link #initCluster}, one per source pattern, or the cluster's
+     * joined {@link Cluster#getIndexExpression()} when none were registered on this instance (for example after deserialization).
+     */
+    public List<String> getIndexExpressions(String clusterAlias) {
+        List<String> expressions = indexExpressionsByCluster.get(clusterAlias);
+        if (expressions != null) {
+            return List.copyOf(expressions);
+        }
+        Cluster cluster = clusterInfo.get(clusterAlias);
+        return cluster == null || Strings.isNullOrBlank(cluster.getIndexExpression()) ? List.of() : List.of(cluster.getIndexExpression());
     }
 
     /**
@@ -361,6 +494,37 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
             }
             return newCluster;
         });
+    }
+
+    /**
+     * Adds {@code incoming} shard counts onto {@code existing} when {@code accumulate} is true (FORK / UNION ALL / FROM-subquery branches
+     * sharing one {@link EsqlExecutionInfo}); otherwise replaces them. Merge branches must add so the query-wide
+     * {@link org.elasticsearch.xpack.esql.plugin.ComputeService#failIfAllShardsFailed} sees every branch's targets, not the last writer.
+     */
+    public static void applyShardCounts(
+        Cluster.Builder builder,
+        Cluster existing,
+        int totalShards,
+        int successfulShards,
+        int skippedShards,
+        int failedShards,
+        boolean accumulate
+    ) {
+        if (accumulate) {
+            builder.setTotalShards(zeroIfNull(existing.getTotalShards()) + totalShards)
+                .setSuccessfulShards(zeroIfNull(existing.getSuccessfulShards()) + successfulShards)
+                .setSkippedShards(zeroIfNull(existing.getSkippedShards()) + skippedShards)
+                .setFailedShards(zeroIfNull(existing.getFailedShards()) + failedShards);
+        } else {
+            builder.setTotalShards(totalShards)
+                .setSuccessfulShards(successfulShards)
+                .setSkippedShards(skippedShards)
+                .setFailedShards(failedShards);
+        }
+    }
+
+    private static int zeroIfNull(Integer value) {
+        return value == null ? 0 : value;
     }
 
     @Override

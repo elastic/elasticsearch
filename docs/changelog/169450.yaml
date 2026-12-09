@@ -1,0 +1,5 @@
+area: Snapshot/Restore
+issues: []
+pr: 169450
+summary: Avoid stale repository in create-snapshot retry
+type: bug

@@ -219,7 +219,8 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
     ) {
         this.leastAvailableSpaceUsage = Map.copyOf(leastAvailableSpaceUsage);
         this.mostAvailableSpaceUsage = Map.copyOf(mostAvailableSpaceUsage);
-        // A simulation hands out snapshots that share their entries, which copying would undo
+        // We retain the LayeredMap because we know it's immutable and it's cheap to add to
+        // in subsequent iterations. Any other map we must copy to ensure it's immutable.
         this.shardSizes = shardSizes instanceof LayeredMap ? shardSizes : Map.copyOf(shardSizes);
         this.shardDataSetSizes = Map.copyOf(shardDataSetSizes);
         this.dataPath = Map.copyOf(dataPath);

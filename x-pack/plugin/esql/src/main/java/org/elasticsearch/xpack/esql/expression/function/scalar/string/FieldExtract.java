@@ -48,6 +48,7 @@ import org.elasticsearch.xpack.esql.stats.SearchStats;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.ParamOrdinal.FIRST;
@@ -85,10 +86,9 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
         .name("field_extract");
 
     /**
-     * The transport version that adds {@link #silentMissingKey} to the wire. It is the version of the flattened keys feature, which is not
-     * released yet; the GA rollout needs a version of its own that follows this change.
+     * The transport version that adds {@link #silentMissingKey} to the wire.
      */
-    private static final TransportVersion SILENT_MISSING_KEY = TransportVersion.fromName("esql_flattened_keys");
+    private static final TransportVersion SILENT_MISSING_KEY = TransportVersion.fromName("esql_field_extract_silent_missing_key");
 
     private final Expression field;
     private final Expression path;
@@ -397,6 +397,23 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
     @Override
     public Expression replaceChildren(List<Expression> newChildren) {
         return new FieldExtract(source(), newChildren.get(0), newChildren.get(1), silentMissingKey);
+    }
+
+    boolean silentMissingKey() {
+        return silentMissingKey;
+    }
+
+    /**
+     * {@link #silentMissingKey} is not a child, so the equality of a function, which compares the children, does not see it.
+     */
+    @Override
+    public boolean equals(Object obj) {
+        return super.equals(obj) && silentMissingKey == ((FieldExtract) obj).silentMissingKey;
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(super.hashCode(), silentMissingKey);
     }
 
     @Override

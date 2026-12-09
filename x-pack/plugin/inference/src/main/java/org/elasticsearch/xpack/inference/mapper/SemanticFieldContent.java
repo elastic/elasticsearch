@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.inference.mapper;
 
 import org.apache.lucene.index.LeafReaderContext;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.ValueFetcher;
 import org.elasticsearch.index.query.SearchExecutionContext;
@@ -58,11 +59,40 @@ public class SemanticFieldContent {
         if (fieldType instanceof SemanticFieldMapper.SemanticFieldType semanticFieldType) {
             fetcher = semanticFieldType.directValueFetcher(context);
         } else {
-            fetcher = new OriginalValuesSemanticFieldValueFetcher(
-                Set.of(fieldType.name()),
-                context.getIndexSettings().getIgnoredSourceFormat()
-            );
+            fetcher = directFetcher(fieldType, context.getIndexSettings());
         }
+        return fetch(fetcher, readerContext, source, docId);
+    }
+
+    /**
+     * Same as {@link #load(MappedFieldType, SearchExecutionContext, LeafReaderContext, Source, int)}, for block loaders, which have no
+     * {@link SearchExecutionContext}.
+     * <p>
+     * Unlike the {@link SearchExecutionContext} overload, this does not handle the legacy {@code semantic_text} format, whose original
+     * values are read differently. Callers must not pass a legacy field; they have to rule it out before calling.
+     */
+    public static SemanticFieldContent load(
+        MappedFieldType fieldType,
+        MappedFieldType.BlockLoaderContext blContext,
+        LeafReaderContext readerContext,
+        Source source,
+        int docId
+    ) throws IOException {
+        ValueFetcher fetcher;
+        if (fieldType instanceof SemanticFieldMapper.SemanticFieldType semanticFieldType) {
+            fetcher = semanticFieldType.directValueFetcher(blContext);
+        } else {
+            fetcher = directFetcher(fieldType, blContext.indexSettings());
+        }
+        return fetch(fetcher, readerContext, source, docId);
+    }
+
+    private static ValueFetcher directFetcher(MappedFieldType fieldType, IndexSettings indexSettings) {
+        return new OriginalValuesSemanticFieldValueFetcher(Set.of(fieldType.name()), indexSettings.getIgnoredSourceFormat());
+    }
+
+    private static SemanticFieldContent fetch(ValueFetcher fetcher, LeafReaderContext readerContext, Source source, int docId)
+        throws IOException {
         fetcher.setNextReader(readerContext);
         return new SemanticFieldContent(fetcher.fetchValues(source, docId, new ArrayList<>()));
     }

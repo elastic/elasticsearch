@@ -904,6 +904,16 @@ public class SparseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase
                 queryPruningOptions.pruningConfig.tokenPruningConfig
             );
             assertQueryContains(expectedQueryClauses, finalizedQuery);
+
+            // The overload that takes the shard's reader instead of a search context builds the same query
+            Query finalizedWithReader = ft.finalizeSparseVectorQuery(
+                context.getIndexReader(),
+                "field",
+                QUERY_VECTORS,
+                queryPruningOptions.prune,
+                queryPruningOptions.pruningConfig.tokenPruningConfig
+            );
+            assertThat(finalizedWithReader, equalTo(finalizedQuery));
         });
     }
 

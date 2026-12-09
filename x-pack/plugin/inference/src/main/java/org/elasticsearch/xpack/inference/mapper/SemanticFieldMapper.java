@@ -44,6 +44,7 @@ import org.elasticsearch.index.mapper.CompositeSyntheticFieldLoader;
 import org.elasticsearch.index.mapper.DocumentParserContext;
 import org.elasticsearch.index.mapper.DocumentParsingException;
 import org.elasticsearch.index.mapper.FieldMapper;
+import org.elasticsearch.index.mapper.IgnoredSourceFieldMapper;
 import org.elasticsearch.index.mapper.IndexType;
 import org.elasticsearch.index.mapper.InferenceFieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
@@ -73,6 +74,7 @@ import org.elasticsearch.inference.InferenceResults;
 import org.elasticsearch.inference.InferenceString;
 import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.inference.VectorType;
+import org.elasticsearch.inference.WeightedToken;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.search.fetch.subphase.FieldAndFormat;
@@ -1224,25 +1226,60 @@ public class SemanticFieldMapper extends FieldMapper implements InferenceFieldMa
          * Chunk offsets are relative to these values.
          */
         protected ValueFetcher directValueFetcher(SearchExecutionContext context) {
-            if (readsOriginalValuesFromDocValues(context)) {
+            return directValueFetcher(
+                readsOriginalValuesFromDocValues(context),
+                context.isSourceEnabled(),
+                context.parentPath(name()),
+                context.getIndexSettings().getIgnoredSourceFormat()
+            );
+        }
+
+        /**
+         * Same as {@link #directValueFetcher(SearchExecutionContext)}, for block loaders, which have no {@link SearchExecutionContext}.
+         * It deliberately does not use {@link MappedFieldType.BlockLoaderContext#sourcePaths}, which also names {@code copy_to} sources.
+         */
+        ValueFetcher directValueFetcher(MappedFieldType.BlockLoaderContext blContext) {
+            return directValueFetcher(
+                readsOriginalValuesFromDocValues(blContext),
+                blContext.mappingLookup().isSourceEnabled(),
+                blContext.parentField(name()),
+                blContext.indexSettings().getIgnoredSourceFormat()
+            );
+        }
+
+        private ValueFetcher directValueFetcher(
+            boolean readsFromDocValues,
+            boolean sourceEnabled,
+            @Nullable String parentPath,
+            IgnoredSourceFieldMapper.IgnoredSourceFormat ignoredSourceFormat
+        ) {
+            if (readsFromDocValues) {
                 // The binary store never holds copy_to values
                 return new OriginalValuesDocValuesFetcher(this, inputDecoder());
             }
 
             final Set<String> sourcePaths;
-            if (context.isSourceEnabled()) {
+            if (sourceEnabled) {
                 // A multi-field's values live under its parent's path in _source
-                String parentPath = context.parentPath(name());
                 sourcePaths = Set.of(parentPath != null ? parentPath : name());
             } else {
                 sourcePaths = Set.of();
             }
 
-            return new OriginalValuesSemanticFieldValueFetcher(sourcePaths, context.getIndexSettings().getIgnoredSourceFormat());
+            return new OriginalValuesSemanticFieldValueFetcher(sourcePaths, ignoredSourceFormat);
         }
 
         protected boolean readsOriginalValuesFromDocValues(SearchExecutionContext context) {
-            return storesOriginalValuesInDocValues && (context.isSourceSynthetic() || context.getMappingLookup().isSourceColumnarStored());
+            return readsOriginalValuesFromDocValues(context.getMappingLookup());
+        }
+
+        /** Same decision as {@link #readsOriginalValuesFromDocValues(SearchExecutionContext)}, for block loaders. */
+        boolean readsOriginalValuesFromDocValues(MappedFieldType.BlockLoaderContext blContext) {
+            return readsOriginalValuesFromDocValues(blContext.mappingLookup());
+        }
+
+        private boolean readsOriginalValuesFromDocValues(MappingLookup mappingLookup) {
+            return storesOriginalValuesInDocValues && (mappingLookup.isSourceSynthetic() || mappingLookup.isSourceColumnarStored());
         }
 
         /** Decodes a value stored in the binary doc-values store into its {@code _source} form; {@code semantic} uses the encoder. */
@@ -1272,16 +1309,9 @@ public class SemanticFieldMapper extends FieldMapper implements InferenceFieldMa
             } else {
                 childQueryBuilder = switch (modelSettings.taskType()) {
                     case SPARSE_EMBEDDING -> {
-                        if (inferenceResults instanceof TextExpansionResults == false) {
-                            throw new IllegalArgumentException(
-                                generateQueryInferenceResultsTypeMismatchMessage(inferenceResults, TextExpansionResults.NAME)
-                            );
-                        }
-
-                        TextExpansionResults textExpansionResults = (TextExpansionResults) inferenceResults;
                         yield new SparseVectorQueryBuilder(
                             inferenceResultsFieldName,
-                            textExpansionResults.getWeightedTokens(),
+                            sparseQueryTokens(inferenceResults),
                             null,
                             null,
                             null,
@@ -1289,22 +1319,7 @@ public class SemanticFieldMapper extends FieldMapper implements InferenceFieldMa
                         );
                     }
                     case TEXT_EMBEDDING, EMBEDDING -> {
-                        if (inferenceResults instanceof MlDenseEmbeddingResults == false) {
-                            throw new IllegalArgumentException(
-                                generateQueryInferenceResultsTypeMismatchMessage(inferenceResults, MlDenseEmbeddingResults.NAME)
-                            );
-                        }
-
-                        MlDenseEmbeddingResults textEmbeddingResults = (MlDenseEmbeddingResults) inferenceResults;
-                        float[] inference = textEmbeddingResults.getInferenceAsFloat();
-                        int dimensions = modelSettings.elementType().dims(inference.length);
-                        assert modelSettings.dimensions() != null
-                            : "Model settings should have dimensions set by now for text embedding models";
-                        if (dimensions != modelSettings.dimensions()) {
-                            throw new IllegalArgumentException(
-                                generateDimensionCountMismatchMessage(dimensions, modelSettings.dimensions())
-                            );
-                        }
+                        float[] inference = denseQueryVector(inferenceResults);
 
                         Integer k = requestSize;
                         if (k != null) {
@@ -1326,6 +1341,37 @@ public class SemanticFieldMapper extends FieldMapper implements InferenceFieldMa
             }
 
             return new NestedQueryBuilder(nestedFieldPath, childQueryBuilder, ScoreMode.Max).boost(boost).queryName(queryName);
+        }
+
+        /**
+         * The query vector of dense inference results, after checking that the results are dense and have the dimensions this field's
+         * model settings declare. Shared by every caller that builds a vector query from inference results, so that all of them reject the
+         * same mismatches.
+         */
+        public float[] denseQueryVector(InferenceResults inferenceResults) {
+            if (inferenceResults instanceof MlDenseEmbeddingResults == false) {
+                throw new IllegalArgumentException(
+                    generateQueryInferenceResultsTypeMismatchMessage(inferenceResults, MlDenseEmbeddingResults.NAME)
+                );
+            }
+
+            float[] inference = ((MlDenseEmbeddingResults) inferenceResults).getInferenceAsFloat();
+            int dimensions = modelSettings.elementType().dims(inference.length);
+            assert modelSettings.dimensions() != null : "Model settings should have dimensions set by now for text embedding models";
+            if (dimensions != modelSettings.dimensions()) {
+                throw new IllegalArgumentException(generateDimensionCountMismatchMessage(dimensions, modelSettings.dimensions()));
+            }
+            return inference;
+        }
+
+        /** The weighted tokens of sparse inference results, after checking that the results are sparse. */
+        public List<WeightedToken> sparseQueryTokens(InferenceResults inferenceResults) {
+            if (inferenceResults instanceof TextExpansionResults == false) {
+                throw new IllegalArgumentException(
+                    generateQueryInferenceResultsTypeMismatchMessage(inferenceResults, TextExpansionResults.NAME)
+                );
+            }
+            return ((TextExpansionResults) inferenceResults).getWeightedTokens();
         }
 
         private String generateQueryInferenceResultsTypeMismatchMessage(InferenceResults inferenceResults, String expectedResultsType) {

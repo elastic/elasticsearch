@@ -811,7 +811,21 @@ public class ObjectMapper extends Mapper {
                 }
                 return true;
             } else if (fieldName.equals("enabled")) {
-                builder.enabled(XContentMapValues.nodeBooleanValue(fieldNode, fieldName + ".enabled"));
+                boolean enabled = XContentMapValues.nodeBooleanValue(fieldNode, fieldName + ".enabled");
+                if (enabled == false && parserContext.getIndexSettings().getMode().isStrictColumnar()) {
+                    // enabled:false is not supported in strict columnar modes: ignore it (so it is absent from the stored mapping)
+                    // instead of failing the index creation.
+                    deprecationLogger.warn(
+                        DeprecationCategory.MAPPINGS,
+                        "columnar_enabled_false",
+                        "[enabled: false] is not supported on object [{}] in [{}] index mode and is ignored; the setting is removed"
+                            + " from the mapping",
+                        builder.leafName(),
+                        parserContext.getIndexSettings().getMode()
+                    );
+                } else {
+                    builder.enabled(enabled);
+                }
                 return true;
             } else if (fieldName.equals(STORE_ARRAY_SOURCE_PARAM)) {
                 if (parserContext.getIndexSettings().getMode().isStrictColumnar()) {

@@ -1049,9 +1049,11 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
     public void testEnabledByPrefixSerializationRoundTrip() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-            MapperService mapperService = createMapperService(settings, mapping(b -> {
+            MapperService mapperService = createMapperService(settings, topMapping(b -> {
+                b.startObject("prefix_properties");
                 b.startObject("attributes").field("enabled", false).endObject();
                 b.startObject("resource").field("enabled", false).endObject();
+                b.endObject();
             }));
 
             String mappingJson1 = mapperService.documentMapper().mappingSource().string();
@@ -1076,11 +1078,17 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
     public void testEnabledByPrefixMergeAddsEntry() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-            MapperService mapperService = createMapperService(settings, mapping(b -> {
+            MapperService mapperService = createMapperService(settings, topMapping(b -> {
+                b.startObject("prefix_properties");
                 b.startObject("attributes").field("enabled", false).endObject();
+                b.endObject();
             }));
 
-            merge(mapperService, mapping(b -> { b.startObject("resource").field("enabled", false).endObject(); }));
+            merge(mapperService, topMapping(b -> {
+                b.startObject("prefix_properties");
+                b.startObject("resource").field("enabled", false).endObject();
+                b.endObject();
+            }));
 
             RootObjectMapper root = mapperService.documentMapper().mapping().getRoot();
             assertEquals(Boolean.FALSE, root.getPrefixProperties().get("attributes").enabled());
@@ -1100,7 +1108,11 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
                     b.endObject();
                 }
                 b.endObject();
+            }));
+            merge(mapperService, topMapping(b -> {
+                b.startObject("prefix_properties");
                 b.startObject("disabled").field("enabled", false).endObject();
+                b.endObject();
             }));
 
             String mappingJson = mapperService.documentMapper().mappingSource().string();
@@ -1133,15 +1145,17 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
         }
     }
 
-    public void testColumnarRejectsRootEnabledFalse() {
+    public void testColumnarDropsRootEnabledFalse() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-            MapperParsingException e = expectThrows(
-                MapperParsingException.class,
-                () -> createMapperService(settings, topMapping(b -> b.field("enabled", false)))
+            MapperService mapperService = createMapperService(settings, topMapping(b -> b.field("enabled", false)));
+            assertWarnings(
+                "[enabled: false] is not supported on object [%s] in [%s] index mode and is ignored; the setting is removed from the mapping"
+                    .formatted(MapperService.SINGLE_MAPPING_NAME, indexMode)
             );
-            assertThat(e.getMessage(), containsString("[enabled] cannot be set to [false] on the root object"));
-            assertThat(e.getMessage(), containsString("strict columnar index modes"));
+            assertTrue(mapperService.documentMapper().mapping().getRoot().isEnabled());
+            String src = mapperService.documentMapper().mappingSource().string();
+            assertFalse(src, src.contains("\"enabled\":false"));
         }
     }
 

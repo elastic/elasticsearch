@@ -5698,9 +5698,9 @@ public class ExternalSourceResolver {
     }
 
     /**
-     * The config the strict declared probe reads the anchor's footer with. A declared dataset is not capped by how many
-     * columns its files have, so for Parquet, the only file-typed reader that enforces {@code schema_max_fields}, the
-     * probe raises the cap to its ceiling; the reader charges the schema it flattens to the breaker instead. The key is
+     * The config the strict declared probe reads the anchor's footer with. The probe only checks the declared types
+     * against the file, so the file's width should not fail it: for Parquet the probe raises {@code schema_max_fields}
+     * to its ceiling, and the reader charges the schema it flattens to the breaker instead. The key is
      * part of the reader's config identity, so the probe's schema cache entry is kept apart from the inferred one, which
      * stays capped.
      */

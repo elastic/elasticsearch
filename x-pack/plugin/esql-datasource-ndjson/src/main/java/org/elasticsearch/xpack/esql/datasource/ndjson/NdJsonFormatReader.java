@@ -106,7 +106,7 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
     /**
      * The most fields a sample is read for when the read's schema is already settled, so the sample is not resolving
      * the read's schema. The ceiling {@code schema_max_fields} itself accepts, since no schema wider than that can be
-     * read. Mirrors {@code CsvFormatReader.MAX_HEADER_SPLIT_COLUMNS}.
+     * read.
      */
     static final int MAX_SETTLED_SCHEMA_FIELDS = ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS;
 

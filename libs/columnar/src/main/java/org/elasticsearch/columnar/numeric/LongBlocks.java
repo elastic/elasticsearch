@@ -13,7 +13,9 @@ import org.apache.lucene.store.DataInput;
 import org.apache.lucene.store.DataOutput;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
+import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.substrate.BlockBytesCodec;
+import org.elasticsearch.columnar.substrate.DiskSpans;
 import org.elasticsearch.columnar.substrate.MonotonicReader;
 import org.elasticsearch.columnar.substrate.MonotonicWriter;
 
@@ -39,6 +41,7 @@ public final class LongBlocks {
         byte terminalId,
         byte[] transformIds,
         long valuesOffset,
+        long valuesLength,
         MonotonicWriter.Table blockOffsets
     ) {
         /** How many blocks the sequence occupies. */
@@ -46,7 +49,13 @@ public final class LongBlocks {
             return (numValues + blockSize - 1) / blockSize;
         }
 
-        public void writeTo(DataOutput out) throws IOException {
+        /** Adds the sequence to {@code spans}, its values in {@code valuesFile} and where each block begins in the navigation file. */
+        public void addSpans(DiskSpans spans, DiskSpans.File valuesFile) {
+            spans.add(valuesFile, valuesOffset, valuesLength);
+            spans.add(DiskSpans.File.NAVIGATION, blockOffsets);
+        }
+
+        public void writeTo(DataOutput out, FormatVersion formatVersion) throws IOException {
             out.writeVLong(numValues);
             out.writeVInt(blockSize);
             out.writeByte(blockBytesCodecId);
@@ -54,13 +63,16 @@ public final class LongBlocks {
             out.writeVInt(transformIds.length);
             out.writeBytes(transformIds, 0, transformIds.length);
             out.writeVLong(valuesOffset);
+            if (formatVersion.onOrAfter(FormatVersion.VERSION_VALUES_LENGTH)) {
+                out.writeVLong(valuesLength);
+            }
             out.writeVLong(blockOffsets.dataOffset());
             out.writeVLong(blockOffsets.dataLength());
             out.writeVInt(blockOffsets.meta().length);
             out.writeBytes(blockOffsets.meta(), 0, blockOffsets.meta().length);
         }
 
-        public static Metadata readFrom(DataInput in) throws IOException {
+        public static Metadata readFrom(DataInput in, FormatVersion formatVersion) throws IOException {
             final long numValues = in.readVLong();
             final int blockSize = in.readVInt();
             final byte codecId = in.readByte();
@@ -68,6 +80,9 @@ public final class LongBlocks {
             final byte[] transformIds = new byte[in.readVInt()];
             in.readBytes(transformIds, 0, transformIds.length);
             final long valuesOffset = in.readVLong();
+            final long valuesLength = formatVersion.onOrAfter(FormatVersion.VERSION_VALUES_LENGTH)
+                ? in.readVLong()
+                : FormatVersion.UNKNOWN_LENGTH;
             final long offsetsData = in.readVLong();
             final long offsetsLength = in.readVLong();
             final byte[] offsetsMeta = new byte[in.readVInt()];
@@ -79,6 +94,7 @@ public final class LongBlocks {
                 terminalId,
                 transformIds,
                 valuesOffset,
+                valuesLength,
                 new MonotonicWriter.Table(offsetsData, offsetsLength, offsetsMeta)
             );
         }
@@ -151,6 +167,7 @@ public final class LongBlocks {
                 pipeline.terminalId(),
                 pipeline.transformIds(),
                 start,
+                written(),
                 blockOffsets.finish()
             );
         }

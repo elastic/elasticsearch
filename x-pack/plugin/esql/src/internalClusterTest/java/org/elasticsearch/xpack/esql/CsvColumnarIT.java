@@ -192,7 +192,10 @@ public class CsvColumnarIT extends CsvIT {
         // the original _source for these fields and rejects index creation with
         // "field [kw] cannot reconstruct _source from doc values".
         "normalized_keyword",
-        "normalized_keyword_unmapped"
+        "normalized_keyword_unmapped",
+        // copy_to is rejected in columnar index mode: "[copy_to] is not allowed on field [summary]
+        // in [columnar] index mode". The dataset needs copy_to: body, so it cannot be loaded.
+        "semantic_chunks"
     );
 
     public CsvColumnarIT(

@@ -1,0 +1,20 @@
+countRows
+required_capability: semantic_text_field_caps
+
+FROM semantic_chunks
+| STATS rows = COUNT(*);
+
+rows:long
+8
+;
+
+countRowsWithBody
+required_capability: semantic_text_field_caps
+
+FROM semantic_chunks
+| WHERE body IS NOT NULL
+| STATS rows = COUNT(*);
+
+rows:long
+7
+;

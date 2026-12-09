@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 168792
+pr: 169352
+summary: Reject empty settings for S3, GCS and Azure data sources at creation time
+type: enhancement

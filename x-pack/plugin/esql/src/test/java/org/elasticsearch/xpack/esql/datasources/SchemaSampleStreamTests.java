@@ -31,7 +31,7 @@ import static org.hamcrest.Matchers.lessThan;
 
 /**
  * The schema-sample GET is a prefix. A reader that continues gets a short follow-up, not another full budget.
- * Close drains the current range. {@link SchemaSampleStream#abort} drops it.
+ * Close drains at most the pool threshold of the current range. {@link SchemaSampleStream#abort} drops it.
  */
 public class SchemaSampleStreamTests extends ESTestCase {
 
@@ -102,6 +102,18 @@ public class SchemaSampleStreamTests extends ESTestCase {
         }
         assertEquals("a short body must not be re-opened as a premature end", 1, object.ranges.size());
         assertEquals(4096L, object.ranges.get(0)[1]);
+    }
+
+    /** A finished sample does not download the rest of a range that is far larger than the pool threshold. */
+    public void testCloseStopsAfterThePoolThreshold() throws IOException {
+        CountingObject object = new CountingObject(1_000_000);
+        long budget = 256 * 1024;
+        try (InputStream in = SchemaSampleStream.open(object, budget)) {
+            assertEquals(100, in.read(new byte[100]));
+        }
+        assertEquals(0, object.wholeOpens);
+        assertEquals(1, object.ranges.size());
+        assertEquals(100L + DecompressingStorageObject.MAX_TRAILING_DRAIN_BYTES + 1, object.bytesRead);
     }
 
     public void testAbortDoesNotDrain() throws IOException {

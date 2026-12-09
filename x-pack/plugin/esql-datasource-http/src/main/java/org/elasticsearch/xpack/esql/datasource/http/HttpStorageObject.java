@@ -240,6 +240,19 @@ public final class HttpStorageObject extends AbstractMeteredStorageObject {
         throw (IOException) mapped;
     }
 
+    /** Releases an error-response body the caller will not read. Never throws. */
+    private static void closeUnusedBody(InputStream body) {
+        if (body == null) {
+            return;
+        }
+        try {
+            body.close();
+        } catch (Exception e) {
+            // Closing the unused body must not turn an empty object into a read failure.
+            logger.debug("failed to close unused http body", e);
+        }
+    }
+
     /**
      * Best-effort read of a truncated, UTF-8 error-response body for inclusion in a failure message.
      * Reads at most {@link #MAX_ERROR_BODY_BYTES} and closes the stream. Never throws: error-body
@@ -304,9 +317,11 @@ public final class HttpStorageObject extends AbstractMeteredStorageObject {
                 } else if ((toEnd || position == 0L) && statusCode == HttpStatus.SC_REQUESTED_RANGE_NOT_SATISFIABLE) {
                     // Open-ended read past the end, or a closed range that starts at byte 0 of an empty object.
                     // Pin the length so a retry layer does not treat the empty body as a premature end.
+                    // The error-response body is not the object. Close it; the empty stream below does not.
                     if (position == 0L) {
                         cachedLength = 0L;
                     }
+                    closeUnusedBody(response.body());
                     return InputStream.nullInputStream();
                 } else {
                     long retryAfterMs = ExternalUnavailableException.parseRetryAfterMs(

@@ -31,7 +31,7 @@ final class RangedPrefixInputStream extends InputStream {
 
     private static final Logger logger = LogManager.getLogger(RangedPrefixInputStream.class);
 
-    /** First follow-up range. Small so the tail drained on close stays near the pool threshold. */
+    /** First follow-up range. Small, and never larger than the sample budget. */
     static final int FOLLOW_UP_RANGE_BYTES = 64 * 1024;
 
     private static final int MAX_FOLLOW_UP_RANGE_BYTES = 1024 * 1024;
@@ -103,30 +103,42 @@ final class RangedPrefixInputStream extends InputStream {
     }
 
     /**
-     * Reads the current body to its end, then closes it. Does not open another range.
-     * A fault while draining falls through to {@code close}, which aborts a large leftover.
+     * Drains at most {@link DecompressingStorageObject#MAX_TRAILING_DRAIN_BYTES} of the current body, then closes it.
+     * A larger leftover is aborted by that {@code close}, the same threshold the rest of the read path uses.
+     * Does not open another range. A fault while draining does not fail a sample that is already in hand:
+     * provider streams throw {@link RuntimeException} for a transport error.
      */
-    void drainAndClose() throws IOException {
+    void drainAndClose() {
         seal();
-        if (aborted) {
-            closeCurrent();
-            return;
-        }
-        InputStream body = current;
-        if (body == null) {
-            return;
-        }
-        InputStream raw = ResumeBypassingStorageObject.withoutResume(object, body);
-        byte[] buf = new byte[8192];
-        try {
-            while (raw.read(buf) >= 0) {
-                // count is the provider stream's; this loop only reaches its end
+        if (aborted || current == null) {
+            try {
+                closeCurrent();
+            } catch (IOException | RuntimeException e) {
+                logger.debug("schema sample close failed", e);
             }
-        } catch (IOException e) {
-            // The sample is already in hand. A fault while discarding the tail must not fail it.
+            return;
+        }
+        InputStream raw = ResumeBypassingStorageObject.withoutResume(object, current);
+        byte[] buf = new byte[8192];
+        int cap = DecompressingStorageObject.MAX_TRAILING_DRAIN_BYTES;
+        long trailing = 0;
+        try {
+            while (trailing <= cap) {
+                int len = (int) Math.min(buf.length, cap + 1L - trailing);
+                int n = raw.read(buf, 0, len);
+                if (n < 0) {
+                    break;
+                }
+                trailing += n;
+            }
+        } catch (IOException | RuntimeException e) {
             logger.debug("schema sample drain failed; dropping the rest of the range", e);
         } finally {
-            closeCurrent();
+            try {
+                closeCurrent();
+            } catch (IOException | RuntimeException e) {
+                logger.debug("schema sample close failed", e);
+            }
         }
     }
 

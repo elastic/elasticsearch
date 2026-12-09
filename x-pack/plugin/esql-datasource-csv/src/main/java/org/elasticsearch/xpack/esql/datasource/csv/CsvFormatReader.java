@@ -1841,8 +1841,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
         throws IOException {
         String sourceLocation = object.path().objectName();
         InputStream stream = SchemaSampleStream.open(object, schemaSampleBytes);
-        // A finished sample drains the ranged body so the connection returns to the pool. A typed
-        // header is one line, and a failed sample must not transfer the rest of the range: both abort.
+        // A finished sample drains a short tail so the connection can return to the pool. A leftover
+        // past the pool threshold is dropped. A typed header, and a failed sample, abort.
         boolean drain = false;
         try {
             CsvLogicalRecordReader recordReader = openLeadingRecords(stream);

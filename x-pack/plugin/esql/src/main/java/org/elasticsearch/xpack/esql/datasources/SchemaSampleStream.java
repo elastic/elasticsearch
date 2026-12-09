@@ -88,7 +88,8 @@ public final class SchemaSampleStream extends InputStream {
         }
         try {
             stream.close();
-        } catch (IOException e) {
+        } catch (Exception e) {
+            // IOException from the codec, or an unchecked transport error while discarding the tail.
             logger.debug("schema sample close failed", e);
         }
     }

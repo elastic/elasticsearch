@@ -197,6 +197,8 @@ export interface JobReportSummary {
   realFailures: number;
   exemptedFailures: number;
   suiteTimeouts: number;
+  // Only classifies the outcome; not part of the payload.
+  tempDirExhaustedMarkers: number;
   totalCases: number;
   failingClasses: string[];
 }
@@ -211,6 +213,7 @@ export function summarizeJobReport(report: FlakinessReport): JobReportSummary {
     realFailures: report.totals.realFailures,
     exemptedFailures: report.totals.exemptedFailures,
     suiteTimeouts: report.totals.suiteTimeoutMarkers,
+    tempDirExhaustedMarkers: report.totals.tempDirExhaustedMarkers,
     totalCases: report.batches.reduce((acc, b) => acc + b.totalCases, 0),
     failingClasses: [...new Set(failing.map((t) => t.className))].slice(0, MAX_FAILING_CLASSES),
   };
@@ -222,7 +225,14 @@ export function summarizeJobReport(report: FlakinessReport): JobReportSummary {
 // file's rc is the most important signal anyway.
 async function buildPayload(statusWithSignals: JobStatusWithSignals): Promise<FlakinessPayload> {
   const { jobId } = statusWithSignals;
-  let summary: JobReportSummary = { realFailures: 0, exemptedFailures: 0, suiteTimeouts: 0, totalCases: 0, failingClasses: [] };
+  let summary: JobReportSummary = {
+    realFailures: 0,
+    exemptedFailures: 0,
+    suiteTimeouts: 0,
+    tempDirExhaustedMarkers: 0,
+    totalCases: 0,
+    failingClasses: [],
+  };
   try {
     const dir = process.env.CI ? downloadJobReports(jobId) : join(JOBS_DIR, jobId);
     summary = summarizeJobReport(await analyzeReports([dir]));
@@ -237,12 +247,14 @@ export function payloadFromSummary(statusWithSignals: JobStatusWithSignals, summ
   // Split the classification-only signals from the fields that belong in the
   // payload (spread below).
   const { oomDetected, taskSkipped, ...status } = statusWithSignals;
-  const { realFailures, exemptedFailures, suiteTimeouts, totalCases, failingClasses } = summary;
+  const { realFailures, exemptedFailures, suiteTimeouts, tempDirExhaustedMarkers, totalCases, failingClasses } = summary;
   const derived = deriveOutcome({
     rc: status.rc,
     durationSec: status.durationSec,
     realFailures,
     exemptedFailures,
+    suiteTimeoutMarkers: suiteTimeouts,
+    tempDirExhaustedMarkers,
     totalCases,
     timeoutThresholdSec: INNER_TIMEOUT_SEC,
     oomDetected,

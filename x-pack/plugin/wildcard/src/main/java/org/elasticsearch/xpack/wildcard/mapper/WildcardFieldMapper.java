@@ -80,6 +80,7 @@ import org.elasticsearch.index.mapper.BatchMappingContext;
 import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 import org.elasticsearch.index.mapper.BinaryDocValuesSyntheticFieldLoaderLayer;
 import org.elasticsearch.index.mapper.BlockLoader;
+import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.index.mapper.CompositeSyntheticFieldLoader;
 import org.elasticsearch.index.mapper.CustomDocValuesField;
 import org.elasticsearch.index.mapper.DocumentParserContext;
@@ -1216,9 +1217,11 @@ public class WildcardFieldMapper extends FieldMapper {
                         postPrefixTokens.add(token);
                     }
                     // Take every 3rd ngram so they are all disjoint. Our calculation for min_should_match
-                    // number relies on there being no overlaps
+                    // number relies on each edit breaking at most one of them. A transposition changes two adjacent characters, which
+                    // could be in two ngrams that follow each other, so with transpositions we take every 4th ngram. That leaves a
+                    // character between the ngrams, so no two adjacent characters are in different ones.
                     tokenNumber++;
-                    if (tokenNumber == 3) {
+                    if (tokenNumber == (transpositions ? NGRAM_SIZE + 1 : NGRAM_SIZE)) {
                         tokenNumber = 0;
                     }
                 }
@@ -1516,7 +1519,7 @@ public class WildcardFieldMapper extends FieldMapper {
             } else {
                 createFields(value, parseDoc, fields);
             }
-        } else if (fieldType().usesArrayOrderBinaryDocValues() && MultiValuedBinaryDocValuesField.keepsNullSlot(context, indexMode)) {
+        } else if (fieldType().usesArrayOrderBinaryDocValues() && ColumnarNullPolicy.keepsNullSlot(context)) {
             // In-order path: preserve the null's position. A value that tripped ignore_above (value != null) records no slot,
             // matching the legacy sort-and-dedup path where ignored values are simply dropped. A null that is not an element of
             // the field's own array has no position to preserve and is the field being absent; see keepsNullSlot.
@@ -1621,6 +1624,7 @@ public class WildcardFieldMapper extends FieldMapper {
             int lastValueLength = 0;
             boolean hasNonNull = false;
             final boolean strictColumnar = indexMode.isStrictColumnar();
+            final boolean dropsNulls = ColumnarNullPolicy.dropsNulls(indexMode, indexVersionCreated);
 
             while (true) {
                 final int nextDoc = cursor.nextDoc();
@@ -1653,8 +1657,10 @@ public class WildcardFieldMapper extends FieldMapper {
                     if (nullValueBytes != null) {
                         binaryValue = nullValueBytes;
                     } else {
-                        pos = MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.appendSlot(docBlob, pos, null);
-                        docSlotCount++;
+                        if (dropsNulls == false) {
+                            pos = MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.appendSlot(docBlob, pos, null);
+                            docSlotCount++;
+                        }
                         continue;
                     }
                 }

@@ -364,7 +364,8 @@ public class ReindexRequest extends AbstractBulkIndexByPaginatedSearchRequest<Re
                 builder.rawField("query", remoteInfo.getQuery().streamInput(), RemoteInfo.QUERY_CONTENT_TYPE.type());
             }
             builder.array("index", getSearchRequest().indices());
-            if (getSearchRequest().isRoutingFromSlice()) {
+            // A source marked as reading every slice of a slice-enabled index names no slice, like the request that produced it
+            if (getSearchRequest().searchSlice() != null) {
                 assert SliceIndexing.SLICE_FEATURE_FLAG.isEnabled();
                 builder.field(SliceIndexing.FIELD_NAME, getSearchRequest().searchSlice());
             }

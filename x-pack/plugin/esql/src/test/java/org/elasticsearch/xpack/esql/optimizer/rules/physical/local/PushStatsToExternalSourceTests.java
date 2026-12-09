@@ -25,24 +25,32 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.predicate.regex.WildcardPattern;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
+import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
+import org.elasticsearch.xpack.esql.datasources.PartitionMetadata;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
 import org.elasticsearch.xpack.esql.datasources.TextAggregatePushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
 import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
+import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
+import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Max;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Min;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.Abs;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.ToLower;
@@ -56,10 +64,12 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
 import org.elasticsearch.xpack.esql.optimizer.ExternalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
+import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.LocalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
@@ -97,6 +107,26 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
         assertNotNull(page);
         assertEquals(1, page.getPositionCount());
         assertEquals(1000L, as(page.getBlock(0), LongBlock.class).getLong(0));
+    }
+
+    /**
+     * Page-1 stats would fold {@code COUNT(*)} to 1000. A listing continuation means later pages
+     * exist, so the fold must refuse rather than return the page-1 count.
+     */
+    public void testNotPushedWithListingContinuation() {
+        ExternalSourceExec ext = externalSource(statsMetadata(1000L, null, null, null)).withListingContinuation(listingContinuation());
+        var agg = aggregateExec(ext, countStarAlias());
+        PhysicalPlan result = applyRule(agg);
+        as(result, AggregateExec.class);
+        assertSame(agg, result);
+    }
+
+    public void testNotPushedWithListingContinuationInInitialMode() {
+        ExternalSourceExec ext = externalSource(statsMetadata(1000L, null, null, null)).withListingContinuation(listingContinuation());
+        var agg = aggregateExec(AggregatorMode.INITIAL, ext, countStarAlias());
+        PhysicalPlan result = applyRule(agg);
+        as(result, AggregateExec.class);
+        assertSame(agg, result);
     }
 
     public void testCountFieldPushedDown() {
@@ -289,6 +319,19 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
 
         LocalSourceExec local = as(applyRule(agg), LocalSourceExec.class);
         assertEquals(600L, as(local.supplier().get().getBlock(0), LongBlock.class).getLong(0));
+    }
+
+    public void testNotPushedWithListingContinuationOnMultiSplit() {
+        ExternalSourceExec ext = externalSourceWithSplits(
+            Map.of(),
+            buildSplitStats(100L, null, null, null),
+            buildSplitStats(200L, null, null, null),
+            buildSplitStats(300L, null, null, null)
+        ).withListingContinuation(listingContinuation());
+        var agg = aggregateExec(ext, countStarAlias());
+        PhysicalPlan result = applyRule(agg);
+        as(result, AggregateExec.class);
+        assertSame(agg, result);
     }
 
     public void testNotPushedWithMixedStatsAndNoStats() {
@@ -716,29 +759,221 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
         assertEquals(1000L, as(local.supplier().get().getBlock(0), LongBlock.class).getLong(0));
     }
 
+    public void testCoveringMatchPlusCountWhereStaysAggregateExec() {
+        assertCoveringMatchRefusesPerAggFilter(countStarWhere(greaterThanOf(AGE, of(0))));
+    }
+
+    public void testCoveringMatchPlusMinWhereStaysAggregateExec() {
+        assertCoveringMatchRefusesPerAggFilter(alias("mn", new Min(Source.EMPTY, AGE).withFilter(greaterThanOf(AGE, of(0)))));
+    }
+
+    public void testCoveringMatchPlusSumWhereStaysAggregateExec() {
+        assertCoveringMatchRefusesPerAggFilter(alias("s", new Sum(Source.EMPTY, AGE).withFilter(greaterThanOf(AGE, of(0)))));
+    }
+
+    public void testCoveringMatchPlusPushedLimitStaysAggregateExec() {
+        SplitStats a = buildSplitStatsWithMinMax("age", 30, 50, 500L, 0L);
+        SplitStats b = buildSplitStatsWithMinMax("age", 60, 80, 200L, 0L);
+        ExternalSourceExec ext = externalSourceWithSplits(Map.of(), a, b).withPushedLimit(50);
+        var agg = coveringCount(ext, greaterThanOf(AGE, of(20)));
+        PhysicalPlan result = applyRule(agg);
+        as(result, AggregateExec.class);
+        assertNull(matchInitialPage(result));
+        assertEquals(2, remainingSplits(result).size());
+    }
+
+    public void testCoveringMatchPlusListingContinuationStaysAggregateExec() {
+        SplitStats a = buildSplitStatsWithMinMax("age", 30, 50, 500L, 0L);
+        SplitStats b = buildSplitStatsWithMinMax("age", 60, 80, 200L, 0L);
+        ExternalSourceExec ext = externalSourceWithSplits(Map.of(), a, b).withListingContinuation(listingContinuation());
+        var agg = coveringCount(ext, greaterThanOf(AGE, of(20)));
+        PhysicalPlan result = applyRule(agg);
+        as(result, AggregateExec.class);
+        assertNull(matchInitialPage(result));
+        assertEquals(2, remainingSplits(result).size());
+    }
+
+    public void testLimitExecBelowAggregateStaysAggregateExec() {
+        // extractExternalSource does not unwrap LimitExec, so the rule never sees the source.
+        SplitStats a = buildSplitStatsWithMinMax("age", 30, 50, 500L, 0L);
+        ExternalSourceExec ext = externalSourceWithSplits(Map.of(), a);
+        LimitExec limit = new LimitExec(Source.EMPTY, ext, new Literal(Source.EMPTY, 10, DataType.INTEGER), null);
+        var agg = aggregateExec(AggregatorMode.INITIAL, limit, countStarAlias());
+        PhysicalPlan result = applyRule(agg);
+        as(result, AggregateExec.class);
+        assertNull(matchInitialPage(result));
+        assertThat(result, instanceOf(AggregateExec.class));
+        assertFalse(result instanceof LocalSourceExec);
+    }
+
+    public void testLimitExecAboveCoveringUnfilteredStatsStillFolds() {
+        SplitStats a = buildSplitStatsWithMinMax("age", 30, 50, 500L, 0L);
+        SplitStats b = buildSplitStatsWithMinMax("age", 60, 80, 200L, 0L);
+        ExternalSourceExec ext = externalSourceWithSplits(Map.of(), a, b);
+        var agg = coveringCount(ext, greaterThanOf(AGE, of(20)));
+        LocalSourceExec local = as(applyRule(agg), LocalSourceExec.class);
+        assertEquals(700L, as(local.supplier().get().getBlock(0), LongBlock.class).getLong(0));
+        LimitExec above = new LimitExec(Source.EMPTY, agg, new Literal(Source.EMPTY, 1, DataType.INTEGER), null);
+        assertThat(above.child(), instanceOf(AggregateExec.class));
+        assertThat(applyRule((AggregateExec) above.child()), instanceOf(LocalSourceExec.class));
+    }
+
     /**
-     * Stage 1 refuses hybrid fold: a MATCH interior plus an AMBIGUOUS edge must keep
-     * {@code AggregateExec}. Hybrid (fold MATCH from metadata, scan the rest) would
-     * replace this with {@code LocalSourceExec}. These fixtures are the follow-up gate.
+     * Mixed MATCH + AMBIGUOUS in INITIAL: keep {@code AggregateExec}, leave only the AMBIGUOUS
+     * split on the source, and attach an INITIAL MATCH page (COUNT = MATCH rowCounts).
      */
-    public void testDoesNotHybridFoldMatchPlusAmbiguousRange() {
+    public void testHybridFoldMatchPlusAmbiguousRange() {
         SplitStats match = buildSplitStatsWithMinMax("age", 30, 50, 500L, 0L);
         SplitStats ambiguous = buildSplitStatsWithMinMax("age", 10, 80, 500L, 0L);
-        assertDoesNotHybridFold(greaterThanOf(AGE, of(20)), match, ambiguous);
-        assertDoesNotHybridFold(new MvInRange(Source.EMPTY, AGE, of(20), of(90)), match, ambiguous);
+        assertHybridFold(greaterThanOf(AGE, of(20)), match, ambiguous, 30, 50, 500L);
+        assertHybridFold(new MvInRange(Source.EMPTY, AGE, of(20), of(90)), match, ambiguous, 30, 50, 500L);
     }
 
-    public void testDoesNotHybridFoldMatchPlusAmbiguousEquals() {
+    public void testHybridFoldMatchPlusAmbiguousEquals() {
         SplitStats match = buildSplitStatsWithMinMax("age", 42, 42, 100L, 0L);
         SplitStats ambiguous = buildSplitStatsWithMinMax("age", 1, 100, 100L, 0L);
-        assertDoesNotHybridFold(equalsOf(AGE, of(42)), match, ambiguous);
-        assertDoesNotHybridFold(new In(Source.EMPTY, AGE, List.of(of(42), of(99))), match, ambiguous);
+        assertHybridFold(equalsOf(AGE, of(42)), match, ambiguous, 42, 42, 100L);
+        assertHybridFold(new In(Source.EMPTY, AGE, List.of(of(42), of(99))), match, ambiguous, 42, 42, 100L);
     }
 
-    public void testDoesNotHybridFoldMatchPlusAmbiguousIsNotNull() {
+    public void testHybridFoldMatchPlusAmbiguousIsNotNull() {
         SplitStats match = buildSplitStatsWithMinMax("age", 30, 50, 100L, 0L);
         SplitStats ambiguous = buildSplitStatsWithMinMax("age", 30, 50, 100L, 10L);
-        assertDoesNotHybridFold(new IsNotNull(Source.EMPTY, AGE), match, ambiguous);
+        assertHybridFold(new IsNotNull(Source.EMPTY, AGE), match, ambiguous, 30, 50, 100L);
+    }
+
+    public void testAllMatchStillLocalSourceExec() {
+        SplitStats a = buildSplitStatsWithMinMax("age", 30, 50, 500L, 0L);
+        SplitStats b = buildSplitStatsWithMinMax("age", 60, 80, 200L, 0L);
+        ExternalSourceExec ext = externalSourceWithSplits(Map.of(), a, b);
+        var agg = coveringMinMaxCount(AggregatorMode.INITIAL, ext, greaterThanOf(AGE, of(20)));
+        LocalSourceExec local = as(applyRule(agg), LocalSourceExec.class);
+        Page page = local.supplier().get();
+        assertEquals(30, as(page.getBlock(0), IntBlock.class).getInt(0));
+        assertEquals(80, as(page.getBlock(2), IntBlock.class).getInt(0));
+        assertEquals(700L, as(page.getBlock(4), LongBlock.class).getLong(0));
+    }
+
+    public void testUnsetValueCountOnCoveringSplitIsAmbiguous() {
+        SplitStats coveringNoValueCount = buildSplitStatsWithMinMaxNoValueCount("age", 30, 50, 500L, 0L);
+        SplitStats match = buildSplitStatsWithMinMax("age", 60, 80, 200L, 0L);
+        ExternalSourceExec ext = externalSourceWithSplits(Map.of(), coveringNoValueCount, match);
+        var agg = coveringMinMaxCount(AggregatorMode.INITIAL, ext, greaterThanOf(AGE, of(20)));
+        PhysicalPlan result = applyRule(agg);
+        AggregateExec remaining = as(result, AggregateExec.class);
+        ExternalSourceExec source = ExternalSourceAggregatePushdown.findExternalSource(remaining.child());
+        assertEquals(1, source.splits().size());
+        assertEquals(500L, source.splits().getFirst().splitStats().rowCount());
+        Page page = source.matchInitialPage().get();
+        assertEquals(60, as(page.getBlock(0), IntBlock.class).getInt(0));
+        assertEquals(80, as(page.getBlock(2), IntBlock.class).getInt(0));
+        assertEquals(200L, as(page.getBlock(4), LongBlock.class).getLong(0));
+    }
+
+    public void testNullCountOnOtherwiseCoveringSplitIsNotMatch() {
+        SplitStats nullableCovering = buildSplitStatsWithMinMax("age", 30, 80, 500L, 10L);
+        ExternalSourceExec ext = externalSourceWithSplits(Map.of(), nullableCovering);
+        var agg = coveringMinMaxCount(AggregatorMode.INITIAL, ext, greaterThanOf(AGE, of(20)));
+        PhysicalPlan result = applyRule(agg);
+        as(result, AggregateExec.class);
+        assertNull(matchInitialPage(result));
+        assertEquals(1, remainingSplits(result).size());
+    }
+
+    public void testMixedPlusCountWhereDoesNotAttachMatchPage() {
+        SplitStats match = buildSplitStatsWithMinMax("age", 30, 50, 500L, 0L);
+        SplitStats ambiguous = buildSplitStatsWithMinMax("age", 10, 80, 500L, 0L);
+        ExternalSourceExec ext = externalSourceWithSplits(Map.of(), match, ambiguous);
+        var agg = aggregateExec(
+            AggregatorMode.INITIAL,
+            new FilterExec(Source.EMPTY, ext, greaterThanOf(AGE, of(20))),
+            countStarWhere(greaterThanOf(AGE, of(0)))
+        );
+        PhysicalPlan result = applyRule(agg);
+        as(result, AggregateExec.class);
+        assertNull(matchInitialPage(result));
+        assertEquals(2, remainingSplits(result).size());
+    }
+
+    public void testCoalescedMatchAndMissBesideTopLevelMatchStillFolds() {
+        SplitStats matchChild = buildSplitStatsWithMinMax("age", 30, 50, 500L, 0L);
+        SplitStats missChild = buildSplitStatsWithMinMax("age", 1, 15, 200L, 0L);
+        SplitStats topMatch = buildSplitStatsWithMinMax("age", 60, 80, 100L, 0L);
+        ExternalSourceExec ext = externalSourceWithSplitList(
+            new CoalescedSplit("parquet", List.of(fileSplit(0, matchChild), fileSplit(1, missChild))),
+            fileSplit(2, topMatch)
+        );
+        var agg = coveringMinMaxCount(AggregatorMode.INITIAL, ext, greaterThanOf(AGE, of(20)));
+        LocalSourceExec local = as(applyRule(agg), LocalSourceExec.class);
+        Page page = local.supplier().get();
+        assertEquals(30, as(page.getBlock(0), IntBlock.class).getInt(0));
+        assertEquals(80, as(page.getBlock(2), IntBlock.class).getInt(0));
+        assertEquals(600L, as(page.getBlock(4), LongBlock.class).getLong(0));
+    }
+
+    public void testCoalescedMatchPlusAmbiguousDoesNotFoldMatchChild() {
+        SplitStats matchChild = buildSplitStatsWithMinMax("age", 30, 50, 500L, 0L);
+        SplitStats ambChild = buildSplitStatsWithMinMax("age", 10, 80, 200L, 0L);
+        SplitStats topMatch = buildSplitStatsWithMinMax("age", 60, 80, 100L, 0L);
+        CoalescedSplit glue = new CoalescedSplit("parquet", List.of(fileSplit(0, matchChild), fileSplit(1, ambChild)));
+        ExternalSourceExec ext = externalSourceWithSplitList(glue, fileSplit(2, topMatch));
+        var agg = coveringMinMaxCount(AggregatorMode.INITIAL, ext, greaterThanOf(AGE, of(20)));
+        PhysicalPlan result = applyRule(agg);
+        ExternalSourceExec source = ExternalSourceAggregatePushdown.findExternalSource(((AggregateExec) result).child());
+        assertEquals(List.of(glue), source.splits());
+        Page page = source.matchInitialPage().get();
+        assertEquals(60, as(page.getBlock(0), IntBlock.class).getInt(0));
+        assertEquals(80, as(page.getBlock(2), IntBlock.class).getInt(0));
+        assertEquals(100L, as(page.getBlock(4), LongBlock.class).getLong(0));
+    }
+
+    public void testCoalescedConstantInValuesBesideTopLevelMatchStillFolds() {
+        SplitStats fortyTwo = buildSplitStatsWithMinMax("age", 42, 42, 100L, 0L);
+        SplitStats ninetyNine = buildSplitStatsWithMinMax("age", 99, 99, 50L, 0L);
+        SplitStats topMatch = buildSplitStatsWithMinMax("age", 42, 42, 10L, 0L);
+        ExternalSourceExec ext = externalSourceWithSplitList(
+            new CoalescedSplit("parquet", List.of(fileSplit(0, fortyTwo), fileSplit(1, ninetyNine))),
+            fileSplit(2, topMatch)
+        );
+        var agg = coveringMinMaxCount(AggregatorMode.INITIAL, ext, new In(Source.EMPTY, AGE, List.of(of(42), of(99))));
+        LocalSourceExec local = as(applyRule(agg), LocalSourceExec.class);
+        Page page = local.supplier().get();
+        assertEquals(42, as(page.getBlock(0), IntBlock.class).getInt(0));
+        assertEquals(99, as(page.getBlock(2), IntBlock.class).getInt(0));
+        assertEquals(160L, as(page.getBlock(4), LongBlock.class).getLong(0));
+    }
+
+    public void testHybridMatchPageSurvivesInfoRebuildAndWithAttributes() {
+        SplitStats match = buildSplitStatsWithMinMax("age", 30, 50, 500L, 0L);
+        SplitStats ambiguous = buildSplitStatsWithMinMax("age", 10, 80, 500L, 0L);
+        ExternalSourceExec ext = externalSourceWithSplits(Map.of(), match, ambiguous);
+        var agg = coveringMinMaxCount(AggregatorMode.INITIAL, ext, greaterThanOf(AGE, of(20)));
+        PhysicalPlan result = applyRule(agg);
+        ExternalSourceExec source = ExternalSourceAggregatePushdown.findExternalSource(((AggregateExec) result).child());
+        LocalSupplier page = source.matchInitialPage();
+        assertNotNull(page);
+
+        ExternalSourceExec viaAttrs = source.withAttributes(source.output());
+        assertEquals(page, viaAttrs.matchInitialPage());
+
+        ExternalSourceExec viaInfo = (ExternalSourceExec) source.transformPropertiesOnly(
+            String.class,
+            p -> source.sourcePath().equals(p) ? p + "/rebuilt" : p
+        );
+        assertEquals(page, viaInfo.matchInitialPage());
+        assertEquals(source.sourcePath() + "/rebuilt", viaInfo.sourcePath());
+        assertEquals(source.splits().size(), viaInfo.splits().size());
+    }
+
+    public void testSingleModeMixedDoesNotHybridFold() {
+        SplitStats match = buildSplitStatsWithMinMax("age", 30, 50, 500L, 0L);
+        SplitStats ambiguous = buildSplitStatsWithMinMax("age", 10, 80, 500L, 0L);
+        ExternalSourceExec ext = externalSourceWithSplits(Map.of(), match, ambiguous);
+        var agg = coveringMinMaxCount(AggregatorMode.SINGLE, ext, greaterThanOf(AGE, of(20)));
+        PhysicalPlan result = applyRule(agg);
+        as(result, AggregateExec.class);
+        assertNull(matchInitialPage(result));
+        assertEquals(2, remainingSplits(result).size());
     }
 
     public void testEqualsAndInFoldWhenEverySplitIsConstantMatch() {
@@ -873,15 +1108,77 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
 
     // --- helpers ---
 
-    private static void assertDoesNotHybridFold(Expression filter, SplitStats match, SplitStats ambiguous) {
+    private static void assertCoveringMatchRefusesPerAggFilter(NamedExpression agg) {
+        SplitStats a = buildSplitStatsWithMinMax("age", 30, 50, 500L, 0L);
+        SplitStats b = buildSplitStatsWithMinMax("age", 60, 80, 200L, 0L);
+        ExternalSourceExec ext = externalSourceWithSplits(Map.of(), a, b);
+        var aggregate = aggregateExec(AggregatorMode.INITIAL, new FilterExec(Source.EMPTY, ext, greaterThanOf(AGE, of(20))), agg);
+        PhysicalPlan result = applyRule(aggregate);
+        as(result, AggregateExec.class);
+        assertNull(matchInitialPage(result));
+        assertEquals(2, remainingSplits(result).size());
+        assertThat(result, instanceOf(AggregateExec.class));
+        assertFalse(result instanceof LocalSourceExec);
+    }
+
+    private static void assertHybridFold(
+        Expression filter,
+        SplitStats match,
+        SplitStats ambiguous,
+        int expectedMin,
+        int expectedMax,
+        long expectedCount
+    ) {
         ExternalSourceExec ext = externalSourceWithSplits(Map.of(), match, ambiguous);
-        var agg = aggregateExec(
+        var agg = coveringMinMaxCount(AggregatorMode.INITIAL, ext, filter);
+        PhysicalPlan result = applyRule(agg);
+        assertThat(result, instanceOf(AggregateExec.class));
+        assertFalse(result instanceof LocalSourceExec);
+        ExternalSourceExec source = ExternalSourceAggregatePushdown.findExternalSource(((AggregateExec) result).child());
+        assertNotNull(source);
+        assertEquals(1, source.splits().size());
+        assertEquals(ambiguous.rowCount(), source.splits().getFirst().splitStats().rowCount());
+        Page page = source.matchInitialPage().get();
+        assertEquals(expectedMin, as(page.getBlock(0), IntBlock.class).getInt(0));
+        assertTrue(as(page.getBlock(1), BooleanBlock.class).getBoolean(0));
+        assertEquals(expectedMax, as(page.getBlock(2), IntBlock.class).getInt(0));
+        assertTrue(as(page.getBlock(3), BooleanBlock.class).getBoolean(0));
+        assertEquals(expectedCount, as(page.getBlock(4), LongBlock.class).getLong(0));
+        assertTrue(as(page.getBlock(5), BooleanBlock.class).getBoolean(0));
+    }
+
+    private static AggregateExec coveringCount(ExternalSourceExec ext, Expression filter) {
+        return aggregateExec(AggregatorMode.INITIAL, new FilterExec(Source.EMPTY, ext, filter), countStarAlias());
+    }
+
+    private static AggregateExec coveringMinMaxCount(AggregatorMode mode, ExternalSourceExec ext, Expression filter) {
+        return aggregateExec(
+            mode,
             new FilterExec(Source.EMPTY, ext, filter),
             alias("mn", new Min(Source.EMPTY, AGE)),
             alias("mx", new Max(Source.EMPTY, AGE)),
             countStarAlias()
         );
-        as(applyRule(agg), AggregateExec.class);
+    }
+
+    private static Alias countStarWhere(Expression filter) {
+        return alias("c", new Count(Source.EMPTY, Literal.keyword(Source.EMPTY, "*")).withFilter(filter));
+    }
+
+    private static LocalSupplier matchInitialPage(PhysicalPlan plan) {
+        if (plan instanceof AggregateExec agg) {
+            ExternalSourceExec source = ExternalSourceAggregatePushdown.findExternalSource(agg.child());
+            return source == null ? null : source.matchInitialPage();
+        }
+        return null;
+    }
+
+    private static List<ExternalSplit> remainingSplits(PhysicalPlan plan) {
+        if (plan instanceof AggregateExec agg) {
+            ExternalSourceExec source = ExternalSourceAggregatePushdown.findExternalSource(agg.child());
+            return source == null ? List.of() : source.splits();
+        }
+        return List.of();
     }
 
     private static void assertMinMaxCountFolded(
@@ -904,6 +1201,11 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
         assertEquals(expectedMin, as(page.getBlock(0), IntBlock.class).getInt(0));
         assertEquals(expectedMax, as(page.getBlock(1), IntBlock.class).getInt(0));
         assertEquals(expectedCount, as(page.getBlock(2), LongBlock.class).getLong(0));
+    }
+
+    private static ExternalSourceExec externalSourceWithSplitList(ExternalSplit... splits) {
+        return new ExternalSourceExec(Source.EMPTY, "file:///test.parquet", "parquet", defaultAttrs(), Map.of(), Map.of(), null, null)
+            .withSplits(List.of(splits));
     }
 
     @SafeVarargs
@@ -986,6 +1288,17 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
         return alias("c", new Count(Source.EMPTY, Literal.keyword(Source.EMPTY, "*")));
     }
 
+    private static ListingContinuation listingContinuation() {
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "parquet", "file:///test.parquet"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        return new ListingContinuation(seed, new ListingResume("tok-1", 0, 0));
+    }
+
     private static Alias countFieldAlias(ReferenceAttribute field) {
         return alias("c", new Count(Source.EMPTY, field));
     }
@@ -998,6 +1311,16 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
         // Single-valued (one value per non-null row): required for a comparison MATCH after the multivalue guard
         // (SplitFilterClassifier.matchableColumn). These fixtures model plain single-valued columns.
         builder.valueCount(col, rowCount - nullCount);
+        builder.min(col, min);
+        builder.max(col, max);
+        return builder.build();
+    }
+
+    private static SplitStats buildSplitStatsWithMinMaxNoValueCount(String colName, Object min, Object max, long rowCount, long nullCount) {
+        SplitStats.Builder builder = new SplitStats.Builder();
+        builder.rowCount(rowCount);
+        int col = builder.addColumn(colName);
+        builder.nullCount(col, nullCount);
         builder.min(col, min);
         builder.max(col, max);
         return builder.build();

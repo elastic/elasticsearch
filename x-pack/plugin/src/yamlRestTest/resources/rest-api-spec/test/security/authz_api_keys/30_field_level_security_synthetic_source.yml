@@ -977,6 +977,8 @@ METRICS_INFO with field level security granting specific fields:
       esql.query:
         body:
           query: 'TS ts_fls_mi_grant | METRICS_INFO | SORT metric_name'
+          # METRICS_INFO reads the most recent day unless the request has a time range
+          filter: { range: { "@timestamp": { gte: "2021-04-28T18:00:00Z", lte: "2021-04-28T19:00:00Z" } } }
   - match: {columns.0.name: "metric_name"}
   - match: {columns.0.type: "keyword"}
   - match: {columns.1.name: "data_stream"}
@@ -1009,6 +1011,8 @@ METRICS_INFO with field level security granting specific fields:
       esql.query:
         body:
           query: 'TS ts_fls_mi_grant | METRICS_INFO | SORT metric_name'
+          # METRICS_INFO reads the most recent day unless the request has a time range
+          filter: { range: { "@timestamp": { gte: "2021-04-28T18:00:00Z", lte: "2021-04-28T19:00:00Z" } } }
   - match: {columns.0.name: "metric_name"}
   - match: {columns.0.type: "keyword"}
   - length: {values: 1}
@@ -1094,6 +1098,8 @@ METRICS_INFO with field level security excluding specific metrics:
       esql.query:
         body:
           query: 'TS ts_fls_mi_except | METRICS_INFO | SORT metric_name'
+          # METRICS_INFO reads the most recent day unless the request has a time range
+          filter: { range: { "@timestamp": { gte: "2021-04-28T18:00:00Z", lte: "2021-04-28T19:00:00Z" } } }
   - length: {values: 3}
   - match: {values.0.0: "cpu"}
   - match: {values.1.0: "memory"}
@@ -1108,6 +1114,8 @@ METRICS_INFO with field level security excluding specific metrics:
       esql.query:
         body:
           query: 'TS ts_fls_mi_except | METRICS_INFO | SORT metric_name'
+          # METRICS_INFO reads the most recent day unless the request has a time range
+          filter: { range: { "@timestamp": { gte: "2021-04-28T18:00:00Z", lte: "2021-04-28T19:00:00Z" } } }
   - length: {values: 1}
   - match: {values.0.0: "cpu"}
   - match: {values.0.3: "gauge"}
@@ -1190,6 +1198,8 @@ TS_INFO with field level security granting specific fields:
       esql.query:
         body:
           query: 'TS ts_fls_ti_grant | TS_INFO | SORT metric_name, dimensions'
+          # TS_INFO reads the most recent day unless the request has a time range
+          filter: { range: { "@timestamp": { gte: "2021-04-28T18:00:00Z", lte: "2021-04-28T19:00:00Z" } } }
   - match: {columns.0.name: "metric_name"}
   - match: {columns.0.type: "keyword"}
   - match: {columns.1.name: "data_stream"}
@@ -1221,6 +1231,8 @@ TS_INFO with field level security granting specific fields:
       esql.query:
         body:
           query: 'TS ts_fls_ti_grant | TS_INFO | SORT metric_name, dimensions'
+          # TS_INFO reads the most recent day unless the request has a time range
+          filter: { range: { "@timestamp": { gte: "2021-04-28T18:00:00Z", lte: "2021-04-28T19:00:00Z" } } }
   - match: {columns.0.name: "metric_name"}
   - match: {columns.0.type: "keyword"}
   - match: {columns.6.name: "dimensions"}
@@ -1307,6 +1319,8 @@ TS_INFO with field level security excluding specific metrics:
       esql.query:
         body:
           query: 'TS ts_fls_ti_except | TS_INFO | SORT metric_name, dimensions'
+          # TS_INFO reads the most recent day unless the request has a time range
+          filter: { range: { "@timestamp": { gte: "2021-04-28T18:00:00Z", lte: "2021-04-28T19:00:00Z" } } }
   - length: {values: 6}
   - match: {values.0.0: "cpu"}
   - match: {values.1.0: "cpu"}
@@ -1324,6 +1338,8 @@ TS_INFO with field level security excluding specific metrics:
       esql.query:
         body:
           query: 'TS ts_fls_ti_except | TS_INFO | SORT metric_name, dimensions'
+          # TS_INFO reads the most recent day unless the request has a time range
+          filter: { range: { "@timestamp": { gte: "2021-04-28T18:00:00Z", lte: "2021-04-28T19:00:00Z" } } }
   - length: {values: 2}
   - match: {values.0.0: "cpu"}
   - match: {values.1.0: "cpu"}

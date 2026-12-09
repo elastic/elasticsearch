@@ -223,19 +223,18 @@ public class NdJsonPageDecoder implements Closeable {
      */
     private boolean capEnforced = false;
     /**
-     * Set when a non-strict policy stops the read at an oversized record on the {@link InputStream}
-     * (streaming / fallback) path. Unlike the byte-array path — where a fully-buffered oversized
-     * record can be dropped and decoding continues — a streaming oversized record has no cheap
-     * resumption point, so the read truncates at the failure (matching the segmentator's behavior).
-     * The records emitted before it are a partial prefix; {@link NdJsonPageIterator} surfaces a
+     * Set when a non-strict policy stops the read at a line so long that it does not fit the chunk buffer
+     * on the {@link InputStream} (streaming / fallback) path. A line that fits is dropped and decoding
+     * continues, as on the byte-array path; only a line that outgrows the buffer has no resumption point,
+     * so the read truncates there. The records emitted before it are a partial prefix; {@link NdJsonPageIterator} surfaces a
      * client warning and keeps the under-count out of the stats cache.
      */
     private boolean truncated = false;
     /** File-global byte offset where the oversized record that triggered {@link #truncated} began. */
     private long truncatedAtByte = -1L;
     /**
-     * Set when the BYTE-ARRAY path drops an oversized record and keeps decoding. Unlike {@link #truncated}
-     * (streaming, which stops at the record), the byte-array path recovers, so the emitted rows are complete
+     * Set when an oversized record is dropped and decoding continues, on the byte-array path or in a streaming
+     * chunk. Unlike {@link #truncated} (which stops at the line), this recovers, so the emitted rows are complete
      * EXCEPT the dropped one — a {@code external_max_record_size}-dependent under-count. Since {@code external_max_record_size}
      * is a query pragma and so is in no participant's declared keys, and therefore in no cache identity, a
      * warm aggregate under a different cap would count differently, so {@link NdJsonPageIterator} must keep
@@ -1186,7 +1185,7 @@ public class NdJsonPageDecoder implements Closeable {
     }
 
     /**
-     * True when a non-strict read stopped early at an oversized record on the streaming/fallback
+     * True when a non-strict read stopped early at a line that outgrew the chunk buffer on the streaming/fallback
      * path. The emitted rows are a partial prefix of the input.
      */
     boolean truncated() {
@@ -1199,7 +1198,7 @@ public class NdJsonPageDecoder implements Closeable {
     }
 
     /**
-     * True when the byte-array path dropped an oversized record and kept decoding — a
+     * True when an oversized record was dropped and decoding continued — a
      * {@code external_max_record_size}-dependent under-count that must not be cached. See {@link #capDropped}.
      */
     boolean capDropped() {
@@ -1427,17 +1426,8 @@ public class NdJsonPageDecoder implements Closeable {
                         // file offsets — the compaction in the old filter shifted _rowPosition /
                         // _file.record_ref for every row after a skip (issue 965 feedback).
                         totalRowCount--;
-                        if (chunked) {
-                            // Streaming/fallback: no cheap resumption point, so stop at the oversized record.
-                            // Rows already in blockBuilders are a partial prefix. Emit a one-shot partial-results
-                            // warning (best-effort, via the same thread-bound HeaderWarning path as skip warnings);
-                            // NdJsonPageIterator keeps the under-count out of the stats cache (see truncated()).
-                            skipWarnings.add("record exceeds [" + ByteSizeValue.ofBytes(maxRecordBytes) + "]; results are partial");
-                            truncated = true;
-                            truncatedAtByte = recordOffset;
-                            break;
-                        }
-                        // Byte-array: the oversized record is fully buffered, so drop it and keep decoding. The
+                        // The oversized record is fully buffered (a whole array, or a line-aligned chunk), so drop it and keep decoding.
+                        // The
                         // dropped record makes the row count external_max_record_size-dependent, so mark the scan
                         // uncacheable (the iterator safe-misses on capDropped) — the cap is not fingerprinted.
                         // Track column presence even for dropped records so absent-column warnings reflect

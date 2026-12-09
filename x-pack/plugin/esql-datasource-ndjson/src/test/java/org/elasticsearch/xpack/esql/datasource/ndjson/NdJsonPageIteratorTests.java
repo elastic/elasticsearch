@@ -3584,12 +3584,11 @@ public class NdJsonPageIteratorTests extends ESTestCase {
     }
 
     /**
-     * Issue 965 feedback (streaming cap gap, lenient): on the streaming/fallback path a lenient oversized
-     * record has no cheap resumption point, so the read truncates at it (matching the segmentator) rather than
-     * dropping-and-continuing as the buffered byte-array path does. Rows before the oversized record are
-     * emitted; rows after it are not; a partial-results warning is surfaced.
+     * On the streaming/fallback path a lenient oversized record that fits the chunk buffer is whole in memory, so
+     * it is dropped and the read continues, as on the byte-array path. The rows around it are emitted and no
+     * partial-results warning is raised.
      */
-    public void testStreamingFallbackLenientModeTruncatesAtOversizedRecord() throws IOException {
+    public void testStreamingFallbackLenientModeDropsOversizedRecordAndContinues() throws IOException {
         int maxRecordBytes = 16;
         String data = "{\"id\":1}\n" + "{\"id\":2,\"text\":\"" + "x".repeat(maxRecordBytes) + "\"}\n" + "{\"id\":3}\n";
         byte[] bytes = data.getBytes(StandardCharsets.UTF_8);
@@ -3607,13 +3606,11 @@ public class NdJsonPageIteratorTests extends ESTestCase {
                 page.releaseBlocks();
             }
         }
-        assertThat("truncate stops at the oversized record: only the leading row is emitted", total, Matchers.equalTo(1L));
-
-        List<String> warnings = drainWarnings();
-        assertThat("a partial-results warning must be surfaced", warnings, Matchers.not(Matchers.empty()));
-        // The warning names the limit, not the byte offset; NdJsonPageDecoderMaxRecordSizeTests pins the offset
-        // through NdJsonPageDecoder.truncatedAtByte().
-        assertThat(warnings, Matchers.hasItem("record exceeds [" + ByteSizeValue.ofBytes(maxRecordBytes) + "]; results are partial"));
+        assertThat("the oversized record is dropped, the rows around it are emitted", total, Matchers.equalTo(2L));
+        assertThat(
+            drainWarnings(),
+            Matchers.not(Matchers.hasItem("record exceeds [" + ByteSizeValue.ofBytes(maxRecordBytes) + "]; results are partial"))
+        );
     }
 
     /**

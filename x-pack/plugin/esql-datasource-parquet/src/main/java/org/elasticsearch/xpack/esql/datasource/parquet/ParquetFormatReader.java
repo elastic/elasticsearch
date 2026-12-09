@@ -1276,10 +1276,10 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     }
 
     /**
-     * The trailer walk {@code ParquetFileReader.readFooter} does, with a converter that keeps the thrift
-     * exactness bits parquet-java drops. Messages match parquet-mr so a malformed file stays the same 400.
-     * The loader passes unranged options ({@code NO_FILTER}); a filter that drops columns makes the column
-     * index diverge from the thrift order, and the converter then records no inexact bits.
+     * Locked to parquet-java's private {@code ParquetFileReader.readFooter} trailer walk, the pin in
+     * {@code versions.parquet}. Re-check MAGIC, the footer-length trailer, and encryption when that pin
+     * changes: a drift 400s a good file or drops the exactness flags this walk keeps and parquet-java
+     * discards. Malformed-file messages stay those of parquet-mr.
      */
     private static ParsedParquetFooter readFooterKeepingExactness(
         InputFile inputFile,

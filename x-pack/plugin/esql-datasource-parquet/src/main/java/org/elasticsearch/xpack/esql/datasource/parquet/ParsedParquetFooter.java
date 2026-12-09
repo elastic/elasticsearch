@@ -76,7 +76,8 @@ final class ParsedParquetFooter {
 
         /**
          * True when each block has the same number of columns as the thrift row group the bits were copied from.
-         * A metadata filter that drops columns would make the indexes diverge; those bits must not be applied.
+         * The metadata filter has already narrowed that object, so conversion that drops a block or a column
+         * is what diverges the indexes; those bits must not be applied.
          */
         boolean matches(ParquetMetadata metadata) {
             List<BlockMetaData> blocks = metadata.getBlocks();

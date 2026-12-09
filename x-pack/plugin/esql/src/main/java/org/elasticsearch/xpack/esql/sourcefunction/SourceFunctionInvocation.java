@@ -46,7 +46,9 @@ public record SourceFunctionInvocation(Source source, String name, List<SourceFu
      * takes whichever answers.
      */
     public String string(int i) {
-        return i < arguments.size() && arguments.get(i) instanceof SourceFunctionArgument.Value value ? (String) value.value() : null;
+        return i >= 0 && i < arguments.size() && arguments.get(i) instanceof SourceFunctionArgument.Value value
+            ? (String) value.value()
+            : null;
     }
 
     /**
@@ -54,7 +56,9 @@ public record SourceFunctionInvocation(Source source, String name, List<SourceFu
      * string there, as {@link #string(int)} answers.
      */
     public Map<String, Object> namedValues(int i) {
-        return i < arguments.size() && arguments.get(i) instanceof SourceFunctionArgument.NamedValues named ? named.values() : null;
+        return i >= 0 && i < arguments.size() && arguments.get(i) instanceof SourceFunctionArgument.NamedValues named
+            ? named.values()
+            : null;
     }
 
     /**

@@ -16,6 +16,7 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeMap;
+import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
@@ -27,7 +28,10 @@ import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitStats;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Max;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Min;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalOptimizerRules;
@@ -59,13 +63,23 @@ import java.util.Set;
  * Supports multi-split queries when per-split statistics are available in
  * {@link org.elasticsearch.xpack.esql.datasources.FileSplit#splitStats()}.
  * Statistics are merged across splits (sum row counts, min-of-mins, max-of-maxes).
- * Falls back to normal execution when any split lacks stats.
+ * Falls back to normal execution when a data-column split lacks stats. A partition MISS needs no
+ * stats. A partition MATCH with no stats is scanned on its own; siblings that have stats still fold.
+ * An empty or all-null matched column folds {@code MIN}/{@code MAX} as null.
  * <p>
  * Mixed MATCH + AMBIGUOUS splits in {@link AggregatorMode#INITIAL} keep the aggregate and scan
  * only AMBIGUOUS splits; MATCH stats become one extra INITIAL page into the existing gather sink
  * so FINAL still reduces across partitions. Per-aggregate {@code WHERE}, a pushed source LIMIT,
  * and a non-exhausted listing continuation refuse this fold. A {@code LimitExec} between the
  * aggregate and the source already fails {@link ExternalSourceAggregatePushdown#extractExternalSource}.
+ * <p>
+ * A filter subtree that only references partition columns is decided per split from
+ * {@link org.elasticsearch.xpack.esql.datasources.FileSplit#partitionValues()}: MISS drops the split,
+ * MATCH is treated as TRUE and the rest of the filter is classified as usual. A partition value of
+ * null ({@code __HIVE_DEFAULT_PARTITION__}) makes a comparison UNKNOWN, which WHERE drops, so that
+ * split is a MISS. A function of a partition column this matcher cannot decide leaves the split
+ * AMBIGUOUS and the query scans it. {@code MIN}/{@code MAX}/{@code COUNT} of a partition column stay
+ * unresolved here; {@link PartitionAggregateFold} runs first and takes the shapes it can answer.
  * <p>
  * Substitution from metadata statistics is skipped when scan-only predicates remain after
  * {@link PushFiltersToSource}. The gate is {@code filterCondition == null} (no remaining
@@ -83,9 +97,10 @@ import java.util.Set;
  * reader (see {@code ParquetColumnDecoding#decodeTemporalStat}), so the pushed values already match
  * the scan path.
  * <p>
- * {@link PartitionAggregateFold} answers MIN/MAX/COUNT_DISTINCT of a partition column, and
- * {@code COUNT(*) BY} partition columns, from the listing values and footer row counts. That fold
- * does not use column statistics, so it is not gated on {@code canPushAggregates}.
+ * {@link PartitionAggregateFold} answers MIN/MAX/COUNT_DISTINCT of a partition column (with
+ * {@code COUNT(*)} next to them), and {@code COUNT(*) BY} partition columns, from the listing values
+ * and footer row counts. When nothing folds it still drops the MISS splits. That fold does not use
+ * column statistics, so it is not gated on {@code canPushAggregates}.
  */
 public class PushStatsToExternalSource extends PhysicalOptimizerRules.ParameterizedOptimizerRule<
     AggregateExec,
@@ -146,11 +161,10 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
             }
         }
 
-        // Grouped stats over data columns never fold here. Returning before the scan-only check
-        // keeps that path from logging once per data node. Partition groupings stay, so the fold
-        // still sees a scan-only predicate.
+        // Grouped stats fold only as a PartitionAggregateFold shape. Returning before the scan-only
+        // check keeps every other grouped query from logging once per data node.
         if (aggregateExec.groupings().isEmpty() == false
-            && PartitionAggregateFold.onlyPartitionGroupings(aggregateExec, externalExec, aliasReplacedBy) == false) {
+            && PartitionAggregateFold.owns(aggregateExec, externalExec, aliasReplacedBy) == false) {
             return aggregateExec;
         }
 
@@ -181,14 +195,15 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
             return aggregateExec;
         }
 
-        // A footer statistic never describes an engine-materialised column. The scan evaluates it
-        // against the VirtualColumnIterator.
+        // A footer statistic never describes an engine-materialised column (MetadataAttribute or
+        // VirtualAttribute). The scan path evaluates those against VirtualColumnIterator.
         if (filterForClassification != null && referencesVirtualColumn(filterForClassification)) {
             return aggregateExec;
         }
 
-        // Partition MIN/MAX/COUNT_DISTINCT and COUNT(*) BY read the listing values and footer row
-        // counts. This runs before the ungrouped footer fold, which safe-misses partition columns.
+        // Partition MIN/MAX/COUNT_DISTINCT (with COUNT(*) next to them) and COUNT(*) BY read the listing
+        // values and footer row counts. This runs before the ungrouped footer fold, which safe-misses
+        // partition columns.
         PhysicalPlan partitionFold = PartitionAggregateFold.tryFold(
             aggregateExec,
             externalExec,
@@ -204,21 +219,20 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
             return aggregateExec;
         }
 
-        // SplitFilterClassifier treats a column absent from the file as all-null. Partition columns
-        // live in the path, so that would misclassify IS NULL / IS NOT NULL. Read the set from
-        // serialized sourceMetadata: on a data node fileList() is UNRESOLVED.
+        // Partition columns are not in the payload, but their value is constant per file and is classified
+        // from the split inside resolveFilteredStats -- feeding them to SplitFilterClassifier would treat
+        // an absent column as all-null.
+        // Read the partition set from serialized sourceMetadata (not the coordinator-only fileList): on a data node
+        // externalExec.fileList() is UNRESOLVED, so COUNT(partition_col) would otherwise fold to 0 there.
         Set<String> pathDerivedColumns = externalExec.partitionColumnNames();
-        if (filterForClassification != null && referencesAnyColumn(filterForClassification, pathDerivedColumns)) {
-            return aggregateExec;
-        }
-
         ExternalSourceAggregatePushdown.FilteredStats filteredStats = null;
         org.elasticsearch.xpack.esql.datasources.spi.SplitStats stats;
         if (filterForClassification != null) {
             filteredStats = ExternalSourceAggregatePushdown.resolveFilteredStats(
                 externalExec,
                 filterForClassification,
-                implicitNullsForAbsentColumn
+                implicitNullsForAbsentColumn,
+                pathDerivedColumns
             );
             if (filteredStats == null) {
                 return aggregateExec;
@@ -231,7 +245,18 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
             return aggregateExec;
         }
         boolean hybrid = filteredStats != null && filteredStats.mixed();
+        // Partition MISS splits are not in the ambiguous list. Drop them even when nothing folded:
+        // no MATCH page, or SINGLE mode which cannot take an INITIAL match page.
+        if (filteredStats != null && filteredStats.scanAmbiguousOnly()) {
+            return restrictSplits(aggregateExec, filteredStats.ambiguous());
+        }
         if (hybrid && mode != AggregatorMode.INITIAL) {
+            if (filteredStats.partitionScoped()) {
+                List<ExternalSplit> keep = new ArrayList<>(filteredStats.matchedSplits().size() + filteredStats.ambiguous().size());
+                keep.addAll(filteredStats.matchedSplits());
+                keep.addAll(filteredStats.ambiguous());
+                return restrictSplits(aggregateExec, keep);
+            }
             return aggregateExec;
         }
         List<? extends NamedExpression> aggregates = aggregateExec.aggregates();
@@ -264,14 +289,20 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
         List<Object> values = new ArrayList<>(aggregates.size());
         List<DataType> dataTypes = new ArrayList<>(aggregates.size());
 
+        AttributeSet sourceOutput = externalExec.outputSet();
         for (Expression aggExpr : resolvedAggExprs) {
+            // resolveFromStats looks columns up by name. A computed alias can reuse a source name
+            // (EVAL age = COALESCE(age, 0)); identity-alias resolution does not rewrite it.
+            if (referencesOutsideSource(aggExpr, sourceOutput)) {
+                return aggregateExec;
+            }
             Object value = ExternalSourceAggregatePushdown.resolveFromStats(
                 aggExpr,
                 stats,
                 implicitNullsForAbsentColumn,
                 pathDerivedColumns
             );
-            if (value == null) {
+            if (value == null && noValuesExtremum(aggExpr, stats, pathDerivedColumns, sourceOutput) == false) {
                 return aggregateExec;
             }
             values.add(value);
@@ -300,6 +331,57 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
         }
 
         return new LocalSourceExec(aggregateExec.source(), outputAttrs, LocalSupplier.of(new Page(blocks)));
+    }
+
+    /**
+     * {@code true} when {@code MIN}/{@code MAX} over {@code stats} is SQL null: the split has no rows, or the
+     * column was observed and every value is null. An absent column on a non-empty split is not this case
+     * (the stat may simply be unharvested). The field must be a source attribute: a computed alias can share
+     * the column's name ({@code EVAL age = COALESCE(age, 0)}) and must not inherit its null count.
+     * A null from {@code resolveFromStats} is otherwise "do not fold".
+     */
+    private static boolean noValuesExtremum(
+        Expression aggExpr,
+        SplitStats stats,
+        Set<String> pathDerivedColumns,
+        AttributeSet sourceOutput
+    ) {
+        Expression field = switch (aggExpr) {
+            case Min min -> min.field();
+            case Max max -> max.field();
+            default -> null;
+        };
+        if (field instanceof Attribute ref) {
+            if (PushdownPredicates.isVirtualColumn(ref) || pathDerivedColumns.contains(ref.name())) {
+                return false;
+            }
+            if (stats.rowCount() == 0) {
+                return true;
+            }
+            // Identity, not name: EVAL age = COALESCE(age, 0) reuses the name and is not this column.
+            if (sourceOutput.contains(ref) == false || stats.hasColumn(ref.name()) == false) {
+                return false;
+            }
+            long nulls = stats.columnNullCount(ref.name());
+            return nulls >= 0 && nulls == stats.rowCount();
+        }
+        return false;
+    }
+
+    /** True when {@code expr} mentions an attribute that is not a column of the external source. */
+    private static boolean referencesOutsideSource(Expression expr, AttributeSet sourceOutput) {
+        for (Attribute attribute : expr.references()) {
+            if (sourceOutput.contains(attribute) == false) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Keep the aggregate and the filter; read only {@code splits}. */
+    static PhysicalPlan restrictSplits(AggregateExec aggregateExec, List<ExternalSplit> splits) {
+        PhysicalPlan newChild = aggregateExec.child().transformUp(ExternalSourceExec.class, e -> e.withSplits(splits));
+        return aggregateExec.replaceChild(newChild);
     }
 
     /**
@@ -352,13 +434,6 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
             }
         }
         return false;
-    }
-
-    private static boolean referencesAnyColumn(Expression expr, Set<String> columnNames) {
-        if (columnNames.isEmpty()) {
-            return false;
-        }
-        return expr.references().stream().anyMatch(a -> columnNames.contains(a.name()));
     }
 
     private static boolean referencesVirtualColumn(Expression expr) {

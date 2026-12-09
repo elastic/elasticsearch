@@ -8,15 +8,15 @@
 package org.elasticsearch.xpack.esql.optimizer.rules.physical.local;
 
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.automaton.ByteRunAutomaton;
 import org.elasticsearch.compute.aggregation.AggregatorFunction;
+import org.elasticsearch.compute.aggregation.AggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.compute.data.BooleanVector;
-import org.elasticsearch.compute.data.BytesRefBlock;
-import org.elasticsearch.compute.data.DoubleBlock;
-import org.elasticsearch.compute.data.IntBlock;
-import org.elasticsearch.compute.data.LongBlock;
+import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.core.Nullable;
@@ -31,7 +31,6 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
-import org.elasticsearch.xpack.esql.datasources.FileSplitProvider;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
@@ -42,7 +41,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinct;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Max;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Min;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.UnaryAggregateFunction;
-import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.SplitFilterClassifier.SplitMatch;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
@@ -53,19 +52,23 @@ import org.elasticsearch.xpack.esql.planner.ToAggregator;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
+import java.util.Set;
 
 /**
  * Folds partition-column aggregates from the listing and footer row counts.
  * <p>
  * Ungrouped {@code MIN}/{@code MAX}/{@code COUNT_DISTINCT} and {@code COUNT(*) BY} partition columns
  * never appear in file statistics. Each non-empty split contributes its path value; a zero row count
- * does not. Data-column filters use {@link SplitFilterClassifier}. Partition filters use
- * {@link FileSplitProvider#partitionFilterMatches}. Only AMBIGUOUS splits are left to the scan, and
- * a {@link CoalescedSplit} with any AMBIGUOUS child is scanned whole.
+ * does not. {@code COUNT(*)} next to an ungrouped partition aggregate is the matched row count; on its
+ * own it stays with the footer fold. Any data-column aggregate ({@code MIN(p), MAX(v)}) leaves the
+ * whole query to the scan. Filters use {@link PartitionFilterClassification}, or
+ * {@link SplitFilterClassifier} when no partition column is named. MISS splits are dropped even when
+ * nothing folds. Only AMBIGUOUS splits are left to the scan, and a {@link CoalescedSplit} with any
+ * AMBIGUOUS child is scanned whole.
  * <p>
  * The page is the data-node INITIAL intermediate state, built by the real aggregator so
  * {@code COUNT_DISTINCT} merges as a sketch and {@code MIN}/{@code MAX} use the scan's ordering.
@@ -75,25 +78,9 @@ final class PartitionAggregateFold {
 
     private PartitionAggregateFold() {}
 
-    /**
-     * True when every grouping is a partition attribute. Data-column groupings never fold, and the
-     * caller returns before work that would log on that path.
-     */
-    static boolean onlyPartitionGroupings(
-        AggregateExec aggregateExec,
-        ExternalSourceExec externalExec,
-        AttributeMap<Attribute> aliasReplacedBy
-    ) {
-        if (aggregateExec.groupings().isEmpty() || externalExec.partitionColumnNames().isEmpty()) {
-            return false;
-        }
-        for (Expression group : aggregateExec.groupings()) {
-            if (group instanceof Attribute attr && isPartition(externalExec, resolve(attr, aliasReplacedBy))) {
-                continue;
-            }
-            return false;
-        }
-        return true;
+    /** True when the aggregate is a shape this fold answers. The caller skips work that only logs otherwise. */
+    static boolean owns(AggregateExec aggregateExec, ExternalSourceExec externalExec, AttributeMap<Attribute> aliasReplacedBy) {
+        return Shape.of(aggregateExec, externalExec, aliasReplacedBy) != null;
     }
 
     @Nullable
@@ -114,25 +101,18 @@ final class PartitionAggregateFold {
         if (shape == null) {
             return null;
         }
-        Expression rewritten = filter == null ? null : PushdownLiteralConversion.rewrite(filter);
-        FilterParts parts = FilterParts.NONE;
-        if (rewritten != null) {
-            parts = FilterParts.split(rewritten, externalExec);
-            if (parts == null) {
-                return null;
-            }
-        }
-
         List<FileSplit> matched = new ArrayList<>();
         List<ExternalSplit> ambiguous = new ArrayList<>();
-        FileSplitProvider.PartitionFilterCache partitionFilters = new FileSplitProvider.PartitionFilterCache();
-        if (classify(externalExec.splits(), parts, implicitNullsForAbsentColumn, partitionFilters, matched, ambiguous) == false) {
+        SplitFilter splitFilter = SplitFilter.of(filter, externalExec.partitionColumnNames(), implicitNullsForAbsentColumn);
+        if (classify(externalExec.splits(), splitFilter, matched, ambiguous) == false) {
             return null;
         }
-        // Nothing folded, but some splits still need a scan: attaching an empty page on a later pass
-        // would replace a MATCH page. Leave the scan alone.
+        // Nothing folded, but some splits still need a scan. No page: an empty one attached on a later
+        // pass would replace a MATCH page. Still forget the MISS splits, unless there were none.
         if (ambiguous.isEmpty() == false && matched.isEmpty()) {
-            return null;
+            return ambiguous.size() == externalExec.splits().size()
+                ? null
+                : PushStatsToExternalSource.restrictSplits(aggregateExec, ambiguous);
         }
 
         Page page = shape.page(aggregateExec, matched);
@@ -149,9 +129,7 @@ final class PartitionAggregateFold {
 
     private static boolean classify(
         List<? extends ExternalSplit> splits,
-        FilterParts parts,
-        boolean implicitNulls,
-        FileSplitProvider.PartitionFilterCache partitionFilters,
+        SplitFilter filter,
         List<FileSplit> matched,
         List<ExternalSplit> ambiguous
     ) {
@@ -160,13 +138,13 @@ final class PartitionAggregateFold {
                 List<FileSplit> group = new ArrayList<>();
                 for (var child : coalesced.children()) {
                     if (child instanceof FileSplit file) {
-                        Decision decision = decide(file, parts, implicitNulls, partitionFilters);
-                        if (decision == Decision.AMBIGUOUS) {
+                        SplitMatch decision = filter.decide(file);
+                        if (decision == SplitMatch.AMBIGUOUS) {
                             ambiguous.add(coalesced);
                             group = null;
                             break;
                         }
-                        if (decision == Decision.MATCH) {
+                        if (decision == SplitMatch.MATCH) {
                             group.add(file);
                         }
                     } else {
@@ -177,10 +155,10 @@ final class PartitionAggregateFold {
                     matched.addAll(group);
                 }
             } else if (split instanceof FileSplit file) {
-                Decision decision = decide(file, parts, implicitNulls, partitionFilters);
-                if (decision == Decision.MATCH) {
+                SplitMatch decision = filter.decide(file);
+                if (decision == SplitMatch.MATCH) {
                     matched.add(file);
-                } else if (decision == Decision.AMBIGUOUS) {
+                } else if (decision == SplitMatch.AMBIGUOUS) {
                     ambiguous.add(file);
                 }
             } else {
@@ -190,108 +168,86 @@ final class PartitionAggregateFold {
         return true;
     }
 
-    private static Decision decide(
-        FileSplit file,
-        FilterParts parts,
+    /**
+     * The WHERE filter for one classification pass. A filter that names a partition column keeps its
+     * original form, which is what the listing pruner evaluates; a data-only filter is rewritten once.
+     */
+    private record SplitFilter(
+        @Nullable Expression filter,
+        boolean byPartition,
+        Set<String> partitionColumns,
         boolean implicitNulls,
-        FileSplitProvider.PartitionFilterCache partitionFilters
+        IdentityHashMap<Expression, ByteRunAutomaton> regexAutomata
     ) {
-        SplitStats stats = file.splitStats();
-        // Unknown row count: scan this split. Refusing the whole fold would also drop files that do have one.
-        if (stats == null || stats.rowCount() < 0) {
-            return Decision.AMBIGUOUS;
+        static SplitFilter of(@Nullable Expression filter, Set<String> partitionColumns, boolean implicitNulls) {
+            boolean byPartition = filter != null && PartitionFilterClassification.applies(filter, partitionColumns);
+            Expression prepared = filter == null || byPartition ? filter : PushdownLiteralConversion.rewrite(filter);
+            return new SplitFilter(prepared, byPartition, partitionColumns, implicitNulls, new IdentityHashMap<>());
         }
-        if (stats.rowCount() == 0) {
-            return Decision.MISS;
+
+        SplitMatch decide(FileSplit file) {
+            SplitStats stats = file.splitStats();
+            if (stats != null && stats.rowCount() == 0) {
+                return SplitMatch.MISS;
+            }
+            SplitMatch match = SplitMatch.MATCH;
+            if (filter != null) {
+                // A partition MISS needs no footer.
+                match = byPartition
+                    ? PartitionFilterClassification.classify(
+                        filter,
+                        stats,
+                        file.partitionValues(),
+                        partitionColumns,
+                        implicitNulls,
+                        regexAutomata
+                    )
+                    : SplitFilterClassifier.classifyRewritten(filter, stats, implicitNulls);
+            }
+            // Unknown row count: scan this split. Refusing the whole fold would also drop files that do have one.
+            return match == SplitMatch.MATCH && (stats == null || stats.rowCount() < 0) ? SplitMatch.AMBIGUOUS : match;
         }
-        if (parts == FilterParts.NONE) {
-            return Decision.MATCH;
-        }
-        Map<String, Object> partitionValues = file.partitionValues() == null ? Map.of() : file.partitionValues();
-        Boolean partition = parts.partition() == null
-            ? Boolean.TRUE
-            : FileSplitProvider.partitionFilterMatches(parts.partition(), partitionValues, partitionFilters);
-        if (Boolean.FALSE.equals(partition)) {
-            return Decision.MISS;
-        }
-        SplitFilterClassifier.SplitMatch data = parts.data() == null
-            ? SplitFilterClassifier.SplitMatch.MATCH
-            : SplitFilterClassifier.classifyRewritten(parts.data(), stats, implicitNulls);
-        if (data == SplitFilterClassifier.SplitMatch.MISS) {
-            return Decision.MISS;
-        }
-        if (partition == null || data == SplitFilterClassifier.SplitMatch.AMBIGUOUS) {
-            return Decision.AMBIGUOUS;
-        }
-        return Decision.MATCH;
     }
 
-    private enum Decision {
-        MATCH,
-        MISS,
-        AMBIGUOUS
-    }
+    /** The Java type {@code VirtualColumnIterator} renders per column type. Any other pairing is not folded. */
+    private static final Map<DataType, Class<?>> RENDERED = Map.of(
+        DataType.INTEGER,
+        Integer.class,
+        DataType.LONG,
+        Long.class,
+        DataType.UNSIGNED_LONG,
+        Long.class,
+        DataType.DOUBLE,
+        Double.class,
+        DataType.BOOLEAN,
+        Boolean.class,
+        DataType.KEYWORD,
+        BytesRef.class,
+        DataType.TEXT,
+        BytesRef.class
+    );
+
+    private static final Object UNRENDERABLE = new Object();
 
     /**
-     * A value the scan can render, or a refusal. {@code value} is null for a null partition.
-     * Keyword values are {@link BytesRef}, the bytes {@code MIN}/{@code MAX} compare.
+     * The split's value for {@code attr} as the scan renders it: null for a null partition, {@link BytesRef}
+     * (the bytes {@code MIN}/{@code MAX} compare) for a keyword, or {@link #UNRENDERABLE}.
      */
-    private record Decoded(boolean ok, @Nullable Object value) {
-        static final Decoded FAIL = new Decoded(false, null);
-        static final Decoded NULL = new Decoded(true, null);
-
-        static Decoded of(DataType type, @Nullable Object raw) {
-            if (raw == null) {
-                return NULL;
-            }
-            return switch (type) {
-                case INTEGER -> raw instanceof Integer ? new Decoded(true, raw) : FAIL;
-                case LONG, UNSIGNED_LONG -> raw instanceof Long ? new Decoded(true, raw) : FAIL;
-                case DOUBLE -> raw instanceof Double ? new Decoded(true, raw) : FAIL;
-                case BOOLEAN -> raw instanceof Boolean ? new Decoded(true, raw) : FAIL;
-                case KEYWORD, TEXT -> {
-                    if (raw instanceof BytesRef bytes) {
-                        yield new Decoded(true, bytes);
-                    }
-                    if (raw instanceof String text) {
-                        yield new Decoded(true, new BytesRef(text));
-                    }
-                    yield FAIL;
-                }
-                // A type the listing does not store in the block the scan renders. Safe-miss.
-                default -> FAIL;
-            };
-        }
+    @Nullable
+    private static Object value(FileSplit file, Attribute attr) {
+        Object raw = file.partitionValues().get(attr.name());
+        Object value = raw instanceof String text ? new BytesRef(text) : raw;
+        Class<?> rendered = RENDERED.get(attr.dataType());
+        return value == null || (rendered != null && rendered.isInstance(value)) ? value : UNRENDERABLE;
     }
 
-    private record FilterParts(@Nullable Expression partition, @Nullable Expression data) {
-        static final FilterParts NONE = new FilterParts(null, null);
-
-        /** {@code null} when one conjunct mixes a partition column with anything else. */
-        @Nullable
-        static FilterParts split(Expression filter, ExternalSourceExec exec) {
-            List<Expression> partitionConjuncts = new ArrayList<>();
-            List<Expression> dataConjuncts = new ArrayList<>();
-            for (Expression conjunct : Predicates.splitAnd(filter)) {
-                boolean partition = false;
-                boolean other = false;
-                for (Attribute attr : conjunct.references()) {
-                    if (isPartition(exec, attr)) {
-                        partition = true;
-                    } else {
-                        other = true;
-                    }
-                }
-                if (partition && other) {
-                    return null;
-                }
-                if (partition) {
-                    partitionConjuncts.add(conjunct);
-                } else {
-                    dataConjuncts.add(conjunct);
-                }
+    private static Block block(BlockFactory factory, DataType type, Iterable<Object> values, int size) {
+        ElementType elementType = PlannerUtils.toElementType(type);
+        try (Block.Builder builder = elementType.newBlockBuilder(size, factory)) {
+            for (Object value : values) {
+                BlockUtils.appendValue(builder, value, elementType);
             }
-            return new FilterParts(Predicates.combineAnd(partitionConjuncts), Predicates.combineAnd(dataConjuncts));
+            return builder.build();
         }
     }
 
@@ -307,12 +263,7 @@ final class PartitionAggregateFold {
     }
 
     /** The aggregate shapes this fold owns. {@code null} means leave the query to the scan. */
-    private record Shape(
-        boolean grouped,
-        List<Attribute> groups,
-        List<AggregateFunction> functions,
-        AttributeMap<Attribute> aliasReplacedBy
-    ) {
+    private record Shape(List<Attribute> groups, List<AggregateFunction> functions, AttributeMap<Attribute> aliasReplacedBy) {
         @Nullable
         static Shape of(AggregateExec agg, ExternalSourceExec exec, AttributeMap<Attribute> aliasReplacedBy) {
             if (exec.partitionColumnNames().isEmpty()) {
@@ -342,10 +293,11 @@ final class PartitionAggregateFold {
                     return null;
                 }
             }
-            if (functions.isEmpty()) {
+            // A lone ungrouped COUNT(*) is the footer fold's.
+            if (functions.isEmpty() || (grouped == false && functions.stream().allMatch(Count.class::isInstance))) {
                 return null;
             }
-            return new Shape(grouped, groups, functions, aliasReplacedBy);
+            return new Shape(groups, functions, aliasReplacedBy);
         }
 
         private static boolean accepts(
@@ -354,277 +306,125 @@ final class PartitionAggregateFold {
             ExternalSourceExec exec,
             AttributeMap<Attribute> aliasReplacedBy
         ) {
-            if (grouped) {
-                return function instanceof Count count && isCountStar(count);
+            if (function instanceof Count count) {
+                return isCountStar(count);
             }
-            if (function instanceof Min || function instanceof Max || function instanceof CountDistinct) {
+            if (grouped == false && (function instanceof Min || function instanceof Max || function instanceof CountDistinct)) {
                 return ((UnaryAggregateFunction) function).field() instanceof Attribute attr
                     && isPartition(exec, resolve(attr, aliasReplacedBy));
             }
             return false;
         }
 
-        /** {@code COUNT(*)} and {@code COUNT} of a non-null constant. {@code COUNT(null)} is not a row count. */
+        /** {@code COUNT(*)} and {@code COUNT} of a single non-null constant. {@code COUNT(null)} is not a row count. */
         private static boolean isCountStar(Count count) {
-            return count.field() instanceof Literal literal && literal.value() != null;
+            return count.field() instanceof Literal literal && literal.value() != null && literal.value() instanceof List == false;
         }
 
+        /** {@code null} when a value cannot be rendered, a row-count sum overflows, or the layout is not the aggregate's. */
         @Nullable
         Page page(AggregateExec agg, List<FileSplit> matched) {
             BlockFactory factory = PlannerUtils.NON_BREAKING_BLOCK_FACTORY;
-            Page page = grouped ? groupedPage(factory, matched) : ungroupedPage(factory, matched);
-            if (page != null && page.getBlockCount() != agg.intermediateAttributes().size()) {
-                page.releaseBlocks();
+            Block[] blocks = new Block[agg.intermediateAttributes().size()];
+            boolean built = false;
+            try {
+                built = groups.isEmpty() ? ungrouped(factory, matched, blocks) : grouped(factory, matched, blocks);
+                return built ? new Page(blocks) : null;
+            } catch (ArithmeticException e) {
                 return null;
+            } finally {
+                if (built == false) {
+                    Releasables.close(blocks);
+                }
             }
-            return page;
         }
 
-        @Nullable
-        private Page ungroupedPage(BlockFactory factory, List<FileSplit> matched) {
+        private boolean ungrouped(BlockFactory factory, List<FileSplit> matched, Block[] blocks) {
             DriverContext ctx = new DriverContext(factory.bigArrays(), factory, null);
-            Block[] blocks = new Block[8];
             int offset = 0;
-            try {
-                for (AggregateFunction function : functions) {
-                    Attribute attr = resolve((Attribute) ((UnaryAggregateFunction) function).field(), aliasReplacedBy);
-                    List<Object> values = nonNullValues(matched, attr);
-                    if (values == null) {
-                        Releasables.close(blocks);
-                        return null;
+            for (AggregateFunction function : functions) {
+                if (function instanceof Count) {
+                    if (offset + 2 > blocks.length) {
+                        return false;
                     }
-                    AggregatorFunction aggregator = ((ToAggregator) function).supplier().aggregator(ctx, List.of(0));
-                    try (aggregator) {
-                        if (values.isEmpty() == false) {
-                            Block input = columnBlock(factory, attr.dataType(), values);
-                            if (input == null) {
-                                Releasables.close(blocks);
-                                return null;
-                            }
-                            try (input; BooleanVector mask = factory.newConstantBooleanVector(true, input.getPositionCount())) {
-                                aggregator.addRawInput(new Page(input), mask);
-                            }
-                        }
-                        int width = aggregator.intermediateBlockCount();
-                        if (offset + width > blocks.length) {
-                            blocks = Arrays.copyOf(blocks, offset + width);
-                        }
-                        aggregator.evaluateIntermediate(blocks, offset, ctx);
-                        offset += width;
+                    long rows = 0;
+                    for (FileSplit file : matched) {
+                        rows = Math.addExact(rows, file.splitStats().rowCount());
+                    }
+                    blocks[offset++] = factory.newConstantLongBlockWith(rows, 1);
+                    blocks[offset++] = factory.newConstantBooleanBlockWith(true, 1);
+                    continue;
+                }
+                Attribute attr = resolve((Attribute) ((UnaryAggregateFunction) function).field(), aliasReplacedBy);
+                List<Object> values = new ArrayList<>();
+                for (FileSplit file : matched) {
+                    Object value = value(file, attr);
+                    if (value == UNRENDERABLE) {
+                        return false;
+                    }
+                    if (value != null) {
+                        values.add(value);
                     }
                 }
-            } catch (EsqlIllegalArgumentException | IllegalArgumentException e) {
-                Releasables.close(blocks);
-                return null;
-            } catch (RuntimeException e) {
-                Releasables.close(blocks);
-                throw e;
+                AggregatorFunctionSupplier supplier;
+                try {
+                    supplier = ((ToAggregator) function).supplier();
+                } catch (EsqlIllegalArgumentException e) {
+                    // UNSIGNED_LONG COUNT_DISTINCT has no aggregator.
+                    return false;
+                }
+                // The real aggregator: COUNT_DISTINCT merges as a sketch and MIN/MAX use the scan's ordering.
+                try (AggregatorFunction aggregator = supplier.aggregator(ctx, List.of(0))) {
+                    if (offset + aggregator.intermediateBlockCount() > blocks.length) {
+                        return false;
+                    }
+                    if (values.isEmpty() == false) {
+                        try (
+                            Block input = block(factory, attr.dataType(), values, values.size());
+                            BooleanVector mask = factory.newConstantBooleanVector(true, values.size())
+                        ) {
+                            aggregator.addRawInput(new Page(input), mask);
+                        }
+                    }
+                    aggregator.evaluateIntermediate(blocks, offset, ctx);
+                    offset += aggregator.intermediateBlockCount();
+                }
             }
-            if (offset != blocks.length) {
-                blocks = Arrays.copyOf(blocks, offset);
-            }
-            return new Page(blocks);
+            return offset == blocks.length;
         }
 
-        @Nullable
-        private Page groupedPage(BlockFactory factory, List<FileSplit> matched) {
-            Map<GroupKey, long[]> sums = new LinkedHashMap<>();
+        /** Group keys, then {@code count} + {@code seen} per COUNT. List keys keep {@code -0.0} apart from {@code 0.0}, like the scan. */
+        private boolean grouped(BlockFactory factory, List<FileSplit> matched, Block[] blocks) {
+            if (groups.size() + functions.size() * 2 != blocks.length) {
+                return false;
+            }
+            Map<List<Object>, Long> sums = new LinkedHashMap<>();
             for (FileSplit file : matched) {
-                Object[] parts = new Object[groups.size()];
-                for (int i = 0; i < groups.size(); i++) {
-                    Decoded decoded = Decoded.of(groups.get(i).dataType(), value(file, groups.get(i)));
-                    if (decoded.ok == false) {
-                        return null;
-                    }
-                    parts[i] = decoded.value;
-                }
-                GroupKey key = new GroupKey(parts);
-                long[] row = sums.get(key);
-                if (row == null) {
-                    row = new long[functions.size()];
-                    sums.put(key, row);
-                }
-                long rows = file.splitStats().rowCount();
-                for (int i = 0; i < row.length; i++) {
-                    try {
-                        row[i] = Math.addExact(row[i], rows);
-                    } catch (ArithmeticException e) {
-                        return null;
-                    }
-                }
-            }
-            int n = sums.size();
-            int width = groups.size() + functions.size() * 2;
-            Block[] blocks = new Block[width];
-            int b = 0;
-            try {
-                for (int g = 0; g < groups.size(); g++) {
-                    List<Object> column = new ArrayList<>(n);
-                    for (GroupKey key : sums.keySet()) {
-                        column.add(key.parts[g]);
-                    }
-                    blocks[b] = columnBlock(factory, groups.get(g).dataType(), column);
-                    if (blocks[b] == null) {
-                        Releasables.close(blocks);
-                        return null;
-                    }
-                    b++;
-                }
-                for (int f = 0; f < functions.size(); f++) {
-                    try (LongBlock.Builder counts = factory.newLongBlockBuilder(n)) {
-                        for (GroupKey key : sums.keySet()) {
-                            counts.appendLong(sums.get(key)[f]);
-                        }
-                        blocks[b++] = counts.build();
-                    }
-                    blocks[b++] = factory.newConstantBooleanBlockWith(true, n);
-                }
-            } catch (RuntimeException e) {
-                Releasables.close(blocks);
-                throw e;
-            }
-            return new Page(blocks);
-        }
-    }
-
-    @Nullable
-    private static List<Object> nonNullValues(List<FileSplit> matched, Attribute attr) {
-        List<Object> values = new ArrayList<>();
-        for (FileSplit file : matched) {
-            Decoded decoded = Decoded.of(attr.dataType(), value(file, attr));
-            if (decoded.ok == false) {
-                return null;
-            }
-            if (decoded.value != null) {
-                values.add(decoded.value);
-            }
-        }
-        return values;
-    }
-
-    @Nullable
-    private static Object value(FileSplit file, Attribute attr) {
-        Map<String, Object> values = file.partitionValues();
-        return values == null ? null : values.get(attr.name());
-    }
-
-    /** One block of already-decoded values. Null entries are null positions. {@code null} if the type has no arm. */
-    @Nullable
-    private static Block columnBlock(BlockFactory factory, DataType type, List<Object> values) {
-        int n = values.size();
-        return switch (type) {
-            case INTEGER -> {
-                try (IntBlock.Builder builder = factory.newIntBlockBuilder(n)) {
-                    for (Object value : values) {
-                        if (value == null) {
-                            builder.appendNull();
-                        } else {
-                            builder.appendInt((Integer) value);
-                        }
-                    }
-                    yield builder.build();
-                }
-            }
-            case LONG, UNSIGNED_LONG -> {
-                try (LongBlock.Builder builder = factory.newLongBlockBuilder(n)) {
-                    for (Object value : values) {
-                        if (value == null) {
-                            builder.appendNull();
-                        } else {
-                            builder.appendLong((Long) value);
-                        }
-                    }
-                    yield builder.build();
-                }
-            }
-            case DOUBLE -> {
-                try (DoubleBlock.Builder builder = factory.newDoubleBlockBuilder(n)) {
-                    for (Object value : values) {
-                        if (value == null) {
-                            builder.appendNull();
-                        } else {
-                            builder.appendDouble((Double) value);
-                        }
-                    }
-                    yield builder.build();
-                }
-            }
-            case BOOLEAN -> {
-                try (var builder = factory.newBooleanBlockBuilder(n)) {
-                    for (Object value : values) {
-                        if (value == null) {
-                            builder.appendNull();
-                        } else {
-                            builder.appendBoolean((Boolean) value);
-                        }
-                    }
-                    yield builder.build();
-                }
-            }
-            case KEYWORD, TEXT -> {
-                try (BytesRefBlock.Builder builder = factory.newBytesRefBlockBuilder(n)) {
-                    for (Object value : values) {
-                        if (value == null) {
-                            builder.appendNull();
-                        } else {
-                            builder.appendBytesRef((BytesRef) value);
-                        }
-                    }
-                    yield builder.build();
-                }
-            }
-            default -> null;
-        };
-    }
-
-    /** Group identity. Doubles keep {@code -0.0} distinct from {@code 0.0}, matching the scan. */
-    private static final class GroupKey {
-        private final Object[] parts;
-
-        private GroupKey(Object[] parts) {
-            this.parts = parts;
-        }
-
-        @Override
-        public boolean equals(Object other) {
-            if (other instanceof GroupKey key && parts.length == key.parts.length) {
-                for (int i = 0; i < parts.length; i++) {
-                    if (same(parts[i], key.parts[i]) == false) {
+                Object[] key = new Object[groups.size()];
+                for (int g = 0; g < key.length; g++) {
+                    key[g] = value(file, groups.get(g));
+                    if (key[g] == UNRENDERABLE) {
                         return false;
                     }
                 }
-                return true;
+                sums.merge(Arrays.asList(key), file.splitStats().rowCount(), Math::addExact);
             }
-            return false;
-        }
-
-        @Override
-        public int hashCode() {
-            int hash = 1;
-            for (Object part : parts) {
-                int partHash;
-                if (part == null) {
-                    partHash = 0;
-                } else if (part instanceof Double d) {
-                    partHash = Long.hashCode(Double.doubleToLongBits(d));
-                } else if (part instanceof BytesRef bytes) {
-                    partHash = bytes.hashCode();
-                } else {
-                    partHash = part.hashCode();
-                }
-                hash = 31 * hash + partHash;
+            int n = sums.size();
+            int b = 0;
+            for (int g = 0; g < groups.size(); g++) {
+                int column = g;
+                blocks[b++] = block(
+                    factory,
+                    groups.get(g).dataType(),
+                    () -> sums.keySet().stream().map(key -> key.get(column)).iterator(),
+                    n
+                );
             }
-            return hash;
-        }
-
-        private static boolean same(Object left, Object right) {
-            if (left instanceof Double l && right instanceof Double r) {
-                return Double.doubleToLongBits(l) == Double.doubleToLongBits(r);
+            for (int f = 0; f < functions.size(); f++) {
+                blocks[b++] = block(factory, DataType.LONG, () -> sums.values().stream().<Object>map(count -> count).iterator(), n);
+                blocks[b++] = factory.newConstantBooleanBlockWith(true, n);
             }
-            if (left instanceof BytesRef l && right instanceof BytesRef r) {
-                return l.equals(r);
-            }
-            return Objects.equals(left, right);
+            return true;
         }
     }
 }

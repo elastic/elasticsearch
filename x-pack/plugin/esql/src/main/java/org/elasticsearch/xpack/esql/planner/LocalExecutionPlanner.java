@@ -124,6 +124,7 @@ import org.elasticsearch.iplocation.api.IpLocationService;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.node.Node;
+import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
 import org.elasticsearch.search.vectors.VectorData;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskId;
@@ -155,13 +156,17 @@ import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.datasources.AsyncConnectorSourceOperatorFactory;
 import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperatorFactory;
-import org.elasticsearch.xpack.esql.datasources.DatasetConfigResolver;
+import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
+import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.DeferredExtractionCapable;
 import org.elasticsearch.xpack.esql.datasources.ExternalFieldExtractOperator;
 import org.elasticsearch.xpack.esql.datasources.ExternalLimitSplits;
+import org.elasticsearch.xpack.esql.datasources.ExternalMetadataColumns;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ExternalSliceQueue;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.Federation;
+import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.OperatorFactoryRegistry;
 import org.elasticsearch.xpack.esql.datasources.PhysicalNames;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
@@ -169,7 +174,9 @@ import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorContext;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitStats;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.enrich.EnrichLookupOperator;
 import org.elasticsearch.xpack.esql.enrich.EnrichLookupService;
@@ -197,6 +204,7 @@ import org.elasticsearch.xpack.esql.inference.completion.CompletionOperator;
 import org.elasticsearch.xpack.esql.inference.embedding.EmbeddingOperator;
 import org.elasticsearch.xpack.esql.inference.rerank.RerankOperator;
 import org.elasticsearch.xpack.esql.inference.textembedding.TextEmbeddingOperator;
+import org.elasticsearch.xpack.esql.into.IntoDestinations;
 import org.elasticsearch.xpack.esql.into.IntoMergeStatsOperator;
 import org.elasticsearch.xpack.esql.into.IntoOperator;
 import org.elasticsearch.xpack.esql.into.IntoPageWriter;
@@ -277,6 +285,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -307,18 +316,52 @@ import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.stringToIn
 public class LocalExecutionPlanner {
 
     /**
-     * Default rows per page for external file sources when {@link ExternalSourceExec#estimatedRowSize()} is unknown
-     * or non-positive. Used by {@link #planExternalSource} as the batch size passed to format readers (including NDJSON).
+     * Default rows per page for external sources when no {@code page_size} pragma is set, and the upper bound when a
+     * row-size estimate is available (see {@link #externalSourcePageSize}). Used by {@link #planExternalSource} as the
+     * batch size passed to format readers. See {@link ExternalLimitSplits#DEFAULT_PAGE_SIZE_ROWS} for why it is 4,096.
      */
     public static final int DEFAULT_EXTERNAL_SOURCE_PAGE_SIZE_ROWS = ExternalLimitSplits.DEFAULT_PAGE_SIZE_ROWS;
 
     /**
-     * Minimum pages of work each pushed-LIMIT driver must have. One page per driver
-     * guarantees idle drivers under first-byte latency skew: the shared limiter admits
-     * exactly {@code N / pageSize} pages, so a driver that delivers a second page leaves
-     * a sibling with nothing. Eval saw no idle drivers at 5 or more pages per driver.
+     * Bytes a default external-source page may hold, by the reader's per-row width. Wide rows get fewer rows per page so
+     * a 4,096-row default does not turn 8 KiB rows into 32 MiB pages (pages are what exchange and source buffers count).
+     * Same order as Trino's 1 MB page builder and ClickHouse's {@code preferred_block_size_bytes}.
      */
-    static final int MIN_PAGES_PER_LIMIT_DRIVER = ExternalLimitSplits.MIN_PAGES_PER_LIMIT_DRIVER;
+    static final int EXTERNAL_SOURCE_PAGE_BYTES_BUDGET = Math.toIntExact(ByteSizeValue.ofMb(1).getBytes());
+
+    /**
+     * Floor of the width bound: the 1,000 rows external readers used to emit, so a wide or unmeasured row is never put
+     * into smaller pages than before the default grew.
+     */
+    static final int MIN_WIDTH_BOUND_PAGE_SIZE_ROWS = 1000;
+
+    /**
+     * Cap on the {@code page_size} pragma for external sources. Some readers keep per-batch scratch outside the breaker
+     * that grows with the batch size (NDJSON record offsets), so an unbounded pragma would make that untracked memory
+     * unbounded too. Readers that can estimate their scratch (CSV rows, ORC's row batch) charge it to the breaker.
+     */
+    static final int MAX_EXTERNAL_SOURCE_PAGE_SIZE_ROWS = 262_144;
+
+    /**
+     * Types whose blocks hold one fixed-size primitive per value, so {@link DataType#estimatedSize()} is their width and no
+     * statistics are needed. Anything else (strings, IPs, vectors, histograms, ...) needs a measured width.
+     */
+    private static final Set<DataType> FIXED_WIDTH_TYPES = EnumSet.of(
+        DataType.BOOLEAN,
+        DataType.INTEGER,
+        DataType.LONG,
+        DataType.UNSIGNED_LONG,
+        DataType.DOUBLE,
+        DataType.DATETIME,
+        DataType.DATE_NANOS,
+        DataType.COUNTER_INTEGER,
+        DataType.COUNTER_LONG,
+        DataType.COUNTER_DOUBLE,
+        DataType.NULL
+    );
+
+    /** Minimum rows of work each pushed-LIMIT driver must have; see {@link ExternalLimitSplits#MIN_ROWS_PER_LIMIT_DRIVER}. */
+    static final int MIN_ROWS_PER_LIMIT_DRIVER = ExternalLimitSplits.MIN_ROWS_PER_LIMIT_DRIVER;
 
     private static final Logger logger = LogManager.getLogger(LocalExecutionPlanner.class);
 
@@ -328,6 +371,7 @@ public class LocalExecutionPlanner {
     private final BigArrays bigArrays;
     private final BlockFactory blockFactory;
     private final Settings settings;
+    private final boolean crossProjectEnabled;
     private final Configuration configuration;
     private final Supplier<ExchangeSource> exchangeSourceSupplier;
     private final Supplier<ExchangeSink> exchangeSinkSupplier;
@@ -345,12 +389,6 @@ public class LocalExecutionPlanner {
     private final ProjectMetadata projectMetadata;
     private final AbstractPhysicalOperationProviders physicalOperationProviders;
     private final OperatorFactoryRegistry operatorFactoryRegistry;
-    /**
-     * Whether an external source with no registered dataset behind it may be planned (the snapshot-only inline
-     * {@code EXTERNAL} command). Injected, like {@link DatasetConfigResolver}'s, so tests that plan bare execs are not
-     * tied to the build they run under.
-     */
-    private final boolean snapshotBuild;
     private final FetchOperatorProvider fetchOperators;
     @Nullable
     private final EsqlExecutionInfo executionInfo;
@@ -402,7 +440,6 @@ public class LocalExecutionPlanner {
         ProjectMetadata projectMetadata,
         AbstractPhysicalOperationProviders physicalOperationProviders,
         OperatorFactoryRegistry operatorFactoryRegistry,
-        boolean snapshotBuild,
         FetchOperatorProvider fetchOperators,
         @Nullable Executor parallelWorkerExecutor,
         int esqlWorkerPoolSize,
@@ -421,6 +458,7 @@ public class LocalExecutionPlanner {
         this.bigArrays = bigArrays;
         this.blockFactory = blockFactory;
         this.settings = settings;
+        this.crossProjectEnabled = new CrossProjectModeDecider(settings).crossProjectEnabled();
         this.configuration = configuration;
         this.exchangeSourceSupplier = exchangeSourceSupplier;
         this.exchangeSinkSupplier = exchangeSinkSupplier;
@@ -433,7 +471,6 @@ public class LocalExecutionPlanner {
         this.projectMetadata = projectMetadata;
         this.physicalOperationProviders = physicalOperationProviders;
         this.operatorFactoryRegistry = operatorFactoryRegistry;
-        this.snapshotBuild = snapshotBuild;
         this.fetchOperators = fetchOperators;
         this.parallelWorkerExecutor = parallelWorkerExecutor;
         this.esqlWorkerPoolSize = esqlWorkerPoolSize;
@@ -476,6 +513,9 @@ public class LocalExecutionPlanner {
         @Nullable SharedSortBound sortBound
     ) {
         final boolean timeSeries = localPhysicalPlan.anyMatch(p -> p instanceof TimeSeriesAggregateExec);
+        final boolean reducingExternalScan = localPhysicalPlan.anyMatch(
+            p -> p instanceof AggregateExec || p instanceof TopNExec || p instanceof TopNByExec || p instanceof LimitByExec
+        );
         var context = new LocalExecutionPlannerContext(
             description,
             new ArrayList<>(),
@@ -492,7 +532,8 @@ public class LocalExecutionPlanner {
             new Holder<>(),
             new Holder<>(),
             singleNodeOptimizations,
-            sortBound
+            sortBound,
+            reducingExternalScan
         );
 
         // workaround for https://github.com/elastic/elasticsearch/issues/99782
@@ -515,6 +556,7 @@ public class LocalExecutionPlanner {
         });
 
         final TimeValue statusInterval = configuration.pragmas().statusInterval();
+        addMatchInitialDriver(description, localPhysicalPlan, context, exchangeIdsByPlanNode, statusInterval);
         context.addDriverFactory(
             new DriverFactory(
                 new DriverSupplier(
@@ -534,6 +576,55 @@ public class LocalExecutionPlanner {
         );
 
         return new LocalExecutionPlan(context.driverFactories);
+    }
+
+    /**
+     * Hybrid STATS: feed the MATCH footer page into the existing INITIAL gather sink as one extra
+     * {@code LocalSource} driver. FINAL is unchanged. {@code documents_found} stays scanned rows
+     * because {@code LocalSourceOperator} does not count them.
+     */
+    private void addMatchInitialDriver(
+        String description,
+        PhysicalPlan localPhysicalPlan,
+        LocalExecutionPlannerContext context,
+        Map<String, String> exchangeIdsByPlanNode,
+        TimeValue statusInterval
+    ) {
+        Holder<ExternalSourceExec> matchSource = new Holder<>();
+        localPhysicalPlan.forEachDown(ExternalSourceExec.class, e -> {
+            if (e.matchInitialPage() != null) {
+                matchSource.set(e);
+            }
+        });
+        ExternalSourceExec source = matchSource.get();
+        if (source == null) {
+            return;
+        }
+        if ((localPhysicalPlan instanceof ExchangeSinkExec) == false || exchangeSinkSupplier == null) {
+            throw new IllegalStateException("hybrid MATCH stats page requires an exchange sink");
+        }
+        ExchangeSinkExec sink = (ExchangeSinkExec) localPhysicalPlan;
+        LocalSourceExec local = new LocalSourceExec(source.source(), sink.output(), source.matchInitialPage());
+        PhysicalOperation matchOp = planLocal(local, context);
+        matchOp = matchOp.withSink(new ExchangeSinkOperatorFactory(exchangeSinkSupplier), matchOp.layout)
+            .tagPlanNode(sink.planId().toString());
+        context.addDriverFactory(
+            new DriverFactory(
+                new DriverSupplier(
+                    description,
+                    ClusterName.CLUSTER_NAME_SETTING.get(settings).value(),
+                    Node.NODE_NAME_SETTING.get(settings),
+                    context.bigArrays,
+                    context.blockFactory,
+                    context.shardContexts,
+                    matchOp,
+                    statusInterval,
+                    settings,
+                    exchangeIdsByPlanNode
+                ),
+                DriverParallelism.SINGLE
+            )
+        );
     }
 
     /**
@@ -1085,7 +1176,8 @@ public class LocalExecutionPlanner {
                     target,
                     into.sourceAttributes(),
                     indexing,
-                    into.options()
+                    into.options(),
+                    discard == false && IntoDestinations.writesToDataStream(projectMetadata, target)
                 );
                 yield source.with(
                     new IntoOperator.Factory(sink, alignPageToAttributes(into.sourceAttributes(), source.layout)),
@@ -1454,7 +1546,7 @@ public class LocalExecutionPlanner {
         SharedGlobalTopK.Supplier globalTopKSupplier = topCount > 0
             ? new SharedGlobalTopK.Supplier(blockFactory.breaker(), topCount, supplier)
             : null;
-        return new LuceneMinCompetitiveTimestampTopN(supplier, sortField.qualifiedName(), sortField.dataType(), globalTopKSupplier);
+        return new LuceneMinCompetitiveTimestampTopN(supplier, sortField.qualifiedName(), sortField.dataType(), globalTopKSupplier, false);
     }
 
     @Nullable
@@ -1636,12 +1728,19 @@ public class LocalExecutionPlanner {
         Layout layout = source.layout;
         Layout.Builder outputLayout = layout.builder();
         Set<NameId> pendingAliases = new HashSet<>();
-        List<OperatorFactory> operatorFactories = new ArrayList<>(eval.fields().size());
+        List<OperatorFactory> operatorFactories = new ArrayList<>();
+        // Aliases evaluated against the same input layout are mutually independent, so one EvalOperator can produce
+        // their blocks and append them with a single Page#appendBlocks, instead of one EvalOperator (and one whole
+        // block-array copy) per column. The run accumulates until an alias references one produced earlier in the same
+        // EVAL, which forces the layout to be rebuilt; that boundary ends the run.
+        List<ExpressionEvaluator.Factory> runEvaluators = new ArrayList<>();
         for (Alias field : eval.fields()) {
             // don't rebuild the layout for every Alias (which comes with a memory baggage and additional operations), but only when
             // an Alias references a previous one (in the same EVAL), for example EVAL x = salary + 1, y = coalesce(x, 0), or after
             // all Aliases of the EVAL have been iterated over
             if (pendingAliases.isEmpty() == false && refersToPendingAlias(field.child(), pendingAliases)) {
+                operatorFactories.add(evalFactory(runEvaluators));
+                runEvaluators = new ArrayList<>();
                 layout = outputLayout.build();
                 pendingAliases.clear();
             }
@@ -1655,9 +1754,14 @@ public class LocalExecutionPlanner {
             );
             outputLayout.append(field.toAttribute());
             pendingAliases.add(field.id());
-            operatorFactories.add(new EvalOperatorFactory(evaluatorSupplier));
+            runEvaluators.add(evaluatorSupplier);
         }
+        operatorFactories.add(evalFactory(runEvaluators));
         return source.with(operatorFactories, outputLayout.build());
+    }
+
+    private static OperatorFactory evalFactory(List<ExpressionEvaluator.Factory> evaluators) {
+        return new EvalOperatorFactory(evaluators);
     }
 
     private static boolean refersToPendingAlias(Expression expression, Set<NameId> pendingAliases) {
@@ -2474,26 +2578,20 @@ public class LocalExecutionPlanner {
         // coordinator during a rolling restart that has not yet reached this node. An external request arriving at a
         // data node is already refused earlier, in DataNodeComputeHandler.handleExternalSourceRequest, which also
         // covers the plans this backstop cannot see because local planning folded the source away. The coordinator
-        // FROM <dataset> path is closed earlier by the DatasetResolver gate; the snapshot-only inline EXTERNAL command
-        // bypasses that gate and is stopped only here, after its planning-time source resolution and split discovery
+        // FROM <dataset> path is closed earlier by the DatasetResolver gate; a source planned from a path rather than a
+        // dataset bypasses that gate and is stopped only here, after its planning-time source resolution and split discovery
         // have run.
         Federation.ensureEnabled(settings);
-        // Credential backstop. Every path that brings an external source to this point has already rebound the exec
-        // to this node's registered dataset (DatasetConfigResolver, in PlannerUtils.localPlan and in ComputeService
-        // .runCompute), which refuses a source with no dataset behind it on a release build. Repeat that one check
-        // here: it catches a future path that builds the operator from an unbound exec, though not one that skips the
-        // rebind for a named exec, which only the rebind itself can guard.
-        if (externalSource.datasetName() == null && snapshotBuild == false) {
-            throw DatasetConfigResolver.notRegistered(null);
-        }
 
         Layout.Builder layout = new Layout.Builder();
         layout.append(externalSource.output());
 
-        Integer estimatedRowSize = externalSource.estimatedRowSize();
-        int pageSize = (estimatedRowSize != null && estimatedRowSize > 0)
-            ? Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize)
-            : DEFAULT_EXTERNAL_SOURCE_PAGE_SIZE_ROWS;
+        int pageSize = externalSourcePageSize(
+            context.queryPragmas().pageSize(),
+            externalSource.estimatedRowSize(),
+            // An explicit page_size ignores the width, so skip the statistics scan it would cost.
+            context.queryPragmas().pageSize() > 0 ? null : externalReaderRowBytes(externalSource)
+        );
 
         if (operatorFactoryRegistry == null) {
             throw new IllegalStateException("OperatorFactoryRegistry is required for external sources");
@@ -2522,9 +2620,12 @@ public class LocalExecutionPlanner {
         }
 
         int pushedLimit = externalSource.pushedLimit();
+        boolean filterPushed = externalSource.pushedFilter() != null;
+        int scanBoundingLimit = scanBoundingLimit(pushedLimit, filterPushed);
 
         FileList fileList = externalSource.fileList();
         int splitCount = externalSource.splits().size();
+        ListingContinuation listingContinuation = externalSource.listingContinuation();
         ExternalSliceQueue sliceQueue = null;
         int instanceCount = 1;
 
@@ -2536,16 +2637,38 @@ public class LocalExecutionPlanner {
          * multi-file read when splits are assigned would re-read the entire glob behind the assigned splits,
          * double-counting the rows the slice-queue instances also read. The multi-file read path is therefore
          * only for the no-splits case, where this instance owns the whole resolved FileList.
+         * <p>
+         * A paged-listing continuation keeps the slice-queue path open even when the first page produced
+         * zero splits: refill may still find survivors. instanceCount stays at least 1 so one driver starts.
          */
-        boolean useSliceQueue = splitCount > 0;
+        boolean useSliceQueue = splitCount > 0 || listingContinuation != null;
         if (useSliceQueue) {
-            sliceQueue = new ExternalSliceQueue(externalSource.splits());
+            sliceQueue = new ExternalSliceQueue(externalSource.splits(), listingContinuation);
         }
+        int taskConcurrency = context.queryPragmas().taskConcurrency(context.settings());
         if (splitCount > 1) {
-            instanceCount = limitDriverCount(pushedLimit, pageSize, splitCount, context.queryPragmas().taskConcurrency(context.settings()));
+            instanceCount = limitDriverCount(pushedLimit, splitCount, taskConcurrency);
         }
-        instanceCount = capInstanceCountByCoveringSplits(instanceCount, pushedLimit, externalSource.splits(), externalSource.config());
-        int effectiveBufferSize = externalSourceBufferSize(pushedLimit, instanceCount, pageSize);
+        // The drivers a LIMIT without a filter starts, covering-split cap included. With a pushed filter the LIMIT cannot
+        // bound the scan, so every driver starts, and the reader ramp opens this many splits first so a large LIMIT does
+        // not start below that, nor above what the same LIMIT without the filter would start.
+        int filteredLimitRampStart = capInstanceCountByCoveringSplits(
+            instanceCount,
+            pushedLimit,
+            externalSource.splits(),
+            externalSource.config()
+        );
+        // Without a filter the ramp start is already the final count; with one the scan is unbounded, so the covering-split
+        // cap (scanBoundingLimit is NO_LIMIT) is a no-op and every driver starts.
+        instanceCount = filterPushed && splitCount > 1 ? fullScanDriverCount(splitCount, taskConcurrency) : filteredLimitRampStart;
+        // A paged reducing scan must fill task_concurrency from page 1, even when that page holds 0 or 1
+        // splits. limitDriverCount(splitCount<=1) would start a single driver and refill would feed it
+        // alone. LIMIT-only paging, including unpushed WHERE | LIMIT (filter not pushed so LIMIT is
+        // not either, pushedLimit == NO_LIMIT), keeps the existing driver count.
+        if (listingContinuation != null && pushedLimit == FormatReader.NO_LIMIT && context.reducingExternalScan()) {
+            instanceCount = Math.max(1, taskConcurrency);
+        }
+        int effectiveBufferSize = externalSourceBufferSize(scanBoundingLimit, instanceCount, pageSize);
         // Hive-style partition column names from the serialized PARTITION_COLUMNS_KEY stamp via the
         // node-safe accessor, not the fileList: on a data node the resolved FileList is not serialized
         // (see the slice-queue note above), so reading it there yields nothing, whereas the stamp
@@ -2571,7 +2694,7 @@ public class LocalExecutionPlanner {
             // Projection-independent, unlike attributes(): a read-configuration identity must not vary with what the query
             // selects, or a coordinator and a data node would derive different identities for the same read.
             .unifiedSchema(externalSource.unifiedSchema())
-            .batchSize(pageSize)
+            .batchSize(externalReaderBatchSize(pageSize, pushedLimit, externalSource.pushedFilter() != null, instanceCount))
             .maxBufferSize(effectiveBufferSize)
             .rowLimit(pushedLimit)
             .executor(attributedExecutor())
@@ -2590,6 +2713,7 @@ public class LocalExecutionPlanner {
             .maxConcurrentOpenSegments(context.queryPragmas().maxConcurrentOpenSegments())
             .maxRecordBytes(Math.toIntExact(context.queryPragmas().maxRecordSize().getBytes()))
             .parallelism(instanceCount)
+            .filteredLimitRampStart(filteredLimitRampStart)
             .deferredExtraction(externalSource.deferredExtraction())
             .minTransportVersion(minTransportVersion)
             .build();
@@ -2638,15 +2762,38 @@ public class LocalExecutionPlanner {
     private PhysicalOperation planEqlSource(EqlSourceExec eqlSource) {
         Layout.Builder layout = new Layout.Builder();
         layout.append(eqlSource.output());
+        assert executionInfo != null : "an EQL source is planned on the coordinator, which has the execution info";
+        String[] pattern = Strings.splitStringByCommaToArray(eqlSource.indices());
+        String[] indices = EqlRequests.searchableIndices(pattern, executionInfo, crossProjectEnabled);
+        Set<String> searchedClusters = EqlRequests.searchedClusters(indices, executionInfo.clusterAliases(), crossProjectEnabled);
+        EqlSearchRequest request = indices.length == 0 ? null : eqlRequest(eqlSource, indices);
+        return PhysicalOperation.fromSource(
+            new EqlSourceOperator.Factory(
+                client,
+                request,
+                searchedClusters,
+                eqlSource.mode(),
+                eqlSource.output(),
+                eqlSource.source(),
+                request != null && EqlRequests.usesDefaultSize(eqlSource.options(), eqlSource.pushedLimit()),
+                exchangeSinkSupplier != null,
+                executionInfo
+            ),
+            layout.build()
+        );
+    }
+
+    private EqlSearchRequest eqlRequest(EqlSourceExec eqlSource, String[] indices) {
         EqlSearchRequest request = EqlRequests.build(
             eqlSource.query(),
-            eqlSource.indices(),
+            String.join(",", indices),
             eqlSource.output(),
             eqlSource.options(),
             eqlSource.pushedLimit(),
             new EqlRequests.EnclosingQuery(
                 // Bridge the enclosing ES|QL query's own contracts so an EQL source honors them like FROM does.
                 configuration.allowPartialResults(),
+                crossProjectEnabled,
                 QuerySettings.PROJECT_ROUTING.get(configuration.resolvedSettings()),
                 eqlSource.requestFilter()
             )
@@ -2660,19 +2807,7 @@ public class LocalExecutionPlanner {
         if (preResolved != null) {
             request.preResolvedFieldCaps(preResolved);
         }
-        assert executionInfo != null : "an EQL source is planned on the coordinator, which has the execution info";
-        return PhysicalOperation.fromSource(
-            new EqlSourceOperator.Factory(
-                client,
-                request,
-                eqlSource.mode(),
-                eqlSource.output(),
-                eqlSource.source(),
-                EqlRequests.usesDefaultSize(eqlSource.options(), eqlSource.pushedLimit()),
-                executionInfo
-            ),
-            layout.build()
-        );
+        return request;
     }
 
     private PhysicalOperation planProject(ProjectExec project, LocalExecutionPlannerContext context) {
@@ -2923,12 +3058,314 @@ public class LocalExecutionPlanner {
     }
 
     /**
-     * Driver count for an external source. Pushed LIMIT needs {@link #MIN_PAGES_PER_LIMIT_DRIVER}
-     * pages of work per driver so first-byte skew cannot leave a sibling idle. Covering-split
-     * and buffer sizing run after this. No change for {@code N <= pageSize}, no limit, or
-     * filtered LIMIT (no pushed limit). {@code taskConcurrency} still caps the result.
+     * Rows per page for an external source: the page size the driver count and buffer sizing are derived from, and,
+     * capped by a pushed LIMIT (see {@link #externalReaderBatchSize}), the batch size handed to the format reader.
+     * <ul>
+     *   <li>An explicit {@code page_size} pragma wins, as it does for Lucene sources (see
+     *       {@link LocalExecutionPlannerContext#pageSize}), capped at {@link #MAX_EXTERNAL_SOURCE_PAGE_SIZE_ROWS}.</li>
+     *   <li>Otherwise {@link #DEFAULT_EXTERNAL_SOURCE_PAGE_SIZE_ROWS}, bounded by the reader's row width
+     *       ({@code readerRowBytes}, see {@link #externalReaderRowBytes}): {@link #EXTERNAL_SOURCE_PAGE_BYTES_BUDGET} divided
+     *       by the width, linearly, between {@link #MIN_WIDTH_BOUND_PAGE_SIZE_ROWS} and the default. An unknown width
+     *       ({@code null}) means some projected column is variable-width with nothing measuring it, and gets the floor.</li>
+     *   <li>The plan's {@code estimatedRowSize} can lower that further, to stay within {@link SourceOperator#TARGET_PAGE_SIZE}
+     *       bytes, but never below {@link SourceOperator#MIN_TARGET_PAGE_SIZE}. On an {@link ExternalSourceExec} that
+     *       estimate counts only bytes added by operators above the source (such as {@code EVAL} outputs, including any
+     *       above the exchange on the coordinator), not the reader's own columns, so it bites only when those add more
+     *       than 64 bytes per row. That behaviour predates the 4,096-row default; it used to raise pages up to 32k rows
+     *       for narrow {@code EVAL}s and is now capped at the default.</li>
+     * </ul>
      */
-    static int limitDriverCount(int pushedLimit, int pageSize, int splitCount, int taskConcurrency) {
+    static int externalSourcePageSize(int pragmaPageSize, @Nullable Integer estimatedRowSize, @Nullable Long readerRowBytes) {
+        if (pragmaPageSize > 0) {
+            return Math.min(pragmaPageSize, MAX_EXTERNAL_SOURCE_PAGE_SIZE_ROWS);
+        }
+        int pageSize = MIN_WIDTH_BOUND_PAGE_SIZE_ROWS;
+        if (readerRowBytes != null) {
+            long byWidth = EXTERNAL_SOURCE_PAGE_BYTES_BUDGET / Math.max(1L, readerRowBytes);
+            pageSize = Math.clamp(byWidth, MIN_WIDTH_BOUND_PAGE_SIZE_ROWS, DEFAULT_EXTERNAL_SOURCE_PAGE_SIZE_ROWS);
+        }
+        if (estimatedRowSize != null && estimatedRowSize > 0) {
+            int byEstimate = SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize;
+            pageSize = Math.min(pageSize, Math.max(byEstimate, SourceOperator.MIN_TARGET_PAGE_SIZE));
+        }
+        return pageSize;
+    }
+
+    /**
+     * Rows the format reader decodes per batch: the page size, but no more than a pushed LIMIT's share per reader
+     * ({@code instanceCount} readers split it). Not every reader stops at the limit inside a batch (CSV decodes whole
+     * batches, ORC allocates its row batch up front), so without this a {@code LIMIT 10} would decode a full page, and
+     * with {@code LIMIT 6000} and a 6,000-row page two readers would each decode 6,000 rows for 6,000 admitted. A LIMIT
+     * pushed together with a filter ({@code filtered}) is not applied:
+     * the reader may have to decode many batches to find N matches, and small batches would only add per-batch cost.
+     * The page size itself stays unclamped for driver and buffer sizing, as {@code LuceneSourceOperator} does with its
+     * limit.
+     */
+    static int externalReaderBatchSize(int pageSize, int pushedLimit, boolean filtered, int instanceCount) {
+        if (pushedLimit == FormatReader.NO_LIMIT || filtered) {
+            return pageSize;
+        }
+        int sharePerReader = Math.toIntExact(Math.ceilDiv((long) Math.max(1, pushedLimit), (long) Math.max(1, instanceCount)));
+        return Math.min(pageSize, sharePerReader);
+    }
+
+    /**
+     * The reader's bytes per row for the columns {@code exec} reads, or {@code null} when unknown. Uses only what the plan
+     * already carries: per-column statistics of every split that has them (falling back to the listing's), the schema
+     * sample width for inferred text schemas, and fixed widths for fixed-width types. Partition and per-file metadata
+     * columns are constant per file and the synthetic all-pruned column reads nothing, so none of them count.
+     */
+    @Nullable
+    static Long externalReaderRowBytes(ExternalSourceExec exec) {
+        List<SplitStats> stats = new ArrayList<>();
+        boolean allLeavesMeasured = collectLeafSplitStats(exec.splits(), stats);
+        // Only a mix matters: with no measured leaf at all there is nothing for the fallback to lower.
+        boolean mixedLeaves = allLeavesMeasured == false && stats.isEmpty() == false;
+        if (allLeavesMeasured == false || stats.isEmpty()) {
+            // The listing's statistics stand in for leaves that have none (or for all of them when there are no splits).
+            SplitStats listing = exec.sourceMetadataStats();
+            if (listing != null) {
+                stats.add(listing);
+            }
+        }
+        Set<String> constantColumns = new HashSet<>(exec.partitionColumnNames());
+        constantColumns.addAll(ExternalMetadataColumns.metadataNames(exec.output()));
+        constantColumns.add(ProjectAwayColumns.ALL_FIELDS_PROJECTED);
+        List<Attribute> columns = new ArrayList<>();
+        for (Attribute attribute : exec.output()) {
+            if (constantColumns.contains(attribute.name()) == false) {
+                columns.add(attribute);
+            }
+        }
+        DeclaredReadSpec declaredReadSpec = exec.declaredReadSpec();
+        boolean declared = declaredReadSpec != null && declaredReadSpec.isEmpty() == false;
+        Map<String, String> renames = declaredReadSpec == null ? Map.of() : declaredReadSpec.renames();
+        Map<String, Object> sourceMetadata = exec.sourceMetadata();
+        long sampleBytes = declared ? 0 : longValue(sourceMetadata, SourceMetadata.SAMPLE_BYTES_KEY);
+        long sampleRows = declared ? 0 : longValue(sourceMetadata, SourceMetadata.SAMPLE_ROWS_KEY);
+        ExternalSchema schema = exec.unifiedSchema();
+        return externalReaderRowBytes(columns, stats, renames, sampleBytes, sampleRows, schema == null ? 0 : schema.size(), mixedLeaves);
+    }
+
+    static Long externalReaderRowBytes(
+        List<Attribute> columns,
+        List<? extends SplitStats> stats,
+        Map<String, String> renames,
+        long sampleBytes,
+        long sampleRows
+    ) {
+        return externalReaderRowBytes(columns, stats, renames, sampleBytes, sampleRows, 0);
+    }
+
+    static Long externalReaderRowBytes(
+        List<Attribute> columns,
+        List<? extends SplitStats> stats,
+        Map<String, String> renames,
+        long sampleBytes,
+        long sampleRows,
+        int schemaColumns
+    ) {
+        return externalReaderRowBytes(columns, stats, renames, sampleBytes, sampleRows, schemaColumns, false);
+    }
+
+    /**
+     * As {@link #measuredRowBytes} with {@code unmeasuredLeaves} set when some leaf split has no statistics. Those leaves
+     * are covered by the sample's whole-row width, and that fallback never lowers what the measured leaves show, so an
+     * unmeasured sibling cannot make a known wide split look narrow. With no sample the width stays unknown.
+     */
+    @Nullable
+    static Long externalReaderRowBytes(
+        List<Attribute> columns,
+        List<? extends SplitStats> stats,
+        Map<String, String> renames,
+        long sampleBytes,
+        long sampleRows,
+        int schemaColumns,
+        boolean unmeasuredLeaves
+    ) {
+        Long measured = measuredRowBytes(columns, stats, renames, sampleBytes, sampleRows, schemaColumns);
+        if (unmeasuredLeaves == false) {
+            return measured;
+        }
+        if (sampleBytes <= 0 || sampleRows <= 0) {
+            // Nothing measures the unmeasured leaves, so a measured width cannot stand for them: unknown, which sizes
+            // pages conservatively.
+            return null;
+        }
+        long fallback = Math.ceilDiv(sampleBytes, sampleRows);
+        return measured == null ? fallback : Math.max(measured, fallback);
+    }
+
+    /**
+     * Collects statistics per leaf split. A {@link CoalescedSplit} reports its children's statistics merged, which would
+     * average a wide file with narrow ones although the reader decodes each file on its own. Returns whether every leaf
+     * had statistics.
+     */
+    private static boolean collectLeafSplitStats(List<ExternalSplit> splits, List<SplitStats> into) {
+        boolean allMeasured = true;
+        for (ExternalSplit split : splits) {
+            if (split instanceof CoalescedSplit coalesced) {
+                allMeasured &= collectLeafSplitStats(coalesced.children(), into);
+                continue;
+            }
+            SplitStats splitStats = split.splitStats();
+            if (splitStats != null) {
+                into.add(splitStats);
+            } else {
+                allMeasured = false;
+            }
+        }
+        return allMeasured;
+    }
+
+    /**
+     * Bytes per row for {@code columns}, or {@code null} when unknown.
+     * <ol>
+     *   <li>A fixed-width type counts at least its fixed width, since a statistic can understate it (Parquet records
+     *       encoded sizes, a fraction of the decoded block for delta, bit-packed or RLE numbers) but a value can also hold
+     *       many values, as an NDJSON array does, which a statistic or, lacking one, the sample's average width per
+     *       schema column reveals.</li>
+     *   <li>A variable-width column counts the widest of its per-split widths (uncompressed size over row count), looked
+     *       up by its name and, failing that, by the physical name {@code renames} maps it to. For Parquet that is the
+     *       encoded column-chunk size, so dictionary-encoded columns count compactly.</li>
+     *   <li>If a variable-width column has no statistics: the schema sample width, {@code sampleBytes / sampleRows},
+     *       which covers the whole row and overstates the block bytes (CSV samples count Java string overhead, NDJSON
+     *       samples count raw JSON text with keys). Zero when the schema was declared rather than sampled.</li>
+     *   <li>Otherwise unknown.</li>
+     * </ol>
+     */
+    @Nullable
+    private static Long measuredRowBytes(
+        List<Attribute> columns,
+        List<? extends SplitStats> stats,
+        Map<String, String> renames,
+        long sampleBytes,
+        long sampleRows,
+        int schemaColumns
+    ) {
+        long width = 0;
+        boolean needsSampleFloor = false;
+        int[] sizelessColumns = sizelessColumnsPerSplit(columns, stats, renames);
+        for (Attribute column : columns) {
+            ColumnWidth measured = widestColumnBytesPerRow(column.name(), columns.size(), sizelessColumns, stats, renames);
+            long columnBytes = measured.widest();
+            if (FIXED_WIDTH_TYPES.contains(column.dataType())) {
+                if (columnBytes >= 0 || sampleBytes <= 0 || sampleRows <= 0) {
+                    width += Math.max(column.dataType().estimatedSize(), columnBytes);
+                    continue;
+                }
+                // No statistics, but a sampled text schema: the column may hold arrays (NDJSON), so its type's width is
+                // only a floor and the sampled row's average width per schema column stands in, not the whole row.
+                long sampledColumnBytes = schemaColumns > 0 ? Math.ceilDiv(Math.ceilDiv(sampleBytes, sampleRows), schemaColumns) : 0L;
+                width += Math.max(column.dataType().estimatedSize(), sampledColumnBytes);
+                continue;
+            }
+            if (columnBytes >= 0) {
+                width += columnBytes;
+            }
+            // A column no split measures, or only some do, needs the sample as well: it floors the width, so it never
+            // lowers what the measured columns and splits show.
+            if (columnBytes < 0 || measured.complete() == false) {
+                needsSampleFloor = true;
+            }
+        }
+        if (needsSampleFloor) {
+            if (sampleBytes <= 0 || sampleRows <= 0) {
+                return null;
+            }
+            return Math.max(width, Math.ceilDiv(sampleBytes, sampleRows));
+        }
+        return width;
+    }
+
+    /** A column's widest per-row size over the splits that measure it, and whether every split with rows measures it. */
+    private record ColumnWidth(long widest, boolean complete) {}
+
+    /** For each split, how many of the requested {@code columns} it records no size for. */
+    private static int[] sizelessColumnsPerSplit(List<Attribute> columns, List<? extends SplitStats> stats, Map<String, String> renames) {
+        int[] sizeless = new int[stats.size()];
+        for (int i = 0; i < sizeless.length; i++) {
+            SplitStats splitStats = stats.get(i);
+            for (Attribute column : columns) {
+                String name = column.name();
+                if (splitStats.columnSizeBytes(renames.getOrDefault(name, name)) < 0 && splitStats.columnSizeBytes(name) < 0) {
+                    sizeless[i]++;
+                }
+            }
+        }
+        return sizeless;
+    }
+
+    /**
+     * The widest per-row size of {@code name} over {@code stats} ({@code -1} when none of them knows it), and whether every
+     * split that has rows reports it. A split that is known to lack the column (see {@link #knownAbsent}) is all nulls: it
+     * counts as measured with no width rather than as unknown, so it does not force the sample fallback.
+     */
+    private static ColumnWidth widestColumnBytesPerRow(
+        String name,
+        int requestedColumns,
+        int[] sizelessColumns,
+        List<? extends SplitStats> stats,
+        Map<String, String> renames
+    ) {
+        String physical = renames.getOrDefault(name, name);
+        long widest = -1;
+        boolean complete = true;
+        boolean sawAbsent = false;
+        for (int i = 0; i < stats.size(); i++) {
+            SplitStats splitStats = stats.get(i);
+            long rowCount = splitStats.rowCount();
+            if (rowCount <= 0) {
+                continue;
+            }
+            long bytes = splitStats.columnSizeBytes(name);
+            if (bytes < 0 && physical.equals(name) == false) {
+                bytes = splitStats.columnSizeBytes(physical);
+            }
+            if (bytes >= 0) {
+                widest = Math.max(widest, Math.ceilDiv(bytes, rowCount));
+            } else if (knownAbsent(splitStats, name, physical, requestedColumns, sizelessColumns[i])) {
+                sawAbsent = true;
+            } else {
+                complete = false;
+            }
+        }
+        if (widest < 0 && sawAbsent && complete) {
+            // Absent from every split that has rows: a constant null block.
+            widest = 0;
+        }
+        return new ColumnWidth(widest, complete);
+    }
+
+    /**
+     * Whether {@code splitStats} is known to lack {@code name}, so the reader emits a constant null block for it
+     * (UNION_BY_NAME). A split reports an absent column as all nulls without a size, which is also what it reports for a
+     * column it holds but has no statistics for (a text format that never harvested it, or an ORC stripe, which keys its
+     * statistics by top-level column only). Absence is therefore believed only when this column is the one requested
+     * column the split has no size for while it has a size for another: the footer formats record a size for every
+     * column they hold, so a split that is otherwise fully measured and lacks only this column does not have it.
+     */
+    private static boolean knownAbsent(SplitStats splitStats, String name, String physical, int requestedColumns, int sizelessColumns) {
+        if (requestedColumns < 2 || sizelessColumns != 1 || name.indexOf('.') >= 0 || physical.indexOf('.') >= 0) {
+            // A nested leaf (dotted logical or renamed physical name) is never believed absent: a split's statistics
+            // may be keyed by top-level column only, which would make a present leaf look absent.
+            return false;
+        }
+        long rowCount = splitStats.rowCount();
+        return splitStats.columnNullCount(name) == rowCount && (physical.equals(name) || splitStats.columnNullCount(physical) == rowCount);
+    }
+
+    private static long longValue(@Nullable Map<String, Object> map, String key) {
+        return map != null && map.get(key) instanceof Number number ? number.longValue() : 0L;
+    }
+
+    /**
+     * Driver count for an external source. Pushed LIMIT needs {@link #MIN_ROWS_PER_LIMIT_DRIVER}
+     * rows of work per driver so first-byte skew cannot leave a sibling idle. Covering-split
+     * and buffer sizing run after this. No change for no limit, or filtered LIMIT (no pushed
+     * limit). {@code taskConcurrency} still caps the result.
+     */
+    static int limitDriverCount(int pushedLimit, int splitCount, int taskConcurrency) {
         if (splitCount <= 1) {
             return 1;
         }
@@ -2936,7 +3373,7 @@ public class LocalExecutionPlanner {
         if (pushedLimit == FormatReader.NO_LIMIT) {
             return capped;
         }
-        return Math.min(ExternalLimitSplits.driverCount(pushedLimit, pageSize, taskConcurrency), capped);
+        return Math.min(ExternalLimitSplits.driverCount(pushedLimit, taskConcurrency), capped);
     }
 
     /**
@@ -2980,6 +3417,26 @@ public class LocalExecutionPlanner {
             }
         }
         return count;
+    }
+
+    /**
+     * The pushed LIMIT when it bounds how many rows the source scans, else {@link FormatReader#NO_LIMIT}. A filter pushed
+     * whole into the source (no {@code FilterExec} left above it) still lets {@code PushLimitToExternalSource} push the
+     * LIMIT, but how many rows the reader must scan to find N matches is unknown, so covering-split and buffer sizing
+     * treat it as a full scan and every driver starts ({@link #fullScanDriverCount}). The reader keeps the pushed limit
+     * as its row cap, so results are unchanged, and the source opens splits through the filtered-LIMIT reader ramp
+     * rather than all at once.
+     */
+    static int scanBoundingLimit(int pushedLimit, boolean filterPushed) {
+        return filterPushed ? FormatReader.NO_LIMIT : pushedLimit;
+    }
+
+    /**
+     * Drivers a full scan over {@code splitCount} splits starts: one per split, capped by {@code task_concurrency}, as
+     * {@link #limitDriverCount} gives without a LIMIT.
+     */
+    static int fullScanDriverCount(int splitCount, int taskConcurrency) {
+        return Math.min(splitCount, Math.max(1, taskConcurrency));
     }
 
     /**
@@ -3100,14 +3557,56 @@ public class LocalExecutionPlanner {
     }
 
     private PhysicalOperation planTopNPreFilter(TopNPreFilterExec preFilter, LocalExecutionPlannerContext context) {
-        PhysicalOperation source = plan(preFilter.child(), context);
+        LuceneMinCompetitiveTimestampTopN minCompetitive = tryBuildLuceneMinCompetitivePreFilter(preFilter, context);
+        assert context.luceneMinCompetitivePilot.get() == null : "a top N can't share its bound through a pre-filter";
+        context.luceneMinCompetitivePilot.set(minCompetitive);
+        PhysicalOperation source;
+        try {
+            source = plan(preFilter.child(), context);
+        } finally {
+            context.luceneMinCompetitivePilot.set(null);
+        }
         ElementType keyType = PlannerUtils.toElementType(preFilter.key().dataType());
         int channel = getAttributeChannel(preFilter.key(), source.layout, "TOP N PRE-FILTER key must be an attribute");
         int limit = Math.toIntExact(((Number) Foldables.valueOf(context.foldCtx(), preFilter.limit())).longValue());
         return source.with(
-            new TopNPreFilterOperator.Factory(keyType, channel, preFilter.asc(), preFilter.nullsFirst(), limit),
+            new TopNPreFilterOperator.Factory(
+                keyType,
+                channel,
+                preFilter.asc(),
+                preFilter.nullsFirst(),
+                limit,
+                minCompetitive == null ? null : minCompetitive.supplier()
+            ),
             source.layout
         );
+    }
+
+    @Nullable
+    private static LuceneMinCompetitiveTimestampTopN tryBuildLuceneMinCompetitivePreFilter(
+        TopNPreFilterExec preFilter,
+        LocalExecutionPlannerContext context
+    ) {
+        if (context.plannerSettings().minCompetitiveTimestampOptimizationEnabled() == false
+            || preFilter.nullsFirst()
+            || preFilter.key() instanceof FieldAttribute == false
+            || preFilter.key().dataType() != DataType.LONG) {
+            return null;
+        }
+        EsQueryExec esQuery = findEsQueryExecForMinCompetitivePilot(preFilter.child());
+        if (esQuery == null
+            || (esQuery.sorts() != null && esQuery.sorts().isEmpty() == false)
+            || esQuery.queryBuilderAndTags().size() != 1) {
+            return null;
+        }
+        var keyConfig = new SharedMinCompetitive.KeyConfig(
+            ElementType.LONG,
+            TopNEncoder.DEFAULT_SORTABLE,
+            preFilter.asc(),
+            preFilter.nullsFirst()
+        );
+        var supplier = new SharedMinCompetitive.Supplier(context.blockFactory.breaker(), List.of(keyConfig));
+        return new LuceneMinCompetitiveTimestampTopN(supplier, preFilter.key().qualifiedName(), DataType.LONG, null, true);
     }
 
     private PhysicalOperation planSparklineGenerateEmptyBuckets(
@@ -3398,7 +3897,8 @@ public class LocalExecutionPlanner {
         Holder<TopNExec> lastVisitedTopN,
         Holder<LuceneMinCompetitiveTimestampTopN> luceneMinCompetitivePilot,
         boolean singleNodeOptimizations,
-        @Nullable SharedSortBound sortBound
+        @Nullable SharedSortBound sortBound,
+        boolean reducingExternalScan
     ) {
         void addDriverFactory(DriverFactory driverFactory) {
             driverFactories.add(driverFactory);

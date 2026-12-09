@@ -95,7 +95,7 @@ public class NestedSortBuilder implements Writeable, ToXContentObject {
             builder.field(PATH_FIELD.getPreferredName(), path);
         }
         if (filter != null) {
-            builder.field(FILTER_FIELD.getPreferredName(), filter);
+            builder.field(FILTER_FIELD.getPreferredName(), filter, params);
         }
 
         if (maxChildren != Integer.MAX_VALUE) {
@@ -103,7 +103,7 @@ public class NestedSortBuilder implements Writeable, ToXContentObject {
         }
 
         if (nestedSort != null) {
-            builder.field(NESTED_FIELD.getPreferredName(), nestedSort);
+            builder.field(NESTED_FIELD.getPreferredName(), nestedSort, params);
         }
         builder.endObject();
         return builder;

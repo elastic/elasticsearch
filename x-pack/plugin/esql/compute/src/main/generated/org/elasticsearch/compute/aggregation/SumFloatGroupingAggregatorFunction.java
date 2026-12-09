@@ -91,7 +91,7 @@ public final class SumFloatGroupingAggregatorFunction implements GroupingAggrega
         }
       };
     }
-    return new GroupingAggregatorFunction.AddInput() {
+    var addInput = new GroupingAggregatorFunction.AddInput() {
       @Override
       public void add(int positionOffset, IntArrayBlock groupIds) {
         addRawInput(positionOffset, groupIds, vVector);
@@ -111,6 +111,7 @@ public final class SumFloatGroupingAggregatorFunction implements GroupingAggrega
       public void close() {
       }
     };
+    return SumFloatAggregator.wrapAddInput(addInput, state, vVector);
   }
 
   private void addRawInput(int positionOffset, IntArrayBlock groups, FloatBlock vBlock) {

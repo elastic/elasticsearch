@@ -178,6 +178,23 @@ public class WildcardFieldMapperColumnarCompatibilityTests extends AbstractColum
         );
     }
 
+    /** An index created before {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS} keeps a slot for a null element. */
+    public void testArrayWithNullOnLegacyIndex() throws IOException {
+        assertColumnarMatchesXContent(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS),
+            mapping(b -> b.startObject(FIELD).field("type", "wildcard").endObject()),
+            columnarSettings(),
+            batch(
+                "array with null element",
+                1L,
+                doc("d1", 1L, "{\"f\":[\"a\",null,\"b\"]}"),
+                doc("d2", 2L, "{\"f\":[null]}"),
+                doc("d3", 3L, "{\"f\":null}"),
+                doc("d4", 4L, "{}")
+            )
+        );
+    }
+
     /**
      * {@code ignore_above} is a no-op in strictly columnar mode at or after the gate: the 8192-char value
      * is indexed normally and parity holds between the row and batch paths.

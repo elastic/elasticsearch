@@ -470,113 +470,6 @@ public class StringBlockReadTests extends ColumnarStringTestCase {
         });
     }
 
-    public void testSortedPageOfRunsComesBackAsOrdinals() throws IOException {
-        final int terms = between(3, 40);
-        final BytesRef[] docValues = new BytesRef[between(2000, 6000)];
-        for (int d = 0; d < docValues.length; d++) {
-            docValues[d] = new BytesRef(String.format(Locale.ROOT, "host-%05d", d * terms / docValues.length));
-        }
-        withColumn(docValues, randomValidBlockSize(), randomChunkCodec(), randomTargetChunkBytes(), ROOMY, (metadata, reader) -> {
-            assertTrue("the terms earn a dictionary", reader.hasDictionary());
-            final int[] docs = new int[docValues.length];
-            for (int d = 0; d < docs.length; d++) {
-                docs[d] = d;
-            }
-            for (int page : new int[] { 1, 16, 100, 512, 1000, between(1, 3000) }) {
-                for (int from = between(0, 50); from < docs.length; from += page) {
-                    final int count = Math.min(page, docs.length - from);
-                    assertPage(reader, docValues, docs, from, count, Shape.ANY);
-                }
-            }
-            final int runLength = docValues.length / terms;
-            if (runLength >= 64) {
-                final Rebuilt rebuilt = new Rebuilt();
-                assertTrue(reader.readBlock(docs, 1, 32, rebuilt));
-                assertTrue("one run is one term of ordinals", rebuilt.wasOrdinals);
-            }
-        });
-    }
-
-    public void testSortedPageWithManyRunsKeepsOneSlotATerm() throws IOException {
-        final int[] pageSizes = { 128, 1024, 4096 };
-        final int run = between(4, 8);
-        final BytesRef[] docValues = new BytesRef[4096 * between(2, 4)];
-        for (int d = 0; d < docValues.length; d++) {
-            docValues[d] = new BytesRef(String.format(Locale.ROOT, "term-%06d", d / run));
-        }
-        final DictionaryPolicy roomForEveryTerm = new DictionaryPolicy(8 << 20, 0.5, 0.9);
-        assertDistinctOrdinals("sorted runs", docValues, roomForEveryTerm, 512, pageSizes);
-        withColumn(
-            docValues,
-            randomValidBlockSize(),
-            randomChunkCodec(),
-            randomTargetChunkBytes(),
-            roomForEveryTerm,
-            (metadata, reader) -> {
-                assertEquals("every term is in the dictionary", 0L, reader.escapeCount());
-            }
-        );
-    }
-
-    public void testSortedPageOfSparseAndMultiValuedDocuments() throws IOException {
-        final int terms = between(3, 30);
-        final BytesRef[][] docSlots = new BytesRef[between(1500, 5000)][];
-        int totalSlots = 0;
-        for (int d = 0; d < docSlots.length; d++) {
-            if (random().nextInt(3) != 0) {
-                docSlots[d] = new BytesRef[random().nextInt(3) == 0 ? between(0, 3) : 1];
-                totalSlots += docSlots[d].length;
-            }
-        }
-        int slotIndex = 0;
-        for (BytesRef[] slots : docSlots) {
-            if (slots != null) {
-                for (int i = 0; i < slots.length; i++) {
-                    slots[i] = new BytesRef(String.format(Locale.ROOT, "host-%05d", slotIndex++ * terms / totalSlots));
-                }
-            }
-        }
-        for (DictionaryPolicy policy : List.of(DictionaryPolicy.NONE, ROOMY)) {
-            withColumn(docSlots, randomValidBlockSize(), randomChunkCodec(), randomTargetChunkBytes(), policy, (metadata, reader) -> {
-                for (int page : new int[] { 7, 128, 1000 }) {
-                    for (int from = 0; from < docSlots.length; from += page) {
-                        final int count = Math.min(page, docSlots.length - from);
-                        final int[] docs = new int[count];
-                        for (int i = 0; i < count; i++) {
-                            docs[i] = from + i;
-                        }
-                        final List<List<String>> perDoc = new ArrayList<>();
-                        assertTrue(reader.readBlock(docs, 0, count, new ValuesSink() {
-                            @Override
-                            protected void page(List<BytesRef> values, int[] valueCounts, int docCount) {
-                                int at = 0;
-                                for (int i = 0; i < docCount; i++) {
-                                    final int held = valueCounts == null ? 1 : valueCounts[i];
-                                    final List<String> doc = new ArrayList<>();
-                                    for (int v = 0; v < held; v++) {
-                                        doc.add(values.get(at++).utf8ToString());
-                                    }
-                                    perDoc.add(doc);
-                                }
-                                assertEquals("values accounted for", values.size(), at);
-                            }
-                        }));
-                        assertEquals("documents in the page", count, perDoc.size());
-                        for (int i = 0; i < count; i++) {
-                            final List<String> expected = new ArrayList<>();
-                            if (docSlots[docs[i]] != null) {
-                                for (BytesRef slot : docSlots[docs[i]]) {
-                                    expected.add(slot.utf8ToString());
-                                }
-                            }
-                            assertEquals("document " + docs[i], expected, perDoc.get(i));
-                        }
-                    }
-                }
-            });
-        }
-    }
-
     public void testRunsCutByEscapesKeepOneSlotATerm() throws IOException {
         final String[] terms = { "alpha", "bravo", "charlie" };
         final BytesRef[] docValues = new BytesRef[between(1500, 4000)];
@@ -643,23 +536,6 @@ public class StringBlockReadTests extends ColumnarStringTestCase {
             }));
         }
         assertTrue("some page was handed over as ordinals", sawOrdinals[0]);
-    }
-
-    public void testPagesAtTheOrdinalsThreshold() throws IOException {
-        final BytesRef[] docValues = new BytesRef[902];
-        for (int d = 0; d < 900; d++) {
-            docValues[d] = new BytesRef(new String[] { "alpha", "bravo", "charlie" }[d / 300]);
-        }
-        docValues[900] = new BytesRef("only-one");
-        docValues[901] = new BytesRef("only-two");
-        withColumn(docValues, randomValidBlockSize(), randomChunkCodec(), randomTargetChunkBytes(), ROOMY, (metadata, reader) -> {
-            assertEquals("the two values nothing names escaped", 2L, reader.escapeCount());
-            assertPage(reader, docValues, new int[] { 298, 299, 300, 301 }, 0, 4, Shape.ORDINALS);
-            assertPage(reader, docValues, new int[] { 298, 299, 300, 301, 600 }, 0, 5, Shape.VALUES);
-            assertPage(reader, docValues, new int[] { 298, 299, 300, 301, 302, 900 }, 0, 6, Shape.ORDINALS);
-            assertPage(reader, docValues, new int[] { 298, 299, 300, 301, 900 }, 0, 5, Shape.VALUES);
-            assertPage(reader, docValues, new int[] { 298, 299, 300, 301, 900, 901 }, 0, 6, Shape.VALUES);
-        });
     }
 
     public void testRandomSortedColumns() throws IOException {

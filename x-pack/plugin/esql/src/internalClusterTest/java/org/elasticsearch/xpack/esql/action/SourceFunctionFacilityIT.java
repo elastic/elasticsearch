@@ -458,6 +458,19 @@ public class SourceFunctionFacilityIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    /**
+     * A view a function hands back is refused through the lookup the node is wired with, which is view resolution's
+     * authorized one: the unit tests stand a fake in for it, so this is what pins the wiring. The {@code ::data} form
+     * is refused for the view it names, which only the real lookup reads that way.
+     */
+    public void testAViewAFunctionReturnsIsRefused() {
+        putView("refused_view", "FROM letters(\"a\")");
+        for (String name : List.of("refused_view", "refused_view::data")) {
+            var e = expectThrows(ParsingException.class, () -> run("FROM indexed(\"" + name + "\")").close());
+            assertThat(e.getMessage(), containsString("source function [indexed] cannot read view [refused_view]"));
+        }
+    }
+
     private void putView(String name, String query) {
         assertAcked(
             client().execute(

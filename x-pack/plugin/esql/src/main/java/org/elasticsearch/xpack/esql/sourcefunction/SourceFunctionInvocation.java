@@ -54,7 +54,7 @@ public record SourceFunctionInvocation(Source source, String name, List<SourceFu
 
     /**
      * The {@code i}th argument as named values, or {@code null} when the call had no argument there or wrote a
-     * string there, as {@link #string(int)} answers.
+     * constant there, as {@link #string(int)} answers for anything but a string.
      */
     public Map<String, Object> namedValues(int i) {
         return i >= 0 && i < arguments.size() && arguments.get(i) instanceof SourceFunctionArgument.NamedValues named

@@ -524,7 +524,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
         List<Subquery> subqueries = visitSubqueriesInFromCommand(subqueriesCtx);
         List<NamedExpression> metadataFields = visitMetadataFields(ctx.metadata());
         // Each call becomes its own leaf, carrying the METADATA names so a source function reads them exactly as a
-        // pattern does. Pre-analysis rewrites each into the relation that reads.
+        // pattern does. SourceFunctionResolver rewrites each into the relation that reads.
         List<LogicalPlan> sourceFunctions = new ArrayList<>(sourceFunctionInvocations.size());
         for (SourceFunctionInvocation call : sourceFunctionInvocations) {
             sourceFunctions.add(new UnresolvedSourceFunctionRelation(call.source(), call, metadataFields));

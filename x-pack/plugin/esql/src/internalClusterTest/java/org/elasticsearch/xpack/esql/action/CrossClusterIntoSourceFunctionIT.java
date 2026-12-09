@@ -12,7 +12,6 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
-import org.elasticsearch.xpack.esql.plugin.EsqlPluginWithEnterpriseOrTrialLicense;
 import org.junit.Before;
 
 import java.util.ArrayList;

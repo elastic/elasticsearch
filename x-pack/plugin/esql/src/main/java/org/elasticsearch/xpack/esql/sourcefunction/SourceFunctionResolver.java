@@ -307,9 +307,6 @@ public class SourceFunctionResolver {
      * things a function's output cannot supply. So this is refused rather than made to work, and it is refused
      * where a reader can see which function did it.
      * <p>
-     * This expires. Views are to become plan nodes rather than spliced text, and a node can carry the identity and
-     * the authorization context a spliced body cannot, at which point the case stops being special.
-     * <p>
      * Only an exact name is refused, read as view resolution reads one (a selector stripped, date math resolved),
      * and only a view the caller may see: the lookup is the authorized one view resolution uses, so the refusal
      * tells nobody about a view they could not have listed. A wildcard matches views only when the query asked it

@@ -801,6 +801,46 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
         });
     }
 
+    /**
+     * Reads the ordinal of each of {@code pageValueAddresses[0..values)} into {@code pageOrdinals} and returns how many of them
+     * are escapes.
+     *
+     * <p>Documents arrive in order, so a page spans a handful of blocks. Each block is addressed once and the addresses that
+     * fall in it are read with no further call, which is what a call a value (and a check for a new block with it) costs on a
+     * page of tens of thousands of values. An address outside the block that was loaded ends the stretch and starts the next,
+     * so addresses that repeat or go back are still read right, only without the saving.
+     */
+    private int readPageOrdinals(int values) throws IOException {
+        final int blockSize = ordinals.blockSize();
+        final int shift = Integer.numberOfTrailingZeros(blockSize);
+        final long[] addresses = pageValueAddresses;
+        final int[] out = pageOrdinals;
+        final int escape = escapeOrdinal;
+        int escaped = 0;
+        int i = 0;
+        while (i < values) {
+            final long blockStart = (addresses[i] >>> shift) << shift;
+            final long[] block = ordinals.block(addresses[i] >>> shift);
+            int j = i;
+            while (j < values) {
+                final long relative = addresses[j] - blockStart;
+                if (relative < 0 || relative >= blockSize) {
+                    break;
+                }
+                // An ordinal is at most the number of terms plus the reserved ones, so it always fits an int.
+                final int ordinal = (int) block[(int) relative];
+                assert ordinal == block[(int) relative] : "ordinal " + block[(int) relative] + " does not fit an int";
+                out[j] = ordinal;
+                if (ordinal >= escape) {
+                    escaped++;
+                }
+                j++;
+            }
+            i = j;
+        }
+        return escaped;
+    }
+
     @Override
     protected boolean appendPage(int docCount, StringBlockSink sink) throws IOException {
         // Where the page's values are, as addresses. One a document where the column holds one apiece, and otherwise
@@ -835,15 +875,7 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
         }
         final int[] counts = oneApiece ? null : pageValueCounts;
 
-        int escapedInPage = 0;
-        final OrdinalBlockCursor cursor = new OrdinalBlockCursor();
-        for (int i = 0; i < values; i++) {
-            final int ordinal = cursor.at(pageValueAddresses[i]);
-            pageOrdinals[i] = ordinal;
-            if (ordinal >= escapeOrdinal) {
-                escapedInPage++;
-            }
-        }
+        final int escapedInPage = readPageOrdinals(values);
 
         // The terms this page holds, each once and in term order: a term's place among them is its slot.
         final int distinct = pageTerms.collect(values);

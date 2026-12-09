@@ -71,6 +71,11 @@ The following example detects a step change in a metric:
 :::{include} ../../generated/x-pack-esql/commands/examples/change_point.csv-spec/changePointForDocs.md
 :::
 
+The following example detects a spike in aggregated data. [`STATS`](/reference/query-languages/esql/commands/stats-by.md) drops `@timestamp`, so name the [`BUCKET`](/reference/query-languages/esql/functions-operators/grouping-functions/bucket.md) column and pass that name to `ON`:
+
+:::{include} ../../generated/x-pack-esql/commands/examples/change_point.csv-spec/changePointForDocsAfterStats.md
+:::
+
 The following example detects two step changes in a metric: {applies_to}`stack: ga 9.6` {applies_to}`serverless: ga`
 
 :::{include} ../../generated/x-pack-esql/commands/examples/change_point.csv-spec/changePointForDocsMultipleChanges.md

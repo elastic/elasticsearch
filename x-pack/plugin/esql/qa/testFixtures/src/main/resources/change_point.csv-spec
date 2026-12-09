@@ -1324,6 +1324,23 @@ key:integer | value:integer | type:keyword | pvalue:double
 // end::changePointForDocs-result[]
 ;
 
+example for docs (after STATS with a named bucket)
+required_capability: change_point
+
+// tag::changePointForDocsAfterStats[]
+FROM k8s
+| STATS events = SUM(events_received) BY bucket = BUCKET(@timestamp, 1 minute)
+| CHANGE_POINT events ON bucket
+| WHERE type IS NOT NULL
+// end::changePointForDocsAfterStats[]
+;
+
+// tag::changePointForDocsAfterStats-result[]
+events:long | bucket:datetime          | type:keyword | pvalue:double
+248         | 2024-05-10T00:09:00.000Z | spike        | 0.0036713293038345305
+// end::changePointForDocsAfterStats-result[]
+;
+
 
 example for docs (two clear change points)
 required_capability: change_point_multiple_events

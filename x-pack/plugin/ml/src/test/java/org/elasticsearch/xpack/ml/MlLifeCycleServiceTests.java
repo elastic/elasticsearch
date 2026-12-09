@@ -637,10 +637,11 @@ public class MlLifeCycleServiceTests extends ESTestCase {
         when(autodetectProcessManager.numberOfJobsNotYetVacating()).thenReturn(1);
         Clock clock = fixedClock(Instant.now());
 
-        createService(3).signalGracefulShutdown(stateWithLocalNode(tasks, "node-2"), List.of("node-3", "node-2"), clock);
+        // node-1 is the only receiving node. 3 concurrent allocations there keep the cap out of the way.
+        createService(3, 3).signalGracefulShutdown(stateWithLocalNode(tasks, "node-2"), List.of("node-3", "node-2"), clock);
         verify(autodetectProcessManager).vacateOpenJobsOnThisNode(eq(2), any());
 
-        createService(3).signalGracefulShutdown(stateWithLocalNode(tasks, "node-3"), List.of("node-3", "node-2"), clock);
+        createService(3, 3).signalGracefulShutdown(stateWithLocalNode(tasks, "node-3"), List.of("node-3", "node-2"), clock);
         verify(autodetectProcessManager).vacateOpenJobsOnThisNode(eq(1), any());
     }
 
@@ -680,6 +681,31 @@ public class MlLifeCycleServiceTests extends ESTestCase {
             .metadata(Metadata.builder(stateWithLocalNode(tasks, "node-3").metadata()).putCustom(NodesShutdownMetadata.TYPE, shutdowns))
             .build();
         createService(1).signalGracefulShutdown(localNode3, List.of("node-2", "node-3"), clock);
+        verify(autodetectProcessManager).vacateOpenJobsOnThisNode(eq(1), any());
+    }
+
+    public void testLimitAboveReceivingCapacityShouldVacateOnlyWhatReceivingNodesCanOpenAtOnce() {
+        PersistentTasksCustomMetadata.Builder tasks = PersistentTasksCustomMetadata.builder();
+        for (int i = 1; i <= 8; i++) {
+            addJob(tasks, "job-" + i, "node-2", JobState.OPENED);
+        }
+        addRelocatingJob(tasks, "job-9", null);
+        when(autodetectProcessManager.numberOfJobsNotYetVacating()).thenReturn(1);
+
+        // node-1 and node-3 receive with 2 concurrent allocations each: 4 slots, 1 taken by job-9.
+        createService(10, 2).signalGracefulShutdown(stateWithLocalNode2(tasks), List.of("node-2"), fixedClock(Instant.now()));
+
+        verify(autodetectProcessManager).vacateOpenJobsOnThisNode(eq(3), any());
+    }
+
+    public void testNoConcurrentJobAllocationsShouldStillVacateOneJobAtATime() {
+        PersistentTasksCustomMetadata.Builder tasks = PersistentTasksCustomMetadata.builder();
+        addJob(tasks, "job-1", "node-2", JobState.OPENED);
+        addJob(tasks, "job-2", "node-2", JobState.OPENED);
+        when(autodetectProcessManager.numberOfJobsNotYetVacating()).thenReturn(1);
+
+        createService(10, 0).signalGracefulShutdown(stateWithLocalNode2(tasks), List.of("node-2"), fixedClock(Instant.now()));
+
         verify(autodetectProcessManager).vacateOpenJobsOnThisNode(eq(1), any());
     }
 
@@ -737,13 +763,31 @@ public class MlLifeCycleServiceTests extends ESTestCase {
     }
 
     private void givenMaxVacatingJobs(int maxVacatingJobs) {
-        Settings settings = Settings.builder().put(MachineLearning.MAX_VACATING_JOBS.getKey(), maxVacatingJobs).build();
+        givenSettings(maxVacatingJobs, MachineLearning.CONCURRENT_JOB_ALLOCATIONS.getDefault(Settings.EMPTY));
+    }
+
+    private void givenSettings(int maxVacatingJobs, int concurrentJobAllocations) {
+        Settings settings = Settings.builder()
+            .put(MachineLearning.MAX_VACATING_JOBS.getKey(), maxVacatingJobs)
+            .put(MachineLearning.CONCURRENT_JOB_ALLOCATIONS.getKey(), concurrentJobAllocations)
+            .build();
         when(clusterService.getSettings()).thenReturn(settings);
-        when(clusterService.getClusterSettings()).thenReturn(new ClusterSettings(settings, Set.of(MachineLearning.MAX_VACATING_JOBS)));
+        when(clusterService.getClusterSettings()).thenReturn(
+            new ClusterSettings(settings, Set.of(MachineLearning.MAX_VACATING_JOBS, MachineLearning.CONCURRENT_JOB_ALLOCATIONS))
+        );
     }
 
     private MlLifeCycleService createService(int maxVacatingJobs) {
         givenMaxVacatingJobs(maxVacatingJobs);
+        return newService();
+    }
+
+    private MlLifeCycleService createService(int maxVacatingJobs, int concurrentJobAllocations) {
+        givenSettings(maxVacatingJobs, concurrentJobAllocations);
+        return newService();
+    }
+
+    private MlLifeCycleService newService() {
         return new MlLifeCycleService(
             clusterService,
             threadPool,

@@ -677,7 +677,8 @@ public class MachineLearning extends Plugin
 
     /**
      * Soft cluster-wide limit on anomaly detection jobs that nodes marked for shutdown hand over at the same time.
-     * A job counts until it is opened on another node. 0 means no limit.
+     * A job counts until it is opened on another node. 0 means no limit. The effective limit is never more than
+     * the receiving ML nodes can open at the same time, see {@link #CONCURRENT_JOB_ALLOCATIONS}.
      */
     public static final Setting<Integer> MAX_VACATING_JOBS = Setting.intSetting(
         "xpack.ml.max_vacating_jobs",

@@ -131,9 +131,13 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
                 final String pageToken = params.get("pageToken");
                 final String fields = params.get("fields");
                 if (fields != null && LIST_FIELDS.equals(Sets.newHashSet(fields.split(",", -1))) == false) {
-                    throw new AssertionError(
+                    final AssertionError error = new AssertionError(
                         "unsupported fields parameter [" + fields + "], expected these fields in any order: " + LIST_FIELDS
                     );
+                    // the JDK HTTP server logs a handler's error only at TRACE and closes the connection, so log it here
+                    // or a test that runs this fixture without a wrapper fails with no sign of why
+                    logger.error("cannot handle GCS list request", error);
+                    throw error;
                 }
 
                 final MockGcsBlobStore.PageOfBlobs pageOfBlobs;

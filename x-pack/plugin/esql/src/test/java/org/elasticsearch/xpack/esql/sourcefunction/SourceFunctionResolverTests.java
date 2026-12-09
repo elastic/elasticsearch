@@ -14,6 +14,7 @@ import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.index.IndexMode;
@@ -944,7 +945,23 @@ public class SourceFunctionResolverTests extends ESTestCase {
             )
         );
         assertThat(e.getMessage(), containsString("source function [sharing_one_page] answered more than one place"));
-        assertThat(e.getMessage(), containsString("same page"));
+        assertThat(e.getMessage(), containsString("same block"));
+    }
+
+    /**
+     * A page is only a wrapper, and a block is what gets released: a fresh page per call around one cached block
+     * passes a page check and still hands both places the block the first reader releases.
+     */
+    public void testTwoPlacesAnsweredWithOneBlockInFreshPagesIsRefused() {
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> resolve(
+                new SharingOneBlock(),
+                new UnionAll(Source.EMPTY, List.of(named("sharing_one_block"), named("sharing_one_block")), List.of())
+            )
+        );
+        assertThat(e.getMessage(), containsString("source function [sharing_one_block] answered more than one place"));
+        assertThat(e.getMessage(), containsString("same block"));
     }
 
     /**
@@ -1028,6 +1045,32 @@ public class SourceFunctionResolverTests extends ESTestCase {
         ) {
             Attribute column = new ReferenceAttribute(Source.EMPTY, "n", DataType.LONG);
             listener.onResponse(new LocalRelation(call.source(), List.of(column), shared));
+        }
+    }
+
+    /** A fresh page and fresh columns per call, around one held block. */
+    private static class SharingOneBlock implements SourceFunction {
+        private final Block shared = counting(Source.EMPTY, 2).supplier().peek().getBlock(0);
+
+        @Override
+        public String name() {
+            return "sharing_one_block";
+        }
+
+        @Override
+        public SourceFunctionSignature signature() {
+            return SourceFunctionSignature.of(SourceFunctionSignature.string("x"));
+        }
+
+        @Override
+        public void toRelation(
+            SourceFunctionInvocation call,
+            List<NamedExpression> metadataFields,
+            ProjectMetadata projectMetadata,
+            ActionListener<LeafPlan> listener
+        ) {
+            Attribute column = new ReferenceAttribute(Source.EMPTY, "n", DataType.LONG);
+            listener.onResponse(new LocalRelation(call.source(), List.of(column), LocalSupplier.of(new Page(shared))));
         }
     }
 

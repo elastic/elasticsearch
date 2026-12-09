@@ -1171,8 +1171,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
      * that a test can register a set of its own: {@code SourceFunctionFacilityIT} overrides this to drive the
      * facility through real queries with a function that exists only in that test. An override <b>replaces</b>
      * this set rather than adding to it, which is why the method is not named for extras. The precedent for a
-     * protected hook on this plugin is {@link #loadMetricsCollectors} and {@code getLicenseState}, both overridden
-     * by test subclasses.
+     * protected hook on this plugin is {@code getLicenseState}, which a test subclass overrides.
      * <p>
      * The registry takes already-constructed functions rather than names, so that the facility itself never
      * acquires anything a function needs. This hook takes no arguments and never will: a function built from

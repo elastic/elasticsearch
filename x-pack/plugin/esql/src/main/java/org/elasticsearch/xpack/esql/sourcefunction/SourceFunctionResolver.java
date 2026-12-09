@@ -12,6 +12,7 @@ import org.elasticsearch.action.support.RefCountingListener;
 import org.elasticsearch.action.support.ThreadedActionListener;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -254,16 +255,19 @@ public class SourceFunctionResolver {
                 throw sharedBetweenPlaces(functions.get(i).name(), "relation");
             }
         }
-        // Distinct relations can still share a page or ids, a fresh LocalRelation around a cached page being the
-        // obvious way. peek() reads without copying, and an empty supplier mints a page per call, so two empty
-        // relations are not mistaken for one.
-        Map<Page, UnresolvedSourceFunctionRelation> pages = new IdentityHashMap<>(leaves.size());
+        // Distinct relations can still share blocks or ids, a fresh LocalRelation around a cached page, or a fresh
+        // page around a cached block, being the obvious ways. Checked per block because a block is what is released.
+        // peek() reads without copying, and an empty supplier mints a page per call, so two empty relations are not
+        // mistaken for one.
+        Map<Block, UnresolvedSourceFunctionRelation> blocks = new IdentityHashMap<>();
         Map<NameId, UnresolvedSourceFunctionRelation> ids = new HashMap<>();
         for (int i = 0; i < leaves.size(); i++) {
             if (relations[i] instanceof LocalRelation local) {
                 Page page = local.supplier().peek();
-                if (page != null && pages.put(page, leaves.get(i)) != null) {
-                    throw sharedBetweenPlaces(functions.get(i).name(), "page");
+                for (int b = 0; page != null && b < page.getBlockCount(); b++) {
+                    if (blocks.put(page.getBlock(b), leaves.get(i)) != null) {
+                        throw sharedBetweenPlaces(functions.get(i).name(), "block");
+                    }
                 }
             }
             for (Attribute attribute : relations[i].output()) {

@@ -106,7 +106,8 @@ public final class UnresolvedSourceFunctionRelation extends LeafPlan implements 
 
     @Override
     public int hashCode() {
-        // No source(): equals() ignores it, and equal nodes must hash equal.
+        // No source(): equals() ignores the node's own, and equal nodes must hash equal. The call still carries
+        // the position it was written at, so two parsed calls at different places are not equal.
         return Objects.hash(call, metadataFields);
     }
 

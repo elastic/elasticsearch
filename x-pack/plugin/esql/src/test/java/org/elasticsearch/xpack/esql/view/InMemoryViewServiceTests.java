@@ -3667,17 +3667,17 @@ public class InMemoryViewServiceTests extends AbstractStatementParserTests {
         return COMPACTION.apply(result.plan());
     }
 
-    /**
-     * Runs {@code resolution} and returns its result. {@link InMemoryViewResolver} completes view lookups on a SEARCH thread, so
-     * the warnings the resolver adds before completing land in that thread's context; they are moved to the test thread, where
-     * {@link #assertWarnings} and the end-of-test check read them.
-     */
     private Map<String, String> viewsNamedIn(String... patterns) {
         PlainActionFuture<Map<String, String>> future = new PlainActionFuture<>();
         viewResolver.viewsNamedIn(patterns, null, future);
         return future.actionGet();
     }
 
+    /**
+     * Runs {@code resolution} and returns its result. {@link InMemoryViewResolver} completes view lookups on a SEARCH thread, so
+     * the warnings the resolver adds before completing land in that thread's context; they are moved to the test thread, where
+     * {@link #assertWarnings} and the end-of-test check read them.
+     */
     private ViewResolver.ViewResolutionResult resolve(Consumer<ActionListener<ViewResolver.ViewResolutionResult>> resolution) {
         PlainActionFuture<Tuple<ViewResolver.ViewResolutionResult, List<String>>> future = new PlainActionFuture<>();
         resolution.accept(future.map(result -> {

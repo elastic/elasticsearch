@@ -81,10 +81,10 @@ public class UnresolvedSourceFunctionRelationTests extends ESTestCase {
     }
 
     /**
-     * Equality ignores the source, so two leaves written at different positions compare equal — and a hash that did
-     * not ignore it would put them in different buckets of a map that is meant to find either from the other.
+     * Equality ignores the node's own source, so the hash has to as well, or two equal leaves would land in
+     * different buckets. Shown over one call wrapped at two node sources; the call's own source is part of equality.
      */
-    public void testEqualLeavesHashEqualEvenAtDifferentPositions() {
+    public void testEqualLeavesHashEqualWhateverTheNodesSource() {
         UnresolvedSourceFunctionRelation here = leafCarryingASecret(new Source(1, 5, "SOMEFUNC(...)"), List.of());
         UnresolvedSourceFunctionRelation elsewhere = leafCarryingASecret(new Source(9, 2, "SOMEFUNC(...)"), List.of());
 

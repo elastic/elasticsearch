@@ -71,8 +71,7 @@ public sealed interface SourceFunctionArgument {
 
         public NamedValues {
             Objects.requireNonNull(source, "source");
-            // LinkedHashMap rather than Map.copyOf: written order is what a diagnostic listing keys reports, and an
-            // unordered copy would make the same bad input produce a differently ordered message.
+            // LinkedHashMap rather than Map.copyOf, so a function reading the values sees them in the order written.
             values = Collections.unmodifiableMap(new LinkedHashMap<>(Objects.requireNonNull(values, "values")));
         }
 

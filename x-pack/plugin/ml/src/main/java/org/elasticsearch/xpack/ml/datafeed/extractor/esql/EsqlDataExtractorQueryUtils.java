@@ -12,8 +12,6 @@ import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.query.RangeQueryBuilder;
 
-import java.util.regex.Pattern;
-
 /**
  * Query shaping helpers for {@link EsqlDataExtractor}.
  */
@@ -27,7 +25,6 @@ final class EsqlDataExtractorQueryUtils {
      */
     static final long INJECTED_ROW_LIMIT = 10_000L;
 
-    private static final Pattern PLAIN_FROM = Pattern.compile("\\s*FROM\\s+[^|()/\\\\\"]+", Pattern.CASE_INSENSITIVE);
     private static final String TIME_SORT = "SORT ??timeField ASC";
     private static final String ROW_LIMIT = "LIMIT " + INJECTED_ROW_LIMIT;
     private static final String SUMMARY_STATS =
@@ -81,14 +78,5 @@ final class EsqlDataExtractorQueryUtils {
     /** One-row MIN/MAX/COUNT over the output of the user query; {@code ??timeField} is the emitted time column. */
     static String summaryQuery(String query) {
         return appendPipe(query, SUMMARY_STATS);
-    }
-
-    /**
-     * Whether the output rows of {@code query} in one time range do not depend on the range: a bare {@code FROM} of index patterns,
-     * with no pipe, so the time column is the source field. Anything else, such as {@code SORT ... | LIMIT}, {@code STATS},
-     * {@code ROW} or a comment, is not recognised. ML does not parse the query. A view named in {@code FROM} is not recognised.
-     */
-    static boolean hasWindowIndependentRows(String query) {
-        return PLAIN_FROM.matcher(query).matches();
     }
 }

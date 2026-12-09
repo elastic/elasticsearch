@@ -244,16 +244,14 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         assertThat(esql.reads.size(), lessThan(6));
     }
 
-    public void testQueryWithWindowDependentCommandsShouldNotSkipGaps() throws IOException {
+    public void testQueryWithPipedCommandsShouldSkipGaps() throws IOException {
         FakeEsql esql = rawRows(List.of(10 * SPAN + 100, 50 * SPAN + 100));
         esql.rangeSummary = true;
-        esql.query = "FROM x | SORT time ASC | LIMIT 1";
+        esql.query = "FROM x | WHERE true | KEEP @timestamp, value | EVAL value = 2 * value";
         EsqlWindowedDataExtractor extractor = extractor(esql, 0, 100 * SPAN, 10_000);
 
         assertThat(readAllTimes(extractor), equalTo(List.of(10 * SPAN + 100, 50 * SPAN + 100)));
-        // The summary only sizes the first window. Rows of an earlier window may exist even if the whole range answers otherwise.
-        assertThat(esql.reads.get(0).startMs(), equalTo(0L));
-        assertThat(esql.summaryReads.size(), equalTo(1));
+        assertThat(esql.reads.get(0).startMs(), equalTo(10 * SPAN));
     }
 
     public void testSkippedClusterInAGapProbeShouldFailTheExtraction() {

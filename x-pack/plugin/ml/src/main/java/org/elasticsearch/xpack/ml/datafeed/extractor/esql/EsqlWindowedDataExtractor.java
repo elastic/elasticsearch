@@ -47,8 +47,6 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
     private final long bucketSpanMs;
     private final long rowLimit;
     private final boolean multiBucket;
-    /** Whether the rows of a window can be told from the whole range, so an empty stretch can be proven empty. */
-    private final boolean canSkipGaps;
     private boolean probed;
     private boolean gapProbesDisabled;
     private int emptyWindowsSinceProbe;
@@ -74,7 +72,6 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
         this.bucketSpanMs = bucketSpanMs;
         this.multiBucket = multiBucket;
         this.rowLimit = rowLimit;
-        this.canSkipGaps = multiBucket && EsqlDataExtractorQueryUtils.hasWindowIndependentRows(context.esqlQuery());
         this.planner = new EsqlWindowPlanner(context.start(), context.end(), bucketSpanMs, multiBucket, maxSpanMs, minWindowMs);
     }
 
@@ -129,8 +126,8 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
     }
 
     /**
-     * A lookback sizes the first window from one summary query. When the query rows do not depend on the window, the same query
-     * also skips the empty time before the first row, or all of the range when it has no rows.
+     * A lookback sizes the first window from one summary query. The same query skips the empty time before the first row, or all of
+     * the range when it has no rows. This assumes the rows of a time range do not depend on rows outside it, as windowing requires.
      */
     private void skipToEarliestData() {
         if (multiBucket == false || probed) {
@@ -141,11 +138,9 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
             DataSummary data = queries.getSummary();
             if (data.hasData()) {
                 long firstBucket = Math.floorDiv(data.earliestTime(), bucketSpanMs) * bucketSpanMs;
-                if (canSkipGaps) {
-                    planner.skipTo(firstBucket);
-                }
+                planner.skipTo(firstBucket);
                 planner.onWindowRead(new SearchInterval(firstBucket, data.latestTime() + 1), data.totalHits(), rowLimit);
-            } else if (canSkipGaps) {
+            } else {
                 planner.skipTo(context.end());
             }
         } finally {
@@ -159,7 +154,7 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
      * failure of the probe fails the extraction, except for a circuit breaker, which only stops later probes.
      */
     private void skipProvenEmptyStretch(SearchInterval emptyWindow) {
-        if (canSkipGaps == false
+        if (multiBucket == false
             || gapProbesDisabled
             || planner.hasRequeued()
             || ++emptyWindowsSinceProbe < emptyWindowsBeforeProbe

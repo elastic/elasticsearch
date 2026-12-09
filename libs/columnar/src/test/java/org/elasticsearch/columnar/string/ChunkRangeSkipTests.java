@@ -16,6 +16,7 @@ import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.StringHelper;
 import org.elasticsearch.test.ESTestCase;
+import org.junit.Before;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -30,6 +31,15 @@ public class ChunkRangeSkipTests extends ESTestCase {
     private static final String SKIP_FILE = "skip";
 
     private record Column(BytesRef[] values, int[] chunkOfSlot) {}
+
+    private int boundBytes;
+
+    @Before
+    public void chooseBoundBytes() {
+        boundBytes = randomBoolean()
+            ? AdaptivePlainSkip.DEFAULT_BOUND_BYTES
+            : between(AdaptivePlainSkip.MIN_BOUND_BYTES, AdaptivePlainSkip.MAX_BOUND_BYTES);
+    }
 
     public void testAnEntryIsExcludedOnlyWhenNoValueItOwnsCanMatch() throws IOException {
         for (int round = 0; round < 20; round++) {
@@ -99,7 +109,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
     }
 
     public void testValuesThatStartWithTheSameLongTextAreStillToldApart() throws IOException {
-        final String shared = "p".repeat(between(ChunkRangeSkip.BOUND_BYTES + 1, ChunkRangeSkip.MAX_SHARED_BYTES - 8));
+        final String shared = "p".repeat(between(boundBytes + 1, boundBytes + 200));
         final Column column = descendingChunks(12, (chunk, i) -> new BytesRef(shared + format(chunk) + "-" + i));
         try (Directory directory = newDirectory()) {
             final StringColumnMetadata.Plain.Skipper skipper = write(directory, column);
@@ -124,7 +134,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
     }
 
     public void testAnUpperBoundThatCannotBeRoundedUpHasNoEnd() throws IOException {
-        final byte[] ones = new byte[ChunkRangeSkip.BOUND_BYTES + between(1, 40)];
+        final byte[] ones = new byte[boundBytes + between(1, 40)];
         Arrays.fill(ones, (byte) 0xFF);
         final Column column = descendingChunks(
             12,
@@ -158,7 +168,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
     }
 
     public void testAColumnWhoseChunksAllCoverTheSameValuesRecordsARejection() throws IOException {
-        final int chunks = between(ChunkRangeEligibility.MIN_ENTRIES_TO_REJECT, 40);
+        final int chunks = between(SkipEligibility.DEFAULT.minEntriesToReject(), 40);
         final Column column = descendingChunks(chunks, (chunk, i) -> new BytesRef(i % 2 == 0 ? "z" : "a"));
         try (Directory directory = newDirectory()) {
             assertEquals(StringColumnMetadata.Plain.Skipper.REJECTION, write(directory, column));
@@ -167,7 +177,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
     }
 
     public void testAColumnWithTooFewChunksToJudgeRecordsNothing() throws IOException {
-        final int chunks = between(1, ChunkRangeEligibility.MIN_ENTRIES_TO_REJECT - 1);
+        final int chunks = between(1, SkipEligibility.DEFAULT.minEntriesToReject() - 1);
         final Column column = descendingChunks(chunks, (chunk, i) -> new BytesRef(i % 2 == 0 ? "z" : "a"));
         try (Directory directory = newDirectory()) {
             assertNull(write(directory, column));
@@ -182,7 +192,10 @@ public class ChunkRangeSkipTests extends ESTestCase {
             column.values[slot] = repeated;
         }
         try (Directory directory = newDirectory()) {
-            final ChunkRangeWriter writer = new ChunkRangeWriter(column.values.length);
+            final ChunkRangeWriter writer = new ChunkRangeWriter(
+                column.values.length,
+                StringColumnOptions.DEFAULT.withAdaptivePlainSkip(AdaptivePlainSkip.DEFAULT.withBoundBytes(boundBytes))
+            );
             for (int slot = 0; slot < column.values.length; slot++) {
                 if (slot >= 4 && slot < 8) {
                     writer.addRepeat(slot, slot, column.chunkOfSlot[slot], repeated);
@@ -295,8 +308,11 @@ public class ChunkRangeSkipTests extends ESTestCase {
         return new BytesRef(value);
     }
 
-    private static StringColumnMetadata.Plain.Skipper write(Directory directory, Column column) throws IOException {
-        final ChunkRangeWriter writer = new ChunkRangeWriter(column.values.length);
+    private StringColumnMetadata.Plain.Skipper write(Directory directory, Column column) throws IOException {
+        final ChunkRangeWriter writer = new ChunkRangeWriter(
+            column.values.length,
+            StringColumnOptions.DEFAULT.withAdaptivePlainSkip(AdaptivePlainSkip.DEFAULT.withBoundBytes(boundBytes))
+        );
         BytesRef previous = null;
         for (int slot = 0; slot < column.values.length; slot++) {
             final BytesRef value = column.values[slot];
@@ -323,7 +339,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
     }
 
     /** Reads an entry the way the format documents it, without the reader, and compares it with the values of its chunk. */
-    private static void assertStoredBounds(IndexInput in, StringColumnMetadata.Plain.Skipper skipper, int entry, List<BytesRef> values)
+    private void assertStoredBounds(IndexInput in, StringColumnMetadata.Plain.Skipper skipper, int entry, List<BytesRef> values)
         throws IOException {
         final long at = skipper.dataOffset() + (long) entry * ChunkRangeSkip.ENTRY_BYTES;
         in.seek(at + ChunkRangeSkip.FLAGS_FIELD);
@@ -349,7 +365,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
         while (common < Math.min(min.length, max.length) && min[common] == max[common]) {
             common++;
         }
-        final int length = Math.min(common, ChunkRangeSkip.MAX_SHARED_BYTES) + ChunkRangeSkip.BOUND_BYTES;
+        final int length = Math.min(common, ChunkRangeSkip.MAX_SHARED_BYTES) + boundBytes;
         assertArrayEquals(Arrays.copyOf(min, Math.min(min.length, length)), lower);
         if (max.length <= length) {
             assertEquals(0, flags);

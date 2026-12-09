@@ -94,6 +94,34 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
         assertThat("with the bounds " + seeks[0] + ", without " + seeks[1], seeks[1], greaterThan(seeks[0] * 2));
     }
 
+    public void testTheBoundsOfAChunkKeepAsManyBytesAsTheOptionSays() throws IOException {
+        final BytesRef[] pool = new BytesRef[GROUPS * 8];
+        for (int i = 0; i < pool.length; i++) {
+            pool[i] = new BytesRef(String.format(Locale.ROOT, "value-%04d-%s", i, randomAlphaOfLength(300)));
+        }
+        final BytesRef[][] docSlots = clustered(pool, false, false, false);
+        final StringColumnOptions.Sizes sizes = PlainStringColumnSkipperTests.sizes(128, 1024);
+        final long[] payload = new long[2];
+        final int[] bytes = { AdaptivePlainSkip.MIN_BOUND_BYTES, AdaptivePlainSkip.MAX_BOUND_BYTES };
+        for (int arm = 0; arm < 2; arm++) {
+            final int index = arm;
+            withColumn(
+                docSlots,
+                adaptive(sizes).withAdaptivePlainSkip(AdaptivePlainSkip.DEFAULT.withBoundBytes(bytes[arm])),
+                (metadata, reader) -> {
+                    assertEquals(ChunkRangeSkip.ID, skipperOf(metadata).kind());
+                    payload[index] = skipperOf(metadata).payloadLength();
+                    StringMatchOracle.checkRandomQueries(reader, docSlots, pool, 30);
+                }
+            );
+        }
+        assertThat(
+            "with " + bytes[1] + " bytes " + payload[1] + ", with " + bytes[0] + " " + payload[0],
+            payload[1],
+            greaterThan(payload[0])
+        );
+    }
+
     public void testAColumnWhoseChunksAllLookAlikeRecordsARejection() throws IOException {
         final BytesRef[] pool = pool();
         final BytesRef[][] docSlots = new BytesRef[GROUPS * PER_GROUP][];
@@ -159,12 +187,7 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
             final StringColumnOptions.Sizes sizes = PlainStringColumnSkipperTests.sizes(valuesPerBlock, chunkBytes, maxValues);
             withColumn(docSlots, PlainStringColumnSkipperTests.plain(false, sizes), (metadata, reader) -> {
                 final StringColumnMetadata.Plain plain = (StringColumnMetadata.Plain) metadata;
-                final long bound = ChunkRangeEligibility.maxEntries(
-                    plain.numValues(),
-                    plain.maxLength(),
-                    sizes.plainChunks(),
-                    valuesPerBlock
-                );
+                final long bound = SkipEligibility.maxEntries(plain.numValues(), plain.maxLength(), sizes.plainChunks(), valuesPerBlock);
                 assertThat((long) plain.values().chunks().numChunks(), lessThanOrEqualTo(bound));
             });
         }

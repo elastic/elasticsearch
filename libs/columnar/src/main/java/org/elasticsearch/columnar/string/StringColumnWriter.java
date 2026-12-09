@@ -215,7 +215,7 @@ public final class StringColumnWriter {
             chunkRanges
                 && valuesFitAChunk
                 && inheritsRejection == false
-                && ChunkRangeEligibility.canReachVerdict(numValues, totals.maxLength(), sizes.plainChunks(), valuesPerBlock),
+                && options.adaptivePlainSkip().eligibility().canAssess(numValues, totals.maxLength(), sizes.plainChunks(), valuesPerBlock),
             skipIndex != null,
             values.streamsValues(),
             values.mayBeSorted()
@@ -240,7 +240,7 @@ public final class StringColumnWriter {
         long nulls = 0;
         long valueAddress = 0;
         final PlainSkipKind.Writer bounds = plan.capturesBounds()
-            ? plan.skipKind().newWriter(directory, context, outputs.data().getName(), numValues)
+            ? plan.skipKind().newWriter(directory, context, outputs.data().getName(), numValues, options)
             : null;
         final StringColumnMetadata.Plain.Skipper skipper;
         boolean finished = false;

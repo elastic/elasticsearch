@@ -19,7 +19,8 @@ import java.io.IOException;
  * upper bound of the values it owns. Entries are not in order, so a reader checks them one at a time.
  *
  * <p>With {@code s} the number of bytes the smallest and the largest value of an entry share, capped at
- * {@link #MAX_SHARED_BYTES}, both bounds are cut to {@code s + }{@link #BOUND_BYTES} bytes. A lower bound is a prefix,
+ * {@link #MAX_SHARED_BYTES}, both bounds are cut to {@code s + b} bytes, where {@code b} is
+ * {@link AdaptivePlainSkip#boundBytes()}. A lower bound is a prefix,
  * so it is never above the smallest value. An upper bound that was cut is rounded up, so it is never below the largest
  * value. Cutting after the shared part keeps entries apart whose values start with the same long text.
  *
@@ -37,10 +38,7 @@ final class ChunkRangeSkip implements PlainSkipKind {
     /** The most bytes of the prefix that the smallest and the largest value share that a bound is extended by. */
     static final int MAX_SHARED_BYTES = 256;
 
-    /** The bytes a bound keeps after the shared part. */
-    static final int BOUND_BYTES = 32;
-
-    static final int MAX_BOUND_LENGTH = MAX_SHARED_BYTES + BOUND_BYTES;
+    static final int MAX_BOUND_LENGTH = MAX_SHARED_BYTES + AdaptivePlainSkip.MAX_BOUND_BYTES;
 
     /** The entry owns no value, only nulls. */
     static final byte NO_VALUES = 1;
@@ -65,8 +63,8 @@ final class ChunkRangeSkip implements PlainSkipKind {
     }
 
     @Override
-    public Writer newWriter(Directory directory, IOContext context, String dataName, long numValues) {
-        return new ChunkRangeWriter(numValues);
+    public Writer newWriter(Directory directory, IOContext context, String dataName, long numValues, StringColumnOptions options) {
+        return new ChunkRangeWriter(numValues, options);
     }
 
     @Override

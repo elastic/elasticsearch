@@ -18,15 +18,17 @@ import java.util.Arrays;
 /**
  * Writes the region of {@link ChunkRangeSkip}, or settles that the column keeps none. An ascending column keeps none
  * and records no verdict, also where its nulls or multi-valued documents keep a search from bisecting it. For any
- * other column {@link ChunkRangeEligibility} decides once all slots have arrived.
+ * other column {@link SkipEligibility} decides once all slots have arrived.
  *
  * <p>Whether to keep the region is known only at the end and takes every entry to answer, so the entries are held on
- * the heap until then: at most three arrays of {@link ChunkRangeSkip#MAX_BOUND_LENGTH} bytes per compressed chunk of
- * the column.
+ * the heap until then: at most three arrays of {@link ChunkRangeSkip#MAX_SHARED_BYTES} plus
+ * {@link AdaptivePlainSkip#boundBytes()} bytes per compressed chunk of the column.
  */
 final class ChunkRangeWriter implements PlainSkipKind.Writer {
 
     private final long numValues;
+    private final int boundBytes;
+    private final SkipEligibility eligibility;
     private final ValueOrder order = new ValueOrder();
     private final BytesRefBuilder minimum = new BytesRefBuilder();
     private final BytesRefBuilder maximum = new BytesRefBuilder();
@@ -43,8 +45,10 @@ final class ChunkRangeWriter implements PlainSkipKind.Writer {
     private int ownerChunk = -1;
     private long nextAddress;
 
-    ChunkRangeWriter(long numValues) {
+    ChunkRangeWriter(long numValues, StringColumnOptions options) {
         this.numValues = numValues;
+        this.boundBytes = options.adaptivePlainSkip().boundBytes();
+        this.eligibility = options.adaptivePlainSkip().eligibility();
     }
 
     @Override
@@ -70,7 +74,7 @@ final class ChunkRangeWriter implements PlainSkipKind.Writer {
         if (entryHasValue == false) {
             minimum.copyBytes(value);
             maximum.copyBytes(value);
-            probes[entries] = prefix(value, ChunkRangeSkip.MAX_BOUND_LENGTH);
+            probes[entries] = prefix(value, ChunkRangeSkip.MAX_SHARED_BYTES + boundBytes);
             entryHasValue = true;
         } else if (value.compareTo(minimum.get()) < 0) {
             minimum.copyBytes(value);
@@ -98,8 +102,7 @@ final class ChunkRangeWriter implements PlainSkipKind.Writer {
         if (order.ascending()) {
             return null;
         }
-        final double overlap = ChunkRangeEligibility.overlapFraction(lowers, uppers, probes, entries);
-        return switch (ChunkRangeEligibility.decide(entries, overlap)) {
+        return switch (eligibility.assess(entries, lowers, uppers, probes)) {
             case KEEP -> append(skipIndex);
             case REJECT -> StringColumnMetadata.Plain.Skipper.REJECTION;
             case UNDECIDED -> null;
@@ -137,7 +140,7 @@ final class ChunkRangeWriter implements PlainSkipKind.Writer {
         }
         final BytesRef min = minimum.get();
         final BytesRef max = maximum.get();
-        final int length = Math.min(sharedLength(min, max), ChunkRangeSkip.MAX_SHARED_BYTES) + ChunkRangeSkip.BOUND_BYTES;
+        final int length = Math.min(sharedLength(min, max), ChunkRangeSkip.MAX_SHARED_BYTES) + boundBytes;
         lowers[entry] = prefix(min, length);
         if (max.length <= length) {
             uppers[entry] = prefix(max, length);

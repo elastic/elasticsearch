@@ -420,7 +420,7 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
             StringColumnOptions.DEFAULT_SINGLE_VALUED,
             StringColumnOptions.DEFAULT_ENABLE_SKIP_INDEX,
             StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX,
-            StringColumnOptions.DEFAULT_ENABLE_ADAPTIVE_PLAIN_SKIP_INDEX
+            AdaptivePlainSkip.of(StringColumnOptions.DEFAULT_ENABLE_ADAPTIVE_PLAIN_SKIP_INDEX)
         );
         withColumn(singleValued(docValues), options, (metadata, reader) -> {
             assertEquals("layout", StringColumnLayout.DICTIONARY, metadata.layout());
@@ -851,7 +851,7 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
             StringColumnOptions.DEFAULT_SINGLE_VALUED,
             StringColumnOptions.DEFAULT_ENABLE_SKIP_INDEX,
             StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX,
-            StringColumnOptions.DEFAULT_ENABLE_ADAPTIVE_PLAIN_SKIP_INDEX
+            AdaptivePlainSkip.of(StringColumnOptions.DEFAULT_ENABLE_ADAPTIVE_PLAIN_SKIP_INDEX)
         );
     }
 
@@ -909,7 +909,7 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
                         StringColumnOptions.DEFAULT_SINGLE_VALUED,
                         StringColumnOptions.DEFAULT_ENABLE_SKIP_INDEX,
                         StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX,
-                        StringColumnOptions.DEFAULT_ENABLE_ADAPTIVE_PLAIN_SKIP_INDEX
+                        AdaptivePlainSkip.of(StringColumnOptions.DEFAULT_ENABLE_ADAPTIVE_PLAIN_SKIP_INDEX)
                     ),
                     new Vocabulary.Survey(known),
                     null,

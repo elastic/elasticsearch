@@ -34,7 +34,8 @@ interface PlainSkipKind {
      */
     byte id();
 
-    Writer newWriter(Directory directory, IOContext context, String dataName, long numValues) throws IOException;
+    Writer newWriter(Directory directory, IOContext context, String dataName, long numValues, StringColumnOptions options)
+        throws IOException;
 
     Reader newReader(StringColumnMetadata.Plain.Skipper skipper, long numValues, IndexInput skipIndex) throws IOException;
 

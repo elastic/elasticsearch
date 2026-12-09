@@ -152,7 +152,15 @@ final class PlainSkipFixture implements Closeable {
             for (int i = 0; i < leading; i++) {
                 out.writeByte((byte) i);
             }
-            try (PlainSkipKind.Writer writer = SortedSeparatorsSkip.INSTANCE.newWriter(dir, IOContext.DEFAULT, "fixture", total)) {
+            try (
+                PlainSkipKind.Writer writer = SortedSeparatorsSkip.INSTANCE.newWriter(
+                    dir,
+                    IOContext.DEFAULT,
+                    "fixture",
+                    total,
+                    StringColumnOptions.DEFAULT
+                )
+            ) {
                 long address = 0;
                 BytesRef previous = null;
                 for (int doc = 0; doc < docSlots.length; doc++) {

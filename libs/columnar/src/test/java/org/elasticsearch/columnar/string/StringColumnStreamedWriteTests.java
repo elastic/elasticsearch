@@ -39,7 +39,7 @@ public class StringColumnStreamedWriteTests extends ColumnarStringTestCase {
                 options.singleValued(),
                 options.enableSkipIndex(),
                 options.enablePlainSkipIndex(),
-                options.enableAdaptivePlainSkipIndex()
+                AdaptivePlainSkip.of(options.enableAdaptivePlainSkipIndex())
             );
             final int chunk = withCodec.sizes().plainChunks().targetBytes();
             final BytesRef[][] docSlots = randomSlots(between(1, 400), chunk);

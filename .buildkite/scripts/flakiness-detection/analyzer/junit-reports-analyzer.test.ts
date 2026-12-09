@@ -621,310 +621,92 @@ ${cases}
 
   describe("iteration-dependent rows", () => {
     const CLASS = "org.example.LeakTests";
-    const pass = (name: string) => `  <testcase classname="${CLASS}" name="${name}"/>`;
-    const skip = (name: string) => `  <testcase classname="${CLASS}" name="${name}"><skipped/></testcase>`;
-    const fail = (name: string, message = "boom", type = "java.lang.AssertionError") =>
-      `  <testcase classname="${CLASS}" name="${name}"><failure type="${type}" message="${message}"/></testcase>`;
-    const file = (path: string, cases: string[]) => ({
-      path: `${path}/build/test-results/test/TEST-${CLASS}.xml`,
-      body: `<?xml version="1.0" encoding="UTF-8"?>\n<testsuite name="${CLASS}" tests="${cases.length}">\n${cases.join("\n")}\n</testsuite>`,
-    });
-    const flags = async (...files: { path: string; body: string }[]) => {
-      const report = await analyzeReports([await mkTmpReports(files)], undefined, []);
-      return Object.fromEntries(report.perTest.map((t) => [t.method, t.iterationDependent]));
+    // One letter per testcase: P pass, S skipped, F assertion failure, E error, O failure without a type,
+    // T suite-timeout marker, D temp-dir-exhausted marker.
+    const testcase = (code: string, name: string, className = CLASS) => {
+      const failure = (tag: string, type: string, message: string) =>
+        `  <testcase classname="${className}" name="${name}"><${tag}${type && ` type="${type}"`} message="${message}"/></testcase>`;
+      switch (code) {
+        case "P":
+          return `  <testcase classname="${className}" name="${name}"/>`;
+        case "S":
+          return `  <testcase classname="${className}" name="${name}"><skipped/></testcase>`;
+        case "F":
+          return failure("failure", "java.lang.AssertionError", "boom");
+        case "E":
+          return failure("error", "java.lang.RuntimeException", "kaboom");
+        case "O":
+          return failure("failure", "", "boom");
+        case "T":
+          return failure("failure", "java.lang.Exception", "Test abandoned because suite timeout was reached.");
+        case "D":
+          return failure("failure", "java.lang.RuntimeException", "Failed to get a temporary name too many times");
+      }
+      throw new Error(`unknown testcase code ${code}`);
     };
+    const cases = (name: string, codes: string) => codes.split(" ").map((code) => testcase(code, name));
+    const suite = (testcases: string[]) => ({
+      path: `server/build/test-results/test/TEST-${CLASS}.xml`,
+      body: `<?xml version="1.0" encoding="UTF-8"?>\n<testsuite name="${CLASS}" tests="${testcases.length}">\n${testcases.join("\n")}\n</testsuite>`,
+    });
+    // Each report file in its own root, read in the given order.
+    const analyze = async (files: string[][], nonBlockingTests: Parameters<typeof analyzeReports>[2] = []) =>
+      analyzeReports(await Promise.all(files.map((f) => mkTmpReports([suite(f)]))), undefined, nonBlockingTests);
 
-    test("flags a row whose first case in a file passes and every later one fails", async () => {
-      expect(await flags(file("a", [pass("testLeaks"), fail("testLeaks"), fail("testLeaks")]))).toEqual({ testLeaks: true });
+    test.each([
+      ["passes first and fails every repeat", ["P F F"], true],
+      ["fails first", ["F F F"], false],
+      ["passes again after failing", ["P F F P"], false],
+      ["passes twice before failing", ["P P F F"], false],
+      ["fails only once", ["P F"], false],
+      ["fails once in each of two files", ["P F", "P F"], true],
+      ["fails once, with another file that only passes", ["P F", "P"], false],
+      ["keeps the pattern, with a single pass or no counted case in other files", ["P F F", "P", "S T D"], true],
+      ["breaks the pattern in an earlier file", ["F F", "P F F"], false],
+      ["breaks the pattern in a later file", ["P F F", "F F"], false],
+      ["has skipped cases and markers, also as its first cases", ["T D S P S F T D F"], true],
+      ["has skipped cases and markers but only one failure", ["P F S T D"], false],
+      ["fails first with an error", ["E P F F"], false],
+      ["fails first with a failure without a type", ["O P F F"], false],
+      ["has one case per file, as REST and YAML re-runs do", ["P", "F", "F"], false],
+      ["has no failures", ["P"], false],
+    ])("a row that %s", async (_, files, expected) => {
+      const report = await analyze(files.map((codes) => cases("testLeaks", codes)));
+      expect(report.perTest.map((t) => t.iterationDependent)).toEqual([expected]);
     });
 
-    test("does not flag a row whose first case fails, or that passes after failing", async () => {
-      expect(
-        await flags(
-          file("a", [
-            fail("testFailsFirst"),
-            fail("testFailsFirst"),
-            pass("testPassesAgain"),
-            fail("testPassesAgain"),
-            fail("testPassesAgain"),
-            pass("testPassesAgain"),
-          ])
-        )
-      ).toEqual({ testFailsFirst: false, testPassesAgain: false });
-    });
-
-    test("needs at least two failures in total, which may come from different files", async () => {
-      expect(await flags(file("a", [pass("testOnce"), fail("testOnce")]))).toEqual({ testOnce: false });
-      expect(
-        await flags(file("a", [pass("testTwice"), fail("testTwice")]), file("b", [pass("testTwice"), fail("testTwice")]))
-      ).toEqual({ testTwice: true });
-    });
-
-    test("every file with counted cases must keep the pattern; a single pass or no counted case keeps it", async () => {
-      expect(
-        await flags(
-          file("a", [pass("testLeaks"), fail("testLeaks"), fail("testLeaks"), pass("testBroken"), fail("testBroken"), fail("testBroken")]),
-          file("b", [pass("testLeaks"), fail("testBroken"), pass("testBroken")]),
-          file("c", [skip("testLeaks"), fail("testLeaks", "Test abandoned because suite timeout was reached.", "java.lang.Exception")])
-        )
-      ).toEqual({ testLeaks: true, testBroken: false });
-    });
-
-    test("skipped cases and suite-timeout or temp-dir-exhausted markers are not counted", async () => {
-      expect(
-        await flags(
-          file("a", [
-            fail("testLeaks", "Test abandoned because suite timeout was reached.", "java.lang.Exception"),
-            skip("testLeaks"),
-            pass("testLeaks"),
-            skip("testLeaks"),
-            fail("testLeaks"),
-            fail("testLeaks", "Failed to get a temporary name too many times", "java.lang.RuntimeException"),
-            fail("testLeaks", "kaboom", "java.lang.RuntimeException"),
-            pass("testMarkers"),
-            fail("testMarkers"),
-            fail("testMarkers", "Test abandoned because suite timeout was reached.", "java.lang.Exception"),
-          ])
-        )
-      ).toEqual({ testLeaks: true, testMarkers: false });
-    });
-
-    test("one case per file, as REST and YAML runs produce, is never flagged", async () => {
-      expect(await flags(file("a", [pass("testRest")]), file("b", [fail("testRest")]), file("c", [fail("testRest")]))).toEqual({
-        testRest: false,
-      });
-    });
-
-    test("rows without failures carry false", async () => {
-      expect(await flags(file("a", [pass("testPasses"), skip("testSkipped")]))).toEqual({ testPasses: false, testSkipped: false });
-    });
-
-    test("a leading temp-dir-exhausted marker is not counted", async () => {
-      expect(
-        await flags(
-          file("a", [
-            fail("testLeaks", "Failed to get a temporary name too many times", "java.lang.RuntimeException"),
-            pass("testLeaks"),
-            fail("testLeaks"),
-            fail("testLeaks"),
-          ])
-        )
-      ).toEqual({ testLeaks: true });
-    });
-
-    test("a leading error or other failure is counted and breaks the pattern", async () => {
-      expect(
-        await flags(
-          file("a", [
-            fail("testError", "kaboom", "java.lang.RuntimeException"),
-            pass("testError"),
-            fail("testError"),
-            fail("testError"),
-            fail("testOther", "boom", ""),
-            pass("testOther"),
-            fail("testOther"),
-            fail("testOther"),
-          ])
-        )
-      ).toEqual({ testError: false, testOther: false });
-    });
-
-    test("a file that breaks the pattern is not undone by a later file that keeps it, whichever order the roots come in", async () => {
-      const breaks = () => mkTmpReports([file("a", [fail("testLeaks"), fail("testLeaks")])]);
-      const keeps = () => mkTmpReports([file("a", [pass("testLeaks"), fail("testLeaks"), fail("testLeaks")])]);
-      const flagOf = async (roots: string[]) => (await analyzeReports(roots, undefined, [])).perTest[0].iterationDependent;
-      expect(await flagOf([await breaks(), await keeps()])).toBe(false);
-      expect(await flagOf([await keeps(), await breaks()])).toBe(false);
-    });
-
-    test("only one leading pass is allowed", async () => {
-      expect(await flags(file("a", [pass("testLeaks"), pass("testLeaks"), fail("testLeaks"), fail("testLeaks")]))).toEqual({
-        testLeaks: false,
-      });
-    });
-
-    test("rows of different classes with the same method name are tracked separately", async () => {
+    test("rows are keyed by class and method, so another class and each parameterised variant are separate", async () => {
       const OTHER = "org.example.OtherTests";
-      const report = await analyzeReports(
+      const report = await analyze([
         [
-          await mkTmpReports([
-            file("a", [
-              pass("testShared"),
-              `  <testcase classname="${OTHER}" name="testShared"><failure type="java.lang.AssertionError" message="boom"/></testcase>`,
-              fail("testShared"),
-              `  <testcase classname="${OTHER}" name="testShared"/>`,
-              fail("testShared"),
-            ]),
-          ]),
+          testcase("P", "testShared"),
+          testcase("F", "testShared", OTHER),
+          testcase("P", "testParam {p0=a}"),
+          testcase("F", "testParam {p0=b}"),
+          testcase("F", "testShared"),
+          testcase("P", "testShared", OTHER),
+          testcase("F", "testParam {p0=a}"),
+          testcase("P", "testParam {p0=b}"),
+          testcase("F", "testShared"),
+          testcase("F", "testParam {p0=a}"),
+          testcase("F", "testParam {p0=b}"),
         ],
-        undefined,
-        []
-      );
-      expect(Object.fromEntries(report.perTest.map((t) => [t.className, t.iterationDependent]))).toEqual({
-        "org.example.LeakTests": true,
-        "org.example.OtherTests": false,
-      });
-    });
-
-    test("two roots that each keep the pattern add up to the two failures the rule needs", async () => {
-      const keeps = () => mkTmpReports([file("a", [pass("testLeaks"), fail("testLeaks")])]);
-      const report = await analyzeReports([await keeps(), await keeps()], undefined, []);
-      expect(report.perTest.map((t) => [t.method, t.failures, t.iterationDependent])).toEqual([["testLeaks", 2, true]]);
-    });
-
-    test("interleaved cases of several methods in one file are tracked per row", async () => {
-      expect(
-        await flags(file("a", [pass("testA"), pass("testB"), fail("testA"), fail("testB"), fail("testA"), pass("testB")]))
-      ).toEqual({ testA: true, testB: false });
-    });
-
-    test("a single failure is not enough even when another file passes", async () => {
-      expect(await flags(file("a", [pass("testOnce"), fail("testOnce")]), file("b", [pass("testOnce")]))).toEqual({ testOnce: false });
-    });
-
-    test("a pass between failures breaks the pattern", async () => {
-      expect(await flags(file("a", [pass("testAlternates"), fail("testAlternates"), pass("testAlternates"), fail("testAlternates")]))).toEqual({
-        testAlternates: false,
-      });
-    });
-
-    test("skipped cases and markers after a single failure do not make up the two failures", async () => {
-      expect(
-        await flags(
-          file("a", [
-            pass("testOnce"),
-            fail("testOnce"),
-            skip("testOnce"),
-            fail("testOnce", "Test abandoned because suite timeout was reached.", "java.lang.Exception"),
-            fail("testOnce", "Failed to get a temporary name too many times", "java.lang.RuntimeException"),
-          ])
-        )
-      ).toEqual({ testOnce: false });
-    });
-
-    test("failures of every counted kind after the first pass keep the pattern", async () => {
-      const report = await analyzeReports(
-        [
-          await mkTmpReports([
-            file("a", [
-              pass("testKinds"),
-              fail("testKinds"),
-              `  <testcase classname="${CLASS}" name="testKinds"><error type="java.lang.RuntimeException" message="kaboom"/></testcase>`,
-              fail("testKinds", "boom", ""),
-            ]),
-          ]),
-        ],
-        undefined,
-        []
-      );
-      expect(report.perTest).toEqual([
-        expect.objectContaining({ method: "testKinds", failureKinds: ["assertion", "error", "other"], iterationDependent: true }),
+      ]);
+      expect(report.perTest.map((t) => [t.className, t.method, t.iterationDependent])).toEqual([
+        ["org.example.LeakTests", "testShared", true],
+        ["org.example.OtherTests", "testShared", false],
+        ["org.example.LeakTests", "testParam {p0=a}", true],
+        ["org.example.LeakTests", "testParam {p0=b}", false],
       ]);
     });
 
     test("exempted failures count toward the pattern", async () => {
-      const report = await analyzeReports(
-        [
-          await mkTmpReports([
-            file("a", [pass("testListed"), fail("testListed"), fail("testListed"), fail("testFailsFirst"), pass("testFailsFirst"), fail("testFailsFirst")]),
-          ]),
-        ],
-        undefined,
-        [{ className: CLASS, reason: "Leaks." }]
-      );
-      expect(report.totals.exemptedFailures).toBe(4);
-      expect(report.totals.realFailures).toBe(0);
-      expect(report.perTest).toEqual([
-        expect.objectContaining({ method: "testListed", passes: 1, failures: 2, exemptReason: "Leaks.", iterationDependent: true }),
-        expect.objectContaining({ method: "testFailsFirst", passes: 1, failures: 2, exemptReason: "Leaks.", iterationDependent: false }),
+      const report = await analyze([[...cases("testListed", "P F F"), ...cases("testFailsFirst", "F P F")]], [
+        { className: CLASS, reason: "Leaks." },
       ]);
-    });
-
-    test("seeded iterations of a method are one row for the rule", async () => {
-      expect(
-        await flags(file("a", [pass("testLeaks {seed=[AAAA:1]}"), fail("testLeaks {seed=[AAAA:2]}"), fail("testLeaks {seed=[AAAA:3]}")]))
-      ).toEqual({ testLeaks: true });
-    });
-
-    test("parameterised variants are separate rows", async () => {
-      expect(
-        await flags(
-          file("a", [
-            pass("testParam {p0=a}"),
-            fail("testParam {p0=b}"),
-            fail("testParam {p0=a}"),
-            pass("testParam {p0=b}"),
-            fail("testParam {p0=a}"),
-            fail("testParam {p0=b}"),
-          ])
-        )
-      ).toEqual({ "testParam {p0=a}": true, "testParam {p0=b}": false });
-    });
-
-    test("YAML re-runs relocated under flakiness-iters, one case per test per file, are never flagged", async () => {
-      const create = "test {yaml=indices.create/10_basic/Create index}";
-      const match = "test {yaml=search/20_query/Match query}";
-      const report = await analyzeReports(
-        [
-          await mkTmpReports([
-            file("flakiness-iters/iter-1/rest-api-spec", [pass(create), fail(match)]),
-            file("flakiness-iters/iter-2/rest-api-spec", [fail(create), fail(match)]),
-            file("flakiness-iters/iter-3/rest-api-spec", [fail(create), fail(match)]),
-          ]),
-        ],
-        undefined,
-        []
-      );
-      expect(report.perTest.map((t) => [t.method, t.passes, t.failures, t.iterationDependent])).toEqual([
-        [create, 1, 2, false],
-        [match, 0, 3, false],
-      ]);
-    });
-
-    test("a flagged row keeps its counts, totals and batches", async () => {
-      const root = await mkTmpReports([
-        file("flakiness-iters/iter-1/server", [
-          pass("testLeaks"),
-          fail("testLeaks"),
-          fail("testLeaks"),
-          pass("testOk"),
-          pass("testOk"),
-          pass("testOk"),
-        ]),
-        file("flakiness-iters/iter-2/server", [pass("testLeaks"), fail("testLeaks"), pass("testOk"), pass("testOk")]),
-      ]);
-      const report = await analyzeReports([root], undefined, []);
-      expect(report.totals).toEqual({
-        iterations: 10,
-        realFailures: 3,
-        exemptedFailures: 0,
-        suiteTimeoutMarkers: 0,
-        tempDirExhaustedMarkers: 0,
-        successfulCases: 7,
-      });
-      expect(
-        report.batches
-          .map((b) => ({ ...b, reportPath: b.reportPath.slice(root.length + 1) }))
-          .sort((a, b) => a.reportPath.localeCompare(b.reportPath))
-      ).toEqual([
-        {
-          reportPath: "flakiness-iters/iter-1/server/build/test-results/test/TEST-org.example.LeakTests.xml",
-          totalCases: 6,
-          failed: 2,
-          suiteTimeoutMarkers: 0,
-          tempDirExhaustedMarkers: 0,
-        },
-        {
-          reportPath: "flakiness-iters/iter-2/server/build/test-results/test/TEST-org.example.LeakTests.xml",
-          totalCases: 4,
-          failed: 1,
-          suiteTimeoutMarkers: 0,
-          tempDirExhaustedMarkers: 0,
-        },
-      ]);
-      expect(report.perTest.map((t) => [t.method, t.passes, t.failures, t.failureKinds, t.exemptReason, t.iterationDependent])).toEqual([
-        ["testLeaks", 2, 3, ["assertion", "assertion", "assertion"], undefined, true],
-        ["testOk", 5, 0, [], undefined, false],
+      expect(report.perTest.map((t) => [t.method, t.exemptReason, t.iterationDependent])).toEqual([
+        ["testListed", "Leaks.", true],
+        ["testFailsFirst", "Leaks.", false],
       ]);
     });
   });

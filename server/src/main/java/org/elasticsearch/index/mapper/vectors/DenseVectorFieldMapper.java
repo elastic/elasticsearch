@@ -42,6 +42,7 @@ import org.apache.lucene.search.knn.KnnSearchStrategy;
 import org.apache.lucene.util.BitUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
+import org.elasticsearch.Build;
 import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.common.ParsingException;
@@ -3201,10 +3202,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     VectorIndexType.BBQ_DISK.name
                 );
             }
-            if (indexVersionCreated.onOrAfter(IndexVersions.DISKBBQ_ES970_FORMAT) && experimentalFeaturesEnabled) {
-                if (quantizationType == QuantizationType.ASH && ASH_QUANTIZATION_FEATURE_FLAG.isEnabled() == false) {
-                    throw new IllegalArgumentException("quantization_type 'ash' is not enabled");
-                }
+            if (indexVersionCreated.onOrAfter(IndexVersions.DISKBBQ_ES970_FORMAT) && experimentalFeaturesEnabled
+                && Build.current().isSnapshot()) {
                 if (usesAshFormat()) {
                     return new ESNextDiskASHVectorsFormat(
                         ashConfigResolver(),
@@ -3420,12 +3419,6 @@ public class DenseVectorFieldMapper extends FieldMapper {
             return bits;
         }
 
-        /**
-         * Returns whether the field is written with the ASH format. An ASH mapping falls back to an OSQ format when
-         * ASH is not available to the index: without the ASH feature flag or without experimental features. Both the server
-         * and the {@code DiskBBQPlugin} format selection go through this, so that the bits used at write time and at
-         * query time agree.
-         */
         public boolean usesAshFormat() {
             return quantizationType == QuantizationType.ASH
                 && ASH_QUANTIZATION_FEATURE_FLAG.isEnabled()

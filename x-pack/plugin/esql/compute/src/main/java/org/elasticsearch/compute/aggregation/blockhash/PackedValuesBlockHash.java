@@ -1156,9 +1156,10 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
         /**
          * Per-chunk cache of {@code BYTES_REF} values, indexed as {@code [bytesRefIdx][rowInChunk]}.
          * Populated in {@link #collectRowSizes} (where each value is read once) and consumed in
-         * {@link #serializeColumns}, avoiding a second {@code getBytesRef} call per row.
+         * {@link #serializeColumns}, avoiding a second {@code getBytesRef} call per row. Created by the first
+         * {@link #bulkAdd}, as a hash with many key columns may never take this path.
          */
-        private final BytesRef[][] bytesRefCache;
+        private BytesRef[][] bytesRefCache;
 
         private byte[] keyBuf;
         private long usedBytes;
@@ -1214,12 +1215,9 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
             // + hashes(BATCH_SIZE) + rowNulls(BATCH_SIZE) longs + rowKeys(BATCH_SIZE) BytesRef objects
             // + keyBuf
             // + rowKeys(BATCH_SIZE) + vectors(specs.size()) + nullableBlocks(specs.size()) + brVectors(brCount) refs
-            // + bytesRefCache: brCount inner-array refs + brCount * BATCH_SIZE refs + brCount * BATCH_SIZE BytesRef objects
-            final long brCacheBytes = (long) brCount * (RamUsageEstimator.NUM_BYTES_OBJECT_REF + (long) BATCH_SIZE
-                * (RamUsageEstimator.NUM_BYTES_OBJECT_REF + BYTES_REF_SHALLOW_BYTES));
             final long refBytes = (long) (BATCH_SIZE + 2 * specs.size() + brCount) * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
             final long fixedBytes = (long) (emitBatchSize + 2 * specs.size()) * Integer.BYTES + (long) BATCH_SIZE * (2 * Long.BYTES
-                + BYTES_REF_SHALLOW_BYTES) + INITIAL_KEY_BUF + refBytes + brCacheBytes;
+                + BYTES_REF_SHALLOW_BYTES) + INITIAL_KEY_BUF + refBytes;
             blockFactory.adjustBreaker(fixedBytes);
             this.usedBytes = fixedBytes;
             boolean success = false;
@@ -1233,12 +1231,6 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
                 this.keyBuf = new byte[INITIAL_KEY_BUF];
                 this.vectors = new Vector[specs.size()];
                 this.brVectors = new BytesRefVector[brCount];
-                this.bytesRefCache = new BytesRef[brCount][BATCH_SIZE];
-                for (int b = 0; b < brCount; b++) {
-                    for (int i = 0; i < BATCH_SIZE; i++) {
-                        this.bytesRefCache[b][i] = new BytesRef();
-                    }
-                }
                 success = true;
             } finally {
                 if (success == false) {
@@ -1265,6 +1257,9 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
             int positionOffset = 0;
             final int[] cursors = new int[BATCH_SIZE];
             int dummy = 0;
+            if (bytesRefCache == null) {
+                initBytesRefCache();
+            }
             anyNullable = false;
             for (int g = 0; g < specs.size(); g++) {
                 final Block block = page.getBlock(specs.get(g).channel());
@@ -1396,6 +1391,22 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
                 rows++;
             }
             return rows;
+        }
+
+        private void initBytesRefCache() {
+            final int brCount = brVectors.length;
+            // brCount inner-array refs + brCount * BATCH_SIZE refs + brCount * BATCH_SIZE BytesRef objects
+            final long bytes = (long) brCount * (RamUsageEstimator.NUM_BYTES_OBJECT_REF + (long) BATCH_SIZE
+                * (RamUsageEstimator.NUM_BYTES_OBJECT_REF + BYTES_REF_SHALLOW_BYTES));
+            blockFactory.adjustBreaker(bytes);
+            usedBytes += bytes;
+            final BytesRef[][] cache = new BytesRef[brCount][BATCH_SIZE];
+            for (int b = 0; b < brCount; b++) {
+                for (int i = 0; i < BATCH_SIZE; i++) {
+                    cache[b][i] = new BytesRef();
+                }
+            }
+            bytesRefCache = cache;
         }
 
         private void ensureKeyBuf(int size) {

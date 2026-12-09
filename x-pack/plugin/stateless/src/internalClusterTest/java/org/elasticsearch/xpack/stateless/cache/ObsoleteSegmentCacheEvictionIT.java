@@ -93,7 +93,6 @@ public class ObsoleteSegmentCacheEvictionIT extends AbstractStatelessPluginInteg
             .put(disableIndexingDiskAndMemoryControllersNodeSettings())
             .put(StatelessOnlinePrewarmingService.STATELESS_ONLINE_PREWARMING_ENABLED.getKey(), false)
             .put(SearchCommitPrefetcherDynamicSettings.PREFETCH_COMMITS_UPON_NOTIFICATIONS_ENABLED_SETTING.getKey(), false)
-            .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING.getKey(), false)
             // used to be required by `STATELESS_CACHE_BOOST_PREFERENCE_ENABLED_SETTING`, now that force-evicting obsolete segments
             // setting is decoupled, it doesn't depend on this, so randomize.
             .put(SearchCommitPrefetcherDynamicSettings.STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT.getKey(), randomBoolean())

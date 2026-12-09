@@ -70,6 +70,32 @@ public interface StorageProvider extends Closeable {
     }
 
     /**
+     * One LIST call: the entries that call returned, plus a token for the next page.
+     * {@code nextToken} is {@code null} when this is the last page. The token is valid only with the
+     * same {@code dir}, {@code namePrefix}, {@code recursive}, and provider config that produced it.
+     * Callers must not stitch a token from one listing onto another.
+     */
+    record ListingPage(List<StorageEntry> entries, @Nullable String nextToken) {
+        public ListingPage {
+            entries = List.copyOf(entries);
+        }
+    }
+
+    /**
+     * Lists one page of objects under {@code dir}. Implementations that support paging return a
+     * {@link ListingPage} from a single LIST; the default returns {@code null}, which means the
+     * caller must fall back to {@link #listObjects}.
+     * <p>
+     * The call is idempotent for a given token: repeating it with the same {@code dir},
+     * {@code namePrefix}, {@code recursive}, token, and provider config yields the same page. A
+     * token is not portable across those parameters. {@code token} is {@code null} for the first
+     * page.
+     */
+    default ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, @Nullable String token) throws IOException {
+        return null;
+    }
+
+    /**
      * Lists the immediate children of a directory-like prefix, distinguishing subdirectories from
      * objects — for blob storage, a delimiter listing whose common prefixes are the subdirectories.
      * This lets a partition-aware caller skip whole subtrees; see {@link StorageChildren}.

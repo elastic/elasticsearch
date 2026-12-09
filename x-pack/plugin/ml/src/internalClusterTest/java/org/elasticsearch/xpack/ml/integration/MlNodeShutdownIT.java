@@ -38,6 +38,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.elasticsearch.cluster.metadata.SingleNodeShutdownMetadata.Type.SIGTERM;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
 
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 0)
@@ -136,23 +137,32 @@ public class MlNodeShutdownIT extends BaseMlIntegTestCase {
         }, 30, TimeUnit.SECONDS);
     }
 
-    public void testMaxVacatingJobsShouldLimitJobsWaitingToOpenElsewhere() throws Exception {
-        assertMaxVacatingJobsHoldsWhenShuttingDown(1);
+    public void testAutoVacatingJobsLimitShouldLimitJobsWaitingToOpenElsewhere() throws Exception {
+        assertAutoVacatingJobsLimitHoldsWhenShuttingDown(1);
     }
 
-    public void testMaxVacatingJobsGivenTwoShuttingDownNodesShouldLimitJobsAcrossCluster() throws Exception {
-        assertMaxVacatingJobsHoldsWhenShuttingDown(2);
+    public void testAutoVacatingJobsLimitGivenTwoShuttingDownNodesShouldLimitJobsAcrossCluster() throws Exception {
+        assertAutoVacatingJobsLimitHoldsWhenShuttingDown(2);
     }
 
-    private void assertMaxVacatingJobsHoldsWhenShuttingDown(int numNodesToShutdown) throws Exception {
+    private void assertAutoVacatingJobsLimitHoldsWhenShuttingDown(int numNodesToShutdown) throws Exception {
 
         internalCluster().ensureAtLeastNumDataNodes(3);
         ensureStableCluster();
-        updateClusterSettings(Settings.builder().put(MachineLearning.MAX_VACATING_JOBS.getKey(), 1));
+        // With 1 concurrent allocation the limit is the number of nodes that are not shutting down. The markers are added
+        // one at a time, so the first marked node sees all other nodes as receiving.
+        updateClusterSettings(
+            Settings.builder()
+                .put(MachineLearning.USE_AUTO_VACATING_JOBS_LIMIT.getKey(), true)
+                .put(MachineLearning.CONCURRENT_JOB_ALLOCATIONS.getKey(), 1)
+        );
+        int numNodes = internalCluster().getNodeNames().length;
+        int limit = numNodes - 1;
         createSourceData();
 
-        // 9 jobs on 3 nodes gives 3 jobs per node, so without the limit more than 1 job would move at once.
-        for (int i = 1; i <= 9; i++) {
+        // 6 jobs per node, so without the limit more jobs than the limit would wait to open at once.
+        int numJobs = 6 * numNodes;
+        for (int i = 1; i <= numJobs; i++) {
             setupJobAndDatafeed("vacate-limit-job-" + i, ByteSizeValue.ofMb(2));
         }
         List<String> nodeNamesToShutdown = Arrays.stream(internalCluster().getNodeNames())
@@ -161,7 +171,7 @@ public class MlNodeShutdownIT extends BaseMlIntegTestCase {
             .toList();
         assertBusy(() -> {
             for (String nodeName : nodeNamesToShutdown) {
-                assertThat(countJobsOnNode(nodeName), is(3L));
+                assertThat(countJobsOnNode(nodeName), is(6L));
             }
         });
 
@@ -200,9 +210,12 @@ public class MlNodeShutdownIT extends BaseMlIntegTestCase {
                 GetJobsStatsAction.INSTANCE,
                 new GetJobsStatsAction.Request(Metadata.ALL)
             ).actionGet();
-            assertThat(statsResponse.getResponse().results().stream().filter(stats -> stats.getState() == JobState.OPENED).count(), is(9L));
-        }, 60, TimeUnit.SECONDS);
-        assertThat(maxJobsWaitingToOpen.get(), is(1));
+            assertThat(
+                statsResponse.getResponse().results().stream().filter(stats -> stats.getState() == JobState.OPENED).count(),
+                is((long) numJobs)
+            );
+        }, 120, TimeUnit.SECONDS);
+        assertThat(maxJobsWaitingToOpen.get(), lessThanOrEqualTo(limit));
     }
 
     private long countJobsOnNode(String nodeName) {

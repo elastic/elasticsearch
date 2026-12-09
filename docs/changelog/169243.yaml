@@ -1,5 +1,5 @@
 area: Machine Learning
 issues: []
 pr: 169243
-summary: Limit anomaly detection jobs vacating shutting down nodes across the cluster
+summary: Hand over anomaly detection jobs from shutting down nodes in batches
 type: enhancement

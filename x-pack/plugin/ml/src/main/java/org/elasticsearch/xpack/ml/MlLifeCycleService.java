@@ -59,7 +59,7 @@ public class MlLifeCycleService {
 
     /**
      * Last resort for a stuck task: a job that has waited this long to open stops counting toward
-     * {@link MachineLearning#MAX_VACATING_JOBS}. Must be clearly shorter than {@link #MAX_GRACEFUL_SHUTDOWN_TIME},
+     * the {@link MachineLearning#USE_AUTO_VACATING_JOBS_LIMIT} limit. Must be clearly shorter than {@link #MAX_GRACEFUL_SHUTDOWN_TIME},
      * so that stuck jobs free their slots and the drain continues before the nodes are reported safe to shut down.
      */
     static final Duration VACATE_IN_FLIGHT_TIMEOUT = Duration.of(5, ChronoUnit.MINUTES);
@@ -83,7 +83,7 @@ public class MlLifeCycleService {
     private final Map<String, Instant> inFlightSince = new HashMap<>();
     private final Set<String> inFlightTimedOut = new HashSet<>(); // guarded by this
     private Scheduler.ScheduledCancellable pendingRecheck; // guarded by this
-    private volatile int maxVacatingJobs;
+    private volatile boolean useAutoVacatingJobsLimit;
     private volatile int concurrentJobAllocations;
 
     MlLifeCycleService(
@@ -102,8 +102,9 @@ public class MlLifeCycleService {
         this.autodetectProcessManager = Objects.requireNonNull(autodetectProcessManager);
         this.analyticsManager = Objects.requireNonNull(analyticsManager);
         this.memoryTracker = Objects.requireNonNull(memoryTracker);
-        this.maxVacatingJobs = MachineLearning.MAX_VACATING_JOBS.get(clusterService.getSettings());
-        clusterService.getClusterSettings().addSettingsUpdateConsumer(MachineLearning.MAX_VACATING_JOBS, value -> maxVacatingJobs = value);
+        this.useAutoVacatingJobsLimit = MachineLearning.USE_AUTO_VACATING_JOBS_LIMIT.get(clusterService.getSettings());
+        clusterService.getClusterSettings()
+            .addSettingsUpdateConsumer(MachineLearning.USE_AUTO_VACATING_JOBS_LIMIT, value -> useAutoVacatingJobsLimit = value);
         this.concurrentJobAllocations = MachineLearning.CONCURRENT_JOB_ALLOCATIONS.get(clusterService.getSettings());
         clusterService.getClusterSettings()
             .addSettingsUpdateConsumer(MachineLearning.CONCURRENT_JOB_ALLOCATIONS, value -> concurrentJobAllocations = value);
@@ -211,8 +212,7 @@ public class MlLifeCycleService {
 
     private synchronized void vacate(ClusterState state, Collection<String> shutdownNodeIds, Clock clock) {
         String reason = "previously assigned node [" + state.nodes().getLocalNode().getName() + "] is shutting down";
-        int limit = maxVacatingJobs;
-        if (limit == 0) {
+        if (useAutoVacatingJobsLimit == false) {
             datafeedRunner.vacateAllDatafeedsOnThisNode(reason);
             autodetectProcessManager.vacateOpenJobsOnThisNode();
             return;
@@ -222,7 +222,7 @@ public class MlLifeCycleService {
         PersistentTasksCustomMetadata tasks = state.metadata().getProject().custom(PersistentTasksCustomMetadata.TYPE);
         // The master assigns waiting jobs in no fixed order, so jobs beyond what one assignment pass can open may wait for
         // most of the drain.
-        limit = Math.min(limit, receivingCapacity(state, shutdownNodeIds));
+        int limit = receivingCapacity(state, shutdownNodeIds);
         int share = vacateShare(limit - countJobsInFlight(tasks, shutdownNodeIds, localNodeId, now), state, shutdownNodeIds);
         if (share > 0) {
             // The datafeed must stop before its job's process closes, so it does not send data to a closed process.
@@ -271,10 +271,10 @@ public class MlLifeCycleService {
                 count++;
             } else if (inFlightTimedOut.add(jobId)) {
                 logger.warn(
-                    "[{}] job has not opened on a new node after [{}], so it no longer counts toward [{}]",
+                    "[{}] job has not opened on a new node after [{}], so it no longer counts toward the limit of [{}]",
                     jobId,
                     VACATE_IN_FLIGHT_TIMEOUT,
-                    MachineLearning.MAX_VACATING_JOBS.getKey()
+                    MachineLearning.USE_AUTO_VACATING_JOBS_LIMIT.getKey()
                 );
             }
         }

@@ -676,14 +676,12 @@ public class MachineLearning extends Plugin
     );
 
     /**
-     * Soft cluster-wide limit on anomaly detection jobs that nodes marked for shutdown hand over at the same time.
-     * A job counts until it is opened on another node. 0 means no limit. The effective limit is never more than
-     * the receiving ML nodes can open at the same time, see {@link #CONCURRENT_JOB_ALLOCATIONS}.
+     * When true, nodes marked for shutdown hand over only as many anomaly detection jobs at the same time as the
+     * ML nodes not shutting down can open, see {@link #CONCURRENT_JOB_ALLOCATIONS}. When false, they hand over all jobs at once.
      */
-    public static final Setting<Integer> MAX_VACATING_JOBS = Setting.intSetting(
-        "xpack.ml.max_vacating_jobs",
-        0,
-        0,
+    public static final Setting<Boolean> USE_AUTO_VACATING_JOBS_LIMIT = Setting.boolSetting(
+        "xpack.ml.use_auto_vacating_jobs_limit",
+        true,
         Property.Dynamic,
         Property.NodeScope
     );
@@ -998,7 +996,7 @@ public class MachineLearning extends Plugin
             MAX_MACHINE_MEMORY_PERCENT,
             AutodetectBuilder.MAX_ANOMALY_RECORDS_SETTING_DYNAMIC,
             MAX_OPEN_JOBS_PER_NODE,
-            MAX_VACATING_JOBS,
+            USE_AUTO_VACATING_JOBS_LIMIT,
             MIN_DISK_SPACE_OFF_HEAP,
             MlConfigMigrationEligibilityCheck.ENABLE_CONFIG_MIGRATION,
             InferenceProcessor.MAX_INFERENCE_PROCESSORS,

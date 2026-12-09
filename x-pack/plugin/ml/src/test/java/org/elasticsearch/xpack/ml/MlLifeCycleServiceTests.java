@@ -12,6 +12,7 @@ import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.NodesShutdownMetadata;
 import org.elasticsearch.cluster.metadata.SingleNodeShutdownMetadata;
+import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
@@ -61,6 +62,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 
 import static org.elasticsearch.xpack.ml.MlLifeCycleService.MAX_GRACEFUL_SHUTDOWN_TIME;
 import static org.elasticsearch.xpack.ml.MlLifeCycleService.VACATE_IN_FLIGHT_TIMEOUT;
@@ -102,7 +104,7 @@ public class MlLifeCycleServiceTests extends ESTestCase {
         memoryTracker = mock(MlMemoryTracker.class);
         threadPool = mock(ThreadPool.class);
         when(threadPool.schedule(any(), any(), any())).thenReturn(mock(Scheduler.ScheduledCancellable.class));
-        givenMaxVacatingJobs(0);
+        givenSettings(false, MachineLearning.CONCURRENT_JOB_ALLOCATIONS.getDefault(Settings.EMPTY));
     }
 
     public void testIsNodeSafeToShutdown() {
@@ -578,7 +580,7 @@ public class MlLifeCycleServiceTests extends ESTestCase {
     }
 
     public void testIsNodeSafeToShutdownGivenSlowProgressShouldTimeOutFromLastProgress() {
-        MlLifeCycleService service = createService(0);
+        MlLifeCycleService service = createServiceWithoutLimit();
         Instant start = Instant.now();
         PersistentTasksCustomMetadata.Builder tasks = PersistentTasksCustomMetadata.builder();
         addJob(tasks, "job-1", "node-3", JobState.OPENED);
@@ -612,19 +614,19 @@ public class MlLifeCycleServiceTests extends ESTestCase {
         addJob(tasks, "job-1", "node-2", JobState.OPENED);
         addJob(tasks, "job-2", "node-3", JobState.OPENED);
         addRelocatingJob(tasks, "job-3", null);
-        addRelocatingJob(tasks, "job-4", "node-1");
+        addRelocatingJob(tasks, "job-4", "node-4");
         // Neither a job that never opened before nor an open job on a node that stays counts.
         addJob(tasks, "job-5", null, null);
-        addJob(tasks, "job-6", "node-1", JobState.OPENED);
-        service.signalGracefulShutdown(stateWithLocalNode(tasks, "node-2"), List.of("node-2", "node-3"), fixedClock(now));
+        addJob(tasks, "job-6", "node-4", JobState.OPENED);
+        service.signalGracefulShutdown(withMlNode4(stateWithLocalNode(tasks, "node-2")), List.of("node-2", "node-3"), fixedClock(now));
         verify(autodetectProcessManager, never()).vacateOpenJobsOnThisNode(anyInt(), any());
 
         tasks = PersistentTasksCustomMetadata.builder();
         addJob(tasks, "job-1", "node-2", JobState.OPENED);
         addJob(tasks, "job-2", "node-3", JobState.OPENED);
         addRelocatingJob(tasks, "job-3", null);
-        addJob(tasks, "job-4", "node-1", JobState.OPENED);
-        service.signalGracefulShutdown(stateWithLocalNode(tasks, "node-2"), List.of("node-2", "node-3"), fixedClock(now));
+        addJob(tasks, "job-4", "node-4", JobState.OPENED);
+        service.signalGracefulShutdown(withMlNode4(stateWithLocalNode(tasks, "node-2")), List.of("node-2", "node-3"), fixedClock(now));
         verify(autodetectProcessManager).vacateOpenJobsOnThisNode(eq(1), any());
     }
 
@@ -637,11 +639,11 @@ public class MlLifeCycleServiceTests extends ESTestCase {
         when(autodetectProcessManager.numberOfJobsNotYetVacating()).thenReturn(1);
         Clock clock = fixedClock(Instant.now());
 
-        // node-1 is the only receiving node. 3 concurrent allocations there keep the cap out of the way.
-        createService(3, 3).signalGracefulShutdown(stateWithLocalNode(tasks, "node-2"), List.of("node-3", "node-2"), clock);
+        // node-4 is the only receiving node, with 3 slots.
+        createService(3).signalGracefulShutdown(withMlNode4(stateWithLocalNode(tasks, "node-2")), List.of("node-3", "node-2"), clock);
         verify(autodetectProcessManager).vacateOpenJobsOnThisNode(eq(2), any());
 
-        createService(3, 3).signalGracefulShutdown(stateWithLocalNode(tasks, "node-3"), List.of("node-3", "node-2"), clock);
+        createService(3).signalGracefulShutdown(withMlNode4(stateWithLocalNode(tasks, "node-3")), List.of("node-3", "node-2"), clock);
         verify(autodetectProcessManager).vacateOpenJobsOnThisNode(eq(1), any());
     }
 
@@ -684,7 +686,7 @@ public class MlLifeCycleServiceTests extends ESTestCase {
         verify(autodetectProcessManager).vacateOpenJobsOnThisNode(eq(1), any());
     }
 
-    public void testLimitAboveReceivingCapacityShouldVacateOnlyWhatReceivingNodesCanOpenAtOnce() {
+    public void testAutoLimitGivenTwoReceivingNodesShouldVacateWhatTheyCanOpenAtOnce() {
         PersistentTasksCustomMetadata.Builder tasks = PersistentTasksCustomMetadata.builder();
         for (int i = 1; i <= 8; i++) {
             addJob(tasks, "job-" + i, "node-2", JobState.OPENED);
@@ -692,8 +694,8 @@ public class MlLifeCycleServiceTests extends ESTestCase {
         addRelocatingJob(tasks, "job-9", null);
         when(autodetectProcessManager.numberOfJobsNotYetVacating()).thenReturn(1);
 
-        // node-1 and node-3 receive with 2 concurrent allocations each: 4 slots, 1 taken by job-9.
-        createService(10, 2).signalGracefulShutdown(stateWithLocalNode2(tasks), List.of("node-2"), fixedClock(Instant.now()));
+        // node-3 and node-4 receive with 2 concurrent allocations each: 4 slots, 1 taken by job-9.
+        createService(2).signalGracefulShutdown(withMlNode4(stateWithLocalNode2(tasks)), List.of("node-2"), fixedClock(Instant.now()));
 
         verify(autodetectProcessManager).vacateOpenJobsOnThisNode(eq(3), any());
     }
@@ -704,9 +706,21 @@ public class MlLifeCycleServiceTests extends ESTestCase {
         addJob(tasks, "job-2", "node-2", JobState.OPENED);
         when(autodetectProcessManager.numberOfJobsNotYetVacating()).thenReturn(1);
 
-        createService(10, 0).signalGracefulShutdown(stateWithLocalNode2(tasks), List.of("node-2"), fixedClock(Instant.now()));
+        createService(0).signalGracefulShutdown(stateWithLocalNode2(tasks), List.of("node-2"), fixedClock(Instant.now()));
 
         verify(autodetectProcessManager).vacateOpenJobsOnThisNode(eq(1), any());
+    }
+
+    public void testAutoLimitOffShouldVacateAllJobsAndDatafeedsAtOnce() {
+        PersistentTasksCustomMetadata.Builder tasks = PersistentTasksCustomMetadata.builder();
+        addJob(tasks, "job-1", "node-2", JobState.OPENED);
+        addJob(tasks, "job-2", "node-2", JobState.OPENED);
+
+        createServiceWithoutLimit().signalGracefulShutdown(stateWithLocalNode2(tasks), List.of("node-2"), fixedClock(Instant.now()));
+
+        verify(datafeedRunner).vacateAllDatafeedsOnThisNode(REASON);
+        verify(autodetectProcessManager).vacateOpenJobsOnThisNode();
+        verify(autodetectProcessManager, never()).vacateOpenJobsOnThisNode(anyInt(), any());
     }
 
     private static SingleNodeShutdownMetadata restartMarker(String nodeId, long startedAtMillis) {
@@ -762,28 +776,28 @@ public class MlLifeCycleServiceTests extends ESTestCase {
         verify(autodetectProcessManager, times(2)).vacateOpenJobsOnThisNode(eq(1), any());
     }
 
-    private void givenMaxVacatingJobs(int maxVacatingJobs) {
-        givenSettings(maxVacatingJobs, MachineLearning.CONCURRENT_JOB_ALLOCATIONS.getDefault(Settings.EMPTY));
-    }
-
-    private void givenSettings(int maxVacatingJobs, int concurrentJobAllocations) {
+    private void givenSettings(boolean useAutoVacatingJobsLimit, int concurrentJobAllocations) {
         Settings settings = Settings.builder()
-            .put(MachineLearning.MAX_VACATING_JOBS.getKey(), maxVacatingJobs)
+            .put(MachineLearning.USE_AUTO_VACATING_JOBS_LIMIT.getKey(), useAutoVacatingJobsLimit)
             .put(MachineLearning.CONCURRENT_JOB_ALLOCATIONS.getKey(), concurrentJobAllocations)
             .build();
         when(clusterService.getSettings()).thenReturn(settings);
         when(clusterService.getClusterSettings()).thenReturn(
-            new ClusterSettings(settings, Set.of(MachineLearning.MAX_VACATING_JOBS, MachineLearning.CONCURRENT_JOB_ALLOCATIONS))
+            new ClusterSettings(settings, Set.of(MachineLearning.USE_AUTO_VACATING_JOBS_LIMIT, MachineLearning.CONCURRENT_JOB_ALLOCATIONS))
         );
     }
 
-    private MlLifeCycleService createService(int maxVacatingJobs) {
-        givenMaxVacatingJobs(maxVacatingJobs);
+    /**
+     * Creates a service with the automatic vacating limit. In the test cluster only node-3 receives jobs while node-2 shuts
+     * down, so the limit equals {@code concurrentJobAllocations}.
+     */
+    private MlLifeCycleService createService(int concurrentJobAllocations) {
+        givenSettings(true, concurrentJobAllocations);
         return newService();
     }
 
-    private MlLifeCycleService createService(int maxVacatingJobs, int concurrentJobAllocations) {
-        givenSettings(maxVacatingJobs, concurrentJobAllocations);
+    private MlLifeCycleService createServiceWithoutLimit() {
+        givenSettings(false, MachineLearning.CONCURRENT_JOB_ALLOCATIONS.getDefault(Settings.EMPTY));
         return newService();
     }
 
@@ -834,22 +848,34 @@ public class MlLifeCycleServiceTests extends ESTestCase {
         return stateWithLocalNode(tasks, "node-2");
     }
 
+    /**
+     * node-1 is the master and has no ml role. node-2 and node-3 are ML nodes.
+     */
     private static ClusterState stateWithLocalNode(PersistentTasksCustomMetadata.Builder tasks, String localNodeId) {
         DiscoveryNodes.Builder nodes = DiscoveryNodes.builder();
         for (int i = 1; i <= 3; i++) {
-            nodes.add(
-                DiscoveryNodeUtils.create(
-                    "node-" + i + "-name",
-                    "node-" + i,
-                    new TransportAddress(InetAddress.getLoopbackAddress(), 9299 + i),
-                    Collections.emptyMap(),
-                    DiscoveryNodeRole.roles()
-                )
-            );
+            Set<DiscoveryNodeRole> roles = i == 1
+                ? DiscoveryNodeRole.roles().stream().filter(role -> role != DiscoveryNodeRole.ML_ROLE).collect(Collectors.toSet())
+                : DiscoveryNodeRole.roles();
+            nodes.add(testNode(i, roles));
         }
         nodes.masterNodeId("node-1").localNodeId(localNodeId);
         Metadata metadata = Metadata.builder().putCustom(PersistentTasksCustomMetadata.TYPE, tasks.build()).build();
         return ClusterState.builder(ClusterState.EMPTY_STATE).nodes(nodes).metadata(metadata).build();
+    }
+
+    private static ClusterState withMlNode4(ClusterState state) {
+        return ClusterState.builder(state).nodes(DiscoveryNodes.builder(state.nodes()).add(testNode(4, DiscoveryNodeRole.roles()))).build();
+    }
+
+    private static DiscoveryNode testNode(int i, Set<DiscoveryNodeRole> roles) {
+        return DiscoveryNodeUtils.create(
+            "node-" + i + "-name",
+            "node-" + i,
+            new TransportAddress(InetAddress.getLoopbackAddress(), 9299 + i),
+            Collections.emptyMap(),
+            roles
+        );
     }
 
     private static ClusterState withShutdownMarkers(ClusterState state, String... nodeIds) {

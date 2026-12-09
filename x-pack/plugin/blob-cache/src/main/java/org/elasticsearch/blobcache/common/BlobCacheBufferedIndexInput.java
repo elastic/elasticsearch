@@ -129,7 +129,8 @@ public abstract class BlobCacheBufferedIndexInput extends IndexInput implements 
                     seekInternal(bufferStart);
                 } // else there's no need to do a seek here because we are already positioned correctly
 
-                long after = bufferStart + buffer.position() + len;
+                long start = getFilePointer(); // the buffered bytes were served above, so the read below starts here
+                long after = start + len;
                 if (after > length()) throw new EOFException("read past EOF: " + this);
                 boolean success = false;
                 try {
@@ -138,7 +139,7 @@ public abstract class BlobCacheBufferedIndexInput extends IndexInput implements 
                 } finally {
                     if (success == false) {
                         // stay where the failed read started and seek again on the next read (see readInternal)
-                        bufferStart = getFilePointer();
+                        bufferStart = start;
                         buffer = EMPTY_BYTEBUFFER;
                     }
                 }

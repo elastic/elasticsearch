@@ -58,8 +58,6 @@ import java.util.function.Supplier;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.greaterThan;
-import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItemInArray;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
@@ -124,12 +122,10 @@ public class SearchEngineReadFailureIT extends AbstractStatelessPluginIntegTestC
                 () -> new NodeClosedException(indexNodeTransportService.getLocalNode())
             );
             logger.info("--> indexing node answers commit A's chunk requests with [{}]", chunkFailure.get().getClass().getSimpleName());
-            final var failChunkRequests = new AtomicBoolean(true);
             indexNodeTransportService.addRequestHandlingBehavior(
                 TransportGetVirtualBatchedCompoundCommitChunkAction.NAME + "[p]",
                 (handler, request, channel, task) -> {
-                    if (failChunkRequests.get()
-                        && asInstanceOf(GetVirtualBatchedCompoundCommitChunkRequest.class, request).getOffset() < endOfCommitA) {
+                    if (asInstanceOf(GetVirtualBatchedCompoundCommitChunkRequest.class, request).getOffset() < endOfCommitA) {
                         channel.sendResponse(chunkFailure.get());
                     } else {
                         handler.messageReceived(request, channel, task);
@@ -138,8 +134,7 @@ public class SearchEngineReadFailureIT extends AbstractStatelessPluginIntegTestC
             );
 
             final var engineFailure = new SearchEngineFailureExpectation();
-            MockLog.awaitLogger(() -> createCommitB(indexName, notifications), Engine.class, engineFailure);
-            failChunkRequests.set(false);
+            MockLog.awaitLogger(() -> createCommitB(indexName, notifications, false), Engine.class, engineFailure);
             assertReadFailureReported(engineFailure.failure());
         } finally {
             indexNodeTransportService.clearAllRules();
@@ -164,27 +159,15 @@ public class SearchEngineReadFailureIT extends AbstractStatelessPluginIntegTestC
         final var notifications = holdCommitNotifications(cluster.searchNode);
         try {
             logger.info("--> creating and uploading commit A");
-            final var indexShard = findIndexShard(indexName);
-            final long generationBeforeFlush = indexShard.getEngineOrNull().getLastCommittedSegmentInfos().getGeneration();
             indexDocs(indexName, 10);
-            indicesAdmin().prepareFlush(indexName).execute();
-            assertBusy(
-                () -> assertThat(
-                    indexShard.getEngineOrNull().getLastCommittedSegmentInfos().getGeneration(),
-                    greaterThan(generationBeforeFlush)
-                )
-            );
-            final long commitAGeneration = indexShard.getEngineOrNull().getLastCommittedSegmentInfos().getGeneration();
+            // the flush completes once commit A is uploaded
+            indicesAdmin().prepareFlush(indexName).get();
+            final long commitAGeneration = findIndexShard(indexName).getEngineOrNull().getLastCommittedSegmentInfos().getGeneration();
             notifications.holdUpToGeneration.set(commitAGeneration);
-            assertBusy(() -> {
-                final var latestUploadedBcc = commitService.getLatestUploadedBcc(shardId);
-                assertThat(latestUploadedBcc, notNullValue());
-                assertThat(latestUploadedBcc.lastCompoundCommit().generation(), greaterThanOrEqualTo(commitAGeneration));
-            });
+            final var uploadedBcc = commitService.getLatestUploadedBcc(shardId);
+            assertThat(uploadedBcc.lastCompoundCommit().generation(), equalTo(commitAGeneration));
             notifications.awaitHeld();
-            final var blobName = BccBlob.blobNameFromGeneration(
-                commitService.getLatestUploadedBcc(shardId).primaryTermAndGeneration().generation()
-            );
+            final var blobName = BccBlob.blobNameFromGeneration(uploadedBcc.primaryTermAndGeneration().generation());
             logger.info("--> commit A uploaded in [{}], making it missing for the search node", blobName);
 
             setNodeRepositoryStrategy(cluster.searchNode, new StatelessMockRepositoryStrategy() {
@@ -289,11 +272,6 @@ public class SearchEngineReadFailureIT extends AbstractStatelessPluginIntegTestC
         final long endOfCommitA = vbcc.getTotalSizeInBytes();
         logger.info("--> commit A ends at offset [{}] in VBCC [{}]", endOfCommitA, vbcc.getPrimaryTermAndGeneration());
         return endOfCommitA;
-    }
-
-    /// Creates commit B, which references commit A's segments, and lets the search shard process its notification.
-    private void createCommitB(String indexName, HeldNotifications notifications) {
-        createCommitB(indexName, notifications, false);
     }
 
     /// @param upload whether to also upload commit B, so that reading its own new segment does not depend on the indexing node

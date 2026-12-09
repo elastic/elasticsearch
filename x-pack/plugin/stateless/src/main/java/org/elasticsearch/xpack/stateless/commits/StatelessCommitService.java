@@ -2798,9 +2798,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
          */
         void notifySearchShardsOfUploadedCommit(long generation, ActionListener<Void> listener) {
             final var uploadedBcc = latestUploadedBcc;
-            final var blobReference = uploadedBcc == null
-                ? null
-                : primaryTermAndGenToBlobReference.get(uploadedBcc.primaryTermAndGeneration());
+            final var blobReference = uploadedBcc == null ? null : blobReferenceMap.get(uploadedBcc.toBccBlob());
             if (blobReference == null || uploadedBcc.lastCompoundCommit().generation() < generation) {
                 listener.onFailure(
                     new IllegalStateException(shardId + " has no uploaded commit at or above generation [" + generation + "]")

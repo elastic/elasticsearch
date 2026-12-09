@@ -1,0 +1,438 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.analysis.rules;
+
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
+import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
+import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
+import org.elasticsearch.xpack.esql.plan.logical.Drop;
+import org.elasticsearch.xpack.esql.plan.logical.Eval;
+import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
+import org.elasticsearch.xpack.esql.plan.logical.Subquery;
+import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
+import org.elasticsearch.xpack.esql.rule.Rule;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Deque;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.TreeSet;
+
+/**
+ * {@code NESTED_EXPAND} and {@code NESTED_ANY} read the nested documents of the rows of an index. The rows a {@code FORK} or a
+ * subquery merge come from several branches, each reading its own index, so the merged rows have no nested documents to read.
+ * Both act on one row at a time, so applying them to each branch gives the rows they give the merged rows. This moves such a
+ * command, when only {@code WHERE} and {@code EVAL} commands that do not read nested documents lie between it and the merge, into
+ * every branch. Only the part that reads nested documents moves: the other conjuncts of a {@code WHERE} and the other fields of an
+ * {@code EVAL} stay after the merge, where a column that some branches lack is still null for them. A branch that is itself a merge,
+ * behind such commands, gets the part that moves in turn.
+ * <p>
+ * Fields are assigned from left to right, and a command that moves must still see the names it saw where it was written. A
+ * {@code NESTED_ANY} reads the collection aliases that earlier fields of its {@code EVAL}, or {@code EVAL} commands between it and
+ * the merge, define. Those fields are copied into the branches under names of their own, one for each assignment, so the copies
+ * neither replace a name another command reads nor read the wrong one of two assignments of the same name; the originals stay.
+ */
+public final class DistributeNestedOverBranches extends Rule<LogicalPlan, LogicalPlan> {
+    @Override
+    public LogicalPlan apply(LogicalPlan plan) {
+        return plan.transformUp(UnaryPlan.class, DistributeNestedOverBranches::distributeOverBranches);
+    }
+
+    private static LogicalPlan distributeOverBranches(UnaryPlan unary) {
+        if (readsNested(unary) == false) {
+            return unary;
+        }
+        List<UnaryPlan> between = new ArrayList<>();
+        LogicalPlan below = unary.child();
+        while (below instanceof Filter || below instanceof Eval) {
+            UnaryPlan command = (UnaryPlan) below;
+            if (command.expressions().stream().anyMatch(DistributeNestedOverBranches::callsNestedAny)) {
+                return unary;
+            }
+            between.add(command);
+            below = command.child();
+        }
+        if (below instanceof MergePlan == false) {
+            return unary;
+        }
+        MergePlan merge = (MergePlan) below;
+        Assignments assignments = assignments(unary, between);
+        Extraction extraction = extract(unary, assignments, definedBy(between), readBy(between));
+        if (extraction.helpers().isEmpty()) {
+            return distribute(unary, between, merge, assignments);
+        }
+        LogicalPlan moved = distributeOverBranches(new Eval(unary.source(), unary.child(), extraction.helpers()));
+        LogicalPlan result = distributeOverBranches(extraction.rest().replaceChild(moved));
+        List<NamedExpression> helperNames = extraction.helpers()
+            .stream()
+            .map(helper -> (NamedExpression) new UnresolvedAttribute(unary.source(), helper.name()))
+            .toList();
+        return new Drop(unary.source(), result, helperNames);
+    }
+
+    /**
+     * The fields the {@code EVAL} commands between a command and the merge assign, then the fields of the command itself if it is an
+     * {@code EVAL}, in the order they are assigned: from the merge up. The fields from {@code ownStart} on are the command's.
+     */
+    private record Assignments(List<Alias> fields, int ownStart) {}
+
+    private static Assignments assignments(UnaryPlan unary, List<UnaryPlan> between) {
+        List<Alias> fields = new ArrayList<>();
+        for (int i = between.size() - 1; i >= 0; i--) {
+            if (between.get(i) instanceof Eval eval) {
+                fields.addAll(eval.fields());
+            }
+        }
+        int ownStart = fields.size();
+        if (unary instanceof Eval eval) {
+            fields.addAll(eval.fields());
+        }
+        return new Assignments(fields, ownStart);
+    }
+
+    /**
+     * The calls of {@code NESTED_ANY} of a command that cannot move into the branches as they are: one that is combined with a
+     * column some branch may lack, which is null for that branch after the merge but unknown inside it, one that another field of
+     * the same {@code EVAL} reads or redefines, which would then be moved into the branches too, one that defines a name an
+     * {@code EVAL} between the command and the merge defines too, which would override it from above the merge, one that defines a
+     * name a command between the command and the merge reads, which would read the new value, and one that reads an alias that an
+     * earlier assignment defines. Each call becomes a helper column computed in the branches, after copies of the aliases it reads
+     * under names of their own, and {@code rest} reads the helper where the call was.
+     */
+    private record Extraction(List<Alias> helpers, UnaryPlan rest) {}
+
+    private static Extraction extract(UnaryPlan unary, Assignments assignments, Set<String> definedBetween, Set<String> readBetween) {
+        Helpers helpers = new Helpers(assignments.fields());
+        if (unary instanceof Filter filter) {
+            int before = assignments.fields().size();
+            List<Expression> conjuncts = new ArrayList<>();
+            for (Expression conjunct : Predicates.splitAnd(filter.condition())) {
+                boolean extract = callsNestedAny(conjunct) && (readsOutsideNestedAny(conjunct) || helpers.hasSuppliers(conjunct, before));
+                conjuncts.add(extract ? helpers.replaceCalls(conjunct, before) : conjunct);
+            }
+            return helpers.isEmpty()
+                ? new Extraction(List.of(), unary)
+                : new Extraction(helpers.aliases(), new Filter(filter.source(), filter.child(), Predicates.combineAnd(conjuncts)));
+        }
+        if (unary instanceof Eval eval && isHelperEval(eval) == false) {
+            List<Alias> own = eval.fields();
+            int ownStart = assignments.ownStart();
+            Set<Integer> supplied = new HashSet<>();
+            for (int i = 0; i < own.size(); i++) {
+                if (callsNestedAny(own.get(i).child())) {
+                    supplied.addAll(helpers.suppliersOf(own.get(i).child(), ownStart + i));
+                }
+            }
+            List<Alias> nested = new ArrayList<>();
+            List<Alias> rest = new ArrayList<>();
+            for (int i = 0; i < own.size(); i++) {
+                if (callsNestedAny(own.get(i).child())) {
+                    nested.add(own.get(i));
+                } else if (supplied.contains(ownStart + i) == false) {
+                    rest.add(own.get(i));
+                }
+            }
+            boolean dependent = rest.isEmpty() == false && independent(nested, rest) == false;
+            List<Alias> fields = new ArrayList<>();
+            for (int i = 0; i < own.size(); i++) {
+                Alias field = own.get(i);
+                boolean extract = callsNestedAny(field.child())
+                    && (dependent
+                        || readsOutsideNestedAny(field.child())
+                        || definedBetween.contains(field.name())
+                        || readBetween.contains(field.name())
+                        || helpers.hasSuppliers(field.child(), ownStart + i));
+                fields.add(extract ? field.replaceChild(helpers.replaceCalls(field.child(), ownStart + i)) : field);
+            }
+            return helpers.isEmpty()
+                ? new Extraction(List.of(), unary)
+                : new Extraction(helpers.aliases(), new Eval(eval.source(), eval.child(), fields));
+        }
+        return new Extraction(List.of(), unary);
+    }
+
+    /** Whether an {@code EVAL} is made of helper columns and copies of aliases, which move into the branches as they are. */
+    private static boolean isHelperEval(Eval eval) {
+        return eval.fields().stream().allMatch(field -> field.name().startsWith(HELPER_PREFIX));
+    }
+
+    private static final String HELPER_PREFIX = "$$nested_any_";
+
+    /** The helper columns of a command, with the copies of the aliases they read that come before them. */
+    private static final class Helpers {
+        private final List<Alias> fields;
+        private final List<Alias> aliases = new ArrayList<>();
+        private final Set<Integer> copied = new HashSet<>();
+
+        private Helpers(List<Alias> fields) {
+            this.fields = fields;
+        }
+
+        boolean isEmpty() {
+            return aliases.isEmpty();
+        }
+
+        List<Alias> aliases() {
+            return aliases;
+        }
+
+        Set<Integer> suppliersOf(Expression expression, int before) {
+            return supplierIndices(fields, nestedAnyReads(expression), before);
+        }
+
+        boolean hasSuppliers(Expression expression, int before) {
+            return suppliersOf(expression, before).isEmpty() == false;
+        }
+
+        /** Replaces each call of {@code NESTED_ANY} by a helper column, which is added after the copies of the aliases it reads. */
+        Expression replaceCalls(Expression expression, int before) {
+            return expression.transformDown(UnresolvedFunction.class, function -> {
+                if (isNestedAny(function) == false) {
+                    return function;
+                }
+                for (int supplier : suppliersOf(function, before)) {
+                    if (copied.add(supplier)) {
+                        Alias original = fields.get(supplier);
+                        aliases.add(
+                            new Alias(original.source(), freshName(supplier, original.name()), renamed(original.child(), fields, supplier))
+                        );
+                    }
+                }
+                String name = HELPER_PREFIX + function.source().lineNumber() + "_" + function.source().columnNumber();
+                aliases.add(new Alias(function.source(), name, renamed(function, fields, before)));
+                return new UnresolvedAttribute(function.source(), name);
+            });
+        }
+    }
+
+    private static String freshName(int index, String name) {
+        return HELPER_PREFIX + "alias_" + index + "_" + name;
+    }
+
+    /** The field before {@code before} that a read of a name takes its collection from, and the part of the name it defines. */
+    private record Definer(int index, String prefix) {}
+
+    /**
+     * Finds the field a read of {@code name} refers to, as {@link BindNestedAny} binds it: the whole name before shorter prefixes, and
+     * for each the latest earlier field of that name. Only a field that copies a column can supply a collection; a field that
+     * assigns anything else shadows the earlier ones of its name.
+     */
+    @Nullable
+    private static Definer definerBefore(List<Alias> fields, String name, int before) {
+        for (int end = name.length(); end > 0; end = name.lastIndexOf('.', end - 1)) {
+            String prefix = name.substring(0, end);
+            for (int j = before - 1; j >= 0; j--) {
+                Alias field = fields.get(j);
+                if (field.name().equals(prefix)) {
+                    if (field.child() instanceof UnresolvedAttribute) {
+                        return new Definer(j, prefix);
+                    }
+                    break;
+                }
+            }
+        }
+        return null;
+    }
+
+    private record Read(String name, int before) {}
+
+    /** The fields that the reads come from, directly or through each other. */
+    private static Set<Integer> supplierIndices(List<Alias> fields, Collection<String> reads, int before) {
+        Set<Integer> chosen = new TreeSet<>();
+        Deque<Read> queue = new ArrayDeque<>();
+        reads.forEach(name -> queue.add(new Read(name, before)));
+        while (queue.isEmpty() == false) {
+            Read read = queue.poll();
+            Definer definer = definerBefore(fields, read.name(), read.before());
+            if (definer != null && chosen.add(definer.index())) {
+                queue.add(new Read(((UnresolvedAttribute) fields.get(definer.index()).child()).name(), definer.index()));
+            }
+        }
+        return chosen;
+    }
+
+    /** The expression with every read of an alias that an earlier field defines made to read the copy of that field instead. */
+    private static Expression renamed(Expression expression, List<Alias> fields, int before) {
+        return expression.transformDown(UnresolvedAttribute.class, attribute -> {
+            Definer definer = definerBefore(fields, attribute.name(), before);
+            return definer == null
+                ? attribute
+                : new UnresolvedAttribute(
+                    attribute.source(),
+                    freshName(definer.index(), definer.prefix()) + attribute.name().substring(definer.prefix().length())
+                );
+        });
+    }
+
+    private static Set<String> nestedAnyReads(Expression expression) {
+        Set<String> reads = new HashSet<>();
+        expression.forEachDown(UnresolvedFunction.class, function -> {
+            if (isNestedAny(function)) {
+                function.forEachDown(UnresolvedAttribute.class, attribute -> reads.add(attribute.name()));
+            }
+        });
+        return reads;
+    }
+
+    private static boolean isNestedAny(UnresolvedFunction function) {
+        return function.name().equalsIgnoreCase("nested_any");
+    }
+
+    private static boolean readsOutsideNestedAny(Expression expression) {
+        if (expression instanceof UnresolvedFunction function && isNestedAny(function)) {
+            return false;
+        }
+        if (expression instanceof UnresolvedAttribute) {
+            return true;
+        }
+        return expression.children().stream().anyMatch(DistributeNestedOverBranches::readsOutsideNestedAny);
+    }
+
+    private static Set<String> readBy(List<UnaryPlan> between) {
+        Set<String> read = new HashSet<>();
+        for (UnaryPlan command : between) {
+            command.expressions().forEach(e -> e.forEachDown(UnresolvedAttribute.class, a -> read.add(a.name())));
+        }
+        return read;
+    }
+
+    private static Set<String> definedBy(List<UnaryPlan> between) {
+        Set<String> defined = new HashSet<>();
+        for (UnaryPlan command : between) {
+            if (command instanceof Eval eval) {
+                eval.fields().forEach(f -> defined.add(f.name()));
+            }
+        }
+        return defined;
+    }
+
+    /** The part of a command that reads nested documents, and what is left of it for after the merge. */
+    private record Split(UnaryPlan moved, @Nullable UnaryPlan rest) {}
+
+    private static LogicalPlan distribute(UnaryPlan unary, List<UnaryPlan> between, MergePlan merge, Assignments assignments) {
+        Split split = split(unary);
+        List<Alias> suppliers = List.of();
+        if (unary instanceof NestedExpand expand && expand.target() != null) {
+            suppliers = supplierIndices(assignments.fields(), List.of(expand.target().name()), assignments.fields().size()).stream()
+                .map(assignments.fields()::get)
+                .toList();
+        }
+        if (suppliers.isEmpty()) {
+            Set<String> defined = definedBy(between);
+            Set<String> reads = new HashSet<>();
+            split.moved().expressions().forEach(e -> e.forEachDown(UnresolvedAttribute.class, a -> reads.add(a.name())));
+            if (reads.stream().anyMatch(read -> defined.stream().anyMatch(name -> read.equals(name) || read.startsWith(name + ".")))) {
+                return unary;
+            }
+            if (unary instanceof NestedExpand expand
+                && expand.target() != null
+                && between.stream().anyMatch(command -> touches(command, expand.target().name()))) {
+                return unary;
+            }
+        }
+        LogicalPlan result = intoBranches(split.moved(), merge, suppliers);
+        for (int i = between.size() - 1; i >= 0; i--) {
+            result = between.get(i).replaceChild(result);
+        }
+        return split.rest() == null ? result : split.rest().replaceChild(result);
+    }
+
+    /**
+     * Whether a command reads or defines the collection or a name below it. Such a name is a column of the expansion, which is moved
+     * under the command, so the command would read columns that, as written, it cannot see.
+     */
+    private static boolean touches(UnaryPlan command, String collection) {
+        Set<String> names = new HashSet<>();
+        command.expressions().forEach(e -> e.forEachDown(UnresolvedAttribute.class, a -> names.add(a.name())));
+        if (command instanceof Eval eval) {
+            eval.fields().forEach(f -> names.add(f.name()));
+        }
+        return names.stream().anyMatch(name -> name.equals(collection) || name.startsWith(collection + "."));
+    }
+
+    private static Split split(UnaryPlan unary) {
+        if (unary instanceof Filter filter) {
+            List<Expression> conjuncts = Predicates.splitAnd(filter.condition());
+            List<Expression> nested = conjuncts.stream().filter(DistributeNestedOverBranches::callsNestedAny).toList();
+            List<Expression> rest = conjuncts.stream().filter(e -> callsNestedAny(e) == false).toList();
+            Filter moved = new Filter(filter.source(), filter.child(), Predicates.combineAnd(nested));
+            return new Split(moved, rest.isEmpty() ? null : new Filter(filter.source(), filter.child(), Predicates.combineAnd(rest)));
+        }
+        if (unary instanceof Eval eval) {
+            List<Alias> nested = eval.fields().stream().filter(f -> callsNestedAny(f.child())).toList();
+            List<Alias> rest = eval.fields().stream().filter(f -> callsNestedAny(f.child()) == false).toList();
+            if (rest.isEmpty() == false && independent(nested, rest)) {
+                return new Split(new Eval(eval.source(), eval.child(), nested), new Eval(eval.source(), eval.child(), rest));
+            }
+        }
+        return new Split(unary, null);
+    }
+
+    /** Whether no field of one list reads or redefines a name the other defines, so the two lists can run in either order. */
+    private static boolean independent(List<Alias> first, List<Alias> second) {
+        Set<String> firstNames = names(first);
+        Set<String> secondNames = names(second);
+        return readsAnyOf(reads(first), secondNames) == false
+            && readsAnyOf(reads(second), firstNames) == false
+            && firstNames.stream().noneMatch(secondNames::contains);
+    }
+
+    /** Whether a name read is a defined name or under one. */
+    private static boolean readsAnyOf(Set<String> reads, Set<String> defined) {
+        return reads.stream().anyMatch(read -> defined.stream().anyMatch(name -> read.equals(name) || read.startsWith(name + ".")));
+    }
+
+    private static Set<String> names(List<Alias> fields) {
+        Set<String> names = new HashSet<>();
+        fields.forEach(f -> names.add(f.name()));
+        return names;
+    }
+
+    private static Set<String> reads(List<Alias> fields) {
+        Set<String> reads = new HashSet<>();
+        fields.forEach(f -> f.child().forEachDown(UnresolvedAttribute.class, a -> reads.add(a.name())));
+        return reads;
+    }
+
+    private static LogicalPlan intoBranches(UnaryPlan command, MergePlan merge, List<Alias> suppliers) {
+        return merge.replaceSubPlans(merge.children().stream().map(branch -> into(command, branch, suppliers)).toList());
+    }
+
+    private static boolean readsNested(UnaryPlan plan) {
+        if (plan instanceof NestedExpand expand) {
+            return expand.bound() == false;
+        }
+        return (plan instanceof Filter || plan instanceof Eval)
+            && plan.expressions().stream().anyMatch(DistributeNestedOverBranches::callsNestedAny);
+    }
+
+    private static boolean callsNestedAny(Expression expression) {
+        return expression.anyMatch(e -> e instanceof UnresolvedFunction function && isNestedAny(function));
+    }
+
+    private static LogicalPlan into(UnaryPlan command, LogicalPlan branch, List<Alias> suppliers) {
+        if (branch instanceof Subquery subquery) {
+            return subquery.replaceChild(distributeOverBranches(command.replaceChild(withSuppliers(command, subquery.child(), suppliers))));
+        }
+        return distributeOverBranches(command.replaceChild(withSuppliers(command, branch, suppliers)));
+    }
+
+    private static LogicalPlan withSuppliers(UnaryPlan command, LogicalPlan child, List<Alias> suppliers) {
+        return suppliers.isEmpty() ? child : new Eval(command.source(), child, suppliers);
+    }
+}

@@ -79,6 +79,7 @@ import java.util.function.Consumer;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DATETIME;
 import static org.elasticsearch.xpack.esql.core.type.DataType.FLATTENED;
 import static org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD;
+import static org.elasticsearch.xpack.esql.core.type.DataType.NESTED;
 import static org.elasticsearch.xpack.esql.core.type.DataType.OBJECT;
 import static org.elasticsearch.xpack.esql.core.type.DataType.TEXT;
 import static org.elasticsearch.xpack.esql.core.type.DataType.UNSUPPORTED;
@@ -789,6 +790,7 @@ public class IndexResolver {
         Map<String, Integer> indexMappingHashToDuplicateCount = new HashMap<>();
         Map<String, IndexFieldCapabilitiesWithSourceHash> fieldsCaps = new HashMap<>();
         Map<String, Set<String>> fieldToMappedIndices = trackUnmappedFieldIndices ? new HashMap<>() : null;
+        Set<String> namesUnderNested = new HashSet<>();
 
         for (FieldCapabilitiesIndexResponse response : fieldCapsResponse.getIndexResponses()) {
             boolean isNew = indexMappingHashToDuplicateCount.compute(response.getIndexMappingHash(), (k, v) -> v == null ? 1 : v + 1) <= 1;
@@ -798,8 +800,12 @@ public class IndexResolver {
                     // ESQL builds the metadata fields if they are asked for without using the resolution.
                     continue;
                 }
-                // Nested fields are visible only through the private scope attached above, never as ordinary columns.
-                if (nestedScope && NestedScopeField.inNestedScope(fc, response.get())) {
+                // What is under a nested object is visible only through the private scope attached below. The nested object itself is
+                // an ordinary field, of the nested type.
+                if (nestedScope && isNested(fc) == false && NestedScopeField.inNestedScope(fc, response.get())) {
+                    if (isNew) {
+                        namesUnderNested.add(fc.name());
+                    }
                     continue;
                 }
                 if (isNew) {
@@ -827,6 +833,28 @@ public class IndexResolver {
                 }
                 if (trackUnmappedFieldIndices) {
                     fieldToMappedIndices.computeIfAbsent(name, k -> new HashSet<>()).add(indexName);
+                }
+            }
+        }
+
+        if (nestedScope) {
+            // A name that an index maps as a nested object and another maps as a field outside any nested object is that field. The
+            // nested object is no value of it, as an index that does not map the name has none. A name that another index maps under a
+            // nested object is a child there, which no ordinary column is.
+            var entries = fieldsCaps.entrySet().iterator();
+            while (entries.hasNext()) {
+                var entry = entries.next();
+                List<IndexFieldCapabilities> caps = entry.getValue().fieldCapabilities;
+                if (caps.stream().anyMatch(IndexResolver::isNested) == false) {
+                    continue;
+                }
+                if (namesUnderNested.contains(entry.getKey())) {
+                    caps.removeIf(IndexResolver::isNested);
+                    if (caps.isEmpty()) {
+                        entries.remove();
+                    }
+                } else if (caps.stream().anyMatch(fc -> isNested(fc) == false)) {
+                    caps.removeIf(IndexResolver::isNested);
                 }
             }
         }
@@ -863,6 +891,10 @@ public class IndexResolver {
     private static boolean isTypeSupported(DataType type, FieldsInfo fieldsInfo) {
         if (type == FLATTENED && fieldsInfo.flattenedDataTypeEnabled() == false) {
             return false;
+        }
+        if (type == NESTED) {
+            // Only a query with a command that reads nested objects asks for them, and those commands are snapshot-only.
+            return fieldsInfo.nestedScope() && type.supportedVersion().supportedOn(fieldsInfo.minTransportVersion(), true);
         }
         if (type.supportedVersion().supportedOn(fieldsInfo.minTransportVersion(), fieldsInfo.currentBuildIsSnapshot())) {
             return true;
@@ -1058,6 +1090,8 @@ public class IndexResolver {
             // OBJECT fields are containers for subfields, not leaf fields that get queried directly.
             // Wrapping them would break downstream code that doesn't expect OBJECT as a data type in InvalidMappedField.
             case OBJECT -> field;
+            // A nested collection column holds no value that could be loaded from _source.
+            case NESTED -> field;
             case KEYWORD -> new PotentiallyUnmappedKeywordEsField(name);
             default -> {
                 if (field instanceof TypeConflictedField) {
@@ -1136,9 +1170,12 @@ public class IndexResolver {
         return null;
     }
 
-    /** Whether the field holds the names below it: an object, a passthrough object included, or a field that holds them as keys. */
+    /**
+     * Whether the field holds the names below it: an object, a passthrough object included, a nested object, or a field that holds
+     * them as keys.
+     */
     private static boolean holdsNamesBelow(IndexFieldCapabilities fc) {
-        return isObject(fc) || holdsKeys(fc);
+        return isObject(fc) || isNested(fc) || holdsKeys(fc);
     }
 
     /** Whether the field holds the names below it as keys, as a {@code flattened} field does. */

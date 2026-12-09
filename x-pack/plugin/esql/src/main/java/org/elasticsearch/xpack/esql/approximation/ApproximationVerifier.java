@@ -150,6 +150,17 @@ public class ApproximationVerifier {
     );
 
     /**
+     * These index modes of EsRelation are supported.
+     * <p>
+     * Note: LOOKUP is added to make query validation output nicer messages
+     * ("query with [LOOKUP JOIN ...] ..." instead of "query with [test_lookup] ...").
+     */
+    private static final Map<IndexMode, SupportedVersion> SUPPORTED_INDEX_MODES = Map.ofEntries(
+        new SimpleImmutableEntry<>(IndexMode.STANDARD, SupportedVersion.SUPPORTED_ON_ALL_NODES),
+        new SimpleImmutableEntry<>(IndexMode.LOOKUP, SupportedVersion.SUPPORTED_ON_ALL_NODES)
+    );
+
+    /**
      * These LIMIT-like processing commands are only supported after the STATS.
      * These commands either limit the result set themselves (explicitly or
      * implicitly) or require a LIMIT before them.
@@ -164,14 +175,6 @@ public class ApproximationVerifier {
         TopN.class,
         TopNBy.class
     );
-
-    /**
-     * These index modes of EsRelation are supported.
-     * <p>
-     * Note: LOOKUP is added to make query validation output nicer messages
-     * ("query with [LOOKUP JOIN ...] ..." instead of "query with [test_lookup] ...").
-     */
-    private static final Set<IndexMode> SUPPORTED_INDEX_MODES = Set.of(IndexMode.STANDARD, IndexMode.LOOKUP);
 
     /**
      * These commands preserve all rows (may expand them, never drops any),
@@ -266,14 +269,19 @@ public class ApproximationVerifier {
         }
         // Verify that all commands are supported.
         logicalPlan.forEachUp(plan -> {
-            boolean unsupportedIndexMode = plan instanceof EsRelation er && SUPPORTED_INDEX_MODES.contains(er.indexMode()) == false;
-            boolean isSupportedOnAllNodes = SUPPORTED_COMMANDS.containsKey(plan.getClass())
-                && SUPPORTED_COMMANDS.get(plan.getClass()).supportedOn(minimumVersion, Build.current().isSnapshot())
-                && unsupportedIndexMode == false;
+            SupportedVersion commandVersion = SUPPORTED_COMMANDS.get(plan.getClass());
+            SupportedVersion indexModeVersion = plan instanceof EsRelation er
+                ? SUPPORTED_INDEX_MODES.get(er.indexMode())
+                : SupportedVersion.SUPPORTED_ON_ALL_NODES;
+            boolean isSupportedOnAllNodes = commandVersion != null
+                && indexModeVersion != null
+                && commandVersion.supportedOn(minimumVersion, Build.current().isSnapshot())
+                && indexModeVersion.supportedOn(minimumVersion, Build.current().isSnapshot());
             if (isSupportedOnAllNodes == false) {
-                boolean isSupportedOnCoordinator = SUPPORTED_COMMANDS.containsKey(plan.getClass())
-                    && SUPPORTED_COMMANDS.get(plan.getClass()).supportedLocally()
-                    && unsupportedIndexMode == false;
+                boolean isSupportedOnCoordinator = commandVersion != null
+                    && indexModeVersion != null
+                    && commandVersion.supportedLocally()
+                    && indexModeVersion.supportedLocally();
                 // TODO: ideally just return the command from the source
                 // this can give bad messages (e.g. for subqueries) or long ones (many irrelevant extras)
                 String message = isSupportedOnCoordinator == false

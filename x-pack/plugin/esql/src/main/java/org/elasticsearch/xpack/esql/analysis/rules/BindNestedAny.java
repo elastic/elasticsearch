@@ -59,13 +59,13 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         Names names = new Names(
             childrenOutput,
             NestedReference.dereferencer(input),
-            input == null ? Set.of() : NestedReference.references(input).keySet(),
+            input == null ? Map.of() : NestedReference.references(input),
             input
         );
         if (plan instanceof Eval eval) {
             return scopeEval(eval, names);
         }
-        return plan.transformExpressionsOnlyUp(NestedAny.class, nested -> scope(nested, names, Set.of()));
+        return plan.transformExpressionsOnlyUp(NestedAny.class, nested -> scope(nested, names, Set.of(), Map.of()));
     }
 
     /**
@@ -75,9 +75,23 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     private record Names(
         List<Attribute> output,
         UnaryOperator<UnresolvedAttribute> dereferencer,
-        Set<NameId> references,
+        Map<NameId, String> references,
         @Nullable LogicalPlan input
-    ) {}
+    ) {
+        /** The path of the collection that the column of the input called {@code name} is, or {@code null} if it is none. */
+        @Nullable
+        String collectionColumn(String name) {
+            if (input == null) {
+                return null;
+            }
+            for (Attribute column : input.output()) {
+                if (column.name().equals(name)) {
+                    return references.get(column.id());
+                }
+            }
+            return null;
+        }
+    }
 
     /** Each assignment sees the columns the earlier assignments of the same {@code EVAL} define. */
     private static LogicalPlan scopeEval(Eval eval, Names names) {
@@ -85,25 +99,61 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             return eval;
         }
         Set<String> assigned = new HashSet<>();
+        Map<String, String> aliases = new HashMap<>();
         List<Alias> fields = new ArrayList<>();
         for (Alias field : eval.fields()) {
-            fields.add((Alias) field.transformUp(NestedAny.class, nested -> scope(nested, names, assigned)));
+            Map<String, String> before = Map.copyOf(aliases);
+            fields.add((Alias) field.transformUp(NestedAny.class, nested -> scope(nested, names, assigned, before)));
+            String path = field.child() instanceof UnresolvedAttribute source
+                ? collectionOf(source.name(), names, assigned, aliases)
+                : null;
             assigned.add(field.name());
+            aliases.remove(field.name());
+            if (path != null) {
+                aliases.put(field.name(), path);
+            }
         }
         return fields.equals(eval.fields()) ? eval : new Eval(eval.source(), eval.child(), fields);
     }
 
-    private static Expression scope(NestedAny nested, Names names, Set<String> assigned) {
+    /** The path of the collection that a column called {@code name} is, where an earlier assignment of the same EVAL may define it. */
+    @Nullable
+    private static String collectionOf(String name, Names names, Set<String> assigned, Map<String, String> aliases) {
+        if (aliases.containsKey(name)) {
+            return aliases.get(name);
+        }
+        return assigned.contains(name) ? null : names.collectionColumn(name);
+    }
+
+    /**
+     * Inside {@code NESTED_ANY(collection, ...)} the names of the collection's fields are read through the column that has the name
+     * of the collection, wherever that column came from. Without a collection argument a name is a field of the nested object it
+     * names, and the column of the collection has to be there, with that name.
+     */
+    private static Expression scope(NestedAny nested, Names names, Set<String> assigned, Map<String, String> aliases) {
         return nested.transformUp(UnresolvedAttribute.class, attribute -> {
             if (attribute == nested.collection() && isNoColumn(attribute.name(), names, assigned)) {
                 return attribute;
             }
-            UnresolvedAttribute dereferenced = assignedAgain(attribute.name(), assigned)
-                ? attribute
-                : names.dereferencer().apply(attribute);
+            UnresolvedAttribute dereferenced = dereference(attribute, names, assigned, aliases);
             Attribute field = nestedField(dereferenced, names, assigned, dereferenced != attribute);
             return field == null ? attribute : field;
         });
+    }
+
+    private static UnresolvedAttribute dereference(
+        UnresolvedAttribute attribute,
+        Names names,
+        Set<String> assigned,
+        Map<String, String> aliases
+    ) {
+        String name = attribute.name();
+        for (Map.Entry<String, String> alias : aliases.entrySet()) {
+            if (name.equals(alias.getKey()) || name.startsWith(alias.getKey() + ".")) {
+                return new UnresolvedAttribute(attribute.source(), alias.getValue() + name.substring(alias.getKey().length()));
+            }
+        }
+        return assignedAgain(name, assigned) ? attribute : names.dereferencer().apply(attribute);
     }
 
     /** Whether an earlier assignment of the same {@code EVAL} defines {@code name} or a column it is the parent of. */
@@ -120,6 +170,24 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         return names.input() != null
             && assigned.contains(name) == false
             && names.output().stream().noneMatch(column -> column.synthetic() == false && column.name().equals(name));
+    }
+
+    /**
+     * Whether the input has no column called {@code path} that is that collection, so a name under it is not a field of a nested
+     * object that the rows have. A collection inside another collection has no column of its own, and is left to the check for one
+     * nesting level.
+     */
+    private static boolean isWithoutCollectionColumn(String path, Names names) {
+        if (names.input() == null || path.equals(names.collectionColumn(path))) {
+            return false;
+        }
+        return names.output()
+            .stream()
+            .noneMatch(
+                a -> a instanceof FieldAttribute field
+                    && field.field() instanceof NestedScopeField other
+                    && path.startsWith(other.path() + ".")
+            );
     }
 
     @Override
@@ -279,8 +347,11 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                 && field.field() instanceof NestedScopeField scope) {
                 if (viaColumn == false
                     && (assigned.contains(attribute.name())
-                        || NestedReference.replacedByColumn(output, names.references(), attribute.name()))) {
+                        || NestedReference.replacedByColumn(output, names.references().keySet(), attribute.name()))) {
                     throw error(attribute, "NESTED_ANY cannot use [" + attribute.name() + "]: a column of that name replaces it here");
+                }
+                if (viaColumn == false && isWithoutCollectionColumn(scope.path(), names)) {
+                    return null;
                 }
                 if (scope.leaf() instanceof UnsupportedEsField unsupported) {
                     return new UnsupportedAttribute(attribute.source(), attribute.name(), unsupported);

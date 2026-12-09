@@ -807,6 +807,61 @@ id:keyword | y:boolean
 3          | null
 ;
 
+describeAfterNestedExpandLeavesTheCollectionColumnsOut
+required_capability: nested_expand
+required_capability: nested_collection_column
+
+FROM nested_orders
+| NESTED_EXPAND items
+| DESCRIBE
+| KEEP name, type
+| SORT name
+;
+
+name:keyword | type:keyword
+id           | keyword
+items.qty    | long
+items.sku    | keyword
+;
+
+fillnullOnAllColumnsAfterNestedExpandLeavesTheCollectionColumnsAlone
+required_capability: nested_expand
+required_capability: nested_collection_column
+required_capability: fillnull
+
+FROM nested_orders
+| NESTED_EXPAND items
+| FILLNULL DEFAULT ON *
+| KEEP id, items.qty
+| SORT id, items.qty
+;
+
+id:keyword | items.qty:long
+1          | 1
+1          | 2
+2          | 0
+3          | 5
+;
+
+dedupAfterNestedExpandIgnoresTheCollectionColumns
+required_capability: nested_expand
+required_capability: nested_collection_column
+required_capability: dedup_command
+
+FROM nested_orders
+| NESTED_EXPAND items
+| DEDUP
+| KEEP id, items.sku
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword
+1          | a
+1          | b
+2          | null
+3          | c
+;
+
 aliasOfACollectionAfterForkIsLeftOutOfTheResult
 required_capability: nested_expand
 required_capability: nested_collection_column

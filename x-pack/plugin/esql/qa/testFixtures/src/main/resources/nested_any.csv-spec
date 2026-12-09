@@ -314,3 +314,19 @@ id:keyword | _fork:keyword
 1          | fork1
 3          | fork3
 ;
+
+anyReadsACollectionAliasTheSameEvalDefinesBefore
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+
+FROM nested_orders
+| EVAL o = items, hit = NESTED_ANY(o, o.qty > 1)
+| KEEP id, hit
+| SORT id
+;
+
+id:keyword | hit:boolean
+1          | true
+2          | false
+3          | true
+;

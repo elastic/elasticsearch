@@ -7,7 +7,10 @@
 
 package org.elasticsearch.xpack.esql.analysis;
 
+import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
@@ -15,9 +18,11 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
+import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.junit.Before;
 
 import java.util.ArrayList;
@@ -170,6 +175,67 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
             "FROM ne | DROP items | WHERE NESTED_ANY(items, items.qty > 1)"
         )) {
             nestedAnalyzer().error(query, containsString("Unknown column [items]"));
+        }
+    }
+
+    public void testAnyDoesNotReadTheMappedPathOfACollectionThatIsNoColumnAnyMore() {
+        for (String query : List.of(
+            "FROM ne | EVAL items = 1 | WHERE NESTED_ANY(items.qty > 1)",
+            "FROM ne | DROP items | WHERE NESTED_ANY(items.qty > 1)",
+            "FROM ne | RENAME items AS i | WHERE NESTED_ANY(items.qty > 1)",
+            "FROM ne | DROP items | EVAL hit = NESTED_ANY(items.qty > 1)",
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | EVAL items = 1 | WHERE NESTED_ANY(items.qty > 1)"
+        )) {
+            nestedAnalyzer().error(query, containsString("Unknown column [items.qty]"));
+        }
+    }
+
+    public void testAnyReadsACollectionAliasThatTheSameEvalDefinesBefore() {
+        for (String query : List.of(
+            "FROM ne | EVAL o = items, hit = NESTED_ANY(o, o.qty > 1) | KEEP id, hit",
+            "FROM ne | EVAL o = items, hit = NESTED_ANY(o.qty > 1) | KEEP id, hit",
+            "FROM ne | EVAL o = items, p = o, hit = NESTED_ANY(p, p.qty > 1) | KEEP id, hit"
+        )) {
+            LogicalPlan plan = nestedAnalyzer().statement(query);
+            List<NestedPredicate> found = new ArrayList<>();
+            plan.forEachExpressionDown(NestedPredicate.class, found::add);
+            assertThat(query, found, hasSize(1));
+            assertThat(query, found.getFirst().path(), equalTo("items"));
+            assertThat(query, names(plan), equalTo(List.of("id", "hit")));
+        }
+    }
+
+    public void testAnyDoesNotReadACollectionAliasThatALaterAssignmentOfTheSameEvalReplaced() {
+        nestedAnalyzer().error(
+            "FROM ne | EVAL o = items, o = 1, hit = NESTED_ANY(o, true)",
+            containsString("NESTED_ANY requires a nested collection first, not [o]")
+        );
+    }
+
+    public void testTheCommandsWorkWhereNoNodeKnowsTheNestedTypeYet() {
+        TestAnalyzer analyzer = analyzerWithoutTheNestedType();
+        LogicalPlan expand = analyzer.statement("FROM nm | NESTED_EXPAND items | KEEP id, items.sku");
+        assertThat(onlyExpand(expand).path(), equalTo("items"));
+        assertThat(names(expand), equalTo(List.of("id", "items.sku")));
+        for (String query : List.of(
+            "FROM nm | WHERE NESTED_ANY(items, items.qty > 1)",
+            "FROM nm | WHERE NESTED_ANY(items.qty > 1)",
+            "FROM nm | EVAL hit = NESTED_ANY(items, items.qty > 1) | DROP hit"
+        )) {
+            LogicalPlan plan = analyzer.statement(query);
+            List<NestedPredicate> found = new ArrayList<>();
+            plan.forEachExpressionDown(NestedPredicate.class, found::add);
+            assertThat(query, found, hasSize(1));
+            assertThat(query, names(plan), equalTo(List.of("id")));
+        }
+    }
+
+    public void testAMappedCollectionIsNoColumnOfLoadAllAndLeavesNoUnmappedFieldsBehind() {
+        for (String query : List.of(
+            "FROM ne | EVAL o = items | KEEP id, o",
+            "FROM ne | EVAL o = items | KEEP id, o | WHERE NESTED_ANY(o, o.qty > 1)"
+        )) {
+            assertThat(query, names(nestedAnalyzer().statement("SET unmapped_fields=\"load_all\"; " + query)), equalTo(List.of("id")));
         }
     }
 
@@ -327,6 +393,32 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
                     index("ne_partial_b", IndexMode.STANDARD, field("id", "keyword"))
                 )
             );
+    }
+
+    private TestAnalyzer analyzerWithoutTheNestedType() {
+        TransportVersion version = NestedPredicate.VERSION;
+        FieldCapabilitiesResponse caps = FieldCapabilitiesResponse.builder()
+            .withIndexResponses(
+                List.of(
+                    index(
+                        "nm",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.sku", "keyword"),
+                        field("items.qty", "long")
+                    )
+                )
+            )
+            .build();
+        IndexResolution resolution = IndexResolver.mergedMappings(
+            "nm",
+            false,
+            new IndexResolver.FieldsInfo(caps, version, true, false, false, false, true, true, true, null, true),
+            false,
+            IndexResolver.DO_NOT_GROUP
+        );
+        return EsqlTestUtils.analyzer().addIndex("nm", resolution).stripErrorPrefix(true).minimumTransportVersion(version);
     }
 
     private static EsRelation onlyRelation(LogicalPlan plan) {

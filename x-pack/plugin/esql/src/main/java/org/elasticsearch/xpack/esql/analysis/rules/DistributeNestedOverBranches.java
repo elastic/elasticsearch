@@ -163,7 +163,7 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
         Set<String> defined = definedBy(between);
         Set<String> reads = new HashSet<>();
         split.moved().expressions().forEach(e -> e.forEachDown(UnresolvedAttribute.class, a -> reads.add(a.name())));
-        if (reads.stream().anyMatch(defined::contains)) {
+        if (reads.stream().anyMatch(read -> defined.stream().anyMatch(name -> read.equals(name) || read.startsWith(name + ".")))) {
             return unary;
         }
         if (unary instanceof NestedExpand expand

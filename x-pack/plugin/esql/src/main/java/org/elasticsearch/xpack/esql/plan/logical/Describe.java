@@ -128,7 +128,7 @@ public class Describe extends UnaryPlan implements TelemetryAware {
      * @param descriptions the description of every column of the child, keyed by attribute id
      */
     public LocalRelation describe(Map<NameId, ColumnDescription> descriptions) {
-        List<Attribute> columns = child().output().stream().filter(a -> a.synthetic() == false).toList();
+        List<Attribute> columns = child().output().stream().filter(a -> a.synthetic() == false && a.dataType() != DataType.NESTED).toList();
         ElementType[] elementTypes = new ElementType[COLUMNS.size()];
         Block.Builder[] builders = new Block.Builder[COLUMNS.size()];
         try {

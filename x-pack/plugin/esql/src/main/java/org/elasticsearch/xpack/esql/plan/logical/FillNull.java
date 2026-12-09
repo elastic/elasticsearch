@@ -278,10 +278,11 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
      * Whether a {@code *} leaves the column alone: the internal columns, and every column whose name starts with an underscore.
      * By convention those are metadata columns such as {@code _index} and {@code _score}, and a union or a {@code FORK} turns a
      * metadata column into a plain reference column, so the attribute alone cannot tell it from a column that the query made.
-     * A column that is named is still filled, see {@link #fillAliases}.
+     * A nested collection column holds no value to fill, and the result leaves it out. A column that is named is still filled, see
+     * {@link #fillAliases}.
      */
     private static boolean leftAloneByAllFields(Attribute attribute) {
-        return attribute.isInternal() || attribute.name().startsWith("_");
+        return attribute.isInternal() || attribute.name().startsWith("_") || attribute.dataType() == DataType.NESTED;
     }
 
     public boolean fills(Attribute attribute) {

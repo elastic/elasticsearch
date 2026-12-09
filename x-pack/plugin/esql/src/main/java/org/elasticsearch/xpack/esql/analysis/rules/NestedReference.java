@@ -15,8 +15,10 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
+import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 
@@ -101,17 +103,6 @@ public final class NestedReference {
         Map<NameId, String> references = new HashMap<>();
         origins(plan).forEach((id, origin) -> references.put(id, origin.name()));
         return references;
-    }
-
-    /** As {@link #references}, for the columns that are copies of the mapped field, not the mapped field itself. */
-    public static Map<NameId, String> copies(LogicalPlan plan) {
-        Map<NameId, String> copies = new HashMap<>();
-        origins(plan).forEach((id, origin) -> {
-            if (id.equals(origin.id()) == false) {
-                copies.put(id, origin.name());
-            }
-        });
-        return copies;
     }
 
     /** The mapped nested field the column of {@code input} called {@code name} came from, or {@code null} if it is no collection. */
@@ -215,9 +206,18 @@ public final class NestedReference {
             .anyMatch(column -> column.synthetic() == false && column.name().equals(name) && references.contains(column.id()) == false);
     }
 
-    /** The path of the nested object a mapped column is the parent of, or {@code null} if it is no such column. */
+    /**
+     * The path of the nested object a mapped column is the parent of, or {@code null} if it is no such column. Where a node does not
+     * know the nested type yet, field discovery gives the parent as an unsupported field of the original type nested, which is the same
+     * column for the commands that read the collection.
+     */
     @Nullable
     public static String path(Expression expression) {
+        if (expression instanceof UnsupportedAttribute unsupported) {
+            return unsupported.field() instanceof UnsupportedEsField field && field.getOriginalTypes().contains(DataType.NESTED.esType())
+                ? unsupported.name()
+                : null;
+        }
         return expression instanceof FieldAttribute field && field.dataType() == DataType.NESTED ? field.name() : null;
     }
 }

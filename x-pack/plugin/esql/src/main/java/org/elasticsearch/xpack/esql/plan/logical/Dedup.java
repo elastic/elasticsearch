@@ -78,10 +78,13 @@ public class Dedup extends UnaryPlan implements SurrogateLogicalPlan, TelemetryA
      * are dropped before the final output, so the user never dedups on them. Unsupported columns are always null,
      * so they cannot tell rows apart. The {@code _unmapped_fields} column that {@code LOAD_ALL} adds is a key like
      * any other: rows that differ only in unmapped fields are different rows. {@code _doc} is internal and
-     * implicitly dropped.
+     * implicitly dropped. A nested collection column holds no value, so it cannot tell rows apart either.
      */
     private static boolean isDedupKey(Attribute attr) {
-        return attr.dataType() != DataType.DOC_DATA_TYPE && attr instanceof UnsupportedAttribute == false && attr.synthetic() == false;
+        return attr.dataType() != DataType.DOC_DATA_TYPE
+            && attr.dataType() != DataType.NESTED
+            && attr instanceof UnsupportedAttribute == false
+            && attr.synthetic() == false;
     }
 
     @Override

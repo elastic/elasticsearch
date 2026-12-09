@@ -17,6 +17,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
+import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedSingleTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 
 import java.util.Arrays;
@@ -107,6 +108,12 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
             index("c", field("a", "object"), field("a.b", "long"))
         );
         assertThat(mapping.get("a").getProperties().get("b").getDataType(), equalTo(DataType.LONG));
+    }
+
+    public void testPartiallyMappedNestedParentIsNotWrappedAsPotentiallyUnmapped() {
+        Map<String, EsField> mapping = resolveTrackingUnmappedFields(nestedIndex("a"), index("b", field("id", "keyword")));
+        assertThat(mapping.get("items").getDataType(), equalTo(DataType.NESTED));
+        assertThat(mapping.get("items"), not(instanceOf(PotentiallyUnmappedSingleTypeEsField.class)));
     }
 
     public void testNestedParentKeepsTheNestedSchemaApart() {
@@ -222,6 +229,17 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
 
     private static FieldCapabilitiesIndexResponse nestedIndex(String name) {
         return index(name, field("id", "keyword"), field("items", "nested"), field("items.sku", "keyword"), field("items.qty", "long"));
+    }
+
+    private static Map<String, EsField> resolveTrackingUnmappedFields(FieldCapabilitiesIndexResponse... indices) {
+        FieldCapabilitiesResponse caps = FieldCapabilitiesResponse.builder().withIndexResponses(List.of(indices)).build();
+        return IndexResolver.mergedMappings(
+            "*",
+            false,
+            new IndexResolver.FieldsInfo(caps, TransportVersion.current(), false, false, false, false, false, false, true, null, true),
+            true,
+            IndexResolver.DO_NOT_GROUP
+        ).get().mapping();
     }
 
     private static Map<String, EsField> resolve(boolean nestedScope, FieldCapabilitiesIndexResponse... indices) {

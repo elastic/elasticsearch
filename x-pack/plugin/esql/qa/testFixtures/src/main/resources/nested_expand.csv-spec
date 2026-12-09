@@ -315,6 +315,134 @@ id:keyword | o.sku:keyword
 3          | c
 ;
 
+expandAfterKeepingTheMappedParent
+required_capability: nested_expand
+required_capability: nested_collection_column
+
+FROM nested_orders
+| KEEP items
+| NESTED_EXPAND items
+| KEEP items.qty
+| SORT items.qty
+;
+
+items.qty:long
+1
+2
+5
+null
+;
+
+expandAfterKeepingTheAliasOfTheParentAlone
+required_capability: nested_expand
+required_capability: nested_collection_column
+
+FROM nested_orders
+| EVAL o = items
+| KEEP o
+| NESTED_EXPAND o
+| KEEP o.qty
+| SORT o.qty
+;
+
+o.qty:long
+1
+2
+5
+null
+;
+
+expandAfterKeepingTheMappedParentBesideAColumn
+required_capability: nested_expand
+required_capability: nested_collection_column
+
+FROM nested_orders
+| KEEP id, items
+| NESTED_EXPAND items
+| KEEP id, items.sku
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword
+1          | a
+1          | b
+2          | null
+3          | c
+;
+
+terminalKeepOfTheMappedParentLeavesItOutOfTheResult
+required_capability: nested_expand
+required_capability: nested_collection_column
+required_capability: fn_nested_any
+
+FROM nested_orders
+| WHERE NESTED_ANY(items.qty > 1)
+| KEEP id, items
+| SORT id
+;
+
+id:keyword
+1
+3
+;
+
+terminalKeepOfTheAliasOfTheParentLeavesItOutOfTheResult
+required_capability: nested_expand
+required_capability: nested_collection_column
+required_capability: fn_nested_any
+
+FROM nested_orders
+| EVAL o = items
+| WHERE NESTED_ANY(o, o.qty > 1)
+| KEEP id, o
+| SORT id
+;
+
+id:keyword
+1
+3
+;
+
+expandAfterKeepingTheMappedParentWhenUnmappedFieldsAreNullified
+required_capability: nested_expand
+required_capability: nested_collection_column
+required_capability: optional_fields_nullify_tech_preview
+
+SET unmapped_fields="nullify"\;
+FROM nested_orders
+| KEEP id, items
+| NESTED_EXPAND items
+| KEEP id, items.qty
+| SORT id, items.qty
+;
+
+id:keyword | items.qty:long
+1          | 1
+1          | 2
+2          | null
+3          | 5
+;
+
+expandAfterKeepingTheMappedParentWhenUnmappedFieldsAreLoaded
+required_capability: nested_expand
+required_capability: nested_collection_column
+required_capability: optional_fields_v5
+
+SET unmapped_fields="load"\;
+FROM nested_orders
+| KEEP id, items
+| NESTED_EXPAND items
+| KEEP id, items.qty
+| SORT id, items.qty
+;
+
+id:keyword | items.qty:long
+1          | 1
+1          | 2
+2          | null
+3          | 5
+;
+
 expandAfterAFilterAfterFork
 required_capability: nested_expand
 required_capability: nested_collection_column

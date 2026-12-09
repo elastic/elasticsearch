@@ -8,8 +8,6 @@
 package org.elasticsearch.xpack.esql.analysis.rules;
 
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.xpack.esql.VerificationException;
-import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -109,22 +107,6 @@ public final class NestedReference {
             }
         }
         return null;
-    }
-
-    /**
-     * Rejects a {@code KEEP} that names the mapped parent of a nested object. A pattern may match it, and then it is left out of the
-     * output with the other columns that are not values, but naming it asks for a value it does not have.
-     */
-    public static void checkNotKeptByName(List<? extends NamedExpression> projections, List<Attribute> output) {
-        for (NamedExpression projection : projections) {
-            if (projection instanceof UnresolvedAttribute name) {
-                for (Attribute column : output) {
-                    if (column.name().equals(name.name()) && path(column) != null) {
-                        throw new VerificationException(List.of(Failure.fail(projection, notAValue(column.name(), column.name(), false))));
-                    }
-                }
-            }
-        }
     }
 
     /**

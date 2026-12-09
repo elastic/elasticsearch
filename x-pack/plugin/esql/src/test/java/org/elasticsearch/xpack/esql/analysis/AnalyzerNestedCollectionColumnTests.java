@@ -198,7 +198,6 @@ public class AnalyzerNestedCollectionColumnTests extends AnalyzerTestCase {
     }
 
     public void testBareCollectionIsNotAValueWithoutAnAlias() {
-        nestedAnalyzer().error("FROM ne | KEEP items", containsString("[items] is a nested collection [items]"));
         nestedAnalyzer().error("FROM ne | WHERE items IS NOT NULL", containsString(COLUMN_ERROR + "items]"));
     }
 

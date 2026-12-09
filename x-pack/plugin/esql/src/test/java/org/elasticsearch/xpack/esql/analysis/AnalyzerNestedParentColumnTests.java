@@ -28,6 +28,7 @@ import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.fi
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.index;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.resolution;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
@@ -41,6 +42,7 @@ import static org.hamcrest.Matchers.not;
  */
 public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
     private static final String COLUMN_ERROR = "] is a nested collection [";
+    private static final List<String> MODES = List.of("", "SET unmapped_fields=\"nullify\"; ", "SET unmapped_fields=\"load\"; ");
 
     public AnalyzerNestedParentColumnTests(VersionMode versionMode) {
         super(versionMode);
@@ -78,9 +80,79 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         }
     }
 
-    public void testKeepOfTheMappedParentIsRejected() {
-        nestedAnalyzer().error("FROM ne | KEEP items", containsString("[items] is a nested collection"));
-        nestedAnalyzer().error("FROM ne | NESTED_EXPAND items | KEEP id, items", containsString("[items] is a nested collection"));
+    public void testKeepOfTheMappedParentBeforeAnExpansionIsAccepted() {
+        for (String mode : MODES) {
+            for (String query : List.of(
+                "FROM ne | KEEP items | NESTED_EXPAND items",
+                "FROM ne | KEEP id, items | NESTED_EXPAND items | KEEP id, items.sku",
+                "FROM ne | KEEP items, id | NESTED_EXPAND items | KEEP id, items.sku",
+                "FROM ne | KEEP items, * | NESTED_EXPAND items | KEEP id, items.sku"
+            )) {
+                assertThat(mode + query, onlyExpand(nestedAnalyzer().statement(mode + query)).path(), equalTo("items"));
+            }
+        }
+    }
+
+    public void testKeepOfTheMappedParentExpandsLikeKeepOfAnAlias() {
+        for (String mode : MODES) {
+            LogicalPlan byName = nestedAnalyzer().statement(mode + "FROM ne | KEEP items | NESTED_EXPAND items | KEEP items.qty");
+            LogicalPlan byAlias = nestedAnalyzer().statement(mode + "FROM ne | EVAL o = items | KEEP o | NESTED_EXPAND o | KEEP o.qty");
+            assertThat(mode, types(byName), equalTo(List.of(DataType.LONG)));
+            assertThat(mode, types(byName), equalTo(types(byAlias)));
+        }
+    }
+
+    public void testKeepOfTheMappedParentBeforeNestedAnyIsAccepted() {
+        for (String mode : MODES) {
+            for (String query : List.of(
+                "FROM ne | KEEP id, items | WHERE NESTED_ANY(items, items.qty > 1)",
+                "FROM ne | KEEP id, items | WHERE NESTED_ANY(items.qty > 1)",
+                "FROM ne | KEEP id, items | EVAL hit = NESTED_ANY(items, items.qty > 1) | KEEP id, hit"
+            )) {
+                List<NestedPredicate> found = new ArrayList<>();
+                nestedAnalyzer().statement(mode + query).forEachExpressionDown(NestedPredicate.class, found::add);
+                assertThat(mode + query, found, hasSize(1));
+                assertThat(mode + query, found.getFirst().path(), equalTo("items"));
+            }
+        }
+    }
+
+    public void testKeepOfTheMappedParentBeforeAMergeStillExpandsAfterIt() {
+        for (String mode : MODES) {
+            for (String query : List.of(
+                "FROM ne | KEEP id, items | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND items | KEEP id",
+                "FROM (FROM ne | KEEP id, items), (FROM ne | KEEP id, items) | NESTED_EXPAND items | KEEP id",
+                "FROM (FROM ne | KEEP id, items), (FROM ne) | WHERE NESTED_ANY(items, items.qty > 1) | KEEP id"
+            )) {
+                LogicalPlan plan = nestedAnalyzer().statement(mode + query);
+                assertThat(mode + query, names(plan), equalTo(List.of("id")));
+            }
+        }
+    }
+
+    public void testTerminalKeepOfTheMappedParentLeavesItOutOfTheResultLikeKeepOfAnAlias() {
+        for (String mode : MODES) {
+            for (String query : List.of(
+                "FROM ne | KEEP items",
+                "FROM ne | EVAL o = items | KEEP o",
+                "FROM ne | NESTED_EXPAND items | KEEP items"
+            )) {
+                assertThat(mode + query, nestedAnalyzer().statement(mode + query).output(), is(empty()));
+            }
+            for (String query : List.of(
+                "FROM ne | KEEP id, items",
+                "FROM ne | EVAL o = items | KEEP id, o",
+                "FROM ne | NESTED_EXPAND items | KEEP id, items"
+            )) {
+                assertThat(mode + query, names(nestedAnalyzer().statement(mode + query)), equalTo(List.of("id")));
+            }
+        }
+    }
+
+    public void testTheKeptParentIsStillNotAValue() {
+        for (String command : List.of("WHERE items IS NOT NULL", "EVAL s = items IS NULL", "SORT items", "STATS c = COUNT(items)")) {
+            nestedAnalyzer().error("FROM ne | KEEP id, items | " + command, containsString(COLUMN_ERROR));
+        }
     }
 
     public void testTheParentIsNotAValue() {
@@ -219,6 +291,14 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         plan.forEachDown(EsRelation.class, found::add);
         assertThat(found, hasSize(1));
         return found.getFirst();
+    }
+
+    private static List<DataType> types(LogicalPlan plan) {
+        return plan.output().stream().map(Attribute::dataType).toList();
+    }
+
+    private static List<String> names(LogicalPlan plan) {
+        return plan.output().stream().map(Attribute::name).toList();
     }
 
     private static NestedExpand onlyExpand(LogicalPlan plan) {

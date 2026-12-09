@@ -25,9 +25,7 @@ The dropdowns after it show each type's full schema, including nullability and m
 
 ## Encoding notes [esql-arrow-encoding-notes]
 
-These notes explain how the encoding represents multivalued columns and specific types.
-
-### Multivalued columns
+## Multivalued columns
 
 {{es}} accepts single and multiple values for most field types, and the index mapping doesn't say which one a field holds.
 The Arrow schema therefore depends on the data in the {{esql}} response.
@@ -40,7 +38,7 @@ column schema of the stream to determine if a column is single valued or multiva
 
 Some types are never multivalued, as indicated in the **May be multivalued** column of the mapping table.
 
-### Type-specific notes
+## Type-specific notes
 
 These notes describe how specific {{esql}} types are encoded.
 

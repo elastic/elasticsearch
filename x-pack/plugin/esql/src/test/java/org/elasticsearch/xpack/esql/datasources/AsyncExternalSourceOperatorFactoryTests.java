@@ -60,6 +60,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeAwareFormatReader;
@@ -70,6 +71,8 @@ import org.elasticsearch.xpack.esql.datasources.spi.SegmentableFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryResult;
 import org.elasticsearch.xpack.esql.datasources.spi.SplittableDecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
@@ -6451,8 +6454,102 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
     }
 
     /**
-     * Two doublings from page progress (K=2, four drivers) raise the cap from 1 to 4 so every
-     * parked producer starts while the first unit is still open.
+     * Two empty page intervals (the limiter never moves) start every parked producer at the second
+     * interval. Eight drivers make that a release: two doublings would stop at cap 4.
+     */
+    public void testFilteredLimitRampReleasesParkedReadersAfterEmptyWaves() throws Exception {
+        int splitCount = 16;
+        int drivers = 8;
+        int progressPages = 2;
+        List<ExternalSplit> splits = new ArrayList<>();
+        for (int i = 0; i < splitCount; i++) {
+            splits.add(new FileSplit("test", StoragePath.of("s3://bucket/f" + i + ".parquet"), 0, 100, "parquet", Map.of(), Map.of()));
+        }
+        ExternalSliceQueue sliceQueue = new ExternalSliceQueue(splits);
+        AtomicInteger readCount = new AtomicInteger();
+        CountDownLatch firstEntered = new CountDownLatch(1);
+        CountDownLatch laterStarted = new CountDownLatch(drivers - 1);
+        CountDownLatch releaseUnits = new CountDownLatch(1);
+        HeldOpenPageReader formatReader = new HeldOpenPageReader(readCount, firstEntered, laterStarted, releaseUnits, null, true);
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "filtered-limit-release"));
+        try {
+            AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(formatReader, sliceQueue, pool, FormatReader.NO_LIMIT, 10);
+            factory.setObservedLimiter(new Limiter(100));
+            factory.setFilteredLimitRampProgressPages(progressPages);
+
+            CountDownLatch done = new CountDownLatch(drivers);
+            List<SourceOperator> operators = startRampOperators(factory, drivers, firstEntered, done);
+            pollQualifyingPages(operators.get(0), progressPages + 1);
+            assertBusy(() -> assertThat(readCount.get(), equalTo(2)));
+            assertThat(factory.filteredLimitRampCap(), equalTo(2));
+            pollQualifyingPages(operators.get(0), progressPages + 1);
+            assertTrue(laterStarted.await(30, TimeUnit.SECONDS));
+            assertBusy(() -> assertThat(readCount.get(), equalTo(drivers)));
+            assertThat(factory.filteredLimitRampCap(), equalTo(Integer.MAX_VALUE));
+            finishHeldOpenOperators(operators, releaseUnits, done);
+        } finally {
+            releaseUnits.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * A needle behind a pushed filter emits no pages, so only unit EOFs can widen. Two empty EOFs start
+     * every parked producer: doubling alone would stop at four readers. Pushed or observed LIMIT.
+     */
+    public void testFilteredLimitRampReleasesParkedReadersAfterEmptyUnits() throws Exception {
+        int splitCount = 16;
+        int drivers = 8;
+        List<ExternalSplit> splits = new ArrayList<>();
+        for (int i = 0; i < splitCount; i++) {
+            splits.add(new FileSplit("test", StoragePath.of("s3://bucket/f" + i + ".parquet"), 0, 100, "parquet", Map.of(), Map.of()));
+        }
+        ExternalSliceQueue sliceQueue = new ExternalSliceQueue(splits);
+        AtomicInteger readCount = new AtomicInteger();
+        CountDownLatch firstEntered = new CountDownLatch(1);
+        CountDownLatch proceed = new CountDownLatch(1);
+        CountDownLatch laterStarted = new CountDownLatch(drivers);
+        CountDownLatch releaseUnits = new CountDownLatch(1);
+        FormatReader formatReader = new GatedFirstOpenReader(
+            new EmptyUnitsReader(readCount, firstEntered, laterStarted, releaseUnits),
+            proceed
+        );
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "filtered-limit-empty-units"));
+        try {
+            boolean pushed = randomBoolean();
+            AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(
+                formatReader,
+                sliceQueue,
+                pool,
+                pushed ? 100 : FormatReader.NO_LIMIT,
+                10,
+                pushed
+            );
+            if (pushed == false) {
+                factory.setObservedLimiter(new Limiter(100));
+            }
+
+            CountDownLatch done = new CountDownLatch(drivers);
+            List<SourceOperator> operators = startRampOperators(factory, drivers, firstEntered, done);
+            assertThat(factory.filteredLimitParkedCount(), equalTo(drivers - 1));
+            proceed.countDown();
+            assertTrue(laterStarted.await(30, TimeUnit.SECONDS));
+            assertThat(readCount.get(), equalTo(drivers + EmptyUnitsReader.EMPTY_UNITS));
+            assertThat(factory.filteredLimitRampCap(), equalTo(Integer.MAX_VALUE));
+            finishHeldOpenOperators(operators, releaseUnits, done);
+            assertThat(readCount.get(), equalTo(splitCount));
+        } finally {
+            proceed.countDown();
+            releaseUnits.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * Two empty page intervals start every parked producer while the first unit is still open.
+     * Four drivers is also what a second doubling would start; the eight-driver test checks the release.
      */
     public void testFilteredLimitRampReachesDriverCountOnPageProgress() throws Exception {
         int splitCount = 8;
@@ -6554,8 +6651,144 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
     }
 
     /**
+     * {@code Driver.closeEarlyFinishedOperators} closes after the last {@code getOutput} in the same
+     * pass, so {@code isBlocked} never settles {@code pendingPagePolled}. Close must decrement
+     * outstanding or a sibling parked on caught-up waits forever.
+     */
+    public void testCloseSettlesOutstandingEmittedPage() {
+        AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(1024 * 1024);
+        AtomicInteger outstanding = new AtomicInteger();
+        DriverContext ctx = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, TEST_BLOCK_FACTORY, null);
+        AsyncExternalSourceOperator op = new AsyncExternalSourceOperator(
+            buffer,
+            ctx,
+            ExternalSourceMetrics.NOOP,
+            "s3",
+            "csv",
+            null,
+            null,
+            outstanding::decrementAndGet,
+            outstanding::incrementAndGet,
+            null
+        );
+        Page page = new Page(TEST_BLOCK_FACTORY.newIntArrayVector(new int[] { 1 }, 1).asBlock());
+        buffer.addPage(page);
+        buffer.finish(false);
+        Page out = op.getOutput();
+        assertNotNull(out);
+        assertThat(outstanding.get(), equalTo(1));
+        out.releaseBlocks();
+        op.close();
+        assertThat(outstanding.get(), equalTo(0));
+    }
+
+    /**
+     * A 0-row page never increments outstanding, so emptying the buffer must still wake caught-up.
+     */
+    public void testZeroRowPageWakesCaughtUp() {
+        AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(1024 * 1024);
+        AtomicInteger wakes = new AtomicInteger();
+        DriverContext ctx = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, TEST_BLOCK_FACTORY, null);
+        AsyncExternalSourceOperator op = new AsyncExternalSourceOperator(
+            buffer,
+            ctx,
+            ExternalSourceMetrics.NOOP,
+            "s3",
+            "csv",
+            null,
+            null,
+            null,
+            null,
+            wakes::incrementAndGet
+        );
+        Page page = new Page(TEST_BLOCK_FACTORY.newIntArrayVector(new int[0], 0).asBlock());
+        buffer.addPage(page);
+        buffer.finish(false);
+        Page out = op.getOutput();
+        assertNotNull(out);
+        assertThat(out.getPositionCount(), equalTo(0));
+        out.releaseBlocks();
+        assertThat(wakes.get(), equalTo(1));
+        op.close();
+    }
+
+    /**
+     * Unpushed WHERE | LIMIT must not LIST page N+1 until LimitOperator has charged page N.
+     * {@code getOutput} increments outstanding; {@code isBlocked} is the handshake.
+     */
+    public void testQuiesceThenRefillWaitsUntilPagesCharged() throws Exception {
+        FileSplit first = new FileSplit("test", StoragePath.of("s3://bucket/f0.parquet"), 0, 100, "parquet", Map.of(), Map.of());
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "parquet", "s3://bucket/*.parquet"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(first), new ListingContinuation(seed, new ListingResume("tok-1", 0, 0)));
+        AtomicInteger loads = new AtomicInteger();
+        CountDownLatch refillStarted = new CountDownLatch(1);
+        FileSplit second = new FileSplit("test", StoragePath.of("s3://bucket/f1.parquet"), 0, 100, "parquet", Map.of(), Map.of());
+        queue.setRefill((cont, cancelled, listener) -> {
+            loads.incrementAndGet();
+            refillStarted.countDown();
+            listener.onResponse(new SplitDiscoveryResult(List.of(second), 1, false, 0L, null, null, List.of()));
+        });
+
+        AtomicInteger readCount = new AtomicInteger();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch proceed = new CountDownLatch(1);
+        LatchedPageReader formatReader = new LatchedPageReader(readCount, entered, proceed, 1);
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "quiesce-refill"));
+        try {
+            AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(formatReader, queue, pool, FormatReader.NO_LIMIT, 10);
+            factory.setObservedLimiter(new Limiter(100));
+
+            CountDownLatch done = new CountDownLatch(1);
+            DriverContext ctx = mockLimitBudgetDriverContext();
+            doAnswer(inv -> {
+                done.countDown();
+                return null;
+            }).when(ctx).removeAsyncAction();
+            SourceOperator op = factory.get(ctx);
+            assertTrue(entered.await(30, TimeUnit.SECONDS));
+            proceed.countDown();
+
+            AsyncExternalSourceOperator source = (AsyncExternalSourceOperator) op;
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+            while (source.hasQueuedPage() == false) {
+                if (System.nanoTime() > deadline) {
+                    throw new AssertionError("timed out waiting for the first page");
+                }
+                Thread.sleep(10);
+            }
+            Page page = op.getOutput();
+            assertNotNull(page);
+            page.releaseBlocks();
+            long parkedUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(250);
+            while (System.nanoTime() < parkedUntil) {
+                assertThat("LIST must not start before Limit charges the page", loads.get(), equalTo(0));
+                Thread.sleep(10);
+            }
+            op.isBlocked();
+            assertTrue("refill starts after the handshake", refillStarted.await(30, TimeUnit.SECONDS));
+            assertThat(loads.get(), equalTo(1));
+
+            drainRemaining(op);
+            op.close();
+            assertTrue(done.await(30, TimeUnit.SECONDS));
+        } finally {
+            proceed.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
      * After the cap is already 2, two drivers polling at once must double once (2→4), not twice
      * (2→8). Eight drivers make the extra doubling visible: four readers start, not eight.
+     * One hit is charged after the first interval, so that widening is a decrease. Two empty
+     * intervals would release every parked producer instead.
      */
     public void testFilteredLimitRampDoesNotDoubleTwiceWhenTwoDriversPoll() throws Exception {
         int splitCount = 16;
@@ -6575,13 +6808,15 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         ExecutorService pollers = Executors.newFixedThreadPool(2, EsExecutors.daemonThreadFactory("test", "filtered-limit-poll"));
         try {
             AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(formatReader, sliceQueue, pool, FormatReader.NO_LIMIT, 10);
-            factory.setObservedLimiter(new Limiter(10_000));
+            Limiter observed = new Limiter(10_000);
+            factory.setObservedLimiter(observed);
             factory.setFilteredLimitRampProgressPages(progressPages);
 
             CountDownLatch done = new CountDownLatch(drivers);
             List<SourceOperator> operators = startRampOperators(factory, drivers, firstEntered, done);
             pollQualifyingPages(operators.get(0), progressPages + 1);
             assertBusy(() -> assertThat(readCount.get(), equalTo(2)));
+            observed.tryAccumulateHits(1);
             assertBusy(() -> {
                 assertTrue("first operator must already have a page", operators.get(0).isBlocked().listener().isDone());
                 assertTrue("second operator must already have a page", operators.get(1).isBlocked().listener().isDone());
@@ -7218,6 +7453,60 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             @Override
             public void close() {}
         };
+    }
+
+    /**
+     * Every split is empty. Reads past {@link #EMPTY_UNITS} count down {@code laterStarted} and hold their
+     * producer until {@code releaseUnits}, so only the first units EOF.
+     */
+    private static class EmptyUnitsReader implements NoConfigFormatReader {
+        static final int EMPTY_UNITS = 2;
+        private final AtomicInteger readCount;
+        private final CountDownLatch firstEntered;
+        private final CountDownLatch laterStarted;
+        private final CountDownLatch releaseUnits;
+
+        EmptyUnitsReader(AtomicInteger readCount, CountDownLatch firstEntered, CountDownLatch laterStarted, CountDownLatch releaseUnits) {
+            this.readCount = readCount;
+            this.firstEntered = firstEntered;
+            this.laterStarted = laterStarted;
+            this.releaseUnits = releaseUnits;
+        }
+
+        @Override
+        public RowPositionStrategy rowPositionStrategy() {
+            return PassThroughRowPositionStrategy.INSTANCE;
+        }
+
+        @Override
+        public SourceMetadata metadata(StorageObject object) {
+            return null;
+        }
+
+        @Override
+        public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) {
+            int n = readCount.incrementAndGet();
+            if (n == 1) {
+                firstEntered.countDown();
+            } else if (n > EMPTY_UNITS) {
+                laterStarted.countDown();
+                awaitLatch(releaseUnits);
+            }
+            return emptyIterator();
+        }
+
+        @Override
+        public String formatName() {
+            return "empty-units";
+        }
+
+        @Override
+        public List<String> fileExtensions() {
+            return List.of(".parquet");
+        }
+
+        @Override
+        public void close() {}
     }
 
     private static void awaitLatch(CountDownLatch latch) {

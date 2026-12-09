@@ -32,7 +32,8 @@ for branch in "${branches[@]}"; do
 
   export JAVA_HOME="$HOME/.java/$ES_BUILD_JAVA"
   for attempt in 1 2; do
-    "checkout/${branch}/gradlew" --project-dir "$CHECKOUT_DIR" --parallel -s resolveAllDependencies -Dbwc.throttle.maxParallelUsages=1 -Dorg.gradle.warning.mode=none -DisCI --max-workers=4 "$@" && break
+    # resolveAllDependencies holds on to Configuration objects, which the configuration cache cannot store
+    "checkout/${branch}/gradlew" --project-dir "$CHECKOUT_DIR" --parallel --no-configuration-cache -s resolveAllDependencies -Dbwc.throttle.maxParallelUsages=1 -Dorg.gradle.warning.mode=none -DisCI --max-workers=4 "$@" && break
     if [ "$attempt" -eq 2 ]; then
       echo "Failed to resolve dependencies for ${branch} branch" >&2
       exit 1

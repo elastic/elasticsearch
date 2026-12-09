@@ -194,9 +194,9 @@ public class Into extends UnaryPlan
 
     /**
      * The SORT that reaches this INTO without a LIMIT after it, which the optimizer could not turn into a TopN. It walks through the
-     * commands that keep the order of the rows like {@code PruneRedundantOrderBy} does, and stops at an aggregation, which makes a SORT
-     * before it redundant. This is checked here, as the generic check for an unbounded SORT runs after optimization, says it is
-     * "not supported yet", and an index will never keep the order it is written in.
+     * commands that keep the order of the rows like {@code PruneRedundantOrderBy} does, and into the branches of a FORK or a subquery, and
+     * stops at an aggregation, which makes a SORT before it redundant. This is checked here, as the generic check for an unbounded SORT
+     * runs after optimization, says it is "not supported yet", and an index will never keep the order it is written in.
      */
     @Nullable
     private static OrderBy unboundedSort(LogicalPlan child) {
@@ -207,7 +207,9 @@ public class Into extends UnaryPlan
             if (plan instanceof OrderBy sort) {
                 return sort;
             }
-            if (plan instanceof SortAgnostic && plan instanceof Aggregate == false) {
+            // A branch of a FORK is only bounded by the limit that is pushed down from the root, and INTO adds none. A subquery branch
+            // would silently get the maximum result size as its limit, which would drop rows from the write.
+            if (plan instanceof MergePlan || (plan instanceof SortAgnostic && plan instanceof Aggregate == false)) {
                 plan.children().forEach(toCheck::push);
             }
         }

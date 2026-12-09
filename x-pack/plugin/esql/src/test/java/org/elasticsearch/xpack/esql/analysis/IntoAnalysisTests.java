@@ -108,6 +108,14 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
         analyzer().addEmployees().error("FROM employees | SORT emp_no | KEEP emp_no | INTO dst", containsString(error));
         analyzer().addEmployees().error("FROM employees | SORT emp_no | LIMIT 5 | SORT emp_no | INTO dst", containsString(error));
         analyzer().error("ROW a = 1 | SORT a | INTO dst", containsString("INTO cannot be preceded by an unbounded SORT [SORT a]"));
+        analyzer().addEmployees().error("FROM employees | FORK (SORT emp_no) (WHERE true) | INTO dst", containsString(error));
+        analyzer().addEmployees().error("FROM employees | FORK (WHERE true) (SORT emp_no | KEEP emp_no) | INTO dst", containsString(error));
+        analyzer().addEmployees().error("FROM employees, (FROM employees | SORT emp_no) | INTO dst", containsString(error));
+    }
+
+    public void testSortInsideABoundedBranchIsAnEligibleSource() {
+        intoOfEmployees("FROM employees | FORK (SORT emp_no | LIMIT 5) (WHERE true) | INTO dst");
+        intoOfEmployees("FROM employees, (FROM employees | SORT emp_no | LIMIT 5) | INTO dst");
     }
 
     public void testSortThatAnAggregationMakesRedundantIsAnEligibleSource() {

@@ -366,7 +366,7 @@ public final class AzureStorageProvider implements StorageProvider {
 
     private BlobServiceClientBuilder configureBlobServiceClientBuilder(AzureConfiguration config, String accountFromPath) {
         if (config == null) {
-            // No settings reached this provider (default provider, or a data source stored empty): nothing to build a client from.
+            // No settings: default provider, or a data source stored empty.
             throw new IllegalArgumentException(AzureConfiguration.UNRESOLVED_AUTH_MESSAGE);
         }
         BlobServiceClientBuilder builder = new BlobServiceClientBuilder().httpClient(buildSizedHttpClient());

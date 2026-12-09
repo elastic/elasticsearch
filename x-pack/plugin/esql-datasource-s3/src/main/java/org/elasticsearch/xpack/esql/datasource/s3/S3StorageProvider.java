@@ -210,7 +210,7 @@ public class S3StorageProvider implements StorageProvider {
         boolean success = false;
         try {
             if (config == null) {
-                // No settings reached this provider (default provider, or a data source stored empty): nothing to build a client from.
+                // No settings: default provider, or a data source stored empty.
                 throw new IllegalArgumentException(S3Configuration.UNRESOLVED_AUTH_MESSAGE);
             }
             // Select the credential mechanism from the resolved auth mode. Field inference happens only inside

@@ -24,7 +24,7 @@ export interface OutcomeInput {
   // otherwise be real failures.
   exemptedFailures: number;
   // Suite-timeout and temp-dir-exhausted marker cases recorded in this job's XML. Either makes Gradle exit
-  // non-zero on its own, so the job is not `exempted` even when a listed test also failed.
+  // non-zero on its own, so a job with a non-zero rc is not `exempted` even when a listed test also failed.
   suiteTimeoutMarkers?: number;
   tempDirExhaustedMarkers?: number;
   // Total <testcase> elements recorded in this job's XML.
@@ -72,8 +72,8 @@ export interface DerivedOutcome {
  * what matters for the false-positive metric. A failure of a test on the
  * non-blocking list proves nothing, so it only replaces the outcomes it causes
  * itself: the plain `infra_fail` of Gradle's non-zero exit and `clean_pass`.
- * A timeout, an OOM, or a suite-timeout or temp-dir-exhausted marker keeps its
- * outcome, and `exempted` never has `timedOut`.
+ * A timeout, an OOM, or a suite-timeout or temp-dir-exhausted marker behind a
+ * non-zero exit keeps its outcome, and `exempted` never has `timedOut`.
  */
 export function deriveOutcome({
   rc,
@@ -111,10 +111,10 @@ export function deriveOutcome({
     // signal lets us subtype it as `oom` instead of a generic infra_fail.
     return { outcome: "infra_fail", timedOut: false, infraSubtype: "oom" };
   }
-  if (exemptedFailures > 0 && suiteTimeoutMarkers === 0 && tempDirExhaustedMarkers === 0) {
+  if (exemptedFailures > 0 && (rc === 0 || (suiteTimeoutMarkers === 0 && tempDirExhaustedMarkers === 0))) {
     // Gradle exits 1 when a test fails, so the listed failures explain a non-zero rc here; with rc 0 they
-    // still have to be reported, so this is not a clean pass either. A marker explains the rc on its own,
-    // so with one the job stays `infra_fail`.
+    // still have to be reported, so this is not a clean pass either. A marker explains a non-zero rc on
+    // its own, so with one the job stays `infra_fail`.
     return { outcome: "exempted", timedOut: false };
   }
   if (rc !== 0) {

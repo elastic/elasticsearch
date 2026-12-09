@@ -168,6 +168,11 @@ describe("deriveOutcome: exempted failures", () => {
     { name: "rc 0 is exempted, not clean_pass", input: { rc: 0 }, expected: { outcome: "exempted", timedOut: false } },
     { name: "suite-timeout markers stay an infra_fail", input: { suiteTimeoutMarkers: 1 }, expected: { outcome: "infra_fail", timedOut: false } },
     { name: "temp-dir-exhausted markers stay an infra_fail", input: { tempDirExhaustedMarkers: 1 }, expected: { outcome: "infra_fail", timedOut: false } },
+    {
+      name: "markers on rc 0 explain nothing, so the job is still exempted",
+      input: { rc: 0, suiteTimeoutMarkers: 1, tempDirExhaustedMarkers: 1 },
+      expected: { outcome: "exempted", timedOut: false },
+    },
     { name: "rc 124 stays a timeout", input: { rc: 124, durationSec: 3400 }, expected: { outcome: "timeout", timedOut: true } },
     { name: "rc 137 at the threshold stays a timeout", input: { rc: 137, durationSec: THRESHOLD }, expected: { outcome: "timeout", timedOut: true } },
     {

@@ -1737,25 +1737,12 @@ public class ExchangeServiceTests extends ESTestCase {
     }
 
     /**
-     * A sender from before the open kind never sends it, so its opens are admitted after the cutoff and the drain does not wait
-     * for them.
+     * A node from before the open kind neither sends nor reads it, so an open over a connection that negotiated the transport version
+     * before the kind is admitted after the cutoff, and the drain does not wait for it. Either side may be the older one; the older
+     * side runs the current code at that version, which is how the wire format of an older node is checked here.
      */
-    public void testOpenFromOlderSenderIsAdmittedAfterCutoff() throws Exception {
-        assertOpenOverOlderTransportVersionIsAdmittedAfterCutoff(true);
-    }
-
-    /**
-     * A target from before the open kind never reads it: the sender leaves it out, and the open is admitted as before.
-     */
-    public void testOpenToOlderTargetIsAdmittedAfterCutoff() throws Exception {
-        assertOpenOverOlderTransportVersionIsAdmittedAfterCutoff(false);
-    }
-
-    /**
-     * Opens a shard-bound exchange over a real connection that negotiated the transport version before the open kind. The older side
-     * runs the current code at that version, which is how the wire format of an older node is checked here.
-     */
-    private void assertOpenOverOlderTransportVersionIsAdmittedAfterCutoff(boolean olderSender) throws Exception {
+    public void testOpenOverOlderTransportVersionIsAdmittedAfterCutoff() throws Exception {
+        boolean olderSender = randomBoolean();
         TransportVersion before = TransportVersionUtils.getPreviousVersion(ExchangeService.ESQL_OPEN_EXCHANGE_KIND);
         MockTransportService node0 = newTransportService(olderSender ? before : TransportVersion.current());
         ExchangeService exchange0 = new ExchangeService(Settings.EMPTY, threadPool, ESQL_TEST_EXECUTOR, blockFactory());

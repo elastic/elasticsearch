@@ -49,6 +49,7 @@ import org.elasticsearch.transport.Transports;
 
 import java.io.IOException;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -356,13 +357,17 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     public SubscribableListener<Void> closeAdmission() {
         final boolean firstCall;
         final int outstanding;
+        final List<String> outstandingIds;
         synchronized (admissionMutex) {
             firstCall = admissionClosed == false;
             admissionClosed = true;
             outstanding = admittedShardBoundExchanges.size();
+            // names what a drain that does not end waits for
+            outstandingIds = firstCall && logger.isDebugEnabled() ? List.copyOf(admittedShardBoundExchanges) : List.of();
         }
         if (firstCall) {
             logger.info("stopped admitting new exchanges, waiting for [{}] admitted exchanges to finish", outstanding);
+            logger.debug("admitted exchanges to wait for: {}", outstandingIds);
             if (outstanding == 0) {
                 // Later calls leave the completion to the finisher of the last exchange, which may still be at it.
                 completeDrain();

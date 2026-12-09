@@ -414,9 +414,11 @@ abstract class DataNodeRequestSender {
      * None of these is a node that {@link #refusals refused}, or that was {@link #unreachableNodes unreachable} for this shard. A
      * shard that gets none is failed by the caller in the same pass, with the failure it has.
      * <p>
-     * No shard gets a copy once the resolution attempts are spent: the query has resolved its shards as often as it is allowed to.
-     * The first time this is found, the sender is counted in {@link ShardResolutionMetrics#attemptsExhausted()}.
-     * None gets one once the query is cancelled either: nothing is started on another node for the cancellation to stop.
+     * No shard gets a copy once the resolution attempts are spent, except one whose last failure was a refusal, see below: the
+     * query has resolved its shards as often as it is allowed to. The first time this is found, the sender is counted in
+     * {@link ShardResolutionMetrics#attemptsExhausted()}. None gets one once the query is cancelled either: nothing is started on
+     * another node for the cancellation to stop. A refused shard of a query that needs no more results is skipped, as with the
+     * routing wait.
      * <p>
      * The pass is charged against the resolution attempts once, if it gave a copy to a shard whose last failure was not a refusal.
      * A shard whose last failure was a refusal is not charged and not held back by spent attempts: the node that refused is left
@@ -429,9 +431,13 @@ abstract class DataNodeRequestSender {
             return;
         }
         final boolean budgetLeft = remainingUnavailableShardResolutionAttempts.get() > 0;
+        final boolean finished = isQueryFinished();
         final Set<ShardId> toResolve = new HashSet<>();
         for (ShardId shardId : pendingRetries) {
-            if (budgetLeft || shardFailures.get(shardId).lastRefused) {
+            final boolean refused = shardFailures.get(shardId).lastRefused;
+            if (refused && finished) {
+                skipShard(shardId);
+            } else if (budgetLeft || refused) {
                 toResolve.add(shardId);
             } else {
                 countAttemptsExhausted();
@@ -440,10 +446,10 @@ abstract class DataNodeRequestSender {
         if (toResolve.isEmpty()) {
             return;
         }
+        final Map<ShardId, List<ShardCopy>> resolved = resolveShards(toResolve).copies();
         boolean charged = false;
-        for (var entry : resolveShards(toResolve).copies().entrySet()) {
-            final ShardId shardId = entry.getKey();
-            final List<ShardCopy> copies = entry.getValue();
+        for (ShardId shardId : toResolve) {
+            final List<ShardCopy> copies = resolved.get(shardId);
             final Set<DiscoveryNode> unreachable = unreachableNodes.getOrDefault(shardId, Set.of());
             final Map<String, Boolean> tried = triedCopies.getOrDefault(shardId, Map.of());
             List<DiscoveryNode> nodes = reachable(untriedCopies(copies, tried, refusals.keySet()).nodes(), unreachable);
@@ -451,9 +457,7 @@ abstract class DataNodeRequestSender {
                 nodes = reachable(activeCopies(copies, refusals.keySet()), unreachable);
             }
             targetShards.getShard(shardId).remainingNodes.addAll(nodes);
-            // the copies may list a shard that was not asked for, which has no failure to read
-            charged |= nodes.isEmpty() == false
-                && (toResolve.contains(shardId) == false || shardFailures.get(shardId).lastRefused == false);
+            charged |= nodes.isEmpty() == false && shardFailures.get(shardId).lastRefused == false;
         }
         if (charged) {
             remainingUnavailableShardResolutionAttempts.decrementAndGet();
@@ -872,7 +876,11 @@ abstract class DataNodeRequestSender {
         @Nullable SentCopy sentCopy,
         NodeFailure nodeFailure
     ) {
-        final Exception e = unwrapFailure(shardId, originalEx);
+        final Exception unwrapped = unwrapFailure(shardId, originalEx);
+        // A refusal says the shard is not available on a node that is shutting down: reported as such if the shard fails with it.
+        final Exception e = nodeFailure == NodeFailure.REFUSED
+            ? new NoShardAvailableActionException(shardId, "node is shutting down", unwrapped)
+            : unwrapped;
         final boolean isTaskCanceledException = ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null;
         final boolean isCircuitBreakerException = ExceptionsHelper.unwrap(e, CircuitBreakingException.class) != null;
         final boolean resolvable = switch (nodeFailure) {

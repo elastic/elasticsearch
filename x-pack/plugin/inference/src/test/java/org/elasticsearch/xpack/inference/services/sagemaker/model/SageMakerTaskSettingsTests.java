@@ -39,4 +39,32 @@ public class SageMakerTaskSettingsTests extends InferenceSettingsTestCase<SageMa
         validationException.throwIfValidationErrorsExist();
         return taskSettings;
     }
+
+    @Override
+    protected SageMakerTaskSettings mutateInstance(SageMakerTaskSettings instance) {
+        var customAttributes = instance.customAttributes();
+        var enableExplanations = instance.enableExplanations();
+        var inferenceIdForDataCapture = instance.inferenceIdForDataCapture();
+        var sessionId = instance.sessionId();
+        var targetVariant = instance.targetVariant();
+        switch (randomInt(4)) {
+            case 0 -> customAttributes = randomValueOtherThan(customAttributes, InferenceSettingsTestCase::randomOptionalString);
+            case 1 -> enableExplanations = randomValueOtherThan(enableExplanations, InferenceSettingsTestCase::randomOptionalString);
+            case 2 -> inferenceIdForDataCapture = randomValueOtherThan(
+                inferenceIdForDataCapture,
+                InferenceSettingsTestCase::randomOptionalString
+            );
+            case 3 -> sessionId = randomValueOtherThan(sessionId, InferenceSettingsTestCase::randomOptionalString);
+            case 4 -> targetVariant = randomValueOtherThan(targetVariant, InferenceSettingsTestCase::randomOptionalString);
+            default -> throw new AssertionError("Illegal randomisation branch");
+        }
+        return new SageMakerTaskSettings(
+            customAttributes,
+            enableExplanations,
+            inferenceIdForDataCapture,
+            sessionId,
+            targetVariant,
+            instance.apiTaskSettings()
+        );
+    }
 }

@@ -36,4 +36,10 @@ public class SageMakerElasticTaskSettingsTests extends InferenceSettingsTestCase
                 randomMap(1, 3, () -> Tuple.tuple(randomAlphanumericOfLength(4), randomAlphanumericOfLength(4)))
             );
     }
+
+    @Override
+    protected SageMakerElasticTaskSettings mutateInstance(SageMakerElasticTaskSettings instance) {
+        var passthroughSettings = randomValueOtherThan(instance.passthroughSettings(), () -> randomInstance().passthroughSettings());
+        return new SageMakerElasticTaskSettings(passthroughSettings);
+    }
 }

@@ -370,4 +370,41 @@ public class SageMakerServiceSettingsTests extends InferenceSettingsTestCase<Sag
         }
         return map;
     }
+
+    @Override
+    protected SageMakerServiceSettings mutateInstance(SageMakerServiceSettings instance) {
+        var endpointName = instance.endpointName();
+        var region = instance.region();
+        var api = instance.api();
+        var targetModel = instance.targetModel();
+        var targetContainerHostname = instance.targetContainerHostname();
+        var inferenceComponentName = instance.inferenceComponentName();
+        var batchSize = instance.batchSize();
+        switch (randomInt(6)) {
+            case 0 -> endpointName = randomValueOtherThan(endpointName, InferenceSettingsTestCase::randomString);
+            case 1 -> region = randomValueOtherThan(region, InferenceSettingsTestCase::randomString);
+            case 2 -> api = randomValueOtherThan(api, InferenceSettingsTestCase::randomString);
+            case 3 -> targetModel = randomValueOtherThan(targetModel, InferenceSettingsTestCase::randomOptionalString);
+            case 4 -> targetContainerHostname = randomValueOtherThan(
+                targetContainerHostname,
+                InferenceSettingsTestCase::randomOptionalString
+            );
+            case 5 -> inferenceComponentName = randomValueOtherThan(
+                inferenceComponentName,
+                InferenceSettingsTestCase::randomOptionalString
+            );
+            case 6 -> batchSize = randomValueOtherThan(batchSize, () -> randomBoolean() ? randomIntBetween(1, 1000) : null);
+            default -> throw new AssertionError("Illegal randomisation branch");
+        }
+        return new SageMakerServiceSettings(
+            endpointName,
+            region,
+            api,
+            targetModel,
+            targetContainerHostname,
+            inferenceComponentName,
+            batchSize,
+            instance.apiServiceSettings()
+        );
+    }
 }

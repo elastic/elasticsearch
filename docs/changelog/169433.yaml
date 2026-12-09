@@ -1,0 +1,5 @@
+area: Vector Search
+issues: []
+pr: 169433
+summary: Use correct default `ef_construction` for bit `element_type`
+type: bug

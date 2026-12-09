@@ -312,6 +312,10 @@ public class IndexVersions {
     public static final IndexVersion GEOMETRY_DOC_VALUES_V2 = def(9_137_0_00, Version.LUCENE_10_5_2);
     public static final IndexVersion EXPONENTIAL_HISTOGRAM_NO_DOT_EXPANSION = def(9_138_0_00, Version.LUCENE_10_5_2);
     public static final IndexVersion MIN_HASH_INDEX_PARAM_BOUNDS = def(9_139_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_IGNORES_DYNAMIC_FALSE = def(9_140_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion DENSE_VECTOR_ENCODED_VECTOR_REQUIRES_DIMS = def(9_141_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_DROPS_NULL_ELEMENTS = def(9_142_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_IP_FIELD = def(9_143_0_00, Version.LUCENE_10_5_2);
 
     public static final IndexVersion UPGRADE_TO_LUCENE_10_6_0 = def(9_300_00_0, Version.LUCENE_10_6_0);
     /*

@@ -13,6 +13,8 @@ import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.search.TaskExecutor;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
+import org.apache.lucene.util.Accountable;
+import org.apache.lucene.util.RamUsageEstimator;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -34,6 +36,7 @@ import java.util.UUID;
  *   [byte] kind: 1 if learned, 2 if seeded, see {@link Kind}
  *   [long, long] id
  *   [int] trainingSampleSize
+ *   [float] retainedEnergy
  *   if learned:
  *     [float[originalDim * nDims]] WT matrix in row-major order (little-endian)
  *   if seeded:
@@ -44,7 +47,9 @@ import java.util.UUID;
  * for instance by a merge from one of its input segments, keeps its id. Two segments with the same id therefore have the
  * same W, so a query projected through one of them can be reused for the other, and readers can share a single in-memory
  * copy. The training sample size is the number of vectors W's subspace was estimated from, 0 if none, so that a matrix
- * can be reused only by segments for which it is as good as one they would learn themselves.
+ * can be reused only by segments for which it is as good as one they would learn themselves. The retained energy is the
+ * fraction of its training sample's energy that W's subspace retains, 0 if none, against which a segment that reuses W
+ * checks how well W fits its own vectors.
  * <p>
  * A seeded matrix is a random orthonormal projection generated from a seed rather than learned from data, see
  * {@link SeededProjections}. Only its seed is stored, its id is derived from its shape and seed, and its W^T is shared by
@@ -58,7 +63,10 @@ import java.util.UUID;
  * comparison is relative to the merged vectors, so it doesn't depend on their scale or spectrum. Of several such inputs, the
  * W used by the most live vectors is checked. A W that doesn't fit, as after the distribution of the indexed data shifts,
  * is not refined, since a short refinement stays anchored to it: the merge learns a new W from its sample, as training from
- * scratch does (#160522).
+ * scratch does (#160522). The subspace refined from W can stay where W is, though, when the new data's directions are
+ * orthogonal to W's subspace, as W's subspace is then nearly invariant under the merged second-moment matrix. So W must also
+ * retain at least {@code 1 - retainedEnergyTolerance} of its recorded retained energy (see {@link #retainedEnergy}) on the
+ * merged sample, which such a shift brings down.
  * <p>
  * Otherwise a merge warm-starts from the learned input W with the most live vectors, or trains. Without dimensionality
  * reduction it always does: every rotation of the whole space retains all the energy, so the check cannot judge it.
@@ -66,8 +74,28 @@ import java.util.UUID;
  * The tolerance, 2%, is experimental: on Cohere, GIST and dbpedia, merges of vectors from one distribution retained
  * 0.989-0.997 of the refined energy, and merges across a shift between embedding models 0.867-0.930. As the comparison is
  * with a short refinement rather than the best subspace, a strong shift is caught and a mild one may not be.
+ *
+ * <h2>Sharing across a shard's segments</h2>
+ * The segments of a shard share one W per field, so that a search projects its query once (see
+ * {@code QueryTransformCache}) and flushes skip learning W. The shard's shared W is per-shard state that writers keep in
+ * {@code AshProjectionRegistry}; only a W learned from a full sample, with dimensionality reduction, is shared.
+ * <ul>
+ *     <li>A flush uses the shared W if, on a sample of its vectors, W retains at least {@code 1 - retainedEnergyTolerance}
+ *     (5%, experimental) of its recorded retained energy: 0.986-0.996 on Cohere, GIST and dbpedia, 0.51 after a shift between
+ *     embedding models. This costs well under 1% of learning W, as no second-moment matrix is built. A flush too small to
+ *     learn W from uses the seeded projection, to store only the seed.</li>
+ *     <li>A merge tries the shared W first, with the checks above.</li>
+ *     <li>A flush or merge that rejects the shared W learns its own, which replaces it if learned from a full sample. A
+ *     partial-sample W leaves it, as the segments it still fits keep using it and those it doesn't reject it too.</li>
+ *     <li>The registry starts empty with every {@code Store}, as after a restart or relocation. The first full-sample W a
+ *     flush or merge writes becomes shared: a merge reuses the W most of its inputs' vectors use, if it fits, and a flush
+ *     learns one, onto which later merges move the older segments.</li>
+ * </ul>
  */
-public final class AshProjectionMatrix {
+public final class AshProjectionMatrix implements Accountable {
+
+    private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(AshProjectionMatrix.class) + RamUsageEstimator
+        .shallowSizeOfInstance(UUID.class);
 
     /** How W was made, which decides what is stored of it and whether a merge may inherit it. */
     public enum Kind {
@@ -98,15 +126,28 @@ public final class AshProjectionMatrix {
     private final Kind kind;
     private final UUID id;
     private final int trainingSampleSize;
+    private final float retainedEnergy;
     // only meaningful if the kind is SEEDED
     private final long seed;
 
-    private AshProjectionMatrix(float[] wT, int originalDim, int nDims, Kind kind, UUID id, int trainingSampleSize, long seed) {
+    private AshProjectionMatrix(
+        float[] wT,
+        int originalDim,
+        int nDims,
+        Kind kind,
+        UUID id,
+        int trainingSampleSize,
+        float retainedEnergy,
+        long seed
+    ) {
         if (wT.length != originalDim * nDims) {
             throw new IllegalArgumentException("wT.length " + wT.length + " != originalDim * nDims " + (originalDim * nDims));
         }
         if (trainingSampleSize < 0) {
             throw new IllegalArgumentException("trainingSampleSize must not be negative, got " + trainingSampleSize);
+        }
+        if (Float.isFinite(retainedEnergy) == false || retainedEnergy < 0) {
+            throw new IllegalArgumentException("retainedEnergy must be finite and not negative, got " + retainedEnergy);
         }
         this.wT = wT;
         this.originalDim = originalDim;
@@ -114,6 +155,7 @@ public final class AshProjectionMatrix {
         this.kind = Objects.requireNonNull(kind);
         this.id = Objects.requireNonNull(id);
         this.trainingSampleSize = trainingSampleSize;
+        this.retainedEnergy = retainedEnergy;
         this.seed = seed;
     }
 
@@ -125,9 +167,10 @@ public final class AshProjectionMatrix {
      * @param nDims       number of columns (projected dimensionality)
      * @param id          the identity of W's content, see {@link AshProjectionMatrix}
      * @param trainingSampleSize the number of vectors W's subspace was estimated from, 0 if none
+     * @param retainedEnergy the fraction of the training sample's energy that W's subspace retains, 0 if none
      */
-    public static AshProjectionMatrix of(float[] wT, int originalDim, int nDims, UUID id, int trainingSampleSize) {
-        return new AshProjectionMatrix(wT, originalDim, nDims, Kind.LEARNED, id, trainingSampleSize, 0L);
+    public static AshProjectionMatrix of(float[] wT, int originalDim, int nDims, UUID id, int trainingSampleSize, float retainedEnergy) {
+        return new AshProjectionMatrix(wT, originalDim, nDims, Kind.LEARNED, id, trainingSampleSize, retainedEnergy, 0L);
     }
 
     /**
@@ -143,6 +186,7 @@ public final class AshProjectionMatrix {
             Kind.SEEDED,
             SeededProjections.id(originalDim, nDims, seed),
             0,
+            0f,
             seed
         );
     }
@@ -172,6 +216,12 @@ public final class AshProjectionMatrix {
         }
     }
 
+    /** Counts W^T, which a seeded matrix shares with the other matrices of its shape and seed. */
+    @Override
+    public long ramBytesUsed() {
+        return BASE_RAM_BYTES_USED + RamUsageEstimator.sizeOf(wT);
+    }
+
     /** Returns the identity of W's content. */
     public UUID id() {
         return id;
@@ -180,6 +230,15 @@ public final class AshProjectionMatrix {
     /** Returns the number of vectors W's subspace was estimated from, 0 if none. */
     public int trainingSampleSize() {
         return trainingSampleSize;
+    }
+
+    /**
+     * Returns the fraction of its training sample's energy that W's subspace retains, 0 if none: the mean, over the sample's
+     * vectors, centered by cluster and normalized, of the fraction of each that W keeps. A segment checks how well a W it
+     * reuses fits its own vectors against it.
+     */
+    public float retainedEnergy() {
+        return retainedEnergy;
     }
 
     /**
@@ -219,6 +278,7 @@ public final class AshProjectionMatrix {
         out.writeLong(id.getMostSignificantBits());
         out.writeLong(id.getLeastSignificantBits());
         out.writeInt(trainingSampleSize);
+        out.writeInt(Float.floatToIntBits(retainedEnergy));
         switch (kind) {
             case LEARNED -> {
                 ByteBuffer buffer = ByteBuffer.allocate(wT.length * Float.BYTES).order(ByteOrder.LITTLE_ENDIAN);
@@ -242,7 +302,7 @@ public final class AshProjectionMatrix {
             case LEARNED -> {
                 float[] wT = new float[header.originalDim() * header.nDims()];
                 in.readFloats(wT, 0, wT.length);
-                yield of(wT, header.originalDim(), header.nDims(), header.id(), header.trainingSampleSize());
+                yield of(wT, header.originalDim(), header.nDims(), header.id(), header.trainingSampleSize(), header.retainedEnergy());
             }
             case SEEDED -> seeded(header.originalDim(), header.nDims(), readSeed(in, header), null);
         };
@@ -274,7 +334,7 @@ public final class AshProjectionMatrix {
      * What is stored of a projection matrix before its W^T or seed: enough to decide whether to read the matrix, for
      * instance to choose which input segment's matrix a merge inherits.
      */
-    public record Header(int originalDim, int nDims, Kind kind, UUID id, int trainingSampleSize) {
+    public record Header(int originalDim, int nDims, Kind kind, UUID id, int trainingSampleSize, float retainedEnergy) {
         /** Returns whether the matrix projects vectors of {@code expectedOriginalDim} dimensions to {@code expectedNDims}. */
         public boolean hasShape(int expectedOriginalDim, int expectedNDims) {
             return originalDim == expectedOriginalDim && nDims == expectedNDims;
@@ -298,7 +358,14 @@ public final class AshProjectionMatrix {
         }
         UUID id = new UUID(in.readLong(), in.readLong());
         int trainingSampleSize = in.readInt();
-        return new Header(originalDim, nDims, kind, id, trainingSampleSize);
+        if (trainingSampleSize < 0) {
+            throw new CorruptIndexException("ASH projection matrix training sample size [" + trainingSampleSize + "] is negative", in);
+        }
+        float retainedEnergy = Float.intBitsToFloat(in.readInt());
+        if (Float.isFinite(retainedEnergy) == false || retainedEnergy < 0) {
+            throw new CorruptIndexException("ASH projection matrix retained energy [" + retainedEnergy + "] is invalid", in);
+        }
+        return new Header(originalDim, nDims, kind, id, trainingSampleSize, retainedEnergy);
     }
 
     private static long readSeed(IndexInput in, Header header) throws IOException {
@@ -316,7 +383,7 @@ public final class AshProjectionMatrix {
      * @return total bytes when serialized
      */
     public long byteSize() {
-        long header = Integer.BYTES * 2L + Byte.BYTES + Long.BYTES * 2L + Integer.BYTES;
+        long header = Integer.BYTES * 2L + Byte.BYTES + Long.BYTES * 2L + Integer.BYTES + Float.BYTES;
         return header + switch (kind) {
             case LEARNED -> (long) originalDim * nDims * Float.BYTES;
             case SEEDED -> Long.BYTES;

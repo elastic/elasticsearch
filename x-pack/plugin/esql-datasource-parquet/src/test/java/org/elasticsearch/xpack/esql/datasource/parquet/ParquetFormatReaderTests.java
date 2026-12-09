@@ -2153,6 +2153,94 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertSame("withBlockFactory copy must hit the root's parsed-footer cache", rootSeeded, perRead.parsedFooterForTests(key));
     }
 
+    /**
+     * Every split range reports the file's own column types, keyed and typed exactly as schema inference flattens
+     * the same footer, on the sync, async and cached paths. Split discovery relies on that parity to read a
+     * first_file_wins sibling's stats without a captured inference snapshot.
+     */
+    public void testSplitRangesReportFileColumnTypesMatchingInference() throws Exception {
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        reader.clearFooterCachesForTests();
+        StorageObject single = vpcGlob(createVpcFlowShapedParquet(), 1).get(0);
+        assertSplitRangesCarryInferredTypes(reader, single, true);
+        StorageObject multi = createStorageObject(createWideMultiRowGroupFile(500));
+        assertTrue("fixture must span several row groups", reader.discoverSplitRanges(multi).size() > 1);
+        assertSplitRangesCarryInferredTypes(reader, multi, false);
+    }
+
+    /**
+     * Split discovery refuses a footer that {@link ParquetFormatReader#metadata} would refuse, before its types and
+     * statistics are trusted: a covering aggregate answered from them would otherwise never open the bad page. The
+     * footer is seeded into the parsed-footer cache, as the sync loader stores it without validating, and read back
+     * through the sync discovery and the cached peek.
+     */
+    public void testSplitRangesRefuseCachedFooterFailingIntegrity() throws Exception {
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        reader.clearFooterCachesForTests();
+        StorageObject file = vpcGlob(createVpcFlowShapedParquet(), 1).get(0);
+        boolean requiredWithNulls = randomBoolean();
+        CompressionCodecName codec = requiredWithNulls
+            ? CompressionCodecName.UNCOMPRESSED
+            : randomFrom(CompressionCodecName.BROTLI, CompressionCodecName.LZO);
+        PrimitiveType type = requiredWithNulls
+            ? Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("id")
+            : Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named("id");
+        MessageType schema = new MessageType("test_schema", type);
+        org.apache.parquet.column.statistics.LongStatistics stats = new org.apache.parquet.column.statistics.LongStatistics();
+        stats.setMinMax(1L, 100L);
+        stats.setNumNulls(requiredWithNulls ? 5 : 0);
+        BlockMetaData block = new BlockMetaData();
+        block.setRowCount(100);
+        block.addColumn(
+            org.apache.parquet.hadoop.metadata.ColumnChunkMetaData.get(
+                org.apache.parquet.hadoop.metadata.ColumnPath.get("id"),
+                type,
+                codec,
+                null,
+                java.util.EnumSet.of(Encoding.PLAIN),
+                stats,
+                0L,
+                0L,
+                100L,
+                0L,
+                0L
+            )
+        );
+        FooterByteCache.Key key = FooterByteCache.Key.keyFor(file);
+        assertNotNull(key);
+        reader.seedParsedFooterForTests(key, new ParquetMetadata(new FileMetaData(schema, Map.of(), "test"), List.of(block)));
+
+        String expected = requiredWithNulls ? "is declared required" : codec.name();
+        IllegalArgumentException sync = expectThrows(IllegalArgumentException.class, () -> reader.discoverSplitRanges(file));
+        assertThat(sync.getMessage(), containsString(expected));
+        assertEquals(RestStatus.BAD_REQUEST, ExceptionsHelper.status(ExternalFailures.classify(sync)));
+        IllegalArgumentException cached = expectThrows(IllegalArgumentException.class, () -> reader.cachedSplitRanges(file));
+        assertThat(cached.getMessage(), containsString(expected));
+    }
+
+    private static void assertSplitRangesCarryInferredTypes(ParquetFormatReader reader, StorageObject file, boolean cacheable)
+        throws Exception {
+        Map<String, DataType> inferred = new HashMap<>();
+        for (Attribute attribute : reader.metadata(file).schema()) {
+            inferred.put(attribute.name(), attribute.dataType());
+        }
+        assertFalse(inferred.isEmpty());
+        List<List<RangeAwareFormatReader.SplitRange>> paths = new ArrayList<>();
+        paths.add(reader.discoverSplitRanges(file));
+        PlainActionFuture<List<RangeAwareFormatReader.SplitRange>> async = new PlainActionFuture<>();
+        reader.discoverSplitRangesAsync(file, Runnable::run, async);
+        paths.add(async.actionGet(30, TimeUnit.SECONDS));
+        if (cacheable) {
+            paths.add(reader.cachedSplitRanges(file));
+        }
+        for (List<RangeAwareFormatReader.SplitRange> ranges : paths) {
+            assertFalse(ranges.isEmpty());
+            for (RangeAwareFormatReader.SplitRange range : ranges) {
+                assertEquals(inferred, range.fileColumnTypes());
+            }
+        }
+    }
+
     /** {@link ParquetFormatReader#cachedSplitRanges} is a hash-get after a parse, never a GET. */
     public void testCachedSplitRangesHitsParsedFooterWithoutGet() throws Exception {
         byte[] parquetData = createVpcFlowShapedParquet();
@@ -2164,8 +2252,21 @@ public class ParquetFormatReaderTests extends ESTestCase {
         List<RangeAwareFormatReader.SplitRange> cached = reader.cachedSplitRanges(file);
         assertNotNull(cached);
         assertEquals(loaded, cached);
+        assertFalse(loaded.isEmpty());
+        assertNotNull(loaded.get(0).splitStats());
+        assertSame(loaded.get(0).splitStats(), cached.get(0).splitStats());
+        assertSame(cached.get(0).splitStats(), reader.cachedSplitRanges(file).get(0).splitStats());
+        // A copy with a tighter schema cap reuses the cached ranges and recomputes column types.
+        ParquetFormatReader narrow = reader.withSchemaMaxFields(1);
+        List<RangeAwareFormatReader.SplitRange> narrowed = narrow.cachedSplitRanges(file);
+        assertNotNull(narrowed);
+        assertSame(loaded.get(0).splitStats(), narrowed.get(0).splitStats());
+        assertNull(narrowed.get(0).fileColumnTypes());
         reader.clearFooterCachesForTests();
         assertNull(reader.cachedSplitRanges(file));
+        // Footer is gone, so this reloads it. The range cache must have been cleared too, or the old stats return.
+        List<RangeAwareFormatReader.SplitRange> reloaded = reader.discoverSplitRanges(file);
+        assertNotSame(loaded.get(0).splitStats(), reloaded.get(0).splitStats());
     }
 
     /**

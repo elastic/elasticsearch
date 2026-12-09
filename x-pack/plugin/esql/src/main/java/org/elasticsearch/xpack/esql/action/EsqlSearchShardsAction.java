@@ -17,6 +17,7 @@ import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.transport.Transports;
 
 /**
  * A fork of the search shards API for ES|QL. This fork allows us to gradually introduce features and optimizations to this
@@ -46,7 +47,7 @@ public class EsqlSearchShardsAction extends HandledTransportAction<SearchShardsR
 
     @Override
     protected void doExecute(Task task, SearchShardsRequest request, ActionListener<SearchShardsResponse> listener) {
-        assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.SEARCH_COORDINATION);
+        assert Transports.assertNotTransportThread("esql search_shards");
         searchShardsAction.searchShards(task, request, listener);
     }
 }

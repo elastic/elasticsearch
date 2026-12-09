@@ -469,14 +469,10 @@ public class CsvFormatReader implements SegmentableFormatReader {
     static final String CONFIG_PAD_SHORT_ROWS = "pad_short_rows";
 
     /**
-     * The most columns a header split produces when it is locating an already-settled schema's columns rather than
-     * resolving one. {@code schema_max_fields} bounds the dataset's schema, and a split that only supplies names to bind
-     * against is not resolving that schema, so holding it to the same number would make the file's own width decide
-     * whether a narrow schema can be read at all. What is left to bound here is the split: a header of millions of
-     * columns would allocate a name for every one of them before the binding discarded all but a handful. This is the
-     * ceiling {@code schema_max_fields} itself accepts. A header wider than it is refused even when the schema names
-     * fewer columns, or names a column past it: a deliberate limit on how far a binding looks, not one that follows
-     * from the schema's width.
+     * The most columns a header split produces when it only locates a settled schema's columns rather than resolving one.
+     * Such a split is not resolving the schema, so {@code schema_max_fields} does not bound it: the file's own width must
+     * not decide whether a narrower schema can be read. This is the ceiling {@code schema_max_fields} accepts; a header
+     * wider than it is refused even when the schema names fewer columns.
      */
     static final int MAX_HEADER_SPLIT_COLUMNS = ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS;
 
@@ -3240,10 +3236,9 @@ public class CsvFormatReader implements SegmentableFormatReader {
         if (headerLine == null) {
             return List.of();
         }
-        // These names locate an already-settled schema's columns, so MAX_HEADER_SPLIT_COLUMNS bounds the split and not
-        // schema_max_fields: the file's own width does not decide whether a narrower schema can be read. The breaker
-        // bounds the names as they are split, so a header of millions of columns trips part-way rather than after it is
-        // allocated, and the count ignores empty names, so a header of bare delimiters is bounded by the breaker alone.
+        // The breaker bounds the names as they are split, so a header of millions of columns trips part-way rather than
+        // after it is allocated, and the count ignores empty names, so a header of bare delimiters is bounded by the
+        // breaker alone.
         try (HeaderBudget budget = newHeaderBudget()) {
             return List.of(headerColumnNames(headerLine, splitFieldsForOptions(headerLine, options, MAX_HEADER_SPLIT_COLUMNS, budget)));
         }
@@ -3258,7 +3253,6 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * @param fields the already-split header fields, parallel to the returned names
      */
     private String[] headerColumnNames(String headerLine, String[] fields) {
-        // Locating names rather than resolving a schema, so this split is bounded like its caller's.
         List<Attribute> typed = parseSchema(headerLine, MAX_HEADER_SPLIT_COLUMNS); // non-null iff the header has types
         String[] names = new String[fields.length];
         for (int i = 0; i < fields.length; i++) {
@@ -3273,9 +3267,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
 
     /**
      * The schema a typed header line ({@code emp_no:integer}) declares, or {@code null} when the header carries no type
-     * annotations. {@code maxFields} is the width this caller is bounded by: {@code schema_max_fields} where the result
-     * becomes the dataset's schema, {@link #MAX_HEADER_SPLIT_COLUMNS} where it only supplies column names to bind
-     * against.
+     * annotations. {@code maxFields} bounds the split.
      */
     private List<Attribute> parseSchema(String schemaLine, int maxFields) {
         try (HeaderBudget budget = newHeaderBudget()) {
@@ -3586,11 +3578,10 @@ public class CsvFormatReader implements SegmentableFormatReader {
     }
 
     /**
-     * The width a split in this reader is held to for {@code metadata()} and {@code schema()}. Without a settled
-     * schema the file's columns become the dataset's schema, so {@code schema_max_fields} bounds them. With one, the
-     * split only locates that schema's columns, so {@link #MAX_HEADER_SPLIT_COLUMNS} bounds it, whether the pin was
-     * declared or inferred from an anchor file. A read resolves its schema only when the read context carries none, and
-     * then uses {@code schema_max_fields} directly.
+     * The width a split in this reader is held to for {@code metadata()} and {@code schema()}: {@code schema_max_fields}
+     * without a settled schema, {@link #MAX_HEADER_SPLIT_COLUMNS} with one, whether declared or inferred from an anchor
+     * file. A read resolves its schema only when the read context carries none, and then uses
+     * {@code schema_max_fields} directly.
      */
     private int widthBound() {
         return schemaSettled() ? MAX_HEADER_SPLIT_COLUMNS : schemaMaxFields;
@@ -3698,9 +3689,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * The refusal for a width over {@code maxFields}. Below the ceiling only a read resolving its own schema can reach
      * it, and raising the cap is the remedy, so the message names the setting. At the ceiling raising it is rejected
      * too. Sampled rows resolving an unpinned schema ({@code inferringFromSamples}) hit a limit of inference, so that
-     * refusal states what inference found and offers no remedy. Otherwise the same number bounds a header split and a
-     * split locating a settled schema's columns ({@link #MAX_HEADER_SPLIT_COLUMNS}), which no setting raises, so the
-     * message states the file's width.
+     * refusal states what inference found and offers no remedy. Otherwise it is the ceiling
+     * {@link #MAX_HEADER_SPLIT_COLUMNS}, which no setting raises, so the message states the file's width.
      */
     static String columnCapMessage(int maxFields, boolean inferringFromSamples) {
         if (maxFields >= ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS) {

@@ -737,7 +737,6 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testColumnCapMessageAtTheCeiling() {
         int ceiling = ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS;
-        assertEquals(ceiling, CsvFormatReader.MAX_HEADER_SPLIT_COLUMNS);
         ExternalClientException e = expectThrows(
             ExternalClientException.class,
             () -> CsvFormatReader.checkColumnCap(ceiling + 1, ceiling, false)

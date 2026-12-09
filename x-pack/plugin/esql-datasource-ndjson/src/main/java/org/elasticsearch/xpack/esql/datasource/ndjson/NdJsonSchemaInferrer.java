@@ -320,7 +320,7 @@ public class NdJsonSchemaInferrer {
      * schema hits a limit of inference, so that refusal states what inference found and offers no remedy. A sample
      * locating a settled schema's fields ({@code settled}) is bounded by
      * {@code NdJsonFormatReader.MAX_SETTLED_SCHEMA_FIELDS}, which no setting raises, so that refusal states the file's
-     * width. Kept in step with {@code CsvFormatReader.columnCapMessage}.
+     * width.
      */
     static String fieldCapMessage(int maxFields, boolean settled) {
         if (maxFields >= ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS) {

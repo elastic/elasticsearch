@@ -22,6 +22,7 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.EscfBatchBuilder;
 import org.elasticsearch.escf.EscfRowBuffer;
 import org.elasticsearch.rest.RestStatus;
@@ -67,13 +68,18 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.pageId;
 
 /**
- * A {@link StoredStreamWriter} that keeps the stream in the system index defined by {@link EsqlStreamResultsIndexDescriptor}:
+ * Stores the pages and the status of one stream so that they can be read later.
+ * <p>
+ * Call {@link #createStarted} once, then {@link #appendPage} for each page to store, then exactly one of
+ * {@link #markComplete}, {@link #markFailed} or {@link #markCanceled}. Once a final status is set, later calls do not change it.
+ * <p>
+ * The stream is kept in the system index defined by {@link EsqlStreamResultsIndexDescriptor}:
  * one metadata document and one document per page. Everything goes through one {@link EscfBulkWriter} with one bulk in flight,
  * so the rows are indexed in the order they are added. Each metadata row starts a new batch, so that a bulk never holds the same
- * document twice. A failed bulk or item fails the writer: it drops the rows it has not sent and passes the failure to the callback
- * once. Use {@link #onCapacity} to wait until more pages may be appended.
+ * document twice. A failed bulk or item fails the writer: it drops the rows it has not sent and passes the failure to the
+ * {@code onFailure} callback once. Use {@link #onCapacity} to wait until more pages may be appended.
  */
-public class SystemIndexStreamWriter implements StoredStreamWriter {
+public class SystemIndexStreamWriter {
 
     private final TransportVersion version;
     private final EscfBulkWriter writer;
@@ -113,10 +119,14 @@ public class SystemIndexStreamWriter implements StoredStreamWriter {
         return new EscfBulkWriter.Policy(1, defaultPolicy.targetBulkBytes(), defaultPolicy.maxNodeBytes());
     }
 
-    @Override
+    /**
+     * Registers the new stream under its id, which is the id the task of the query holds.
+     *
+     * @return the encoded id, which is the key of the stream
+     */
     public String createStarted(
         StreamId streamId,
-        Instant expiration,
+        @Nullable Instant expiration,
         ZoneId zoneId,
         List<ColumnInfo> columns,
         Map<String, String> headers,
@@ -130,7 +140,14 @@ public class SystemIndexStreamWriter implements StoredStreamWriter {
         return encodedStreamId;
     }
 
-    @Override
+    /**
+     * Stores a page of the stream. This does not take over the ownership of the page: the page is serialized into the writer's
+     * internal representation right away, or copied if needed. The caller still owns the page and may release it as soon as this
+     * method returns.
+     *
+     * @param seq    the position of the page in the stream
+     * @param offset the number of rows in the stream before this page
+     */
     public void appendPage(int seq, long offset, Page page) {
         synchronized (this) {
             if (started == null || terminated) {
@@ -140,17 +157,17 @@ public class SystemIndexStreamWriter implements StoredStreamWriter {
         }
     }
 
-    @Override
+    /** Ends the stream after all its pages were produced. */
     public void markComplete(boolean partial, long tookMillis, long pages, long rows) {
         terminate(() -> started.complete(partial, tookMillis, pages, rows));
     }
 
-    @Override
+    /** Ends the stream because the query failed. */
     public void markFailed(boolean partial, long tookMillis, Exception e) {
         terminate(() -> started.failed(partial, tookMillis, e));
     }
 
-    @Override
+    /** Ends the stream because the query was canceled. */
     public void markCanceled() {
         terminate(() -> started.canceled());
     }

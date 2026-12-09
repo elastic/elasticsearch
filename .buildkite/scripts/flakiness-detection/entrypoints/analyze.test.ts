@@ -204,6 +204,7 @@ describe("summarizeJobReport", () => {
     failures,
     failureKinds: [],
     exampleFailures: [],
+    iterationDependent: false,
     ...(exemptReason === undefined ? {} : { exemptReason }),
   });
   const report = (perTest: TestSummary[], batches: BatchSummary[] = []): FlakinessReport => ({

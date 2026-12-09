@@ -1,4 +1,4 @@
-import type { FailureKind, FlakinessReport } from "./junit-reports-analyzer.ts";
+import type { FailureKind, FlakinessReport, TestSummary } from "./junit-reports-analyzer.ts";
 
 // Buildkite rejects annotation bodies larger than ~1 MiB.
 const MAX_FAILING_ROWS = 100;
@@ -31,6 +31,19 @@ function summarizeKinds(kinds: FailureKind[]): string {
 // Free text in a table cell: a `|` would start a new column and a line break would end the row.
 function tableCell(text: string): string {
   return text.replace(/[\r\n]+/g, " ").replace(/\|/g, "\\|");
+}
+
+// Names the rows of a table that look broken by state an earlier iteration left behind, or nothing.
+function iterationDependentNote(rows: TestSummary[]): string[] {
+  const flagged = rows.filter((t) => t.iterationDependent === true);
+  if (flagged.length === 0) return [];
+  return [
+    "",
+    "> These tests passed their first iteration and failed every repeat after it:",
+    ...flagged.map((t) => `> - \`${t.className}.${t.method}\``),
+    ">",
+    "> That usually means a test leaves something behind, such as an index or a static field, and is broken rather than flaky. Running it with `-Dtests.iters=2` should reproduce the failure.",
+  ];
 }
 
 export function renderMarkdown(report: FlakinessReport, buildFailed = false, inputProblems: string[] = []): string {
@@ -99,6 +112,7 @@ export function renderMarkdown(report: FlakinessReport, buildFailed = false, inp
         `_Showing ${realRows.length} of ${real.length} failing tests; full data in the flakiness-outcomes.json artifact and job logs._`
       );
     }
+    lines.push(...iterationDependentNote(realRows));
   } else {
     lines.push("_No real failures recorded._");
   }
@@ -115,6 +129,7 @@ export function renderMarkdown(report: FlakinessReport, buildFailed = false, inp
       lines.push("");
       lines.push(`_Showing ${exemptedRows.length} of ${exempted.length} failing tests on the non-blocking list; see job logs._`);
     }
+    lines.push(...iterationDependentNote(exemptedRows));
   }
 
   // Real failures first, so the message cap drops exempted examples before real ones.

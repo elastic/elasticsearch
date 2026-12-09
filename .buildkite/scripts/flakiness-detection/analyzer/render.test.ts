@@ -11,6 +11,7 @@ describe("renderMarkdown / severity", () => {
       failures: 1,
       failureKinds: ["assertion"],
       exampleFailures: [{ name: "y", message: "boom" }],
+      iterationDependent: false,
     });
     const totals = { iterations: 1, realFailures: 1, exemptedFailures: 0, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0, successfulCases: 0 };
 
@@ -39,6 +40,7 @@ describe("renderMarkdown / severity", () => {
         failures: 1,
         failureKinds: ["assertion"],
         exampleFailures: [{ name: "y {seed=[A:B]}", message: "boom" }],
+        iterationDependent: false,
       }],
       totals: { iterations: 1, realFailures: 1, exemptedFailures: 0, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0, successfulCases: 0 },
     });
@@ -59,6 +61,7 @@ describe("renderMarkdown / severity", () => {
         failures: 6,
         failureKinds: ["error", "error", "error", "assertion", "assertion", "other"],
         exampleFailures: [{ name: "y", message: "boom" }],
+        iterationDependent: false,
       }],
       totals: { iterations: 6, realFailures: 6, exemptedFailures: 0, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0, successfulCases: 0 },
     });
@@ -75,6 +78,7 @@ describe("renderMarkdown / severity", () => {
       failures: (i % 7) + 1,
       failureKinds: ["error"],
       exampleFailures: [{ name: `testFail${i}`, message: "E".repeat(5000) }],
+      iterationDependent: false,
     }));
     const md = renderMarkdown({
       batches: [],
@@ -176,6 +180,7 @@ describe("renderMarkdown / severity with non-blocking failures", () => {
     failures,
     failureKinds: Array(failures).fill("assertion"),
     exampleFailures: failures > 0 ? [{ name: `${method} {seed=[A:B]}`, message: `${method} boom` }] : [],
+    iterationDependent: false,
     ...(exemptReason === undefined ? {} : { exemptReason }),
   });
   const report = (perTest: TestSummary[], realFailures: number, exemptedFailures: number, suiteTimeoutMarkers = 0) => ({
@@ -256,5 +261,64 @@ describe("renderMarkdown / severity with non-blocking failures", () => {
   test("a reason with a pipe or a line break stays in its own cell of a single row", () => {
     const md = renderMarkdown(report([row("exempt", 1, "Leaks state | see the issue\nand the\r\nfollow-up.")], 0, 1));
     expect(md).toContain("| X | exempt | 1 | 1 | Leaks state \\| see the issue and the follow-up. |\n");
+  });
+});
+
+describe("renderMarkdown with iteration-dependent rows", () => {
+  const NOTE = (...names: string[]) => [
+    "> These tests passed their first iteration and failed every repeat after it:",
+    ...names.map((n) => `> - \`${n}\``),
+    ">",
+    "> That usually means a test leaves something behind, such as an index or a static field, and is broken rather than flaky. Running it with `-Dtests.iters=2` should reproduce the failure.",
+  ];
+  const row = (method: string, failures: number, iterationDependent: boolean, exemptReason?: string): TestSummary => ({
+    className: "X",
+    method,
+    passes: 1,
+    failures,
+    failureKinds: Array(failures).fill("assertion"),
+    exampleFailures: [],
+    iterationDependent,
+    ...(exemptReason === undefined ? {} : { exemptReason }),
+  });
+  const render = (perTest: TestSummary[]) =>
+    renderMarkdown({
+      batches: [],
+      tempDirExhaustedClasses: [],
+      perTest,
+      totals: { iterations: 0, realFailures: 1, exemptedFailures: 1, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0, successfulCases: 0 },
+    });
+  const after = (md: string, line: string, count: number) => {
+    const lines = md.split("\n");
+    expect(lines).toContain(line);
+    return lines.slice(lines.indexOf(line) + 1, lines.indexOf(line) + 1 + count);
+  };
+
+  test("a note after the Failures by test table names its flagged rows in table order", () => {
+    const md = render([row("small", 2, true), row("flaky", 3, false), row("big", 4, true)]);
+    expect(after(md, "| X | small | 1 | 2 | assertion x2 |", 8)).toEqual(["", ...NOTE("X.big", "X.small"), "", "### Example failure messages"]);
+  });
+
+  test("a note after the Non-blocking failures table names its flagged rows only", () => {
+    const md = render([row("real", 1, false), row("listedA", 2, true, "Leaks."), row("listedB", 3, false, "Leaks.")]);
+    expect(after(md, "| X | real | 1 | 1 | assertion |", 2)).toEqual(["", "### Non-blocking failures"]);
+    expect(after(md, "| X | listedA | 1 | 2 | Leaks. |", 7)).toEqual(["", ...NOTE("X.listedA"), "", "### Example failure messages"]);
+  });
+
+  test("a truncated table gets the note after its _Showing_ line, naming only the rows shown", () => {
+    const perTest = [row("hidden", 1, true), ...Array.from({ length: 100 }, (_, i) => row(`shown${i}`, 2, i === 7))];
+    const md = render(perTest);
+    expect(after(md, "_Showing 100 of 101 failing tests; full data in the flakiness-outcomes.json artifact and job logs._", 5)).toEqual([
+      "",
+      ...NOTE("X.shown7"),
+    ]);
+    expect(md).not.toContain("`X.hidden`");
+  });
+
+  test("no note when no row of a table is flagged, so the rendering is the same as without the flag", () => {
+    const rows = [row("real", 2, false), row("listed", 2, false, "Leaks.")];
+    const md = render(rows);
+    expect(md).not.toContain("passed their first iteration");
+    expect(md).toBe(render(rows.map(({ iterationDependent: _, ...rest }) => rest as TestSummary)));
   });
 });

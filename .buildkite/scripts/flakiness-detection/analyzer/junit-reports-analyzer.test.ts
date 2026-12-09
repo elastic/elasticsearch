@@ -456,6 +456,154 @@ ${cases}
       expect(report.perTest.find((t) => t.method === "testListed")?.failures).toBe(2);
     });
   });
+
+  describe("iteration-dependent rows", () => {
+    const CLASS = "org.example.LeakTests";
+    const pass = (name: string) => `  <testcase classname="${CLASS}" name="${name}"/>`;
+    const skip = (name: string) => `  <testcase classname="${CLASS}" name="${name}"><skipped/></testcase>`;
+    const fail = (name: string, message = "boom", type = "java.lang.AssertionError") =>
+      `  <testcase classname="${CLASS}" name="${name}"><failure type="${type}" message="${message}"/></testcase>`;
+    const file = (path: string, cases: string[]) => ({
+      path: `${path}/build/test-results/test/TEST-${CLASS}.xml`,
+      body: `<?xml version="1.0" encoding="UTF-8"?>\n<testsuite name="${CLASS}" tests="${cases.length}">\n${cases.join("\n")}\n</testsuite>`,
+    });
+    const flags = async (...files: { path: string; body: string }[]) => {
+      const report = await analyzeReports([await mkTmpReports(files)], undefined, []);
+      return Object.fromEntries(report.perTest.map((t) => [t.method, t.iterationDependent]));
+    };
+
+    test("flags a row whose first case in a file passes and every later one fails", async () => {
+      expect(await flags(file("a", [pass("testLeaks"), fail("testLeaks"), fail("testLeaks")]))).toEqual({ testLeaks: true });
+    });
+
+    test("does not flag a row whose first case fails, or that passes after failing", async () => {
+      expect(
+        await flags(
+          file("a", [
+            fail("testFailsFirst"),
+            fail("testFailsFirst"),
+            pass("testPassesAgain"),
+            fail("testPassesAgain"),
+            fail("testPassesAgain"),
+            pass("testPassesAgain"),
+          ])
+        )
+      ).toEqual({ testFailsFirst: false, testPassesAgain: false });
+    });
+
+    test("needs at least two failures in total, which may come from different files", async () => {
+      expect(await flags(file("a", [pass("testOnce"), fail("testOnce")]))).toEqual({ testOnce: false });
+      expect(
+        await flags(file("a", [pass("testTwice"), fail("testTwice")]), file("b", [pass("testTwice"), fail("testTwice")]))
+      ).toEqual({ testTwice: true });
+    });
+
+    test("every file with counted cases must keep the pattern; a single pass or no counted case keeps it", async () => {
+      expect(
+        await flags(
+          file("a", [pass("testLeaks"), fail("testLeaks"), fail("testLeaks"), pass("testBroken"), fail("testBroken"), fail("testBroken")]),
+          file("b", [pass("testLeaks"), fail("testBroken"), pass("testBroken")]),
+          file("c", [skip("testLeaks"), fail("testLeaks", "Test abandoned because suite timeout was reached.", "java.lang.Exception")])
+        )
+      ).toEqual({ testLeaks: true, testBroken: false });
+    });
+
+    test("skipped cases and suite-timeout or temp-dir-exhausted markers are not counted", async () => {
+      expect(
+        await flags(
+          file("a", [
+            fail("testLeaks", "Test abandoned because suite timeout was reached.", "java.lang.Exception"),
+            skip("testLeaks"),
+            pass("testLeaks"),
+            skip("testLeaks"),
+            fail("testLeaks"),
+            fail("testLeaks", "Failed to get a temporary name too many times", "java.lang.RuntimeException"),
+            fail("testLeaks", "kaboom", "java.lang.RuntimeException"),
+            pass("testMarkers"),
+            fail("testMarkers"),
+            fail("testMarkers", "Test abandoned because suite timeout was reached.", "java.lang.Exception"),
+          ])
+        )
+      ).toEqual({ testLeaks: true, testMarkers: false });
+    });
+
+    test("one case per file, as REST and YAML runs produce, is never flagged", async () => {
+      expect(await flags(file("a", [pass("testRest")]), file("b", [fail("testRest")]), file("c", [fail("testRest")]))).toEqual({
+        testRest: false,
+      });
+    });
+
+    test("rows without failures carry false", async () => {
+      expect(await flags(file("a", [pass("testPasses"), skip("testSkipped")]))).toEqual({ testPasses: false, testSkipped: false });
+    });
+
+    test("a leading temp-dir-exhausted marker is not counted", async () => {
+      expect(
+        await flags(
+          file("a", [
+            fail("testLeaks", "Failed to get a temporary name too many times", "java.lang.RuntimeException"),
+            pass("testLeaks"),
+            fail("testLeaks"),
+            fail("testLeaks"),
+          ])
+        )
+      ).toEqual({ testLeaks: true });
+    });
+
+    test("a leading error or other failure is counted and breaks the pattern", async () => {
+      expect(
+        await flags(
+          file("a", [
+            fail("testError", "kaboom", "java.lang.RuntimeException"),
+            pass("testError"),
+            fail("testError"),
+            fail("testError"),
+            fail("testOther", "boom", ""),
+            pass("testOther"),
+            fail("testOther"),
+            fail("testOther"),
+          ])
+        )
+      ).toEqual({ testError: false, testOther: false });
+    });
+
+    test("a file that breaks the pattern is not undone by a later file that keeps it, whichever order the roots come in", async () => {
+      const breaks = () => mkTmpReports([file("a", [fail("testLeaks"), fail("testLeaks")])]);
+      const keeps = () => mkTmpReports([file("a", [pass("testLeaks"), fail("testLeaks"), fail("testLeaks")])]);
+      const flagOf = async (roots: string[]) => (await analyzeReports(roots, undefined, [])).perTest[0].iterationDependent;
+      expect(await flagOf([await breaks(), await keeps()])).toBe(false);
+      expect(await flagOf([await keeps(), await breaks()])).toBe(false);
+    });
+
+    test("only one leading pass is allowed", async () => {
+      expect(await flags(file("a", [pass("testLeaks"), pass("testLeaks"), fail("testLeaks"), fail("testLeaks")]))).toEqual({
+        testLeaks: false,
+      });
+    });
+
+    test("rows of different classes with the same method name are tracked separately", async () => {
+      const OTHER = "org.example.OtherTests";
+      const report = await analyzeReports(
+        [
+          await mkTmpReports([
+            file("a", [
+              pass("testShared"),
+              `  <testcase classname="${OTHER}" name="testShared"><failure type="java.lang.AssertionError" message="boom"/></testcase>`,
+              fail("testShared"),
+              `  <testcase classname="${OTHER}" name="testShared"/>`,
+              fail("testShared"),
+            ]),
+          ]),
+        ],
+        undefined,
+        []
+      );
+      expect(Object.fromEntries(report.perTest.map((t) => [t.className, t.iterationDependent]))).toEqual({
+        "org.example.LeakTests": true,
+        "org.example.OtherTests": false,
+      });
+    });
+  });
 });
 
 describe("StripSystemStreams", () => {

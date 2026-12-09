@@ -1150,9 +1150,8 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
             MapperService mapperService = createMapperService(settings, topMapping(b -> b.field("enabled", false)));
             assertWarnings(
-                ("[enabled: false] is not supported on object [%s] in [%s] index mode and is ignored; " +
-                    "the setting is removed from the mapping")
-                    .formatted(MapperService.SINGLE_MAPPING_NAME, indexMode)
+                ("[enabled: false] is not supported on object [%s] in [%s] index mode and is ignored; "
+                    + "the setting is removed from the mapping").formatted(MapperService.SINGLE_MAPPING_NAME, indexMode)
             );
             assertTrue(mapperService.documentMapper().mapping().getRoot().isEnabled());
             String src = mapperService.documentMapper().mappingSource().string();

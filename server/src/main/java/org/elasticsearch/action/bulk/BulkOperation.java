@@ -56,6 +56,7 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexNotFoundException;
+import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.IndexClosedException;
@@ -114,6 +115,7 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
     private final boolean clusterHasFailureStoreFeature;
     @Nullable
     private final BatchRouterSet router;
+    private final IndexingPressure indexingPressure;
 
     BulkOperation(
         Task task,
@@ -133,7 +135,8 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
         DataStreamFailureStoreSettings dataStreamFailureStoreSettings,
         boolean clusterHasFailureStoreFeature,
         BatchIndexingEnabled batchIndexingEnabled,
-        Recycler<BytesRef> recycler
+        Recycler<BytesRef> recycler,
+        IndexingPressure indexingPressure
     ) {
         this(
             task,
@@ -155,7 +158,8 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
             dataStreamFailureStoreSettings,
             clusterHasFailureStoreFeature,
             batchIndexingEnabled,
-            recycler
+            recycler,
+            indexingPressure
         );
     }
 
@@ -179,7 +183,8 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
         DataStreamFailureStoreSettings dataStreamFailureStoreSettings,
         boolean clusterHasFailureStoreFeature,
         BatchIndexingEnabled batchIndexingEnabled,
-        Recycler<BytesRef> recycler
+        Recycler<BytesRef> recycler,
+        IndexingPressure indexingPressure
     ) {
         super(listener);
         this.task = task;
@@ -202,6 +207,7 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
         this.timeSeriesRoutingMetrics = timeSeriesRoutingMetrics;
         this.dataStreamFailureStoreSettings = dataStreamFailureStoreSettings;
         this.clusterHasFailureStoreFeature = clusterHasFailureStoreFeature;
+        this.indexingPressure = indexingPressure;
         this.router = BatchRouterSet.create(
             bulkRequest,
             ShardBatchIndexer.isBatchIndexingSupported(batchIndexingEnabled, clusterService),
@@ -457,7 +463,7 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
 
     /**
      * Sends one shard request per entry of {@code requestsByShard}. Takes ownership of {@code shardBatches}: each batch is released
-     * when its shard request completes, or before returning if it is never dispatched.
+     * when its shard request completes, or before returning if it is never dispatched. A dispatched batch counts as coordinating bytes.
      */
     private void executeBulkRequestsByShard(
         Map<ShardId, List<BulkItemRequest>> requestsByShard,
@@ -491,11 +497,14 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
 
                     boolean redactSeqNo = indexMetadata.sequenceNumbersDisabled(clusterService.getSettings());
                     // Releases the batch when its shard request completes, ahead of the ref that may start the next phase.
+                    Releasable batchBytes = shardBatch == null
+                        ? null
+                        : indexingPressure.markCoordinatingOperationStarted(0, shardBatch.ramBytesUsed(), true);
                     undispatchedBatches.remove(shardId);
                     Releasable ref = bulkItemRequestCompleteRefCount.acquire();
                     Releasable releaseOnFinish = () -> {
                         try {
-                            Releasables.close(shardBatch);
+                            Releasables.close(shardBatch, batchBytes);
                         } finally {
                             ref.close();
                         }

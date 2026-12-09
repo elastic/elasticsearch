@@ -68,6 +68,7 @@ import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.MapperException;
@@ -285,6 +286,7 @@ public class BulkOperationTests extends ESTestCase {
     };
 
     private TestThreadPool threadPool;
+    private final IndexingPressure indexingPressure = new IndexingPressure(Settings.EMPTY);
     private final RecordingMeterRegistry meterRegistry = new RecordingMeterRegistry();
     private final TimeSeriesRoutingMetrics timeSeriesRoutingMetrics = new TimeSeriesRoutingMetrics(meterRegistry);
 
@@ -1605,7 +1607,8 @@ public class BulkOperationTests extends ESTestCase {
 
     /**
      * Runs the scenario's bulk against shards that behave as its outcomes say, and checks that the listener completes once, the bulk
-     * took batch pages and released all of them, and every dispatched write shard received a batch.
+     * took batch pages and released all of them, and every dispatched write shard received a batch. Batches count as coordinating bytes
+     * while in flight.
      */
     private BatchResult runBatchBulk(BatchScenario scenario, ClusterState state) throws IOException {
         BulkRequest bulkRequest = scenario.providedBatch() ? providedBatchRequest(scenario) : xContentBatchRequest(scenario);
@@ -1617,9 +1620,13 @@ public class BulkOperationTests extends ESTestCase {
         });
         bulkRequest.incrementalState(new BulkRequest.IncrementalState(shortCircuited, false));
         Set<ShardId> batchShards = ConcurrentCollections.newConcurrentSet();
+        AtomicBoolean uncountedBatch = new AtomicBoolean();
         NodeClient client = getNodeClient((request, listener) -> {
             if (request.getBulkShardBatch() != null) {
                 batchShards.add(request.shardId());
+                if (indexingPressure.stats().getCurrentCoordinatingBytes() < request.getBulkShardBatch().getBatch().ramBytesUsed()) {
+                    uncountedBatch.set(true);
+                }
             }
             if (scenario.outcomes().get(request.shardId()) == ShardOutcome.FAIL) {
                 listener.onFailure(new MapperException("failed " + request.shardId()));
@@ -1644,6 +1651,8 @@ public class BulkOperationTests extends ESTestCase {
         assertThat(scenario.toString(), completions.get(), equalTo(1));
         assertThat(scenario + " took no batch pages", obtainedBatchPages.get(), greaterThan(0));
         assertThat(scenario + " still holds batch pages", recycler.activePageCount(), equalTo(0));
+        assertFalse(scenario + " sent a batch it did not count", uncountedBatch.get());
+        assertThat(scenario + " still counts batch bytes", indexingPressure.stats().getCurrentCoordinatingBytes(), equalTo(0L));
         return new BatchResult(response.get(), failure.get(), batchShards);
     }
 
@@ -2079,7 +2088,8 @@ public class BulkOperationTests extends ESTestCase {
             dataStreamFailureStoreSettings,
             failureStoreNodeFeatureEnabled,
             batchIndexingEnabled,
-            recycler
+            recycler,
+            indexingPressure
         );
     }
 

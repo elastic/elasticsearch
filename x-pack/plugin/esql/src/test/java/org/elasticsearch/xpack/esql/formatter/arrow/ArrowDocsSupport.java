@@ -34,7 +34,7 @@ final class ArrowDocsSupport {
         reference.append("## Type mapping [esql-arrow-type-mapping]\n\n");
         reference.append("| ES\\|QL type | Arrow type for a single value | May be <br> multivalued |\n| --- | --- | --- |\n");
         for (var type : types) {
-            var formatter = ArrowResponse.ESQL_FORMATTERS.get(type);
+            var formatter = ArrowResponse.ESQL_FORMATTERS.get(type).create(new ArrowResponseState());
             var multivalued = mayBeMultivalued(type, formatter) ? "yes" : "no";
             var appliesTo = appliesTo(type);
             reference.append("| `").append(type.outputType()).append("`");
@@ -48,7 +48,7 @@ final class ArrowDocsSupport {
         reference.append("\n");
         reference.append("### Detailed type mappings\n\n");
         for (var type : types) {
-            var formatter = ArrowResponse.ESQL_FORMATTERS.get(type);
+            var formatter = ArrowResponse.ESQL_FORMATTERS.get(type).create(new ArrowResponseState());
             reference.append("::::::{dropdown} ").append(type.outputType()).append("\n");
             reference.append("\n");
             if (mayBeMultivalued(type, formatter)) {

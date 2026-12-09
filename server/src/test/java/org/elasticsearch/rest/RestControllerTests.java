@@ -57,6 +57,7 @@ import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.elasticsearch.rest.RestHandler.Route;
 import org.elasticsearch.rest.action.RestToXContentListener;
 import org.elasticsearch.rest.action.search.RestMultiSearchAction;
+import org.elasticsearch.tasks.Task;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.telemetry.instrumentation.HttpServerInstrumentation;
 import org.elasticsearch.telemetry.metric.LongCounter;
@@ -111,6 +112,7 @@ import static org.elasticsearch.rest.RestRequest.Method.OPTIONS;
 import static org.elasticsearch.rest.RestRequest.Method.POST;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItem;
@@ -394,6 +396,23 @@ public class RestControllerTests extends ESTestCase {
         restController.dispatchRequest(fakeRequest, channel, threadContext);
 
         assertThat(observed.get(), equalTo("test_handler_action"));
+    }
+
+    public void testDispatchPutsRouteAndRequestIdIntoThreadContext() {
+        final AtomicReference<String> observedRoute = new AtomicReference<>();
+        final AtomicReference<String> observedRequestId = new AtomicReference<>();
+        restController.registerHandler(new Route(GET, "/{index}/_route_test"), (request, channel, client) -> {
+            observedRoute.set(threadContext.getHeader(Task.REST_ROUTE));
+            observedRequestId.set(threadContext.getHeader(Task.REST_REQUEST_ID));
+            channel.sendResponse(new RestResponse(RestStatus.OK, RestResponse.TEXT_CONTENT_TYPE, BytesArray.EMPTY));
+        });
+        final RestRequest fakeRequest = new FakeRestRequest.Builder(xContentRegistry()).withPath("/my-index/_route_test").build();
+        final AssertingChannel channel = new AssertingChannel(fakeRequest, randomBoolean(), RestStatus.OK);
+
+        restController.dispatchRequest(fakeRequest, channel, threadContext);
+
+        assertThat(observedRoute.get(), equalTo("GET /{index}/_route_test"));
+        assertThat(observedRequestId.get(), endsWith("-" + fakeRequest.getRequestId()));
     }
 
     public void testDispatchedFailureRecordsHandlerName() throws Exception {

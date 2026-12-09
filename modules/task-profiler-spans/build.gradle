@@ -1,0 +1,34 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+
+import org.elasticsearch.gradle.transform.FilteringJarTransform
+
+esplugin {
+  description = 'Records the work done for Elasticsearch tasks as async-profiler spans while async-profiler is recording to JFR'
+  classname = 'org.elasticsearch.profiler.spans.TaskProfilerSpansPlugin'
+}
+
+// The async-profiler artifact bundles the native profiler for several platforms (~1MB). Only the span API is needed: the native
+// library is provided by the attached profiler, which binds to the one.profiler.Recording class by name.
+FilteringJarTransform.registerTransform(dependencies) { spec ->
+  spec.exclude('linux-*/**')
+  spec.exclude('macos/**')
+  spec.exclude('one/profiler/Agent.class')
+  spec.exclude('one/profiler/AsyncProfiler*.class')
+  spec.exclude('one/profiler/Counter.class')
+  spec.exclude('one/profiler/Events.class')
+}
+
+dependencies {
+  implementation("tools.profiler:async-profiler:4.6") {
+    attributes {
+      attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, FilteringJarTransform.FILTERED_JAR_TYPE)
+    }
+  }
+}

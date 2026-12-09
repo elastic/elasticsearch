@@ -17,12 +17,15 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.http.HttpTransportSettings;
 import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskContext;
+import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
 import org.hamcrest.Matcher;
 
 import java.io.IOException;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -1277,6 +1280,33 @@ public class ThreadContextTests extends ESTestCase {
         }
 
         assertNotNull(threadContext.getHeader(header));
+    }
+
+    public void testTaskContextListenerIsNotifiedOfEffectiveTaskChanges() {
+        final var threadContext = new ThreadContext(Settings.EMPTY);
+        final List<TaskContext> notifications = new ArrayList<>();
+        threadContext.setTaskContextListener(notifications::add);
+        final TaskContext parent = new Task(1, "transport", "parent", "", TaskId.EMPTY_TASK_ID, Map.of()).getTaskContext();
+        final TaskContext child = new Task(2, "transport", "child", "", new TaskId("node", 1), Map.of()).getTaskContext();
+
+        threadContext.putHeader("foo", "bar");
+        assertThat(notifications, empty());
+
+        try (var ignored = threadContext.newStoredContext()) {
+            threadContext.putTransient(Task.TASK_CONTEXT, parent);
+            try (var ignored2 = threadContext.newTraceContext()) {
+                // the parent remains effective until the child is registered
+                assertThat(threadContext.getTransient(Task.TASK_CONTEXT), nullValue());
+                assertThat(threadContext.getTransient(Task.PARENT_TASK_CONTEXT), sameInstance(parent));
+                threadContext.putTransient(Task.TASK_CONTEXT, child);
+                try (var ignored3 = threadContext.stashContext()) {
+                    assertThat(threadContext.getTransient(Task.TASK_CONTEXT), sameInstance(child));
+                    threadContext.putHeader("baz", "qux");
+                }
+                try (var ignored3 = threadContext.newEmptyContext()) {}
+            }
+        }
+        assertThat(notifications, contains(parent, child, null, child, parent, null));
     }
 
     public void testNewTraceContext() {

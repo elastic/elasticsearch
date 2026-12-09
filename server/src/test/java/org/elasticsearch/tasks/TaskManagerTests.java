@@ -24,6 +24,7 @@ import org.elasticsearch.common.network.CloseableChannel;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
@@ -61,6 +62,8 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.in;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.eq;
@@ -372,6 +375,50 @@ public class TaskManagerTests extends ESTestCase {
         }
 
         verifyNoInteractions(mockTracer);
+    }
+
+    /**
+     * A registered task becomes the task the thread works on behalf of, and keeps the REST route of the owning request.
+     */
+    public void testRegisterTaskSetsTaskContext() {
+        final TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Task.HEADERS_TO_COPY);
+        final ThreadContext threadContext = threadPool.getThreadContext();
+        try (var ignored = threadContext.stashContext()) {
+            threadContext.putHeader(Task.REST_ROUTE, "POST /_query");
+            try (var ignored2 = threadContext.newTraceContext()) {
+                final Task parent = taskManager.register("testType", "parentAction", new TestTaskAwareRequest(TaskId.EMPTY_TASK_ID));
+                assertThat(threadContext.getTransient(Task.TASK_CONTEXT), sameInstance(parent.getTaskContext()));
+                assertThat(parent.getHeader(Task.REST_ROUTE), equalTo("POST /_query"));
+
+                try (var ignored3 = threadContext.newTraceContext()) {
+                    final Task child = taskManager.register(
+                        "testType",
+                        "childAction",
+                        new TestTaskAwareRequest(new TaskId(taskManager.getNodeId(), parent.getId()))
+                    );
+                    assertThat(threadContext.getTransient(Task.TASK_CONTEXT), sameInstance(child.getTaskContext()));
+                    assertThat(threadContext.getTransient(Task.PARENT_TASK_CONTEXT), sameInstance(parent.getTaskContext()));
+                    assertThat(child.getHeader(Task.REST_ROUTE), equalTo("POST /_query"));
+                    taskManager.unregister(child);
+                }
+                assertThat(threadContext.getTransient(Task.TASK_CONTEXT), sameInstance(parent.getTaskContext()));
+                taskManager.unregister(parent);
+            }
+            assertThat(threadContext.getTransient(Task.TASK_CONTEXT), nullValue());
+        }
+    }
+
+    private record TestTaskAwareRequest(TaskId parentTask) implements TaskAwareRequest {
+        @Override
+        public void setParentTask(TaskId taskId) {}
+
+        @Override
+        public void setRequestId(long requestId) {}
+
+        @Override
+        public TaskId getParentTask() {
+            return parentTask;
+        }
     }
 
     /**

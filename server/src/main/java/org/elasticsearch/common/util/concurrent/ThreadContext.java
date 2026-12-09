@@ -24,12 +24,14 @@ import org.elasticsearch.common.settings.Setting.Property;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.common.util.set.Sets;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.http.HttpTransportSettings;
 import org.elasticsearch.rest.RestController;
 import org.elasticsearch.rest.RestRequest;
 import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskContext;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -97,6 +99,8 @@ public final class ThreadContext implements Writeable {
     private final ThreadLocal<ThreadContextStruct> threadLocal;
     private final int maxWarningHeaderCount;
     private final long maxWarningHeaderSize;
+    @Nullable
+    private volatile TaskContextListener taskContextListener;
 
     /**
      * Creates a new ThreadContext instance
@@ -107,6 +111,43 @@ public final class ThreadContext implements Writeable {
         this.threadLocal = ThreadLocal.withInitial(() -> DEFAULT_CONTEXT);
         this.maxWarningHeaderCount = SETTING_HTTP_MAX_WARNING_HEADER_COUNT.get(settings);
         this.maxWarningHeaderSize = SETTING_HTTP_MAX_WARNING_HEADER_SIZE.get(settings).getBytes();
+    }
+
+    /**
+     * Listener for changes of the task the current thread works on behalf of, see {@link #setTaskContextListener}.
+     */
+    @FunctionalInterface
+    public interface TaskContextListener {
+        /**
+         * Called on the thread whose task changed, after the change was applied. Implementations must be cheap and must not
+         * modify this thread context.
+         *
+         * @param task the task the thread now works on behalf of, or {@code null} if none
+         */
+        void onTaskContextChanged(@Nullable TaskContext task);
+    }
+
+    /**
+     * Registers a listener that is notified on the executing thread whenever the task it works on behalf of changes: when a task is
+     * registered, when a context is stashed or restored, or when a preserved context is restored on a thread pool thread. This makes
+     * it possible to attribute work done on a thread to a task, e.g. for profiling. Only one listener can be registered.
+     */
+    public void setTaskContextListener(@Nullable TaskContextListener listener) {
+        this.taskContextListener = listener;
+    }
+
+    private void setThreadContextStruct(ThreadContextStruct newContext) {
+        final TaskContextListener listener = taskContextListener;
+        if (listener == null) {
+            threadLocal.set(newContext);
+            return;
+        }
+        final TaskContext previousTask = threadLocal.get().effectiveTask();
+        threadLocal.set(newContext);
+        final TaskContext task = newContext.effectiveTask();
+        if (previousTask != task) {
+            listener.onTaskContextChanged(task);
+        }
     }
 
     /**
@@ -157,7 +198,16 @@ public final class ThreadContext implements Writeable {
                 context.transientHeaders.get(Task.APM_TRACE_CONTEXT)
             );
         }
-        threadLocal.set(threadContextStruct);
+        // work done in a stashed context (e.g. internal requests on behalf of a user request) still belongs to the task
+        final Object task = context.transientHeaders.get(Task.TASK_CONTEXT);
+        if (task != null) {
+            threadContextStruct = threadContextStruct.putTransient(Task.TASK_CONTEXT, task);
+        }
+        final Object parentTask = context.transientHeaders.get(Task.PARENT_TASK_CONTEXT);
+        if (parentTask != null) {
+            threadContextStruct = threadContextStruct.putTransient(Task.PARENT_TASK_CONTEXT, parentTask);
+        }
+        setThreadContextStruct(threadContextStruct);
 
         // If the node and thus the threadLocal get closed while this task is still executing, we don't want this runnable to fail with an
         // uncaught exception
@@ -175,7 +225,7 @@ public final class ThreadContext implements Writeable {
      */
     public StoredContext newEmptyContext() {
         final var callingContext = threadLocal.get();
-        threadLocal.set(DEFAULT_CONTEXT);
+        setThreadContextStruct(DEFAULT_CONTEXT);
         return storedOriginalContext(callingContext);
     }
 
@@ -186,7 +236,7 @@ public final class ThreadContext implements Writeable {
      */
     public StoredContext newEmptySystemContext() {
         final var callingContext = threadLocal.get();
-        threadLocal.set(DEFAULT_CONTEXT.setSystemContext());
+        setThreadContextStruct(DEFAULT_CONTEXT.setSystemContext());
         return storedOriginalContext(callingContext);
     }
 
@@ -204,8 +254,7 @@ public final class ThreadContext implements Writeable {
     public StoredContext newTraceContext() {
         final ThreadContextStruct originalContext = threadLocal.get();
 
-        // this is the context when this method returns
-        final ThreadContextStruct newContext;
+        final ThreadContextStruct traceContext;
 
         final var requestHeaders = originalContext.requestHeaders;
         final var transientHeaders = originalContext.transientHeaders;
@@ -221,7 +270,7 @@ public final class ThreadContext implements Writeable {
 
             if (hasParentTraceHeaders == false) {
                 // no need to copy if no trace headers are present
-                newContext = originalContext;
+                traceContext = originalContext;
             } else {
                 // tracing was stopped (e.g. after reaching max spans);
                 // remove parent trace headers to not attempt creating any further, immediately discarded spans
@@ -230,14 +279,13 @@ public final class ThreadContext implements Writeable {
                 newTransientHeaders.remove(Task.PARENT_TRACE_STATE);
                 newTransientHeaders.remove(Task.PARENT_APM_TRACE_CONTEXT);
 
-                newContext = new ThreadContextStruct(
+                traceContext = new ThreadContextStruct(
                     requestHeaders,
                     originalContext.responseHeaders,
                     newTransientHeaders,
                     originalContext.isSystemContext,
                     originalContext.warningHeadersSize
                 );
-                threadLocal.set(newContext);
             }
         } else {
             final Map<String, String> newRequestHeaders = new HashMap<>(requestHeaders);
@@ -261,23 +309,27 @@ public final class ThreadContext implements Writeable {
                 newTransientHeaders.remove(Task.TRACE_START_TIME);
             }
 
-            newContext = new ThreadContextStruct(
+            traceContext = new ThreadContextStruct(
                 newRequestHeaders,
                 originalContext.responseHeaders,
                 newTransientHeaders,
                 originalContext.isSystemContext,
                 originalContext.warningHeadersSize
             );
-            threadLocal.set(newContext);
+        }
+        // this is the context when this method returns
+        final ThreadContextStruct newContext = traceContext.withTaskAsParent();
+        if (newContext != originalContext) {
+            setThreadContextStruct(newContext);
         }
         // Tracing shouldn't interrupt the propagation of response headers, so in the same as
         // #newStoredContextPreservingResponseHeaders(), pass on any potential changes to the response headers.
         return () -> {
             var found = threadLocal.get();
             if (found != newContext) {
-                threadLocal.set(originalContext.putResponseHeaders(found.responseHeaders));
+                setThreadContextStruct(originalContext.putResponseHeaders(found.responseHeaders));
             } else {
-                threadLocal.set(originalContext);
+                setThreadContextStruct(originalContext);
             }
         };
     }
@@ -310,7 +362,7 @@ public final class ThreadContext implements Writeable {
         newTransientHeaders.remove(Task.APM_TRACE_CONTEXT);
         newTransientHeaders.remove(Task.PARENT_APM_TRACE_CONTEXT);
 
-        threadLocal.set(
+        setThreadContextStruct(
             new ThreadContextStruct(
                 newRequestHeaders,
                 context.responseHeaders,
@@ -323,7 +375,7 @@ public final class ThreadContext implements Writeable {
     }
 
     private StoredContext storedOriginalContext(ThreadContextStruct originalContext) {
-        return () -> threadLocal.set(originalContext);
+        return () -> setThreadContextStruct(originalContext);
     }
 
     private static Set<String> getRequestHeadersToCopy(HeadersFor headersFor, Set<String> requestHeaders) {
@@ -392,7 +444,7 @@ public final class ThreadContext implements Writeable {
         final ThreadContextStruct context = threadLocal.get();
         Map<String, String> newHeader = new HashMap<>(headers);
         newHeader.putAll(context.requestHeaders);
-        threadLocal.set(DEFAULT_CONTEXT.putHeaders(newHeader));
+        setThreadContextStruct(DEFAULT_CONTEXT.putHeaders(newHeader));
         return storedOriginalContext(context);
     }
 
@@ -404,7 +456,7 @@ public final class ThreadContext implements Writeable {
         return () -> {
             var found = threadLocal.get();
             if (found != originalContext) {
-                threadLocal.set(originalContext.putResponseHeaders(found.responseHeaders));
+                setThreadContextStruct(originalContext.putResponseHeaders(found.responseHeaders));
             }
         };
     }
@@ -480,15 +532,15 @@ public final class ThreadContext implements Writeable {
                 originalContext.isSystemContext,
                 originalContext.warningHeadersSize
             );
-            threadLocal.set(threadContextStruct);
+            setThreadContextStruct(threadContextStruct);
         }
         // this is the context when this method returns
         final ThreadContextStruct newContext = threadLocal.get();
         return () -> {
             if (preserveResponseHeaders && threadLocal.get() != newContext) {
-                threadLocal.set(originalContext.putResponseHeaders(threadLocal.get().responseHeaders));
+                setThreadContextStruct(originalContext.putResponseHeaders(threadLocal.get().responseHeaders));
             } else {
-                threadLocal.set(originalContext);
+                setThreadContextStruct(originalContext);
             }
         };
     }
@@ -551,7 +603,7 @@ public final class ThreadContext implements Writeable {
         } else {
             struct = new ThreadContextStruct(requestHeaders, responseHeaders, Collections.emptyMap(), false);
         }
-        threadLocal.set(struct);
+        setThreadContextStruct(struct);
     }
 
     public static Tuple<Map<String, String>, Map<String, Set<String>>> readHeadersFromStream(StreamInput in) throws IOException {
@@ -640,21 +692,21 @@ public final class ThreadContext implements Writeable {
      * Copies all header key, value pairs into the current context
      */
     public void copyHeaders(Iterable<Map.Entry<String, String>> headers) {
-        threadLocal.set(threadLocal.get().copyHeaders(headers));
+        setThreadContextStruct(threadLocal.get().copyHeaders(headers));
     }
 
     /**
      * Puts a header into the context
      */
     public void putHeader(String key, String value) {
-        threadLocal.set(threadLocal.get().putRequest(key, value));
+        setThreadContextStruct(threadLocal.get().putRequest(key, value));
     }
 
     /**
      * Puts all of the given headers into this context
      */
     public void putHeader(Map<String, String> header) {
-        threadLocal.set(threadLocal.get().putHeaders(header));
+        setThreadContextStruct(threadLocal.get().putHeaders(header));
     }
 
     public void setErrorTraceTransportHeader(RestRequest r) {
@@ -669,7 +721,7 @@ public final class ThreadContext implements Writeable {
      * Puts a transient header object into this context
      */
     public void putTransient(String key, Object value) {
-        threadLocal.set(threadLocal.get().putTransient(key, value));
+        setThreadContextStruct(threadLocal.get().putTransient(key, value));
     }
 
     /**
@@ -756,7 +808,7 @@ public final class ThreadContext implements Writeable {
      * @param uniqueValue the function that produces de-duplication values
      */
     public void addResponseHeader(final String key, final String value, final Function<String, String> uniqueValue) {
-        threadLocal.set(threadLocal.get().putResponse(key, value, uniqueValue, maxWarningHeaderCount, maxWarningHeaderSize));
+        setThreadContextStruct(threadLocal.get().putResponse(key, value, uniqueValue, maxWarningHeaderCount, maxWarningHeaderSize));
     }
 
     /**
@@ -825,7 +877,7 @@ public final class ThreadContext implements Writeable {
         Map<String, Set<String>> newResponseHeaders = new HashMap<>(current.responseHeaders);
         newResponseHeaders.remove(key);
         long newWarningHeadersSize = key.equals("Warning") ? 0L : current.warningHeadersSize;
-        threadLocal.set(
+        setThreadContextStruct(
             new ThreadContextStruct(
                 current.requestHeaders,
                 newResponseHeaders,
@@ -888,7 +940,7 @@ public final class ThreadContext implements Writeable {
      * by the system itself rather than by a user action.
      */
     public void markAsSystemContext() {
-        threadLocal.set(threadLocal.get().setSystemContext());
+        setThreadContextStruct(threadLocal.get().setSystemContext());
     }
 
     /**
@@ -921,7 +973,7 @@ public final class ThreadContext implements Writeable {
             originalContext.isSystemContext,
             originalContext.warningHeadersSize
         );
-        threadLocal.set(newContext);
+        setThreadContextStruct(newContext);
         // intentionally not storing prior context to avoid restoring unwanted headers
     }
 
@@ -1122,6 +1174,30 @@ public final class ThreadContext implements Writeable {
 
         private boolean hasParentApmTraceContext() {
             return transientHeaders.containsKey(Task.PARENT_APM_TRACE_CONTEXT);
+        }
+
+        /**
+         * The task work on this thread belongs to. Between {@link ThreadContext#newTraceContext()} and the registration of a child
+         * task (or if no child task is registered), that is still the parent task.
+         */
+        @Nullable
+        private TaskContext effectiveTask() {
+            final Object task = transientHeaders.get(Task.TASK_CONTEXT);
+            return (TaskContext) (task != null ? task : transientHeaders.get(Task.PARENT_TASK_CONTEXT));
+        }
+
+        /**
+         * Like the trace context, the current task becomes the parent of a task registered in the new context.
+         */
+        private ThreadContextStruct withTaskAsParent() {
+            final Object task = transientHeaders.get(Task.TASK_CONTEXT);
+            if (task == null) {
+                return this;
+            }
+            final Map<String, Object> newTransientHeaders = new HashMap<>(transientHeaders);
+            newTransientHeaders.remove(Task.TASK_CONTEXT);
+            newTransientHeaders.put(Task.PARENT_TASK_CONTEXT, task);
+            return new ThreadContextStruct(requestHeaders, responseHeaders, newTransientHeaders, isSystemContext, warningHeadersSize);
         }
 
         private ThreadContextStruct putTransient(String key, Object value) {

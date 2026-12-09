@@ -178,6 +178,13 @@ public class TaskManager implements ClusterStateApplier {
                 maybeStartTrace(threadContext, task);
             }
         }
+        // Like the trace started above, the task becomes the one the work in this context is done for. This relies on the caller
+        // registering the task in a fresh context (see ThreadContext#newTraceContext), as registerAndExecute and the transport layer
+        // do. A caller registering a task while working for another one (e.g. a parent registering a child task whose work it does
+        // itself) keeps its context: its remaining work still belongs to the outer task.
+        if (threadContext.getTransient(Task.TASK_CONTEXT) == null) {
+            threadContext.putTransient(Task.TASK_CONTEXT, task.getTaskContext());
+        }
         for (AddedTaskListener listener : addedTaskListeners) {
             listener.onAdded(task);
         }

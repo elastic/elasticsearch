@@ -24,12 +24,14 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.threadpool.ScalingExecutorBuilder;
+import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 
 import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicLong;
@@ -131,7 +133,13 @@ public final class DatasetByteCache implements Releasable {
             );
             logger.info("ES|QL external byte cache enabled: size [{}], region size [{}]", size, regionSize);
             long fillHeap = JvmInfo.jvmInfo().getMem().getHeapMax().getBytes() / 32;
-            return new DatasetByteCache(service, fillExecutor, FILL_THREAD_POOL, threadPool.getThreadContext(), fillHeap);
+            DatasetByteCache cache = new DatasetByteCache(service, fillExecutor, FILL_THREAD_POOL, threadPool.getThreadContext(), fillHeap);
+            cache.countersLog = threadPool.scheduleWithFixedDelay(
+                cache::logCountersIfChanged,
+                TimeValue.timeValueMinutes(1),
+                threadPool.generic()
+            );
+            return cache;
         } catch (RuntimeException e) {
             logger.warn("ES|QL external byte cache is disabled: it could not be created", e);
             return null;
@@ -148,6 +156,9 @@ public final class DatasetByteCache implements Releasable {
     private final ThreadContext threadContext;
     private final long maxFillHeap;
     private final AtomicLong fillHeap = new AtomicLong();
+    @Nullable
+    private volatile Scheduler.Cancellable countersLog;
+    private Map<String, Long> lastLoggedCounters = Map.of();
 
     /**
      * @param threadContext restores the reader's context on completions that run on another reader's fill; {@code null} in tests
@@ -230,7 +241,20 @@ public final class DatasetByteCache implements Releasable {
 
     @Override
     public void close() {
+        Scheduler.Cancellable log = countersLog;
+        if (log != null) {
+            log.cancel();
+        }
         service.close();
+    }
+
+    /** The prototype has no stats API, so what the cache did is logged when it changes; the measurements read it from the log. */
+    private void logCountersIfChanged() {
+        Map<String, Long> now = counters.snapshot();
+        if (now.equals(lastLoggedCounters) == false) {
+            lastLoggedCounters = now;
+            logger.info("ES|QL external byte cache counters {}", new TreeMap<>(now));
+        }
     }
 
     /** What the cache did, for the prototype's measurements. */

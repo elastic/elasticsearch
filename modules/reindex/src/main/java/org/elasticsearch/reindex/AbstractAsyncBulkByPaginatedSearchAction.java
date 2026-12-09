@@ -784,8 +784,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
             return;
         }
         if (paginatedHitSource.hasMoreBatches() == false) {
-            // A source with no cursor has nothing to ask for after this page. Scroll and PIT keep a cursor until they return an empty
-            // page, which prepareBulkRequest finishes before this point.
+            // A source with no cursor has nothing to ask for after this page.
             refreshAndFinish(emptyList(), emptyList(), false);
             return;
         }

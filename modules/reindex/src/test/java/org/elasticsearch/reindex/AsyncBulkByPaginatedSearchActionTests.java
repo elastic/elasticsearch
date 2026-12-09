@@ -631,13 +631,13 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     /**
-     * Assert the job completes after writing the hits that aren't skipped, in one bulk, when some of a no-scroll page are noops and no
-     * {@code max_docs} is set.
+     * Assert the job completes after writing the hits that aren't skipped, in one bulk, when none or some of a no-scroll page are noops
+     * and no {@code max_docs} is set.
      */
     public void testNoScrollPageOfSomeNoopsWritesTheRestAndCompletes() {
         configurePitOrScroll();
-        final int pageSize = between(2, 20);
-        final int noops = between(1, pageSize - 1);
+        final int pageSize = between(1, 20);
+        final int noops = between(0, pageSize - 1);
         final var page = noScrollPage(pageSize);
         final var action = actionSkipping(Set.copyOf(randomSubsetOf(noops, page.hitIds())));
 
@@ -645,25 +645,6 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
 
         final var status = safeGet(listener).getStatus();
         assertThat(status.getCreated() + status.getUpdated() + status.getDeleted(), equalTo((long) (pageSize - noops)));
-        assertThat(page.nextPageRequested().get(), equalTo(false));
-        assertThat(client.bulksAttempts.get(), equalTo(1));
-    }
-
-    /**
-     * Assert the job finishes after a no-scroll page with fewer hits than the page size when no {@code max_docs} is set. It guards the
-     * moved finish path for a short page and doesn't prove the original failure.
-     */
-    public void testNoScrollPageWithFewerHitsThanPageSizeFinishesAfterThePage() {
-        configurePitOrScroll();
-        final int hitCount = between(1, 20);
-        testRequest.getSearchRequest().source().size(hitCount + between(1, 100));
-        final var page = noScrollPage(hitCount);
-        final var action = actionSkipping(Set.of());
-
-        action.onPaginatedSearchResponse(System.nanoTime(), 0, page.consumable());
-
-        final var status = safeGet(listener).getStatus();
-        assertThat(status.getCreated() + status.getUpdated() + status.getDeleted(), equalTo((long) hitCount));
         assertThat(page.nextPageRequested().get(), equalTo(false));
         assertThat(client.bulksAttempts.get(), equalTo(1));
     }

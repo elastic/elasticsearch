@@ -167,7 +167,7 @@ public class TransportTermsEnumAction extends HandledTransportAction<TermsEnumRe
 
     @Override
     protected void doExecute(Task task, TermsEnumRequest request, ActionListener<TermsEnumResponse> listener) {
-        assert Transports.assertNotTransportThread("terms enum");
+        assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.SEARCH_COORDINATION);
         if (ccsCheckCompatibility) {
             checkCCSVersionCompatibility(request);
         }
@@ -210,7 +210,7 @@ public class TransportTermsEnumAction extends HandledTransportAction<TermsEnumRe
     }
 
     protected Map<String, Set<ShardId>> getNodeBundles(ProjectState project, String[] concreteIndices) {
-        assert Transports.assertNotTransportThread("O(#shards) work is too much for transport threads");
+        assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.SEARCH_COORDINATION);
         // Group targeted shards by nodeId
         Map<String, Set<ShardId>> fastNodeBundles = new HashMap<>();
         for (String indexName : concreteIndices) {

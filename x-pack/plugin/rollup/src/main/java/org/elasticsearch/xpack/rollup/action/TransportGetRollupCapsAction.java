@@ -20,7 +20,6 @@ import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
-import org.elasticsearch.transport.Transports;
 import org.elasticsearch.xpack.core.rollup.action.GetRollupCapsAction;
 import org.elasticsearch.xpack.core.rollup.action.RollableIndexCaps;
 import org.elasticsearch.xpack.core.rollup.action.RollupJobCaps;
@@ -63,7 +62,7 @@ public class TransportGetRollupCapsAction extends HandledTransportAction<GetRoll
     @Override
     protected void doExecute(Task task, GetRollupCapsAction.Request request, ActionListener<GetRollupCapsAction.Response> listener) {
         DEPRECATION_LOGGER.warn(DeprecationCategory.API, DEPRECATION_KEY, DEPRECATION_MESSAGE);
-        Transports.assertNotTransportThread("retrieving rollup job caps may be expensive");
+        assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.MANAGEMENT);
         final var project = projectResolver.getProjectMetadata(clusterService.state());
         Map<String, RollableIndexCaps> allCaps = getCaps(request.getIndexPattern(), project.indices());
         listener.onResponse(new GetRollupCapsAction.Response(allCaps));

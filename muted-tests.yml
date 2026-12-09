@@ -513,11 +513,6 @@ tests:
   - :x-pack:plugin:stateless:test
   method: testNextUploadProceedsWhileCopyToSplitTargetIsSlow
   issue: https://github.com/elastic/elasticsearch/issues/167871
-- class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeRandomMappingIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
-  method: test
-  issue: https://github.com/elastic/elasticsearch/issues/156415
 - class: org.elasticsearch.xpack.esql.CsvFillNullIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest

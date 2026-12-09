@@ -2,8 +2,6 @@ import org.elasticsearch.gradle.util.GradleUtils
 
 apply plugin: 'elasticsearch.internal-test-artifact'
 apply plugin: 'elasticsearch.internal-java-rest-test'
-apply plugin: 'elasticsearch.esql-csv-spec-tests'
-
 apply plugin: 'elasticsearch.internal-yaml-rest-test'
 apply plugin: org.elasticsearch.gradle.internal.precommit.CheckstylePrecommitPlugin
 apply plugin: org.elasticsearch.gradle.internal.precommit.ForbiddenApisPrecommitPlugin
@@ -42,12 +40,17 @@ dependencies {
 
 GradleUtils.extendSourceSet(project, "javaRestTest", "yamlRestTest")
 
+// Generates one JUnit class per csv-spec file (EsqlSpec<PascalName>IT) plus a Suite class
+// (EsqlSpecSuiteIT) that runs all per-file classes in category-execution order.
+apply plugin: 'elasticsearch.esql-csv-spec-tests'
+
 esqlCsvSpecTests {
-    specFilesDir = project(xpackModule('esql:qa:testFixtures')).file('src/main/resources')
-    packageName = 'org.elasticsearch.xpack.esql.qa.multi_node'
-    variant 'EsqlSpec', 'AbstractEsqlSpecIT'
-    // A class for every spec file, which runs the queries that set unmapped_fields="load", see AbstractEsqlSpecLoadAllIT
-    variant 'EsqlSpecLoadAll', 'AbstractEsqlSpecLoadAllIT'
+  specFilesDir = project(xpackModule('esql:qa:testFixtures')).file('src/main/resources')
+  specDataYml  = project(xpackModule('esql:qa:testFixtures')).file('src/main/resources/spec_data.yml')
+  packageName  = 'org.elasticsearch.xpack.esql.qa.multi_node'
+  variant 'EsqlSpec', 'AbstractEsqlSpecIT'
+  // A class for every spec file, which runs the queries that set unmapped_fields="load", see AbstractEsqlSpecLoadAllIT
+  variant 'EsqlSpecLoadAll', 'AbstractEsqlSpecLoadAllIT'
 }
 
 tasks.named('javaRestTestTestingConventions').configure {
@@ -140,16 +143,30 @@ restTests.register('generativeTests') {
   }
 }
 
+// The whole csv-spec suite runs in ONE JVM against ONE shared cluster. EsqlSpecTestCase groups execution
+// by category and swaps data on category change. Each spec file has its own generated IT class for muting
+// granularity; the Suite class drives execution order.
 def csvSpecTests = restTests.register('csvSpecTests') {
   usesDefaultDistribution("to be triaged")
   // AbstractEsqlSpecIT declares its cluster with shared(true), which is incompatible with parallel forks
   maxParallelForks = 1
-
+  forkEvery = 0
+  // Every variant's tests share this JVM, so the default 512m test heap is not enough to hold them all.
+  jvmArgs('-Xmx2g', '-Xms2g')
   systemProperty 'tests.rest.client_timeout', '60'
   systemProperty 'tests.rest.socket_timeout', '60'
   testClassesDirs = sourceSets.csvSpecTest.output.classesDirs
   classpath = sourceSets.csvSpecTest.runtimeClasspath
-  dependsOn generateEsqlSpecTests
+  filter {
+    includeTestsMatching '*.*SuiteIT'
+  }
+  // Gradle ANDs --tests with the include above, so a per-file class could never be selected. When --tests is given,
+  // drop the Suite include and run exactly what was asked for.
+  doFirst {
+    if (filter.commandLineIncludePatterns.isEmpty() == false) {
+      filter.includePatterns = [] as Set
+    }
+  }
 }
 tasks.named('check').configure { dependsOn csvSpecTests }
 

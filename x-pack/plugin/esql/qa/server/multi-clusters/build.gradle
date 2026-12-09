@@ -8,7 +8,6 @@
 import org.elasticsearch.gradle.Version
 
 apply plugin: 'elasticsearch.internal-java-rest-test'
-apply plugin: 'elasticsearch.esql-csv-spec-tests'
 apply plugin: 'elasticsearch.bwc-test'
 apply plugin: org.elasticsearch.gradle.internal.precommit.CheckstylePrecommitPlugin
 apply plugin: org.elasticsearch.gradle.internal.precommit.ForbiddenApisPrecommitPlugin
@@ -29,10 +28,14 @@ dependencies {
   clusterPlugins project(xpackModule('esql-datasource-http'))
 }
 
+// Generates one JUnit class per csv-spec file plus a Suite class per variant in category-execution order.
+apply plugin: 'elasticsearch.esql-csv-spec-tests'
+
 esqlCsvSpecTests {
-    specFilesDir = project(xpackModule('esql:qa:testFixtures')).file('src/main/resources')
-    packageName = 'org.elasticsearch.xpack.esql.ccq'
-    variant 'MultiClusterSpec', 'AbstractMultiClusterSpecIT'
+  specFilesDir = project(xpackModule('esql:qa:testFixtures')).file('src/main/resources')
+  specDataYml  = project(xpackModule('esql:qa:testFixtures')).file('src/main/resources/spec_data.yml')
+  packageName  = 'org.elasticsearch.xpack.esql.ccq'
+  variant 'MultiClusterSpec', 'AbstractMultiClusterSpecIT'
 }
 
 def currentVersion = buildParams.bwcVersions.currentVersion
@@ -41,9 +44,21 @@ def currentToCurrent = restTests.register("csvSpecTestsCurrentToCurrent") {
   systemProperty("tests.version.remote_cluster", currentVersion)
   systemProperty("tests.version.local_cluster", currentVersion)
   maxParallelForks = 1
+  forkEvery = 0
+  // Every variant's tests share this JVM, so the default 512m test heap is not enough to hold them all.
+  jvmArgs('-Xmx2g', '-Xms2g')
   testClassesDirs = sourceSets.csvSpecTest.output.classesDirs
   classpath = sourceSets.csvSpecTest.runtimeClasspath
-  dependsOn generateEsqlSpecTests
+  filter {
+    includeTestsMatching '*.*SuiteIT'
+  }
+  // Gradle ANDs --tests with the include above, so a per-file class could never be selected. When --tests is given,
+  // drop the Suite include and run exactly what was asked for.
+  doFirst {
+    if (filter.commandLineIncludePatterns.isEmpty() == false) {
+      filter.includePatterns = [] as Set
+    }
+  }
 }
 
 // The remote-dataset invisibility suite registers a dataset on the remote and asserts it is absent from what a query
@@ -119,9 +134,21 @@ buildParams.bwcVersions.withWireCompatible(supportedVersion) { bwcVersion, baseN
     systemProperty("tests.version.remote_cluster", bwcVersion)
     systemProperty("tests.version.local_cluster", currentVersion)
     maxParallelForks = 1
+    forkEvery = 0
+    // Every variant's tests share this JVM, so the default 512m test heap is not enough to hold them all.
+    jvmArgs('-Xmx2g', '-Xms2g')
     testClassesDirs = sourceSets.csvSpecTest.output.classesDirs
     classpath = sourceSets.csvSpecTest.runtimeClasspath
-    dependsOn generateEsqlSpecTests
+    filter {
+      includeTestsMatching '*.*SuiteIT'
+    }
+    // Gradle ANDs --tests with the include above, so a per-file class could never be selected. When --tests is given,
+    // drop the Suite include and run exactly what was asked for.
+    doFirst {
+      if (filter.commandLineIncludePatterns.isEmpty() == false) {
+        filter.includePatterns = [] as Set
+      }
+    }
   }
 
   def csvSpecTestsOldToNew = restTests.register("v${bwcVersion}#csvSpecTests#oldToNew") {
@@ -129,9 +156,21 @@ buildParams.bwcVersions.withWireCompatible(supportedVersion) { bwcVersion, baseN
     systemProperty("tests.version.local_cluster", bwcVersion)
     systemProperty("tests.version.remote_cluster", currentVersion)
     maxParallelForks = 1
+    forkEvery = 0
+    // Every variant's tests share this JVM, so the default 512m test heap is not enough to hold them all.
+    jvmArgs('-Xmx2g', '-Xms2g')
     testClassesDirs = sourceSets.csvSpecTest.output.classesDirs
     classpath = sourceSets.csvSpecTest.runtimeClasspath
-    dependsOn generateEsqlSpecTests
+    filter {
+      includeTestsMatching '*.*SuiteIT'
+    }
+    // Gradle ANDs --tests with the include above, so a per-file class could never be selected. When --tests is given,
+    // drop the Suite include and run exactly what was asked for.
+    doFirst {
+      if (filter.commandLineIncludePatterns.isEmpty() == false) {
+        filter.includePatterns = [] as Set
+      }
+    }
   }
 
   // One csvSpecTests per version; both cross-cluster directions run under it.

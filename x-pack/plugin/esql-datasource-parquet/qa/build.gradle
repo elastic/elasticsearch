@@ -6,7 +6,6 @@
  */
 
 apply plugin: 'elasticsearch.internal-java-rest-test'
-apply plugin: 'elasticsearch.esql-csv-spec-tests'
 apply plugin: 'elasticsearch.esql-datasource-bwc'
 apply plugin: org.elasticsearch.gradle.internal.precommit.CheckstylePrecommitPlugin
 apply plugin: org.elasticsearch.gradle.internal.precommit.ForbiddenApisPrecommitPlugin
@@ -345,9 +344,14 @@ tasks.named('javaRestTest') {
 // No variants are declared — the IT classes are hand-written in src/csvSpecTest/java/ because
 // the generator hardcodes a 6-parameter constructor and parquet tests need 7+ (StorageBackend,
 // codec).
-esqlCsvSpecTests {
-  specFilesDir = project(xpackModule('esql:qa:testFixtures')).file('src/main/resources')
-  packageName = 'org.elasticsearch.xpack.esql.qa.parquet'
+// csvSpecTest: hand-coded IT classes for the csv-spec test suite.
+sourceSets {
+    csvSpecTest
+}
+configurations.csvSpecTestCompileClasspath.extendsFrom(configurations.javaRestTestCompileClasspath)
+configurations.csvSpecTestRuntimeClasspath.extendsFrom(configurations.javaRestTestRuntimeClasspath)
+dependencies {
+    csvSpecTestImplementation(sourceSets.javaRestTest.output)
 }
 
 // Provide the generated Parquet fixtures as test resources for the csvSpecTest source set,
@@ -365,7 +369,6 @@ tasks.named('processCsvSpecTestResources').configure {
 // indicesToLoad) is achieved by having the spec ITs live in the csvSpecTest source set.
 def csvSpecTests = restTests.register('csvSpecTests') {
   dependsOn generateParquetFixtures
-  dependsOn generateEsqlSpecTests
   usesDefaultDistribution("to be triaged")
   maxParallelForks = 1
   enabled = buildParams.snapshotBuild

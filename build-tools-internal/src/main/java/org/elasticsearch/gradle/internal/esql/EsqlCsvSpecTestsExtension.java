@@ -10,6 +10,7 @@
 package org.elasticsearch.gradle.internal.esql;
 
 import org.gradle.api.file.DirectoryProperty;
+import org.gradle.api.file.RegularFileProperty;
 import org.gradle.api.provider.Property;
 
 import java.util.ArrayList;
@@ -23,6 +24,7 @@ import java.util.StringJoiner;
  * <pre>{@code
  * esqlCsvSpecTests {
  *     specFilesDir = project(':...').file('src/main/resources')
+ *     specDataYml  = project(':...').file('src/main/resources/spec_data.yml')
  *     packageName  = 'org.elasticsearch.xpack.esql.qa.single_node'
  *     variant 'EsqlSpec', 'AbstractEsqlSpecIT'
  *     variant 'EsqlSpecForceStoredLoading', 'AbstractEsqlSpecForceStoredLoadingIT'
@@ -34,6 +36,12 @@ import java.util.StringJoiner;
  * class that extends the named {@code baseClassName}.  Each hand-written base class must
  * live in the same package inside the {@code csvSpecTest} source set.
  *
+ * <p>The {@link #getSpecDataYml()} manifest drives Suite generation: per-variant Suite
+ * classes are produced that list all per-file classes in category-execution order
+ * (ascending by index count, then category name, then file name).  Only Suite classes
+ * need to be included in the Gradle test task; failures are still attributed to the
+ * per-file class by JUnit.
+ *
  * <p>An optional list of filename glob patterns can be supplied to restrict which spec files
  * a variant generates classes for.  When no patterns are given, the variant generates a class
  * for every {@code *.csv-spec} file found in {@code specFilesDir}.  When patterns are given,
@@ -42,6 +50,7 @@ import java.util.StringJoiner;
  * <pre>{@code
  * esqlCsvSpecTests {
  *     specFilesDir = project(':...').file('src/main/resources')
+ *     specDataYml  = project(':...').file('src/main/resources/spec_data.yml')
  *     packageName  = 'org.elasticsearch.xpack.esql.qa.single_node'
  *     variant 'EsqlSpec', 'AbstractEsqlSpecIT'                         // all files
  *     variant 'EsqlSpec', 'AbstractEsqlSpecIT', 'external-*.csv-spec', 'parquet-*.csv-spec'  // filtered
@@ -52,6 +61,12 @@ public abstract class EsqlCsvSpecTestsExtension {
 
     /** Directory containing {@code *.csv-spec} resource files. */
     public abstract DirectoryProperty getSpecFilesDir();
+
+    /**
+     * The {@code spec_data.yml} manifest file.  Used to determine category membership and index
+     * counts so the generated Suite classes list per-file classes in the correct execution order.
+     */
+    public abstract RegularFileProperty getSpecDataYml();
 
     /** Java package for the generated test classes (e.g. {@code org.elasticsearch.xpack.esql.qa.single_node}). */
     public abstract Property<String> getPackageName();

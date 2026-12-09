@@ -19,9 +19,14 @@ import org.gradle.api.tasks.SourceSetContainer;
 
 /**
  * Sets up the {@code csvSpecTest} source set for per-csv-spec-file ES|QL test generation.
- * Registers a {@code generateEsqlSpecTests} task that produces one JUnit test class per spec
- * file for each declared variant. The generated classes live in their own {@code csvSpecTest}
- * source set so the standard {@code javaRestTest} task never sees them.
+ * Registers a {@code generateEsqlSpecTests} task that produces:
+ * <ul>
+ *   <li>one JUnit test class per spec file for each declared variant, and</li>
+ *   <li>one Suite class per variant ({@code <prefix>SuiteIT}) that lists all per-file classes
+ *       in category-execution order.</li>
+ * </ul>
+ * The generated classes live in their own {@code csvSpecTest} source set so the standard
+ * {@code javaRestTest} task never sees them.
  *
  * <p>This plugin does <em>not</em> create a {@code csvSpecTests} runner task. Each consuming
  * module is responsible for registering whatever test task(s) it needs (e.g. a single
@@ -30,7 +35,8 @@ import org.gradle.api.tasks.SourceSetContainer;
  * <pre>{@code
  *   testClassesDirs = sourceSets.csvSpecTest.output.classesDirs
  *   classpath       = sourceSets.csvSpecTest.runtimeClasspath
- *   dependsOn       generateEsqlSpecTests
+ *   forkEvery       = 0   // keep all classes in one JVM for shared static loadedCategory
+ *   filter { includeTestsMatching '*.*SuiteIT' }   // run only Suite classes
  * }</pre>
  *
  * <p>Usage in {@code build.gradle} ({@code restTests} is provided by the REST test plugins, so one of
@@ -41,6 +47,7 @@ import org.gradle.api.tasks.SourceSetContainer;
  *
  * esqlCsvSpecTests {
  *     specFilesDir = project(xpackModule('esql:qa:testFixtures')).file('src/main/resources')
+ *     specDataYml  = project(xpackModule('esql:qa:testFixtures')).file('src/main/resources/spec_data.yml')
  *     packageName  = 'org.elasticsearch.xpack.esql.qa.single_node'
  *     variant 'EsqlSpec', 'AbstractEsqlSpecIT'
  * }
@@ -49,7 +56,8 @@ import org.gradle.api.tasks.SourceSetContainer;
  *     usesDefaultDistribution(...)
  *     testClassesDirs = sourceSets.csvSpecTest.output.classesDirs
  *     classpath       = sourceSets.csvSpecTest.runtimeClasspath
- *     dependsOn generateEsqlSpecTests
+ *     forkEvery       = 0
+ *     filter { includeTestsMatching '*.*SuiteIT' }
  * }
  * }</pre>
  */
@@ -63,12 +71,13 @@ public class EsqlCsvSpecTestsPlugin implements Plugin<Project> {
         var generateEsqlSpecTestsTaskTaskProvider = project.getTasks()
             .register("generateEsqlSpecTests", GenerateEsqlSpecTestsTask.class, task -> {
                 task.getSpecFilesDir().set(extension.getSpecFilesDir());
+                task.getSpecDataYml().set(extension.getSpecDataYml());
                 task.getPackageName().set(extension.getPackageName());
                 task.getVariantPrefixes().set(project.provider(extension::getVariantPrefixes));
                 task.getVariantBaseClasses().set(project.provider(extension::getVariantBaseClasses));
                 task.getVariantSpecFilePatterns().set(project.provider(extension::getVariantSpecFilePatterns));
                 task.getOutputDirectory().set(project.getLayout().getBuildDirectory().dir("generated-csv-spec-test-sources/java"));
-                task.setDescription("Generates per-csv-spec-file IT classes for each declared variant.");
+                task.setDescription("Generates per-csv-spec-file IT classes and Suite classes for each declared variant.");
                 task.setGroup("verification");
             });
 

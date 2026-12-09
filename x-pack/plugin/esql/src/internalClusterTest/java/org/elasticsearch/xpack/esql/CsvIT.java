@@ -15,9 +15,11 @@ import org.apache.lucene.tests.util.TimeUnits;
 import org.elasticsearch.Version;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
+import org.elasticsearch.action.admin.indices.template.delete.TransportDeleteComposableIndexTemplateAction;
 import org.elasticsearch.action.admin.indices.template.put.TransportPutComposableIndexTemplateAction;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.datastreams.CreateDataStreamAction;
+import org.elasticsearch.action.datastreams.DeleteDataStreamAction;
 import org.elasticsearch.action.support.ActionFilter;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.WriteRequest;
@@ -111,6 +113,7 @@ import java.io.InputStream;
 import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
@@ -119,7 +122,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Random;
-import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
@@ -155,18 +157,13 @@ public class CsvIT extends ESTestCase {
     private static final int BULK_INDEX_BATCH_SIZE = 10_000;
 
     private static final String ML_ANOMALIES_DATASET = ".ml-anomalies-shared";
-    private static final Set<String> GROUPS_WITH_VIEWS = Set.of(
-        "views",
-        "approximation",
-        "unmapped-load",
-        "unmapped-load-all",
-        "fillnull",
-        "metadata-views-and-subqueries",
-        "named_subquery"
-    );
 
     private static InternalTestCluster cluster;
     private static String currentGroupName = null;
+    // The category (from spec_data.yml) whose data is currently loaded. When a test from a different category
+    // runs, the previous category's indices and views are dropped so each category runs against exactly its own
+    // data — this is what makes a bare "FROM *" category-scoped and keeps views out of non-view categories.
+    private static String currentCategory = null;
 
     /**
      * Hook for differential tests: variants of the csv-spec corpus that run each query against a transformed setup and compare the
@@ -331,12 +328,14 @@ public class CsvIT extends ESTestCase {
     public static List<Object[]> readScriptSpec() throws Exception {
         List<URL> urls = classpathResources("/*.csv-spec");
         assertThat("Not enough specs found " + urls, urls, hasSize(greaterThan(0)));
-
-        var specs = SpecReader.readScriptSpec(urls, CsvSpecReader::specParser);
+        List<Object[]> specs = new ArrayList<>(SpecReader.readScriptSpec(urls, CsvSpecReader::specParser));
         var seed = Optional.ofNullable(System.getProperty("tests.seed")).map(SeedUtils::parseSeed).orElseGet(System::nanoTime);
         // forbidden aip require to pass random explicitly, however LuceneTestCase#random() is not yet initialized.
         Collections.shuffle(specs, new Random(seed));
-        Collections.sort(specs, Comparator.comparing(spec -> GROUPS_WITH_VIEWS.contains((String) spec[1])));
+        // Run tests grouped by category so the per-category data (loaded when the category changes) is set up once per
+        // category rather than thrashing. The sort is stable, so the shuffled order is kept within each category: tests are
+        // randomized inside a category, never across categories.
+        specs.sort(Comparator.<Object[], String>comparing(spec -> CsvTestsDataLoader.categoryFor((String) spec[1]).name()));
         return specs;
     }
 
@@ -487,6 +486,7 @@ public class CsvIT extends ESTestCase {
         forceBatchIndexingForInto();
         Analyzer.ResolveRefs.setNameIndexThresholdForTests(randomBoolean() ? 0 : Integer.MAX_VALUE);
 
+        switchCategoryIfNeeded(groupName);
         currentGroupName = groupName;
         // verify no prior failures
         indices.ensureNoFailures();
@@ -664,6 +664,20 @@ public class CsvIT extends ESTestCase {
         }
     }
 
+    /**
+     * Drops the previous category's indices and views when a test from a new category starts, so each category
+     * runs against exactly the data its manifest entry declares. Enrich policies and inference endpoints are left
+     * in place: they are referenced by name (not by wildcard) and so do not perturb index/view resolution.
+     */
+    private static void switchCategoryIfNeeded(String groupName) {
+        String category = CsvTestsDataLoader.categoryFor(groupName).name();
+        if (category.equals(currentCategory) == false) {
+            indices.unloadAll();
+            views.unloadAll();
+            currentCategory = category;
+        }
+    }
+
     private static void loadViews() {
         if ("ml-anomalies".equals(currentGroupName)) {
             // The reserved .ml-anomalies view is created asynchronously by the master once a .ml-anomalies-* index exists.
@@ -673,15 +687,13 @@ public class CsvIT extends ESTestCase {
             indices.maybeLoad(dataset.indexName(), dataset);
             awaitView(".ml-anomalies");
         }
-        // TODO We should instead load views once and never unload them
-        if (GROUPS_WITH_VIEWS.contains(currentGroupName)) {
-            CsvTestsDataLoader.VIEW_CONFIGS.forEach((name, view) -> {
-                if (view.requiredCapabilities().stream().allMatch(EsqlCapabilities.Cap::isEnabled)) {
-                    views.maybeLoad(name, view);
-                }
-            });
-        } else {
-            views.unloadAll();
+        // Load exactly the views this file's category declares (empty for all non-view categories). Views are
+        // index-like, so loading them only here keeps them out of wildcard resolution for every other category.
+        for (String name : CsvTestsDataLoader.categoryFor(currentGroupName).views()) {
+            CsvTestsDataLoader.ViewConfig view = CsvTestsDataLoader.VIEW_CONFIGS.get(name);
+            if (view.requiredCapabilities().stream().allMatch(EsqlCapabilities.Cap::isEnabled)) {
+                views.maybeLoad(name, view);
+            }
         }
     }
 
@@ -712,28 +724,21 @@ public class CsvIT extends ESTestCase {
     private static void loadIndices(EsqlResolveFieldsRequest request) {
         Stream.of(request.indices()).flatMap(pattern -> {
             assert pattern.contains("<") == false : "Date-math is not supported in test";
+            if (pattern.startsWith("-")) {
+                // An exclusion (e.g. "-addresses_*") loads nothing: it only removes indices that are otherwise
+                // present. Loading the excluded index would defeat category scoping and pollute later FROM * tests.
+                return Stream.empty();
+            }
             if (pattern.contains("*")) {
                 if (pattern.equals("*")) {
-                    switch (currentGroupName) {
-                        // Temporarily allow a few so they have time to migrate away
-                        case "enrich", "inlinestats", "limit", "lookup-join" -> logger.warn("stop using FROM *");
-                        // Views tests need FROM * with exclusions to test wildcard view resolution (e.g. FROM *,-employees*)
-                        case "views" -> logger.info("FROM * used in views test");
-                        default -> throw new IllegalStateException(
-                            "FROM * is not allowed in csv-spec tests because it makes them brittle. We add new data sets frequently."
-                        );
-                    }
-                    return CSV_DATASET.values().stream();
+                    // "FROM *" is category-scoped: it loads exactly the indices this file's category declares, so it
+                    // resolves the same regardless of what other data sets exist. No exclusions or whitelist needed.
+                    return CsvTestsDataLoader.categoryFor(currentGroupName).indices().stream().map(CSV_DATASET::get);
                 }
                 if (pattern.endsWith("*") == false) {
                     throw new IllegalStateException("CsvIT only supports suffix patterns but got: " + pattern);
                 }
-                String prefix = pattern.substring(pattern.startsWith("-") ? 1 : 0, pattern.length() - 1);
-                if (prefix.length() < 3) {
-                    throw new IllegalStateException(
-                        "FROM pattern* may not be short in csv-spec tests because it makes them brittle. We add new data sets frequently."
-                    );
-                }
+                String prefix = pattern.substring(0, pattern.length() - 1);
                 return CSV_DATASET.values().stream().filter(ds -> ds.indexName().startsWith(prefix));
             } else {
                 var aliasConfig = ALIAS_CONFIGS.get(pattern);
@@ -840,6 +845,27 @@ public class CsvIT extends ESTestCase {
                 }
             }
             differentialTestStrategy.afterIndexLoaded(dataset, cluster.client());
+        }
+
+        @Override
+        protected void unload(String name) {
+            logger.info("Dropping dataset [{}]", name);
+            var dataset = CSV_DATASET.get(name);
+            if (dataset != null && dataset.dataStream()) {
+                assertAcked(
+                    cluster.client()
+                        .execute(DeleteDataStreamAction.INSTANCE, new DeleteDataStreamAction.Request(TEST_REQUEST_TIMEOUT, name))
+                );
+                assertAcked(
+                    cluster.client()
+                        .execute(
+                            TransportDeleteComposableIndexTemplateAction.TYPE,
+                            new TransportDeleteComposableIndexTemplateAction.Request(CsvTestsDataLoader.DATA_STREAM_TEMPLATE_PREFIX + name)
+                        )
+                );
+            } else {
+                assertAcked(cluster.client().admin().indices().prepareDelete(name));
+            }
         }
     };
 

@@ -7,10 +7,12 @@
 
 package org.elasticsearch.xpack.esql.analysis.promql;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VerificationException;
@@ -23,6 +25,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor.TimestampBounds;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.promql.TranslatePromqlToEsqlPlan;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.parser.promql.PromqlAstTests;
@@ -62,6 +65,12 @@ public class PromqlVerifierTests extends ESTestCase {
     private final TestAnalyzer tsdb = analyzer().addIndex("test", "tsdb-mapping.json", IndexMode.TIME_SERIES)
         .stripErrorPrefix(true)
         .unmappedResolution(UnmappedResolution.NULLIFY);
+
+    /** A cluster with a node that does not know the label container functions, which still rejects the shapes that take them. */
+    private final TestAnalyzer mixedTsdb = analyzer().addIndex("test", "tsdb-mapping.json", IndexMode.TIME_SERIES)
+        .stripErrorPrefix(true)
+        .unmappedResolution(UnmappedResolution.NULLIFY)
+        .minimumTransportVersion(TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN));
 
     public void testPredictLinearArguments() {
         tsdb.error(
@@ -116,6 +125,38 @@ public class PromqlVerifierTests extends ESTestCase {
     public void testPromqlIllegalNameLabelMatcher() {
         tsdb.error(
             "PROMQL index=test step=5m (avg({__name__=~\".*foo.*\"}))",
+            containsString("regex label selectors on __name__ are not supported at this time")
+        );
+    }
+
+    /**
+     * Prometheus reads {@code {__name__!="m"}} as every metric but {@code m}; a selector here reads one metric field, so
+     * the shape is rejected rather than silently read as the metric it excludes.
+     */
+    public void testPromqlNegativeNameLabelMatcher() {
+        tsdb.error(
+            "PROMQL index=test step=5m ({__name__!=\"network.bytes_in\",pod=\"p1\"})",
+            containsString(
+                "negative label selectors on __name__ are not supported at this time [{__name__!=\"network.bytes_in\",pod=\"p1\"}]"
+            )
+        );
+        tsdb.error(
+            "PROMQL index=test step=5m (sum_over_time({__name__!=\"network.bytes_in\",pod=\"p1\"}[5m] offset 1m))",
+            containsString("negative label selectors on __name__ are not supported at this time")
+        );
+    }
+
+    /**
+     * The parser takes the metric from the first {@code __name__} matcher, so every one is checked, not only the last: a
+     * negative or regex name matcher before a plain one would otherwise pass and be read as the metric.
+     */
+    public void testPromqlEveryNameLabelMatcherIsChecked() {
+        tsdb.error(
+            "PROMQL index=test step=5m ({__name__!=\"network.bytes_out\",__name__=\"network.bytes_in\"})",
+            containsString("negative label selectors on __name__ are not supported at this time")
+        );
+        tsdb.error(
+            "PROMQL index=test step=5m ({__name__=~\"network.*\",__name__=\"network.bytes_in\"})",
             containsString("regex label selectors on __name__ are not supported at this time")
         );
     }
@@ -225,6 +266,29 @@ public class PromqlVerifierTests extends ESTestCase {
         );
     }
 
+    /**
+     * An {@code or} below a function is nested, even when it equals one of the top-level chain: the chain is a set of nodes,
+     * not of equal expressions. Accepting it failed the translation with a 500.
+     */
+    public void testNestedUnionEqualToTopLevelUnionIsRejected() {
+        String ab = "network.bytes_in or network.connections";
+        String sumAb = "sum by (host) (network.bytes_in) or sum by (host) (network.connections)";
+        String abc = "network.bytes_in or network.connections or network.bytes_out";
+        for (String query : List.of(
+            "(" + ab + ") or abs(" + ab + ")",
+            "(" + ab + ") or ceil(" + ab + ")",
+            "(" + ab + ") or -(" + ab + ")",
+            ab + " or abs(" + ab + ")",
+            "(" + sumAb + ") or abs(" + sumAb + ")",
+            "(" + abc + ") or abs(" + abc + ")"
+        )) {
+            tsdb.error(
+                "PROMQL index=test step=5m " + query,
+                containsString("set operator [or] is only supported at the top-level at this time")
+            );
+        }
+    }
+
     public void testUnionBranchLimit() {
         // A union chain becomes one UnionAll, capped by the cluster max_branch_count_per_merge when no pragma is set.
         int maxOperands = EsqlFlags.ESQL_MAX_BRANCH_COUNT_PER_MERGE.getDefault(Settings.EMPTY);
@@ -261,6 +325,21 @@ public class PromqlVerifierTests extends ESTestCase {
                 containsString("PromQL set operator [or] supports up to [" + cap + "] operands, got [" + (cap + 1) + "]"),
                 containsString("[max_branch_count_per_merge] query pragma")
             )
+        );
+    }
+
+    /** Two equal {@code or}s of the chain are two nodes, and both count toward the operand limit. */
+    public void testUnionBranchLimitCountsEqualUnions() {
+        int cap = 3;
+        TestAnalyzer analyzer = analyzer().addIndex("test", "tsdb-mapping.json", IndexMode.TIME_SERIES)
+            .stripErrorPrefix(true)
+            .unmappedResolution(UnmappedResolution.NULLIFY)
+            .configuration(
+                configuration(new QueryPragmas(Settings.builder().put(QueryPragmas.MAX_BRANCH_COUNT_PER_MERGE.getKey(), cap).build()))
+            );
+        analyzer.error(
+            "PROMQL index=test step=5m (network.bytes_in or network.connections) or (network.bytes_in or network.connections)",
+            containsString("PromQL set operator [or] supports up to [" + cap + "] operands, got [4]")
         );
     }
 
@@ -568,7 +647,7 @@ public class PromqlVerifierTests extends ESTestCase {
                 "limit_ratio(0.5, network.bytes_in)",
                 "sum without (host) (network.bytes_in)"
             )) {
-                tsdb.error(
+                mixedTsdb.error(
                     "PROMQL index=test step=5m " + function + buckets + ")",
                     containsString(
                         "over topk, bottomk, limitk, limit_ratio or a WITHOUT aggregate is not supported at this time "
@@ -598,8 +677,10 @@ public class PromqlVerifierTests extends ESTestCase {
 
     /** A native histogram aggregated with {@code without} is rejected like classic buckets are. */
     public void testNativeHistogramOverWithoutIsRejected() {
+        // Only where a node does not know the label container functions.
         TestAnalyzer nativeHistograms = analyzer().addIndex("exp_histo", "exp_histo_sample-mappings.json", IndexMode.TIME_SERIES)
-            .stripErrorPrefix(true);
+            .stripErrorPrefix(true)
+            .minimumTransportVersion(TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN));
         for (String rejected : List.of(
             "histogram_quantile(0.5, sum without (instance) (responseTime))",
             "histogram_fraction(0, 0.2, sum without (instance) (responseTime))"
@@ -668,28 +749,39 @@ public class PromqlVerifierTests extends ESTestCase {
         );
     }
 
+    /** Where a node does not know the label container functions a sort stays at the top level, as before them. */
     public void testSortRejectedBelowValueTransformation() {
-        tsdb.error(
+        mixedTsdb.error(
             "PROMQL index=test step=5m abs(sort(network.bytes_in))",
             containsString("[sort] is only supported at the top-level at this time")
         );
     }
 
     public void testSortDescRejectedBelowAggregate() {
-        tsdb.error(
+        mixedTsdb.error(
             "PROMQL index=test step=5m sum(sort_desc(network.bytes_in))",
             containsString("[sort_desc] is only supported at the top-level at this time")
         );
     }
 
     public void testSortRejectedBelowReduction() {
-        tsdb.error(
+        mixedTsdb.error(
             "PROMQL index=test step=5m topk(1, sort(network.bytes_in))",
             containsString("[sort] is only supported at the top-level at this time")
         );
     }
 
-    /** The outermost position is the supported one: only an enclosing function makes a sort unreachable. */
+    /** Below the top level a sort passes its input through, as in Prometheus. */
+    public void testSortBelowTopLevelResolves() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
+        TestAnalyzer analyzer = analyzer().addIndex("test", "tsdb-mapping.json", IndexMode.TIME_SERIES)
+            .unmappedResolution(UnmappedResolution.NULLIFY)
+            .minimumTransportVersion(TransportVersion.current());
+        for (String query : List.of("abs(sort(network.bytes_in))", "sum(sort_desc(network.bytes_in))", "topk(1, sort(network.bytes_in))")) {
+            assertTrue(query, analyzer.query("PROMQL index=test time=\"2025-10-31T00:00:00Z\" " + query).resolved());
+        }
+    }
+
     public void testSortAtTopLevelWrappingAnotherFunctionResolves() {
         assertTrue(tsdb.query("PROMQL index=test time=\"2025-10-31T00:00:00Z\" sort(abs(network.bytes_in))").resolved());
     }

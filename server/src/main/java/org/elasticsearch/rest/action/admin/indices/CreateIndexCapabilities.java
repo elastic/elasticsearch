@@ -85,6 +85,11 @@ public class CreateIndexCapabilities {
      */
     private static final String DYNAMIC_FLATTENED_CAPABILITY = "dynamic_flattened";
 
+    /**
+     * Strictly columnar indices drop their null array elements, so yaml tests can gate on it and skip on older nodes that still keep them.
+     */
+    private static final String COLUMNAR_DROPS_NULL_ELEMENTS_CAPABILITY = "columnar_drops_null_elements";
+
     private static final Set<String> CAPABILITIES;
 
     static {
@@ -103,6 +108,7 @@ public class CreateIndexCapabilities {
         caps.add(VECTORDB_DOCUMENT_INDEX_MODE_CAPABILITY);
         caps.add(DOC_VALUES_ON_FAILURE_CAPABILITY);
         caps.add(VECTORDB_COLUMNAR_INDEX_MODE_CAPABILITY);
+        caps.add(COLUMNAR_DROPS_NULL_ELEMENTS_CAPABILITY);
         caps.add(SLICE_INDEXING_CAPABILITY);
         if (FlattenedFieldMapper.UNMAPPED_FIELDS_FEATURE_FLAG.isEnabled()) {
             caps.add(DYNAMIC_FLATTENED_CAPABILITY);

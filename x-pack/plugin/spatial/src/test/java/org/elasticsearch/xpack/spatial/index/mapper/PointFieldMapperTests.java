@@ -10,8 +10,13 @@ import org.apache.lucene.document.XYDocValuesField;
 import org.apache.lucene.geo.GeoEncodingUtils;
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.geo.GeometryTestUtils;
 import org.elasticsearch.geometry.Point;
+import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.DocumentParsingException;
 import org.elasticsearch.index.mapper.MappedFieldType;
@@ -19,6 +24,7 @@ import org.elasticsearch.index.mapper.Mapper;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.ParsedDocument;
 import org.elasticsearch.index.mapper.SourceToParse;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xpack.spatial.common.CartesianPoint;
@@ -31,6 +37,7 @@ import java.util.Map;
 
 import static org.elasticsearch.geometry.utils.Geohash.stringEncode;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
@@ -560,5 +567,31 @@ public class PointFieldMapperTests extends CartesianFieldMapperTests {
     protected boolean supportsDynamicallyAddedMultiFields() {
         // multi-fields have no effect on a point field, and adding one is only warned about
         return false;
+    }
+
+    public void testColumnarKeepsArrayOrder() throws IOException {
+        DocumentMapper mapper = columnarDocumentMapper(IndexVersions.COLUMNAR_PRESERVES_ARRAY_ORDER);
+        assertThat(mapper.mappers().getMapper("field").getOffsetFieldName(), equalTo("field.offsets"));
+        assertThat(
+            syntheticSource(mapper, b -> b.array("field", "POINT (57.5 44.5)", "POINT (19.5 39.5)", "POINT (57.5 44.5)")),
+            equalTo("{\"field\":[{\"x\":57.5,\"y\":44.5},{\"x\":19.5,\"y\":39.5},{\"x\":57.5,\"y\":44.5}]}")
+        );
+    }
+
+    /** An index created before {@link IndexVersions#COLUMNAR_PRESERVES_ARRAY_ORDER} keeps returning the points sorted. */
+    public void testColumnarBeforeArrayOrderSortsValues() throws IOException {
+        DocumentMapper mapper = columnarDocumentMapper(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_PRESERVES_ARRAY_ORDER));
+        assertNull(mapper.mappers().getMapper("field").getOffsetFieldName());
+        ParsedDocument doc = mapper.parse(source(b -> b.array("field", "POINT (57.5 44.5)", "POINT (19.5 39.5)", "POINT (57.5 44.5)")));
+        assertThat(doc.rootDoc().getFields("field.offsets"), empty());
+        assertThat(
+            syntheticSource(mapper, b -> b.array("field", "POINT (57.5 44.5)", "POINT (19.5 39.5)", "POINT (57.5 44.5)")),
+            equalTo("{\"field\":[{\"x\":19.5,\"y\":39.5},{\"x\":57.5,\"y\":44.5},{\"x\":57.5,\"y\":44.5}]}")
+        );
+    }
+
+    private DocumentMapper columnarDocumentMapper(IndexVersion version) throws IOException {
+        Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
+        return createMapperService(version, settings, fieldMapping(b -> b.field("type", "point"))).documentMapper();
     }
 }

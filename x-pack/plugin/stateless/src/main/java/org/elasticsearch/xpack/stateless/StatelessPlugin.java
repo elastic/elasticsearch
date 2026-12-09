@@ -1438,8 +1438,6 @@ public class StatelessPlugin extends Plugin
             TimeSlottedAccumulator.TIME_SLOTS_GRANULARITY_SETTING,
             TimeSlottedAccumulator.TIME_SLOTS_PAST_COUNT_SETTING,
             TimeSlottedAccumulator.TIME_SLOTS_FUTURE_COUNT_SETTING,
-            SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING,
-            SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_PREFETCH_COMMITS_ENABLED_SETTING,
             SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_OPEN_ENGINE_DURING_WARMING_ENABLED_SETTING,
             SharedBlobCacheWarmingService.UPLOAD_PREWARM_MAX_SIZE_SETTING,
             SharedBlobCacheWarmingService.WARM_BYTE_RANGE_THROTTLE_RATIO_SETTING,

@@ -1475,6 +1475,7 @@ public class AzureOpenAiServiceTests extends InferenceServiceTestCase {
                               },
                               "configurations": {
                                   "tenant_id": {
+                                      "authentication_method": "oauth2",
                                       "description": "The directory tenant that you want to request permission from.",
                                       "label": "OAuth2 Tenant ID",
                                       "required": false,
@@ -1488,6 +1489,7 @@ public class AzureOpenAiServiceTests extends InferenceServiceTestCase {
                                       ]
                                   },
                                   "api_key": {
+                                      "authentication_method": "api_key",
                                       "description": "You must provide exactly one of API key, Entra ID, or OAuth2 client secret.",
                                       "label": "API Key",
                                       "required": false,
@@ -1540,6 +1542,7 @@ public class AzureOpenAiServiceTests extends InferenceServiceTestCase {
                                       ]
                                   },
                                   "client_secret": {
+                                      "authentication_method": "oauth2",
                                       "description": "You must provide exactly one of API key, Entra ID, or OAuth2 client secret.",
                                       "label": "OAuth2 Client Secret",
                                       "required": false,
@@ -1553,6 +1556,7 @@ public class AzureOpenAiServiceTests extends InferenceServiceTestCase {
                                       ]
                                   },
                                   "scopes": {
+                                      "authentication_method": "oauth2",
                                       "description": "The permissions that the application is requesting.",
                                       "label": "OAuth2 Scopes",
                                       "required": false,
@@ -1592,6 +1596,7 @@ public class AzureOpenAiServiceTests extends InferenceServiceTestCase {
                                       ]
                                   },
                                   "client_id": {
+                                      "authentication_method": "oauth2",
                                       "description": "ID of application registered with the authorization server.",
                                       "label": "OAuth2 Client ID",
                                       "required": false,

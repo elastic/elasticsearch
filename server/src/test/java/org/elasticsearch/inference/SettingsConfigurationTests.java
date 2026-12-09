@@ -9,20 +9,27 @@
 
 package org.elasticsearch.inference;
 
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.inference.configuration.AuthenticationMethod;
+import org.elasticsearch.inference.configuration.SettingsConfigurationFieldType;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.ToXContent;
+import org.elasticsearch.xcontent.XContentParseException;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
+import java.util.EnumSet;
 import java.util.Map;
 
 import static org.elasticsearch.common.xcontent.XContentHelper.toXContent;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertToXContentEquivalent;
 import static org.hamcrest.CoreMatchers.equalTo;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.not;
 
 public class SettingsConfigurationTests extends ESTestCase {
 
@@ -114,5 +121,52 @@ public class SettingsConfigurationTests extends ESTestCase {
         } else {
             assertFalse(configFieldAsMap.containsKey("type"));
         }
+
+        if (configField.getAuthenticationMethod() != null) {
+            assertThat(configFieldAsMap.get("authentication_method"), equalTo(configField.getAuthenticationMethod().toString()));
+        } else {
+            assertFalse(configFieldAsMap.containsKey("authentication_method"));
+        }
+    }
+
+    public void testToXContent_WithAuthenticationMethod() throws IOException {
+        String content = XContentHelper.stripWhitespace("""
+            {
+               "label": "OAuth2 Client ID",
+               "required": false,
+               "sensitive": false,
+               "updatable": true,
+               "type": "str",
+               "supported_task_types": ["text_embedding"],
+               "authentication_method": "oauth2"
+            }
+            """);
+
+        SettingsConfiguration configuration = SettingsConfiguration.fromXContentBytes(new BytesArray(content), XContentType.JSON);
+        assertThat(configuration.getAuthenticationMethod(), equalTo(AuthenticationMethod.OAUTH2));
+        assertToXContentEquivalent(new BytesArray(content), toXContent(configuration, XContentType.JSON, true), XContentType.JSON);
+    }
+
+    public void testToXContent_WithoutAuthenticationMethod_OmitsField() throws IOException {
+        var configuration = new SettingsConfiguration.Builder(EnumSet.of(TaskType.TEXT_EMBEDDING)).setLabel("Model ID")
+            .setType(SettingsConfigurationFieldType.STRING)
+            .build();
+        assertNull(configuration.getAuthenticationMethod());
+        assertThat(Strings.toString(configuration), not(containsString("authentication_method")));
+    }
+
+    public void testFromXContent_UnknownAuthenticationMethod_Throws() throws IOException {
+        String content = XContentHelper.stripWhitespace("""
+            {
+               "label": "Field",
+               "supported_task_types": ["text_embedding"],
+               "authentication_method": "unknown"
+            }
+            """);
+
+        expectThrows(
+            XContentParseException.class,
+            () -> SettingsConfiguration.fromXContentBytes(new BytesArray(content), XContentType.JSON)
+        );
     }
 }

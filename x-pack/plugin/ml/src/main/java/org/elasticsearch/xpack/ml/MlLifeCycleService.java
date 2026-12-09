@@ -212,7 +212,12 @@ public class MlLifeCycleService {
 
     private synchronized void vacate(ClusterState state, Collection<String> shutdownNodeIds, Clock clock) {
         String reason = "previously assigned node [" + state.nodes().getLocalNode().getName() + "] is shutting down";
-        if (useAutoVacatingJobsLimit == false) {
+        // The master assigns waiting jobs in no fixed order, so jobs beyond what one assignment pass can open may wait for
+        // most of the drain.
+        int limit = receivingCapacity(state, shutdownNodeIds);
+        // With no ML node to receive them, vacated jobs cannot open until a node joins. Batching would then hand over
+        // one job per in-flight timeout and keep the node draining for hours.
+        if (useAutoVacatingJobsLimit == false || limit == 0) {
             datafeedRunner.vacateAllDatafeedsOnThisNode(reason);
             autodetectProcessManager.vacateOpenJobsOnThisNode();
             return;
@@ -220,9 +225,6 @@ public class MlLifeCycleService {
         Instant now = clock.instant();
         String localNodeId = state.nodes().getLocalNodeId();
         PersistentTasksCustomMetadata tasks = state.metadata().getProject().custom(PersistentTasksCustomMetadata.TYPE);
-        // The master assigns waiting jobs in no fixed order, so jobs beyond what one assignment pass can open may wait for
-        // most of the drain.
-        int limit = receivingCapacity(state, shutdownNodeIds);
         int share = vacateShare(limit - countJobsInFlight(tasks, shutdownNodeIds, localNodeId, now), state, shutdownNodeIds);
         if (share > 0) {
             // The datafeed must stop before its job's process closes, so it does not send data to a closed process.
@@ -282,14 +284,17 @@ public class MlLifeCycleService {
     }
 
     /**
-     * The number of jobs that ML nodes not shutting down can open at the same time, at least 1.
-     * With no room, 1 waiting job still lets autoscaling see the demand.
+     * The number of jobs that ML nodes not shutting down can open at the same time: 0 if there are no such nodes,
+     * otherwise at least 1.
      */
     private int receivingCapacity(ClusterState state, Collection<String> shutdownNodeIds) {
         long receivingNodes = state.nodes()
             .stream()
             .filter(node -> MachineLearning.isMlNode(node) && shutdownNodeIds.contains(node.getId()) == false)
             .count();
+        if (receivingNodes == 0) {
+            return 0;
+        }
         return (int) Math.max(1, Math.min(Integer.MAX_VALUE, receivingNodes * concurrentJobAllocations));
     }
 

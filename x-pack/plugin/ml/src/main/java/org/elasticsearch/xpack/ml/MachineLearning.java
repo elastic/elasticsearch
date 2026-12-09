@@ -677,7 +677,8 @@ public class MachineLearning extends Plugin
 
     /**
      * When true, nodes marked for shutdown hand over only as many anomaly detection jobs at the same time as the
-     * ML nodes not shutting down can open, see {@link #CONCURRENT_JOB_ALLOCATIONS}. When false, they hand over all jobs at once.
+     * ML nodes not shutting down can open, see {@link #CONCURRENT_JOB_ALLOCATIONS}.
+     * When false, or when no ML node can receive jobs, they hand over all jobs at once.
      */
     public static final Setting<Boolean> USE_AUTO_VACATING_JOBS_LIMIT = Setting.boolSetting(
         "xpack.ml.use_auto_vacating_jobs_limit",

@@ -654,7 +654,7 @@ public class MlLifeCycleServiceTests extends ESTestCase {
         when(autodetectProcessManager.numberOfJobsNotYetVacating()).thenReturn(1);
 
         createService(1).signalGracefulShutdown(
-            stateWithLocalNode(tasks, "node-3"),
+            withMlNode4(stateWithLocalNode(tasks, "node-3")),
             List.of("node-2", "node-3"),
             fixedClock(Instant.now())
         );
@@ -673,13 +673,13 @@ public class MlLifeCycleServiceTests extends ESTestCase {
         );
         Clock clock = fixedClock(Instant.now());
 
-        ClusterState localNode2 = ClusterState.builder(stateWithLocalNode(tasks, "node-2"))
+        ClusterState localNode2 = ClusterState.builder(withMlNode4(stateWithLocalNode(tasks, "node-2")))
             .metadata(Metadata.builder(stateWithLocalNode(tasks, "node-2").metadata()).putCustom(NodesShutdownMetadata.TYPE, shutdowns))
             .build();
         createService(1).signalGracefulShutdown(localNode2, List.of("node-2", "node-3"), clock);
         verify(autodetectProcessManager, never()).vacateOpenJobsOnThisNode(anyInt(), any());
 
-        ClusterState localNode3 = ClusterState.builder(stateWithLocalNode(tasks, "node-3"))
+        ClusterState localNode3 = ClusterState.builder(withMlNode4(stateWithLocalNode(tasks, "node-3")))
             .metadata(Metadata.builder(stateWithLocalNode(tasks, "node-3").metadata()).putCustom(NodesShutdownMetadata.TYPE, shutdowns))
             .build();
         createService(1).signalGracefulShutdown(localNode3, List.of("node-2", "node-3"), clock);
@@ -709,6 +709,19 @@ public class MlLifeCycleServiceTests extends ESTestCase {
         createService(0).signalGracefulShutdown(stateWithLocalNode2(tasks), List.of("node-2"), fixedClock(Instant.now()));
 
         verify(autodetectProcessManager).vacateOpenJobsOnThisNode(eq(1), any());
+    }
+
+    public void testNoReceivingMlNodeShouldVacateAllJobsAndDatafeedsAtOnce() {
+        PersistentTasksCustomMetadata.Builder tasks = PersistentTasksCustomMetadata.builder();
+        addJob(tasks, "job-2", "node-2", JobState.OPENED);
+        addJob(tasks, "job-3", "node-3", JobState.OPENED);
+
+        // node-1 has no ml role, so no node can open the jobs and batching would only delay the shutdown.
+        createService(2).signalGracefulShutdown(stateWithLocalNode2(tasks), List.of("node-2", "node-3"), fixedClock(Instant.now()));
+
+        verify(datafeedRunner).vacateAllDatafeedsOnThisNode(REASON);
+        verify(autodetectProcessManager).vacateOpenJobsOnThisNode();
+        verify(autodetectProcessManager, never()).vacateOpenJobsOnThisNode(anyInt(), any());
     }
 
     public void testAutoLimitOffShouldVacateAllJobsAndDatafeedsAtOnce() {

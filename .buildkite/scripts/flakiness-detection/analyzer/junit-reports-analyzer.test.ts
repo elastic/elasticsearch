@@ -603,6 +603,168 @@ ${cases}
         "org.example.OtherTests": false,
       });
     });
+
+    test("two roots that each keep the pattern add up to the two failures the rule needs", async () => {
+      const keeps = () => mkTmpReports([file("a", [pass("testLeaks"), fail("testLeaks")])]);
+      const report = await analyzeReports([await keeps(), await keeps()], undefined, []);
+      expect(report.perTest.map((t) => [t.method, t.failures, t.iterationDependent])).toEqual([["testLeaks", 2, true]]);
+    });
+
+    test("interleaved cases of several methods in one file are tracked per row", async () => {
+      expect(
+        await flags(file("a", [pass("testA"), pass("testB"), fail("testA"), fail("testB"), fail("testA"), pass("testB")]))
+      ).toEqual({ testA: true, testB: false });
+    });
+
+    test("a single failure is not enough even when another file passes", async () => {
+      expect(await flags(file("a", [pass("testOnce"), fail("testOnce")]), file("b", [pass("testOnce")]))).toEqual({ testOnce: false });
+    });
+
+    test("a pass between failures breaks the pattern", async () => {
+      expect(await flags(file("a", [pass("testAlternates"), fail("testAlternates"), pass("testAlternates"), fail("testAlternates")]))).toEqual({
+        testAlternates: false,
+      });
+    });
+
+    test("skipped cases and markers after a single failure do not make up the two failures", async () => {
+      expect(
+        await flags(
+          file("a", [
+            pass("testOnce"),
+            fail("testOnce"),
+            skip("testOnce"),
+            fail("testOnce", "Test abandoned because suite timeout was reached.", "java.lang.Exception"),
+            fail("testOnce", "Failed to get a temporary name too many times", "java.lang.RuntimeException"),
+          ])
+        )
+      ).toEqual({ testOnce: false });
+    });
+
+    test("failures of every counted kind after the first pass keep the pattern", async () => {
+      const report = await analyzeReports(
+        [
+          await mkTmpReports([
+            file("a", [
+              pass("testKinds"),
+              fail("testKinds"),
+              `  <testcase classname="${CLASS}" name="testKinds"><error type="java.lang.RuntimeException" message="kaboom"/></testcase>`,
+              fail("testKinds", "boom", ""),
+            ]),
+          ]),
+        ],
+        undefined,
+        []
+      );
+      expect(report.perTest).toEqual([
+        expect.objectContaining({ method: "testKinds", failureKinds: ["assertion", "error", "other"], iterationDependent: true }),
+      ]);
+    });
+
+    test("exempted failures count toward the pattern", async () => {
+      const report = await analyzeReports(
+        [
+          await mkTmpReports([
+            file("a", [pass("testListed"), fail("testListed"), fail("testListed"), fail("testFailsFirst"), pass("testFailsFirst"), fail("testFailsFirst")]),
+          ]),
+        ],
+        undefined,
+        [{ className: CLASS, reason: "Leaks." }]
+      );
+      expect(report.totals.exemptedFailures).toBe(4);
+      expect(report.totals.realFailures).toBe(0);
+      expect(report.perTest).toEqual([
+        expect.objectContaining({ method: "testListed", passes: 1, failures: 2, exemptReason: "Leaks.", iterationDependent: true }),
+        expect.objectContaining({ method: "testFailsFirst", passes: 1, failures: 2, exemptReason: "Leaks.", iterationDependent: false }),
+      ]);
+    });
+
+    test("seeded iterations of a method are one row for the rule", async () => {
+      expect(
+        await flags(file("a", [pass("testLeaks {seed=[AAAA:1]}"), fail("testLeaks {seed=[AAAA:2]}"), fail("testLeaks {seed=[AAAA:3]}")]))
+      ).toEqual({ testLeaks: true });
+    });
+
+    test("parameterised variants are separate rows", async () => {
+      expect(
+        await flags(
+          file("a", [
+            pass("testParam {p0=a}"),
+            fail("testParam {p0=b}"),
+            fail("testParam {p0=a}"),
+            pass("testParam {p0=b}"),
+            fail("testParam {p0=a}"),
+            fail("testParam {p0=b}"),
+          ])
+        )
+      ).toEqual({ "testParam {p0=a}": true, "testParam {p0=b}": false });
+    });
+
+    test("YAML re-runs relocated under flakiness-iters, one case per test per file, are never flagged", async () => {
+      const create = "test {yaml=indices.create/10_basic/Create index}";
+      const match = "test {yaml=search/20_query/Match query}";
+      const report = await analyzeReports(
+        [
+          await mkTmpReports([
+            file("flakiness-iters/iter-1/rest-api-spec", [pass(create), fail(match)]),
+            file("flakiness-iters/iter-2/rest-api-spec", [fail(create), fail(match)]),
+            file("flakiness-iters/iter-3/rest-api-spec", [fail(create), fail(match)]),
+          ]),
+        ],
+        undefined,
+        []
+      );
+      expect(report.perTest.map((t) => [t.method, t.passes, t.failures, t.iterationDependent])).toEqual([
+        [create, 1, 2, false],
+        [match, 0, 3, false],
+      ]);
+    });
+
+    test("a flagged row keeps its counts, totals and batches", async () => {
+      const root = await mkTmpReports([
+        file("flakiness-iters/iter-1/server", [
+          pass("testLeaks"),
+          fail("testLeaks"),
+          fail("testLeaks"),
+          pass("testOk"),
+          pass("testOk"),
+          pass("testOk"),
+        ]),
+        file("flakiness-iters/iter-2/server", [pass("testLeaks"), fail("testLeaks"), pass("testOk"), pass("testOk")]),
+      ]);
+      const report = await analyzeReports([root], undefined, []);
+      expect(report.totals).toEqual({
+        iterations: 10,
+        realFailures: 3,
+        exemptedFailures: 0,
+        suiteTimeoutMarkers: 0,
+        tempDirExhaustedMarkers: 0,
+        successfulCases: 7,
+      });
+      expect(
+        report.batches
+          .map((b) => ({ ...b, reportPath: b.reportPath.slice(root.length + 1) }))
+          .sort((a, b) => a.reportPath.localeCompare(b.reportPath))
+      ).toEqual([
+        {
+          reportPath: "flakiness-iters/iter-1/server/build/test-results/test/TEST-org.example.LeakTests.xml",
+          totalCases: 6,
+          failed: 2,
+          suiteTimeoutMarkers: 0,
+          tempDirExhaustedMarkers: 0,
+        },
+        {
+          reportPath: "flakiness-iters/iter-2/server/build/test-results/test/TEST-org.example.LeakTests.xml",
+          totalCases: 4,
+          failed: 1,
+          suiteTimeoutMarkers: 0,
+          tempDirExhaustedMarkers: 0,
+        },
+      ]);
+      expect(report.perTest.map((t) => [t.method, t.passes, t.failures, t.failureKinds, t.exemptReason, t.iterationDependent])).toEqual([
+        ["testLeaks", 2, 3, ["assertion", "assertion", "assertion"], undefined, true],
+        ["testOk", 5, 0, [], undefined, false],
+      ]);
+    });
   });
 });
 

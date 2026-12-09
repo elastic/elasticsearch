@@ -321,4 +321,105 @@ describe("renderMarkdown with iteration-dependent rows", () => {
     expect(md).not.toContain("passed their first iteration");
     expect(md).toBe(render(rows.map(({ iterationDependent: _, ...rest }) => rest as TestSummary)));
   });
+
+  const between = (md: string, from: string, to: string) => {
+    const lines = md.split("\n");
+    expect(lines).toContain(from);
+    expect(lines).toContain(to);
+    return lines.slice(lines.indexOf(from), lines.indexOf(to) + 1);
+  };
+  const REAL_TABLE = ["### Failures by test", "| Class | Method | Pass | Fail | Kinds |", "| --- | --- | ---: | ---: | --- |"];
+  const NON_BLOCKING_TABLE = ["### Non-blocking failures", "| Class | Method | Pass | Fail | Reason |", "| --- | --- | ---: | ---: | --- |"];
+
+  test("the note follows all rows of the Failures by test table and lists them in table order, not by name", () => {
+    const report = {
+      batches: [],
+      tempDirExhaustedClasses: [],
+      perTest: [row("alpha", 2, true), row("mike", 3, false), row("zulu", 4, true)],
+      totals: { iterations: 12, realFailures: 9, exemptedFailures: 0, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0, successfulCases: 3 },
+    };
+    const md = renderMarkdown(report);
+    expect(between(md, "### Failures by test", "### Example failure messages")).toEqual([
+      ...REAL_TABLE,
+      "| X | zulu | 1 | 4 | assertion x4 |",
+      "| X | mike | 1 | 3 | assertion x3 |",
+      "| X | alpha | 1 | 2 | assertion x2 |",
+      "",
+      ...NOTE("X.zulu", "X.alpha"),
+      "",
+      "### Example failure messages",
+    ]);
+    expect(severity(report)).toBe("error");
+  });
+
+  test("the note follows all rows of the Non-blocking failures table and lists them in table order, not by name", () => {
+    const md = render([row("real", 1, false), row("alpha", 2, true, "Leaks."), row("omega", 4, false, "Leaks."), row("zulu", 3, true, "Leaks.")]);
+    expect(between(md, "### Failures by test", "### Example failure messages")).toEqual([
+      ...REAL_TABLE,
+      "| X | real | 1 | 1 | assertion |",
+      "",
+      ...NON_BLOCKING_TABLE,
+      "| X | omega | 1 | 4 | Leaks. |",
+      "| X | zulu | 1 | 3 | Leaks. |",
+      "| X | alpha | 1 | 2 | Leaks. |",
+      "",
+      ...NOTE("X.zulu", "X.alpha"),
+      "",
+      "### Example failure messages",
+    ]);
+  });
+
+  test("each table gets its own note, naming parameterised rows with their parameters", () => {
+    const md = render([row("testLeaks", 2, true), row("testParam {p0=a}", 3, true, "Leaks.")]);
+    expect(between(md, "### Failures by test", "### Example failure messages")).toEqual([
+      ...REAL_TABLE,
+      "| X | testLeaks | 1 | 2 | assertion x2 |",
+      "",
+      ...NOTE("X.testLeaks"),
+      "",
+      ...NON_BLOCKING_TABLE,
+      "| X | testParam {p0=a} | 1 | 3 | Leaks. |",
+      "",
+      ...NOTE("X.testParam {p0=a}"),
+      "",
+      "### Example failure messages",
+    ]);
+  });
+
+  test("a truncated Non-blocking failures table gets the note after its _Showing_ line, naming only the rows shown", () => {
+    const perTest = [row("hidden", 1, true, "Leaks."), ...Array.from({ length: 100 }, (_, i) => row(`shown${i}`, 2, i === 7, "Leaks."))];
+    const md = render(perTest);
+    expect(md.split("\n").filter((l) => l.startsWith("| X | shown"))).toHaveLength(100);
+    expect(after(md, "_Showing 100 of 101 failing tests on the non-blocking list; see job logs._", 7)).toEqual([
+      "",
+      ...NOTE("X.shown7"),
+      "",
+      "### Example failure messages",
+    ]);
+    expect(md).not.toContain("`X.hidden`");
+    expect(md.split("> These tests passed their first iteration")).toHaveLength(2);
+  });
+
+  test("a flagged exempted-only report stays a warning, with no real failures table", () => {
+    const report = {
+      batches: [],
+      tempDirExhaustedClasses: [],
+      perTest: [row("testLeak", 2, true, "Leaks.")],
+      totals: { iterations: 3, realFailures: 0, exemptedFailures: 2, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0, successfulCases: 1 },
+    };
+    const md = renderMarkdown(report);
+    expect(severity(report)).toBe("warning");
+    expect(md).not.toContain(CONTACT_NOTE);
+    expect(md).not.toContain("### Failures by test");
+    expect(between(md, "_No real failures recorded._", "### Example failure messages")).toEqual([
+      "_No real failures recorded._",
+      "",
+      ...NON_BLOCKING_TABLE,
+      "| X | testLeak | 1 | 2 | Leaks. |",
+      "",
+      ...NOTE("X.testLeak"),
+      "",
+      "### Example failure messages",
+    ]);
+  });
 });

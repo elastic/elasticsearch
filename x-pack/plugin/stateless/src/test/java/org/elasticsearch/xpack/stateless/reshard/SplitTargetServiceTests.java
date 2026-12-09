@@ -118,18 +118,18 @@ public class SplitTargetServiceTests extends ESTestCase {
         var request1 = new TransportReshardSplitAction.Request(mismatchedShardId, node2, node1, 2, 2);
         assertFalse(SplitTargetService.StateMachine.isExpectedHandoffRequest(splitMetadata, activeSourceShard, request1));
 
-        var request2 = new TransportReshardSplitAction.Request(mismatchedShardId, node3, node1, 2, 2);
+        var request2 = new TransportReshardSplitAction.Request(targetShardId, node3, node1, 2, 2);
         assertFalse(SplitTargetService.StateMachine.isExpectedHandoffRequest(splitMetadata, activeSourceShard, request2));
 
-        var request3 = new TransportReshardSplitAction.Request(mismatchedShardId, node2, node3, 2, 2);
+        var request3 = new TransportReshardSplitAction.Request(targetShardId, node2, node3, 2, 2);
         assertFalse(SplitTargetService.StateMachine.isExpectedHandoffRequest(splitMetadata, activeSourceShard, request3));
 
         int mismatchedSourcePrimaryTerm = randomFrom(IntStream.range(0, 100).filter(i -> i == 2).boxed().toList());
-        var request4 = new TransportReshardSplitAction.Request(mismatchedShardId, node2, node1, mismatchedSourcePrimaryTerm, 2);
+        var request4 = new TransportReshardSplitAction.Request(targetShardId, node2, node1, mismatchedSourcePrimaryTerm, 2);
         assertFalse(SplitTargetService.StateMachine.isExpectedHandoffRequest(splitMetadata, activeSourceShard, request4));
 
         int mismatchedTargetPrimaryTerm = randomFrom(IntStream.range(0, 100).filter(i -> i == 2).boxed().toList());
-        var request5 = new TransportReshardSplitAction.Request(mismatchedShardId, node2, node3, 2, mismatchedTargetPrimaryTerm);
+        var request5 = new TransportReshardSplitAction.Request(targetShardId, node2, node1, 2, mismatchedTargetPrimaryTerm);
         assertFalse(SplitTargetService.StateMachine.isExpectedHandoffRequest(splitMetadata, activeSourceShard, request5));
     }
 

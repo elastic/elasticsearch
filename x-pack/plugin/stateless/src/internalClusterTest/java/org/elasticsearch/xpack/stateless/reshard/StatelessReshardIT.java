@@ -152,6 +152,7 @@ import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
 import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService;
 import org.elasticsearch.xpack.stateless.objectstore.gc.ObjectStoreGCTask;
+import org.elasticsearch.xpack.stateless.recovery.TransportStatelessPrimaryRelocationHandoffAction;
 import org.hamcrest.Matcher;
 import org.junit.Assert;
 
@@ -5739,22 +5740,18 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
     }
 
     public void testTargetShardRetriesTimeOutWhenSourceShardIsNotAvailable() {
-        var masterNode = startMasterOnlyNode();
-        var indexNodeA = startIndexNode(
-            Settings.builder().put(ObjectStoreService.TYPE_SETTING.getKey(), ObjectStoreService.ObjectStoreType.MOCK).build()
+        startMasterOnlyNode();
+        startIndexNode(
+            Settings.builder().put(SplitTargetService.START_SPLIT_RETRY_TIMEOUT.getKey(), TimeValue.timeValueMillis(250)).build()
         );
-        startSearchNode();
-        ensureStableCluster(3);
-
-        // Disable rebalancing so the target shard doesn't get moved.
-        updateClusterSettings(
-            Settings.builder()
-                .put(EnableAllocationDecider.CLUSTER_ROUTING_REBALANCE_ENABLE_SETTING.getKey(), "none")
-                .put(IndexBalanceConstraintSettings.INDEX_BALANCE_DECIDER_ENABLED_SETTING.getKey(), false)
-        );
+        startSearchNodes(2);
+        ensureStableCluster(4);
 
         final String indexName = randomAlphaOfLength(10).toLowerCase(Locale.ROOT);
-        createIndex(indexName, indexSettings(1, 1).build());
+        createIndex(
+            indexName,
+            indexSettings(1, 1).put(ShardsLimitAllocationDecider.INDEX_TOTAL_SHARDS_PER_NODE_SETTING.getKey(), 1).build()
+        );
         ensureGreen(indexName);
         final Index index = resolveIndex(indexName);
 
@@ -5763,38 +5760,33 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         refresh(indexName);
         assertHitCount(prepareSearch(indexName), numDocs);
 
-        // Spin up new index node which will host the target shard
-        var indexNodeB = startIndexNode(
+        // Disable rebalancing so that the source shard doesn't move until we want it to.
+        updateClusterSettings(Settings.builder().put(EnableAllocationDecider.CLUSTER_ROUTING_REBALANCE_ENABLE_SETTING.getKey(), "none"));
+
+        // Block relocation from completion.
+        var blockRelocation = new CountDownLatch(1);
+        var sourceShardNode = findIndexNode(index, 0);
+        MockTransportService.getInstance(sourceShardNode.getName()).addSendBehavior((connection, requestId, action, request, options) -> {
+            if (action.equals(TransportStatelessPrimaryRelocationHandoffAction.PRIMARY_CONTEXT_HANDOFF_ACTION_NAME)) {
+                safeAwait(blockRelocation);
+            }
+            connection.sendRequest(requestId, action, request, options);
+        });
+
+        // And relocate the source.
+        var otherNode = startIndexNode(
             Settings.builder().put(SplitTargetService.START_SPLIT_RETRY_TIMEOUT.getKey(), TimeValue.timeValueMillis(250)).build()
         );
-        ensureStableCluster(4);
+        ensureStableCluster(5);
+        ClusterRerouteUtils.reroute(client(), new MoveAllocationCommand(indexName, 0, sourceShardNode.getName(), otherNode));
 
-        // Block commit uploads so that the source shard is blocked in relocation.
-        var commitUploadLatch = new CountDownLatch(1);
-        setNodeRepositoryStrategy(indexNodeA, new StatelessMockRepositoryStrategy() {
-            @Override
-            public void blobContainerWriteBlobAtomic(
-                CheckedRunnable<IOException> originalRunnable,
-                OperationPurpose purpose,
-                String blobName,
-                InputStream inputStream,
-                long blobSize,
-                boolean failIfAlreadyExists
-            ) throws IOException {
-                safeAwait(commitUploadLatch);
-                super.blobContainerWriteBlobAtomic(originalRunnable, purpose, blobName, inputStream, blobSize, failIfAlreadyExists);
-            }
-        });
-        // And relocate the source.
-        ClusterRerouteUtils.reroute(client(), new MoveAllocationCommand(indexName, 0, indexNodeA, indexNodeB));
+        client().execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)).actionGet();
 
-        client(indexNodeA).execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)).actionGet();
-
-        // Target shard will wait for the source shard to be available but eventually gives up due to timeout.
+        // Target shard waits for the source shard to be available but gives up due to timeout.
         awaitClusterState(state -> state.metadata().findIndex(index).get().primaryTerm(1) > 1);
 
         // Now we can unblock source relocation and split succeeds.
-        commitUploadLatch.countDown();
+        blockRelocation.countDown();
 
         waitForReshardCompletion(indexName);
         ensureGreen(indexName);

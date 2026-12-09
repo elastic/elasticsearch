@@ -463,7 +463,8 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
 
     /**
      * Sends one shard request per entry of {@code requestsByShard}. Takes ownership of {@code shardBatches}: each batch is released
-     * when its shard request completes, or before returning if it is never dispatched. A dispatched batch counts as coordinating bytes.
+     * when its shard request completes, or before returning if it is never dispatched. Each batch counts as coordinating bytes until
+     * it is released.
      */
     private void executeBulkRequestsByShard(
         Map<ShardId, List<BulkItemRequest>> requestsByShard,
@@ -477,7 +478,13 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
             return;
         }
 
-        Map<ShardId, SourceBatch> undispatchedBatches = new HashMap<>(shardBatches);
+        Map<ShardId, Releasable> undispatchedBatches = new HashMap<>(shardBatches.size());
+        shardBatches.forEach(
+            (shardId, batch) -> undispatchedBatches.put(
+                shardId,
+                Releasables.wrap(batch, indexingPressure.markCoordinatingOperationStarted(0, batch.ramBytesUsed(), true))
+            )
+        );
         try {
             BatchModeRouter.validateBatchAlignment(requestsByShard, shardBatches);
 
@@ -496,13 +503,10 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
                     }
 
                     boolean redactSeqNo = indexMetadata.sequenceNumbersDisabled(clusterService.getSettings());
-                    Releasable batchPressure = shardBatch == null
-                        ? null
-                        : indexingPressure.markCoordinatingOperationStarted(0, shardBatch.ramBytesUsed(), true);
-                    undispatchedBatches.remove(shardId);
+                    Releasable heldBatch = undispatchedBatches.remove(shardId);
                     Releasable ref = bulkItemRequestCompleteRefCount.acquire();
                     Releasable releaseOnFinish = () -> {
-                        Releasables.closeExpectNoException(shardBatch, batchPressure);
+                        Releasables.closeExpectNoException(heldBatch);
                         ref.close();
                     };
                     executeBulkShardRequest(bulkShardRequest, project.id(), releaseOnFinish, redactSeqNo);

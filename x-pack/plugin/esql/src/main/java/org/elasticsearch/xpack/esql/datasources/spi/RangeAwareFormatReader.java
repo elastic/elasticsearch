@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.Executor;
 
 /**
@@ -50,11 +51,24 @@ public interface RangeAwareFormatReader extends FormatReader {
      * never captured (a {@code first_file_wins} sibling of the anchor on a cold cache): without them every column of
      * that file has to be treated as untrusted.
      */
-    record SplitRange(long offset, long length, Map<String, Object> statistics, @Nullable Map<String, DataType> fileColumnTypes) {
+    record SplitRange(
+        long offset,
+        long length,
+        Map<String, Object> statistics,
+        @Nullable Map<String, DataType> fileColumnTypes,
+        // Derived from {@code statistics} when a reader has already parsed the map. The SPI type,
+        // not the compact implementation: a caller that needs that class casts. Ignored by
+        // equals/hashCode: two equal maps can yield different SplitStats column orders.
+        @Nullable SplitStats splitStats
+    ) {
         public SplitRange {
             if (statistics == null) {
                 statistics = Map.of();
             }
+        }
+
+        public SplitRange(long offset, long length, Map<String, Object> statistics, @Nullable Map<String, DataType> fileColumnTypes) {
+            this(offset, length, statistics, fileColumnTypes, null);
         }
 
         public SplitRange(long offset, long length, Map<String, Object> statistics) {
@@ -65,9 +79,33 @@ public interface RangeAwareFormatReader extends FormatReader {
             this(offset, length, Map.of());
         }
 
-        /** This range with {@code types} as its {@link #fileColumnTypes}. */
+        /** This range with {@code types} as its {@link #fileColumnTypes}. Keeps {@link #splitStats}. */
         public SplitRange withFileColumnTypes(@Nullable Map<String, DataType> types) {
-            return new SplitRange(offset, length, statistics, types);
+            return new SplitRange(offset, length, statistics, types, splitStats);
+        }
+
+        /** This range with {@code stats} as its {@link #splitStats}. */
+        public SplitRange withSplitStats(@Nullable SplitStats stats) {
+            return new SplitRange(offset, length, statistics, fileColumnTypes, stats);
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (obj instanceof SplitRange other) {
+                return offset == other.offset
+                    && length == other.length
+                    && statistics.equals(other.statistics)
+                    && Objects.equals(fileColumnTypes, other.fileColumnTypes);
+            }
+            return false;
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(offset, length, statistics, fileColumnTypes);
         }
     }
 

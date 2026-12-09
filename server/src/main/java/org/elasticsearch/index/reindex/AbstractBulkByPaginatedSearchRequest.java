@@ -17,6 +17,7 @@ import org.elasticsearch.action.support.ActiveShardCount;
 import org.elasticsearch.action.support.replication.ReplicationRequest;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
@@ -52,6 +53,7 @@ public abstract class AbstractBulkByPaginatedSearchRequest<Self extends Abstract
     private static final TransportVersion SOURCE_INDICES_FOR_DESCRIPTION = TransportVersion.fromName(
         "bulk_by_scroll_source_indices_for_description"
     );
+    private static final TransportVersion REINDEX_BULK_MAX_SIZE = TransportVersion.fromName("reindex_bulk_max_size");
 
     /**
      * The search to be executed.
@@ -103,6 +105,12 @@ public abstract class AbstractBulkByPaginatedSearchRequest<Self extends Abstract
     private float requestsPerSecond = Float.POSITIVE_INFINITY;
 
     /**
+     * The largest size of a single bulk request this task sends, or null to use the configured default. Each slice gets the full value.
+     */
+    @Nullable
+    private ByteSizeValue bulkMaxSize;
+
+    /**
      * Should this task store its result?
      */
     private boolean shouldStoreResult;
@@ -150,6 +158,9 @@ public abstract class AbstractBulkByPaginatedSearchRequest<Self extends Abstract
         }
         if (in.getTransportVersion().supports(SOURCE_INDICES_FOR_DESCRIPTION)) {
             sourceIndicesForDescription = in.readOptionalStringArray();
+        }
+        if (in.getTransportVersion().supports(REINDEX_BULK_MAX_SIZE)) {
+            bulkMaxSize = in.readOptionalWriteable(ByteSizeValue::readFrom);
         }
     }
 
@@ -206,6 +217,9 @@ public abstract class AbstractBulkByPaginatedSearchRequest<Self extends Abstract
                     + "]",
                 e
             );
+        }
+        if (bulkMaxSize != null && bulkMaxSize.getBytes() <= 0) {
+            e = addValidationError("bulkMaxSize must be greater than 0 if it is set but it was [" + bulkMaxSize + "]", e);
         }
         if (searchRequest.source().slice() != null && slices != DEFAULT_SLICES) {
             e = addValidationError("can't specify both manual and automatic slicing at the same time", e);
@@ -392,6 +406,23 @@ public abstract class AbstractBulkByPaginatedSearchRequest<Self extends Abstract
     }
 
     /**
+     * The largest size of a single bulk request this task sends, or null to use the configured default.
+     */
+    @Nullable
+    public ByteSizeValue getBulkMaxSize() {
+        return bulkMaxSize;
+    }
+
+    /**
+     * Set the largest size of a single bulk request this task sends, or null to use the configured default. A value of zero or less
+     * fails validation.
+     */
+    public Self setBulkMaxSize(@Nullable ByteSizeValue bulkMaxSize) {
+        this.bulkMaxSize = bulkMaxSize;
+        return self();
+    }
+
+    /**
      * Should this task store its result in the tasks index after it has finished?
      */
     public Self setShouldStoreResult(boolean shouldStoreResult) {
@@ -511,6 +542,8 @@ public abstract class AbstractBulkByPaginatedSearchRequest<Self extends Abstract
             .setWaitForActiveShards(activeShardCount)
             .setRetryBackoffInitialTime(retryBackoffInitialTime)
             .setMaxRetries(maxRetries)
+            // Each slice sends its own bulks, so every slice keeps the full size
+            .setBulkMaxSize(bulkMaxSize)
             // Parent task will store result
             .setShouldStoreResult(false)
             // Split requests per second between active slices only
@@ -583,6 +616,9 @@ public abstract class AbstractBulkByPaginatedSearchRequest<Self extends Abstract
         }
         if (out.getTransportVersion().supports(SOURCE_INDICES_FOR_DESCRIPTION)) {
             out.writeOptionalStringArray(sourceIndicesForDescription);
+        }
+        if (out.getTransportVersion().supports(REINDEX_BULK_MAX_SIZE)) {
+            out.writeOptionalWriteable(bulkMaxSize);
         }
     }
 

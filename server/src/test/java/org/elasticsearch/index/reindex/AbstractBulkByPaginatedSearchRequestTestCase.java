@@ -11,6 +11,7 @@ package org.elasticsearch.index.reindex;
 
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.support.ActiveShardCount;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.search.slice.SliceBuilder;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.AbstractXContentTestCase;
@@ -46,6 +47,7 @@ public abstract class AbstractBulkByPaginatedSearchRequestTestCase<R extends Abs
         if (randomBoolean()) {
             original.setSourceIndicesForDescription(new String[] { "idx1", "idx2" });
         }
+        original.setBulkMaxSize(BulkByPaginatedSearchWireSerializingTestUtils.randomBulkMaxSizeOrNull());
 
         // it's not important how many slices there are, we just need a number for forSlice
         int actualSlices = between(2, 1000);
@@ -64,6 +66,7 @@ public abstract class AbstractBulkByPaginatedSearchRequestTestCase<R extends Abs
         assertEquals(original.getWaitForActiveShards(), forSliced.getWaitForActiveShards());
         assertEquals(original.getRetryBackoffInitialTime(), forSliced.getRetryBackoffInitialTime());
         assertEquals(original.getMaxRetries(), forSliced.getMaxRetries());
+        assertEquals(original.getBulkMaxSize(), forSliced.getBulkMaxSize());
         assertEquals("only the parent task should store results", false, forSliced.getShouldStoreResult());
         assertEquals("slice requests always have a single worker", 1, forSliced.getSlices());
         assertEquals(
@@ -113,6 +116,23 @@ public abstract class AbstractBulkByPaginatedSearchRequestTestCase<R extends Abs
             maxDocsForSlices += forSliced.getMaxDocs();
         }
         assertThat("Sum of max docs over all slices equals original max docs", maxDocsForSlices, equalTo(originalMaxDocs));
+    }
+
+    public void testForSliceCopiesBulkMaxSizeUndivided() {
+        assertEverySliceHasBulkMaxSize(BulkByPaginatedSearchWireSerializingTestUtils.randomBulkMaxSize());
+    }
+
+    private void assertEverySliceHasBulkMaxSize(ByteSizeValue bulkMaxSize) {
+        R original = newRequest();
+        original.setBulkMaxSize(bulkMaxSize);
+        TaskId slicingTask = new TaskId(randomAlphaOfLength(5), randomLong());
+        int slices = between(2, 1000);
+        for (int sliceId = 0; sliceId < slices; sliceId++) {
+            SearchRequest sliceRequest = new SearchRequest(original.getSearchRequest());
+            sliceRequest.source(sliceRequest.source().shallowCopy().slice(new SliceBuilder(sliceId, slices)));
+            R forSliced = original.forSlice(slicingTask, sliceRequest, slices, slices);
+            assertEquals(bulkMaxSize, forSliced.getBulkMaxSize());
+        }
     }
 
     protected abstract R newRequest();

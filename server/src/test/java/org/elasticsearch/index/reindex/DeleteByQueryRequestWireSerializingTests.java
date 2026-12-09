@@ -56,6 +56,19 @@ public class DeleteByQueryRequestWireSerializingTests extends AbstractWireSerial
         return new Wrapper(mutatedRequest);
     }
 
+    /**
+     * Assert bulk_max_size reads back as null and every other field is unchanged when the request is sent to a node older than the
+     * transport version that added it.
+     */
+    public void testBulkMaxSizeIsNotSentToOlderNodes() throws IOException {
+        BulkByPaginatedSearchWireSerializingTestUtils.assertBulkMaxSizeIsNotSentToOlderNodes(
+            createTestInstance(),
+            wrapper -> wrapper.request,
+            this::copyInstance,
+            this::copyInstance
+        );
+    }
+
     static final class Wrapper implements Writeable {
         private final DeleteByQueryRequest request;
 

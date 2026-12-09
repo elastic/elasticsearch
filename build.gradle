@@ -600,12 +600,7 @@ tasks.register("validateBuildGradleScripts", ValidateBuildGradleScriptsTask).con
       'x-pack/plugin/sql/sql-cli/build.gradle',
       'x-pack/qa/smoke-test-plugins/build.gradle',
       'x-pack/qa/smoke-test-plugins-ssl/build.gradle',
-    ],
-    // Measured on main ff3ed1ce5a62. Counts are direct model references, not action counts.
-    'execution-closure-project-reference': [
-      'modules/lang-painless/build.gradle::4',
-      'qa/vector/build.gradle::1',
-    ],
+    ]
   ])
 }
 
@@ -647,6 +642,7 @@ tasks.register("checkBuildLogic").configure {
     // Explicit task path — runs only the REST variants (csvSpecTests runs in its own Qa1 job).
     ':x-pack:plugin:esql:qa:server:single-node:releaseTestCheckRest',
     ':x-pack:plugin:esql:qa:server:multi-clusters',
+    ':x-pack:plugin:esql:qa:server:arrow-interop',
   ],
   releaseTestCheckEsqlDatasourceCore: [
     ':x-pack:plugin:esql-datasource-azure',

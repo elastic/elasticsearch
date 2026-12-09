@@ -9,7 +9,9 @@
 
 package org.elasticsearch.index.fielddata;
 
+import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.LuceneDocument;
 import org.elasticsearch.index.mapper.MultiValuedBinaryDocValuesField;
 
@@ -97,6 +99,69 @@ public class SortingArrayOrderBinaryDocValuesTests extends AbstractArrayOrderScr
             }
             assertScratchBounded(reader, maxNonNull);
         });
+    }
+
+    public void testForwardsTheDecodeEstimateOfTheUnderlyingReader() {
+        long estimate = randomLongBetween(0, 1L << 20);
+        var values = new SortingArrayOrderBinaryDocValues(new EstimatingBinaryDocValues(estimate), null);
+
+        assertEquals(estimate, values.maxDecodeBytes());
+    }
+
+    public void testHasNoEstimateWhenTheUnderlyingReaderHasNone() {
+        var values = new SortingArrayOrderBinaryDocValues(new EstimatingBinaryDocValues(-1L), null);
+        assertEquals(-1L, values.maxDecodeBytes());
+
+        var plain = new SortingArrayOrderBinaryDocValues(new PlainBinaryDocValues(), null);
+        assertEquals(-1L, plain.maxDecodeBytes());
+    }
+
+    private static class PlainBinaryDocValues extends BinaryDocValues {
+        @Override
+        public BytesRef binaryValue() {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean advanceExact(int target) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public int docID() {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public int nextDoc() {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public int advance(int target) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public long cost() {
+            throw new UnsupportedOperationException();
+        }
+    }
+
+    /** A reader that reports how much its decoder can allocate, as the TSDB binary doc values readers do. */
+    private static final class EstimatingBinaryDocValues extends PlainBinaryDocValues
+        implements
+            BlockLoader.OptionalDecodeMemoryUsageEstimator {
+        private final long maxDecodeBytes;
+
+        EstimatingBinaryDocValues(long maxDecodeBytes) {
+            this.maxDecodeBytes = maxDecodeBytes;
+        }
+
+        @Override
+        public long maxDecodeBytes() {
+            return maxDecodeBytes;
+        }
     }
 
     private static List<String> passengersAmongNulls(int nonNull) {

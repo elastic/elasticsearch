@@ -286,9 +286,8 @@ public interface FormatReader extends Closeable {
      * It does carry the width bound. A text reader carrying a non-empty schema treats it as settled: its
      * {@link #metadata(StorageObject)} still resolves the file's whole schema, but bounded by the ceiling
      * {@code ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS} rather than {@code schema_max_fields}, since that schema is not
-     * the read's. A caller resolving a
-     * schema therefore calls {@code metadata} on {@code withSchema(null)} or on a reader carrying the planner's pin,
-     * never on one carrying the query's projection.
+     * the read's. A caller resolving a schema therefore calls {@code metadata} on {@code withSchema(null)} or on a reader
+     * carrying the planner's pin, never on one carrying the query's projection.
      * <p>
      * Formats with embedded schemas (Parquet, ORC) may ignore this since they always read
      * the schema from the file metadata.

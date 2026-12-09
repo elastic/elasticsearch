@@ -3123,8 +3123,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                     + "] reached a non-first split without the file's header columns; cannot bind the schema by name"
             );
         }
-        // The names are charged by whoever holds them; this charges the binding's own scratch, which a declared read
-        // does not cap by the file's width.
+        // The names are charged by whoever holds them; this charges the binding's own scratch.
         try (Releasable charged = chargeHeaderBinding(fileColumns.size())) {
             return bindToHeaderNames(fileColumns.toArray(new String[0]), context.readSchema(), object);
         }
@@ -3693,8 +3692,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * The refusal for a width over {@code maxFields}. Below the ceiling only a read resolving its own schema can reach
      * it, and raising the cap is the remedy, so the message names the setting. At the ceiling raising it is rejected
      * too. Sampled rows resolving an unpinned schema hit a limit of inference, so that refusal states what inference
-     * found and offers no remedy. A header, or a sample locating a settled schema's columns ({@code fileTooWide}), is
-     * the file's own width, which no setting raises, so that refusal states the file's width.
+     * found and offers no remedy. A header, or a sample resolving the file's whole schema under a settled one
+     * ({@code fileTooWide}), is the file's own width, which no setting raises, so that refusal states the file's width.
      */
     static String columnCapMessage(int maxFields, boolean fileTooWide) {
         if (maxFields >= ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS) {

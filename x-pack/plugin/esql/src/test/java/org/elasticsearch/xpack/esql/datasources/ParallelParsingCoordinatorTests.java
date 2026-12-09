@@ -3015,6 +3015,20 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
      * A line-oriented format reader that reads newline-delimited text and produces
      * single-column pages with keyword blocks. Used for testing parallel parsing.
      */
+    private static class CountingLineReader extends LineFormatReader {
+        final AtomicInteger reads = new AtomicInteger();
+
+        CountingLineReader(BlockFactory blockFactory) {
+            super(blockFactory);
+        }
+
+        @Override
+        public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) throws IOException {
+            reads.incrementAndGet();
+            return super.read(object, context);
+        }
+    }
+
     /** Mints a distinct copy per {@code withSchema} and counts each instance's closes. */
     private static class CloseCountingLineReader extends LineFormatReader {
         final AtomicInteger closes = new AtomicInteger();
@@ -3046,20 +3060,6 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
         @Override
         public void close() {
             closes.incrementAndGet();
-        }
-    }
-
-    private static class CountingLineReader extends LineFormatReader {
-        final AtomicInteger reads = new AtomicInteger();
-
-        CountingLineReader(BlockFactory blockFactory) {
-            super(blockFactory);
-        }
-
-        @Override
-        public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) throws IOException {
-            reads.incrementAndGet();
-            return super.read(object, context);
         }
     }
 

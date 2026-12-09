@@ -180,8 +180,8 @@ public class NdJsonSchemaInferrer {
 
     /**
      * As above, where {@code fileTooWide} says whether a sample over the cap means the file itself is too wide to read,
-     * whatever schema is declared, as when it only locates a settled schema's fields, rather than only that inference
-     * hit the cap. That changes only the refusal's wording; see {@link #fieldCapMessage}.
+     * whatever schema is declared, as when it resolves the file's whole schema under a settled one, rather than only
+     * that inference hit the cap. That changes only the refusal's wording; see {@link #fieldCapMessage}.
      */
     public static SampledSchema inferSampledSchema(
         InputStream inputStream,
@@ -319,7 +319,7 @@ public class NdJsonSchemaInferrer {
      * The refusal for a width over {@code maxFields}. Below the ceiling only a read resolving its own schema can reach
      * it, and raising the cap is the remedy. At the ceiling raising it is rejected too. A sample resolving an unpinned
      * schema hits a limit of inference, so that refusal states what inference found and offers no remedy. A sample
-     * locating a settled schema's fields ({@code fileTooWide}) is bounded by
+     * resolving the file's whole schema under a settled one ({@code fileTooWide}) is bounded by
      * {@code NdJsonFormatReader.MAX_SETTLED_SCHEMA_FIELDS}, which no setting raises, so that refusal states the file's
      * width.
      */

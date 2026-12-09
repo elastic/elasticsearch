@@ -905,8 +905,9 @@ public class ExternalSourceResolverTests extends ESTestCase {
     }
 
     /**
-     * The strict rail's coercibility probe reads the anchor's footer with the cap raised to its ceiling: a declared
-     * dataset is not capped by how many columns its files have. The inferred rail keeps the dataset's cap. The stub
+     * The strict rail's coercibility probe reads the anchor's footer with the cap raised to its ceiling, so a declared
+     * dataset is not held to its own cap; a footer wider than the ceiling still fails. The inferred rail keeps the
+     * dataset's cap. The stub
      * reader enforces {@code schema_max_fields} from its config, as Parquet does.
      */
     public void testStrictDeclaredProbeLiftsTheReaderCap() throws Exception {

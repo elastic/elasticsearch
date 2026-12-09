@@ -397,7 +397,7 @@ public class CsvFormatReaderTests extends ESTestCase {
 
     /**
      * What lifts the width bound is a settled schema, never where that schema came from. The cap bounds the schema a
-     * read resolves; with a pin the reader only locates the pinned schema's columns, so
+     * read resolves; with a pin the reader still resolves the file's whole schema, which is not the read's, so
      * {@link CsvFormatReader#MAX_SETTLED_SCHEMA_COLUMNS} bounds it instead. An empty pin settles nothing and is bounded
      * by the cap again. All three places {@code schema()} resolves a width: a typed header, an untyped header, and a
      * headerless sample.

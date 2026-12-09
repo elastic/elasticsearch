@@ -161,8 +161,8 @@ public class NdJsonFormatReaderTests extends ESTestCase {
 
     /**
      * What lifts the width bound is a pinned schema, never where that schema came from. The cap bounds the schema a
-     * read resolves; a read carrying a pin resolves none, and samples the file only to locate the pinned schema's
-     * fields, so {@link NdJsonFormatReader#MAX_SETTLED_SCHEMA_FIELDS} bounds the sample instead. This is the sample
+     * read resolves; with a pin the sample still resolves the file's whole schema, which is not the read's, so
+     * {@link NdJsonFormatReader#MAX_SETTLED_SCHEMA_FIELDS} bounds the sample instead. This is the sample
      * the streaming coordinator takes of a compressed file's first chunk once the planner has pinned a schema, so a
      * file wider than the cap is read there as on the single-threaded path. An empty pin settles nothing and is
      * bounded by the cap again.
@@ -202,8 +202,8 @@ public class NdJsonFormatReaderTests extends ESTestCase {
 
     /**
      * Below the ceiling the refusal points at raising the cap. At the ceiling raising it is refused too: a sample
-     * resolving an unpinned schema states what inference found, and a sample locating a settled schema's fields, which
-     * no setting raises, states the file's width. Neither offers a remedy.
+     * resolving an unpinned schema states what inference found, and a sample resolving the file's whole schema under a
+     * settled one, which no setting raises, states the file's width. Neither offers a remedy.
      */
     public void testFieldCapAtCeilingDoesNotSuggestRaisingIt() throws IOException {
         int ceiling = ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS;

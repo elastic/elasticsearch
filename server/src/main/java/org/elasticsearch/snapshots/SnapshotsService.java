@@ -2062,7 +2062,10 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
                 if (taskContext.getTask() instanceof CreateSnapshotTask task) {
                     try {
                         final var projectMetadata = state.metadata().getProject(task.snapshot.getProjectId());
-                        final var repoMeta = SnapshotsServiceUtils.ensureRepositoryExists(task.snapshot.getRepository(), projectMetadata);
+                        final var repoMeta = SnapshotsServiceUtils.getRepositoryMetadataSafe(
+                            task.snapshot.getRepository(),
+                            projectMetadata
+                        );
                         if (RepositoriesService.isReadOnly(repoMeta.settings())) {
                             taskContext.onFailure(new IllegalArgumentException("[" + repoMeta.name() + "] repository is readonly"));
                             continue;

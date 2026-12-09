@@ -186,6 +186,18 @@ describe("deriveOutcome: exempted failures", () => {
   test("a real failure alongside exempted ones is flaky_detected", () => {
     expect(deriveOutcome({ ...base, rc: 1, realFailures: 1 })).toEqual({ outcome: "flaky_detected", timedOut: false });
   });
+
+  test("a heap dump does not turn an exempted job into an infra failure, timed out or not", () => {
+    expect(deriveOutcome({ ...base, rc: 1, oomDetected: true })).toEqual({ outcome: "exempted", timedOut: false });
+    expect(deriveOutcome({ ...base, rc: 124, oomDetected: true })).toEqual({ outcome: "exempted", timedOut: true });
+  });
+
+  test("a real failure alongside exempted ones on a timed-out run is flaky_detected and keeps timedOut", () => {
+    expect(deriveOutcome({ ...base, rc: 124, durationSec: 3400, realFailures: 1, exemptedFailures: 5 })).toEqual({
+      outcome: "flaky_detected",
+      timedOut: true,
+    });
+  });
 });
 
 describe("deriveOutcome: onlyIf-skipped tasks", () => {

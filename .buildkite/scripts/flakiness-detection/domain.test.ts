@@ -63,6 +63,36 @@ describe("findNonBlockingTest", () => {
     const list = [method("testFoo"), method("testBar")];
     expect(findNonBlockingTest(CLASS, "testBar", list)).toBe(list[1]);
   });
+
+  test("an entry without a method covers every method of the class, parameterised ones included", () => {
+    const entry: NonBlockingTest = { className: CLASS, reason: "Leaves an index behind." };
+    expect(findNonBlockingTest(CLASS, "testAnything", [entry])).toBe(entry);
+    expect(findNonBlockingTest(CLASS, "testOther {p0=x}", [entry])).toBe(entry);
+  });
+
+  test("an entry with a method matches that exact method and its parameterised variants", () => {
+    const entry = method("testFoo");
+    expect(findNonBlockingTest(CLASS, "testFoo", [entry])).toBe(entry);
+    expect(findNonBlockingTest(CLASS, "testFoo {p0=x}", [entry])).toBe(entry);
+    expect(findNonBlockingTest(CLASS, "testFoo {p0=x, p1=y}", [entry])).toBe(entry);
+  });
+
+  test("a method that only shares the prefix, or another method, does not match", () => {
+    expect(findNonBlockingTest(CLASS, "testFooBar", [method("testFoo")])).toBeUndefined();
+    expect(findNonBlockingTest(CLASS, "testBar", [method("testFoo")])).toBeUndefined();
+  });
+
+  test("class names are matched exactly, not by prefix", () => {
+    const classOnly: NonBlockingTest = { className: "org.example.Foo", reason: "Leaves an index behind." };
+    expect(findNonBlockingTest("org.example.FooBar", "testAnything", [classOnly])).toBeUndefined();
+    expect(findNonBlockingTest("org.example.Fo", "testAnything", [classOnly])).toBeUndefined();
+    expect(findNonBlockingTest(`${CLASS}Extra`, "testFoo", [method("testFoo")])).toBeUndefined();
+    expect(findNonBlockingTest("org.example.OtherTests", "testFoo", [method("testFoo")])).toBeUndefined();
+  });
+
+  test("an empty list matches nothing", () => {
+    expect(findNonBlockingTest(CLASS, "testFoo", [])).toBeUndefined();
+  });
 });
 
 describe("NON_BLOCKING_TESTS", () => {
@@ -74,6 +104,18 @@ describe("NON_BLOCKING_TESTS", () => {
   test("no entry is shadowed by an earlier one, so each shows its own reason", () => {
     for (const entry of NON_BLOCKING_TESTS) {
       expect(findNonBlockingTest(entry.className, entry.method ?? "testAnything")).toBe(entry);
+    }
+  });
+
+  test("holds exactly the four initial entries, each with a non-empty reason", () => {
+    expect(NON_BLOCKING_TESTS.map((e) => [e.className, e.method])).toEqual([
+      ["org.elasticsearch.search.aggregations.metrics.TopHitsIT", "testSortOnFieldMappedInOneIndexWithIncompatibleUnmappedType"],
+      ["org.elasticsearch.xpack.rank.rrf.RRFRankCoordinatorCanMatchIT", "testCanMatchCoordinator"],
+      ["org.elasticsearch.search.aggregations.metrics.StatsIT", "testScriptCaching"],
+      ["org.elasticsearch.compute.operator.FailureCollectorTests", "testTransportExceptions"],
+    ]);
+    for (const e of NON_BLOCKING_TESTS) {
+      expect(e.reason.trim()).not.toBe("");
     }
   });
 });

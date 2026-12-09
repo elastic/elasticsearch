@@ -24,6 +24,7 @@ import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.recovery.RecoveryStats;
 import org.elasticsearch.index.shard.IndexEventListener;
 import org.elasticsearch.index.shard.IndexShard;
+import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.recovery.CompositeRecoverySchedulingListener;
 import org.elasticsearch.indices.recovery.DataNodeRecoveryThrottlingSettings;
@@ -51,6 +52,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
@@ -312,22 +314,39 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
         final long heapMax = refreshClusterInfo().getNodeHeapMetrics().get(nodeAId).totalBytes();
         final long baselineWithSmallOverhead = heapUsage(refreshClusterInfo(), nodeAId);
 
-        // Estimated heap of one started, empty shard of a many-fields index (about 1MB), as both the gate and the master compute it:
-        // - Index mapping overhead (IndexService#getNodeMappingStats): 1KiB per mapper, counting the 900 fields plus 13 other
-        // mappers (metadata fields and the like), i.e. 913 * 1024 = 934,912 bytes.
-        // - Adaptive shard overhead (ShardHeapEstimator): 75KB per shard, plus nothing for segments, Lucene fields, live docs or
-        // points since the index is empty, times 1.5 for the 50% adaptive extra overhead: 115,200 bytes.
-        // Before the shard starts it has no metrics, so the master prices it at the placeholder of 115,200 bytes alone.
-        final long expectedRealShardBytes = (fieldsPerIndex + 13) * 1024L + 115_200L;
-        final long targetBaseline = (long) (heapMax * highWatermarkPercent / 100) - (fillingIndexCount - 2) * expectedRealShardBytes;
+        // Measure the estimated heap of one started filling shard (about 1MB) by starting the first filling index on its own.
+        // Until the node publishes the shard's metrics, the master prices it at the placeholder (about 100KB), which carries
+        // no index mapping overhead.
+        updateIndexSettings(Settings.builder().putNull(IndexMetadata.INDEX_ROUTING_EXCLUDE_GROUP_PREFIX + "._name"), "filling-0");
+        ensureGreen("filling-0");
+        final ShardId probeShardId = new ShardId(resolveIndex("filling-0"), 0);
+        final AtomicReference<ClusterInfo> withProbeShard = new AtomicReference<>();
+        assertBusy(() -> {
+            final ClusterInfo clusterInfo = refreshClusterInfo();
+            assertThat(clusterInfo.getEstimatedShardHeapUsage(probeShardId).indexHeapUsageBytes(), greaterThan(0L));
+            withProbeShard.set(clusterInfo);
+        });
+        final long realShardBytes = heapUsage(withProbeShard.get(), nodeAId) - baselineWithSmallOverhead;
+        final long placeholderBytes = withProbeShard.get().getDefaultShardHeapUsageForShardsWithoutMetrics().shardHeapUsageBytes();
+        assertThat(realShardBytes, greaterThan(2 * placeholderBytes));
+
+        // All but one filling shard leave node A half a shard under the high watermark, so the last one takes it half a shard over.
+        final long targetBaseline = (long) (heapMax * highWatermarkPercent / 100) - (fillingIndexCount - 1) * realShardBytes
+            - realShardBytes / 2;
         final long workloadOverhead = smallWorkloadOverhead + targetBaseline - baselineWithSmallOverhead;
         setWorkloadMemoryOverheadEverywhere(workloadOverhead);
 
         final ClusterInfo calibrated = refreshClusterInfo();
-        logger.info("--> heap max [{}], node A baseline [{}%]", heapMax, percent(calibrated, nodeAId));
+        logger.info(
+            "--> heap max [{}], started shard [{}] bytes, placeholder [{}] bytes, node A with one filling shard [{}%]",
+            heapMax,
+            realShardBytes,
+            placeholderBytes,
+            percent(calibrated, nodeAId)
+        );
         assertThat(percent(calibrated, nodeAId), lessThan(lowWatermarkPercent - 1));
 
-        // Allocate the filling indices
+        // Allocate the remaining filling indices.
         updateIndexSettings(Settings.builder().putNull(IndexMetadata.INDEX_ROUTING_EXCLUDE_GROUP_PREFIX + "._name"), "filling-*");
         ensureGreen("filling-*");
         safeAwait(awaitGateOutcome(nodeA, RecoveryGate.Outcome.BLOCK));

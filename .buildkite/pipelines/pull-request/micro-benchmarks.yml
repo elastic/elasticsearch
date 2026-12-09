@@ -1,5 +1,5 @@
-# Runs every nightly micro-benchmark once, quickly, so a change that breaks the periodic-micro-benchmarks job is caught
-# in the PR. Results are never indexed.
+# Runs every nightly micro-benchmark that stays in :benchmarks once, quickly, so a change that breaks the periodic-esql-micro-benchmarks
+# job is caught in the PR. The nightly benchmarks of the esql module run in esql-micro-benchmarks. Results are never indexed.
 
 config:
   auto-retry: false
@@ -10,7 +10,7 @@ config:
     - ^benchmarks/src/main/java/org/elasticsearch/benchmark/_nightly/.*
 steps:
   - label: micro-benchmarks
-    command: .ci/scripts/run-gradle.sh :benchmarks:run --args 'org.elasticsearch.benchmark._nightly'
+    command: .ci/scripts/run-gradle.sh :benchmarks:run --args 'org.elasticsearch.benchmark._nightly -foe true'
     timeout_in_minutes: 300
     agents:
       provider: gcp

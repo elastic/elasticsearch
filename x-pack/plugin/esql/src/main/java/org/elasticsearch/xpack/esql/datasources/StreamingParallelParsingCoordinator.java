@@ -1450,16 +1450,19 @@ public final class StreamingParallelParsingCoordinator {
          * returned by {@link FormatReader#withSchema(List)}, so parser threads skip per-chunk inference.
          * Same approach as ClickHouse / DuckDB / Spark.
          * <p>
-         * The resolve runs on a reader carrying {@link #readSchema} when the planner settled one, which bounds it by
-         * the ceiling since it only locates that schema's columns, and on a reader carrying no schema otherwise,
-         * which bounds it by {@code schema_max_fields}. The reader as configured carries the query's projection,
-         * which says nothing about whether a schema is settled, so it is never what the resolve runs on.
+         * The resolve runs on a reader carrying {@link #readSchema} when the planner settled one, and on one carrying no
+         * schema otherwise; see {@link FormatReader#withSchema}.
          */
         private void bindInferredSchema(byte[] buffer, int length) throws IOException {
             ByteArrayStorageObject firstChunkObj = chunkStorageObject(0, buffer, 0, length);
             boolean settled = readSchema != null && readSchema.isEmpty() == false;
             FormatReader resolving = reader.withSchema(settled ? readSchema : null);
-            SourceMetadata metadata = resolving.metadata(firstChunkObj);
+            SourceMetadata metadata;
+            try {
+                metadata = resolving.metadata(firstChunkObj);
+            } finally {
+                FormatReaders.closeDistinctFrom(resolving, reader);
+            }
             List<Attribute> schema = metadata == null ? null : metadata.schema();
             if (schema == null) {
                 return;

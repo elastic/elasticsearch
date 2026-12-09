@@ -274,7 +274,7 @@ public interface FormatReader extends Closeable {
      * re-reading/inferring the schema from the file header on every read — especially important for
      * split-based reads where the split may start mid-file (no header available).
      * <p>
-     * <b>This carries no authority.</b> Callers use it for two different things: the planning-phase
+     * <b>This carries no type authority.</b> Callers use it for two different things: the planning-phase
      * schema, constant for the query ({@code FileSourceFactory}), and a schema just inferred from one
      * file or even one chunk ({@code AsyncExternalSourceOperatorFactory},
      * {@code ParallelParsingCoordinator}, {@code StreamingParallelParsingCoordinator}). A reader cannot
@@ -282,6 +282,12 @@ public interface FormatReader extends Closeable {
      * {@link FormatReadContext#readSchema()} — the planner's per-file read contract — <b>that is the
      * authority and must win on type</b>; whatever arrives here may be a guess. Letting the guess win
      * is what produced the compressed-read type-cast crashes.
+     * <p>
+     * It does carry the width bound. A text reader carrying a non-empty schema treats it as settled, so its
+     * {@link #metadata(StorageObject)} only locates that schema's columns and is bounded by the ceiling
+     * {@code ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS} rather than {@code schema_max_fields}. A caller resolving a
+     * schema therefore calls {@code metadata} on {@code withSchema(null)} or on a reader carrying the planner's pin,
+     * never on one carrying the query's projection.
      * <p>
      * Formats with embedded schemas (Parquet, ORC) may ignore this since they always read
      * the schema from the file metadata.

@@ -425,7 +425,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         BitSet partialMetrics = new BitSet(FeatureMetric.values().length);
         LogicalPlan analyzed = execute(plan);
         LogicalPlan verified = verify(analyzed, gatherPreAnalysisMetrics(plan, partialMetrics));
-        // verify throws on failure, so we only reach here once the plan is valid: flush the warnings deferred during analysis.
+        // verify throws on failure, so we only reach here once the plan is valid: flush the warnings deferred during analysis, and
+        // record FILLNULL usage detail from the pre-analysis plan, where a target pattern is still told apart from an explicit name.
+        verifier.recordFillNullUsage(plan);
         context().deferredHeaderWarnings().forEach(HeaderWarning::addWarning);
         String viewBoundaryWarning = viewBoundaryNullFillWarning(context().viewBoundaryNullFills());
         if (viewBoundaryWarning != null) {
@@ -1636,7 +1638,12 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             if (plan instanceof PromqlCommand promql) {
                 return resolvePromql(promql, childrenOutput).transformDown(PromqlCommand.class, p -> {
                     Failures failures = new Failures();
-                    p.verify(failures, context.maxBranchCountPerMerge(), context.maxBranchCountPerMergeLimitSource());
+                    p.verify(
+                        failures,
+                        context.maxBranchCountPerMerge(),
+                        context.maxBranchCountPerMergeLimitSource(),
+                        PromqlCommand.enableTsMetaFunctions(context.minimumVersion())
+                    );
                     if (failures.hasFailures()) {
                         throw new VerificationException(failures);
                     }
@@ -1652,10 +1659,17 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
             // References against the stored labels (childrenOutput): a vector selector always matches on the labels as they
             // are stored, regardless of any relabeling applied downstream.
-            Function<UnresolvedAttribute, Expression> storedScope = ua -> ResolveRefs.maybeResolveAttribute(ua, childrenOutput, log);
+            Function<UnresolvedAttribute, Expression> storedScope = ua -> promqlLabel(
+                ua.name(),
+                ResolveRefs.maybeResolveAttribute(ua, childrenOutput, log),
+                childrenOutput
+            );
+
+            // A label a node names apart from the dimension holding it (see namedLabel) is one attribute for the whole command.
+            Map<String, Attribute> named = new HashMap<>();
 
             if (derived.isEmpty()) {
-                return promql.withPromqlPlan(promqlPlan.transformExpressionsDown(UnresolvedAttribute.class, storedScope))
+                return promql.withPromqlPlan(promqlPlan.transformDown(node -> resolvePromqlNode(node, storedScope, childrenOutput, named)))
                     .transformExpressionsOnly(UnresolvedAttribute.class, storedScope);
             }
 
@@ -1671,16 +1685,76 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             // above it only.
             LogicalPlan resolvedPlan = promqlPlan.transformDown(node -> {
                 if (node instanceof Selector) {
-                    return node.transformExpressionsOnly(UnresolvedAttribute.class, storedScope);
+                    return resolvePromqlNode(node, storedScope, childrenOutput, named);
                 }
                 List<Attribute> scope = shadowedResolutionScope(childrenOutput, activeDerivedLabels(node));
-                return node.transformExpressionsOnly(UnresolvedAttribute.class, ua -> ResolveRefs.maybeResolveAttribute(ua, scope, log));
+                return resolvePromqlNode(
+                    node,
+                    ua -> promqlLabel(ua.name(), ResolveRefs.maybeResolveAttribute(ua, scope, log), scope),
+                    childrenOutput,
+                    named
+                );
             });
 
             // The command's own output contract sees the full derived label set: every derived label, same nearest-wins collapse.
             List<Attribute> outputScope = shadowedResolutionScope(childrenOutput, collapseByName(derived));
             return promql.withPromqlPlan(resolvedPlan)
                 .transformExpressionsOnly(UnresolvedAttribute.class, ua -> ResolveRefs.maybeResolveAttribute(ua, outputScope, log));
+        }
+
+        /**
+         * Resolves a PromQL node's references: a selector's metric against the stored fields as they are and its matchers
+         * as labels (see {@link #promqlLabel}), which read the stored label. Any other node names its labels (see
+         * {@link #namedLabel}).
+         */
+        private static LogicalPlan resolvePromqlNode(
+            LogicalPlan node,
+            Function<UnresolvedAttribute, Expression> labelScope,
+            List<Attribute> childrenOutput,
+            Map<String, Attribute> named
+        ) {
+            if (node instanceof Selector selector) {
+                Expression series = selector.series();
+                return node.transformExpressionsOnly(
+                    UnresolvedAttribute.class,
+                    ua -> ua == series ? ResolveRefs.maybeResolveAttribute(ua, childrenOutput, log) : labelScope.apply(ua)
+                );
+            }
+            return node.transformExpressionsOnly(UnresolvedAttribute.class, ua -> namedLabel(ua, labelScope.apply(ua), named));
+        }
+
+        /**
+         * A PromQL label reference that resolved to a metric binds to the dimension of that label name instead: Prometheus remote
+         * write maps both labels and metrics as passthrough objects, with metrics on top, so a metric named like a label
+         * ({@code status}) would otherwise shadow the label under its bare name.
+         */
+        private static Expression promqlLabel(String name, Expression resolved, List<Attribute> scope) {
+            if (resolved instanceof FieldAttribute field && field.isMetric()) {
+                for (Attribute candidate : scope) {
+                    if (candidate instanceof FieldAttribute dimension
+                        && dimension.isDimension()
+                        && PromqlLabels.labelName(dimension).equals(name)) {
+                        return dimension;
+                    }
+                }
+            }
+            return resolved;
+        }
+
+        /**
+         * The attribute of a label a node names, as a grouping does. The node outputs the label under the name the query
+         * gives it, so a label bound to a dimension of another name ({@code status} to {@code labels.status}, see
+         * {@link #promqlLabel}) is a reference of the label's own name, and the translation reads the dimension for it by
+         * that name.
+         */
+        private static Expression namedLabel(UnresolvedAttribute ua, Expression label, Map<String, Attribute> named) {
+            if (label instanceof FieldAttribute dimension && dimension.name().equals(ua.name()) == false) {
+                return named.computeIfAbsent(
+                    ua.name(),
+                    name -> new ReferenceAttribute(ua.source(), null, name, dimension.dataType(), dimension.nullable(), new NameId(), false)
+                );
+            }
+            return label;
         }
 
         /**
@@ -2481,7 +2555,12 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                         : resolveUsingColumns(config.rightFields(), join.right().output(), "right");
                 }
                 config = new JoinConfig(type, leftKeys, rightKeys, joinOnConditions);
-                boolean hasRemoteIndices = join.left().anyMatch(node -> node instanceof EsRelation relation && hasRemoteIndices(relation));
+                // The subquery of an IndependentSubqueryJoin on the left runs on its own, so a remote index it reads doesn't make this
+                // join remote.
+                boolean hasRemoteIndices = IndependentSubqueryJoin.anyMatchInMainScope(
+                    join.left(),
+                    node -> node instanceof EsRelation relation && hasRemoteIndices(relation)
+                );
                 var newLookupJoinMode = newLookupJoinMode(join.executesOn(), hasRemoteIndices);
                 return new LookupJoin(join.source(), join.left(), join.right(), config, newLookupJoinMode);
             } else {
@@ -4172,18 +4251,21 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 var source = logicalPlan.source();
                 return new Limit(source, new Literal(source, describe.child().output().size(), DataType.INTEGER), logicalPlan);
             }
-            List<LogicalPlan> limits = logicalPlan.collectFirstChildren(Limit.class::isInstance);
+            // A LIMIT or a time-series aggregation in the subquery of an IN or a JOIN shapes only that subquery's result, not what
+            // the query returns.
+            boolean hasLimit = IndependentSubqueryJoin.anyMatchInMainScope(logicalPlan, Limit.class::isInstance);
             // We check whether the query contains a TimeSeriesAggregate to determine if we should apply
             // the default limit for TS queries or for non-TS queries.
             // NOTE: PromqlCommand is translated to TimeSeriesAggregate during optimization.
             // TimeSeriesCollapse is included because const-folded PromQL plans (e.g. literals on empty indices)
             // replace PromqlCommand with a LocalRelation but retain the TimeSeriesCollapse wrapper.
-            boolean isTsAggregate = logicalPlan.collectFirstChildren(
+            boolean isTsAggregate = IndependentSubqueryJoin.anyMatchInMainScope(
+                logicalPlan,
                 lp -> lp instanceof TimeSeriesAggregate || lp instanceof PromqlCommand || lp instanceof TimeSeriesCollapse
-            ).isEmpty() == false;
+            );
 
             int limit;
-            if (limits.isEmpty()) {
+            if (hasLimit == false) {
                 limit = context.configuration().resultTruncationDefaultSize(isTsAggregate); // user provided no limit: cap to a
                 // default
                 // With a limit in the exemplars setting, the result of the metrics query is replaced by at most that many exemplars,

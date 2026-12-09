@@ -2706,9 +2706,11 @@ public class NumberFieldMapper extends FieldMapper {
             if (hasDocValues() && (blContext.fieldExtractPreference() != FieldExtractPreference.STORED || isSyntheticSource)) {
                 BlockLoaderFunctionConfig cfg = blContext.blockLoaderFunctionConfig();
                 if (diskFormat == DocValuesDiskFormat.BINARY) {
-                    // supportsBlockLoaderConfig refuses every function for these fields, so none is asked for.
-                    assert cfg == null : "no function is fused into a ColumNAR numeric block loader";
-                    return columnar.blockLoader(name());
+                    if (cfg == null) {
+                        return columnar.blockLoader(name(), null);
+                    }
+                    assert cfg.function() == BlockLoaderFunctionConfig.Function.ROUND_TO : cfg;
+                    return columnar.blockLoader(name(), ((BlockLoaderFunctionConfig.RoundToLongs) cfg).points());
                 }
                 if (cfg == null) {
                     return type.blockLoaderFromDocValues(name(), readInArrayOrder);
@@ -2742,11 +2744,10 @@ public class NumberFieldMapper extends FieldMapper {
 
         @Override
         public boolean supportsBlockLoaderConfig(BlockLoaderFunctionConfig config, FieldExtractPreference preference) {
-            // TODO: fuse functions into ColumNAR numeric block loaders.
-            if (diskFormat == DocValuesDiskFormat.BINARY) {
-                return false;
-            }
             if (hasDocValues() && (preference != FieldExtractPreference.STORED || isSyntheticSource)) {
+                if (diskFormat == DocValuesDiskFormat.BINARY) {
+                    return config.function() == BlockLoaderFunctionConfig.Function.ROUND_TO && indexType.hasSkipIndex();
+                }
                 return switch (config.function()) {
                     case AMD_MIN, AMD_MAX, AMD_SUM, AMD_COUNT, AMD_DEFAULT, MV_MAX, MV_MIN -> true;
                     case ROUND_TO -> type == NumberType.LONG && indexType.hasDocValuesSkipper();

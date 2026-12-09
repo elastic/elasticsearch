@@ -29,10 +29,11 @@ import java.util.List;
  * <p>The walk uses the flattened dotted path, which is the same for {@code {"h.values":[1]}} and {@code {"h":{"values":[1]}}}.
  * The row path does not treat the two alike, though: a mapper such as {@code histogram} parses one source object at its own
  * path, and only the second spelling has one. With subobjects enabled, {@code DotExpandingXContentParser} expands each dotted
- * key into a separate object; with subobjects disabled, {@code h.values} is a field name of its own. For a
- * {@link FieldMapper.ColumnGroup#SINGLE_OBJECT} mapper, callers therefore also {@link #locate} each leaf and fall back when the
- * group does not come from one object at the owner's path. Below that object, the leaf's {@link SubFieldPath} keeps the source's
- * field names, so that the mapper reads dotted names within its value the way its row parser does.
+ * key into a separate object; with subobjects disabled, {@code h.values} is a field name of its own. Callers therefore also
+ * {@link #locate} each leaf and fall back when it is not reached from an object at the owner's path, and, for a
+ * {@link FieldMapper.ColumnGroup#SINGLE_OBJECT} mapper, when the group does not come from one such object. Below that object, the
+ * leaf's {@link SubFieldPath} keeps the source's field names, so that the mapper reads dotted names within its value the way its
+ * row parser does.
  *
  * <p>Two columns in one group can share a joined relative path ({@code {"flat":{"a.b":1}}} and {@code {"flat":{"a":{"b":2}}}}
  * both join to {@code a.b}), including within a single document. That is safe here because a group mapper receives all of

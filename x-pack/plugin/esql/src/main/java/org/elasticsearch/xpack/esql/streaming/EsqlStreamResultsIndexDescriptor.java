@@ -65,6 +65,8 @@ public final class EsqlStreamResultsIndexDescriptor {
     public static final String PAGE_TRANSPORT_VERSION_FIELD = "transport_version";
     public static final String PAGE_FIELD = "page";
 
+    public static final int METADATA_SEQ = -1;
+
     private static final int MAPPINGS_VERSION = 1;
 
     /**

@@ -57,6 +57,9 @@ import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_INDICES;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_PARAMS;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_QUERY;
+import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESOURCES_CPU;
+import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESOURCES_LOAD;
+import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESOURCES_WAIT;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESULT_COUNT;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_SHARDS;
 import static org.elasticsearch.test.ActivityLoggingUtils.assertMessageFailure;
@@ -421,17 +424,17 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
                 "read_nanos",
                 "read_cpu_nanos",
                 "cpu_nanos",
-                "driver_nanos",
-                "search_load_nanos",
-                "search_cpu_nanos",
-                "search_waiting_nanos" }) {
+                "driver_nanos" }) {
                 String fullKey = EsqlLogProducer.PROFILE_PREFIX + key;
                 assertTrue("Expected rollup field present: " + fullKey, message.containsKey(fullKey));
+            }
+            for (String key : new String[] { QUERY_FIELD_RESOURCES_LOAD, QUERY_FIELD_RESOURCES_CPU, QUERY_FIELD_RESOURCES_WAIT }) {
+                assertTrue("Expected resource field present: " + key, message.containsKey(key));
             }
             assertPlanningAndSplitDiscoveryLogged(message);
             if (hits > 0) {
                 // the drivers that read the shards charged them
-                assertThat(Long.parseLong(message.get(EsqlLogProducer.PROFILE_PREFIX + "search_load_nanos")), greaterThan(0L));
+                assertThat(Long.parseLong(message.get(QUERY_FIELD_RESOURCES_LOAD)), greaterThan(0L));
             }
             assertThat(message.get(QUERY_FIELD_RESULT_COUNT), equalTo(Long.toString(hits)));
             if (filter != null) {
@@ -638,12 +641,12 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
             "bytes_read",
             "read_nanos",
             "cpu_nanos",
-            "driver_nanos",
-            "search_load_nanos",
-            "search_cpu_nanos",
-            "search_waiting_nanos" }) {
+            "driver_nanos" }) {
             String fullKey = EsqlLogProducer.PROFILE_PREFIX + key;
             assertTrue("Expected rollup field present: " + fullKey, message.containsKey(fullKey));
+        }
+        for (String key : new String[] { QUERY_FIELD_RESOURCES_LOAD, QUERY_FIELD_RESOURCES_CPU, QUERY_FIELD_RESOURCES_WAIT }) {
+            assertTrue("Expected resource field present: " + key, message.containsKey(key));
         }
         assertPlanningAndSplitDiscoveryLogged(message);
     }

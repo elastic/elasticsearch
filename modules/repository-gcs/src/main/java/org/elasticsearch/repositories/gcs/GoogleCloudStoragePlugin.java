@@ -10,7 +10,6 @@
 package org.elasticsearch.repositories.gcs;
 
 import org.apache.lucene.util.SetOnce;
-import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
@@ -41,9 +40,24 @@ public class GoogleCloudStoragePlugin extends Plugin implements RepositoryPlugin
         this.settings = settings;
     }
 
-    // overridable for tests
-    protected GoogleCloudStorageService createStorageService(ClusterService clusterService, ProjectResolver projectResolver) {
-        return new GoogleCloudStorageService(clusterService, projectResolver);
+    // Exposed for tests.
+    protected GoogleCloudStorageClientBuilder createClientBuilder() {
+        return new GoogleCloudStorageClientBuilder();
+    }
+
+    // Exposed for tests.
+    protected GoogleCloudStorageClientsManager createClientsManager(
+        Settings nodeSettings,
+        GoogleCloudStorageClientBuilder clientBuilder,
+        ClusterService clusterService,
+        boolean supportsMultipleProjects
+    ) {
+        return new GoogleCloudStorageClientsManager(clusterService, clientBuilder, supportsMultipleProjects);
+    }
+
+    // Exposed for tests.
+    protected GoogleCloudStorageService createStorageService(Settings nodeSettings, GoogleCloudStorageClientsManager clientsManager) {
+        return new GoogleCloudStorageService(nodeSettings, clientsManager);
     }
 
     @Override
@@ -75,7 +89,11 @@ public class GoogleCloudStoragePlugin extends Plugin implements RepositoryPlugin
     @Override
     public Collection<?> createComponents(PluginServices services) {
         final ClusterService clusterService = services.clusterService();
-        storageService.set(createStorageService(clusterService, services.projectResolver()));
+        final Settings nodeSettings = clusterService.getSettings();
+
+        boolean supportsMultipleProjects = services.projectResolver().supportsMultipleProjects();
+        var clientsManager = createClientsManager(nodeSettings, createClientBuilder(), clusterService, supportsMultipleProjects);
+        storageService.set(createStorageService(nodeSettings, clientsManager));
         // eagerly load client settings so that secure settings are readable (not closed)
         reload(settings);
         return List.of(storageService.get());

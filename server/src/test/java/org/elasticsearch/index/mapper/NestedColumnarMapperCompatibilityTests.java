@@ -402,6 +402,26 @@ public class NestedColumnarMapperCompatibilityTests extends AbstractColumnarMapp
         );
     }
 
+    /**
+     * A nested mapping where no document has a value for the nested field: the batch path takes these documents, and the root
+     * documents must match x-content.
+     */
+    public void testNestedMappingWithoutNestedValues() throws IOException {
+        for (IndexMode mode : STRICT_COLUMNAR_MODES) {
+            assertColumnarMatchesXContent(
+                mappingFor(mode, hostAndN()),
+                settings(mode),
+                batch(
+                    "root only",
+                    1L,
+                    doc("r1", 1L, src(mode, "\"host\":\"h1\"")),
+                    doc("r2", 2L, src(mode, "\"host\":\"h2\"")),
+                    doc("r3", 3L, src(mode, ""))
+                )
+            );
+        }
+    }
+
     // ---------------------------------------------------------------------------------------------------------------------------
     // Fallback pins
     // ---------------------------------------------------------------------------------------------------------------------------
@@ -612,18 +632,33 @@ public class NestedColumnarMapperCompatibilityTests extends AbstractColumnarMapp
         }, Map.of(), RowPath.ACCEPTS, mode -> new String[] { src(mode, "\"n\":{\"o\":{\"x\":1}}") });
     }
 
-    /** A child leaf that the mapping does not know, under {@code dynamic: false} and under {@code dynamic: strict}. */
+    /** A child leaf that the mapping does not know, under {@code dynamic: strict}. */
     public void testUnmappedChildLeafFallsBack() throws IOException {
-        for (String dynamic : List.of("false", "strict")) {
-            assertRefusedInAllModes(b -> {
-                b.startObject("n").field("type", "nested").field("dynamic", dynamic).startObject("properties");
-                b.startObject("k").field("type", "keyword").endObject();
-                b.endObject().endObject();
-            },
-                Map.of(),
-                dynamic.equals("false") ? RowPath.ACCEPTS : RowPath.REJECTS,
-                mode -> new String[] { src(mode, "\"n\":[{\"k\":\"a\",\"unknown\":\"b\"}]") }
-            );
+        assertRefusedInAllModes(b -> {
+            b.startObject("n").field("type", "nested").field("dynamic", "strict").startObject("properties");
+            b.startObject("k").field("type", "keyword").endObject();
+            b.endObject().endObject();
+        }, Map.of(), RowPath.REJECTS, mode -> new String[] { src(mode, "\"n\":[{\"k\":\"a\",\"unknown\":\"b\"}]") });
+    }
+
+    /**
+     * A child leaf that the mapping does not know, under {@code dynamic: false}. Strict columnar ignores {@code dynamic: false} on new
+     * indices, so the batch path never sees it there. Older indices still honor it, and the batch path must refuse their documents.
+     */
+    public void testUnmappedChildLeafUnderDynamicFalseFallsBack() throws IOException {
+        final IndexVersion olderVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_IGNORES_DYNAMIC_FALSE);
+        final CheckedConsumer<XContentBuilder, IOException> fields = b -> {
+            b.startObject("n").field("type", "nested").field("dynamic", "false").startObject("properties");
+            b.startObject("k").field("type", "keyword").endObject();
+            b.endObject().endObject();
+        };
+        for (IndexMode mode : STRICT_COLUMNAR_MODES) {
+            final MapperService mapperService = createMapperService(olderVersion, settings(mode), mappingFor(mode, fields));
+            final String[] documents = new String[] { src(mode, "\"n\":[{\"k\":\"a\",\"unknown\":\"" + randomAlphaOfLength(5) + "\"}]") };
+            childCounts(mapperService, doc("p0", 0, documents[0]));
+            for (SourceEncoder encoder : SourceEncoder.available()) {
+                assertBatchPathRefuses(mapperService, encoder, documents);
+            }
         }
     }
 

@@ -11,6 +11,7 @@ package org.elasticsearch.search.scheduling;
 
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.breaker.PeakRecordingCircuitBreaker;
 import org.elasticsearch.common.breaker.PreallocatedCircuitBreakerService;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
@@ -60,11 +61,13 @@ public class QuerySchedulerMemoryTests extends ESTestCase {
             breaker.addWithoutBreaking(-120, "test");
             breaker.addEstimateBytesAndMaybeBreak(20, "test");
             assertThat(part.memoryBytes(), equalTo(50L));
+            assertThat(scheduler.memoryBytes(), equalTo(50L));
             assertThat(request.getUsed(), equalTo(50L));
             assertThat(part.peakMemoryBytes(), equalTo(150L));
             breaker.addWithoutBreaking(-50);
         }
         assertThat(request.getUsed(), equalTo(0L));
+        assertThat(scheduler.memoryBytes(), equalTo(0L));
         assertThat(scheduler.queries(), equalTo(0));
     }
 
@@ -91,12 +94,15 @@ public class QuerySchedulerMemoryTests extends ESTestCase {
             assertThat(onNode.memoryBytes(queryId("q")), equalTo(1000L));
             assertThat(onNode.memoryBytes(queryId("other")), equalTo(30_000L));
             assertThat(onNode.memoryBytes(queryId("none")), equalTo(0L));
+            assertThat(onNode.memoryBytes(), equalTo(31_000L));
             expectThrows(CircuitBreakingException.class, () -> breaker.circuitBreak("query", nodeRequest.getLimit() + 1));
 
             breaker.addWithoutBreaking(-1000);
             other.breaker().addWithoutBreaking(-30_000);
+            assertThat(onNode.memoryBytes(), equalTo(0L));
         }
         assertThat(nodeRequest.getUsed(), equalTo(0L));
+        assertThat(onNode.memoryBytes(), equalTo(0L));
     }
 
     /**
@@ -130,6 +136,40 @@ public class QuerySchedulerMemoryTests extends ESTestCase {
             breaker.addWithoutBreaking(10);
         }
         request.addWithoutBreaking(-100);
+    }
+
+    /**
+     * A query hands bytes to the request breaker it counts them on without the request breaker letting go of them, so no other
+     * charge can take their place in between.
+     */
+    public void testHandOverToTheRequestBreakerKeepsItsUsage() {
+        PeakRecordingCircuitBreaker node = new PeakRecordingCircuitBreaker(request);
+        QueryScheduler onNode = new QueryScheduler(System::nanoTime, node);
+        try (var part = onNode.part(queryId("q"), owner)) {
+            part.breaker().addEstimateBytesAndMaybeBreak(1000, "test");
+            part.breaker().handOver(1000, "test", node, "other");
+            assertThat(node.released(), equalTo(0L));
+            assertThat(node.getUsed(), equalTo(1000L));
+            assertThat(part.memoryBytes(), equalTo(0L));
+        }
+        assertThat(onNode.queries(), equalTo(0));
+        node.addWithoutBreaking(-1000);
+    }
+
+    /**
+     * Bytes handed to a breaker the query doesn't count on leave the query and the request breaker.
+     */
+    public void testHandOverToAnotherBreaker() {
+        CircuitBreaker elsewhere = newLimitedBreakerService(ByteSizeValue.ofKb(100)).getBreaker(CircuitBreaker.REQUEST);
+        try (var part = scheduler.part(queryId("q"), owner)) {
+            part.breaker().addEstimateBytesAndMaybeBreak(1000, "test");
+            part.breaker().handOver(1000, "test", elsewhere, "other");
+            assertThat(part.memoryBytes(), equalTo(0L));
+            assertThat(request.getUsed(), equalTo(0L));
+            assertThat(elsewhere.getUsed(), equalTo(1000L));
+        }
+        assertThat(scheduler.queries(), equalTo(0));
+        elsewhere.addWithoutBreaking(-1000);
     }
 
     /**

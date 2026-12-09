@@ -877,13 +877,19 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
             boolean roundInProgress = targetDownsampleIndexExists
                 && DownsampleConfig.isTargetOfSource(targetDownsampleIndexMeta, backingIndex.getIndex());
             if (roundInProgress) {
+                // The target already exists, so it has to be completed with the sampling method it was created with.
+                // As long as the requested method is compatible with the target index method, we use the request so it
+                // correctly deduplicated.
+                var targetSamplingMethod = DownsampleConfig.SamplingMethod.fromIndexMetadata(targetDownsampleIndexMeta);
+                var methodInUse = DownsampleConfig.SamplingMethod.getOrDefault(downsamplingMethod) == DownsampleConfig.SamplingMethod
+                    .getOrDefault(targetSamplingMethod) ? downsamplingMethod : targetSamplingMethod;
                 Index downsamplingNotComplete = evaluateDownsampleStatus(
                     project.id(),
                     dataStream,
                     INDEX_DOWNSAMPLE_STATUS.get(targetDownsampleIndexMeta.getSettings()),
                     round,
                     lastRound,
-                    downsamplingMethod,
+                    methodInUse,
                     backingIndex,
                     targetDownsampleIndexMeta.getIndex()
                 );

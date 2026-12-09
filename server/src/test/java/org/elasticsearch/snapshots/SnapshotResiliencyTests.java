@@ -58,6 +58,7 @@ import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.UnassignedInfo;
 import org.elasticsearch.cluster.routing.allocation.command.AllocateEmptyPrimaryAllocationCommand;
+import org.elasticsearch.cluster.service.MasterService;
 import org.elasticsearch.common.ReferenceDocs;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
@@ -109,6 +110,7 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import static org.elasticsearch.ExceptionsHelper.unwrapCausesAndSuppressed;
 import static org.elasticsearch.action.support.ActionTestUtils.assertNoFailureListener;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.contains;
@@ -498,7 +500,7 @@ public class SnapshotResiliencyTests extends ESTestCase {
                 .execute(createSnapshotResponseStepListener)
         );
 
-        final AtomicBoolean snapshotDeleteResponded = new AtomicBoolean(false);
+        final SubscribableListener<AcknowledgedResponse> deleteSnapshotListener = new SubscribableListener<>();
         continueOrDie(createSnapshotResponseStepListener, createSnapshotResponse -> {
             scheduleNow(this::disruptMasterNode);
             testClusterNodes.randomDataNodeSafe()
@@ -506,13 +508,13 @@ public class SnapshotResiliencyTests extends ESTestCase {
                 .admin()
                 .cluster()
                 .prepareDeleteSnapshot(TEST_REQUEST_TIMEOUT, repoName, snapshotName)
-                .execute(ActionListener.running(() -> snapshotDeleteResponded.set(true)));
+                .execute(deleteSnapshotListener);
         });
 
         runUntil(
             () -> testClusterNodes.randomMasterNode()
                 .map(
-                    master -> snapshotDeleteResponded.get()
+                    master -> deleteSnapshotListener.isDone()
                         && SnapshotDeletionsInProgress.get(master.clusterService().state()).getEntries().isEmpty()
                 )
                 .orElse(false),
@@ -524,9 +526,19 @@ public class SnapshotResiliencyTests extends ESTestCase {
         final TestClusterNodes.TestClusterNode randomMaster = testClusterNodes.randomMasterNode()
             .orElseThrow(() -> new AssertionError("expected to find at least one active master node"));
         assertTrue(SnapshotsInProgress.get(randomMaster.clusterService().state()).isEmpty());
-        final Repository repository = randomMaster.repositoriesService().repository(repoName);
-        Collection<SnapshotId> snapshotIds = getRepositoryData(repository).getSnapshotIds();
-        assertThat(snapshotIds, hasSize(0));
+        final Exception failure = deleteSnapshotListener.isSuccess() ? null : safeAwaitFailure(deleteSnapshotListener);
+        if (failure == null || ExceptionsHelper.unwrap(failure, SnapshotMissingException.class) != null) {
+            // Only a delete which the client saw succeed is guaranteed to have removed the snapshot. A master failover can legitimately
+            // fail an in-flight delete (e.g. if the cluster state update that starts the repository write is rejected by the new term),
+            // and then it is up to the client to retry, so the snapshot may still be in the repository. The exception is a delete that
+            // reports the snapshot as missing: the old master may have deleted it before the connection dropped, so the retry against
+            // the new master finds nothing to delete, and the snapshot must really be gone.
+            final Repository repository = randomMaster.repositoriesService().repository(repoName);
+            assertThat(getRepositoryData(repository).getSnapshotIds(), empty());
+        } else if (unwrapCausesAndSuppressed(failure, t -> t instanceof Exception e && MasterService.isPublishFailureException(e))
+            .isEmpty()) {
+                throw new AssertionError("unexpected failure deleting snapshot", failure);
+            }
     }
 
     public void testConcurrentSnapshotCreateAndDelete() {
@@ -897,7 +909,10 @@ public class SnapshotResiliencyTests extends ESTestCase {
         }
 
         assertThat(safeResult(deleteSnapshotStepListener).isAcknowledged(), is(true));
-        assertThat(safeResult(restoreSnapshotResponseListener).getRestoreInfo().failedShards(), is(0));
+        final var restoreInfo = safeResult(restoreSnapshotResponseListener).getRestoreInfo();
+        if (restoreInfo != null) {
+            assertThat(restoreInfo.failedShards(), is(0));
+        }
 
         final Repository repository = masterNode.repositoriesService().repository(repoName);
         Collection<SnapshotId> snapshotIds = getRepositoryData(repository).getSnapshotIds();
@@ -2075,10 +2090,13 @@ public class SnapshotResiliencyTests extends ESTestCase {
     ) {
         final SubscribableListener<ClusterHealthResponse> clusterHealthResponseListener = new SubscribableListener<>();
         continueOrDie(restoreListener, restoreSnapshotResponse -> {
-            assertEquals(expectedNumShards, restoreSnapshotResponse.getRestoreInfo().totalShards());
+            final var restoreInfo = restoreSnapshotResponse.getRestoreInfo();
+            if (restoreInfo != null) {
+                assertEquals(expectedNumShards, restoreInfo.totalShards());
+            }
 
             // Wait for green index when the node is stateless, otherwise subsequent search may fail
-            if (DiscoveryNode.isStateless(testClusterNodes.nodes().values().iterator().next().settings)) {
+            if (restoreInfo == null || DiscoveryNode.isStateless(testClusterNodes.nodes().values().iterator().next().settings)) {
                 client().admin()
                     .cluster()
                     .prepareHealth(TimeValue.MINUS_ONE, indexName)

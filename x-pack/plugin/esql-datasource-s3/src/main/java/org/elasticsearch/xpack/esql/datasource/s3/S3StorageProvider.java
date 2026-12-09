@@ -818,18 +818,79 @@ public class S3StorageProvider implements StorageProvider {
     @Override
     public StorageIterator listObjects(StoragePath prefix, String namePrefix, boolean recursive) throws IOException {
         validateS3Scheme(prefix);
-        String bucket = prefix.host();
-        String keyPrefix = extractKey(prefix);
+        // Resolve the bucket client now so a missing region fails at listObjects, not on first hasNext.
+        clientsFor(prefix.host());
+        return new S3StorageIterator(this, prefix, namePrefix);
+    }
 
+    /**
+     * One ListObjectsV2 call. S3 is a flat namespace, so {@code recursive} is ignored — the same as
+     * {@link #listObjects}. The token is valid only with this {@code dir}, {@code namePrefix}, and
+     * provider config.
+     */
+    @Override
+    public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, @Nullable String token) throws IOException {
+        return listObjectsPage(dir, namePrefix, token, true);
+    }
+
+    private ListingPage listObjectsPage(StoragePath dir, String namePrefix, @Nullable String token, boolean allowHeal) throws IOException {
+        validateS3Scheme(dir);
+        String bucket = dir.host();
+        String keyPrefix = listingKeyPrefix(dir, namePrefix);
+        String pathPrefix = bucketPathPrefix(dir.scheme(), bucket);
+        ListObjectsV2Request.Builder requestBuilder = ListObjectsV2Request.builder().bucket(bucket).prefix(keyPrefix);
+        if (token != null) {
+            requestBuilder.continuationToken(token);
+        }
+        try {
+            ListObjectsV2Response response = clientsFor(bucket).sync().listObjectsV2(requestBuilder.build());
+            ExternalPlanningIo.addMetadataGet(0);
+            if (truncatedWithoutToken(response)) {
+                throw new IOException("Failed to list objects in the configured path: " + TRUNCATED_WITHOUT_TOKEN_MESSAGE);
+            }
+            List<StorageEntry> entries = new ArrayList<>(response.contents().size());
+            for (S3Object s3Object : response.contents()) {
+                entries.add(toStorageEntry(s3Object, pathPrefix));
+            }
+            return new ListingPage(entries, continuationTokenOf(response));
+        } catch (IOException e) {
+            throw e;
+        } catch (Exception e) {
+            if (allowHeal && healWrongRegion(bucket, e)) {
+                ExternalPlanningIo.addMetadataGet(0);
+                return listObjectsPage(dir, namePrefix, token, false);
+            }
+            throw wrapListingFailure(dir, e);
+        }
+    }
+
+    private String listingKeyPrefix(StoragePath dir, String namePrefix) {
+        String keyPrefix = extractKey(dir);
         if (keyPrefix.isEmpty() == false && keyPrefix.endsWith(StoragePath.PATH_SEPARATOR) == false) {
             keyPrefix += StoragePath.PATH_SEPARATOR;
         }
-        keyPrefix += namePrefix;
+        return keyPrefix + namePrefix;
+    }
 
-        S3Client listingClient = clientsFor(bucket).sync();
-        // S3 is a flat namespace — ListObjectsV2 is inherently prefix-based and recursive.
-        // The recursive flag is effectively ignored.
-        return new S3StorageIterator(this, listingClient, bucket, keyPrefix, prefix, regionHint());
+    private RuntimeException wrapListingFailure(StoragePath dir, Exception e) throws IOException {
+        ExternalPlanningIo.addMetadataGet(0);
+        if (e instanceof ExternalException runtime) {
+            return runtime;
+        }
+        ExternalCredentialsExpiredException expired = S3FailureDetail.expired(e, "listing objects in the configured path");
+        if (expired != null) {
+            return expired;
+        }
+        ExternalUnavailableException unavailable = mapResolveFailure(dir, e);
+        if (unavailable != null) {
+            return unavailable;
+        }
+        String msg = (e instanceof S3Exception s3e && s3e.statusCode() == 403)
+            ? "Access denied listing objects in the configured path. "
+                + "Verify that the configured credentials have s3:ListBucket permission on this bucket, "
+                + "or use exact file paths instead of glob patterns."
+            : "Failed to list objects in the configured path";
+        throw new IOException(msg + ": " + S3FailureDetail.of(e) + regionHint(), e);
     }
 
     @Override
@@ -1139,35 +1200,22 @@ public class S3StorageProvider implements StorageProvider {
     }
 
     /**
-     * Iterator for S3 object listing with pagination support.
+     * Iterator for S3 object listing with pagination support. Each page is one
+     * {@link #listObjectsPage} call so metadata GETs are counted once.
      */
     private static final class S3StorageIterator implements StorageIterator {
         private final S3StorageProvider provider;
-        private S3Client s3Client;
-        private final String bucket;
-        private final String prefix;
-        private final StoragePath baseDirectory;
-        private final String regionHint;
-        private boolean healed;
+        private final StoragePath dir;
+        private final String namePrefix;
 
-        private Iterator<S3Object> currentBatch;
+        private Iterator<StorageEntry> currentBatch;
         private String continuationToken;
         private boolean firstPageFetched;
 
-        S3StorageIterator(
-            S3StorageProvider provider,
-            S3Client s3Client,
-            String bucket,
-            String prefix,
-            StoragePath baseDirectory,
-            String regionHint
-        ) {
+        S3StorageIterator(S3StorageProvider provider, StoragePath dir, String namePrefix) {
             this.provider = provider;
-            this.s3Client = s3Client;
-            this.bucket = bucket;
-            this.prefix = prefix;
-            this.baseDirectory = baseDirectory;
-            this.regionHint = regionHint;
+            this.dir = dir;
+            this.namePrefix = namePrefix;
         }
 
         @Override
@@ -1186,9 +1234,7 @@ public class S3StorageProvider implements StorageProvider {
             if (hasNext() == false) {
                 throw new NoSuchElementException();
             }
-
-            S3Object s3Object = currentBatch.next();
-            return toStorageEntry(s3Object, bucketPathPrefix(baseDirectory.scheme(), bucket));
+            return currentBatch.next();
         }
 
         @Override
@@ -1197,58 +1243,14 @@ public class S3StorageProvider implements StorageProvider {
         }
 
         private void fetchNextBatch() {
-            ListObjectsV2Request.Builder requestBuilder = ListObjectsV2Request.builder().bucket(bucket).prefix(prefix);
-            if (continuationToken != null) {
-                requestBuilder.continuationToken(continuationToken);
-            }
-            ListObjectsV2Response response;
             try {
-                response = s3Client.listObjectsV2(requestBuilder.build());
-                ExternalPlanningIo.addMetadataGet(0);
-            } catch (Exception e) {
-                if (healed == false && provider.healWrongRegion(bucket, e)) {
-                    ExternalPlanningIo.addMetadataGet(0);
-                    healed = true;
-                    try {
-                        s3Client = provider.clientsFor(bucket).sync();
-                        response = s3Client.listObjectsV2(requestBuilder.build());
-                        ExternalPlanningIo.addMetadataGet(0);
-                    } catch (Exception retry) {
-                        throw listingFailure(retry);
-                    }
-                } else {
-                    throw listingFailure(e);
-                }
+                ListingPage page = provider.listObjectsPage(dir, namePrefix, true, continuationToken);
+                currentBatch = page.entries().iterator();
+                continuationToken = page.nextToken();
+                firstPageFetched = true;
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
             }
-            if (truncatedWithoutToken(response)) {
-                throw new UncheckedIOException(
-                    new IOException("Failed to list objects in the configured path: " + TRUNCATED_WITHOUT_TOKEN_MESSAGE)
-                );
-            }
-            currentBatch = response.contents().iterator();
-            continuationToken = continuationTokenOf(response);
-            firstPageFetched = true;
-        }
-
-        private RuntimeException listingFailure(Exception e) {
-            ExternalPlanningIo.addMetadataGet(0);
-            if (e instanceof ExternalException runtime) {
-                return runtime;
-            }
-            ExternalCredentialsExpiredException expired = S3FailureDetail.expired(e, "listing objects in the configured path");
-            if (expired != null) {
-                return expired;
-            }
-            ExternalUnavailableException unavailable = mapResolveFailure(baseDirectory, e);
-            if (unavailable != null) {
-                return unavailable;
-            }
-            String msg = (e instanceof S3Exception s3e && s3e.statusCode() == 403)
-                ? "Access denied listing objects in the configured path. "
-                    + "Verify that the configured credentials have s3:ListBucket permission on this bucket, "
-                    + "or use exact file paths instead of glob patterns."
-                : "Failed to list objects in the configured path";
-            return new UncheckedIOException(new IOException(msg + ": " + S3FailureDetail.of(e) + regionHint, e));
         }
     }
 

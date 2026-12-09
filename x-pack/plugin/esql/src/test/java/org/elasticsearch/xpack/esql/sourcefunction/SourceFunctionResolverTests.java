@@ -468,6 +468,44 @@ public class SourceFunctionResolverTests extends ESTestCase {
         assertThat(seen.get(), containsInAnyOrder("left warned", "right warned"));
     }
 
+    /** A function that warns on the caller's thread and completes on another still has its warning kept. */
+    public void testAWarningRaisedBeforeCompletingElsewhereSurvives() throws Exception {
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        Deferred function = new Deferred("left") {
+            @Override
+            public void toRelation(
+                SourceFunctionInvocation call,
+                List<NamedExpression> metadataFields,
+                ProjectMetadata projectMetadata,
+                ActionListener<LeafPlan> listener
+            ) {
+                threadContext.addResponseHeader("Warning", "warned before going elsewhere");
+                super.toRelation(call, metadataFields, projectMetadata, listener);
+            }
+        };
+        SourceFunctionResolver resolver = new SourceFunctionResolver(
+            new SourceFunctionRegistry(List.of(function)),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            threadContext
+        );
+        AtomicReference<List<String>> seen = new AtomicReference<>();
+        PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
+
+        try (var ignored = threadContext.stashContext()) {
+            resolver.resolveSourceFunctions(
+                named("left"),
+                null,
+                ActionListener.runBefore(future, () -> seen.set(threadContext.getResponseHeaders().get("Warning")))
+            );
+        }
+        Thread elsewhere = new Thread(function::release);
+        elsewhere.start();
+        elsewhere.join();
+
+        future.actionGet(10, TimeUnit.SECONDS);
+        assertThat(seen.get(), equalTo(List.of("warned before going elsewhere")));
+    }
+
     /** And a query naming no function never leaves the caller's thread, so it pays nothing for that fork. */
     public void testNoFunctionMeansNoFork() {
         AtomicInteger forks = new AtomicInteger();

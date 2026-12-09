@@ -146,10 +146,11 @@ public class SourceFunctionResolver {
         // the alternative is a shared structure and a lock around it; distinct slots of an array need neither,
         // which is why the collection is positional and the lookup substitute needs is built from it afterwards.
         LeafPlan[] relations = new LeafPlan[leaves.size()];
-        // What each function added to the response, read on the thread that completed it. Restoring the context
-        // below keeps only the headers of the thread that completed last, so a warning raised by any other function
-        // would be lost; these are added back once planning resumes, as AllocationActionListener does.
-        List<Map<String, List<String>>> raised = new ArrayList<>(Collections.nCopies(leaves.size(), null));
+        // What the functions added to the response, read on the thread that completed each one and, in the last
+        // slot, on the caller's thread once every bind has started. Restoring the context below keeps only the
+        // headers of the thread that completed last, so a warning raised anywhere else would be lost; these are
+        // added back once planning resumes, as AllocationActionListener does.
+        List<Map<String, List<String>>> raised = new ArrayList<>(Collections.nCopies(leaves.size() + 1, null));
         // Forked here and not on the early return above: a query naming no function never leaves the caller's
         // thread, so it pays nothing for this.
         //
@@ -189,6 +190,7 @@ public class SourceFunctionResolver {
                 }));
                 ActionListener.run(bind, l -> function.toRelation(leaf.call(), leaf.metadataFields(), projectMetadata, l));
             }
+            raised.set(leaves.size(), threadContext.getResponseHeaders());
         }
     }
 

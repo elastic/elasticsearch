@@ -427,7 +427,6 @@ public class SearchCommitPrefetcher {
         // - decide how merge prefetches share the prefetch executor with commit prefetches (prioritization scheme?)
         // - add metrics for merge blob prefetching (count, duration, bytes) (note: make sure `CachePopulationReason` is correct)
         // - cancel if shard moves, and/or any scenario where we should abandon warming (make sure logging on cancel is handled)
-        // - add a merge blob specific equivalent of FORCE_PREFETCH_SETTING instead of reusing the commit one
         // - rename and refactor this class, it no longer prefetches commits only (maybe split out merge blob prefetching)
 
         final long prefetchingStarted = threadPool.relativeTimeInMillis();
@@ -459,7 +458,7 @@ public class SearchCommitPrefetcher {
                 prefetchedBytes::addAndGet,
                 executor,
                 StatelessSharedBlobCacheService.RegionFetchScheduler.IMMEDIATE,
-                forcePrefetch,
+                prefetcherDynamicSettings.forcePrefetchMergeBlobs(),
                 timestampMillis,
                 true,
                 new ActionListener<>() {
@@ -479,6 +478,7 @@ public class SearchCommitPrefetcher {
                         // must not throw, so that the listener is always completed
                         try {
                             totalPrefetchedMergeBlobBytes.addAndGet(prefetchedBytes.get());
+                            // todo(merge-blobs): ignore AlreadyClosedException
                             logger.log(
                                 e == null ? Level.DEBUG : Level.INFO,
                                 () -> Strings.format(

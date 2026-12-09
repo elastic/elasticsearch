@@ -48,6 +48,15 @@ public class SearchCommitPrefetcherDynamicSettings {
         Setting.Property.NodeScope
     );
 
+    /// Whether merge blob prefetching may evict cached regions of any frequency to make room.
+    /// todo(future-merge-blobs): remove setting once rolled-out and stable and there's no proof will need override
+    public static final Setting<Boolean> FORCE_PREFETCH_MERGE_BLOBS_SETTING = Setting.boolSetting(
+        "stateless.search.prefetch_merge_blobs.force",
+        true,
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
     // this is not really a prefetch-related setting, however it is only checked during prefetching, when processing commit notifications
     // (we can't have the cluster settings updater hold references to each eg {@link SearchEngine} because that's a memory leak)
     public static final Setting<Boolean> STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT = Setting.boolSetting(
@@ -88,6 +97,7 @@ public class SearchCommitPrefetcherDynamicSettings {
     private volatile long prefetchSearchIdleTimeInMillis;
     private volatile boolean useInternalFilesReplicatedContentForSearchShards;
     private volatile boolean prefetchMetricsEnabled;
+    private volatile boolean forcePrefetchMergeBlobs;
 
     public SearchCommitPrefetcherDynamicSettings(ClusterSettings clusterSettings) {
         clusterSettings.initializeAndWatch(PREFETCH_COMMITS_UPON_NOTIFICATIONS_ENABLED_SETTING, value -> this.prefetchingEnabled = value);
@@ -100,6 +110,7 @@ public class SearchCommitPrefetcherDynamicSettings {
             value -> this.useInternalFilesReplicatedContentForSearchShards = value
         );
         clusterSettings.initializeAndWatch(PREFETCH_METRICS_ENABLED_SETTING, value -> this.prefetchMetricsEnabled = value);
+        clusterSettings.initializeAndWatch(FORCE_PREFETCH_MERGE_BLOBS_SETTING, value -> this.forcePrefetchMergeBlobs = value);
     }
 
     public boolean prefetchingEnabled() {
@@ -112,6 +123,10 @@ public class SearchCommitPrefetcherDynamicSettings {
 
     public boolean prefetchMetricsEnabled() {
         return prefetchMetricsEnabled;
+    }
+
+    public boolean forcePrefetchMergeBlobs() {
+        return forcePrefetchMergeBlobs;
     }
 
     public boolean internalFilesReplicatedContentForSearchShardsEnabled() {

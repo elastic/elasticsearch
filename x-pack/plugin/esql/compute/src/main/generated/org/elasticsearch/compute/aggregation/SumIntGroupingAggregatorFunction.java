@@ -9,6 +9,7 @@ import java.lang.Override;
 import java.lang.String;
 import java.lang.StringBuilder;
 import java.util.List;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BooleanVector;
@@ -89,7 +90,7 @@ public final class SumIntGroupingAggregatorFunction implements GroupingAggregato
         }
       };
     }
-    return new GroupingAggregatorFunction.AddInput() {
+    var addInput = new GroupingAggregatorFunction.AddInput() {
       @Override
       public void add(int positionOffset, IntArrayBlock groupIds) {
         addRawInput(positionOffset, groupIds, vVector);
@@ -109,6 +110,7 @@ public final class SumIntGroupingAggregatorFunction implements GroupingAggregato
       public void close() {
       }
     };
+    return SumIntAggregator.wrapAddInput(addInput, state, vVector);
   }
 
   private void addRawInput(int positionOffset, IntArrayBlock groups, IntBlock vBlock) {
@@ -128,7 +130,7 @@ public final class SumIntGroupingAggregatorFunction implements GroupingAggregato
         int vEnd = vStart + vBlock.getValueCount(valuesPosition);
         for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
           int vValue = vBlock.getInt(vOffset);
-          state.set(groupId, SumIntAggregator.combine(state.getOrDefault(groupId), vValue));
+          SumIntAggregator.combine(state, groupId, vValue);
         }
       }
     }
@@ -145,7 +147,7 @@ public final class SumIntGroupingAggregatorFunction implements GroupingAggregato
       for (int g = groupStart; g < groupEnd; g++) {
         int groupId = groups.getInt(g);
         int vValue = vVector.getInt(valuesPosition);
-        state.set(groupId, SumIntAggregator.combine(state.getOrDefault(groupId), vValue));
+        SumIntAggregator.combine(state, groupId, vValue);
       }
     }
   }
@@ -192,7 +194,7 @@ public final class SumIntGroupingAggregatorFunction implements GroupingAggregato
         int groupId = groups.getInt(g);
         int valuesPosition = groupPosition + positionOffset;
         if (seen.getBoolean(valuesPosition)) {
-          state.set(groupId, SumIntAggregator.combine(state.getOrDefault(groupId), sum.getLong(valuesPosition)));
+          SumIntAggregator.combine(state, groupId, sum.getLong(valuesPosition));
         }
       }
     }
@@ -215,7 +217,7 @@ public final class SumIntGroupingAggregatorFunction implements GroupingAggregato
         int vEnd = vStart + vBlock.getValueCount(valuesPosition);
         for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
           int vValue = vBlock.getInt(vOffset);
-          state.set(groupId, SumIntAggregator.combine(state.getOrDefault(groupId), vValue));
+          SumIntAggregator.combine(state, groupId, vValue);
         }
       }
     }
@@ -232,7 +234,7 @@ public final class SumIntGroupingAggregatorFunction implements GroupingAggregato
       for (int g = groupStart; g < groupEnd; g++) {
         int groupId = groups.getInt(g);
         int vValue = vVector.getInt(valuesPosition);
-        state.set(groupId, SumIntAggregator.combine(state.getOrDefault(groupId), vValue));
+        SumIntAggregator.combine(state, groupId, vValue);
       }
     }
   }
@@ -279,7 +281,7 @@ public final class SumIntGroupingAggregatorFunction implements GroupingAggregato
         int groupId = groups.getInt(g);
         int valuesPosition = groupPosition + positionOffset;
         if (seen.getBoolean(valuesPosition)) {
-          state.set(groupId, SumIntAggregator.combine(state.getOrDefault(groupId), sum.getLong(valuesPosition)));
+          SumIntAggregator.combine(state, groupId, sum.getLong(valuesPosition));
         }
       }
     }
@@ -296,7 +298,7 @@ public final class SumIntGroupingAggregatorFunction implements GroupingAggregato
       int vEnd = vStart + vBlock.getValueCount(valuesPosition);
       for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
         int vValue = vBlock.getInt(vOffset);
-        state.set(groupId, SumIntAggregator.combine(state.getOrDefault(groupId), vValue));
+        SumIntAggregator.combine(state, groupId, vValue);
       }
     }
   }
@@ -306,7 +308,7 @@ public final class SumIntGroupingAggregatorFunction implements GroupingAggregato
       int valuesPosition = groupPosition + positionOffset;
       int groupId = groups.getInt(groupPosition);
       int vValue = vVector.getInt(valuesPosition);
-      state.set(groupId, SumIntAggregator.combine(state.getOrDefault(groupId), vValue));
+      SumIntAggregator.combine(state, groupId, vValue);
     }
   }
 
@@ -346,7 +348,7 @@ public final class SumIntGroupingAggregatorFunction implements GroupingAggregato
       int groupId = groups.getInt(groupPosition);
       int valuesPosition = groupPosition + positionOffset;
       if (seen.getBoolean(valuesPosition)) {
-        state.set(groupId, SumIntAggregator.combine(state.getOrDefault(groupId), sum.getLong(valuesPosition)));
+        SumIntAggregator.combine(state, groupId, sum.getLong(valuesPosition));
       }
     }
   }
@@ -396,6 +398,47 @@ public final class SumIntGroupingAggregatorFunction implements GroupingAggregato
   private void evaluateFinal(Block[] blocks, int offset, IntVector selectedInPage,
       GroupingAggregatorEvaluationContext ctx) {
     blocks[offset] = state.toValuesBlock(selectedInPage, driverContext);
+  }
+
+  @Override
+  public void maybeEnsureCapacity(int size) {
+    state.ensureCapacity(size);
+  }
+
+  @Override
+  public boolean supportPartitioning(AggregatorMode mode) {
+    return true;
+  }
+
+  @Override
+  public GroupingAggregatorFunction.PartitionSplitter createPartitioningSplitter(
+      CircuitBreaker breaker) {
+    return state.createPartitioningSplitter(breaker);
+  }
+
+  @Override
+  public void combinePartition(GroupingAggregatorFunction.PartitionedState source, int partition,
+      boolean appendOnly, int[] dstIds, int length) {
+    if (length == 0) {
+      return;
+    }
+    long[] values = state.partitionValues(source, partition);
+    boolean[] seen = state.partitionSeen(source, partition);
+    if (seen == null) {
+      if (appendOnly) {
+        state.appendPartition(values, dstIds[0], length);
+      } else {
+        for (int i = 0; i < length; i++) {
+          SumIntAggregator.combine(state, dstIds[i], values[i]);
+        }
+      }
+      return;
+    }
+    for (int i = 0; i < length; i++) {
+      if (seen[i]) {
+        SumIntAggregator.combine(state, dstIds[i], values[i]);
+      }
+    }
   }
 
   @Override

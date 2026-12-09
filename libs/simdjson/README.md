@@ -21,26 +21,28 @@ cache, direct walker) lives in the exported API and sibling `internal` packages.
 ```
 libs/simdjson/
 ├── src/                              # Java module (org.elasticsearch.simdjson)
-│   └── main/java/
-│       ├── module-info.java          #   Exports org.elasticsearch.simdjson only
-│       └── org/elasticsearch/simdjson/
-│           ├── SimdJsonParserPool.java   # Public entry point (thread-local document parsers)
-│           ├── JsonDocumentParser.java   # Single-document parser (stage 1 indexer + walker)
-│           ├── SimdJsonParser.java       # Stage 1 + per-document index windows
-│           ├── SimdJsonDirectWalker.java # Fused stage 2 / token walk
-│           ├── JsonDocumentHandler.java  # Callback API for field events
-│           └── internal/
-│               ├── StructuralIndexer.java    # Native stage 1 wrapper
-│               ├── SimdJsonLibrary.java      # FFM binding to libsimdjson
-│               ├── parsers/                  # Vendored from simdjson-java
-│               └── fieldnames/               # Per-batch field name cache
+│   ├── main/java/
+│   │   ├── module-info.java          #   Exports org.elasticsearch.simdjson only
+│   │   └── org/elasticsearch/simdjson/
+│   │       ├── SimdJsonParserPool.java   # Public entry point (thread-local document parsers)
+│   │       ├── JsonDocumentParser.java   # Single-document parser (stage 1 indexer + walker)
+│   │       ├── SimdJsonParser.java       # Stage 1 + per-document index windows
+│   │       ├── SimdJsonDirectWalker.java # Fused stage 2 / token walk
+│   │       ├── JsonDocumentHandler.java  # Callback API for field events
+│   │       └── internal/
+│   │           ├── StructuralIndexer.java    # Native stage 1 wrapper
+│   │           ├── SimdJsonLibrary.java      # FFM binding to libsimdjson
+│   │           ├── parsers/                  # Vendored from simdjson-java
+│   │           └── fieldnames/               # Per-batch field name cache
+│   └── benchmark/java/               # JMH benchmarks (gradlew :libs:simdjson:benchmark)
+│       └── org/elasticsearch/benchmark/xcontent/
+│           └── SimdJsonParserBenchmark.java  # simdjson vs Jackson through EscfEncoder
 ├── native/                           # Native C++ library (libsimdjson)
 │   ├── src/
 │   │   ├── es_simdjson.cpp           #   Elasticsearch stage 1 FFI surface
 │   │   ├── simdjson.cpp              #   Vendored simdjson amalgamation
 │   │   └── simdjson.h
-│   ├── Makefile                      #   Cross-compilation build (all platforms)
-│   └── publish_simdjson_binaries.sh  #   Build + Artifactory upload
+│   └── Makefile                      #   Cross-compilation build (all platforms)
 ├── licenses/                         # Vendored simdjson C++ notices
 └── build.gradle
 ```
@@ -51,9 +53,8 @@ libs/simdjson/
   - `org.elasticsearch.escf.EscfDocumentHandler` — `JsonDocumentHandler` implementation
   - `org.elasticsearch.escf.EscfEncoder` — feature flag, simdjson vs Jackson encode path; resolves
     its thread's `JsonDocumentParser` once at construction
-- **`libs/native/libraries`** — downloads `org.elasticsearch:libsimdjson` native zips at
-     build time.
-- **`benchmarks`** — `SimdJsonParserBenchmark` JMH harness
+- **`distribution`** — the `:distribution:archives` and `:distribution:packages` projects copy the built
+  (or published) libsimdjson into `lib/platform`, with the other native libraries.
 
 ## Parsing pipeline
 
@@ -79,17 +80,14 @@ available). Windows x64 and Intel macOS are excluded at the FFM binding layer.
 ## Building the native library
 
 The native library is built via the `Makefile` in `native/`. For cross-compilation
-of all three platform binaries (darwin-aarch64, linux-aarch64, linux-x64), use the
-shared Docker-based toolchain image (`es-native-cross-toolchain`, shared with
-`libs/simdvec`):
+of all four platform binaries (darwin-aarch64, linux-aarch64, linux-x64, windows-x64), use the
+shared Docker-based toolchain image (`es-native-cross-toolchain`, see
+[`libs/native-toolchain`](../native-toolchain/README.md)).
 
-```bash
-# Build the cross-compilation toolchain image (from libs/simdvec/native)
-../../simdvec/native/build_cross_toolchain_image.sh
-
-# Build and publish binaries
-./publish_simdjson_binaries.sh
-```
+Gradle fetches the binaries published for the current sources, and builds them only when there are
+none. CI publishes the binaries for new sources on its own. To publish from your machine, or to
+build every platform even though the binaries are already published, see *Publish a library* in
+[`libs/native-toolchain`](../native-toolchain/README.md#publish-a-library).
 
 For local development on the current platform:
 
@@ -111,11 +109,18 @@ Or cross-compile every platform inside the toolchain container:
 SIMDJSON_NATIVE_BUILD=docker ./gradlew :libs:simdjson:buildNativeLibrary
 ```
 
+The `Makefile` uses `clang++-21`, the version in the toolchain image. For a Linux host build on a
+machine without it, set `CLANG_CXX`, for example
+`CLANG_CXX=clang++ SIMDJSON_NATIVE_BUILD=host VEC_NATIVE_BUILD=host ./gradlew --no-daemon :libs:simdjson:test`.
+Gradle forwards `CLANG_CXX` to the build, and makes it part of the hash (see *Publish a library* in
+[`libs/native-toolchain`](../native-toolchain/README.md#publish-a-library)). simdvec forwards it too,
+and the tests depend on it (through `:test:framework`), so it needs a build mode as well.
+
+`make` only rebuilds what is out of date relative to the sources: delete `native/build` when the
+outputs must be rebuilt for another reason, such as a new toolchain image.
+
 When `SIMDJSON_NATIVE_BUILD` is unset (or set to `artifactory`), the binary is
 resolved from Artifactory like other elasticsearch-native artifacts.
-
-`make install` (without Gradle) still copies a locally built library into
-`libs/native/libraries/build/platform/<os>-<arch>/` for ad-hoc workflows.
 
 Inside the cross-compilation container, run `make verify-linux-abi` after `make all`
 to confirm Linux `.so` files meet the RHEL 8 baseline (GLIBCXX ≤ 3.4.25, GLIBC ≤ 2.28).

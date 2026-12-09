@@ -34,6 +34,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.blobstore.BlobContainer;
 import org.elasticsearch.common.blobstore.BlobPath;
+import org.elasticsearch.common.blobstore.BlobVersionMismatchException;
 import org.elasticsearch.common.blobstore.OperationPurpose;
 import org.elasticsearch.common.blobstore.OptionalBytesReference;
 import org.elasticsearch.common.blobstore.support.BlobContainerUtils;
@@ -70,7 +71,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.net.SocketTimeoutException;
-import java.nio.file.NoSuchFileException;
 import java.util.Arrays;
 import java.util.Iterator;
 import java.util.Locale;
@@ -168,9 +168,9 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
         secureSettings.setFile(CREDENTIALS_FILE_SETTING.getConcreteSettingForNamespace(client).getKey(), createServiceAccount(random()));
         clientSettings.setSecureSettings(secureSettings);
 
-        final GoogleCloudStorageService service = new GoogleCloudStorageService(clusterService, TestProjectResolvers.DEFAULT_PROJECT_ONLY) {
+        var clientBuilder = new GoogleCloudStorageClientBuilder() {
             @Override
-            StorageOptions createStorageOptions(
+            protected StorageOptions createStorageOptions(
                 final GoogleCloudStorageClientSettings gcsClientSettings,
                 final HttpTransportOptions httpTransportOptions
             ) {
@@ -216,6 +216,12 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
                     .build();
             }
         };
+        var clientsManager = new GoogleCloudStorageClientsManager(
+            clusterService,
+            clientBuilder,
+            TestProjectResolvers.DEFAULT_PROJECT_ONLY.supportsMultipleProjects()
+        );
+        final GoogleCloudStorageService service = new GoogleCloudStorageService(clusterService.getSettings(), clientsManager);
         service.refreshAndClearCache(GoogleCloudStorageClientSettings.load(clientSettings.build()));
 
         httpServer.createContext("/token", new FakeOAuth2HttpHandler());
@@ -334,8 +340,13 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
 
         final BlobContainer blobContainer = blobContainerBuilder().maxRetries(maxRetries).build();
         final byte[] bytes = randomBlobContent(0);
+        final boolean failIfAlreadyExists = randomBoolean();
+        final AtomicInteger gzippedUploads = new AtomicInteger();
         httpServer.createContext("/upload/storage/v1/b/bucket/o", safeHandler(exchange -> {
             assertThat(exchange.getRequestURI().getQuery(), containsString("uploadType=multipart"));
+            if (exchange.getRequestHeaders().getFirst("Content-Encoding") != null) {
+                gzippedUploads.incrementAndGet();
+            }
             if (countDown.countDown()) {
                 MultipartUpload multipartUpload = MultipartUpload.parseBody(exchange, exchange.getRequestBody());
                 assertEquals(multipartUpload.name(), blobContainer.path().buildAsString() + "write_blob_max_retries");
@@ -365,9 +376,11 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
         }));
 
         try (InputStream stream = new InputStreamIndexInput(new ByteArrayIndexInput("desc", bytes), bytes.length)) {
-            blobContainer.writeBlob(randomPurpose(), "write_blob_max_retries", stream, bytes.length, false);
+            blobContainer.writeBlob(randomPurpose(), "write_blob_max_retries", stream, bytes.length, failIfAlreadyExists);
         }
         assertThat(countDown.isCountedDown(), is(true));
+        // small blobs must be uploaded without gzip
+        assertEquals(0, gzippedUploads.get());
     }
 
     public void testWriteBlobWithReadTimeouts() {
@@ -637,6 +650,39 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
         container.delete(randomPurpose());
     }
 
+    public void testCompareAndExchangeRegisterUploadsWithoutGzip() {
+        final GoogleCloudStorageHttpHandler handler = new GoogleCloudStorageHttpHandler("bucket");
+        final AtomicInteger uploads = new AtomicInteger();
+        final AtomicInteger gzippedUploads = new AtomicInteger();
+        httpServer.createContext("/", safeHandler(exchange -> {
+            if (exchange.getRequestMethod().equals("POST") && exchange.getRequestURI().getPath().equals("/upload/storage/v1/b/bucket/o")) {
+                uploads.incrementAndGet();
+                if (exchange.getRequestHeaders().getFirst("Content-Encoding") != null) {
+                    gzippedUploads.incrementAndGet();
+                }
+            }
+            handler.handle(exchange);
+        }));
+
+        final BlobContainer container = blobContainerBuilder().build();
+        final String key = randomIdentifier();
+        final byte[] data = randomBytes(randomIntBetween(1, BlobContainerUtils.MAX_REGISTER_CONTENT_LENGTH));
+        final byte[] updatedData = randomBytes(randomIntBetween(1, BlobContainerUtils.MAX_REGISTER_CONTENT_LENGTH));
+
+        final OptionalBytesReference createResult = safeAwait(
+            l -> container.compareAndExchangeRegister(randomPurpose(), key, BytesArray.EMPTY, new BytesArray(data), l)
+        );
+        assertEquals(OptionalBytesReference.EMPTY, createResult);
+        final OptionalBytesReference updateResult = safeAwait(
+            l -> container.compareAndExchangeRegister(randomPurpose(), key, new BytesArray(data), new BytesArray(updatedData), l)
+        );
+        assertThat(updateResult.bytesReference(), equalBytes(new BytesArray(data)));
+
+        // registers are tiny, so gzip would only cost CPU
+        assertThat(uploads.get(), greaterThanOrEqualTo(2));
+        assertEquals(0, gzippedUploads.get());
+    }
+
     public void testContentsChangeWhileStreaming() throws IOException {
         GoogleCloudStorageHttpHandler handler = new GoogleCloudStorageHttpHandler("bucket");
         httpServer.createContext("/", handler);
@@ -666,16 +712,8 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
             container.writeBlob(randomPurpose(), key, new BytesArray(updatedValue), false);
 
             // Read the rest of the stream, it should throw because the contents changed
-            String message = assertThrows(NoSuchFileException.class, () -> readFully(inputStream)).getMessage();
-            assertThat(
-                message,
-                startsWith(
-                    "Blob object ["
-                        + container.path().buildAsString()
-                        + key
-                        + "] generation [1] unavailable on resume (contents changed, or object deleted):"
-                )
-            );
+            String message = assertThrows(BlobVersionMismatchException.class, () -> readFully(inputStream)).getMessage();
+            assertThat(message, startsWith("blob [" + container.path().buildAsString() + key + "] version [1] is no longer available"));
         }
     }
 

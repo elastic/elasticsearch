@@ -33,11 +33,14 @@ import org.elasticsearch.node.NodeClosedException;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.stateless.engine.NewCommitNotification;
+import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.engine.SearchEngine;
 import org.elasticsearch.xpack.stateless.utils.SearchShardSizeCollector;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Set;
+import java.util.TreeSet;
 
 public class TransportNewCommitNotificationAction extends TransportBroadcastUnpromotableAction<
     NewCommitNotificationRequest,
@@ -46,6 +49,16 @@ public class TransportNewCommitNotificationAction extends TransportBroadcastUnpr
     private static final Logger logger = LogManager.getLogger(TransportNewCommitNotificationAction.class);
     public static final String NAME = "internal:admin/stateless/search/new/commit";
     public static final ActionType<NewCommitNotificationResponse> TYPE = new ActionType<>(NAME);
+
+    /**
+     * Message of the {@link EngineException} thrown when a new-commit notification cannot obtain a live engine for the target search
+     * shard. This is not the "shard still recovering" case: {@link org.elasticsearch.index.shard.IndexShard#waitForEngineOrClosedShard}
+     * first blocks until the engine is created or the shard is closed, so by the time this is thrown the engine is absent because the
+     * shard has closed / is closing (its copy is going away) or is momentarily between engines during an engine reset. It is an
+     * expected, benign race with no data impact: a closed copy is replaced by a fresh one that reads the latest commit during
+     * recovery, and a live shard keeps receiving later notifications. The constant is shared so the indexing side can recognise it.
+     */
+    public static final String ENGINE_NOT_STARTED_MESSAGE = "Engine not started.";
 
     private final IndicesService indicesService;
     private final SearchShardSizeCollector searchShardSizeCollector;
@@ -91,33 +104,8 @@ public class TransportNewCommitNotificationAction extends TransportBroadcastUnpr
 
         final IndexShard shard = indicesService.indexServiceSafe(request.shardId().getIndex()).getShard(request.shardId().id());
 
-        SubscribableListener
-
-            // Step 1: wait to ensure the shard is no longer in the process of starting up: when this step completes the shard either now
-            // has an engine, or it closed without ever creating an engine.
-            .newForked(shard::waitForEngineOrClosedShard)
-
-            // Step 2: grab the shard's SearchEngine engine, failing if the engine is absent or closed instead
-            .andThenApply(ignored -> {
-                if (shard.indexSettings().getIndexMetadata().getState() == IndexMetadata.State.CLOSE) {
-                    throw new IndexClosedException(request.shardId().getIndex());
-                }
-
-                final Engine engineOrNull = shard.getEngineOrNull();
-                if (engineOrNull == null) {
-                    throw new EngineException(shard.shardId(), "Engine not started.");
-                }
-
-                if (engineOrNull instanceof SearchEngine searchEngine) {
-                    return searchEngine;
-                } else {
-                    final var exception = new ElasticsearchException("expecting SearchEngine but got " + engineOrNull);
-                    logger.error("unexpected", exception);
-                    assert false : exception;
-                    throw exception;
-                }
-            })
-
+        // Steps 1 and 2: wait for the shard to start up and grab its SearchEngine
+        waitForSearchEngine(shard)
             // Step 3: notify the engine of the new commit, and wait for it to finish processing this notification
             .<SearchEngine>andThen((l, searchEngine) -> {
                 assert assertRequestNodeIdMatchesParentTaskNodeId(request, task);
@@ -161,11 +149,52 @@ public class TransportNewCommitNotificationAction extends TransportBroadcastUnpr
                 shard.updateGlobalCheckpointOnReplica(searchEngine.getLastSyncedGlobalCheckpoint(), "new commit notification");
                 // Since new data has been written, update the shard size tracking.
                 searchShardSizeCollector.collectShardSize(shard.shardId());
-                l.onResponse(new NewCommitNotificationResponse(searchEngine.getAcquiredPrimaryTermAndGenerations()));
+                final Set<PrimaryTermAndGeneration> acquiredPrimaryTermAndGenerations = searchEngine.getAcquiredPrimaryTermAndGenerations();
+                if (logger.isDebugEnabled()) {
+                    logger.debug(
+                        "{} responding to new commit notification [bcc={}, cc={}] with BCCs in use {} ({})",
+                        request.shardId(),
+                        request.getBatchedCompoundCommitGeneration(),
+                        request.getCompoundCommit().primaryTermAndGeneration(),
+                        new TreeSet<>(acquiredPrimaryTermAndGenerations),
+                        searchEngine.describeAcquiredPrimaryTermAndGenerations()
+                    );
+                }
+                l.onResponse(new NewCommitNotificationResponse(acquiredPrimaryTermAndGenerations));
             })
 
             // Step 5: send the response back to the primary
             .addListener(listener);
+    }
+
+    /// Completes with the shard's [SearchEngine] once the shard has finished starting up, or an exception if the index is closed or the
+    /// engine is absent.
+    ///
+    /// N.b. currently the listener is invoked after offline warming, which can take more than 10 minutes.
+    static SubscribableListener<SearchEngine> waitForSearchEngine(IndexShard shard) {
+        // Step 1: wait to ensure the shard is no longer in the process of starting up: when this step completes the shard either now
+        // has an engine, or it closed without ever creating an engine.
+        return SubscribableListener.newForked(shard::waitForEngineOrClosedShard)
+            // Step 2: grab the shard's SearchEngine engine, failing if the engine is absent or closed instead
+            .andThenApply(ignored -> {
+                if (shard.indexSettings().getIndexMetadata().getState() == IndexMetadata.State.CLOSE) {
+                    throw new IndexClosedException(shard.shardId().getIndex());
+                }
+
+                final Engine engineOrNull = shard.getEngineOrNull();
+                if (engineOrNull == null) {
+                    throw new EngineException(shard.shardId(), ENGINE_NOT_STARTED_MESSAGE);
+                }
+
+                if (engineOrNull instanceof SearchEngine searchEngine) {
+                    return searchEngine;
+                } else {
+                    final var exception = new ElasticsearchException("expecting SearchEngine but got " + engineOrNull);
+                    logger.error("unexpected", exception);
+                    assert false : exception;
+                    throw exception;
+                }
+            });
     }
 
     @Override

@@ -40,9 +40,11 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 import static org.elasticsearch.action.ValidateActions.addValidationError;
 import static org.elasticsearch.search.SearchService.DEFAULT_ALLOW_PARTIAL_SEARCH_RESULTS;
@@ -86,8 +88,6 @@ public class SearchRequest extends UntypedActionRequest implements IndicesReques
 
     @Nullable
     private String routing;
-    @Nullable
-    private String searchSlice;
     private boolean routingFromSlice;
     @Nullable
     private String preference;
@@ -272,7 +272,6 @@ public class SearchRequest extends UntypedActionRequest implements IndicesReques
         this.waitForCheckpointsTimeout = searchRequest.waitForCheckpointsTimeout;
         this.forceSyntheticSource = searchRequest.forceSyntheticSource;
         this.projectRouting = searchRequest.projectRouting;
-        this.searchSlice = searchRequest.searchSlice;
         this.routingFromSlice = searchRequest.routingFromSlice;
         this.resolvedIndexExpressions = searchRequest.resolvedIndexExpressions;
         this.resolvedTargetProjects = searchRequest.resolvedTargetProjects;
@@ -321,10 +320,20 @@ public class SearchRequest extends UntypedActionRequest implements IndicesReques
         }
         if (in.getTransportVersion().supports(SliceIndexing.SEARCH_SLICE_ROUTING_STATE_VERSION)) {
             this.routingFromSlice = in.readBoolean();
-            this.searchSlice = in.readOptionalString();
+            if (in.getTransportVersion().supports(SliceIndexing.SLICE_ROUTING_STATE_DERIVED_VERSION) == false) {
+                // older peers also send the slice value, which is derived from routing and routingFromSlice here
+                final String searchSlice = in.readOptionalString();
+                assert Objects.equals(searchSlice, SliceIndexing.toSearchSlice(routing, routingFromSlice))
+                    : "transmitted slice ["
+                        + searchSlice
+                        + "] does not match routing ["
+                        + routing
+                        + "] from slice ["
+                        + routingFromSlice
+                        + "]";
+            }
         } else {
             this.routingFromSlice = false;
-            this.searchSlice = null;
         }
     }
 
@@ -340,7 +349,8 @@ public class SearchRequest extends UntypedActionRequest implements IndicesReques
         // indices list, this path is only used by the batched execution logic in SearchQueryThenFetchAsyncAction which uses this class to
         // transport the search request to concrete shards without making use of the indices field.
         out.writeStringArray(skipIndices ? new String[] { "*", "-*" } : indices);
-        out.writeOptionalString(routing);
+        // routing() and not the field: the slice of a pit object is not sent with it
+        out.writeOptionalString(routing());
         out.writeOptionalString(preference);
         out.writeOptionalTimeValue(scrollKeepAlive);
         out.writeOptionalWriteable(source);
@@ -366,8 +376,10 @@ public class SearchRequest extends UntypedActionRequest implements IndicesReques
             out.writeOptionalString(this.projectRouting);
         }
         if (out.getTransportVersion().supports(SliceIndexing.SEARCH_SLICE_ROUTING_STATE_VERSION)) {
-            out.writeBoolean(this.routingFromSlice);
-            out.writeOptionalString(this.searchSlice);
+            out.writeBoolean(isRoutingFromSlice());
+            if (out.getTransportVersion().supports(SliceIndexing.SLICE_ROUTING_STATE_DERIVED_VERSION) == false) {
+                out.writeOptionalString(searchSlice());
+            }
         }
     }
 
@@ -407,6 +419,33 @@ public class SearchRequest extends UntypedActionRequest implements IndicesReques
             }
             if (routing() != null && isRoutingFromSlice() == false) {
                 validationException = addValidationError("[routing] cannot be used with point in time", validationException);
+            }
+            final String pointInTimeSlice = pointInTimeBuilder().getSearchSlice();
+            if (pointInTimeSlice != null) {
+                try {
+                    final String slice = SliceIndexing.parsePitSearchSlice(pointInTimeSlice).routing();
+                    // The same slices in another order, or with a repeated name, are the same selection. Equal strings, the
+                    // common case, are checked first so that the sets are built only when they differ.
+                    if (routing != null
+                        && routingFromSlice
+                        && routing.equals(slice) == false
+                        && sliceNames(routing).equals(sliceNames(slice)) == false) {
+                        validationException = addValidationError(
+                            "["
+                                + SliceIndexing.FIELD_NAME
+                                + "] of the request ["
+                                + routing
+                                + "] differs from the ["
+                                + SliceIndexing.FIELD_NAME
+                                + "] of its point in time ["
+                                + slice
+                                + "]",
+                            validationException
+                        );
+                    }
+                } catch (IllegalArgumentException e) {
+                    validationException = addValidationError(e.getMessage(), validationException);
+                }
             }
             if (preference() != null) {
                 validationException = addValidationError("[preference] cannot be used with point in time", validationException);
@@ -541,7 +580,21 @@ public class SearchRequest extends UntypedActionRequest implements IndicesReques
      * A comma separated list of routing values to control the shards the search will be executed on.
      */
     public String routing() {
-        return this.routing;
+        return routing != null ? routing : pointInTimeSlice();
+    }
+
+    private static Set<String> sliceNames(String slices) {
+        return new HashSet<>(Arrays.asList(Strings.splitStringByCommaToArray(slices)));
+    }
+
+    /**
+     * The {@code _slice} of the {@code pit} object of the source, or {@code null} when there is none. The request reads it from
+     * there and keeps no copy, so it does not matter which endpoint parsed the source. {@link #validate()} checks it.
+     */
+    @Nullable
+    private String pointInTimeSlice() {
+        final PointInTimeBuilder pit = pointInTimeBuilder();
+        return pit == null ? null : pit.getSearchSlice();
     }
 
     /**
@@ -564,33 +617,29 @@ public class SearchRequest extends UntypedActionRequest implements IndicesReques
      * Returns {@code true} when routing was provided through the {@code slice} REST parameter.
      */
     public boolean isRoutingFromSlice() {
-        return routingFromSlice;
+        return routingFromSlice || (routing == null && pointInTimeSlice() != null);
+    }
+
+    public SearchRequest setRoutingFromSlice(boolean routingFromSlice) {
+        this.routingFromSlice = routingFromSlice;
+        return this;
     }
 
     /**
-     * Returns the requested {@code slice} value when routing comes from {@code slice}.
+     * Returns the {@code slice} value implied by the routing and its provenance, or {@code null} when routing did not come from
+     * {@code slice}.
      */
     @Nullable
     public String searchSlice() {
-        return searchSlice;
+        return SliceIndexing.toSearchSlice(routing(), isRoutingFromSlice());
     }
 
     /**
-     * Sets the user-provided {@code slice} value and derives routing/provenance from it.
-     * Passing {@code null} clears slice-routing provenance and any routing previously derived from {@code slice}.
+     * Convenience for setting slice-provided routing: equivalent to {@code routing(slice).setRoutingFromSlice(true)}.
      */
-    public SearchRequest searchSlice(@Nullable String searchSlice) {
-        this.searchSlice = searchSlice;
-        if (searchSlice == null) {
-            if (routingFromSlice) {
-                this.routing = null;
-            }
-            this.routingFromSlice = false;
-        } else {
-            this.routingFromSlice = true;
-            this.routing = SliceIndexing.SLICE_ALL.equals(searchSlice) ? null : searchSlice;
-        }
-        return this;
+    public SearchRequest searchSlice(String searchSlice) {
+        Objects.requireNonNull(searchSlice, "[_slice] must not be null");
+        return routing(searchSlice).setRoutingFromSlice(true);
     }
 
     /**
@@ -895,7 +944,7 @@ public class SearchRequest extends UntypedActionRequest implements IndicesReques
             sb.append(", routing[").append(routing).append("]");
         }
         if (routingFromSlice) {
-            sb.append(", slice[").append(searchSlice).append("]");
+            sb.append(", slice[").append(searchSlice()).append("]");
         }
         if (preference != null) {
             sb.append(", preference[").append(preference).append("]");
@@ -914,9 +963,8 @@ public class SearchRequest extends UntypedActionRequest implements IndicesReques
         SearchRequest that = (SearchRequest) o;
         return searchType == that.searchType
             && Arrays.equals(indices, that.indices)
-            && Objects.equals(routing, that.routing)
-            && Objects.equals(searchSlice, that.searchSlice)
-            && routingFromSlice == that.routingFromSlice
+            && Objects.equals(routing(), that.routing())
+            && isRoutingFromSlice() == that.isRoutingFromSlice()
             && Objects.equals(preference, that.preference)
             && Objects.equals(source, that.source)
             && Objects.equals(requestCache, that.requestCache)
@@ -937,9 +985,8 @@ public class SearchRequest extends UntypedActionRequest implements IndicesReques
         return Objects.hash(
             searchType,
             Arrays.hashCode(indices),
-            routing,
-            searchSlice,
-            routingFromSlice,
+            routing(),
+            isRoutingFromSlice(),
             preference,
             source,
             requestCache,
@@ -967,9 +1014,6 @@ public class SearchRequest extends UntypedActionRequest implements IndicesReques
             + indicesOptions
             + ", routing='"
             + routing
-            + '\''
-            + ", searchSlice='"
-            + searchSlice
             + '\''
             + ", routingFromSlice="
             + routingFromSlice

@@ -58,6 +58,7 @@ import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.UnassignedInfo;
 import org.elasticsearch.cluster.routing.allocation.command.AllocateEmptyPrimaryAllocationCommand;
+import org.elasticsearch.cluster.service.MasterService;
 import org.elasticsearch.common.ReferenceDocs;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
@@ -67,6 +68,7 @@ import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexNotFoundException;
+import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.repositories.Repository;
 import org.elasticsearch.repositories.RepositoryData;
 import org.elasticsearch.repositories.blobstore.BlobStoreRepository;
@@ -108,6 +110,7 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import static org.elasticsearch.ExceptionsHelper.unwrapCausesAndSuppressed;
 import static org.elasticsearch.action.support.ActionTestUtils.assertNoFailureListener;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.contains;
@@ -134,11 +137,15 @@ public class SnapshotResiliencyTests extends ESTestCase {
     @Before
     public void createServices() {
         tempDir = createTempDir();
-        deterministicTaskQueue = createDeterministicTaskQueue();
+        deterministicTaskQueue = createDeterministicTaskQueue(DeterministicTaskQueue.TaskSelectionPolicy.UNIFORM);
     }
 
-    protected DeterministicTaskQueue createDeterministicTaskQueue() {
-        return new DeterministicTaskQueue();
+    protected DeterministicTaskQueue createDeterministicTaskQueue(DeterministicTaskQueue.TaskSelectionPolicy selectionPolicy) {
+        return new DeterministicTaskQueue(selectionPolicy);
+    }
+
+    protected void randomizeSelectionPolicy() {
+        deterministicTaskQueue = createDeterministicTaskQueue(randomFrom(DeterministicTaskQueue.TaskSelectionPolicy.values()));
     }
 
     @After
@@ -280,6 +287,7 @@ public class SnapshotResiliencyTests extends ESTestCase {
     }
 
     public void testSnapshotWithNodeDisconnects() {
+        randomizeSelectionPolicy();
         final int dataNodes = randomIntBetween(2, 10);
         final int masterNodes = randomFrom(1, 3, 5);
         setupTestCluster(masterNodes, dataNodes);
@@ -317,7 +325,9 @@ public class SnapshotResiliencyTests extends ESTestCase {
             // Only disconnect master if we have more than a single master and can simulate a failover
             final boolean disconnectedMaster = randomBoolean() && masterNodes > 1;
             if (disconnectedMaster) {
-                scheduleNow(this::disconnectOrRestartMasterNode);
+                scheduleNow(this::disruptMasterNode);
+            } else if (masterNodes == 1 && testClusterNodes.canUsurpCurrentMaster() && randomBoolean()) {
+                scheduleNow(() -> testClusterNodes.usurpCurrentMaster(testClusterNodes.randomMasterNodeSafe()));
             }
             if (disconnectedMaster || randomBoolean()) {
                 scheduleSoon(() -> testClusterNodes.clearNetworkDisruptions());
@@ -364,7 +374,110 @@ public class SnapshotResiliencyTests extends ESTestCase {
         }
     }
 
+    public void testCloneAbortedByDifferentMaster() {
+        randomizeSelectionPolicy();
+        setupTestCluster(randomFrom(3, 5), randomIntBetween(1, 3), ignored -> TransportService.NOOP_TRANSPORT_INTERCEPTOR, false);
+
+        final var repoName = "repo";
+        final var index = randomIndexName();
+        final var sourceSnapshotName = randomSnapshotName();
+
+        // Observe the cluster state from a node which is never master, so that the observation is unaffected by failovers.
+        final var observerNode = testClusterNodes.randomDataNodeSafe();
+        final var observerClusterService = observerNode.clusterService();
+        final var client = observerNode.client();
+
+        final var setupListener = SubscribableListener
+            // Create the repo and index
+            .<CreateIndexResponse>newForked(l -> createRepoAndIndex(repoName, index, randomIntBetween(1, 5)).addListener(l))
+
+            // Take a full snapshot for use as the source for the clones
+            .<Void>andThen(
+                l -> client.admin()
+                    .cluster()
+                    .prepareCreateSnapshot(TEST_REQUEST_TIMEOUT, repoName, sourceSnapshotName)
+                    .setWaitForCompletion(true)
+                    .execute(l.map(ignored -> null))
+            );
+        deterministicTaskQueue.runAllRunnableTasks();
+        assertTrue(setupListener.isDone());
+        safeAwait(setupListener); // shouldn't throw
+
+        assumeTrue("canUsurpCurrentMaster", testClusterNodes.canUsurpCurrentMaster()); // after setup to satisfy @After checks
+
+        final var originalMaster = testClusterNodes.nodes()
+            .values()
+            .stream()
+            .filter(n -> n.clusterService().state().nodes().isLocalNodeElectedMaster())
+            .findFirst()
+            .orElseThrow(() -> new AssertionError("expected an elected master"));
+        final var newMaster = randomValueOtherThan(originalMaster, testClusterNodes::randomMasterNodeSafe);
+
+        final var cloneName = randomIdentifier("clone-");
+
+        final var cloneAndAbortFinishedListener = SubscribableListener
+            // Start a clone and wait until its shards are assigned
+            .<Void>newForked(l -> {
+                client.admin()
+                    .cluster()
+                    .prepareCloneSnapshot(TEST_REQUEST_TIMEOUT, repoName, sourceSnapshotName, cloneName)
+                    .setIndices(index)
+                    .execute(ActionListener.noop());
+
+                ClusterServiceUtils.addTemporaryStateListener(
+                    observerClusterService,
+                    cs -> SnapshotsInProgress.get(cs)
+                        .asStream()
+                        .anyMatch(
+                            e -> e.isClone()
+                                && e.snapshot().getSnapshotId().getName().equals(cloneName)
+                                && e.shardSnapshotStatusByRepoShardId()
+                                    .values()
+                                    .stream()
+                                    .anyMatch(status -> status.state() == SnapshotsInProgress.ShardState.INIT)
+                        )
+                ).addListener(l);
+            })
+
+            // Trigger a master failover and concurrently abort the clone; and wait for it to go
+            .<Void>andThen(l -> {
+                testClusterNodes.usurpCurrentMaster(newMaster);
+
+                client.admin()
+                    .cluster()
+                    .prepareDeleteSnapshot(TEST_REQUEST_TIMEOUT, repoName, cloneName)
+                    // The delete may legitimately fail, so ignore the result
+                    .execute(ActionListener.noop());
+
+                ClusterServiceUtils.addTemporaryStateListener(
+                    observerClusterService,
+                    cs -> SnapshotsInProgress.get(cs).isEmpty() && SnapshotDeletionsInProgress.get(cs).getEntries().isEmpty()
+                ).addListener(l);
+            });
+
+        runAllRunnableTasksAndElectMaster();
+        assertTrue(cloneAndAbortFinishedListener.isDone());
+        safeAwait(cloneAndAbortFinishedListener); // shouldn't throw
+
+        testClusterNodes.usurpCurrentMaster(originalMaster);
+        runAllRunnableTasksAndElectMaster();
+
+        // No shard clone should have been left permanently blocked by the aborted one
+        final var finalCloneListener = SubscribableListener.<Void>newForked(
+            l -> client.admin()
+                .cluster()
+                .prepareCloneSnapshot(TEST_REQUEST_TIMEOUT, repoName, sourceSnapshotName, randomIdentifier("final-clone-"))
+                .setIndices(index)
+                .execute(l.map(ignored -> null))
+        );
+
+        deterministicTaskQueue.runAllRunnableTasks();
+        assertTrue(finalCloneListener.isDone());
+        safeAwait(finalCloneListener); // shouldn't throw
+    }
+
     public void testSnapshotDeleteWithMasterFailover() {
+        randomizeSelectionPolicy();
         final int dataNodes = randomIntBetween(2, 10);
         final int masterNodes = randomFrom(3, 5);
         setupTestCluster(masterNodes, dataNodes);
@@ -387,21 +500,21 @@ public class SnapshotResiliencyTests extends ESTestCase {
                 .execute(createSnapshotResponseStepListener)
         );
 
-        final AtomicBoolean snapshotDeleteResponded = new AtomicBoolean(false);
+        final SubscribableListener<AcknowledgedResponse> deleteSnapshotListener = new SubscribableListener<>();
         continueOrDie(createSnapshotResponseStepListener, createSnapshotResponse -> {
-            scheduleNow(this::disconnectOrRestartMasterNode);
+            scheduleNow(this::disruptMasterNode);
             testClusterNodes.randomDataNodeSafe()
                 .client()
                 .admin()
                 .cluster()
                 .prepareDeleteSnapshot(TEST_REQUEST_TIMEOUT, repoName, snapshotName)
-                .execute(ActionListener.running(() -> snapshotDeleteResponded.set(true)));
+                .execute(deleteSnapshotListener);
         });
 
         runUntil(
             () -> testClusterNodes.randomMasterNode()
                 .map(
-                    master -> snapshotDeleteResponded.get()
+                    master -> deleteSnapshotListener.isDone()
                         && SnapshotDeletionsInProgress.get(master.clusterService().state()).getEntries().isEmpty()
                 )
                 .orElse(false),
@@ -413,9 +526,19 @@ public class SnapshotResiliencyTests extends ESTestCase {
         final TestClusterNodes.TestClusterNode randomMaster = testClusterNodes.randomMasterNode()
             .orElseThrow(() -> new AssertionError("expected to find at least one active master node"));
         assertTrue(SnapshotsInProgress.get(randomMaster.clusterService().state()).isEmpty());
-        final Repository repository = randomMaster.repositoriesService().repository(repoName);
-        Collection<SnapshotId> snapshotIds = getRepositoryData(repository).getSnapshotIds();
-        assertThat(snapshotIds, hasSize(0));
+        final Exception failure = deleteSnapshotListener.isSuccess() ? null : safeAwaitFailure(deleteSnapshotListener);
+        if (failure == null || ExceptionsHelper.unwrap(failure, SnapshotMissingException.class) != null) {
+            // Only a delete which the client saw succeed is guaranteed to have removed the snapshot. A master failover can legitimately
+            // fail an in-flight delete (e.g. if the cluster state update that starts the repository write is rejected by the new term),
+            // and then it is up to the client to retry, so the snapshot may still be in the repository. The exception is a delete that
+            // reports the snapshot as missing: the old master may have deleted it before the connection dropped, so the retry against
+            // the new master finds nothing to delete, and the snapshot must really be gone.
+            final Repository repository = randomMaster.repositoriesService().repository(repoName);
+            assertThat(getRepositoryData(repository).getSnapshotIds(), empty());
+        } else if (unwrapCausesAndSuppressed(failure, t -> t instanceof Exception e && MasterService.isPublishFailureException(e))
+            .isEmpty()) {
+                throw new AssertionError("unexpected failure deleting snapshot", failure);
+            }
     }
 
     public void testConcurrentSnapshotCreateAndDelete() {
@@ -786,7 +909,10 @@ public class SnapshotResiliencyTests extends ESTestCase {
         }
 
         assertThat(safeResult(deleteSnapshotStepListener).isAcknowledged(), is(true));
-        assertThat(safeResult(restoreSnapshotResponseListener).getRestoreInfo().failedShards(), is(0));
+        final var restoreInfo = safeResult(restoreSnapshotResponseListener).getRestoreInfo();
+        if (restoreInfo != null) {
+            assertThat(restoreInfo.failedShards(), is(0));
+        }
 
         final Repository repository = masterNode.repositoriesService().repository(repoName);
         Collection<SnapshotId> snapshotIds = getRepositoryData(repository).getSnapshotIds();
@@ -1198,7 +1324,11 @@ public class SnapshotResiliencyTests extends ESTestCase {
             documentCountVerified.set(true);
         });
 
-        runUntil(documentCountVerified::get, TimeUnit.MINUTES.toMillis(5L));
+        MockLog.assertThatLogger(
+            () -> runUntil(documentCountVerified::get, TimeUnit.MINUTES.toMillis(5L)),
+            Engine.class,
+            new MockLog.UnseenEventExpectation("no failed engine", Engine.class.getName(), Level.WARN, "*failed engine*")
+        );
 
         assertNotNull(safeResult(createSnapshotResponseStepListener));
         assertNotNull(safeResult(restoreSnapshotResponseStepListener));
@@ -1960,10 +2090,13 @@ public class SnapshotResiliencyTests extends ESTestCase {
     ) {
         final SubscribableListener<ClusterHealthResponse> clusterHealthResponseListener = new SubscribableListener<>();
         continueOrDie(restoreListener, restoreSnapshotResponse -> {
-            assertEquals(expectedNumShards, restoreSnapshotResponse.getRestoreInfo().totalShards());
+            final var restoreInfo = restoreSnapshotResponse.getRestoreInfo();
+            if (restoreInfo != null) {
+                assertEquals(expectedNumShards, restoreInfo.totalShards());
+            }
 
             // Wait for green index when the node is stateless, otherwise subsequent search may fail
-            if (DiscoveryNode.isStateless(testClusterNodes.nodes().values().iterator().next().settings)) {
+            if (restoreInfo == null || DiscoveryNode.isStateless(testClusterNodes.nodes().values().iterator().next().settings)) {
                 client().admin()
                     .cluster()
                     .prepareHealth(TimeValue.MINUS_ONE, indexName)
@@ -1998,9 +2131,37 @@ public class SnapshotResiliencyTests extends ESTestCase {
         }
     }
 
-    protected void disconnectOrRestartMasterNode() {
+    /// Runs all runnable tasks. If the resulting state has no elected master then also triggers and completes an immediate election.
+    /// Useful after calling [TestClusterNodes.TestClusterNode#usurpCurrentMaster] to handle cases where the failover attempt failed.
+    private void runAllRunnableTasksAndElectMaster() {
+        deterministicTaskQueue.runAllRunnableTasks();
+        if (hasElectedMaster() == false) {
+            final var newMaster = testClusterNodes.nodes()
+                .values()
+                .stream()
+                .filter(n -> n.node().isMasterNode())
+                .max(
+                    // pick the freshest version in the freshest term
+                    Comparator.<TestClusterNodes.TestClusterNode>comparingLong(n -> n.coordinator().getLastAcceptedState().term())
+                        .thenComparingLong(n -> n.coordinator().getLastAcceptedState().version())
+                )
+                .orElseThrow();
+            logger.info("no elected master after running all runnable tasks, usurping with [{}]", newMaster.node());
+            testClusterNodes.usurpCurrentMaster(newMaster);
+            deterministicTaskQueue.runAllRunnableTasks();
+            assertTrue("expected an elected master after usurping with the freshest node", hasElectedMaster());
+        }
+    }
+
+    private boolean hasElectedMaster() {
+        return testClusterNodes.nodes().values().stream().anyMatch(n -> n.clusterService().state().nodes().isLocalNodeElectedMaster());
+    }
+
+    protected void disruptMasterNode() {
         testClusterNodes.randomMasterNode().ifPresent(masterNode -> {
-            if (randomBoolean()) {
+            if (testClusterNodes.canUsurpCurrentMaster() && randomBoolean()) {
+                testClusterNodes.usurpCurrentMaster(masterNode);
+            } else if (randomBoolean()) {
                 testClusterNodes.disconnectNode(masterNode);
             } else {
                 masterNode.restart();

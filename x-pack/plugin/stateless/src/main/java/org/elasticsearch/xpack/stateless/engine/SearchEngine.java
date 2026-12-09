@@ -32,6 +32,7 @@ import org.elasticsearch.common.util.concurrent.ThrottledTaskRunner;
 import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.core.IOUtils;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
@@ -56,12 +57,16 @@ import org.elasticsearch.index.translog.TranslogStats;
 import org.elasticsearch.search.suggest.completion.CompletionStats;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcher;
+import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcher.PrefetchResult;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherDynamicSettings;
+import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherMetrics;
 import org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService;
 import org.elasticsearch.xpack.stateless.commits.BatchedCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
 import org.elasticsearch.xpack.stateless.commits.ClosedShardService;
+import org.elasticsearch.xpack.stateless.commits.MergeBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
+import org.elasticsearch.xpack.stateless.commits.TimestampFieldValueRange;
 import org.elasticsearch.xpack.stateless.lucene.FileCacheKey;
 import org.elasticsearch.xpack.stateless.lucene.SearchDirectory;
 import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService;
@@ -111,6 +116,8 @@ import static org.elasticsearch.xpack.stateless.commits.BlobFileRanges.computeBl
  */
 public class SearchEngine extends Engine {
 
+    private static final long NO_SEARCHER_ACQUIRED = Long.MIN_VALUE;
+
     private final ClosedShardService closedShardService;
     private final Map<PrimaryTermAndGeneration, SubscribableListener<Long>> segmentGenerationListeners = ConcurrentCollections
         .newConcurrentMap();
@@ -134,10 +141,20 @@ public class SearchEngine extends Engine {
     private volatile PrimaryTermAndGeneration currentPrimaryTermGeneration;
     private volatile long maxSequenceNumber = SequenceNumbers.NO_OPS_PERFORMED;
     private volatile long processedLocalCheckpoint = SequenceNumbers.NO_OPS_PERFORMED;
-    private volatile long lastSearcherAcquiredTime;
+    /**
+     * Time of the last search on this node's relative clock ({@link ThreadPool#relativeTimeInMillis()}), which is what the search idle
+     * time is measured against, or {@link #NO_SEARCHER_ACQUIRED}. It is meaningless on other nodes, see
+     * {@link #getLastSearcherAcquiredTime()} for the form that is shared with them.
+     */
+    private volatile long lastSearcherAcquiredTime = NO_SEARCHER_ACQUIRED;
 
     // Guarded by the openReaders monitor
     private final Map<DirectoryReader, OpenReaderInfo> openReaders = new HashMap<>();
+    // Guarded by the openReaders monitor. Set whenever a reader is removed from openReaders (e.g. a PIT or a
+    // superseded refresh reader closes) and cleared whenever retainOpenReaderFiles() recomputes filesToRetain from
+    // the current openReaders state. Lets a reader-close listener know whether a retain pass is already "owed" so
+    // it only enqueues one coalesced retainOpenReaderFiles task per batch of closes.
+    private boolean openReadersChanged = false;
 
     // Keyed by segments file name. Insertions happen only on the processCommitTaskRunner thread;
     // removals are driven by SharedPITCommitState's refcount reaching zero (any thread).
@@ -173,7 +190,8 @@ public class SearchEngine extends Engine {
         SearchCommitPrefetcherDynamicSettings prefetcherDynamicSettings,
         CircuitBreaker readerHeapBreaker,
         StatelessReaderHeapMetrics readerHeapMetrics,
-        ReshardSearchFilters reshardSearchFilters
+        ReshardSearchFilters reshardSearchFilters,
+        SearchCommitPrefetcherMetrics prefetcherMetrics
     ) {
         super(config);
         assert config.isPromotableToPrimary() == false;
@@ -348,6 +366,17 @@ public class SearchEngine extends Engine {
             for (ReferenceManager.RefreshListener refreshListener : config.getInternalRefreshListener()) {
                 readerManager.addListener(refreshListener);
             }
+            readerManager.addListener(new ReferenceManager.RefreshListener() {
+                @Override
+                public void beforeRefresh() {}
+
+                @Override
+                public void afterRefresh(boolean didRefresh) {
+                    if (didRefresh) {
+                        warmReaderCacheAfterResharding();
+                    }
+                }
+            });
             this.prefetcherDynamicSettings = prefetcherDynamicSettings;
             this.commitPrefetcher = new SearchCommitPrefetcher(
                 searchDirectory.getShardId(),
@@ -358,8 +387,10 @@ public class SearchEngine extends Engine {
                 config.getThreadPool(),
                 prefetchExecutor,
                 clusterSettings,
-                prefetcherDynamicSettings
+                prefetcherDynamicSettings,
+                prefetcherMetrics
             );
+            warmReaderCacheAfterResharding();
             success = true;
         } catch (Exception e) {
             throw new EngineCreationFailureException(config.getShardId(), "Failed to create a search engine", e);
@@ -379,14 +410,68 @@ public class SearchEngine extends Engine {
         Set<PrimaryTermAndGeneration> bccDependencies
     ) throws IOException {
         ElasticsearchDirectoryReader.addReaderCloseListener(directoryReader, ignored -> {
+            boolean shouldEnqueueRetain;
             synchronized (openReaders) {
                 openReaders.remove(directoryReader);
+                shouldEnqueueRetain = openReadersChanged == false && isClosed.get() == false;
+                openReadersChanged = true;
+            }
+            if (shouldEnqueueRetain) {
+                processCommitTaskRunner.enqueueTask(new ActionListener<>() {
+                    @Override
+                    public void onResponse(Releasable releasable) {
+                        try (releasable) {
+                            retainOpenReaderFiles();
+                        }
+                    }
+
+                    @Override
+                    public void onFailure(Exception e) {
+                        // The retain pass never ran (e.g. the task was rejected on shutdown), so clear the flag to let
+                        // a subsequent reader close enqueue another retain rather than leaving the retain owed forever.
+                        synchronized (openReaders) {
+                            openReadersChanged = false;
+                        }
+                        logger.warn(() -> shardId + " failed to retain open reader files after reader close", e);
+                    }
+                });
             }
         });
 
         synchronized (openReaders) {
             openReaders.put(directoryReader, new OpenReaderInfo(commit.getFileNames(), reservation, bccDependencies));
         }
+    }
+
+    /**
+     * Recomputes the set of files referenced by currently open readers (including PIT-held ones) and retains only
+     * those in the search directory's metadata, triggering eviction of cache regions that are no longer referenced
+     * (see {@link SearchDirectory#retainFiles}). Called both when processing a new commit notification and, via
+     * {@link #trackLocalOpenReader}'s reader-close listener, when a reader (e.g. a closed PIT) stops referencing
+     * files that a subsequent commit notification might be slow to arrive and clean up on its own.
+     * <p>
+     * Both call sites enqueue this on the {@link #processCommitTaskRunner}, which runs a single task at a time, so the
+     * two paths never interleave and each invocation observes a consistent view of {@code openReaders}.
+     */
+    private void retainOpenReaderFiles() {
+        // A commit notification first calls SearchDirectory#updateCommit (adding the new commit's files to the
+        // directory metadata) and only then refreshes the reader that references those files. If that refresh was
+        // deferred by the reader-heap breaker, the directory metadata already contains the deferred commit's files
+        // but openReaders does not reference them yet. Recomputing filesToRetain now would prematurely evict those
+        // files. Leave the retain "owed" (openReadersChanged stays set); processing the deferred notification clears
+        // pendingDeferredNotification and calls this method again, which recomputes once the reader has advanced.
+        if (pendingDeferredNotification != null) {
+            return;
+        }
+        Set<String> filesToRetain;
+        synchronized (openReaders) {
+            filesToRetain = openReaders.values()
+                .stream()
+                .flatMap(openReaderInfo -> openReaderInfo.files().stream())
+                .collect(Collectors.toSet());
+            openReadersChanged = false;
+        }
+        searchDirectory.retainFiles(filesToRetain);
     }
 
     /**
@@ -470,6 +555,11 @@ public class SearchEngine extends Engine {
     }
 
     // visible for testing
+    public long getTotalPrefetchedMergeBlobBytes() {
+        return commitPrefetcher.getTotalPrefetchedMergeBlobBytes();
+    }
+
+    // visible for testing
     public SearchCommitPrefetcher.BCCPreFetchedOffset getMaxPrefetchedOffset() {
         return commitPrefetcher.getMaxPrefetchedOffset();
     }
@@ -490,6 +580,32 @@ public class SearchEngine extends Engine {
             }
         }
         return Collections.unmodifiableSet(termAndGens);
+    }
+
+    /**
+     * Explains where each entry of {@link #getAcquiredPrimaryTermAndGenerations()} comes from: the acquired generational files, and for
+     * every open reader (current reader, PIT / scroll / in-flight search readers) the BCCs its commit depends on. Meant for diagnostics
+     * of BCCs that are retained longer than expected.
+     */
+    public String describeAcquiredPrimaryTermAndGenerations() {
+        final var sb = new StringBuilder();
+        sb.append("generationalFiles=").append(new TreeSet<>(searchDirectory.getAcquiredGenerationalFileTermAndGenerations()));
+        synchronized (openReaders) {
+            sb.append(" openReaders=").append(openReaders.size()).append(" [");
+            int i = 0;
+            for (var entry : openReaders.entrySet()) {
+                sb.append(i++ == 0 ? "" : "; ")
+                    .append("reader refCount=")
+                    .append(entry.getKey().getRefCount())
+                    .append(" files=")
+                    .append(entry.getValue().files().size())
+                    .append(" referencedBCCs=")
+                    .append(new TreeSet<>(entry.getValue().referencedBCCs()));
+            }
+            sb.append(']');
+        }
+        sb.append(" currentCommit=").append(currentPrimaryTermGeneration);
+        return sb.toString();
     }
 
     /**
@@ -531,19 +647,38 @@ public class SearchEngine extends Engine {
             .addListener(listener);
     }
 
+    /// Process a merge blob notification from the primary, sent after a large merged segment is uploaded as a [MergeBlob] and complete the
+    /// provided `listener` once the merge blob has been prefetched.
+    public void onMergeBlobNotification(
+        MergeBlob mergeBlob,
+        long mergeBlobLengthBytes,
+        @Nullable TimestampFieldValueRange timestampFieldValueRange,
+        ActionListener<Void> listener
+    ) {
+        if (store.isClosing() || store.tryIncRef() == false) {
+            // If the store is closed just skip prefetching
+            listener.onResponse(null);
+            return;
+        }
+        try {
+            commitPrefetcher.prefetchMergeBlob(mergeBlob, mergeBlobLengthBytes, timestampFieldValueRange, listener);
+        } finally {
+            // We're just interested in ensuring that the store is not closing, we don't need to hold a reference while the prefetch runs
+            store.decRef();
+        }
+    }
+
     private void maybePreFetchLatestCommit(NewCommitNotification newCommitNotification, ActionListener<Void> listener) {
         if (store.isClosing() || store.tryIncRef() == false) {
             // If the store is closed just skip prefetching
             listener.onResponse(null);
             return;
         }
-        long timeSinceLastSearcherWasAcquiredInMillis = lastSearcherAcquiredTime == 0L
-            ? Long.MAX_VALUE // never acquired a searcher
-            : engineConfig.getThreadPool().relativeTimeInMillis() - lastSearcherAcquiredTime;
+        long timeSinceLastSearcherWasAcquiredInMillis = getMillisSinceLastSearcherAcquired();
         commitPrefetcher.maybePrefetchLatestCommit(
             newCommitNotification,
             timeSinceLastSearcherWasAcquiredInMillis,
-            listener.delegateResponse((l, e) -> {
+            listener.<PrefetchResult>map(ignored -> null).delegateResponse((l, e) -> {
                 // We don't want to prevent the new commit notification to make progress
                 logger.warn(() -> "Unable to prefetch commit for notification " + newCommitNotification, e);
                 l.onResponse(null);
@@ -557,6 +692,7 @@ public class SearchEngine extends Engine {
     private void processCommitNotifications() {
         AbstractRunnable processCommitNotification = new AbstractRunnable() {
             private final RefCounted finish = AbstractRefCounted.of(this::finish);
+            NewCommitNotification latestNotification;
             int batchSize = 0;
 
             @Override
@@ -567,19 +703,19 @@ public class SearchEngine extends Engine {
 
                 assert assertCurrentPrimaryTermGeneration(segmentInfosAndCommit, currentPrimaryTermGeneration);
                 final SegmentInfos current = segmentInfosAndCommit.segmentInfos();
-                NewCommitNotification latestNotification = findLatestNotification(current);
+                latestNotification = findLatestNotification(current);
                 if (latestNotification == null) {
                     logger.trace("directory is on most recent commit generation [{}]", current.getGeneration());
                     // TODO should we assert that we have no segment listeners with minGen <= current.getGeneration()?
                     return;
                 }
-                StatelessCompoundCommit latestCommit = latestNotification.compoundCommit();
                 if (searchDirectory.isMarkedAsCorrupted()) {
                     logger.trace("directory is marked as corrupted, ignoring all future commit notifications");
                     failSegmentGenerationListeners();
                     return;
                 }
 
+                final var latestCommit = latestNotification.compoundCommit();
                 ListenableFuture<Map<String, BlobFileRanges>> listenableFuture = new ListenableFuture<>();
                 if (prefetcherDynamicSettings.internalFilesReplicatedContentForSearchShardsEnabled()) {
                     var newCommitFiles = new HashMap<>(latestCommit.commitFiles());
@@ -603,7 +739,7 @@ public class SearchEngine extends Engine {
                                     referencedCompoundCommit.referencedInternalFiles()
                                 )
                             );
-                            var bccBlobFile = referencedCompoundCommit.statelessCompoundCommitReference().bccBlobFile();
+                            var bccBlobFile = referencedCompoundCommit.statelessCompoundCommitReference().bccBlob();
                             // Accumulate raw per-CC timestamps; resolution happens once below, before backfilling.
                             long ccTimestamp = BlobFileRanges.midpointMillisOrUnknownForCache(
                                 referencedCompoundCommit.statelessCompoundCommitReference().compoundCommit().getTimestampFieldValueRange()
@@ -657,7 +793,11 @@ public class SearchEngine extends Engine {
             @Override
             public void onFailure(Exception e) {
                 if (e instanceof AlreadyClosedException == false) {
-                    failEngine("failed to refresh segments", e);
+                    var reason = "failed to refresh segments";
+                    if (latestNotification != null) {
+                        reason += " from commit notification " + latestNotification.toShortDescription();
+                    }
+                    failEngine(reason, e);
                 } else {
                     logger.debug("failed to process commit notification, engine is closed", e);
                 }
@@ -757,14 +897,7 @@ public class SearchEngine extends Engine {
                 var reader = readerManager.acquire();
                 try {
                     assert assertSegmentInfosAndCommits(reader, latestCommit, current, next);
-                    Set<String> filesToRetain;
-                    synchronized (openReaders) {
-                        filesToRetain = openReaders.values()
-                            .stream()
-                            .flatMap(openReaderInfo -> openReaderInfo.files().stream())
-                            .collect(Collectors.toSet());
-                    }
-                    searchDirectory.retainFiles(filesToRetain);
+                    retainOpenReaderFiles();
                     logger.debug("segments updated from generation [{}] to [{}]", current.getGeneration(), next.getGeneration());
                     callSegmentGenerationListeners(
                         new PrimaryTermAndGeneration(primaryTerm(reader.getIndexCommit()), reader.getIndexCommit().getGeneration())
@@ -1081,20 +1214,51 @@ public class SearchEngine extends Engine {
         );
     }
 
-    public long getLastSearcherAcquiredTime() {
-        return lastSearcherAcquiredTime;
+    // visible for testing
+    long getMillisSinceLastSearcherAcquired() {
+        final long acquired = lastSearcherAcquiredTime;
+        return acquired == NO_SEARCHER_ACQUIRED
+            ? Long.MAX_VALUE // never acquired a searcher
+            : engineConfig.getThreadPool().relativeTimeInMillis() - acquired;
     }
 
-    public void setLastSearcherAcquiredTime(long lastSearcherAcquiredTime) {
-        long currentLastSearcherAcquiredTime = this.lastSearcherAcquiredTime;
-        if (lastSearcherAcquiredTime > currentLastSearcherAcquiredTime) {
-            logger.trace(
-                "update engine last searcher acquired time for [{}] from [{}] to [{}]",
-                shardId,
-                currentLastSearcherAcquiredTime,
-                lastSearcherAcquiredTime
-            );
-            this.lastSearcherAcquiredTime = lastSearcherAcquiredTime;
+    /**
+     * Returns the time of the last search on this shard copy as an absolute timestamp in milliseconds since the epoch, or 0 if no search
+     * has happened yet.
+     * <p>
+     * This is deliberately not what is stored in {@link #lastSearcherAcquiredTime}, which is a time on this node's relative clock that no
+     * other node can interpret. The wall-clock time is the only form in which the time of the last search can be shared with the other
+     * copies of the shard. It is never negative, because negative values are reserved for the markers in
+     * {@code TransportFetchSearchShardInformationAction.Response}.
+     */
+    public long getLastSearcherAcquiredTime() {
+        final long acquired = lastSearcherAcquiredTime;
+        if (acquired == NO_SEARCHER_ACQUIRED) {
+            return 0L;
+        }
+        final ThreadPool threadPool = engineConfig.getThreadPool();
+        final long ageMillis = Math.max(0L, threadPool.relativeTimeInMillis() - acquired);
+        // never negative, because negative values are reserved for the markers in TransportFetchSearchShardInformationAction.Response
+        return Math.max(0L, threadPool.absoluteTimeInMillis() - ageMillis);
+    }
+
+    /**
+     * Records that a search happened at {@code epochMillis}, an absolute timestamp in milliseconds since the epoch as returned by
+     * {@link #getLastSearcherAcquiredTime()}, typically on another copy of this shard, unless a more recent search is already known. It
+     * is converted to this node's relative clock. Values {@code <= 0} mean that no search has happened and are ignored, and a time in the
+     * future, e.g. due to clock skew between nodes, counts as a search that has just happened.
+     */
+    public void setLastSearcherAcquiredTime(long epochMillis) {
+        if (epochMillis <= 0) {
+            return;
+        }
+        final ThreadPool threadPool = engineConfig.getThreadPool();
+        // a timestamp in the future, due to clock skew between nodes, counts as a search that happened right now
+        final long ageMillis = Math.max(0L, threadPool.absoluteTimeInMillis() - epochMillis);
+        final long acquired = threadPool.relativeTimeInMillis() - ageMillis;
+        if (acquired > lastSearcherAcquiredTime) {
+            logger.trace("update engine last searcher acquired time for [{}] to [{}ms] ago", shardId, ageMillis);
+            lastSearcherAcquiredTime = acquired;
         }
     }
 
@@ -1128,6 +1292,19 @@ public class SearchEngine extends Engine {
     @Override
     protected ReferenceManager<ElasticsearchDirectoryReader> getReferenceManager(SearcherScope scope) {
         return readerManager;
+    }
+
+    /**
+     * Schedules warming of the current reader's resharding unowned-document bitsets when this shard is in an active split.
+     */
+    public void warmReaderCacheAfterResharding() {
+        reshardSearchFilters.warmReaderCacheAfterResharding(
+            shardId,
+            engineConfig.getIndexSettings().getIndexMetadata(),
+            engineConfig.getMapperService(),
+            engineConfig.getThreadPool().executor(ThreadPool.Names.WARMER),
+            () -> acquireSearcher("reshard_unowned_bitset_warming", SearcherScope.INTERNAL)
+        );
     }
 
     @Override
@@ -1236,7 +1413,7 @@ public class SearchEngine extends Engine {
     }
 
     @Override
-    public List<Segment> segments(boolean includeVectorFormatsInfo) {
+    public List<Segment> segments(boolean includeVectorFormatsInfo, boolean includeAutoCalibration) {
         // TODO : include vector formats, when required
         return segments();
     }

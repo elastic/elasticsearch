@@ -223,9 +223,25 @@ public class DefaultLocalClusterHandle implements LocalClusterHandle {
         return nodes.get(index).getConfigDir();
     }
 
+    public Path getNodeDataPath(int index) {
+        return nodes.get(index).getDataDir();
+    }
+
     @Override
     public void updateStoredSecureSettings() {
         execute(() -> nodes.parallelStream().forEach(Node::updateStoredSecureSettings));
+    }
+
+    @Override
+    public void checkHealth() throws IOException {
+        // a cluster that was never started, or that a test shut down on purpose, has no nodes that are expected to be running
+        if (started.get() == false) {
+            return;
+        }
+        List<String> deadNodes = nodes.stream().filter(n -> n.isAlive() == false).map(Node::getName).toList();
+        if (deadNodes.isEmpty() == false) {
+            throw new IOException("Node(s) " + deadNodes + " in cluster [" + name + "] have died, see their logs above");
+        }
     }
 
     protected void waitUntilReady() {

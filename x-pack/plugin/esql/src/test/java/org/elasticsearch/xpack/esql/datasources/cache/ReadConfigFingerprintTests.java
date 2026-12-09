@@ -93,7 +93,7 @@ public class ReadConfigFingerprintTests extends ESTestCase {
     }
 
     public void testOpenVocabularyNamesCannotForgeAFieldBoundary() {
-        // Column names reach arbitrary strings through an `_id.path` rename, so they can contain whatever delimiter a
+        // Column names reach arbitrary strings through a `path` rename, so they can contain whatever delimiter a
         // naive join would use. Two genuinely different read configurations must not render identically.
         String twoColumns = ReadConfigFingerprint.of(
             List.of(attr("a", DataType.KEYWORD), attr("b", DataType.KEYWORD)),
@@ -123,11 +123,22 @@ public class ReadConfigFingerprintTests extends ESTestCase {
         assertEquals(ReadConfigFingerprint.of(schema, readSpec), ReadConfigFingerprint.of(schema, readSpec));
     }
 
+    public void testKnownAnswerPinsTheEncoding() {
+        // A known answer, so that any change to the pre-image -- including a DECODE_SEMANTICS_REVISION bump -- is a
+        // deliberate edit here. A bump is required when the same configuration starts making something different of
+        // the same bytes -- a bare number in a date_nanos column read as epoch millis rather than nanos, or a short
+        // CSV row dropped where it used to be read with its missing fields as null.
+        assertEquals(2, ReadConfigFingerprint.DECODE_SEMANTICS_REVISION);
+        List<Attribute> schema = List.of(attr("a", DataType.KEYWORD), attr("ts", DataType.DATE_NANOS));
+        DeclaredReadSpec readSpec = spec(Map.of("a", "a_file"), Map.of("ts", "epoch_second"), SchemaProvenance.DECLARED);
+        assertEquals("961f6afcab6cad31df11c28c0f4d30a3", ReadConfigFingerprint.of(schema, readSpec));
+    }
+
     private static Attribute attr(String name, DataType type) {
         return new ReferenceAttribute(Source.EMPTY, name, type);
     }
 
     private static DeclaredReadSpec spec(Map<String, String> renames, Map<String, String> dateFormats, SchemaProvenance provenance) {
-        return new DeclaredReadSpec(renames, null, dateFormats, Set.of(), provenance);
+        return new DeclaredReadSpec(renames, dateFormats, Set.of(), provenance);
     }
 }

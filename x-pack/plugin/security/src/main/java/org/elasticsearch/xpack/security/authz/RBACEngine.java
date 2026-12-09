@@ -24,6 +24,7 @@ import org.elasticsearch.action.bulk.TransportBulkAction;
 import org.elasticsearch.action.delete.TransportDeleteAction;
 import org.elasticsearch.action.get.TransportMultiGetAction;
 import org.elasticsearch.action.index.TransportIndexAction;
+import org.elasticsearch.action.search.RenewPointInTimeRequest;
 import org.elasticsearch.action.search.SearchScrollRequest;
 import org.elasticsearch.action.search.SearchTransportService;
 import org.elasticsearch.action.search.TransportClearScrollAction;
@@ -305,6 +306,7 @@ public class RBACEngine implements AuthorizationEngine {
             case "indices:data/read/sql":
             case "indices:data/read/sql/translate":
             case "indices:data/read/esql":
+            case "indices:data/read/esql/stream":
             case "indices:data/read/esql/compute":
                 if (request instanceof BulkShardRequest) {
                     return false;
@@ -445,7 +447,8 @@ public class RBACEngine implements AuthorizationEngine {
                         && request instanceof IndicesRequest.RemoteClusterShardRequest shardsRequest
                         && shardsRequest.shards() != null) {
                         for (ShardId shardId : shardsRequest.shards()) {
-                            if (shardId != null && shardIdAuthorized(shardsRequest, shardId, result.getIndicesAccessControl()) == false) {
+                            if (shardId != null
+                                && shardIdAuthorized(shardsRequest, shardId, result.getIndicesAccessControl(), metadata) == false) {
                                 listener.onResponse(IndexAuthorizationResult.DENIED);
                                 return;
                             }
@@ -460,28 +463,49 @@ public class RBACEngine implements AuthorizationEngine {
         }
     }
 
-    private static boolean shardIdAuthorized(IndicesRequest request, ShardId shardId, IndicesAccessControl accessControl) {
+    private static boolean shardIdAuthorized(
+        IndicesRequest request,
+        ShardId shardId,
+        IndicesAccessControl accessControl,
+        ProjectMetadata metadata
+    ) {
         var shardIdAccessPermissions = accessControl.getIndexPermissions(shardId.getIndexName());
-        if (shardIdAccessPermissions != null) {
-            return true;
+        if (shardIdAccessPermissions == null) {
+            logger.warn(
+                Strings.format(
+                    "bad request of type [%s], request's stated indices %s are authorized but specified internal shard "
+                        + "ID %s is not authorized",
+                    request.getClass().getCanonicalName(),
+                    request.indices(),
+                    shardId
+                )
+            );
+            return false;
         }
 
-        logger.warn(
-            Strings.format(
-                "bad request of type [%s], request's stated indices %s are authorized but specified internal shard "
-                    + "ID %s is not authorized",
-                request.getClass().getCanonicalName(),
-                request.indices(),
-                shardId
-            )
-        );
-        return false;
+        if (metadata.hasIndex(shardId.getIndex()) == false) {
+            logger.warn(
+                Strings.format(
+                    "bad request of type [%s], request's stated indices %s are authorized but specified internal shard "
+                        + "ID %s does not match the authorized index in the cluster metadata",
+                    request.getClass().getCanonicalName(),
+                    request.indices(),
+                    shardId
+                )
+            );
+            return false;
+        }
+
+        return true;
     }
 
     private static boolean allowsRemoteIndices(TransportRequest transportRequest) {
         // TODO this may need to change. See https://github.com/elastic/elasticsearch/issues/105598
         if (transportRequest instanceof IndicesRequest.SingleIndexNoWildcards single) {
             return single.allowsRemoteIndices();
+        } else if (transportRequest instanceof RenewPointInTimeRequest) {
+            // like a search on the point in time
+            return true;
         } else {
             return transportRequest instanceof IndicesRequest.Replaceable replaceable && replaceable.allowsRemoteIndices();
         }

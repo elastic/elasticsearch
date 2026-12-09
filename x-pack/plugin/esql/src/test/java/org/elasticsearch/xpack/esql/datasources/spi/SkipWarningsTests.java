@@ -61,12 +61,81 @@ public class SkipWarningsTests extends ESTestCase {
         assertEquals(1, overflowCount);
     }
 
+    /**
+     * A value removed from a multi-valued cell gets its own summary, emitted once and independently of the regular
+     * one, so a client can tell a cell that lost values from a nulled one. Both kinds share one detail cap.
+     */
+    public void testMultiValueSummaryEmittedOnceAndSharesTheCap() {
+        List<String> emitted = new ArrayList<>();
+        SkipWarnings warnings = new SkipWarnings("nulled", "removed; " + SkipWarnings.REMOVED_FROM_MULTI_VALUE_OUTCOME, emitted::add);
+        warnings.addRemovedFromMultiValue("mv 1");
+        warnings.add("cell 1");
+        warnings.addRemovedFromMultiValue("mv 2");
+        for (int i = 0; i < SkipWarnings.MAX_ADDED_WARNINGS; i++) {
+            warnings.addRemovedFromMultiValue("more " + i);
+        }
+        assertEquals(
+            List.of("removed; removing them from their multi-valued cells", "mv 1", "nulled", "cell 1", "mv 2"),
+            emitted.subList(0, 5)
+        );
+        assertEquals("1 + 1 summaries, MAX_ADDED_WARNINGS details, 1 overflow", SkipWarnings.MAX_ADDED_WARNINGS + 3, emitted.size());
+        assertEquals(SkipWarnings.overflowMessage(), emitted.get(emitted.size() - 1));
+    }
+
+    public void testMultiValueSummaryDefaultsWhenNotSupplied() {
+        List<String> emitted = new ArrayList<>();
+        new SkipWarnings("nulled", emitted::add).addRemovedFromMultiValue("mv");
+        assertEquals(List.of("Some values cannot be read; " + SkipWarnings.REMOVED_FROM_MULTI_VALUE_OUTCOME, "mv"), emitted);
+    }
+
+    /**
+     * {@link SkipWarnings#acceptsDetail()} answers whether composing a detail is still worth it — for a caller that
+     * formats one per row and would otherwise build thousands for {@code add} to throw away. It has to go false
+     * exactly where {@code add} stops using its argument, which is after the overflow line rather than at the cap:
+     * the call that crosses the cap is the one that carries that line out.
+     */
+    public void testAcceptsDetailTracksWhenAddWouldStillUseItsArgument() {
+        SkipWarnings warnings = new SkipWarnings("summary");
+        assertTrue("nothing added yet", warnings.acceptsDetail());
+        for (int i = 0; i < SkipWarnings.MAX_ADDED_WARNINGS; i++) {
+            assertTrue("detail " + i + " is still within the cap", warnings.acceptsDetail());
+            warnings.add("detail " + i);
+        }
+        assertTrue("the overflow line has not gone out yet", warnings.acceptsDetail());
+        warnings.add("the one that overflows");
+        assertFalse("cap spent and overflow emitted", warnings.acceptsDetail());
+
+        // What the probe is worth skipping: from here add() ignores whatever it is handed.
+        List<String> before = drain();
+        warnings.add("ignored");
+        assertEquals(SkipWarnings.MAX_ADDED_WARNINGS + 2, before.size());
+        assertNull("nothing more reaches the client", threadContext.getResponseHeaders().get("Warning"));
+    }
+
+    /**
+     * The summary rides out on the first {@code add}, so the probe must stay true while it is unsent however the cap
+     * was spent. {@code addOnce} and {@code addRemovedFromMultiValue} share the cap without emitting that summary, so
+     * a probe testing the cap alone would tell a caller to skip the very call that would have delivered it.
+     */
+    public void testAcceptsDetailStaysTrueWhileTheSummaryIsStillUnsent() {
+        SkipWarnings warnings = new SkipWarnings("summary", new ArrayList<String>()::add);
+        for (int i = 0; i < SkipWarnings.MAX_ADDED_WARNINGS + 5; i++) {
+            warnings.addRemovedFromMultiValue("mv detail " + i);
+        }
+        assertTrue("the add() summary has never been emitted", warnings.acceptsDetail());
+    }
+
+    public void testNoopAcceptsNoDetail() {
+        assertFalse(SkipWarnings.NOOP.acceptsDetail());
+    }
+
     public void testNoopDropsEverything() {
         SkipWarnings.NOOP.add("first");
         SkipWarnings.NOOP.add("second");
         // NOOP overrides addOnce too, so it never populates a dedup set on the shared static. That state is not
         // observable from here — this only pins that nothing is emitted, which the add() override alone would give.
         SkipWarnings.NOOP.addOnce("third");
+        SkipWarnings.NOOP.addRemovedFromMultiValue("fourth");
         assertNull(threadContext.getResponseHeaders().get("Warning"));
     }
 

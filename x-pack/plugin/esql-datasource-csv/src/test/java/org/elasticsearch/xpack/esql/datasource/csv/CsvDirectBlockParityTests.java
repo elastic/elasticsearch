@@ -11,6 +11,7 @@ import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.network.InetAddresses;
+import org.elasticsearch.common.time.DateFormatter;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
@@ -22,12 +23,18 @@ import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStatsCapture;
+import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeColumnScope;
@@ -66,7 +73,7 @@ public class CsvDirectBlockParityTests extends ESTestCase {
 
     @Before
     public void initBlockFactory() throws Exception {
-        blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("none")).build();
+        blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
     }
 
     /** Lenient reads emit response-header warnings; drop them so the parent {@code ensureNoWarnings} passes. */
@@ -88,9 +95,8 @@ public class CsvDirectBlockParityTests extends ESTestCase {
             Map.of("max_field_size", 10),
             null,
             "k:keyword\nhelloworld12\n",
-            "CSV parse error at row [1]: CSV parse error: String value length (12) exceeds the maximum allowed "
-                + "(10, from `StreamReadConstraints.getMaxStringLength()`); row: <unparsed>; set error_mode=skip_row "
-                + "(or null_field) to skip and warn instead of failing"
+            "Row [1] of [csv-direct-block-parity-tests]: field of [12] characters exceeds [10]; row: <unparsed>; "
+                + "set [error_mode] to [skip_row] to skip the row instead"
         );
     }
 
@@ -101,9 +107,8 @@ public class CsvDirectBlockParityTests extends ESTestCase {
             Map.of("max_field_size", 5),
             null,
             "k:keyword\n\"helloworld\"\n",
-            "CSV parse error at row [1]: CSV parse error: String value length (10) exceeds the maximum allowed "
-                + "(5, from `StreamReadConstraints.getMaxStringLength()`); row: <unparsed>; set error_mode=skip_row "
-                + "(or null_field) to skip and warn instead of failing"
+            "Row [1] of [csv-direct-block-parity-tests]: field of [10] characters exceeds [5]; row: <unparsed>; "
+                + "set [error_mode] to [skip_row] to skip the row instead"
         );
     }
 
@@ -114,9 +119,8 @@ public class CsvDirectBlockParityTests extends ESTestCase {
             Map.of("max_field_size", 5),
             List.of("a"),
             "a:keyword,b:keyword\nshort,helloworld\n",
-            "CSV parse error at row [1]: CSV parse error: String value length (10) exceeds the maximum allowed "
-                + "(5, from `StreamReadConstraints.getMaxStringLength()`); row: <unparsed>; set error_mode=skip_row "
-                + "(or null_field) to skip and warn instead of failing"
+            "Row [1] of [csv-direct-block-parity-tests]: field of [10] characters exceeds [5]; row: <unparsed>; "
+                + "set [error_mode] to [skip_row] to skip the row instead"
         );
     }
 
@@ -127,8 +131,7 @@ public class CsvDirectBlockParityTests extends ESTestCase {
     }
 
     /**
-     * Both arms report the identical wrapped message for junk after a closing quote — the direct-block arm
-     * previously emitted it without the {@code "CSV parse error: "} prefix that the fallback arm adds.
+     * Both arms report the identical message for junk after a closing quote.
      */
     public void testContentAfterCloseQuoteErrorParity() throws IOException {
         assertFailFastParity(
@@ -136,9 +139,8 @@ public class CsvDirectBlockParityTests extends ESTestCase {
             Map.of(),
             null,
             "k:keyword\n\"x\"y\n",
-            "CSV parse error at row [1]: CSV parse error: CSV row has unexpected content after a closing "
-                + "quote; row: <unparsed>; set error_mode=skip_row (or null_field) to skip and warn "
-                + "instead of failing"
+            "Row [1] of [csv-direct-block-parity-tests]: unexpected content after a closing quote; row: <unparsed>; "
+                + "set [error_mode] to [skip_row] to skip the row instead"
         );
     }
 
@@ -232,9 +234,15 @@ public class CsvDirectBlockParityTests extends ESTestCase {
         assertEquals(List.of(row(ul("0")), row(ul("9223372036854775808")), row(ul("18446744073709551615"))), rows);
     }
 
-    public void testUnsignedLongTruncatingTokensParity() throws IOException {
-        List<List<Object>> rows = read(false, Map.of(), "a:unsigned_long\n42.9\n1e3\n");
+    /**
+     * Exact whole-number tokens (trailing-zero decimal, scientific) agree on both arms; a non-whole
+     * fraction is refused and nulls the cell under {@code null_field}, deliberately unlike
+     * {@code ::unsigned_long} which truncates toward zero.
+     */
+    public void testUnsignedLongExactWholeTokensParity() throws IOException {
+        List<List<Object>> rows = read(false, Map.of(), "a:unsigned_long\n42.0\n1e3\n");
         assertEquals(List.of(row(ul("42")), row(ul("1000"))), rows);
+        assertEquals(List.of(row((Object) null), row(ul("5"))), read(false, nullField(), "a:unsigned_long\n42.9\n5\n"));
     }
 
     public void testUnsignedLongOutOfRangeNullFieldParity() throws IOException {
@@ -261,11 +269,11 @@ public class CsvDirectBlockParityTests extends ESTestCase {
         assertEquals(List.of(row((Object) null)), rows);
     }
 
-    public void testDecimalInLongColumnRoundsLikeCastEngine() throws IOException {
-        // A decimal token in a long column now ROUNDS (declared read == ::long, which reuses the
-        // cast engine), where the former Long.parseLong path rejected it as a null-field error.
-        List<List<Object>> rows = read(false, nullField(), "a:long\n1.6\n");
-        assertEquals(List.of(row(2L)), rows);
+    public void testDecimalInLongColumnRefusesNonWholeUnderNullField() throws IOException {
+        // A non-whole decimal in a long column is a value error (exact read); under null_field the cell
+        // nulls. Exact wholes still succeed. Deliberately unlike ::long, which rounds.
+        assertEquals(List.of(row((Object) null)), read(false, nullField(), "a:long\n1.6\n"));
+        assertEquals(List.of(row(2L)), read(false, nullField(), "a:long\n2.0\n"));
     }
 
     /**
@@ -315,13 +323,23 @@ public class CsvDirectBlockParityTests extends ESTestCase {
 
     /**
      * Probes the boundary of the direct path's char-range double parser (jackson-core's fast parser)
-     * against the Jackson baseline's {@link Double#parseDouble}. The cross-check inside {@code read}
-     * asserts the two paths agree; golden values pin {@code Double.parseDouble} semantics for the
-     * trickier accepted forms: float type suffixes, hex floats, leading sign, and bare-dot literals.
+     * against the Jackson baseline. The cross-check inside {@code read}
+     * asserts the two paths agree; golden values pin the accepted forms: leading sign and bare-dot literals.
      */
     public void testDoubleParserBoundaryForms() throws IOException {
-        List<List<Object>> rows = read(false, Map.of(), "d:double\n1.5d\n2.5f\n3D\n4F\n0x1.8p1\n+1.5\n.5\n5.\n");
-        assertEquals(List.of(row(1.5), row(2.5), row(3.0), row(4.0), row(3.0), row(1.5), row(0.5), row(5.0)), rows);
+        List<List<Object>> rows = read(false, Map.of(), "d:double\n+1.5\n.5\n5.\n");
+        assertEquals(List.of(row(1.5), row(0.5), row(5.0)), rows);
+    }
+
+    /** Java's type suffixes, hexadecimal floats and non-ASCII digits are not numbers in a data file, on either path. */
+    public void testDoubleRefusesJavaOnlySpellings() throws IOException {
+        CsvFormatReader base = baseReader(false);
+        for (String text : List.of("1.5d", "2.5f", "3D", "4F", "0x1.8p1", "١٢٣")) {
+            for (boolean directBlock : List.of(false, true)) {
+                String message = captureFailFastMessage(base.withDirectBlockEnabled(directBlock), null, "d:double\n" + text + "\n");
+                assertTrue("direct_block=" + directBlock + " [" + text + "]: " + message, message.contains("as [double]"));
+            }
+        }
     }
 
     /** NaN / Infinity forms accepted by {@link Double#parseDouble} must parse identically on both paths. */
@@ -382,14 +400,14 @@ public class CsvDirectBlockParityTests extends ESTestCase {
 
     public void testQuotedEmbeddedNewline() throws IOException {
         String csv = "a:keyword,b:keyword\n\"line1\nline2\",tail\n";
-        List<List<Object>> rows = read(false, Map.of(), csv);
+        List<List<Object>> rows = read(false, Map.of("multiline_fields", true), csv);
         assertEquals(List.of(row(br("line1\nline2"), br("tail"))), rows);
     }
 
     public void testEmptyQuotedFieldIsEmptyString() throws IOException {
-        // A present-but-empty quoted field "" on a string column reads as the empty string, exactly
+        // A present-but-empty quoted field "" on a DECLARED string column reads as the empty string, exactly
         // like an empty unquoted cell; pin that so the direct-block parser must match.
-        List<List<Object>> rows = read(false, Map.of(), "a:keyword,b:keyword\n\"\",x\n");
+        List<List<Object>> rows = readDeclared(false, Map.of(), "a:keyword,b:keyword\n\"\",x\n");
         assertEquals(List.of(row(br(""), br("x"))), rows);
     }
 
@@ -397,11 +415,55 @@ public class CsvDirectBlockParityTests extends ESTestCase {
     // Empty / null handling
     // ---------------------------------------------------------------------------------------------
 
-    public void testEmptyCellIsEmptyStringOnStringColumnNullOnNumeric() throws IOException {
-        // A present-but-empty cell reads as the empty string on a string (KEYWORD) column and as null
-        // on a numeric column, which has no empty representation.
+    public void testEmptyCellIsEmptyStringOnDeclaredStringColumnNullOnNumeric() throws IOException {
+        // A present-but-empty cell reads as the empty string on a string (KEYWORD) column and as
+        // null on a numeric column, which has no empty representation.
+        List<List<Object>> rows = readDeclared(false, Map.of(), "a:keyword,b:long\n,5\nx,\n");
+        assertEquals(List.of(row(br(""), 5L), row(br("x"), null)), rows);
+    }
+
+    /**
+     * An inferred read: blank cell on a string column reads {@code ""}, blank on a numeric column reads
+     * {@code null}. Both arms (direct walker and replay) must agree — identical to the declared-arm result
+     * in {@link #testEmptyCellIsEmptyStringOnDeclaredStringColumnNullOnNumeric}.
+     */
+    public void testBlankCellIsEmptyStringOnInferredStringColumnNullOnNumeric() throws IOException {
         List<List<Object>> rows = read(false, Map.of(), "a:keyword,b:long\n,5\nx,\n");
         assertEquals(List.of(row(br(""), 5L), row(br("x"), null)), rows);
+    }
+
+    /** {@code null_value: ""} names the blank, which nulls it on both declared and inferred string columns. */
+    public void testEmptyNullValueNullsStringColumn() throws IOException {
+        List<List<Object>> rows = readDeclared(false, Map.of("null_value", ""), "a:keyword,b:long\n,5\nx,\n");
+        assertEquals(List.of(row(null, 5L), row(br("x"), null)), rows);
+        List<List<Object>> rowsInferred = read(false, Map.of("null_value", ""), "a:keyword,b:long\n,5\nx,\n");
+        assertEquals(List.of(row(null, 5L), row(br("x"), null)), rowsInferred);
+    }
+
+    /**
+     * The blank must read the same on both sides of the prefetch boundary. An inferred schema samples
+     * {@code schema_sample_size} rows to infer, and every one of those sampled rows is replayed through
+     * the shared conversion before the direct walkers see anything past it. So with
+     * {@code schema_sample_size: 2} the boundary sits after row 2: the blank in row 2 is decided by the
+     * replay and the one in row 5 by the direct loop. Six rows rather than two is what puts a row past
+     * the boundary at all.
+     * Both blanks in {@code phrase} read {@code ""} (string column); the trailing blank in {@code tail} also
+     * reads {@code ""} because tail infers as keyword too.
+     */
+    public void testInferredBlankIsEmptyStringAcrossThePrefetchBoundary() throws IOException {
+        String csv = "id,phrase,tail\n1,apple,x\n2,,y\n3,pear,z\n4,plum,w\n5,,v\n6,banana,\n";
+        List<List<Object>> rows = read(false, Map.of("schema_sample_size", 2), csv);
+        assertEquals(
+            List.of(
+                row(1, br("apple"), br("x")),
+                row(2, br(""), br("y")), // replayed from the prefetch -- blank phrase -> ""
+                row(3, br("pear"), br("z")),
+                row(4, br("plum"), br("w")),
+                row(5, br(""), br("v")), // decoded by the direct loop -- blank phrase -> ""
+                row(6, br("banana"), br("")) // trailing blank tail (keyword) -> ""
+            ),
+            rows
+        );
     }
 
     public void testCustomNullValue() throws IOException {
@@ -446,6 +508,110 @@ public class CsvDirectBlockParityTests extends ESTestCase {
         String iso = "2024-01-15T12:34:56.123456789Z";
         List<List<Object>> rows = read(false, Map.of(), "ts:date_nanos\n" + iso + "\n");
         assertEquals(List.of(row(EsqlDataTypeConverter.dateNanosToLong(iso))), rows);
+    }
+
+    /**
+     * Differential check of the direct arm's allocation-free date parse ({@link CsvFormatReader#tryParseIsoDate}) against
+     * the String path, which the Jackson arm runs for every cell: random ISO-8601, space-separated, out-of-range and
+     * malformed cells must read the same as {@code datetime} and as {@code date_nanos}.
+     */
+    public void testDatesMatchStringPathRandomized() throws IOException {
+        boolean tsv = randomBoolean();
+        char delimiter = tsv ? '\t' : ',';
+        StringBuilder content = new StringBuilder("id:long").append(delimiter)
+            .append("ts:datetime")
+            .append(delimiter)
+            .append("ns:date_nanos")
+            .append(delimiter)
+            .append("q:keyword\n");
+        List<String> cells = new ArrayList<>();
+        int millisTaken = 0;
+        int nanosTaken = 0;
+        for (int i = 0; i < 2000; i++) {
+            String cell = randomDateCell(tsv);
+            cells.add(cell);
+            byte[] utf8 = cell.getBytes(StandardCharsets.UTF_8);
+            for (boolean nanos : List.of(true, false)) {
+                if (CsvFormatReader.tryParseIsoDate(utf8, utf8.length, nanos) != DateFormatter.DECLINED) {
+                    // The reader's pre-check must not turn away a cell the parse takes.
+                    assertTrue("cell [" + cell + "]", CsvFormatReader.isIsoDateShaped(cell.toCharArray(), 0, cell.length(), nanos));
+                    nanosTaken += nanos ? 1 : 0;
+                    millisTaken += nanos ? 0 : 1;
+                }
+            }
+            String padded = randomBoolean() ? cell : " " + cell + "  ";
+            content.append(i).append(delimiter).append(padded).append(delimiter).append(padded).append(delimiter);
+            // A quoted field sends the row, date cells included, through the quoted walker.
+            content.append(randomBoolean() ? "a" : "\"a\"").append('\n');
+        }
+        // Fails if the generator stops producing cells the direct parse takes.
+        assertTrue("datetime cells taken: " + millisTaken, millisTaken > 50);
+        assertTrue("date_nanos cells taken: " + nanosTaken, nanosTaken > 50);
+
+        // No error budget: most cells are unreadable by design.
+        ErrorPolicy policy = new ErrorPolicy(ErrorPolicy.Mode.NULL_FIELD, Long.MAX_VALUE, 0.0, false);
+        List<List<Object>> direct = drain(baseReader(tsv).withDirectBlockEnabled(true), null, 1024, policy, content.toString());
+        List<List<Object>> jackson = drain(baseReader(tsv).withDirectBlockEnabled(false), null, 1024, policy, content.toString());
+        assertEquals(cells.size(), jackson.size());
+        assertEquals(cells.size(), direct.size());
+        for (int i = 0; i < cells.size(); i++) {
+            assertEquals("cell [" + cells.get(i) + "]", jackson.get(i), direct.get(i));
+        }
+    }
+
+    /** An ISO-8601-like cell, at times invalid; free of the delimiter (a decimal comma only on TSV), quotes and escapes. */
+    private static String randomDateCell(boolean decimalComma) {
+        StringBuilder b = new StringBuilder();
+        b.append(String.format(Locale.ROOT, "%04d-%02d", randomBoolean() ? between(1960, 2300) : between(0, 9999), between(0, 13)));
+        b.append(String.format(Locale.ROOT, "-%02d", randomInt(9) == 0 ? between(0, 32) : between(1, 28)));
+        if (randomInt(4) > 0) {
+            b.append(randomFrom('T', 'T', ' ', 't')).append(String.format(Locale.ROOT, "%02d", randomInt(9) == 0 ? 24 : between(0, 23)));
+            // At times without seconds, or without minutes too.
+            for (int parts = randomInt(9) == 0 ? between(0, 1) : 2; parts > 0; parts--) {
+                b.append(String.format(Locale.ROOT, ":%02d", randomInt(19) == 0 ? 60 : between(0, 59)));
+            }
+            if (randomBoolean()) {
+                b.append(decimalComma && randomInt(9) == 0 ? ',' : '.');
+                for (int digits = randomBoolean() ? 3 : between(0, 10); digits > 0; digits--) {
+                    b.append(between(0, 9));
+                }
+            }
+            b.append(randomFrom("", "", "", "Z", "z", "+01:00", "-05:30", "+18:00", "+18:30", "+0100", "+01", "UTC", "Europe/Paris"));
+        }
+        if (randomInt(9) == 0) {
+            int pos = between(0, b.length() - 1);
+            switch (between(0, 2)) {
+                case 0 -> b.insert(pos, randomFrom('x', '-', ':', '9', ' '));
+                case 1 -> b.deleteCharAt(pos);
+                case 2 -> b.setCharAt(pos, (char) (b.charAt(pos) + 0x100)); // non-ASCII
+                default -> throw new AssertionError();
+            }
+        }
+        return b.toString();
+    }
+
+    /** A format, file-level or declared, outranks the direct ISO parse, also for a cell that parse would take. */
+    public void testDateFormatOutranksDirectIsoParse() throws IOException {
+        long millis = Instant.parse("2024-02-01T00:00:00Z").toEpochMilli();
+        for (String type : List.of("datetime", "date_nanos")) {
+            List<List<Object>> expected = List.of(row(type.equals("datetime") ? millis : millis * 1_000_000L));
+            String content = "ts:" + type + "\n2024-01-02\n";
+            assertEquals(expected, read(false, Map.of("datetime_format", "yyyy-dd-MM"), content));
+            CsvFormatReader declared = baseReader(false).withDeclaredDateFormats(Map.of("ts", "yyyy-dd-MM"));
+            assertEquals(expected, drain(declared.withDirectBlockEnabled(true), null, 1024, null, content));
+        }
+    }
+
+    /** A cell the direct ISO parse declines fails with the String path's message: here a date_nanos before the epoch. */
+    public void testDateNanosOutOfRangeFailFast() throws IOException {
+        String content = "ts:date_nanos\n1969-12-31T23:59:59Z\n";
+        String prefix = "Row [1] of [csv-direct-block-parity-tests]: cannot read [1969-12-31T23:59:59Z] as [date_nanos]; row: ";
+        // Each path's own excerpt, as in testDatetimeFormatUnparseableValueFailFast.
+        Map<Boolean, String> excerpt = Map.of(false, "col0=[1969-12-31T23:59:59Z]", true, "1969-12-31T23:59:59Z");
+        for (boolean directBlock : List.of(false, true)) {
+            String message = captureFailFastMessage(baseReader(false).withDirectBlockEnabled(directBlock), null, content);
+            assertTrue("direct_block=" + directBlock + " message: " + message, message.startsWith(prefix + excerpt.get(directBlock)));
+        }
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -572,7 +738,10 @@ public class CsvDirectBlockParityTests extends ESTestCase {
     public void testDatetimeFormatNumericFallbackWhenPatternDoesNotMatch() throws IOException {
         long epoch = 1609459200000L; // 2021-01-01T00:00:00Z; 13 digits, no match for yyyy-MM-dd HH:mm:ss
         assertEquals(List.of(row(epoch)), read(false, Map.of("datetime_format", "yyyy-MM-dd HH:mm:ss"), "ts:datetime\n" + epoch + "\n"));
-        assertEquals(List.of(row(epoch)), read(false, Map.of("datetime_format", "yyyy-MM-dd HH:mm:ss"), "ts:date_nanos\n" + epoch + "\n"));
+        assertEquals(
+            List.of(row(epoch * 1_000_000L)),
+            read(false, Map.of("datetime_format", "yyyy-MM-dd HH:mm:ss"), "ts:date_nanos\n" + epoch + "\n")
+        );
         // Negative epoch is numeric and unmatchable by the pattern; it stays epoch.
         assertEquals(List.of(row(-1000L)), read(false, Map.of("datetime_format", "yyyy-MM-dd HH:mm:ss"), "ts:datetime\n-1000\n"));
         // With no file-level pattern at all, the shortcut is untouched.
@@ -707,10 +876,12 @@ public class CsvDirectBlockParityTests extends ESTestCase {
     public void testDatetimeFormatUnparseableValueFailFast() throws IOException {
         String content = "id:long,ts:datetime\n1,not-a-date\n";
         CsvFormatReader base = (CsvFormatReader) baseReader(false).withConfig(Map.of("datetime_format", "yyyy-MM-dd HH:mm:ss"));
-        String expected = "CSV parse error at row [1]: Failed to parse CSV datetime value [not-a-date]; row: ";
+        String prefix = "Row [1] of [csv-direct-block-parity-tests]: cannot read [not-a-date] as [datetime]; row: ";
+        // Each path's own excerpt, so a guard that dropped one cannot pass unnoticed.
+        Map<Boolean, String> excerpt = Map.of(false, "col0=[1], col1=[not-a-date]", true, "1,not-a-date");
         for (boolean directBlock : List.of(false, true)) {
             String message = captureFailFastMessage(base.withDirectBlockEnabled(directBlock), null, content);
-            assertTrue("direct_block=" + directBlock + " message: " + message, message.startsWith(expected));
+            assertTrue("direct_block=" + directBlock + " message: " + message, message.startsWith(prefix + excerpt.get(directBlock)));
         }
     }
 
@@ -851,9 +1022,9 @@ public class CsvDirectBlockParityTests extends ESTestCase {
         assertEquals(List.of(row((Object) null)), rows);
     }
 
-    public void testTsvPlainDecimalInLongColumnRoundsLikeCastEngine() throws IOException {
-        List<List<Object>> rows = read(true, nullField(), "a:long\n1.6\n");
-        assertEquals(List.of(row(2L)), rows);
+    public void testTsvPlainDecimalInLongColumnRefusesNonWholeUnderNullField() throws IOException {
+        assertEquals(List.of(row((Object) null)), read(true, nullField(), "a:long\n1.6\n"));
+        assertEquals(List.of(row(2L)), read(true, nullField(), "a:long\n2.0\n"));
     }
 
     public void testTsvPlainDoubleForms() throws IOException {
@@ -881,10 +1052,10 @@ public class CsvDirectBlockParityTests extends ESTestCase {
         assertEquals(List.of(row(br("\u00a0x\u00a0"))), rows);
     }
 
-    public void testTsvPlainEmptyCellIsEmptyStringOnStringColumnNullOnNumeric() throws IOException {
-        // A present-but-empty cell reads as the empty string on a string (KEYWORD) column and as null
-        // on a numeric column, which has no empty representation.
-        List<List<Object>> rows = read(true, Map.of(), "a:keyword\tb:long\n\t5\nx\t\n");
+    public void testTsvPlainEmptyCellIsEmptyStringOnDeclaredStringColumnNullOnNumeric() throws IOException {
+        // A present-but-empty cell reads as the empty string on a string (KEYWORD) column and as
+        // null on a numeric column, which has no empty representation.
+        List<List<Object>> rows = readDeclared(true, Map.of(), "a:keyword\tb:long\n\t5\nx\t\n");
         assertEquals(List.of(row(br(""), 5L), row(br("x"), null)), rows);
     }
 
@@ -930,8 +1101,15 @@ public class CsvDirectBlockParityTests extends ESTestCase {
         );
     }
 
-    public void testTsvPlainMissingTrailingColumnNullFilled() throws IOException {
-        List<List<Object>> rows = read(true, nullField(), "a:long\tb:keyword\n1\n");
+    /** A row that stops short of the header is dropped on TSV too, and both walkers drop the same row. */
+    public void testTsvPlainMissingTrailingColumnSkipRowDropsRow() throws IOException {
+        List<List<Object>> rows = read(true, Map.of(), skipRow(), null, "a:long\tb:keyword\n1\n2\ty\n");
+        assertEquals(List.of(row(2L, br("y"))), rows);
+    }
+
+    /** {@code pad_short_rows} null-fills it instead, identically on both arms. */
+    public void testTsvPlainMissingTrailingColumnNullFilledWhenPadded() throws IOException {
+        List<List<Object>> rows = read(true, Map.of("pad_short_rows", true), nullField(), null, "a:long\tb:keyword\n1\n");
         assertEquals(List.of(row(1L, null)), rows);
     }
 
@@ -970,10 +1148,8 @@ public class CsvDirectBlockParityTests extends ESTestCase {
         // it; the delimiter-aware check must keep it.
         List<List<Object>> rows = read(true, Map.of(), "a:keyword\tb:keyword\tc:keyword\nx\ty\tz\n\t\t\np\tq\tr\n");
         assertEquals("separator-only TSV row must not be dropped", 3, rows.size());
-        // The separator row produces three empty/null fields on a keyword schema.
-        assertEquals(br(""), rows.get(1).get(0));
-        assertEquals(br(""), rows.get(1).get(1));
-        assertEquals(br(""), rows.get(1).get(2));
+        // The separator row produces three blank fields: "" on inferred keyword columns.
+        assertEquals(row(br(""), br(""), br("")), rows.get(1));
     }
 
     public void testTsvPlainCommentLinesSkipped() throws IOException {
@@ -1011,6 +1187,99 @@ public class CsvDirectBlockParityTests extends ESTestCase {
         assertEquals(List.of(row(1, br("hello")), row(2, br("world"))), rows);
     }
 
+    public void testSkipRowsProsePreambleThenHeader() throws IOException {
+        String csv = """
+            This is a dump of user sessions
+            Generated 2026-04-01
+            state:keyword,ip:keyword,user_agent:keyword
+            CA,10.0.0.1,Mozilla
+            NY,10.0.0.2,Safari
+            """;
+        List<List<Object>> rows = read(false, Map.of("skip_rows", 2, "header_row", true), csv);
+        assertEquals(List.of(row(br("CA"), br("10.0.0.1"), br("Mozilla")), row(br("NY"), br("10.0.0.2"), br("Safari"))), rows);
+    }
+
+    public void testSkipRowsJacksonBulkPathTrimSpaces() throws IOException {
+        // jacksonGrammarApplies needs trim_spaces; default skip cases compare direct-to-block vs the
+        // house tokenizer, not Jackson bulk. Skip advances CsvLogicalRecordReader then Jackson resumes
+        // on the same BufferedReader (same pattern as consumeHeaderLine). Padded Mozilla proves trim.
+        String csv = """
+            This is a dump of user sessions
+            Generated 2026-04-01
+            state:keyword,user_agent:keyword
+            CA,  Mozilla
+            NY,Safari
+            """;
+        List<List<Object>> rows = read(false, Map.of("skip_rows", 2, "header_row", true, "trim_spaces", true), csv);
+        assertEquals(List.of(row(br("CA"), br("Mozilla")), row(br("NY"), br("Safari"))), rows);
+    }
+
+    public void testSkipRowsCommentsDoNotCount() throws IOException {
+        String csv = """
+            This is a dump of user sessions
+            // internal note
+            Generated 2026-04-01
+            state:keyword,ip:keyword
+            CA,10.0.0.1
+            """;
+        List<List<Object>> rows = read(false, Map.of("skip_rows", 2, "header_row", true), csv);
+        assertEquals(List.of(row(br("CA"), br("10.0.0.1"))), rows);
+    }
+
+    public void testSkipRowsZeroKeepsCommentSkip() throws IOException {
+        String csv = """
+            // Generated
+            k:keyword
+            hello
+            """;
+        List<List<Object>> rows = read(false, Map.of("skip_rows", 0), csv);
+        assertEquals(List.of(row(br("hello"))), rows);
+    }
+
+    public void testSkipRowsHeaderless() throws IOException {
+        String csv = """
+            ignore me
+            also ignore
+            1,hello
+            2,world
+            """;
+        List<List<Object>> rows = read(false, Map.of("skip_rows", 2, "header_row", false), csv);
+        assertEquals(List.of(row(1, br("hello")), row(2, br("world"))), rows);
+    }
+
+    public void testSkipRowsTsvProsePreamble() throws IOException {
+        String tsv = """
+            This is a dump of user sessions
+            Generated 2026-04-01
+            state:keyword\tip:keyword
+            CA\t10.0.0.1
+            NY\t10.0.0.2
+            """;
+        List<List<Object>> rows = read(true, Map.of("skip_rows", 2, "header_row", true), tsv);
+        assertEquals(List.of(row(br("CA"), br("10.0.0.1")), row(br("NY"), br("10.0.0.2"))), rows);
+    }
+
+    public void testSkipRowsNonFirstSplitDoesNotSkipAgain() throws IOException {
+        String csv = "CA,10.0.0.1,Mozilla\nNY,10.0.0.2,Safari\n";
+        List<Attribute> schema = List.of(
+            new ReferenceAttribute(Source.EMPTY, null, "state", DataType.KEYWORD),
+            new ReferenceAttribute(Source.EMPTY, null, "ip", DataType.KEYWORD),
+            new ReferenceAttribute(Source.EMPTY, null, "user_agent", DataType.KEYWORD)
+        );
+        CsvFormatReader configured = (CsvFormatReader) baseReader(false).withConfig(Map.of("skip_rows", 2, "header_row", false));
+        StorageObject object = new InMemoryStorageObject(csv.getBytes(StandardCharsets.UTF_8));
+        FormatReadContext ctx = FormatReadContext.builder()
+            .batchSize(1024)
+            .firstSplit(false)
+            .recordAligned(true)
+            .readSchema(schema)
+            .build();
+        List<List<Object>> direct = collect(configured.withDirectBlockEnabled(true).withSchema(schema), object, ctx);
+        List<List<Object>> jackson = collect(configured.withDirectBlockEnabled(false).withSchema(schema), object, ctx);
+        assertEquals("direct-block output diverged from the Jackson baseline", jackson, direct);
+        assertEquals(List.of(row(br("CA"), br("10.0.0.1"), br("Mozilla")), row(br("NY"), br("10.0.0.2"), br("Safari"))), direct);
+    }
+
     public void testTsvPlainCountStar() throws IOException {
         List<List<Object>> rows = read(true, Map.of(), null, List.of(), "a:long\tb:keyword\n1\tx\n2\ty\n3\tz\n");
         assertEquals(3, rows.size());
@@ -1046,15 +1315,15 @@ public class CsvDirectBlockParityTests extends ESTestCase {
     public void testTsvLeadingDelimiterBeforeCommentPrefixIsDataRow() throws IOException {
         // A TSV line whose first cell is empty (a leading TAB delimiter) is NOT a comment, even though
         // the comment prefix follows: Jackson classifies comments on the first parsed cell, so the
-        // direct path must keep this as a two-column data row rather than dropping it. The empty first
-        // cell reads as the empty string on its string column.
+        // direct path must keep this as a two-column data row rather than dropping it. The blank first
+        // cell reads as "" on this inferred keyword schema; what matters here is that the row survives.
         List<List<Object>> rows = read(true, Map.of("comment", "//"), "a:keyword\tb:keyword\nx\ty\n\t// c\n");
         assertEquals(List.of(row(br("x"), br("y")), row(br(""), br("// c"))), rows);
     }
 
     public void testCommaLeadingDelimiterBeforeCommentPrefixIsDataRow() throws IOException {
         // Same first-cell rule for CSV: an empty first cell before the comment prefix is a data row.
-        // The empty first cell reads as the empty string on its string column.
+        // The blank first cell reads as "" on this inferred keyword schema.
         List<List<Object>> rows = read(false, Map.of("comment", "//"), "a:keyword,b:keyword\nx,y\n,// c\n");
         assertEquals(List.of(row(br("x"), br("y")), row(br(""), br("// c"))), rows);
     }
@@ -1116,8 +1385,25 @@ public class CsvDirectBlockParityTests extends ESTestCase {
     // Ragged / extra columns
     // ---------------------------------------------------------------------------------------------
 
-    public void testMissingTrailingColumnNullFilled() throws IOException {
-        List<List<Object>> rows = read(false, nullField(), "a:long,b:keyword\n1\n");
+    /**
+     * A row narrower than the file's width is a structural row error, as a wider one is, so {@code skip_row} drops
+     * it and its neighbour survives — the mirror of {@code testTsvPlainExtraColumnSkipRowDropsRow}. Both walkers
+     * must drop the same row; the error's wording is pinned in {@code CsvFormatReaderTests}.
+     */
+    public void testMissingTrailingColumnSkipRowDropsRow() throws IOException {
+        List<List<Object>> rows = read(false, Map.of(), skipRow(), null, "a:long,b:keyword\n1\n2,y\n");
+        assertEquals(List.of(row(2L, br("y"))), rows);
+    }
+
+    /** {@code null_field} does not save it either: a row of the wrong shape has no one cell to null. */
+    public void testMissingTrailingColumnUnderNullFieldDropsRow() throws IOException {
+        List<List<Object>> rows = read(false, Map.of(), nullField(), null, "a:long,b:keyword\n1\n2,y\n");
+        assertEquals(List.of(row(2L, br("y"))), rows);
+    }
+
+    /** {@code pad_short_rows} restores the null-fill, on both walkers. */
+    public void testMissingTrailingColumnNullFilledWhenPadded() throws IOException {
+        List<List<Object>> rows = read(false, Map.of("pad_short_rows", true), nullField(), null, "a:long,b:keyword\n1\n");
         assertEquals(List.of(row(1L, null)), rows);
     }
 
@@ -1233,17 +1519,17 @@ public class CsvDirectBlockParityTests extends ESTestCase {
     }
 
     public void testEscapedNewlineUnquotedStaysInField() throws IOException {
-        List<List<Object>> rows = read(false, Map.of(), "k:keyword\na\\\nb\n");
+        List<List<Object>> rows = read(false, Map.of("multiline_fields", true), "k:keyword\na\\\nb\n");
         assertEquals(List.of(row(br("a\nb"))), rows);
     }
 
     public void testEscapedNewlineInQuotesStaysInField() throws IOException {
-        List<List<Object>> rows = read(false, Map.of(), "k:keyword\n\"a\\\nb\"\n");
+        List<List<Object>> rows = read(false, Map.of("multiline_fields", true), "k:keyword\n\"a\\\nb\"\n");
         assertEquals(List.of(row(br("a\nb"))), rows);
     }
 
     public void testTrailingLoneEscapeDropped() throws IOException {
-        List<List<Object>> rows = read(false, Map.of("trim_spaces", true), "k:keyword\nab\\\n");
+        List<List<Object>> rows = read(false, Map.of("trim_spaces", true, "multiline_fields", true), "k:keyword\nab\\\n");
         assertEquals(List.of(row(br("ab"))), rows);
     }
 
@@ -1555,6 +1841,19 @@ public class CsvDirectBlockParityTests extends ESTestCase {
     }
 
     /**
+     * Under {@code null_field} a bracket element that does not parse is removed from its cell and the rest kept, on
+     * both bracket walkers: the fused projected one and the full-split ALL-scope one. {@link #valueAt} reads a cell's
+     * first value, so a leading bad element is what tells removal (the next element) from nulling (null).
+     */
+    public void testBracketElementFailureRemovesElementOnBothWalkers() throws IOException {
+        Map<String, Object> config = Map.of("multi_value_syntax", "brackets", "error_mode", "null_field", "max_errors", 100);
+        String content = "a:long,b:long\n1,[oops,2]\n2,[x,y]\n";
+        List<List<Object>> expected = List.of(row(1L, 2L), row(2L, null));
+        assertEquals(expected, read(false, config, nullField(), List.of("a", "b"), content));
+        assertEquals(expected, readAllScope(config, content));
+    }
+
+    /**
      * Reads with an ALL stats scope bound to a throwaway sink, which routes bracket parsing through the
      * full-split walker rather than the fused one. Only the direct-block arm is exercised (bracket mode is
      * not direct-eligible, so both arms parse identically); the golden assertion pins the value.
@@ -1647,10 +1946,40 @@ public class CsvDirectBlockParityTests extends ESTestCase {
         return direct;
     }
 
+    /**
+     * The DECLARED-provenance twin of {@link #read(boolean, Map, String)}: the file's own schema is read back
+     * through {@code metadata} and pinned as a user declaration, which is what a dataset registered with
+     * explicit mappings produces. Both arms are compared as usual. Needed wherever the expected value is the
+     * empty string, which only a declared {@code keyword}/{@code text} column produces for a blank cell.
+     */
+    private List<List<Object>> readDeclared(boolean tsv, Map<String, Object> config, String content) throws IOException {
+        CsvFormatReader configured = config.isEmpty() ? baseReader(tsv) : (CsvFormatReader) baseReader(tsv).withConfig(config);
+        List<List<Object>> direct = drainDeclared(configured.withDirectBlockEnabled(true), content);
+        List<List<Object>> jackson = drainDeclared(configured.withDirectBlockEnabled(false), content);
+        assertEquals("direct-block output diverged from the Jackson baseline", jackson, direct);
+        return direct;
+    }
+
+    private List<List<Object>> drainDeclared(CsvFormatReader reader, String content) throws IOException {
+        StorageObject object = new InMemoryStorageObject(content.getBytes(StandardCharsets.UTF_8));
+        FormatReadContext ctx = FormatReadContext.builder()
+            .batchSize(1024)
+            .errorPolicy(ErrorPolicy.STRICT)
+            .firstSplit(true)
+            .recordAligned(true)
+            .readSchema(reader.metadata(object).schema())
+            .build();
+        return collect(reader.withDeclaredProvenanceBinding(true), object, ctx);
+    }
+
     private List<List<Object>> drain(CsvFormatReader reader, List<String> projection, int batchSize, ErrorPolicy policy, String content)
         throws IOException {
         StorageObject object = new InMemoryStorageObject(content.getBytes(StandardCharsets.UTF_8));
         FormatReadContext ctx = FormatReadContext.builder().projectedColumns(projection).batchSize(batchSize).errorPolicy(policy).build();
+        return collect(reader, object, ctx);
+    }
+
+    private List<List<Object>> collect(CsvFormatReader reader, StorageObject object, FormatReadContext ctx) throws IOException {
         List<List<Object>> rows = new ArrayList<>();
         try (CloseableIterator<Page> pages = reader.read(object, ctx)) {
             while (pages.hasNext()) {
@@ -1704,6 +2033,9 @@ public class CsvDirectBlockParityTests extends ESTestCase {
 
     private record InMemoryStorageObject(byte[] bytes) implements StorageObject {
         @Override
+        public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+        @Override
         public InputStream newStream() {
             return new ByteArrayInputStream(bytes);
         }
@@ -1730,7 +2062,12 @@ public class CsvDirectBlockParityTests extends ESTestCase {
 
         @Override
         public StoragePath path() {
-            return StoragePath.of("mem://csv-direct-block-parity-tests");
+            return StoragePath.of("mem://host/csv-direct-block-parity-tests");
+        }
+
+        @Override
+        public StorageIdentity storageIdentity() {
+            return AbstractTestStorageObject.NOOP;
         }
     }
 }

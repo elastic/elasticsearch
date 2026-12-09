@@ -60,7 +60,7 @@ public class ExternalParquetHivePartitionedIT extends AbstractExternalDataSource
         writeSingleColumnIdParquet(root.resolve("flag=False"), 2); // ids 0,1
         @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
         String glob = StoragePath.fileUri(root) + "/**/*.parquet";
-        String dataset = registerDataset("hive_parquet_bool", glob, Map.of("hive_partitioning", true));
+        String dataset = registerDataset("hive_parquet_bool", glob, Map.of("partition_detection", "hive"));
 
         var request = syncEsqlQueryRequest("FROM " + dataset + " | SORT flag, id");
         request.profile(true);
@@ -109,7 +109,7 @@ public class ExternalParquetHivePartitionedIT extends AbstractExternalDataSource
         writeSingleColumnIdParquet(root.resolve("p=b"), 2); // ids 0,1
         @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
         String glob = StoragePath.fileUri(root) + "/**/*.parquet";
-        String dataset = registerDataset("hive_parquet_count", glob, Map.of("hive_partitioning", true));
+        String dataset = registerDataset("hive_parquet_count", glob, Map.of("partition_detection", "hive"));
 
         // COUNT(p) must SAFE-MISS to a scan on the data node (ExternalDataSourceOperator present), NOT warm-fold to
         // 0. Without the serialized partition-column stamp the data-node fold sees an empty partition set (fileList
@@ -135,6 +135,34 @@ public class ExternalParquetHivePartitionedIT extends AbstractExternalDataSource
     }
 
     /**
+     * Runtime full-text search over a path-derived partition column returns only the matching partition's rows, and a
+     * COUNT(*) over the match counts those rows rather than every file's. {@link ExternalHivePartitionPruningIT} checks
+     * which files such a search scans.
+     */
+    public void testMatchOnPartitionColumn() throws Exception {
+        internalCluster().ensureAtLeastNumDataNodes(2);
+
+        Path root = createTempDir().resolve("hive_parquet_match");
+        writeSingleColumnIdParquet(root.resolve("p=a"), 3); // ids 0,1,2
+        writeSingleColumnIdParquet(root.resolve("p=b"), 2); // ids 0,1
+        @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
+        String glob = StoragePath.fileUri(root) + "/**/*.parquet";
+        String dataset = registerDataset("hive_parquet_match", glob, Map.of("partition_detection", "hive"));
+
+        try (var response = run(syncEsqlQueryRequest("FROM " + dataset + " | WHERE MATCH(p, \"b\") | KEEP p, id | SORT id"))) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of("b", 0), List.of("b", 1))));
+        }
+        try (
+            var response = run(syncEsqlQueryRequest("FROM " + dataset + " | WHERE MATCH_PHRASE(TO_TEXT(p), \"B\") | KEEP p, id | SORT id"))
+        ) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of("b", 0), List.of("b", 1))));
+        }
+        try (var response = run(syncEsqlQueryRequest("FROM " + dataset + " | WHERE p : \"a\" | STATS c = COUNT(*)"))) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of(3L))));
+        }
+    }
+
+    /**
      * Immune-path regression pin for the partitioned-text {@code COUNT(*)} fix.
      * A bare {@code COUNT(*)} over a Hive-partitioned <em>Parquet</em> dataset is served from footer/stripe
      * row-count stats via {@code ComputeService.canSkipSplitDiscovery} → {@code resolveCount} with no scan
@@ -149,7 +177,7 @@ public class ExternalParquetHivePartitionedIT extends AbstractExternalDataSource
         writeSingleColumnIdParquet(root.resolve("p=b"), 2); // ids 0,1
         @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
         String glob = StoragePath.fileUri(root) + "/**/*.parquet";
-        String dataset = registerDataset("hive_parquet_countstar", glob, Map.of("hive_partitioning", true));
+        String dataset = registerDataset("hive_parquet_countstar", glob, Map.of("partition_detection", "hive"));
 
         var request = syncEsqlQueryRequest("FROM " + dataset + " | STATS c = COUNT(*)");
         request.profile(true);
@@ -161,6 +189,36 @@ public class ExternalParquetHivePartitionedIT extends AbstractExternalDataSource
             List<List<Object>> rows = getValuesList(response);
             assertThat("COUNT(*) returns a single row", rows.size(), equalTo(1));
             assertThat("COUNT(*) counts all 5 rows across both partitions", ((Number) rows.getFirst().getFirst()).longValue(), equalTo(5L));
+        }
+    }
+
+    /**
+     * A parquet {@code FLOAT} {@code 0.1f} is read as a double greater than {@code 0.1d}. Declaring the folder
+     * {@code code=0.1} as {@code double} and binding it onto {@code reading} must not drop that file for
+     * {@code reading > 0.1}. The sibling {@code 0.0f} does not match.
+     */
+    public void testIdentityBindKeepsAFloatFileOnAFractionalDouble() throws Exception {
+        Path root = createTempDir().resolve("float_identity");
+        String schema = "message test { required int32 id; required float reading; }";
+        Files.createDirectories(root.resolve("code=0.1"));
+        Files.createDirectories(root.resolve("code=0.0"));
+        writeParquet(root.resolve("code=0.1").resolve("f.parquet"), schema, 1, 1024, (g, i) -> {
+            g.add("id", 1);
+            g.add("reading", 0.1f);
+        });
+        writeParquet(root.resolve("code=0.0").resolve("f.parquet"), schema, 1, 1024, (g, i) -> {
+            g.add("id", 2);
+            g.add("reading", 0.0f);
+        });
+        @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
+        String glob = StoragePath.fileUri(root) + "/**/*.parquet";
+        String dataset = registerDataset(
+            "float_identity",
+            glob,
+            Map.of("partition_detection", "hive", "partition_types", "code:double", "partition_spec", "code=reading")
+        );
+        try (var response = run(syncEsqlQueryRequest("FROM " + dataset + " | WHERE reading > 0.1 | KEEP id"))) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of(1))));
         }
     }
 

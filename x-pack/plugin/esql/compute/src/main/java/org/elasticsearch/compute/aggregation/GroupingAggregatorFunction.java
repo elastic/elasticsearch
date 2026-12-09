@@ -7,6 +7,8 @@
 
 package org.elasticsearch.compute.aggregation;
 
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.util.PartitionedHashTable;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.ConstantNullBlock;
 import org.elasticsearch.compute.data.IntArrayBlock;
@@ -104,6 +106,27 @@ public interface GroupingAggregatorFunction extends Releasable {
          *                 or multivalued
          */
         void add(int positionOffset, IntVector groupIds);
+
+        /**
+         * Send a page of group ids that the hash already split into {@link GroupRuns runs}, which it does when equal keys
+         * are adjacent often enough, for example when the grouping key is the field the index is sorted on. An
+         * implementation can combine a whole run and touch its group's state once, instead of once per position.
+         * <p>
+         *     The runs are a statement about the shape of the ids, never about their order: a group may appear in many
+         *     runs, and the result must equal what {@link #add(int, IntVector)} produces for the expanded ids. The default
+         *     does exactly that. The one difference allowed is {@code SUM(int)}, which adds the total of a run to its group
+         *     with one {@code addExact}, so a partial sum inside a run that would overflow the group's long, which needs a
+         *     state close to the limit, is not reported. Everything else must give the same result: a sum of longs, for
+         *     example, adds every value to the group in order so that it overflows at the same value as the row by row path.
+         * </p>
+         * @param positionOffset offset into the {@link Page} used to build this {@link AddInput} of the first run
+         * @param runs the runs. They are only valid until this method returns.
+         */
+        default void addRuns(int positionOffset, GroupRuns runs) {
+            try (IntVector groupIds = runs.toVector()) {
+                add(positionOffset, groupIds);
+            }
+        }
     }
 
     /**
@@ -226,6 +249,78 @@ public interface GroupingAggregatorFunction extends Releasable {
         return selected;
     }
 
+    /**
+     * Hints that the function is about to receive group IDs less than {@code size}. Implementations may resize upfront
+     * to avoid repeated growth, or ignore the hint entirely; callers must not rely on the capacity having changed.
+     */
+    default void maybeEnsureCapacity(int size) {
+
+    }
+
     /** The number of blocks used by intermediate state. */
     int intermediateBlockCount();
+
+    /**
+     * Prepares this aggregation for periodic emit and returns whether its current state can be emitted before
+     * {@code incomingPage} is processed.
+     */
+    default boolean prepareForPeriodicEmit(Page incomingPage) {
+        return true;
+    }
+
+    /**
+     * Whether this grouping aggregation function supports partitioning when running in the given mode
+     */
+    default boolean supportPartitioning(AggregatorMode mode) {
+        return false;
+    }
+
+    interface PartitionedState {
+        /**
+         * Whether every group of the given partition has value.
+         */
+        boolean hasAllValues(int partition);
+
+        /**
+         * Releases the given partition without waiting for the remaining ones.
+         * One partition index must be released by one thread at a time,
+         * but different partitions can be released by different threads.
+         */
+        void releasePartition(CircuitBreaker breaker, int partition);
+
+        /**
+         * Releases all remaining partitions of this partitioned state.
+         * This must happen after all {@link #releasePartition} calls have completed.
+         */
+        void releaseAll(CircuitBreaker breaker);
+    }
+
+    /** Splits grouping aggregation state alongside partitioned hash keys. */
+    interface PartitionSplitter extends PartitionedHashTable.PartitionSplitter {
+        /** Finishes splitting and returns the partitioned aggregation state. */
+        PartitionedState finish();
+    }
+
+    /**
+     * Creates a splitter for this grouping aggregation state.
+     * Callers must check {@link #supportPartitioning} first; otherwise this method throws {@link UnsupportedOperationException}.
+     */
+    default PartitionSplitter createPartitioningSplitter(CircuitBreaker breaker) {
+        throw new UnsupportedOperationException(getClass().getSimpleName() + " doesn't support partitioning");
+    }
+
+    /**
+     * Combines one partition into this grouping aggregation state.
+     * Callers must check {@link #supportPartitioning} first; otherwise this method throws {@link UnsupportedOperationException}.
+     *
+     * @param source     the partitioned state
+     * @param partition  the partition to combine
+     * @param appendOnly whether all destination IDs are new, consecutive, and in source order
+     * @param dstIds     the destination group ID for each source value, with at least {@code length} entries
+     * @param length     the number of source values to combine
+     */
+    default void combinePartition(PartitionedState source, int partition, boolean appendOnly, int[] dstIds, int length) {
+        throw new UnsupportedOperationException(getClass().getSimpleName() + " doesn't support partitioning");
+    }
+
 }

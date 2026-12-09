@@ -26,10 +26,10 @@ import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.BytesRef;
-import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.search.internal.ContextIndexSearcher;
+import org.elasticsearch.search.internal.ContextIndexSearcher.LeafCharger;
 
 import java.io.IOException;
 import java.util.Objects;
@@ -53,9 +53,7 @@ final class BinaryDocValuesLengthQuery extends Query {
     @Override
     public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) throws IOException {
         float matchCost = matchCost();
-        // Captured for the binary doc values decode checkpoint below. This query is reached via rewrite() so it gets its own weight and
-        // must establish the breaker itself.
-        final CircuitBreaker breaker = ContextIndexSearcher.circuitBreakerOrNull(searcher);
+        final LeafCharger charger = ContextIndexSearcher.getLeafCharger(searcher);
         return new ConstantScoreWeight(this, boost) {
 
             @Override
@@ -72,19 +70,17 @@ final class BinaryDocValuesLengthQuery extends Query {
 
                     @Override
                     public DocIdSetIterator iterator(long leadCost) throws IOException {
-                        // Checkpoint before opening: the probe is 0-byte heap sampling, so
-                        // checking before the allocation skips it entirely when under pressure.
-                        ContextIndexSearcher.checkBinaryDvDecodeBreaker(breaker);
                         final BinaryDocValues values = context.reader().getBinaryDocValues(fieldName);
                         if (values == null) {
                             return DocIdSetIterator.empty();
                         }
+                        BinaryDocValuesDecodeCharge.charge(charger, context, values);
 
                         Predicate<BytesRef> lengthPredicate = bytes -> bytes.length == length;
                         String countsFieldName = fieldName + COUNT_FIELD_SUFFIX;
                         return switch (binaryFormat) {
                             // Refused by the constructor, so a query holding this format does not exist.
-                            case COLUMNAR_PAYLOAD -> throw new AssertionError("columnar field [" + fieldName + "]");
+                            case COLUMNAR_PAYLOAD, PLAIN -> throw new AssertionError("columnar field [" + fieldName + "]");
                             case ARRAY_ORDER_INLINE_NULL, SEPARATE_COUNT -> {
                                 final NumericDocValues counts = context.reader().getNumericDocValues(countsFieldName);
                                 DocValuesSkipper countsSkipper = context.reader().getDocValuesSkipper(countsFieldName);

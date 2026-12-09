@@ -18,6 +18,7 @@ import org.elasticsearch.compute.operator.PlanTimeProfile;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.SliceSelection;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.index.analysis.AnalyzerScope;
 import org.elasticsearch.index.analysis.NamedAnalyzer;
@@ -31,17 +32,23 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.capabilities.TranslationAware;
 import org.elasticsearch.xpack.esql.core.InvalidArgumentException;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.querydsl.query.Query;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
+import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.core.util.Queries;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
+import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
+import org.elasticsearch.xpack.esql.dsltranslate.ViewRequestFilterRewriter;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamWrapperQueryBuilder;
 import org.elasticsearch.xpack.esql.optimizer.ExternalOptimizerContext;
@@ -49,12 +56,11 @@ import org.elasticsearch.xpack.esql.optimizer.LocalLogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalLogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalPlanOptimizer;
-import org.elasticsearch.xpack.esql.optimizer.rules.logical.local.ReplaceFieldWithConstantOrNull;
-import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.InsertFieldExtraction;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
-import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.ReplaceSourceAttributes;
+import org.elasticsearch.xpack.esql.plan.PlanJsonLog;
 import org.elasticsearch.xpack.esql.plan.QueryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
@@ -62,6 +68,7 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.PipelineBreaker;
 import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsSourceExec;
@@ -71,23 +78,26 @@ import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
+import org.elasticsearch.xpack.esql.plan.physical.IntoExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitByExec;
 import org.elasticsearch.xpack.esql.plan.physical.LookupJoinExec;
 import org.elasticsearch.xpack.esql.plan.physical.MergeExec;
 import org.elasticsearch.xpack.esql.plan.physical.MetricsInfoExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
-import org.elasticsearch.xpack.esql.plan.physical.RemoteFetchExec;
+import org.elasticsearch.xpack.esql.plan.physical.TimeSeriesAggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNByExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
 import org.elasticsearch.xpack.esql.plan.physical.TsInfoExec;
 import org.elasticsearch.xpack.esql.planner.mapper.LocalMapper;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
+import org.elasticsearch.xpack.esql.plugin.EsqlSearchExecutionContext;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.stats.SearchContextStats;
 import org.elasticsearch.xpack.esql.stats.SearchStats;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Consumer;
@@ -118,7 +128,7 @@ public class PlannerUtils {
     // TODO: Move analyzer verification into a shared helper that HIGHLIGHT, TOP_SNIPPETS, MATCH, and MATCH_PHRASE can use.
     // FullTextFunction may be the right place for it.
     @Nullable
-    public static Analyzer resolveAnalyzer(@Nullable String analyzerName, @Nullable AnalysisRegistry analysisRegistry) {
+    public static NamedAnalyzer resolveAnalyzer(@Nullable String analyzerName, @Nullable AnalysisRegistry analysisRegistry) {
         if (analyzerName == null) {
             return null;
         }
@@ -134,13 +144,76 @@ public class PlannerUtils {
         if (analyzer == null) {
             throw new InvalidArgumentException("[{}] is not a registered analyzer", analyzerName);
         }
-        if (analyzer instanceof NamedAnalyzer == false) {
-            // Node-level plugin analyzers (AnalysisPlugin#getAnalyzers) resolve to bare Lucene analyzers: the registry
-            // bakes the text-field position increment gap only into prebuilt analyzers. Wrap them the way index
-            // mappings do, so multi-value analysis keeps the gap the same analyzer would have on a mapped field.
-            analyzer = new NamedAnalyzer(analyzerName, AnalyzerScope.GLOBAL, analyzer, TextFieldMapper.Defaults.POSITION_INCREMENT_GAP);
+        if (analyzer instanceof NamedAnalyzer named) {
+            return named;
         }
-        return analyzer;
+        // Node-level plugin analyzers (AnalysisPlugin#getAnalyzers) resolve to bare Lucene analyzers: the registry
+        // bakes the text-field position increment gap only into prebuilt analyzers. Wrap them the way index
+        // mappings do, so multi-value analysis keeps the gap the same analyzer would have on a mapped field.
+        return new NamedAnalyzer(analyzerName, AnalyzerScope.GLOBAL, analyzer, TextFieldMapper.Defaults.POSITION_INCREMENT_GAP);
+    }
+
+    /**
+     * Recursively decomposes a physical plan containing nested {@link MergeExec} nodes into an immutable {@link SubPlan} tree. Each
+     * {@link MergeExec} becomes a {@link SubPlan.Merge} node: the merge is replaced by an {@link ExchangeSourceExec} in the coordinator
+     * segment plan, and each of its children is wrapped in an {@link ExchangeSinkExec} before recursion. A plan with no {@link MergeExec}
+     * becomes a {@link SubPlan.Leaf}.
+     * <p>
+     * A coordinator segment may contain only one topmost {@link MergeExec} — encountering a second one at the same level is a planning
+     * error, because one compute context supplies one exchange source to all {@link ExchangeSourceExec} nodes in the segment.
+     * <p>
+     * Example — a 3-level nested plan (outer MergeExec with both leaf and inner MergeExec children):
+     * <pre>
+     * Input physical plan:
+     *   LimitExec
+     *   └─ MergeExec                          ← outer merge
+     *      ├─ LeafA                            ← plain producer branch
+     *      ├─ MergeExec                        ← inner merge A
+     *      │  ├─ LeafB
+     *      │  └─ LeafC
+     *      └─ MergeExec                        ← inner merge B
+     *         ├─ LeafD
+     *         └─ LeafE
+     *
+     * Result SubPlan tree:
+     *   Merge(plan = LimitExec → ExchangeSourceExec)           ← outer merge replaced by ExchangeSourceExec
+     *   ├─ Leaf(plan = ExchangeSinkExec → LeafA)               ← plain leaf wrapped in ExchangeSinkExec
+     *   ├─ Merge(plan = ExchangeSinkExec → ExchangeSourceExec) ← inner merge A: produces to outer (ExchangeSinkExec)
+     *   │  ├─ Leaf(plan = ExchangeSinkExec → LeafB)            │  and consumes from its children (ExchangeSourceExec)
+     *   │  └─ Leaf(plan = ExchangeSinkExec → LeafC)
+     *   └─ Merge(plan = ExchangeSinkExec → ExchangeSourceExec) ← inner merge B: same structure
+     *      ├─ Leaf(plan = ExchangeSinkExec → LeafD)
+     *      └─ Leaf(plan = ExchangeSinkExec → LeafE)
+     * </pre>
+     * <p>
+     * There is an additional split of each leaf into a data-node plan and coordinator plan. That split is performed later by
+     * {@link #breakPlanBetweenCoordinatorAndDataNode(PhysicalPlan, Configuration)}.
+     */
+    public static SubPlan buildSubPlan(PhysicalPlan plan) {
+        var topmostMerge = new Holder<MergeExec>();
+        PhysicalPlan segmentPlan = plan.transformDownSkipBranch((p, skipBranch) -> {
+            if (p instanceof MergeExec merge) {
+                if (topmostMerge.get() != null) {
+                    // this plan shape is not possible with the current planner
+                    LOGGER.debug("expected a single topmost MergeExec in a coordinator segment, found multiple in [{}]", plan);
+                    throw new EsqlIllegalArgumentException("expected a single topmost MergeExec in a coordinator segment");
+                }
+                topmostMerge.set(merge);
+                skipBranch.set(true);
+                return new ExchangeSourceExec(merge.source(), merge.output(), false).withExchange(merge.exchange());
+            }
+            return p;
+        });
+        if (topmostMerge.get() == null) {
+            return new SubPlan.Leaf(segmentPlan);
+        }
+        MergeExec merge = topmostMerge.get();
+        List<SubPlan> children = new ArrayList<>(merge.children().size());
+        for (int i = 0; i < merge.children().size(); i++) {
+            PhysicalPlan child = merge.children().get(i);
+            children.add(buildSubPlan(mergeChildSink(merge, i, child)));
+        }
+        return new SubPlan.Merge(segmentPlan, List.copyOf(children), merge.kind());
     }
 
     /**
@@ -151,21 +224,45 @@ public class PlannerUtils {
      * to the main coordinator plan.
      * There is an additional split of each sub plan into a data node plan and coordinator plan.
      * This split is not done here, but as part of {@code PlannerUtils#breakPlanBetweenCoordinatorAndDataNode}.
+     * <p>
+     * {@link SubPlansAndMainPlan#kind()} is the kind of the {@link MergeExec} whose children became the
+     * subplans, so placement does not need a second walk to recover it. Nested merges still collapse to
+     * the outermost node: {@code transformUp} overwrites {@code subplans} as it walks out, and that
+     * same node supplies the kind.
      */
-    public static Tuple<List<PhysicalPlan>, PhysicalPlan> breakPlanIntoSubPlansAndMainPlan(PhysicalPlan plan) {
+    public static SubPlansAndMainPlan breakPlanIntoSubPlansAndMainPlan(PhysicalPlan plan) {
         var subplans = new Holder<List<PhysicalPlan>>();
+        var kind = new Holder<MergeExec.Kind>();
         PhysicalPlan mainPlan = plan.transformUp(MergeExec.class, me -> {
-            subplans.set(
-                me.children()
-                    .stream()
-                    .map(child -> (PhysicalPlan) new ExchangeSinkExec(child.source(), child.output(), false, child))
-                    .toList()
-            );
-            return new ExchangeSourceExec(me.source(), me.output(), false);
+            List<PhysicalPlan> sinks = new ArrayList<>(me.children().size());
+            for (int i = 0; i < me.children().size(); i++) {
+                sinks.add(mergeChildSink(me, i, me.children().get(i)));
+            }
+            subplans.set(List.copyOf(sinks));
+            kind.set(me.kind());
+            return new ExchangeSourceExec(me.source(), me.output(), false).withExchange(me.exchange());
         });
 
-        return new Tuple<>(subplans.get(), mainPlan);
+        return new SubPlansAndMainPlan(subplans.get(), mainPlan, kind.get());
     }
+
+    /**
+     * Wraps child {@code index} of {@code merge} in the sink that feeds the merge's source. Every sink of one merge shares the merge's
+     * exchange, and {@code index} tells them apart.
+     */
+    private static ExchangeSinkExec mergeChildSink(MergeExec merge, int index, PhysicalPlan child) {
+        ExchangeSinkExec sink = new ExchangeSinkExec(child.source(), child.output(), false, child);
+        if (merge.exchange() != null) {
+            sink.withExchange(merge.exchange().withChildIndex(index));
+        }
+        return sink;
+    }
+
+    /**
+     * Result of splitting a {@link MergeExec} into per-child subplans plus the coordinator plan that
+     * gathers them. {@code subplans} and {@code kind} are null when the plan has no merge.
+     */
+    public record SubPlansAndMainPlan(List<PhysicalPlan> subplans, PhysicalPlan mainPlan, MergeExec.Kind kind) {}
 
     public static Tuple<PhysicalPlan, PhysicalPlan> breakPlanBetweenCoordinatorAndDataNode(PhysicalPlan plan, Configuration config) {
         var dataNodePlan = new Holder<PhysicalPlan>();
@@ -183,24 +280,13 @@ public class PlannerUtils {
                     // Multiple exchange points are not supported by this split helper.
                     throw new EsqlIllegalArgumentException("expected a single ExchangeExec when splitting coordinator and data node plans");
                 }
-                dataNodePlan.set(new ExchangeSinkExec(e.source(), e.output(), e.inBetweenAggs(), e.child()));
+                dataNodePlan.set(new ExchangeSinkExec(e.source(), e.output(), e.inBetweenAggs(), e.child()).withExchange(e.exchange()));
                 skipBranch.set(true);
-                return new ExchangeSourceExec(e.source(), e.output(), e.inBetweenAggs());
+                return new ExchangeSourceExec(e.source(), e.output(), e.inBetweenAggs()).withExchange(e.exchange());
             }
             return p;
         });
         return new Tuple<>(coordinatorPlan, dataNodePlan.get());
-    }
-
-    /**
-     * Builds the minimally planned local physical shape used to establish a data-driver/reduction-driver schema contract.
-     * This deliberately skips general local optimization while retaining the passes that make field extraction explicit.
-     */
-    public static PhysicalPlan toPhysicalPlanForReductionSchema(LogicalPlan plan, LocalPhysicalOptimizerContext context) {
-        var logicalContext = new LocalLogicalOptimizerContext(context.configuration(), context.foldCtx(), context.searchStats());
-        // Replace NULL-typed fields from UNMAPPED_FIELDS="NULLIFY" before field extraction tries to load them from an index.
-        LogicalPlan optimized = new ReplaceFieldWithConstantOrNull().apply(plan, logicalContext);
-        return new InsertFieldExtraction().apply(new ReplaceSourceAttributes().apply(LocalMapper.INSTANCE.map(optimized)), context);
     }
 
     public sealed interface PlanReduction {}
@@ -240,27 +326,14 @@ public class PlannerUtils {
             case TopNExec topN -> new TopNReduction(EstimatesRowSize.estimateRowSize(estimatedRowSize, topN));
             case TopNByExec topNBy -> new TopNByReduction(EstimatesRowSize.estimateRowSize(estimatedRowSize, topNBy));
             case LimitByExec limitBy -> new LimitByReduction(EstimatesRowSize.estimateRowSize(estimatedRowSize, limitBy));
+            // Time-series queries are grouped by `_tsid, bucket` and the data is sorted by `_tsid`, so the sub-results are basically
+            // disjoint between shards/indices (though not between segments); hence, node-reduce doesn't merge/compact them much,
+            // and the little it does merge isn't worth its cost, so it's more efficient to disable it.
+            case TimeSeriesAggregateExec ignored -> SimplePlanReduction.NO_REDUCTION;
+            case MetricsInfoExec ignored -> SimplePlanReduction.NO_REDUCTION;
+            case TsInfoExec ignored -> SimplePlanReduction.NO_REDUCTION;
+            case IntoExec ignored -> SimplePlanReduction.NO_REDUCTION;
             case AggregateExec aggExec -> getPhysicalPlanReduction(estimatedRowSize, aggExec.withMode(AggregatorMode.INTERMEDIATE));
-            case MetricsInfoExec metricsInfoExec -> getPhysicalPlanReduction(
-                estimatedRowSize,
-                new MetricsInfoExec(
-                    metricsInfoExec.source(),
-                    metricsInfoExec.child(),
-                    metricsInfoExec.outputAttrs(),
-                    plan.output(),
-                    MetricsInfoExec.Mode.INTERMEDIATE
-                )
-            );
-            case TsInfoExec tsInfoExec -> getPhysicalPlanReduction(
-                estimatedRowSize,
-                new TsInfoExec(
-                    tsInfoExec.source(),
-                    tsInfoExec.child(),
-                    tsInfoExec.outputAttrs(),
-                    plan.output(),
-                    TsInfoExec.Mode.INTERMEDIATE
-                )
-            );
             case PhysicalPlan p -> getPhysicalPlanReduction(estimatedRowSize, p);
         };
     }
@@ -278,9 +351,24 @@ public class PlannerUtils {
     }
 
     /**
+     * The slices the data-node plan reads from its indices, or none when its relations do not agree on them: the shards of
+     * a plan are resolved together. Subqueries are not concerned: each one runs as a plan of its own, with its own slices.
+     */
+    public static SliceSelection sliceSelection(PhysicalPlan plan) {
+        Set<SliceSelection> slices = new HashSet<>();
+        forEachRelation(plan, relation -> slices.add(relation.slices()));
+        return slices.size() == 1 ? slices.iterator().next() : SliceSelection.UNSPECIFIED;
+    }
+
+    /**
      * Result of local plan optimization containing both physical and logical plans.
      */
-    public record LocalPlanResult(PhysicalPlan physicalPlan, String logicalPlanString, boolean approximationApplied) {}
+    public record LocalPlanResult(
+        PhysicalPlan physicalPlan,
+        String logicalPlanString,
+        @Nullable String logicalPlanJson,
+        boolean approximationApplied
+    ) {}
 
     public static LocalPlanResult localPlanWithLogical(
         PlannerSettings plannerSettings,
@@ -311,12 +399,14 @@ public class PlannerUtils {
         SearchStats searchStats,
         PlanTimeProfile planTimeProfile
     ) {
-        final var logicalOptimizer = new LocalLogicalPlanOptimizer(new LocalLogicalOptimizerContext(configuration, foldCtx, searchStats));
+        final var logicalOptimizer = new LocalLogicalPlanOptimizer(
+            new LocalLogicalOptimizerContext(configuration, foldCtx, searchStats, flags)
+        );
         var physicalOptimizer = new LocalPhysicalPlanOptimizer(
             new LocalPhysicalOptimizerContext(plannerSettings, flags, configuration, foldCtx, searchStats)
         );
 
-        return localPlanWithLogical(plan, logicalOptimizer, physicalOptimizer, planTimeProfile);
+        return localPlanWithLogical(plan, logicalOptimizer, physicalOptimizer, planTimeProfile, configuration.profile());
     }
 
     public static LocalPlanResult localPlanWithLogical(
@@ -325,11 +415,25 @@ public class PlannerUtils {
         LocalPhysicalPlanOptimizer physicalOptimizer,
         PlanTimeProfile planTimeProfile
     ) {
+        return localPlanWithLogical(plan, logicalOptimizer, physicalOptimizer, planTimeProfile, false);
+    }
+
+    public static LocalPlanResult localPlanWithLogical(
+        PhysicalPlan plan,
+        LocalLogicalPlanOptimizer logicalOptimizer,
+        LocalPhysicalPlanOptimizer physicalOptimizer,
+        PlanTimeProfile planTimeProfile,
+        boolean capturePlanJson
+    ) {
         var logicalPlanString = new Holder<String>(null);
+        var logicalPlanJson = new Holder<String>(null);
         PhysicalPlan resultPlan = localPlan(plan, logicalOptimizer, physicalOptimizer, planTimeProfile, optimizedFragment -> {
             logicalPlanString.set(optimizedFragment.toString());
+            if (capturePlanJson) {
+                logicalPlanJson.set(PlanJsonLog.toJsonOrNull(optimizedFragment));
+            }
         });
-        return new LocalPlanResult(resultPlan, logicalPlanString.get(), physicalOptimizer.approximationApplied());
+        return new LocalPlanResult(resultPlan, logicalPlanString.get(), logicalPlanJson.get(), physicalOptimizer.approximationApplied());
     }
 
     public static PhysicalPlan localPlan(
@@ -353,7 +457,9 @@ public class PlannerUtils {
         SearchStats searchStats,
         PlanTimeProfile planTimeProfile
     ) {
-        final var logicalOptimizer = new LocalLogicalPlanOptimizer(new LocalLogicalOptimizerContext(configuration, foldCtx, searchStats));
+        final var logicalOptimizer = new LocalLogicalPlanOptimizer(
+            new LocalLogicalOptimizerContext(configuration, foldCtx, searchStats, flags)
+        );
         var physicalOptimizer = new LocalPhysicalPlanOptimizer(
             new LocalPhysicalOptimizerContext(plannerSettings, flags, configuration, foldCtx, searchStats)
         );
@@ -386,8 +492,8 @@ public class PlannerUtils {
 
     /**
      * Runs local logical/physical optimization with external splits injected before the physical optimizer.
-     * Splits are attached to any empty {@link ExternalSourceExec} nodes so that rules like
-     * {@code PushStatsToExternalSource} can see per-split statistics.
+     * The node-assigned split list is stamped onto every {@link ExternalSourceExec} in the fragment so
+     * rules like {@code PushStatsToExternalSource} see this worker's splits, not a coordinator listing.
      */
     public static PhysicalPlan localPlan(
         PlannerSettings plannerSettings,
@@ -400,7 +506,9 @@ public class PlannerUtils {
         List<? extends ExternalSplit> externalSplits,
         PlanTimeProfile planTimeProfile
     ) {
-        final var logicalOptimizer = new LocalLogicalPlanOptimizer(new LocalLogicalOptimizerContext(configuration, foldCtx, searchStats));
+        final var logicalOptimizer = new LocalLogicalPlanOptimizer(
+            new LocalLogicalOptimizerContext(configuration, foldCtx, searchStats, flags)
+        );
         var physicalOptimizer = new LocalPhysicalPlanOptimizer(
             new LocalPhysicalOptimizerContext(
                 plannerSettings,
@@ -412,14 +520,33 @@ public class PlannerUtils {
             )
         );
 
-        return localPlan(plan, logicalOptimizer, physicalOptimizer, externalSplits, planTimeProfile);
+        return localPlan(plan, logicalOptimizer, physicalOptimizer, externalSplits, planTimeProfile, null);
     }
 
-    public static PhysicalPlan integrateEsFilterIntoFragment(PhysicalPlan plan, @Nullable QueryBuilder esFilter) {
+    /**
+     * Stamps the request {@code esFilter} onto every {@link FragmentExec} so it is pushed into the Lucene scan — except fragments
+     * under a view branch, whose filter {@code ViewRequestFilterRewriter} has already installed as a logical {@code Filter} above
+     * the view's output. When {@code minimumVersion} is too old for that rewrite to have run
+     * ({@link ViewRequestFilterRewriter#supportsRewrite}), view-branch fragments are stamped like any other so the filter is not
+     * lost; see the rewriter's class javadoc for why that fallback is only approximately right.
+     */
+    public static PhysicalPlan integrateEsFilterIntoFragment(
+        PhysicalPlan plan,
+        @Nullable QueryBuilder esFilter,
+        TransportVersion minimumVersion
+    ) {
         if (esFilter == null) {
             return plan;
         }
+        boolean viewBranchesFilteredAtOutput = ViewRequestFilterRewriter.supportsRewrite(minimumVersion);
         return plan.transformUp(FragmentExec.class, f -> {
+            // View-branch fragments must not receive the Lucene esFilter: the request filter has already been applied
+            // as a logical Filter above the view's output boundary (by ViewRequestFilterRewriter). Pushing the raw DSL
+            // filter into the Lucene scan would apply it before any aggregation or field computation the view performs,
+            // returning wrong results for fields that exist only as computed values (EVAL, STATS, RENAME, etc.).
+            if (f.isFromViewBranch() && viewBranchesFilteredAtOutput) {
+                return f;
+            }
             var fragmentFilter = f.esFilter();
             // TODO: have an ESFilter and push down to EsQueryExec / EsSource
             // This is an ugly hack to push the filter parameter to Lucene
@@ -468,21 +595,16 @@ public class PlannerUtils {
         @Nullable Consumer<LogicalPlan> onLogicalPlanOptimized
     ) {
         var isCoordPlan = new Holder<>(Boolean.TRUE);
-        // Possible future improvement: both are BinaryExec nodes excluded for the same reason, so one collect
-        // over a shared predicate could build a single set. Kept separate for now to preserve the history of each case.
         Set<PhysicalPlan> lookupJoinExecRightChildren = plan.collect(LookupJoinExec.class::isInstance)
             .stream()
             .map(x -> ((LookupJoinExec) x).right())
             .collect(Collectors.toSet());
-        Set<PhysicalPlan> remoteFetchExecRightChildren = plan.collect(RemoteFetchExec.class::isInstance)
-            .stream()
-            .map(x -> ((RemoteFetchExec) x).right())
-            .collect(Collectors.toSet());
 
         PhysicalPlan localPhysicalPlan = plan.transformUp(FragmentExec.class, f -> {
-            if (lookupJoinExecRightChildren.contains(f) || remoteFetchExecRightChildren.contains(f)) {
-                // These fragments are shipped as logical plans and planned on the target node, where the right stats and
-                // execution context are available.
+            if (lookupJoinExecRightChildren.contains(f)) {
+                // Do not optimize the right child of a lookup join exec
+                // The data node does not have the right stats to perform the optimization because the stats are on the lookup node
+                // Also we only ship logical plans across the network, so the plan needs to remain logical
                 return f;
             }
             isCoordPlan.set(Boolean.FALSE);
@@ -506,14 +628,25 @@ public class PlannerUtils {
                 );
             }
 
-            if (externalSplits.isEmpty() == false) {
-                @SuppressWarnings("unchecked")
-                List<ExternalSplit> typedSplits = (List<ExternalSplit>) externalSplits;
-                physicalFragment = physicalFragment.transformUp(
-                    ExternalSourceExec.class,
-                    exec -> exec.splits().isEmpty() ? exec.withSplits(typedSplits) : exec
-                );
-            }
+            ListingContinuation fragmentContinuation = listingContinuationFrom(f.fragment());
+            // Split inject stays gated on a non-empty assignment. Continuation inject is independent:
+            // an empty first page must not strip the resume {@code ExternalRelation.toPhysicalExec} copied,
+            // and if mapping dropped it this restamps the one continuation the fragment still holds.
+            physicalFragment = physicalFragment.transformUp(ExternalSourceExec.class, exec -> {
+                ExternalSourceExec next = exec;
+                if (externalSplits.isEmpty() == false) {
+                    @SuppressWarnings("unchecked")
+                    List<ExternalSplit> typedSplits = (List<ExternalSplit>) externalSplits;
+                    // Always the node-assigned list. Filling only empty execs would keep a coordinator
+                    // listing copied onto every worker, and INITIAL COUNT(*) would fold the full set
+                    // on each data node (#161409).
+                    next = next.withSplits(typedSplits);
+                }
+                if (next.listingContinuation() == null && fragmentContinuation != null) {
+                    next = next.withListingContinuation(fragmentContinuation);
+                }
+                return next;
+            });
 
             // Physical optimization
             long physicalStartNanos = profilingEnabled ? System.nanoTime() : 0;
@@ -527,6 +660,24 @@ public class PlannerUtils {
 
         PhysicalPlan resultPlan = isCoordPlan.get() ? plan : localPhysicalPlan;
         return resultPlan;
+    }
+
+    /**
+     * The listing resume a fragment still holds, if there is exactly one. Two continuations in one
+     * fragment cannot be stamped onto every exec; each {@link ExternalRelation#toPhysicalExec()}
+     * already copies its own.
+     */
+    @Nullable
+    private static ListingContinuation listingContinuationFrom(LogicalPlan fragment) {
+        ListingContinuation[] found = { null };
+        int[] count = { 0 };
+        fragment.forEachDown(ExternalRelation.class, relation -> {
+            if (relation.listingContinuation() != null) {
+                found[0] = relation.listingContinuation();
+                count[0]++;
+            }
+        });
+        return count[0] == 1 ? found[0] : null;
     }
 
     /**
@@ -630,7 +781,7 @@ public class PlannerUtils {
             case NULL -> ElementType.NULL;
             case BOOLEAN -> ElementType.BOOLEAN;
             case DOC_DATA_TYPE -> ElementType.DOC;
-            case TSID_DATA_TYPE -> ElementType.BYTES_REF;
+            case TSID_DATA_TYPE, TIME_SERIES_METADATA_DATA_TYPE -> ElementType.BYTES_REF;
             case GEO_POINT, CARTESIAN_POINT -> fieldExtractPreference == DOC_VALUES ? ElementType.LONG : ElementType.BYTES_REF;
             case GEO_SHAPE, CARTESIAN_SHAPE -> switch (fieldExtractPreference) {
                 case EXTRACT_SPATIAL_BOUNDS -> ElementType.INT;
@@ -659,13 +810,14 @@ public class PlannerUtils {
         .build();
 
     public static boolean usesScoring(QueryPlan<?> plan) {
-        return plan.output().stream().anyMatch(attr -> attr instanceof MetadataAttribute ma && ma.name().equals(MetadataAttribute.SCORE));
+        return plan.output().stream().anyMatch(MetadataAttribute::isScoreAttribute);
     }
 
     /**
      * Checks that the input rows of the plan have been reduced by LIMIT.
-     * In the case where non-unary plans are used, such as {@code Fork} or {@code UnionAll},
-     * we check that the rows from each branch are reduced by LIMIT.
+     * In the case where non-unary plans are used, such as {@link org.elasticsearch.xpack.esql.plan.logical.MergePlan},
+     * we check that the rows from each branch are reduced by LIMIT. The subquery of an {@link IndependentSubqueryJoin} is not
+     * such a branch: the rows come from its left side, and a LIMIT in the subquery only limits the subquery.
      */
     public static boolean hasLimitedInput(LogicalPlan plan) {
         while (true) {
@@ -675,6 +827,7 @@ public class PlannerUtils {
                 }
                 case UnaryPlan unaryPlan -> plan = unaryPlan.child();
                 case LookupJoin lookupJoin -> plan = lookupJoin.left();
+                case IndependentSubqueryJoin subqueryJoin -> plan = subqueryJoin.left();
                 case Row ignored -> {
                     return true;
                 }
@@ -688,4 +841,39 @@ public class PlannerUtils {
         }
     }
 
+    /**
+     * The fields {@code plan} reads that some shards may not map. Each shard resolves them to what it holds (see
+     * {@link EsqlSearchExecutionContext}).
+     */
+    public static Set<String> unmappedFieldNames(PhysicalPlan plan) {
+        Set<String> names = new HashSet<>();
+        Consumer<QueryPlan<?>> collect = p -> {
+            p.forEachExpressionDown(FieldAttribute.class, fa -> collectUnmappedFieldName(fa, names));
+            for (Attribute attribute : p.output()) {
+                if (attribute instanceof FieldAttribute fa) {
+                    collectUnmappedFieldName(fa, names);
+                }
+            }
+        };
+        plan.forEachDown(p -> {
+            collect.accept(p);
+            if (p instanceof FragmentExec fragment) {
+                fragment.fragment().forEachDown(collect::accept);
+            }
+        });
+        return names;
+    }
+
+    /**
+     * Adds to {@code names} the fields {@code fa} reads that some shards may not map: the field itself, or those its union type reads
+     * where an index does not map it.
+     */
+    public static void collectUnmappedFieldName(FieldAttribute fa, Set<String> names) {
+        if (fa.field() instanceof PotentiallyUnmappedKeywordEsField) {
+            names.add(fa.fieldName().string());
+        } else if (fa.field() instanceof UnionTypeEsField unionTypes && unionTypes.getUnmappedConversionExpression() != null) {
+            // The conversion reads the field where an index does not map it
+            unionTypes.getUnmappedConversionExpression().forEachDown(FieldAttribute.class, inner -> names.add(inner.fieldName().string()));
+        }
+    }
 }

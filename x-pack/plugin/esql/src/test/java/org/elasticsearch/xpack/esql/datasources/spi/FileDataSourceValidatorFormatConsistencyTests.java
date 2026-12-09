@@ -25,7 +25,7 @@ import static org.mockito.Mockito.when;
 
 /**
  * Pins {@link FileDataSourceValidator#formatFromExtension} to the registry route for the resource
- * names in elastic/esql-planning#1869. The validator must not walk suffixes itself.
+ * names. The validator must not walk suffixes itself.
  */
 public class FileDataSourceValidatorFormatConsistencyTests extends ESTestCase {
 
@@ -84,10 +84,27 @@ public class FileDataSourceValidatorFormatConsistencyTests extends ESTestCase {
         assertThat(explicit.getMessage(), containsString("does not support whole-file compression"));
     }
 
-    public void testUnreadableNameWithoutFormatKeysIsAccepted() {
+    public void testUnreadableNameWithoutFormatKeysIsRejected() {
         FileDataSourceValidator validator = consistencyValidator();
-        assertNotNull(validator.validateDataset(Map.of(), "s3://bucket/data.tar.gz", Map.of()));
-        assertNotNull(validator.validateDataset(Map.of(), "s3://bucket/no_extension", Map.of()));
+        for (String resource : List.of("s3://bucket/data.tar.gz", "s3://bucket/no_extension", "s3://bucket/hits/*")) {
+            ValidationException e = expectThrows(ValidationException.class, () -> validator.validateDataset(Map.of(), resource, Map.of()));
+            assertThat(e.getMessage(), containsString(FormatNameResolver.ambiguousDatasetFormatMessage()));
+        }
+    }
+
+    public void testPatternImpliesOneFormatIsAccepted() {
+        FileDataSourceValidator validator = consistencyValidator();
+        assertNotNull(validator.validateDataset(Map.of(), "s3://bucket/*.parquet", Map.of()));
+        assertNotNull(validator.validateDataset(Map.of(), "s3://bucket/a.csv,s3://bucket/b.csv.gz", Map.of()));
+        assertNotNull(validator.validateDataset(Map.of(), "s3://bucket/hits/*", Map.of("format", "csv")));
+    }
+
+    public void testMixedOrAmbiguousPatternWithoutFormatIsRejected() {
+        FileDataSourceValidator validator = consistencyValidator();
+        for (String resource : List.of("s3://bucket/a.parquet,s3://bucket/b.csv", "s3://bucket/*.{parquet,csv}")) {
+            ValidationException e = expectThrows(ValidationException.class, () -> validator.validateDataset(Map.of(), resource, Map.of()));
+            assertThat(e.getMessage(), containsString("set the dataset's [format] setting"));
+        }
     }
 
     /**
@@ -100,6 +117,39 @@ public class FileDataSourceValidatorFormatConsistencyTests extends ESTestCase {
         } catch (FormatReaderRegistry.UnreadableObjectException e) {
             return null;
         }
+    }
+
+    /** A folder names no object, so nothing implies its format: the error names the setting to add. */
+    public void testFolderResourceRequiresFormat() {
+        FileDataSourceValidator validator = consistencyValidator();
+
+        ValidationException e = expectThrows(
+            ValidationException.class,
+            () -> validator.validateDataset(Map.of(), "s3://bucket/data/", Map.of())
+        );
+        assertThat(e.getMessage(), containsString("[format] is required when [resource] names a folder"));
+        // A comma list made only of folders is the same case; one with an object in it infers from that object.
+        expectThrows(ValidationException.class, () -> validator.validateDataset(Map.of(), "s3://a/one/,s3://a/two/", Map.of()));
+    }
+
+    /** One format filter per listing: a folder next to an object or glob is refused rather than half-filtered. */
+    public void testListMixingAFolderWithOtherResourcesIsRejected() {
+        FileDataSourceValidator validator = consistencyValidator();
+
+        for (String resource : List.of("s3://a/one/,s3://a/two/x.csv", "s3://a/one/,s3://a/two/*.csv")) {
+            ValidationException e = expectThrows(
+                ValidationException.class,
+                () -> validator.validateDataset(Map.of(), resource, Map.of("format", "csv"))
+            );
+            assertThat(e.getMessage(), containsString("cannot mix a folder"));
+        }
+    }
+
+    public void testFolderResourceWithFormatIsAccepted() {
+        FileDataSourceValidator validator = consistencyValidator();
+
+        assertNotNull(validator.validateDataset(Map.of(), "s3://bucket/data/", Map.of("format", "csv")));
+        assertNotNull(validator.validateDataset(Map.of(), "s3://a/one/,s3://a/two/", Map.of("format", "parquet")));
     }
 
     private static FileDataSourceValidator consistencyValidator() {

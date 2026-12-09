@@ -9,10 +9,18 @@
 
 package org.elasticsearch.index.mapper.blockloader;
 
+import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.geo.GeoBoundingBox;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.geometry.Geometry;
 import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.lucene.spatial.GeometryDocValueFormat;
 
+import java.io.IOException;
 import java.util.Arrays;
+import java.util.Objects;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * Configuration needed to transform loaded values into blocks.
@@ -60,6 +68,140 @@ public interface BlockLoaderFunctionConfig {
         }
     }
 
+    /**
+     * Encodes a decoded {@code geo_point}, given as {@code (x, y)} i.e. longitude then latitude, into a geo-grid cell id.
+     * A result of {@code -1} means the point has no cell, which for a bounded grid means it lies outside the bounds;
+     * the loader then emits {@code null}, or drops the value for a multi-valued point. Any other result is a valid
+     * cell id, which may be negative: geohash at precision ≥ 8 sets bit 63. {@code -1} itself can never be a valid
+     * cell id of any grid: a geohash long encoding of {@code -1} would need precision nibble 15 while the maximum is
+     * 12, and valid geotile and geohex (H3) cell ids are always non-negative. Encoders for unbounded grids never
+     * return {@code -1}, so the same check applies to all grids.
+     * <p>
+     * Implementations are supplied by the caller (ES|QL) because the grid libraries, in particular H3 for
+     * {@code geohex}, are not all available to the server module. An encoder may keep per-instance scratch state, so the
+     * loader obtains a fresh one from {@link GeoGrid#encoders()} for every reader it creates.
+     */
+    @FunctionalInterface
+    interface GeoGridEncoder {
+        long encode(double longitude, double latitude);
+    }
+
+    /**
+     * Computes the geo-grid cells intersecting a {@code geo_shape}, given the binary doc value of the field, which
+     * holds the indexed triangle tree of all shapes in the document. The result may be truncated to a maximum number
+     * of cells, in which case the warning given when the tiler was {@link GeoGridShapeTilerFactory created} is used.
+     * Like {@link GeoGridEncoder} the implementation is supplied by the caller (ES|QL), which keeps the algorithm and
+     * the cell order identical to evaluating the function on a loaded shape.
+     */
+    @FunctionalInterface
+    interface GeoGridShapeTiler {
+        long[] cells(BytesRef encodedShape) throws IOException;
+    }
+
+    /**
+     * Creates a {@link GeoGridShapeTiler} for one reader. The warnings, when not null, receive a warning if the cells
+     * of a shape are truncated. The tiler reads doc values written in {@code format}, the format of the field being
+     * loaded. Tilers may keep scratch state, so one is created per reader.
+     */
+    @FunctionalInterface
+    interface GeoGridShapeTilerFactory {
+        GeoGridShapeTiler create(@Nullable Warnings warnings, GeometryDocValueFormat format);
+    }
+
+    /**
+     * Configuration for loading {@code geo_point} or {@code geo_shape} doc values directly as geo-grid cell ids
+     * ({@code ST_GEOHASH}, {@code ST_GEOTILE} or {@code ST_GEOHEX}), optionally restricted to the cells intersecting
+     * {@code bounds}. Points use {@link #encoders()} and shapes {@link #shapeTilers()}. Equality deliberately ignores
+     * both: they are fully determined by the function, precision and bounds.
+     */
+    record GeoGrid(
+        Function function,
+        int precision,
+        @Nullable GeoBoundingBox bounds,
+        Supplier<GeoGridEncoder> encoders,
+        GeoGridShapeTilerFactory shapeTilers
+    ) implements BlockLoaderFunctionConfig {
+        public GeoGrid {
+            if (function != Function.ST_GEOHASH && function != Function.ST_GEOTILE && function != Function.ST_GEOHEX) {
+                throw new IllegalArgumentException("not a geo-grid function [" + function + "]");
+            }
+        }
+
+        @Override
+        public int hashCode() {
+            // Enum hashCode is identity based; use the name so the hash is stable across JVMs (it ends up in attribute names).
+            return Objects.hash(function.name(), precision, bounds);
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return o instanceof GeoGrid other
+                && function == other.function
+                && precision == other.precision
+                && Objects.equals(bounds, other.bounds);
+        }
+    }
+
+    /**
+     * Transforms a geometry reconstructed from {@code geo_shape} or {@code shape} doc values into the WKB of the
+     * result, or {@code null} if the result is null. Like {@link GeoGridEncoder} the implementation is supplied by the
+     * caller (ES|QL), which owns the geometry libraries, such as JTS, that the server module does not depend on.
+     */
+    @FunctionalInterface
+    interface GeometryTransformer {
+        @Nullable
+        BytesRef transform(Geometry geometry);
+    }
+
+    /**
+     * Creates a {@link GeometryTransformer} for one reader. The warnings, when not null, receive a warning if the
+     * transformation of a geometry fails, in which case the result is null. Transformers may keep scratch state,
+     * so one is created per reader.
+     */
+    @FunctionalInterface
+    interface GeometryTransformerFactory {
+        GeometryTransformer create(@Nullable Warnings warnings);
+    }
+
+    /**
+     * Configuration for loading {@code geo_shape} or {@code shape} doc values as a geometry transformed by a function
+     * such as {@code ST_SIMPLIFY} or {@code ST_BUFFER}, so the geometry is never read from {@code _source} nor
+     * materialised as WKB before being transformed. Only supported by fields whose doc values can reconstruct the
+     * indexed geometry. The {@code options} are a canonical description of any further arguments of the function, such
+     * as the buffer style, or empty if it has none. Equality deliberately ignores the transformers: they are fully
+     * determined by the function, parameter and options.
+     */
+    record GeometryTransform(Function function, double parameter, String options, GeometryTransformerFactory transformers)
+        implements
+            BlockLoaderFunctionConfig {
+        public GeometryTransform {
+            if (function != Function.ST_SIMPLIFY && function != Function.ST_SIMPLIFYPRESERVETOPOLOGY && function != Function.ST_BUFFER) {
+                throw new IllegalArgumentException("not a geometry transform function [" + function + "]");
+            }
+            if (options == null) {
+                throw new IllegalArgumentException("options must not be null, use an empty string for none");
+            }
+        }
+
+        public GeometryTransform(Function function, double parameter, GeometryTransformerFactory transformers) {
+            this(function, parameter, "", transformers);
+        }
+
+        @Override
+        public int hashCode() {
+            // Enum hashCode is identity based; use the name so the hash is stable across JVMs (it ends up in attribute names).
+            return Objects.hash(function.name(), parameter, options);
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return o instanceof GeometryTransform other
+                && function == other.function
+                && Double.compare(parameter, other.parameter) == 0
+                && options.equals(other.options);
+        }
+    }
+
     enum Function {
         AMD_COUNT,
         AMD_DEFAULT,
@@ -71,6 +213,12 @@ public interface BlockLoaderFunctionConfig {
         MV_MIN,
         LENGTH,
         ROUND_TO,
+        ST_BUFFER,
+        ST_GEOHASH,
+        ST_GEOTILE,
+        ST_GEOHEX,
+        ST_SIMPLIFY,
+        ST_SIMPLIFYPRESERVETOPOLOGY,
         V_COSINE,
         V_DOT_PRODUCT,
         V_HAMMING,

@@ -2,6 +2,9 @@
 navigation_title: "MinHash"
 mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/analysis-minhash-tokenfilter.html
+applies_to:
+  stack: ga
+  serverless: ga
 ---
 
 # MinHash token filter [analysis-minhash-tokenfilter]
@@ -33,6 +36,22 @@ This filter uses Lucene’s [MinHashFilter](https://lucene.apache.org/core/10_0_
 
 `with_rotation`
 :   (Optional, Boolean) If `true`, the filter fills empty buckets with the value of the first non-empty bucket to its circular right if the `hash_set_size` is `1`. If the `bucket_count` argument is greater than `1`, this parameter defaults to `true`. Otherwise, this parameter defaults to `false`.
+
+
+## Parameter limits [analysis-minhash-tokenfilter-limits]
+
+```{applies_to}
+stack: ga 9.7
+serverless: ga
+```
+
+The filter reads all of its input before it outputs any tokens, and can keep up to `hash_count` × `bucket_count` × `hash_set_size` hashes in memory while doing so. To bound this memory, the parameters are limited:
+
+* For a filter defined in index settings: `hash_count` × `bucket_count` must not exceed `10000`, and `hash_count` × `bucket_count` × `hash_set_size` must not exceed `100000`.
+Indices created before these limits were introduced keep working, but report a deprecation warning if their filter exceeds them.
+Index and component templates that define such a filter also report a deprecation warning, because creating an index from them fails.
+Lower the parameters before you reindex using such an index or create one from such a template.
+* For a filter defined inline in an [analyze API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-analyze) request: each parameter must not exceed `10000`, and `hash_count` × `bucket_count` × `hash_set_size` must not exceed [`index.analyze.max_token_count`](/reference/elasticsearch/index-settings/index-modules.md#dynamic-index-settings).
 
 
 ## Tips for configuring the `min_hash` filter [analysis-minhash-tokenfilter-configuration-tips]

@@ -31,6 +31,7 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.datasources.ConfigChangeTelemetry;
 import org.elasticsearch.xpack.esql.datasources.DeclaredSchemaValidator;
 import org.elasticsearch.xpack.esql.datasources.MaxDatasetsCountException;
+import org.elasticsearch.xpack.esql.datasources.PartitionSpec;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceSetting;
@@ -40,11 +41,9 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 
 /** Orchestrates create / replace / delete of datasets in cluster state. */
@@ -93,81 +92,86 @@ public class DatasetService {
 
     /**
      * Validate the put-dataset request against the supplied project metadata and build the domain
-     * {@link Dataset}. Callable from the coordinator (pre-check, possibly against stale state) and
-     * from inside the CAS task (authoritative, against master's current state). Throws cleanly on
-     * missing parent, unknown validator, or validation failure.
+     * {@link Dataset}. Called inside the CAS task against authoritative master state. Throws cleanly
+     * on missing parent, unknown validator, or validation failure.
      */
     Dataset validatePutDataset(ProjectMetadata projectMetadata, PutDatasetAction.Request request) {
         final DataSource parent = DataSourceMetadata.get(projectMetadata).get(request.dataSource());
         if (parent == null) {
             throw new ResourceNotFoundException("data source [{}] not found", request.dataSource());
         }
-        final IndexAbstraction existing = projectMetadata.getIndicesLookup().get(request.name());
-        if (existing != null && existing.getType() != IndexAbstraction.Type.DATASET) {
+        final IndexAbstraction conflicting = projectMetadata.getIndicesLookup().get(request.name());
+        if (conflicting != null && conflicting.getType() != IndexAbstraction.Type.DATASET) {
             throw new ResourceAlreadyExistsException(
                 "dataset [{}] cannot be created, an existing {} with that name is present",
                 request.name(),
-                existing.getType().getDisplayName()
+                conflicting.getType().getDisplayName()
             );
+        }
+        final Dataset existing = getMetadata(projectMetadata).get(request.name());
+        // A closed data source accepts no new dataset, and no existing one moving onto it; replacing a dataset that is
+        // already on it, without changing its data source, stays allowed.
+        final boolean joinsParent = existing == null || existing.dataSource().getName().equals(request.dataSource()) == false;
+        if (parent.enabled() == false && joinsParent) {
+            throw new IllegalArgumentException("cannot create dataset against closed data source [" + request.dataSource() + "]");
         }
         final DataSourceValidator validator = validatorsByType.get(parent.type());
         if (validator == null) {
             throw new IllegalStateException("no validator registered for data source type [" + parent.type() + "]");
+        }
+        // Pre-validator shadow check: if a raw setting key matches a parent secret, report the
+        // specific shadow-rejection message rather than the generic "unknown setting [key]" the
+        // format validator would produce when it sees an unrecognised key.
+        if (request.rawSettings() != null) {
+            for (String key : request.rawSettings().keySet()) {
+                DataSourceSetting parentSetting = parent.settings().get(key);
+                if (parentSetting != null && parentSetting.secret()) {
+                    throwShadowError(key);
+                }
+            }
         }
         final Map<String, Object> validatedSettings = validator.validateDataset(
             parent.settings().asMap(),
             request.resource(),
             request.rawSettings()
         );
-        // Reject dataset settings that shadow a parent secret-keyed setting. Check both pre- and
-        // post-validator keys: a validator that strips the key before returning would otherwise mask
-        // the shadow attempt at the wire boundary.
-        Set<String> shadowCandidates = new HashSet<>(validatedSettings.keySet());
-        if (request.rawSettings() != null) {
-            shadowCandidates.addAll(request.rawSettings().keySet());
-        }
-        for (String key : shadowCandidates) {
+        // Post-validator shadow check: a validator that strips a key before returning would otherwise
+        // mask the shadow attempt at the wire boundary.
+        for (String key : validatedSettings.keySet()) {
             DataSourceSetting parentSetting = parent.settings().get(key);
             if (parentSetting != null && parentSetting.secret()) {
-                ValidationException ex = new ValidationException();
-                ex.addValidationError("dataset setting [" + key + "] shadows a secret data-source setting; remove from dataset settings");
-                throw ex;
+                throwShadowError(key);
             }
         }
-        // Shape-only validation of the declared mapping (no file I/O): declarable types, rename name collisions,
-        // and the _id.path reference. A `path` column rename is honored by all formats (translation is centralized at
-        // the reader boundary).
+        // Shape-only validation of the declared mapping (no file I/O): declarable types and rename name collisions.
+        // A `path` column rename is honored by all formats (translation is centralized at the reader boundary).
         DeclaredSchemaValidator.validate(request.mapping());
+        Map<String, Object> settings = PartitionSpec.alignWithMapping(validatedSettings, request.mapping());
+        // PUT create defaults to open; PUT replace preserves the existing state (the close and open APIs change it).
+        final boolean enabled = existing == null || existing.enabled();
         return new Dataset(
             request.name(),
             new DataSourceReference(request.dataSource()),
             request.resource(),
             request.description(),
-            validatedSettings,
-            request.mapping()
+            settings,
+            request.mapping(),
+            enabled
         );
     }
 
+    private static void throwShadowError(String key) {
+        ValidationException ex = new ValidationException();
+        ex.addValidationError("dataset setting [" + key + "] shadows a secret data-source setting; remove from dataset settings");
+        throw ex;
+    }
+
     /**
-     * Create or replace a dataset. Validation is expected to have run on the coordinator (via
-     * {@link #validatePutDataset}); the task re-validates under CAS to guard against the parent
-     * being delete-recreated between coord-validate and task-execute.
+     * Create or replace a dataset. Validation and the identical-dataset check run inside the CAS
+     * task against authoritative master state.
      */
     public void putDataset(ProjectId projectId, PutDatasetAction.Request request, ActionListener<AcknowledgedResponse> listener) {
         final ProjectMetadata projectMetadata = clusterService.state().metadata().getProject(projectId);
-        final Dataset dataset;
-        try {
-            dataset = validatePutDataset(projectMetadata, request);
-        } catch (Exception e) {
-            recordRejected(parentType(projectMetadata, request.dataSource()), e);
-            listener.onFailure(e);
-            return;
-        }
-        // No-op if identical to the registered dataset — skip the cluster-state update (mirrors ViewService.putView).
-        if (dataset.equals(getMetadata(projectMetadata).get(dataset.name()))) {
-            listener.onResponse(AcknowledgedResponse.TRUE);
-            return;
-        }
         logger.debug("submitting put dataset [{}] with parent [{}]", request.name(), request.dataSource());
         final AtomicReference<String> pendingOp = new AtomicReference<>();
         final String type = parentType(projectMetadata, request.dataSource());
@@ -180,14 +184,9 @@ public class DatasetService {
         taskQueue.submitTask("update-esql-dataset-metadata-[" + request.name() + "]", task, task.timeout());
     }
 
-    /** Records a pre-submit or transport pre-check refusal. Used by PUT transport {@code doExecute}. */
+    /** Records a PUT refusal (unknown parent, validation failure, and similar). */
     public void recordRejected(String type, Exception e) {
         ConfigChangeTelemetry.recordRejected(metrics, ConfigChangeTelemetry.KIND_DATASET, type, e);
-    }
-
-    /** Like {@link #recordRejected(String, Exception)}, resolving type from the parent data source. */
-    public void recordRejected(ProjectMetadata project, String dataSourceName, Exception e) {
-        recordRejected(parentType(project, dataSourceName), e);
     }
 
     private static String parentType(ProjectMetadata project, String dataSourceName) {
@@ -211,7 +210,7 @@ public class DatasetService {
         final DatasetMetadata metadata = getMetadata(project);
         final Dataset current = metadata.get(dataset.name());
         if (dataset.equals(current)) {
-            // Became a no-op between the coordinator check and the task — nothing to write.
+            // No-op if identical to the registered dataset (mirrors ViewService.putView).
             return currentState;
         }
         if (current == null && metadata.datasets().size() >= maxDatasetsCount) {
@@ -302,6 +301,96 @@ public class DatasetService {
                     metrics.recordConfigChange(
                         ConfigChangeTelemetry.KIND_DATASET,
                         ConfigChangeTelemetry.OP_DELETED,
+                        ConfigChangeTelemetry.typeToken(type),
+                        null
+                    );
+                }
+            }
+            delegate.onResponse(r);
+        }, e -> {
+            recordRejected(null, e);
+            delegate.onFailure(e);
+        });
+    }
+
+    /**
+     * Close ({@code enabled = false}) or open datasets by name. Idempotent if already in the target state; only names
+     * whose state actually changed are counted in the config-change telemetry, tagged with their parent data source's
+     * type. Fails with 404 if a name does not exist.
+     */
+    public void setDatasetsEnabled(
+        ProjectId projectId,
+        TimeValue masterNodeTimeout,
+        TimeValue ackTimeout,
+        Collection<String> names,
+        boolean enabled,
+        ActionListener<AcknowledgedResponse> listener
+    ) {
+        // A node that predates the state reads every resource as open, so a query it coordinates would ignore the
+        // close while this call reported success. Refuse until every node knows the state.
+        if (clusterService.state().getMinTransportVersion().supports(Dataset.ESQL_DATASET_STATE) == false) {
+            IllegalArgumentException e = new IllegalArgumentException(
+                "cannot close or open datasets until all nodes in the cluster are upgraded to a version that supports it"
+            );
+            recordRejected(null, e);
+            listener.onFailure(e);
+            return;
+        }
+        final ProjectMetadata projectMetadata = clusterService.state().metadata().getProject(projectId);
+        final DatasetMetadata metadata = getMetadata(projectMetadata);
+        final Optional<String> notFound = names.stream().filter(n -> metadata.get(n) == null).findAny();
+        if (notFound.isPresent()) {
+            ResourceNotFoundException e = new ResourceNotFoundException("dataset [{}] not found", notFound.get());
+            recordRejected(null, e);
+            listener.onFailure(e);
+            return;
+        }
+        logger.debug("submitting set enabled={} for datasets {}", enabled, names);
+        final AtomicReference<List<String>> flippedTypes = new AtomicReference<>();
+        final AckedClusterStateUpdateTask task = new AckedClusterStateUpdateTask(
+            masterNodeTimeout,
+            ackTimeout,
+            enabledRecordingListener(listener, enabled, flippedTypes)
+        ) {
+            @Override
+            public ClusterState execute(ClusterState currentState) {
+                final ProjectMetadata project = currentState.metadata().getProject(projectId);
+                final DatasetMetadata current = getMetadata(project);
+                final Map<String, Dataset> updated = new HashMap<>(current.datasets());
+                final List<String> flipped = new ArrayList<>();
+                for (String name : names) {
+                    final Dataset existing = updated.get(name);
+                    if (existing == null) {
+                        throw new ResourceNotFoundException("dataset [{}] not found", name);
+                    }
+                    final Dataset next = existing.withEnabled(enabled);
+                    if (next != existing) {
+                        updated.put(name, next);
+                        flipped.add(parentType(project, existing.dataSource().getName()));
+                    }
+                }
+                if (flipped.isEmpty()) {
+                    return currentState;
+                }
+                flippedTypes.set(flipped);
+                return ClusterState.builder(currentState).putProjectMetadata(ProjectMetadata.builder(project).datasets(updated)).build();
+            }
+        };
+        taskQueue.submitTask("set-state-esql-dataset-metadata-" + names, task, task.timeout());
+    }
+
+    private ActionListener<AcknowledgedResponse> enabledRecordingListener(
+        ActionListener<AcknowledgedResponse> delegate,
+        boolean enabled,
+        AtomicReference<List<String>> flippedTypes
+    ) {
+        return ActionListener.wrap(r -> {
+            List<String> types = flippedTypes.get();
+            if (types != null) {
+                for (String type : types) {
+                    metrics.recordConfigChange(
+                        ConfigChangeTelemetry.KIND_DATASET,
+                        enabled ? ConfigChangeTelemetry.OP_OPENED : ConfigChangeTelemetry.OP_CLOSED,
                         ConfigChangeTelemetry.typeToken(type),
                         null
                     );

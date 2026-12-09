@@ -49,7 +49,7 @@ import java.util.function.Consumer;
  * @param splitStartByte   file-global byte offset at which this split begins (i.e. {@code FileSplit.offset()}).
  *                         Text readers add the bytes they consume to this anchor to emit a file-global,
  *                         split-invariant start byte per record for the {@code _rowPosition} channel
- *                         (the substrate of {@code _file.record_ref} / {@code _id}). {@code 0} for the
+ *                         (the substrate of {@code _file.record_ref}). {@code 0} for the
  *                         whole-file (non-split) case and for columnar formats, which derive a file-global
  *                         row index from their own footer/stripe metadata rather than from a byte anchor.
  *                         <p>Note: this carries the SAME VALUE as {@code statsBaseOffset} at every current call
@@ -82,6 +82,16 @@ import java.util.function.Consumer;
  *                         {@link StripeColumnScope#PROJECTED} (back-compat for call sites that predate the
  *                         setting); the compact constructor collapses {@code null} to that default so
  *                         readers do one check.
+ * @param statsMaxExtremumBytes the widest text extremum a harvest publishes, in bytes (see
+ *                         {@code ExternalSourceCacheSettings#STATS_MAX_EXTREMUM_SIZE}). A negative width means
+ *                         unset and the compact constructor collapses it to
+ *                         {@link #DEFAULT_MAX_EXTREMUM_BYTES}; zero is meaningful and withholds every text
+ *                         extremum that has any bytes at all.
+ * @param statsStripeSink  where this chunk hands its pieces of the stripes it overlapped, so the pieces of one
+ *                         stripe become a single contribution instead of one per chunk (see
+ *                         {@link StripeStatsSink}). {@code null} — a reader driven outside a parallel read, in a
+ *                         test or a benchmark — makes each chunk publish its own pieces directly. Ignored when
+ *                         {@code statsStripeSize <= 0}, which disables stripe addressing altogether.
  * @param informationalWarningSink optional relay for client-visible lenient-policy warnings (see
  *                         {@link SkipWarnings}) raised while reading. {@code null} means the reader
  *                         leaves sink-only informational warnings disabled; {@link SkipWarnings}-based
@@ -90,12 +100,19 @@ import java.util.function.Consumer;
  *                         Driver-associated production reads must provide an explicit structured or buffered
  *                         sink; merely running on the driver thread is insufficient because ES|QL transports
  *                         compute warnings through {@code DriverCompletionInfo.warnings}.
- * @param fileHeaderColumns the file's own column names, in file order, read from its leading bytes.
- *                         {@code null} for every read that owns the file's start, and for formats that do
- *                         not name their columns in a header. Set only for a read that cannot see the
- *                         header but still has to know what the columns are called — a chunk after the
- *                         first of a header-bearing file whose declared schema binds by name. Binding such
- *                         a chunk by position instead would shift every column silently.
+ * @param fileHeaderColumns the file's own column names, in file order ({@link FormatReader#fileHeaderColumns}).
+ *                         Set for a read of a headered text file bound against a pinned schema: it names the
+ *                         columns and bounds how wide a row may be. A read that does not own the file's first line
+ *                         needs it; one that does reads its own header and ignores these. Binding a headered read by
+ *                         position instead would shift every column silently.
+ *                         An empty list states that the file has no columns (nothing to read); {@code null} states
+ *                         that none were supplied, which a text read that needs them rejects.
+ * @param sharedErrorBudget per-read error budget shared between the columnar reader and
+ *                         {@code SchemaAdaptingIterator}. When non-{@code null}, both the reader and the
+ *                         adapter reference the same instance so that a single {@code max_errors} /
+ *                         {@code max_error_ratio} budget is enforced against the combined total rather than
+ *                         independently per layer. {@code null} for text-based readers (CSV, NDJSON) and
+ *                         for non-{@code SKIP_ROW} policies.
  */
 public record FormatReadContext(
     List<String> projectedColumns,
@@ -112,10 +129,19 @@ public record FormatReadContext(
     long statsStripeSize,
     boolean statsFileFinal,
     StripeColumnScope statsColumnScope,
+    int statsMaxExtremumBytes,
+    @Nullable StripeStatsSink statsStripeSink,
     @Nullable Consumer<String> informationalWarningSink,
     @Nullable List<String> fileHeaderColumns,
-    @Nullable CircuitBreaker breaker
+    @Nullable CircuitBreaker breaker,
+    @Nullable SharedErrorBudget sharedErrorBudget,
+    @Nullable FormatReadCounters readCounters
 ) {
+
+    /**
+     * Default for {@code esql.external.cache.stats.max_extremum_size}; a negative width normalises to it.
+     */
+    public static final int DEFAULT_MAX_EXTREMUM_BYTES = 1024;
 
     public FormatReadContext {
         if (readSchema != null && readSchema.isEmpty()) {
@@ -126,6 +152,9 @@ public record FormatReadContext(
         }
         if (statsColumnScope == null) {
             statsColumnScope = StripeColumnScope.PROJECTED;
+        }
+        if (statsMaxExtremumBytes < 0) {
+            statsMaxExtremumBytes = DEFAULT_MAX_EXTREMUM_BYTES;
         }
     }
 
@@ -159,9 +188,13 @@ public record FormatReadContext(
             statsStripeSize,
             statsFileFinal,
             statsColumnScope,
+            statsMaxExtremumBytes,
+            statsStripeSink,
             informationalWarningSink,
             fileHeaderColumns,
-            breaker
+            breaker,
+            sharedErrorBudget,
+            readCounters
         );
     }
 
@@ -184,9 +217,13 @@ public record FormatReadContext(
             statsStripeSize,
             statsFileFinal,
             statsColumnScope,
+            statsMaxExtremumBytes,
+            statsStripeSink,
             informationalWarningSink,
             fileHeaderColumns,
-            breaker
+            breaker,
+            sharedErrorBudget,
+            readCounters
         );
     }
 
@@ -209,9 +246,13 @@ public record FormatReadContext(
             statsStripeSize,
             statsFileFinal,
             statsColumnScope,
+            statsMaxExtremumBytes,
+            statsStripeSink,
             informationalWarningSink,
             fileHeaderColumns,
-            breaker
+            breaker,
+            sharedErrorBudget,
+            readCounters
         );
     }
 
@@ -240,10 +281,17 @@ public record FormatReadContext(
         private List<String> fileHeaderColumns = null;
         private boolean statsFileFinal = false;
         private StripeColumnScope statsColumnScope = StripeColumnScope.PROJECTED;
+        private int statsMaxExtremumBytes = DEFAULT_MAX_EXTREMUM_BYTES;
+        @Nullable
+        private StripeStatsSink statsStripeSink = null;
         @Nullable
         private Consumer<String> informationalWarningSink = null;
         @Nullable
         private CircuitBreaker breaker = null;
+        @Nullable
+        private SharedErrorBudget sharedErrorBudget = null;
+        @Nullable
+        private FormatReadCounters readCounters = null;
 
         private Builder() {}
 
@@ -327,6 +375,25 @@ public record FormatReadContext(
         }
 
         /**
+         * The widest text extremum this read may publish. Negative leaves the default; zero withholds every
+         * one that has any bytes.
+         */
+        public Builder statsMaxExtremumBytes(int statsMaxExtremumBytes) {
+            this.statsMaxExtremumBytes = statsMaxExtremumBytes;
+            return this;
+        }
+
+        /**
+         * Where this chunk hands its pieces of the stripes it overlapped (see
+         * {@link FormatReadContext#statsStripeSink()}). {@code null} makes the chunk publish them itself, one per
+         * stripe it touched. Orthogonal to {@link #stats}, which decides the grid.
+         */
+        public Builder statsStripeSink(@Nullable StripeStatsSink statsStripeSink) {
+            this.statsStripeSink = statsStripeSink;
+            return this;
+        }
+
+        /**
          * See {@link FormatReadContext#informationalWarningSink()}; {@code null} disables sink-only
          * warnings and retains legacy direct-header behavior for {@link SkipWarnings}-based paths.
          */
@@ -338,10 +405,10 @@ public record FormatReadContext(
         /**
          * The file's own column names, in file order, read from its leading bytes.
          * <p>
-         * Only set for a read that does NOT own the file's start but still needs to know what its columns
-         * are called — a chunk after the first of a header-bearing file whose declared schema binds by name.
-         * Such a chunk cannot see the header itself, and binding by position instead would silently shift
-         * every column. The component that cut the file into chunks reads the header once and states it here.
+         * Needed by a read of a header-bearing file that does not own the file's start but must know what its
+         * columns are called. The component that cut the file up reads the header
+         * ({@link FormatReader#fileHeaderColumns}) once and states it here for every split; a read that owns the
+         * file's first line reads its own header and ignores these.
          */
         public Builder fileHeaderColumns(@Nullable List<String> fileHeaderColumns) {
             this.fileHeaderColumns = fileHeaderColumns;
@@ -356,6 +423,16 @@ public record FormatReadContext(
          */
         public Builder breaker(@Nullable CircuitBreaker breaker) {
             this.breaker = breaker;
+            return this;
+        }
+
+        public Builder sharedErrorBudget(@Nullable SharedErrorBudget sharedErrorBudget) {
+            this.sharedErrorBudget = sharedErrorBudget;
+            return this;
+        }
+
+        public Builder readCounters(@Nullable FormatReadCounters readCounters) {
+            this.readCounters = readCounters;
             return this;
         }
 
@@ -378,9 +455,13 @@ public record FormatReadContext(
                 statsStripeSize,
                 statsFileFinal,
                 statsColumnScope,
+                statsMaxExtremumBytes,
+                statsStripeSink,
                 informationalWarningSink,
                 fileHeaderColumns,
-                breaker
+                breaker,
+                sharedErrorBudget,
+                readCounters
             );
         }
     }

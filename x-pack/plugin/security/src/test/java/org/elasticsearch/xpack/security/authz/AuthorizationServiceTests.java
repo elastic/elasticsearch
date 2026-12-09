@@ -68,15 +68,16 @@ import org.elasticsearch.action.search.ClosePointInTimeRequest;
 import org.elasticsearch.action.search.MultiSearchRequest;
 import org.elasticsearch.action.search.OpenPointInTimeRequest;
 import org.elasticsearch.action.search.ParsedScrollId;
+import org.elasticsearch.action.search.RenewPointInTimeRequest;
 import org.elasticsearch.action.search.SearchContextId;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchScrollRequest;
 import org.elasticsearch.action.search.SearchTransportService;
-import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.action.search.TransportClearScrollAction;
 import org.elasticsearch.action.search.TransportClosePointInTimeAction;
 import org.elasticsearch.action.search.TransportMultiSearchAction;
 import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
+import org.elasticsearch.action.search.TransportRenewPointInTimeAction;
 import org.elasticsearch.action.search.TransportSearchAction;
 import org.elasticsearch.action.search.TransportSearchScrollAction;
 import org.elasticsearch.action.support.ActionTestUtils;
@@ -156,6 +157,8 @@ import org.elasticsearch.transport.TransportRequest;
 import org.elasticsearch.usage.UsageService;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xpack.core.XPackSettings;
+import org.elasticsearch.xpack.core.esql.EsqlDataSourceActionNames;
+import org.elasticsearch.xpack.core.esql.EsqlDatasetActionNames;
 import org.elasticsearch.xpack.core.security.SecurityContext;
 import org.elasticsearch.xpack.core.security.action.apikey.InvalidateApiKeyAction;
 import org.elasticsearch.xpack.core.security.action.apikey.InvalidateApiKeyRequest;
@@ -188,6 +191,7 @@ import org.elasticsearch.xpack.core.security.authz.privilege.ApplicationPrivileg
 import org.elasticsearch.xpack.core.security.authz.privilege.ApplicationPrivilegeDescriptor;
 import org.elasticsearch.xpack.core.security.authz.privilege.ClusterPrivilegeResolver;
 import org.elasticsearch.xpack.core.security.authz.privilege.ConfigurableClusterPrivilege;
+import org.elasticsearch.xpack.core.security.authz.privilege.ConfigurableClusterPrivileges;
 import org.elasticsearch.xpack.core.security.authz.store.ReservedRolesStore;
 import org.elasticsearch.xpack.core.security.authz.store.RoleReference;
 import org.elasticsearch.xpack.core.security.user.AnonymousUser;
@@ -198,6 +202,7 @@ import org.elasticsearch.xpack.core.security.user.KibanaUser;
 import org.elasticsearch.xpack.core.security.user.SystemUser;
 import org.elasticsearch.xpack.core.security.user.User;
 import org.elasticsearch.xpack.security.Security;
+import org.elasticsearch.xpack.security.action.MockDataSourceRequest;
 import org.elasticsearch.xpack.security.audit.AuditLevel;
 import org.elasticsearch.xpack.security.audit.AuditTrail;
 import org.elasticsearch.xpack.security.audit.AuditTrailService;
@@ -661,6 +666,9 @@ public class AuthorizationServiceTests extends ESTestCase {
         );
         roleMap.put("manage_security_role", role);
         for (String action : LoggingAuditTrail.SECURITY_CHANGE_ACTIONS) {
+            if (action.startsWith("cluster:admin/xpack/security") == false) {
+                continue;
+            }
             TransportRequest request = mock(TransportRequest.class);
             authorize(authentication, action, request);
             verify(auditTrail).accessGranted(
@@ -671,6 +679,61 @@ public class AuthorizationServiceTests extends ESTestCase {
                 authzInfoRoles(new String[] { role.getName() })
             );
         }
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testAuthorizationForEsqlSecurityChange() {
+        final Authentication authentication = createAuthentication(new User("user", "manage_datasources_role"));
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+        RoleDescriptor role = new RoleDescriptor(
+            "manage_datasources_role",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("*").privileges("manage_dataset").build() },
+            null,
+            new ConfigurableClusterPrivilege[] {
+                new ConfigurableClusterPrivileges.DatasourcePrivileges(
+                    List.of(
+                        new ConfigurableClusterPrivileges.DatasourcePrivileges.DatasourcePermissionGroup(
+                            new String[] { "*" },
+                            new String[] { "manage" }
+                        )
+                    )
+                ) },
+            null,
+            null,
+            null
+        );
+        roleMap.put("manage_datasources_role", role);
+        for (String action : List.of(
+            EsqlDatasetActionNames.ESQL_PUT_DATASET_ACTION_NAME,
+            EsqlDatasetActionNames.ESQL_DELETE_DATASET_ACTION_NAME
+        )) {
+            var request = new MockIndicesRequest(null, "my_dataset");
+            authorize(authentication, action, request);
+            verify(auditTrail).accessGranted(
+                eq(requestId),
+                eq(authentication),
+                eq(action),
+                eq(request),
+                authzInfoRoles(new String[] { role.getName() })
+            );
+        }
+
+        for (String action : List.of(
+            EsqlDataSourceActionNames.ESQL_PUT_DATA_SOURCE_ACTION_NAME,
+            EsqlDataSourceActionNames.ESQL_DELETE_DATA_SOURCE_ACTION_NAME
+        )) {
+            var request = new MockDataSourceRequest(action, "my_datasource");
+            authorize(authentication, action, request);
+            verify(auditTrail).accessGranted(
+                eq(requestId),
+                eq(authentication),
+                eq(action),
+                eq(request),
+                authzInfoRoles(new String[] { role.getName() })
+            );
+        }
+
         verifyNoMoreInteractions(auditTrail);
     }
 
@@ -1036,6 +1099,83 @@ public class AuthorizationServiceTests extends ESTestCase {
             eq("indices:data/read/close_point_in_time"),
             eq(closePointInTimeRequest),
             authzInfoRoles(Role.EMPTY.names())
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    /**
+     * Renewing a point in time takes the privilege to search its indices.
+     */
+    public void testRenewPITAgainstIndex() {
+        RoleDescriptor role = new RoleDescriptor(
+            "search_index",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("index-*").privileges("read").build() },
+            null
+        );
+        roleMap.put(role.getName(), role);
+        final Authentication authentication = createAuthentication(new User("test renew user", role.getName()));
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+        final String indexName = "index-" + randomAlphaOfLengthBetween(1, 5);
+        final ClusterState clusterState = mockMetadataWithIndex(indexName);
+        final IndexMetadata indexMetadata = clusterState.metadata().getProject(projectId).index(indexName);
+
+        RenewPointInTimeRequest request = new RenewPointInTimeRequest(
+            createEncodedPIT(indexMetadata.getIndex()),
+            TimeValue.timeValueMinutes(1)
+        );
+        authorize(authentication, TransportRenewPointInTimeAction.TYPE.name(), request);
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportRenewPointInTimeAction.TYPE.name()),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    /**
+     * A user who can't search the indices of a point in time can't renew it, but can close it.
+     */
+    public void testRenewPITAgainstUnauthorizedIndexIsDenied() {
+        RoleDescriptor role = new RoleDescriptor(
+            "search_public",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("public").privileges("read").build() },
+            null
+        );
+        roleMap.put(role.getName(), role);
+        final Authentication authentication = createAuthentication(new User("pit-renewer", role.getName()));
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+        final ClusterState clusterState = mockMetadataWithIndex("private");
+        final IndexMetadata indexMetadata = clusterState.metadata().getProject(projectId).index("private");
+
+        RenewPointInTimeRequest request = new RenewPointInTimeRequest(
+            createEncodedPIT(indexMetadata.getIndex()),
+            TimeValue.timeValueMinutes(1)
+        );
+        assertThrowsAuthorizationException(
+            () -> authorize(authentication, TransportRenewPointInTimeAction.TYPE.name(), request),
+            TransportRenewPointInTimeAction.TYPE.name(),
+            "pit-renewer"
+        );
+        verify(auditTrail).accessDenied(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportRenewPointInTimeAction.TYPE.name()),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+
+        ClosePointInTimeRequest close = new ClosePointInTimeRequest(createEncodedPIT(indexMetadata.getIndex()));
+        authorize(authentication, TransportClosePointInTimeAction.TYPE.name(), close);
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportClosePointInTimeAction.TYPE.name()),
+            eq(close),
+            authzInfoRoles(new String[] { role.getName() })
         );
         verifyNoMoreInteractions(auditTrail);
     }
@@ -1617,6 +1757,38 @@ public class AuthorizationServiceTests extends ESTestCase {
             eq(authentication),
             eq(SearchTransportService.QUERY_ACTION_NAME),
             eq(shardRequest),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testSearchPITAgainstUnauthorizedIndexIsDenied() {
+        RoleDescriptor role = new RoleDescriptor(
+            "search_public",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("public").privileges("read").build() },
+            null
+        );
+        roleMap.put(role.getName(), role);
+        final Authentication authentication = createAuthentication(new User("pit-attacker", role.getName()));
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+        final ClusterState clusterState = mockMetadataWithIndex("private");
+        final IndexMetadata indexMetadata = clusterState.metadata().getProject(projectId).index("private");
+
+        PointInTimeBuilder pit = new PointInTimeBuilder(createEncodedPIT(indexMetadata.getIndex()));
+        SearchRequest searchRequest = new SearchRequest().source(new SearchSourceBuilder().pointInTimeBuilder(pit))
+            .allowPartialSearchResults(false);
+        this.setFakeOriginatingAction = false;
+        assertThrowsAuthorizationException(
+            () -> authorize(authentication, TransportSearchAction.TYPE.name(), searchRequest),
+            TransportSearchAction.TYPE.name(),
+            "pit-attacker"
+        );
+        verify(auditTrail).accessDenied(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportSearchAction.TYPE.name()),
+            eq(searchRequest),
             authzInfoRoles(new String[] { role.getName() })
         );
         verifyNoMoreInteractions(auditTrail);
@@ -4136,7 +4308,7 @@ public class AuthorizationServiceTests extends ESTestCase {
         );
         List<SearchPhaseResult> results = new ArrayList<>();
         results.add(testSearchPhaseResult1);
-        return SearchContextId.encode(results, Collections.emptyMap(), TransportVersion.current(), ShardSearchFailure.EMPTY_ARRAY);
+        return SearchContextId.encode(results, Collections.emptyMap(), TransportVersion.current(), List.of());
     }
 
     private static ProjectRoutingInfo createRandomProjectWithAlias(String alias) {

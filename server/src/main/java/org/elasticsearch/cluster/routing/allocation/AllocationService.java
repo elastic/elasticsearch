@@ -30,9 +30,11 @@ import org.elasticsearch.cluster.routing.GlobalRoutingTable;
 import org.elasticsearch.cluster.routing.IndexRoutingTable;
 import org.elasticsearch.cluster.routing.IndexShardRoutingTable;
 import org.elasticsearch.cluster.routing.RerouteService;
+import org.elasticsearch.cluster.routing.RoutingChangesObserver;
 import org.elasticsearch.cluster.routing.RoutingNode;
 import org.elasticsearch.cluster.routing.RoutingNodes;
 import org.elasticsearch.cluster.routing.RoutingTable;
+import org.elasticsearch.cluster.routing.ShardAllocationId;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.ShardRoutingRoleStrategy;
 import org.elasticsearch.cluster.routing.UnassignedInfo;
@@ -48,6 +50,8 @@ import org.elasticsearch.common.Priority;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.collect.ImmutableOpenMap;
 import org.elasticsearch.common.logging.ESLogMessage;
+import org.elasticsearch.common.settings.ClusterSettings;
+import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.util.LazyInitializable;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.Assertions;
@@ -89,6 +93,18 @@ public class AllocationService {
 
     private static final Logger logger = LogManager.getLogger(AllocationService.class);
 
+    /**
+     * Whether allocation decisions should retain their decider label when not in debug mode. This supports metrics which attribute
+     * moves to the decider that caused them. Changes apply to {@link RoutingAllocation} instances created after the change, an
+     * instance's value is fixed for its lifetime.
+     */
+    public static final Setting<Boolean> PRESERVE_DECISION_LABELS_SETTING = Setting.boolSetting(
+        "cluster.routing.allocation.preserve_decision_labels",
+        false,
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
     private final AllocationDeciders allocationDeciders;
     private Map<String, ExistingShardsAllocator> existingShardsAllocators;
     private final ShardsAllocator shardsAllocator;
@@ -96,6 +112,7 @@ public class AllocationService {
     private final SnapshotsInfoService snapshotsInfoService;
     private final ShardRoutingRoleStrategy shardRoutingRoleStrategy;
     private final ShardChangesObserver shardChangesObserver;
+    private volatile boolean preserveDecisionLabels;
 
     // only for tests that use the GatewayAllocator as the unique ExistingShardsAllocator
     @SuppressWarnings("this-escape")
@@ -107,7 +124,15 @@ public class AllocationService {
         SnapshotsInfoService snapshotsInfoService,
         ShardRoutingRoleStrategy shardRoutingRoleStrategy
     ) {
-        this(allocationDeciders, shardsAllocator, clusterInfoService, snapshotsInfoService, shardRoutingRoleStrategy, MeterRegistry.NOOP);
+        this(
+            allocationDeciders,
+            shardsAllocator,
+            clusterInfoService,
+            snapshotsInfoService,
+            shardRoutingRoleStrategy,
+            MeterRegistry.NOOP,
+            ClusterSettings.createBuiltInClusterSettings()
+        );
         setExistingShardsAllocators(Collections.singletonMap(GatewayAllocator.ALLOCATOR_NAME, gatewayAllocator));
     }
 
@@ -117,14 +142,38 @@ public class AllocationService {
         ClusterInfoService clusterInfoService,
         SnapshotsInfoService snapshotsInfoService,
         ShardRoutingRoleStrategy shardRoutingRoleStrategy,
-        MeterRegistry meterRegistry
+        MeterRegistry meterRegistry,
+        ClusterSettings clusterSettings
+    ) {
+        this(
+            allocationDeciders,
+            shardsAllocator,
+            clusterInfoService,
+            snapshotsInfoService,
+            shardRoutingRoleStrategy,
+            meterRegistry,
+            clusterSettings,
+            ShardMovementListener.NOOP
+        );
+    }
+
+    public AllocationService(
+        AllocationDeciders allocationDeciders,
+        ShardsAllocator shardsAllocator,
+        ClusterInfoService clusterInfoService,
+        SnapshotsInfoService snapshotsInfoService,
+        ShardRoutingRoleStrategy shardRoutingRoleStrategy,
+        MeterRegistry meterRegistry,
+        ClusterSettings clusterSettings,
+        ShardMovementListener shardMovementListener
     ) {
         this.allocationDeciders = allocationDeciders;
         this.shardsAllocator = shardsAllocator;
         this.clusterInfoService = clusterInfoService;
         this.snapshotsInfoService = snapshotsInfoService;
         this.shardRoutingRoleStrategy = shardRoutingRoleStrategy;
-        this.shardChangesObserver = new ShardChangesObserver(meterRegistry);
+        this.shardChangesObserver = new ShardChangesObserver(meterRegistry, shardMovementListener);
+        clusterSettings.initializeAndWatch(PRESERVE_DECISION_LABELS_SETTING, value -> this.preserveDecisionLabels = value);
     }
 
     /**
@@ -142,6 +191,10 @@ public class AllocationService {
 
     public ClusterInfoService getClusterInfoService() {
         return clusterInfoService;
+    }
+
+    public SnapshotsInfoService getSnapshotsInfoService() {
+        return snapshotsInfoService;
     }
 
     /**
@@ -205,7 +258,7 @@ public class AllocationService {
     public ClusterState applyFailedShards(
         final ClusterState clusterState,
         final List<FailedShard> failedShards,
-        final List<StaleShard> staleShards
+        final List<ShardAllocationId> staleShards
     ) {
         assert assertInitialized();
         if (staleShards.isEmpty() && failedShards.isEmpty()) {
@@ -270,7 +323,7 @@ public class AllocationService {
                 } else {
                     logger.warn(() -> "failing shard [" + failedShardEntry + "]", cause);
                 }
-                allocation.routingNodes().failShard(failedShard, updatedUnassignedInfo, allocation.changes());
+                allocation.routingNodes().failShard(failedShard, updatedUnassignedInfo, allocation.changes(), allocation.metadata());
             } else {
                 logger.trace("{} shard routing failed in an earlier iteration (routing: {})", shardToFail.shardId(), shardToFail);
             }
@@ -325,7 +378,8 @@ public class AllocationService {
                 clusterState,
                 clusterInfoService.getClusterInfo(),
                 snapshotsInfoService.snapshotShardSizes(),
-                currentNanoTime()
+                currentNanoTime(),
+                preserveDecisionLabels
             )
         );
         final Supplier<RoutingAllocation> allocationSupplier = lazyAllocation::getOrCompute;
@@ -437,7 +491,12 @@ public class AllocationService {
         boolean dryRun,
         ActionListener<Void> reroute
     ) {
-        RoutingAllocation allocation = createMutableRoutingAllocation(clusterState, currentNanoTime());
+        RoutingAllocation allocation = createMutableRoutingAllocation(
+            clusterState,
+            currentNanoTime(),
+            // a dry run must not publish movements (events or metrics) that never happen
+            dryRun ? RoutingChangesObserver.NOOP : shardChangesObserver
+        );
         var explanations = shardsAllocator.execute(allocation, commands, explain, retryFailed);
         // the assumption is that commands will move / act on shards (or fail through exceptions)
         // so, there will always be shard "movements", so no need to check on reroute
@@ -746,7 +805,7 @@ public class AllocationService {
                     Collections.emptySet(),
                     shardRouting.currentNodeId()
                 );
-                allocation.routingNodes().failShard(shardRouting, unassignedInfo, allocation.changes());
+                allocation.routingNodes().failShard(shardRouting, unassignedInfo, allocation.changes(), allocation.metadata());
             }
             // its a dead node, remove it, note, its important to remove it *after* we apply failed shard
             // since it relies on the fact that the RoutingNode exists in the list of nodes
@@ -791,7 +850,8 @@ public class AllocationService {
             clusterState,
             clusterInfo,
             snapshotShardSizeInfo,
-            System.nanoTime()
+            System.nanoTime(),
+            preserveDecisionLabels
         );
         return new AllocationQueryContext(allocation, allocationDeciders);
     }
@@ -802,11 +862,20 @@ public class AllocationService {
             clusterState,
             clusterInfoService.getClusterInfo(),
             snapshotsInfoService.snapshotShardSizes(),
-            currentNanoTime
+            currentNanoTime,
+            preserveDecisionLabels
         );
     }
 
     private RoutingAllocation createMutableRoutingAllocation(ClusterState clusterState, long currentNanoTime) {
+        return createMutableRoutingAllocation(clusterState, currentNanoTime, shardChangesObserver);
+    }
+
+    private RoutingAllocation createMutableRoutingAllocation(
+        ClusterState clusterState,
+        long currentNanoTime,
+        RoutingChangesObserver observer
+    ) {
         return new MutableRoutingAllocation(
             allocationDeciders,
             clusterState.mutableRoutingNodes(),
@@ -815,7 +884,8 @@ public class AllocationService {
             snapshotsInfoService.snapshotShardSizes(),
             currentNanoTime,
             false,
-            shardChangesObserver
+            observer,
+            preserveDecisionLabels
         );
     }
 

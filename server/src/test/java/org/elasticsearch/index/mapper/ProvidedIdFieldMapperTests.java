@@ -21,6 +21,7 @@ import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.engine.EngineTestCase;
 import org.elasticsearch.index.engine.IndexOperationBatch;
@@ -40,8 +41,11 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 import java.util.function.BooleanSupplier;
 
+import static org.elasticsearch.index.mapper.MapperService.MergeReason.MAPPING_RECOVERY;
+import static org.elasticsearch.index.mapper.MapperService.MergeReason.MAPPING_UPDATE;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
@@ -159,12 +163,12 @@ public class ProvidedIdFieldMapperTests extends MapperServiceTestCase {
     public void testColumnarModeMappingSerialization() throws IOException {
         // Columnar
         MapperService mapperService = createMapperService(topMapping(b -> b.startObject("_id").field("mode", "columnar").endObject()));
-        String mapping = mapperService.documentMapper().mapping().toString();
+        String mapping = mapperService.documentMapper().mappingSource().string();
         assertThat(mapping, containsString("\"mode\":\"columnar\""));
 
         // Document
         mapperService = createMapperService(topMapping(b -> b.startObject("_id").field("mode", "document").endObject()));
-        mapping = mapperService.documentMapper().mapping().toString();
+        mapping = mapperService.documentMapper().mappingSource().string();
         // empty because document is the default:
         assertThat(mapping, containsString("{\"_doc\":{}"));
 
@@ -173,7 +177,7 @@ public class ProvidedIdFieldMapperTests extends MapperServiceTestCase {
             Settings.builder().put("index.mapping.use_columnar_id_mode_by_default", true).build(),
             topMapping(b -> b.startObject("_id").field("mode", "document").endObject())
         );
-        mapping = mapperService.documentMapper().mapping().toString();
+        mapping = mapperService.documentMapper().mappingSource().string();
         assertThat(mapping, containsString("\"mode\":\"document\""));
     }
 
@@ -212,7 +216,7 @@ public class ProvidedIdFieldMapperTests extends MapperServiceTestCase {
 
     public void testDefaultModeNotSerialized() throws IOException {
         MapperService mapperService = createMapperService(mapping(b -> {}));
-        String mapping = mapperService.documentMapper().mapping().toString();
+        String mapping = mapperService.documentMapper().mappingSource().string();
         assertFalse("default mode should not be serialized", mapping.contains("\"mode\""));
     }
 
@@ -223,6 +227,131 @@ public class ProvidedIdFieldMapperTests extends MapperServiceTestCase {
             () -> merge(mapperService, topMapping(b -> b.startObject("_id").field("mode", "columnar").endObject()))
         );
         assertThat(e.getMessage(), containsString("Cannot update parameter [mode]"));
+    }
+
+    public void testBloomFilterMappingSerialization() throws IOException {
+        for (boolean bloomFilter : new boolean[] { true, false }) {
+            MapperService mapperService = createMapperService(
+                topMapping(b -> b.startObject("_id").field("bloom_filter", bloomFilter).endObject())
+            );
+            String mapping = mapperService.documentMapper().mappingSource().string();
+            assertThat(mapping, containsString("\"_id\":{\"bloom_filter\":" + bloomFilter + "}"));
+            IdFieldMapper idMapper = mapperService.mappingLookup().getMapping().getMetadataMapperByClass(ProvidedIdFieldMapper.class);
+            assertThat(idMapper.bloomFilter(), equalTo(bloomFilter));
+            assertFalse(idMapper.isColumnarMode());
+        }
+    }
+
+    public void testBloomFilterWithColumnarMode() throws IOException {
+        MapperService mapperService = createMapperService(
+            topMapping(b -> b.startObject("_id").field("mode", "columnar").field("bloom_filter", true).endObject())
+        );
+        String mapping = mapperService.documentMapper().mappingSource().string();
+        assertThat(mapping, containsString("\"_id\":{\"mode\":\"columnar\",\"bloom_filter\":true}"));
+        IdFieldMapper idMapper = mapperService.mappingLookup().getMapping().getMetadataMapperByClass(ProvidedIdFieldMapper.class);
+        assertThat(idMapper.bloomFilter(), equalTo(true));
+        assertTrue(idMapper.isColumnarMode());
+    }
+
+    public void testDefaultBloomFilterNotSerialized() throws IOException {
+        MapperService mapperService = createMapperService(topMapping(b -> b.startObject("_id").field("mode", "columnar").endObject()));
+        String mapping = mapperService.documentMapper().mappingSource().string();
+        assertFalse("default bloom_filter should not be serialized", mapping.contains("bloom_filter"));
+        IdFieldMapper idMapper = mapperService.mappingLookup().getMapping().getMetadataMapperByClass(ProvidedIdFieldMapper.class);
+        assertNull(idMapper.bloomFilter());
+    }
+
+    public void testBloomFilterNotUpdateable() throws IOException {
+        MapperService mapperService = createMapperService(mapping(b -> {}));
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> merge(mapperService, topMapping(b -> b.startObject("_id").field("bloom_filter", true).endObject()))
+        );
+        assertThat(e.getMessage(), containsString("Cannot update parameter [bloom_filter] from [unset] to [true]"));
+    }
+
+    public void testBloomFilterCannotChangeOrBeRemoved() throws IOException {
+        boolean bloomFilter = randomBoolean();
+        MapperService mapperService = createMapperService(
+            topMapping(b -> b.startObject("_id").field("bloom_filter", bloomFilter).endObject())
+        );
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> merge(mapperService, topMapping(b -> b.startObject("_id").field("bloom_filter", bloomFilter == false).endObject()))
+        );
+        assertThat(
+            e.getMessage(),
+            containsString("Cannot update parameter [bloom_filter] from [" + bloomFilter + "] to [" + (bloomFilter == false) + "]")
+        );
+    }
+
+    public void testUpdateThatOmitsBloomFilterKeepsIt() throws IOException {
+        boolean bloomFilter = randomBoolean();
+        MapperService mapperService = createMapperService(
+            topMapping(b -> b.startObject("_id").field("mode", "columnar").field("bloom_filter", bloomFilter).endObject())
+        );
+        String expected = "\"_id\":{\"mode\":\"columnar\",\"bloom_filter\":" + bloomFilter + "}";
+
+        merge(mapperService, topMapping(b -> b.startObject("_id").field("mode", "columnar").endObject()));
+        assertThat(mapperService.documentMapper().mappingSource().string(), containsString(expected));
+
+        merge(mapperService, mapping(b -> b.startObject("foo").field("type", "keyword").endObject()));
+        assertThat(mapperService.documentMapper().mappingSource().string(), containsString(expected));
+        IdFieldMapper idMapper = mapperService.mappingLookup().getMapping().getMetadataMapperByClass(ProvidedIdFieldMapper.class);
+        assertThat(idMapper.bloomFilter(), equalTo(bloomFilter));
+    }
+
+    public void testUpdateThatOmitsModeKeepsIt() throws IOException {
+        MapperService mapperService = createMapperService(
+            topMapping(b -> b.startObject("_id").field("mode", "columnar").field("bloom_filter", true).endObject())
+        );
+        merge(mapperService, topMapping(b -> b.startObject("_id").field("bloom_filter", true).endObject()));
+        assertThat(
+            mapperService.documentMapper().mappingSource().string(),
+            containsString("\"_id\":{\"mode\":\"columnar\",\"bloom_filter\":true}")
+        );
+        IdFieldMapper idMapper = mapperService.mappingLookup().getMapping().getMetadataMapperByClass(ProvidedIdFieldMapper.class);
+        assertTrue(idMapper.isColumnarMode());
+    }
+
+    public void testBloomFilterRequiresClusterFeature() throws IOException {
+        MapperService mapperService = new TestMapperServiceBuilder().clusterSupportsFeature(
+            f -> f.equals(MapperFeatures.ID_FIELD_BLOOM_FILTER_MAPPING_ATTRIBUTE) == false
+        ).build();
+        String mapping = """
+            {"_doc":{"_id":{"bloom_filter":true}}}""";
+
+        MapperParsingException e = expectThrows(MapperParsingException.class, () -> merge(mapperService, MAPPING_UPDATE, mapping));
+        assertThat(
+            e.getMessage(),
+            containsString("parameter [bloom_filter] on metadata field [_id] is not supported until all nodes in the cluster support it")
+        );
+
+        // An index that has the parameter must always recover.
+        merge(mapperService, MAPPING_RECOVERY, mapping);
+        IdFieldMapper idMapper = mapperService.mappingLookup().getMapping().getMetadataMapperByClass(ProvidedIdFieldMapper.class);
+        assertThat(idMapper.bloomFilter(), equalTo(true));
+    }
+
+    public void testModeDoesNotRequireBloomFilterClusterFeature() throws IOException {
+        MapperService mapperService = new TestMapperServiceBuilder().clusterSupportsFeature(
+            f -> f.equals(MapperFeatures.ID_FIELD_BLOOM_FILTER_MAPPING_ATTRIBUTE) == false
+        ).build();
+        merge(mapperService, MAPPING_UPDATE, """
+            {"_doc":{"_id":{"mode":"columnar"}}}""");
+        assertTrue(mapperService.mappingLookup().isColumnarId());
+    }
+
+    public void testBloomFilterRejectedInTimeSeriesIndexMode() {
+        Settings settings = Settings.builder()
+            .put("index.mode", IndexMode.TIME_SERIES.getName())
+            .put("index.routing_path", "field")
+            .build();
+        MapperParsingException e = expectThrows(
+            MapperParsingException.class,
+            () -> createMapperService(settings, topMapping(b -> b.startObject("_id").field("bloom_filter", true).endObject()))
+        );
+        assertThat(e.getMessage(), containsString("_id is not configurable if index mode is time_series"));
     }
 
     public void testColumnarModeIdLoaderUsesDocValues() throws IOException {
@@ -247,36 +376,38 @@ public class ProvidedIdFieldMapperTests extends MapperServiceTestCase {
         MapperService mapperService = createMapperService(mapping(b -> {}));
         ProvidedIdFieldMapper mapper = (ProvidedIdFieldMapper) mapperService.documentMapper().mappers().getMapper(IdFieldMapper.NAME);
         assertNotNull(mapper);
-        assertTrue("supportsColumnarParse must be true for _id", mapper.supportsColumnarParse(mapperService.getIndexSettings()));
+        assertTrue("supportsColumnarParse must be true for _id", mapper.supportsColumnarParse(mapperService.getIndexSettings(), Set.of()));
 
         IndexRequest[] requests = new IndexRequest[] { new IndexRequest("index").id("doc-1"), new IndexRequest("index").id("doc-2") };
         IndexOperationBatch batch = EngineTestCase.initFromRequests(requests);
-        BatchMappingContext context = new BatchMappingContext(
-            batch,
-            mapperService.mappingLookup(),
-            mapperService.getIndexSettings(),
-            BytesRefRecycler.NON_RECYCLING_INSTANCE
-        );
+        try (
+            BatchMappingContext context = new BatchMappingContext(
+                batch,
+                mapperService.mappingLookup(),
+                mapperService.getIndexSettings(),
+                new BytesRefRecycler(new MockPageCacheRecycler(Settings.EMPTY))
+            )
+        ) {
+            mapper.preColumnarParse(context);
 
-        mapper.preColumnarParse(context);
-
-        final MappedColumns mappedColumns = context.columns();
-        Column idColumn = null;
-        for (Column column : mappedColumns.toColumnBatch().columns()) {
-            if (column.name().equals(IdFieldMapper.NAME)) {
-                idColumn = column;
+            final MappedColumns mappedColumns = context.columns();
+            Column idColumn = null;
+            for (Column column : mappedColumns.toColumnBatch().columns()) {
+                if (column.name().equals(IdFieldMapper.NAME)) {
+                    idColumn = column;
+                }
             }
-        }
-        assertNotNull("expected an _id column", idColumn);
-        assertEquals("must have DOCS inverted index (stored mode)", IndexOptions.DOCS, idColumn.fieldType().indexOptions());
-        assertTrue("must be stored", idColumn.fieldType().stored());
+            assertNotNull("expected an _id column", idColumn);
+            assertEquals("must have DOCS inverted index (stored mode)", IndexOptions.DOCS, idColumn.fieldType().indexOptions());
+            assertTrue("must be stored", idColumn.fieldType().stored());
 
-        BinaryColumn binaryColumn = (BinaryColumn) idColumn;
-        ObjectTupleCursor<BytesRef> cursor = binaryColumn.tuples();
-        assertEquals(0, cursor.nextDoc());
-        assertEquals(Uid.encodeId("doc-1"), cursor.value());
-        assertEquals(1, cursor.nextDoc());
-        assertEquals(Uid.encodeId("doc-2"), cursor.value());
-        assertEquals(DocIdSetIterator.NO_MORE_DOCS, cursor.nextDoc());
+            BinaryColumn binaryColumn = (BinaryColumn) idColumn;
+            ObjectTupleCursor<BytesRef> cursor = binaryColumn.tuples();
+            assertEquals(0, cursor.nextDoc());
+            assertEquals(Uid.encodeId("doc-1"), cursor.value());
+            assertEquals(1, cursor.nextDoc());
+            assertEquals(Uid.encodeId("doc-2"), cursor.value());
+            assertEquals(DocIdSetIterator.NO_MORE_DOCS, cursor.nextDoc());
+        }
     }
 }

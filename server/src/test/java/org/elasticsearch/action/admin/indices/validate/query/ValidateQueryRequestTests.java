@@ -49,7 +49,7 @@ public class ValidateQueryRequestTests extends ESTestCase {
             request.routing(randomAlphaOfLengthBetween(3, 10));
         }
         if (randomBoolean() && SliceIndexing.SLICE_FEATURE_FLAG.isEnabled()) {
-            String searchSlice = randomBoolean() ? SliceIndexing.SLICE_ALL : randomAlphaOfLengthBetween(3, 10);
+            String searchSlice = randomAlphaOfLengthBetween(3, 10);
             request.searchSlice(searchSlice);
         }
 
@@ -85,22 +85,13 @@ public class ValidateQueryRequestTests extends ESTestCase {
         assertEquals("s1,s2", request.searchSlice());
         assertEquals("s1,s2", request.routing());
         assertTrue(request.isRoutingFromSlice());
-
-        request.searchSlice(SliceIndexing.SLICE_ALL);
-        assertEquals(SliceIndexing.SLICE_ALL, request.searchSlice());
-        assertNull(request.routing());
-        assertTrue(request.isRoutingFromSlice());
     }
 
-    public void testClearingSearchSliceClearsDerivedRouting() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-        ValidateQueryRequest request = new ValidateQueryRequest().searchSlice("s1");
-        request.searchSlice(null);
+    public void testSearchSliceRejectsNull() {
+        ValidateQueryRequest request = new ValidateQueryRequest();
+        expectThrows(NullPointerException.class, () -> request.searchSlice(null));
         assertNull(request.searchSlice());
         assertFalse(request.isRoutingFromSlice());
-
         assertNull(request.routing());
-        request.routing("manual");
-        assertEquals("manual", request.routing());
     }
 }

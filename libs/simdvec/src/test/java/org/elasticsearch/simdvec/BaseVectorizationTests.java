@@ -13,14 +13,18 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FilterIndexInput;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
+import org.apache.lucene.store.MMapDirectory;
 import org.apache.lucene.store.MemorySegmentAccessInput;
+import org.apache.lucene.store.NIOFSDirectory;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.DirectAccessInput;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.searchablesnapshots.store.SearchableSnapshotDirectoryFactory;
 import org.junit.Before;
 
 import java.io.IOException;
 import java.lang.foreign.MemorySegment;
+import java.util.function.IntFunction;
 
 public abstract class BaseVectorizationTests extends ESTestCase {
 
@@ -39,6 +43,22 @@ public abstract class BaseVectorizationTests extends ESTestCase {
 
     public static ESVectorizationProvider nativeProvider() {
         return ESVectorizationProvider.lookup(true, true);
+    }
+
+    /** The kinds of directory that parameterized scorer tests read their data from. */
+    public enum DirectoryType {
+        NIOFS,
+        MMAP,
+        SNAP
+    }
+
+    /** Creates a directory of the given type in a new temporary directory. */
+    protected static Directory newParametrizedDirectory(DirectoryType directoryType) throws IOException {
+        return switch (directoryType) {
+            case NIOFS -> new NIOFSDirectory(createTempDir());
+            case MMAP -> new MMapDirectory(createTempDir());
+            case SNAP -> SearchableSnapshotDirectoryFactory.newDirectory(createTempDir());
+        };
     }
 
     /**
@@ -93,10 +113,14 @@ public abstract class BaseVectorizationTests extends ESTestCase {
         }
 
         @Override
-        public boolean withMemorySegmentSlice(long offset, long length, CheckedConsumer<MemorySegment, IOException> action)
-            throws IOException {
+        public boolean withMemorySegmentSlice(
+            long offset,
+            long length,
+            IntFunction<MemorySegment> scratch,
+            CheckedConsumer<MemorySegment, IOException> action
+        ) throws IOException {
             assertEquals("unexpected slice length", expectedSliceLength, (int) length);
-            return delegate.withMemorySegmentSlice(offset, length, action);
+            return delegate.withMemorySegmentSlice(offset, length, scratch, action);
         }
 
         @Override

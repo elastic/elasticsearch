@@ -56,6 +56,7 @@ import org.elasticsearch.index.engine.DocIdSeqNoAndSource;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.engine.EngineFactory;
 import org.elasticsearch.index.engine.EngineTestCase;
+import org.elasticsearch.index.engine.FlushMetrics;
 import org.elasticsearch.index.engine.InternalEngineFactory;
 import org.elasticsearch.index.engine.MergeMetrics;
 import org.elasticsearch.index.engine.ThreadPoolMergeExecutorService;
@@ -121,6 +122,7 @@ import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.cluster.routing.TestShardRouting.shardRoutingBuilder;
+import static org.elasticsearch.indices.recovery.FailureStrategy.ABORT;
 import static org.elasticsearch.indices.recovery.FailureStrategy.FAIL_SILENT;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.equalTo;
@@ -156,12 +158,8 @@ public abstract class IndexShardTestCase extends ESTestCase {
 
         @Override
         public void onRecoveryFailure(RecoveryFailedException e, FailureStrategy failureStrategy) {
-            throw new AssertionError(e);
-        }
-
-        @Override
-        public void onRecoveryAborted() {
             // Abortion is a normal reaction to changes in allocation or node shutdown. Don't fail here.
+            if (failureStrategy != ABORT) throw new AssertionError(e);
         }
     };
 
@@ -170,6 +168,7 @@ public abstract class IndexShardTestCase extends ESTestCase {
     protected ThreadPoolMergeExecutorService threadPoolMergeExecutorService;
     protected Executor writeExecutor;
     protected long primaryTerm;
+    protected FlushMetrics flushMetrics = FlushMetrics.NOOP;
 
     // Temp dirs backing the shards created by a single test, removed in tearDown rather than only at suite end so that
     // repeated runs (e.g. -Dtests.iters) do not accumulate temp dirs and exhaust the per-suite temp-name limit.
@@ -715,6 +714,7 @@ public abstract class IndexShardTestCase extends ESTestCase {
                 RecoveryState::new,
                 localNode,
                 sourceNode,
+                0,
                 indexSettings,
                 shardPath,
                 store,
@@ -741,7 +741,8 @@ public abstract class IndexShardTestCase extends ESTestCase {
                 MapperMetrics.NOOP,
                 new IndexingStatsSettings(ClusterSettings.createBuiltInClusterSettings()),
                 new SearchStatsSettings(ClusterSettings.createBuiltInClusterSettings()),
-                MergeMetrics.NOOP
+                MergeMetrics.NOOP,
+                flushMetrics
             );
             indexShard.addShardFailureCallback(DEFAULT_SHARD_FAILURE_HANDLER);
             success = true;
@@ -1174,7 +1175,7 @@ public abstract class IndexShardTestCase extends ESTestCase {
     }
 
     protected List<DocIdSeqNoAndSource> getDocIdAndSeqNos(final IndexShard shard, final boolean refresh) throws IOException {
-        return shard.withEngineException(engine -> EngineTestUtils.getDocIds(engine, refresh, false));
+        return shard.withEngineException(engine -> EngineTestUtils.getDocIds(engine, refresh));
     }
 
     protected void assertDocCount(IndexShard shard, int docCount) throws IOException {
@@ -1314,10 +1315,10 @@ public abstract class IndexShardTestCase extends ESTestCase {
         shard.flush(new FlushRequest(shard.shardId().getIndexName()).force(force));
     }
 
-    public static boolean recoverFromStore(IndexShard newShard) {
-        final PlainActionFuture<Boolean> future = new PlainActionFuture<>();
+    public static void recoverFromStore(IndexShard newShard) {
+        final PlainActionFuture<Void> future = new PlainActionFuture<>();
         newShard.recoverFromStore(future);
-        return future.actionGet();
+        future.actionGet(); // Will throw if unsuccessful
     }
 
     /**

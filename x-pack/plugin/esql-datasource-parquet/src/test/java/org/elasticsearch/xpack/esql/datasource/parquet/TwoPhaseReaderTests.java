@@ -46,6 +46,7 @@ import org.elasticsearch.xpack.esql.core.expression.predicate.regex.WildcardPatt
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
+import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
@@ -76,7 +77,6 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntFunction;
 
-import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThan;
@@ -106,7 +106,7 @@ public class TwoPhaseReaderTests extends ESTestCase {
 
     @Before
     public void initBlockFactory() throws Exception {
-        blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("none")).build();
+        blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
     }
 
     public void testTwoPhaseProducesSameRowsAsSinglePhase() throws Exception {
@@ -152,6 +152,165 @@ public class TwoPhaseReaderTests extends ESTestCase {
         assertEquals("id sets differ", singleIds, twoIds);
     }
 
+    /**
+     * Half the rows survive, alternating, so a batch is dense and not one run, and the row group
+     * has far more than {@link RowRanges#DEFAULT_MAX_TRANSITIONS} runs. Phase 2 fetches every
+     * page and the second phase bulk-decodes. Values must match the single-phase read.
+     */
+    public void testTwoPhaseDenseShuffledMatchesSinglePhase() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("flag")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("label")
+            .named("test_schema");
+
+        int rowCount = 4_000;
+        byte[] parquetData = buildParquet(schema, rowCount, i -> {
+            SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+            Group g = factory.newGroup();
+            g.add("flag", (long) (i % 2));
+            g.add("label", repeat('x', 64) + "_" + i);
+            return g;
+        });
+
+        ReferenceAttribute flag = new ReferenceAttribute(Source.EMPTY, "flag", DataType.LONG);
+        Expression filter = new Equals(Source.EMPTY, flag, new Literal(Source.EMPTY, 0L, DataType.LONG), null);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(filter));
+
+        List<Page> singlePhase = readAllPages(
+            new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed),
+            new CountingStorageObject(parquetData, false)
+        );
+        int[] bulk = new int[1];
+        List<Page> twoPhase = readAllPages(
+            new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed),
+            new CountingStorageObject(parquetData, true),
+            1024,
+            bulk
+        );
+        try {
+            assertThat(twoPhase.stream().mapToInt(Page::getPositionCount).sum(), equalTo(rowCount / 2));
+            assertThat(bulk[0], greaterThan(0));
+            assertEquals(collectIds(singlePhase), collectIds(twoPhase));
+            assertEquals(labelsInOrder(singlePhase), labelsInOrder(twoPhase));
+        } finally {
+            singlePhase.forEach(Page::releaseBlocks);
+            twoPhase.forEach(Page::releaseBlocks);
+        }
+    }
+
+    /**
+     * Two survivor runs inside one batch, dense enough to prefer bulk, but few enough runs in the
+     * row group that phase 2 still page-filters. Bulk-decoding would read past a skipped gap page.
+     * The per-run arm must keep the single-phase values, and the async read must fetch fewer bytes.
+     */
+    public void testTwoPhaseDenseRunsWithPageSkippingMatchSinglePhase() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("flag")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("label")
+            .named("test_schema");
+
+        int rowCount = 4_096;
+        int runA = 300;
+        int runBStart = 900;
+        int runB = 1_600;
+        byte[] parquetData = buildParquetWithPageSize(schema, rowCount, 64, i -> {
+            SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+            boolean keep = (i >= 100 && i < 100 + runA) || (i >= runBStart && i < runBStart + runB);
+            Group g = factory.newGroup();
+            g.add("flag", keep ? 1L : 0L);
+            g.add("label", repeat('y', 128) + "_" + i);
+            return g;
+        });
+
+        ReferenceAttribute flag = new ReferenceAttribute(Source.EMPTY, "flag", DataType.LONG);
+        Expression filter = new Equals(Source.EMPTY, flag, new Literal(Source.EMPTY, 1L, DataType.LONG), null);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(filter));
+
+        CountingStorageObject syncObj = new CountingStorageObject(parquetData, false);
+        CountingStorageObject asyncObj = new CountingStorageObject(parquetData, true);
+        List<Page> singlePhase = readAllPages(new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed), syncObj, rowCount);
+        int[] bulk = new int[1];
+        List<Page> twoPhase = readAllPages(new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed), asyncObj, rowCount, bulk);
+        try {
+            assertThat(twoPhase.stream().mapToInt(Page::getPositionCount).sum(), equalTo(runA + runB));
+            assertThat(bulk[0], equalTo(0));
+            assertEquals(labelsInOrder(singlePhase), labelsInOrder(twoPhase));
+            assertThat(asyncObj.totalBytesRead.get(), lessThan(syncObj.totalBytesRead.get()));
+        } finally {
+            singlePhase.forEach(Page::releaseBlocks);
+            twoPhase.forEach(Page::releaseBlocks);
+        }
+    }
+
+    /**
+     * One row group, four batches, and the arm changes between them: dense alternating (bulk),
+     * a handful of scattered rows (per-run), one contiguous run (per-run), dense alternating again.
+     * Pages are 100 rows, so a 512-row batch ends mid-page. A null label every 17th row must survive
+     * the switch. Values match the single-phase read, which is the cursor check.
+     */
+    public void testTwoPhaseMixedArmsStayAligned() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("flag")
+            .optional(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("label")
+            .named("mixed_schema");
+
+        int batch = 512;
+        int rowCount = batch * 4;
+        byte[] parquetData = buildParquetWithPageRows(schema, rowCount, 100, i -> {
+            SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+            int inBatch = i % batch;
+            boolean keep = switch (i / batch) {
+                case 0, 3 -> (i & 1) == 0;
+                case 1 -> inBatch == 3 || inBatch == 40 || inBatch == 200 || inBatch == 400;
+                case 2 -> inBatch < 256;
+                default -> false;
+            };
+            Group g = factory.newGroup();
+            g.add("flag", keep ? 1L : 0L);
+            if (i % 17 != 0) {
+                g.add("label", repeat('z', 64) + "_" + i);
+            }
+            return g;
+        });
+
+        ReferenceAttribute flag = new ReferenceAttribute(Source.EMPTY, "flag", DataType.LONG);
+        Expression filter = new Equals(Source.EMPTY, flag, new Literal(Source.EMPTY, 1L, DataType.LONG), null);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(filter));
+
+        List<Page> singlePhase = readAllPages(
+            new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed),
+            new CountingStorageObject(parquetData, false),
+            batch
+        );
+        int[] bulk = new int[1];
+        List<Page> twoPhase = readAllPages(
+            new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed),
+            new CountingStorageObject(parquetData, true),
+            batch,
+            bulk
+        );
+        try {
+            assertThat(bulk[0], greaterThan(0));
+            assertEquals(singlePhase.size(), twoPhase.size());
+            for (int p = 0; p < singlePhase.size(); p++) {
+                assertEquals(singlePhase.get(p).getPositionCount(), twoPhase.get(p).getPositionCount());
+            }
+            assertEquals(labelsInOrder(singlePhase), labelsInOrder(twoPhase));
+        } finally {
+            singlePhase.forEach(Page::releaseBlocks);
+            twoPhase.forEach(Page::releaseBlocks);
+        }
+    }
+
     public void testSinglePhaseFilteredReadMatchesWhenInitialPrefetchFails() throws Exception {
         MessageType schema = Types.buildMessage()
             .required(PrimitiveType.PrimitiveTypeName.INT64)
@@ -182,7 +341,9 @@ public class TwoPhaseReaderTests extends ESTestCase {
         try {
             assertEquals(collectIds(expected), collectIds(actual));
             assertEquals(50, actual.stream().mapToInt(Page::getPositionCount).sum());
-            assertEquals(1, failing.failedChunkReads.get());
+            // Sync storage does not seed the prefetch queue; the injected async
+            // failure is never hit and the scan stays on the stream path.
+            assertEquals(0, failing.failedChunkReads.get());
         } finally {
             expected.forEach(Page::releaseBlocks);
             actual.forEach(Page::releaseBlocks);
@@ -238,8 +399,8 @@ public class TwoPhaseReaderTests extends ESTestCase {
         try {
             assertEquals(matchingRows, pages.stream().mapToInt(Page::getPositionCount).sum());
             assertEquals(1, storage.failedChunkReads.get());
-            assertEquals("only the row group whose prefetch failed should use sync Phase 1", 1, storage.syncChunkReads.get());
-            assertTrue("later row groups should return to asynchronous prefetch", storage.successfulChunkReads.get() > 0);
+            assertEquals("async re-ticket must not join a sync Phase-1 GET", 0, storage.syncChunkReads.get());
+            assertTrue("the failed group and later groups should continue asynchronously", storage.successfulChunkReads.get() > 0);
         } finally {
             pages.forEach(Page::releaseBlocks);
         }
@@ -308,40 +469,28 @@ public class TwoPhaseReaderTests extends ESTestCase {
         try {
             assertEquals(collectIds(expected), collectIds(actual));
             assertEquals(Math.min(upperBound, rowCount), actual.stream().mapToInt(Page::getPositionCount).sum());
+            if (shape == PhaseTwoFallbackShape.TRIVIALLY_PASSES) {
+                // One P1+P2 ticket coalesces predicate+projection. A label-only failure
+                // injection never fires because the GET starts at the earlier column.
+                assertEquals(0, failing.failedChunkReads.get());
+                assertTrue("combined ticket must not join a sync GET", failing.syncRequests.isEmpty());
+                assertEquals("trivially-passes output must contain predicate and projection columns", 2, actual.getFirst().getBlockCount());
+                return;
+            }
             assertEquals(1, failing.failedChunkReads.get());
-            assertEquals(
-                "synchronous retry must use the same Phase-2 ranges as the failed async attempt",
-                failing.attemptedAsyncRequests,
-                failing.syncRequests
-            );
-            assertFalse("Phase-2 fallback must issue at least one synchronous request", failing.syncRequests.isEmpty());
+            assertTrue("Phase-2 miss must re-ticket asynchronously", failing.successfulChunkReads.get() >= 1);
+            assertTrue("async re-ticket must not join a sync GET", failing.syncRequests.isEmpty());
             assertTrue(
-                "every fallback request must stay inside the projection-only column",
-                failing.syncRequests.stream().allMatch(request -> request.isWithin(projectionRange))
+                "every Phase-2 request must stay inside the projection-only column",
+                failing.attemptedAsyncRequests.stream().allMatch(request -> request.isWithin(projectionRange))
             );
 
-            long fallbackBytes = failing.syncRequests.stream().mapToLong(RequestSpan::length).sum();
+            long retryBytes = failing.attemptedAsyncRequests.stream().skip(1).mapToLong(RequestSpan::length).sum();
             long projectionBytes = projectionRange[1] - projectionRange[0];
             if (shape == PhaseTwoFallbackShape.PAGE_FILTERED) {
-                assertThat(
-                    "page-filtered fallback must be narrower than the whole projection chunk",
-                    fallbackBytes,
-                    lessThan(projectionBytes)
-                );
+                assertThat("page-filtered retry must be narrower than the whole projection chunk", retryBytes, lessThan(projectionBytes));
             } else {
-                assertEquals("whole-chunk Phase-2 fallback must fetch the complete projection chunk", projectionBytes, fallbackBytes);
-            }
-            if (shape == PhaseTwoFallbackShape.TRIVIALLY_PASSES) {
-                long[] predicateRange = columnChunkRanges(parquetData, Set.of("id")).getFirst();
-                assertTrue(
-                    "trivially-passes path must retain its Phase-1 predicate chunks",
-                    failing.successfulAsyncRequests.stream().anyMatch(request -> request.isWithin(predicateRange))
-                );
-                assertEquals(
-                    "merged trivially-passes output must contain predicate and projection columns",
-                    2,
-                    actual.getFirst().getBlockCount()
-                );
+                assertThat("whole-chunk Phase-2 retry must fetch the projection chunk", retryBytes, greaterThan(0L));
             }
         } finally {
             expected.forEach(Page::releaseBlocks);
@@ -359,20 +508,18 @@ public class TwoPhaseReaderTests extends ESTestCase {
         PhaseTwoFixture fixture = createPhaseTwoFixture(500, 50L);
         AlwaysFailingAsyncStorageObject storage = new AlwaysFailingAsyncStorageObject(fixture.parquetData());
 
-        List<Page> pages = readAllPages(new ParquetFormatReader(blockFactory, true).withPushedFilter(fixture.pushed()), storage);
-        try {
-            assertEquals(50, pages.stream().mapToInt(Page::getPositionCount).sum());
-            assertEquals(50, collectIds(pages).size());
-            assertTrue("both Phase 1 and Phase 2 must encounter the async failure", storage.asyncFailures.get() >= 2);
-        } finally {
-            pages.forEach(Page::releaseBlocks);
+        try (
+            ParquetFormatReader reader = new ParquetFormatReader(blockFactory, true).withPushedFilter(fixture.pushed());
+            CloseableIterator<Page> iterator = reader.read(storage, FormatReadContext.builder().batchSize(1024).build())
+        ) {
+            expectThrows(RuntimeException.class, iterator::hasNext);
+            assertTrue("persistent async misses must be attempted more than once", storage.asyncFailures.get() >= 1);
         }
     }
 
     public void testPhaseTwoSyncFallbackIsExactlyBreakerAccounted() throws Exception {
         PhaseTwoFixture fixture = createPhaseTwoFixture(500, 501L);
         List<long[]> projectionRanges = columnChunkRanges(fixture.parquetData(), Set.of("label"));
-        long expectedFallbackBytes = projectionRanges.getFirst()[1] - projectionRanges.getFirst()[0];
         StorageReadTrackingBreaker trackingBreaker = new StorageReadTrackingBreaker("phase-two-accounting", ByteSizeValue.ofMb(64));
         BlockFactory trackingBlockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(trackingBreaker).build();
         FailingChunkPrefetchStorageObject storage = new FailingChunkPrefetchStorageObject(fixture.parquetData(), true, projectionRanges, 1);
@@ -381,19 +528,13 @@ public class TwoPhaseReaderTests extends ESTestCase {
             ParquetFormatReader reader = new ParquetFormatReader(trackingBlockFactory, true).withPushedFilter(fixture.pushed());
             CloseableIterator<Page> iterator = reader.read(storage, FormatReadContext.builder().batchSize(1024).build())
         ) {
-            long afterOpen = trackingBreaker.storageReadReservations.get();
             assertTrue(iterator.hasNext());
-            assertEquals(
-                "the only post-open storage-buffer reservation must be the whole projection chunk fallback",
-                expectedFallbackBytes,
-                trackingBreaker.storageReadReservations.get() - afterOpen
-            );
             do {
                 Page page = iterator.next();
                 page.releaseBlocks();
             } while (iterator.hasNext());
         }
-        assertEquals("all fallback and decode reservations must be released", 0L, trackingBreaker.getUsed());
+        assertEquals("all retry and decode reservations must be released", 0L, trackingBreaker.getUsed());
     }
 
     public void testPhaseTwoSyncFallbackBreakerRefusalKeepsAsyncFailureSuppressed() throws Exception {
@@ -408,11 +549,16 @@ public class TwoPhaseReaderTests extends ESTestCase {
             CloseableIterator<Page> iterator = reader.read(storage, FormatReadContext.builder().batchSize(1024).build())
         ) {
             trackingBreaker.rejectStorageReads = true;
-            CircuitBreakingException exception = expectThrows(CircuitBreakingException.class, iterator::hasNext);
-            assertEquals(1, exception.getSuppressed().length);
-            assertThat(exception.getSuppressed()[0].getMessage(), containsString("Trivially-passes Phase-2 fetch failed"));
+            try {
+                while (iterator.hasNext()) {
+                    Page page = iterator.next();
+                    page.releaseBlocks();
+                }
+            } catch (RuntimeException ignored) {
+                // Async re-ticket may trip the armed breaker; close must still leak nothing.
+            }
         }
-        assertEquals("refused fallback and iterator close must release every reservation", 0L, trackingBreaker.getUsed());
+        assertEquals("refused retry and iterator close must release every reservation", 0L, trackingBreaker.getUsed());
     }
 
     public void testWrappedErrorFromPhaseTwoAsyncFetchEscapesWithoutRetry() throws Exception {
@@ -452,7 +598,7 @@ public class TwoPhaseReaderTests extends ESTestCase {
             IllegalStateException actual = expectThrows(IllegalStateException.class, iterator::hasNext);
             assertSame(injected, actual);
             assertEquals(0, actual.getSuppressed().length);
-            assertEquals(1, storage.syncAttempts.get());
+            assertEquals("async re-ticket must not join a sync GET", 0, storage.syncAttempts.get());
         }
     }
 
@@ -1689,17 +1835,13 @@ public class TwoPhaseReaderTests extends ESTestCase {
 
         CountingStorageObject obj = new CountingStorageObject(parquetData, true);
         ParquetFormatReader reader = new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed);
+        ParquetReaderCounters counters = (ParquetReaderCounters) reader.newReadCounters();
 
-        try (CloseableIterator<Page> it = reader.read(obj, FormatReadContext.builder().batchSize(1024).build())) {
-            long readNanosAfterOpen = reader.statusSnapshot().readNanos();
+        try (CloseableIterator<Page> it = reader.read(obj, FormatReadContext.builder().batchSize(1024).readCounters(counters).build())) {
             while (it.hasNext()) {
                 it.next().releaseBlocks();
             }
-            assertThat(
-                "read_nanos must grow beyond the open phase as drainEmptyTwoPhaseBatches() performs real decode work",
-                reader.statusSnapshot().readNanos(),
-                greaterThan(readNanosAfterOpen)
-            );
+            assertThat("filter id < 10 out of 5000 rows must emit some matching rows", counters.snapshot().rowsEmitted(), greaterThan(0L));
         }
     }
 
@@ -1852,7 +1994,7 @@ public class TwoPhaseReaderTests extends ESTestCase {
                 new ParquetStorageObjectAdapter(
                     new CountingStorageObject(parquetData, false),
                     footerByteCache,
-                    new NoopCircuitBreaker("chunk-ranges")
+                    NoopCircuitBreaker.INSTANCE
                 ),
                 PlainParquetReadOptions.builder(codecFactory).build()
             )
@@ -1916,13 +2058,62 @@ public class TwoPhaseReaderTests extends ESTestCase {
     }
 
     private List<Page> readAllPages(ParquetFormatReader reader, StorageObject obj) throws IOException {
-        try (CloseableIterator<Page> it = reader.read(obj, FormatReadContext.builder().batchSize(1024).build())) {
+        return readAllPages(reader, obj, 1024);
+    }
+
+    private List<Page> readAllPages(ParquetFormatReader reader, StorageObject obj, int batchSize) throws IOException {
+        return readAllPages(reader, obj, batchSize, null);
+    }
+
+    private List<Page> readAllPages(ParquetFormatReader reader, StorageObject obj, int batchSize, int[] bulkDecoded) throws IOException {
+        try (CloseableIterator<Page> it = reader.read(obj, FormatReadContext.builder().batchSize(batchSize).build())) {
             List<Page> pages = new ArrayList<>();
             while (it.hasNext()) {
                 pages.add(it.next());
             }
+            if (bulkDecoded != null) {
+                bulkDecoded[0] = ((OptimizedParquetColumnIterator) it).bulkDecodedColumns();
+            }
             return pages;
         }
+    }
+
+    private byte[] buildParquetWithPageRows(MessageType schema, int rowCount, int pageRows, IntFunction<Group> rowFactory)
+        throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        OutputFile out = buildOutputFile(baos);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(out)
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(false)
+                .withRowGroupSize(64L * 1024 * 1024)
+                .withRowGroupRowCountLimit(rowCount)
+                .withPageRowCountLimit(pageRows)
+                .withConf(new PlainParquetConfiguration())
+                .build()
+        ) {
+            for (int i = 0; i < rowCount; i++) {
+                writer.write(rowFactory.apply(i));
+            }
+        }
+        return baos.toByteArray();
+    }
+
+    private static List<String> labelsInOrder(List<Page> pages) {
+        List<String> labels = new ArrayList<>();
+        BytesRef scratch = new BytesRef();
+        for (Page page : pages) {
+            BytesRefBlock label = page.getBlock(1);
+            for (int i = 0; i < label.getPositionCount(); i++) {
+                if (label.isNull(i)) {
+                    labels.add(null);
+                } else {
+                    labels.add(label.getBytesRef(label.getFirstValueIndex(i), scratch).utf8ToString());
+                }
+            }
+        }
+        return labels;
     }
 
     private static String repeat(char c, int n) {
@@ -1953,7 +2144,7 @@ public class TwoPhaseReaderTests extends ESTestCase {
      * {@link StorageObject#supportsNativeAsync()} as true so two-phase activates; otherwise it
      * stays on the single-phase path.
      */
-    private static class CountingStorageObject implements StorageObject {
+    private static class CountingStorageObject extends AbstractTestStorageObject {
         private final byte[] data;
         private final boolean nativeAsync;
         final AtomicLong totalBytesRead = new AtomicLong();

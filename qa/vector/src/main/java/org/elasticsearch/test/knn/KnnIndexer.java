@@ -47,8 +47,10 @@ import org.apache.lucene.store.ReadAdvice;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.PrintStreamInfoStream;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.StandardIOBehaviorHint;
 import org.elasticsearch.index.store.FsDirectoryFactory;
+import org.elasticsearch.index.store.ShardCodecStateDirectory;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -288,9 +290,10 @@ public class KnnIndexer {
         Directory dir = FSDirectory.open(indexPath);
         if (dir instanceof MMapDirectory mmapDir) {
             mmapDir.setReadAdvice(getReadAdviceFunc()); // enable madvise
-            return new FsDirectoryFactory.HybridDirectory(NativeFSLockFactory.INSTANCE, mmapDir, 64);
+            dir = new FsDirectoryFactory.HybridDirectory(NativeFSLockFactory.INSTANCE, mmapDir, 64);
         }
-        return dir;
+        // per-shard codec state, as a shard's Store provides it; each call starts with empty state, as a shard does when it opens
+        return ShardCodecStateDirectory.wrap(dir);
     }
 
     /**
@@ -424,10 +427,12 @@ public class KnnIndexer {
     public static class PartitionDocumentFactory implements DocumentFactory {
         private final String[] docPartitionIds;
         private final int[] docOrdinals;
+        private final boolean sliced;
 
-        public PartitionDocumentFactory(String[] docPartitionIds, int[] docOrdinals) {
+        public PartitionDocumentFactory(String[] docPartitionIds, int[] docOrdinals, boolean sliced) {
             this.docPartitionIds = docPartitionIds;
             this.docOrdinals = docOrdinals;
+            this.sliced = sliced;
         }
 
         @Override
@@ -435,7 +440,11 @@ public class KnnIndexer {
             Document doc = new Document();
             doc.add(vectorField);
             doc.add(new StringField(ID_FIELD, Integer.toString(docOrdinals[docOrd]), Field.Store.YES));
-            doc.add(SortedDocValuesField.indexedField(PARTITION_ID_FIELD, new BytesRef(docPartitionIds[docOrd])));
+            final String partitionId = docPartitionIds[docOrd];
+            doc.add(SortedDocValuesField.indexedField(PARTITION_ID_FIELD, new BytesRef(partitionId)));
+            if (sliced) {
+                doc.add(SortedDocValuesField.indexedField(SliceIndexing.SLICE_KEY_FIELD_NAME, SliceIndexing.encodeSliceKey(partitionId)));
+            }
             return doc;
         }
     }

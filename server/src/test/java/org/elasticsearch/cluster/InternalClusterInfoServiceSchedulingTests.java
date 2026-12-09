@@ -50,6 +50,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import static org.elasticsearch.cluster.InternalClusterInfoService.INTERNAL_CLUSTER_INFO_UPDATE_INTERVAL_SETTING;
 import static org.hamcrest.Matchers.equalTo;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
@@ -132,7 +133,8 @@ public class InternalClusterInfoServiceSchedulingTests extends ESTestCase {
             mockCacheSizesAndCommitmentCollector,
             PartitionSizeCollector.EMPTY,
             nodeUsageStatsForThreadPoolsCollector,
-            SearchLaneRequirementsCollector.EMPTY
+            SearchLaneRequirementsCollector.EMPTY,
+            SearchLoadMetricsCollector.EMPTY
         );
         final WriteLoadConstraintMonitor usageMonitor = spy(
             new WriteLoadConstraintMonitor(
@@ -186,7 +188,7 @@ public class InternalClusterInfoServiceSchedulingTests extends ESTestCase {
             assertThat(client.requestCount, equalTo(initialRequestCount + 2));
             verify(mockEstimatedHeapUsageCollector).collectEstimatedHeapUsage(any()); // Should have polled for heap usage
             verify(mockCacheSizesAndCommitmentCollector).collectCacheSizesAndCommitmentStats(any(), any());
-            verify(nodeUsageStatsForThreadPoolsCollector).collectUsageStats(any(), any(), any());
+            verify(nodeUsageStatsForThreadPoolsCollector).collectUsageStats(any(), any(), anyBoolean(), any());
             assertThat(clusterInfoService.getClusterInfo().getShardCacheRequirements(), equalTo(shardCacheRequirements));
             assertThat(clusterInfoService.getClusterInfo().getNodeCacheSizeAndCommitments(), equalTo(nodeCacheSizeAndCommitments));
         }
@@ -243,7 +245,7 @@ public class InternalClusterInfoServiceSchedulingTests extends ESTestCase {
             assertThat(client.requestCount, equalTo(initialRequestCount + 2)); // should have run two client requests per interval
             verify(mockEstimatedHeapUsageCollector).collectEstimatedHeapUsage(any()); // Should poll for heap usage once per interval
             verify(mockCacheSizesAndCommitmentCollector).collectCacheSizesAndCommitmentStats(any(), any());
-            verify(nodeUsageStatsForThreadPoolsCollector).collectUsageStats(any(), any(), any());
+            verify(nodeUsageStatsForThreadPoolsCollector).collectUsageStats(any(), any(), anyBoolean(), any());
         }
 
         final AtomicBoolean failMaster2 = new AtomicBoolean();

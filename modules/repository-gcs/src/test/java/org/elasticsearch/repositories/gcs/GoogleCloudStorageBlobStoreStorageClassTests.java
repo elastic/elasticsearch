@@ -108,7 +108,12 @@ public class GoogleCloudStorageBlobStoreStorageClassTests extends ESTestCase {
         secureSettings.setFile(CREDENTIALS_FILE_SETTING.getConcreteSettingForNamespace(client).getKey(), createServiceAccount(random()));
         clientSettings.setSecureSettings(secureSettings);
 
-        final GoogleCloudStorageService service = new GoogleCloudStorageService(clusterService, TestProjectResolvers.DEFAULT_PROJECT_ONLY);
+        var clientsManager = new GoogleCloudStorageClientsManager(
+            clusterService,
+            new GoogleCloudStorageClientBuilder(),
+            TestProjectResolvers.DEFAULT_PROJECT_ONLY.supportsMultipleProjects()
+        );
+        final GoogleCloudStorageService service = new GoogleCloudStorageService(clusterService.getSettings(), clientsManager);
         service.refreshAndClearCache(GoogleCloudStorageClientSettings.load(clientSettings.build()));
 
         final GoogleCloudStorageBlobStore blobStore = new GoogleCloudStorageBlobStore(
@@ -206,7 +211,7 @@ public class GoogleCloudStorageBlobStoreStorageClassTests extends ESTestCase {
         assertStorageClass(null, sourceBlobName);
 
         // copy with SNAPSHOT_DATA purpose so the destination is assigned the configured data storage class
-        container.copyBlob(OperationPurpose.SNAPSHOT_DATA, container, sourceBlobName, destBlobName, data.length);
+        container.copyBlob(OperationPurpose.SNAPSHOT_DATA, container, sourceBlobName, destBlobName, data.length, null);
 
         assertStorageClass(dataStorageClass, destBlobName);
     }
@@ -223,7 +228,7 @@ public class GoogleCloudStorageBlobStoreStorageClassTests extends ESTestCase {
         assertStorageClass(null, sourceBlobName);
 
         // copy with SNAPSHOT_METADATA purpose so the destination is assigned the configured metadata storage class
-        container.copyBlob(OperationPurpose.SNAPSHOT_METADATA, container, sourceBlobName, destBlobName, data.length);
+        container.copyBlob(OperationPurpose.SNAPSHOT_METADATA, container, sourceBlobName, destBlobName, data.length, null);
 
         assertStorageClass(metadataStorageClass, destBlobName);
     }

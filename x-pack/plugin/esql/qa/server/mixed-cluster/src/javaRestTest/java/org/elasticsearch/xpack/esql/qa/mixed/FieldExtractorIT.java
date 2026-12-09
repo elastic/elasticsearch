@@ -9,13 +9,18 @@ package org.elasticsearch.xpack.esql.qa.mixed;
 
 import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
 
+import org.elasticsearch.Version;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.test.TestClustersThreadFilter;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
-import org.elasticsearch.test.cluster.util.Version;
+import org.elasticsearch.xpack.esql.AssertWarnings;
+import org.elasticsearch.xpack.esql.qa.rest.EsqlDataSourceMixedClusterTestSupport;
 import org.elasticsearch.xpack.esql.qa.rest.FieldExtractorTestCase;
 import org.hamcrest.Matcher;
 import org.junit.ClassRule;
+
+import java.util.List;
+import java.util.regex.Pattern;
 
 import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.equalTo;
@@ -37,20 +42,28 @@ public class FieldExtractorIT extends FieldExtractorTestCase {
 
     @Override
     protected Matcher<Integer> pidMatcher() {
-        // TODO these should all always return null because the parent is nested
+        // Older nodes can still load nested pid from _source in STORED mode.
         return preference == MappedFieldType.FieldExtractPreference.STORED ? anyOf(equalTo(111), nullValue()) : nullValue(Integer.class);
     }
 
     @Override
+    protected AssertWarnings withoutKeysWarnings() {
+        if (EsqlDataSourceMixedClusterTestSupport.bwcVersion().onOrAfter(Version.V_9_4_5)) {
+            return super.withoutKeysWarnings();
+        }
+        // Nodes before 9.4.5 have no loader for a name under a flattened field, and warn that they read null for it
+        return new AssertWarnings.AllowedRegexes(
+            List.of(
+                Pattern.compile(Pattern.quote("Field [attrs.bar] cannot be retrieved, it is unsupported or not indexed; returning null"))
+            )
+        );
+    }
+
+    @Override
     protected void canUsePragmasOk() {
-        String bwc = System.getProperty("tests.old_cluster_version");
-        if (bwc == null) {
-            bwc = System.getProperty("tests.serverless.bwc_stack_version");
-        }
-        if (bwc == null) {
-            throw new AssertionError("can't find bwc version");
-        }
-        Version oldVersion = Version.fromString(bwc);
-        assumeTrue("pragma ok not supported", oldVersion.onOrAfter("8.16.0"));
+        assumeTrue(
+            "pragma ok not supported",
+            EsqlDataSourceMixedClusterTestSupport.bwcVersion().onOrAfter(org.elasticsearch.Version.V_8_16_0)
+        );
     }
 }

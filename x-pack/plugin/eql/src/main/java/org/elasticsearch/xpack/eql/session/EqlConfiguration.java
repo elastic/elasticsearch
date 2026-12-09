@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.eql.session;
 
 import org.elasticsearch.action.ResolvedIndexExpressions;
+import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.core.Nullable;
@@ -16,6 +17,7 @@ import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.search.fetch.subphase.FieldAndFormat;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.eql.action.EqlSearchTask;
+import org.elasticsearch.xpack.eql.action.RequestDefaults;
 
 import java.time.ZoneId;
 import java.util.List;
@@ -34,9 +36,15 @@ public class EqlConfiguration extends org.elasticsearch.xpack.ql.session.Configu
     private final int maxSamplesPerKey;
     private final boolean allowPartialSearchResults;
     private final boolean allowPartialSequenceResults;
+    private final boolean ccsMinimizeRoundtrips;
     private final String projectRouting;
     private final boolean crossProjectEnabled;
     private final ResolvedIndexExpressions resolvedIndexExpressions;
+    // A merged field-caps response the caller already resolved for these indices (e.g. the ES|QL EQL source command),
+    // letting the engine plan against it instead of issuing its own _field_caps. Coordinator-local like
+    // EqlSearchRequest.resolvedTargetProjects: never serialized, because a caller's resolution describes the caller's
+    // view of the mapping — a cross-cluster-proxied request must re-resolve on the executing cluster.
+    private final transient FieldCapabilitiesResponse preResolvedFieldCaps;
 
     @Nullable
     private final QueryBuilder filter;
@@ -85,7 +93,9 @@ public class EqlConfiguration extends org.elasticsearch.xpack.ql.session.Configu
             taskId,
             task,
             false,
-            null
+            null,
+            null,
+            RequestDefaults.CCS_MINIMIZE_ROUNDTRIPS
         );
     }
 
@@ -109,7 +119,9 @@ public class EqlConfiguration extends org.elasticsearch.xpack.ql.session.Configu
         TaskId taskId,
         EqlSearchTask task,
         boolean crossProjectEnabled,
-        ResolvedIndexExpressions resolvedIndexExpressions
+        ResolvedIndexExpressions resolvedIndexExpressions,
+        @Nullable FieldCapabilitiesResponse preResolvedFieldCaps,
+        boolean ccsMinimizeRoundtrips
     ) {
         super(zi, username, clusterName);
 
@@ -127,9 +139,17 @@ public class EqlConfiguration extends org.elasticsearch.xpack.ql.session.Configu
         this.maxSamplesPerKey = maxSamplesPerKey;
         this.allowPartialSearchResults = allowPartialSearchResults;
         this.allowPartialSequenceResults = allowPartialSequenceResults;
+        this.ccsMinimizeRoundtrips = ccsMinimizeRoundtrips;
         this.projectRouting = projectRouting;
         this.crossProjectEnabled = crossProjectEnabled;
         this.resolvedIndexExpressions = resolvedIndexExpressions;
+        this.preResolvedFieldCaps = preResolvedFieldCaps;
+    }
+
+    /** The caller-supplied merged field-caps for these indices, or {@code null} if the engine should self-resolve. */
+    @Nullable
+    FieldCapabilitiesResponse preResolvedFieldCaps() {
+        return preResolvedFieldCaps;
     }
 
     public boolean crossProjectEnabled() {
@@ -146,6 +166,10 @@ public class EqlConfiguration extends org.elasticsearch.xpack.ql.session.Configu
 
     public String[] indices() {
         return indices;
+    }
+
+    public String[] originalIndices() {
+        return originalIndices;
     }
 
     public String indexAsWildcard() {
@@ -170,6 +194,10 @@ public class EqlConfiguration extends org.elasticsearch.xpack.ql.session.Configu
 
     public boolean allowPartialSequenceResults() {
         return allowPartialSequenceResults;
+    }
+
+    public boolean ccsMinimizeRoundtrips() {
+        return ccsMinimizeRoundtrips;
     }
 
     public QueryBuilder filter() {

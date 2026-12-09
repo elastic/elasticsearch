@@ -13,11 +13,13 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedTimestamp;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.Substring;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThanOrEqual;
-import org.elasticsearch.xpack.esql.optimizer.rules.logical.promql.TranslatePromqlToEsqlPlan;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.parser.PromqlParser;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
@@ -31,6 +33,7 @@ import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.InstantSelector;
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
+import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatchers;
 
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -59,7 +62,6 @@ final class PrometheusPlanBuilderUtils {
     static final String METRIC_NAME_FIELD = "metric_name";
 
     private static final String METRICS_PREFIX = "metrics.";
-    private static final String METRICS_PREFIX_REGEX = "metrics\\.(";
 
     /**
      * Query settings applied to every ESQL statement issued by Prometheus REST handlers.
@@ -104,6 +106,12 @@ final class PrometheusPlanBuilderUtils {
     static List<InstantSelector> parseInstantSelectors(List<String> matchSelectors) {
         List<InstantSelector> result = new ArrayList<>();
         PromqlParser parser = new PromqlParser();
+        try {
+            // Guard the batch total: each selector is also guarded individually when parsed below.
+            PromqlParser.validateBatch(matchSelectors);
+        } catch (ParsingException e) {
+            throw new IllegalArgumentException("Invalid match[] selectors: " + e.getMessage(), e);
+        }
         for (String selector : matchSelectors) {
             LogicalPlan parsed;
             try {
@@ -163,7 +171,7 @@ final class PrometheusPlanBuilderUtils {
                     // Non-equality "__name__" matchers (e.g. {__name__!="foo"}, {__name__=~"bar"}) cannot use
                     // selector.series(). Use the "__name__" label; series without it are excluded.
                     Expression nameField = new UnresolvedAttribute(Source.EMPTY, LabelMatcher.NAME);
-                    Expression matcherCond = TranslatePromqlToEsqlPlan.emitMatcherConditionExpression(Source.EMPTY, nameField, matcher);
+                    Expression matcherCond = LabelMatchers.condition(Source.EMPTY, nameField, matcher);
                     if (matcherCond != null) {
                         conditions.add(combineAnd(List.of(new IsNotNull(Source.EMPTY, nameField), matcherCond)));
                     }
@@ -174,7 +182,7 @@ final class PrometheusPlanBuilderUtils {
 
             // Regular label matcher, e.g. job="myjob".
             Expression labelField = new UnresolvedAttribute(Source.EMPTY, matcher.name());
-            Expression cond = TranslatePromqlToEsqlPlan.emitMatcherConditionExpression(Source.EMPTY, labelField, matcher);
+            Expression cond = LabelMatchers.condition(Source.EMPTY, labelField, matcher);
             if (cond != null) {
                 conditions.add(cond);
             }
@@ -209,11 +217,7 @@ final class PrometheusPlanBuilderUtils {
                     conditions.add(buildNullableNameHint(matcher));
                 }
             } else {
-                Expression cond = TranslatePromqlToEsqlPlan.emitMatcherConditionExpression(
-                    Source.EMPTY,
-                    new UnresolvedAttribute(Source.EMPTY, matcher.name()),
-                    matcher
-                );
+                Expression cond = LabelMatchers.condition(Source.EMPTY, new UnresolvedAttribute(Source.EMPTY, matcher.name()), matcher);
                 if (cond != null) {
                     conditions.add(cond);
                 }
@@ -224,7 +228,7 @@ final class PrometheusPlanBuilderUtils {
 
     private static Expression buildNullableNameHint(LabelMatcher matcher) {
         Expression nameField = new UnresolvedAttribute(Source.EMPTY, LabelMatcher.NAME);
-        Expression matcherCond = TranslatePromqlToEsqlPlan.emitMatcherConditionExpression(Source.EMPTY, nameField, matcher);
+        Expression matcherCond = LabelMatchers.condition(Source.EMPTY, nameField, matcher);
         return combineOr(List.of(new IsNull(Source.EMPTY, nameField), matcherCond));
     }
 
@@ -232,7 +236,7 @@ final class PrometheusPlanBuilderUtils {
      * Converts an InstantSelector's non-exact {@code __name__} matchers into a single AND expression
      * evaluated against {@link #METRIC_NAME_FIELD}. Returns {@code null} if no such matchers exist.
      *
-     * <p>No {@code IsNotNull} wrapper is added: {@link TranslatePromqlToEsqlPlan#emitMatcherConditionExpression}
+     * <p>No {@code IsNotNull} wrapper is added: {@link LabelMatchers#condition}
      * already handles the null/empty-string case by emitting {@code IsNull(field) OR NOT(matcher)}
      * when the matcher automaton accepts the empty string (e.g. for NEQ). Adding an outer
      * {@code IsNotNull} would cancel that {@code IsNull} branch and incorrectly exclude series whose
@@ -250,34 +254,39 @@ final class PrometheusPlanBuilderUtils {
         return conditions.isEmpty() ? null : combineAnd(conditions);
     }
 
+    /**
+     * A metric stored as {@code metrics.<name>} is matched on {@code <name>}, the name the matcher is written against. A
+     * literal is compared with the prefix prepended; a regex is matched on the name after the prefix, so that an anchor
+     * such as the {@code ^} of {@code ^system.*} holds at the start of the name rather than of the prefix.
+     */
     private static Expression translateMetricNameMatcher(Expression metricNameField, LabelMatcher matcher) {
-        Expression rawMetricNameCondition = TranslatePromqlToEsqlPlan.emitMatcherConditionExpression(
-            Source.EMPTY,
-            metricNameField,
-            matcher
-        );
-        Expression prefixedMetricNameCondition = TranslatePromqlToEsqlPlan.emitMatcherConditionExpression(
-            Source.EMPTY,
-            metricNameField,
-            prefixedMetricNameMatcher(matcher)
-        );
+        Expression rawMetricNameCondition = LabelMatchers.condition(Source.EMPTY, metricNameField, matcher);
+        Expression prefixedMetricNameCondition;
+        if (matcher.matcher().isRegex()) {
+            Expression prefixed = new StartsWith(Source.EMPTY, metricNameField, Literal.keyword(Source.EMPTY, METRICS_PREFIX));
+            Expression unprefixedName = new Substring(
+                Source.EMPTY,
+                metricNameField,
+                Literal.integer(Source.EMPTY, METRICS_PREFIX.length() + 1),
+                null
+            );
+            Expression unprefixedNameCondition = LabelMatchers.condition(Source.EMPTY, unprefixedName, matcher);
+            prefixedMetricNameCondition = matcher.isNegation()
+                ? combineOr(List.of(new Not(Source.EMPTY, prefixed), unprefixedNameCondition))
+                : combineAnd(List.of(prefixed, unprefixedNameCondition));
+        } else {
+            List<String> values = matcher.values().stream().map(value -> METRICS_PREFIX + value).toList();
+            prefixedMetricNameCondition = LabelMatchers.condition(
+                Source.EMPTY,
+                metricNameField,
+                new LabelMatcher(matcher.name(), values, matcher.matcher())
+            );
+        }
         return switch (matcher.matcher()) {
             case REG -> combineOr(List.of(rawMetricNameCondition, prefixedMetricNameCondition));
             case NEQ, NREG -> combineAnd(List.of(rawMetricNameCondition, prefixedMetricNameCondition));
             case EQ -> throw new IllegalArgumentException("exact __name__ matchers are handled before info nodes");
         };
-    }
-
-    private static LabelMatcher prefixedMetricNameMatcher(LabelMatcher matcher) {
-        List<String> values = matcher.values().stream().map(value -> prefixedMetricNameValue(value, matcher.matcher())).toList();
-        return new LabelMatcher(matcher.name(), values, matcher.matcher());
-    }
-
-    private static String prefixedMetricNameValue(String value, LabelMatcher.Matcher matcher) {
-        if (matcher.isRegex()) {
-            return METRICS_PREFIX_REGEX + value + ")";
-        }
-        return METRICS_PREFIX + value;
     }
 
     /**

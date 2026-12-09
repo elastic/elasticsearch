@@ -7,12 +7,14 @@
 
 package org.elasticsearch.xpack.downsample;
 
+import com.carrotsearch.randomizedtesting.annotations.Name;
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
+import org.elasticsearch.test.cluster.util.resource.Resource;
 import org.elasticsearch.test.rest.yaml.ClientYamlTestCandidate;
 import org.elasticsearch.test.rest.yaml.ESClientYamlSuiteTestCase;
 import org.junit.ClassRule;
@@ -28,7 +30,10 @@ public class DownsampleWithSecurityRestIT extends ESClientYamlSuiteTestCase {
         .module("x-pack-analytics")     // for histogram
         .setting("xpack.license.self_generated.type", "trial")
         .setting("xpack.security.enabled", "true")
+        .rolesFile(Resource.fromClasspath("roles.yml"))
         .user(USERNAME, PASSWORD)
+        // A user with index privileges only, see downsample-with-security/10_basic.yml
+        .user("downsample_limited_user", "limited-password", "downsample_limited_role", false)
         .build();
 
     @Override
@@ -36,7 +41,7 @@ public class DownsampleWithSecurityRestIT extends ESClientYamlSuiteTestCase {
         return cluster.getHttpAddresses();
     }
 
-    public DownsampleWithSecurityRestIT(final ClientYamlTestCandidate testCandidate) {
+    public DownsampleWithSecurityRestIT(@Name("yaml") final ClientYamlTestCandidate testCandidate) {
         super(testCandidate);
     }
 

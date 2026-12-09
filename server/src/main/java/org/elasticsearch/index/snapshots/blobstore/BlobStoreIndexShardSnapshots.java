@@ -10,9 +10,11 @@
 package org.elasticsearch.index.snapshots.blobstore;
 
 import org.elasticsearch.common.util.CollectionUtils;
+import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.common.xcontent.XContentParserUtils;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.snapshots.blobstore.BlobStoreIndexShardSnapshot.FileInfo;
+import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.store.StoreFileMetadata;
 import org.elasticsearch.snapshots.SnapshotId;
 import org.elasticsearch.xcontent.ToXContentFragment;
@@ -24,7 +26,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.IdentityHashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -47,6 +49,7 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
     private BlobStoreIndexShardSnapshots(Map<String, FileInfo> files, List<SnapshotFiles> shardSnapshots) {
         this.shardSnapshots = List.copyOf(shardSnapshots);
         this.files = files;
+        assert assertFilesMatchSnapshots();
     }
 
     /**
@@ -122,6 +125,22 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
     }
 
     /**
+     * The total length of the data blobs that the retained snapshots of this shard reference. A blob that several snapshots share counts
+     * once, and a file whose contents are inlined in the metadata has no blob and counts for nothing.
+     *
+     * @throws ArithmeticException if the total does not fit in a {@code long}, rather than reporting a wrapped, wrong size
+     */
+    public long retainedBlobBytes() {
+        long total = 0;
+        for (FileInfo fileInfo : files.values()) {
+            if (fileInfo.metadata().hashEqualsContents() == false) {
+                total = Math.addExact(total, fileInfo.length());
+            }
+        }
+        return total;
+    }
+
+    /**
      * Returns list of snapshots
      *
      * @return list of snapshots
@@ -130,40 +149,36 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
         return this.shardSnapshots;
     }
 
-    // index of Lucene file name to collection of file info in the repository
-    // lazy computed because building this is map is rather expensive and only needed for the snapshot create operation
-    private Map<String, Collection<FileInfo>> physicalFiles;
+    public record FilesForSnapshot(Collection<FileInfo> reusableFiles, Collection<StoreFileMetadata> newFiles) {}
 
     /**
-     * Finds reference to a snapshotted file by its {@link StoreFileMetadata}
+     * Partitions the snapshot's files to the ones that are reusable (i.e., can be reused by the snapshot)
+     * and the ones that are new (i.e., first time appear in this snapshot).
      *
-     * @param storeFileMetadata store file metadata to find file info for
-     * @return the file info that matches the specified physical file or null if the file is not present in any of snapshots
+     * @param fileNames Lucene filenames to match, each present in {@code metadata}
+     * @param metadata metadata for the current commit
+     * @return reusable and new files for the snapshot
      */
-    public FileInfo findPhysicalIndexFile(StoreFileMetadata storeFileMetadata) {
-        var p = this.physicalFiles;
-        if (p == null) {
-            p = new HashMap<>();
-            for (SnapshotFiles snapshot : shardSnapshots) {
-                for (FileInfo fileInfo : snapshot.indexFiles()) {
-                    // we use identity hash set since we lookup all instances from the same map and thus equality == instance equality
-                    // and we don't want to add the same file to the map multiple times
-                    p.computeIfAbsent(fileInfo.physicalName(), k -> Collections.newSetFromMap(new IdentityHashMap<>()))
-                        .add(files.get(fileInfo.name()));
-                }
-            }
-            physicalFiles = p;
+    public FilesForSnapshot partitionSnapshotFiles(Collection<String> fileNames, Store.MetadataSnapshot metadata) {
+        final Map<String, StoreFileMetadata> remainingFilesByName = new HashMap<>(fileNames.size());
+
+        for (String fileName : fileNames) {
+            final StoreFileMetadata currentFileMetadata = metadata.get(fileName);
+            remainingFilesByName.put(fileName, currentFileMetadata);
         }
-        final var found = p.get(storeFileMetadata.name());
-        if (found == null) {
-            return null;
-        }
-        for (FileInfo fileInfo : found) {
-            if (fileInfo.isSame(storeFileMetadata)) {
-                return fileInfo;
+
+        final List<FileInfo> reusableFiles = new ArrayList<>();
+
+        for (FileInfo candidate : files.values()) {
+            final String name = candidate.physicalName();
+            final StoreFileMetadata currentFile = remainingFilesByName.get(name);
+            if (currentFile != null && candidate.isSame(currentFile)) {
+                reusableFiles.add(candidate);
+                remainingFilesByName.remove(name);
             }
         }
-        return null;
+
+        return new FilesForSnapshot(reusableFiles, remainingFilesByName.values());
     }
 
     /**
@@ -249,8 +264,21 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
         builder.endArray();
         // Then we list all snapshots with list of all blobs that are used by the snapshot
         builder.startObject(Fields.SNAPSHOTS);
+        final Set<String> snapshotNames = Sets.newHashSetWithExpectedSize(shardSnapshots.size());
         for (SnapshotFiles snapshot : shardSnapshots) {
-            builder.startObject(snapshot.snapshot());
+            final String snapshotName = snapshot.snapshot();
+            if (snapshotNames.add(snapshotName) == false) {
+                // Almost impossible but can happen with legacy numbered shard gens, or post-corruption rebuilding, or multiple clusters
+                // taking snapshots at once; the resulting metadata won't be readable because snapshotName is an object key, so we'd best
+                // just not even write it.
+                //
+                // Failing here may leave a partially-written object but that's ok, nothing is going to read that object (e.g. in a
+                // `FsRepository` it's either a `pending-*` file or an `index-${UUID}` with a fresh UUID), so the repository remains fully
+                // readable in this state. Subsequent writes may continue to fail in the same way. Some later operation (e.g. deleting the
+                // snapshot with the duplicate name, or every snapshot containing this index) will clean up any leftovers.
+                throw new IllegalStateException("duplicate snapshot name [" + snapshotName + "]");
+            }
+            builder.startObject(snapshotName);
             builder.startArray(Fields.FILES);
             for (FileInfo fileInfo : snapshot.indexFiles()) {
                 builder.value(fileInfo.name());
@@ -269,6 +297,19 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
 
     public static boolean areIntegrityAssertionsEnabled() {
         return INTEGRITY_ASSERTIONS_ENABLED;
+    }
+
+    // assert that every file in `files` is referenced by at least one snapshot and vice versa (i.e., there's no file that is
+    // referenced by a snapshot that is not in `files`)
+    private boolean assertFilesMatchSnapshots() {
+        final Set<String> referenced = new HashSet<>();
+        for (SnapshotFiles snapshot : shardSnapshots) {
+            for (FileInfo fileInfo : snapshot.indexFiles()) {
+                referenced.add(fileInfo.name());
+            }
+        }
+        assert referenced.equals(files.keySet()) : "files " + files.keySet() + " do not match snapshot references " + referenced;
+        return true;
     }
 
     public static BlobStoreIndexShardSnapshots fromXContent(XContentParser parser) throws IOException {

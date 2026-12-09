@@ -22,7 +22,9 @@ import org.junit.ClassRule;
 
 import java.util.Objects;
 
-@TimeoutSuite(millis = 60 * TimeUnits.MINUTE)
+// One multi-project check of the x-pack YAML corpus. 100 minutes because the corpus
+// outgrew 60 on a one-processor node, not because a case is slow. Splitting it does not make sense.
+@TimeoutSuite(millis = 100 * TimeUnits.MINUTE)
 public class XpackWithMultipleProjectsClientYamlTestSuiteIT extends MultipleProjectsClientYamlSuiteTestCase {
     @ClassRule
     public static ElasticsearchCluster cluster = ElasticsearchCluster.local()
@@ -54,6 +56,9 @@ public class XpackWithMultipleProjectsClientYamlTestSuiteIT extends MultipleProj
         .configFile("testnode.crt", Resource.fromClasspath("/org/elasticsearch/xpack/security/transport/ssl/certs/simple/testnode.crt"))
         .configFile("service_tokens", Resource.fromClasspath("service_tokens"))
         .user(USER, PASS)
+        // A user with index privileges only, see downsample-with-security/10_basic.yml
+        .rolesFile(Resource.fromClasspath("roles.yml"))
+        .user("downsample_limited_user", "limited-password", "downsample_limited_role", false)
         .feature(FeatureFlag.TIME_SERIES_MODE)
         .systemProperty("es.queryable_built_in_roles_enabled", () -> {
             final String enabled = System.getProperty("es.queryable_built_in_roles_enabled");

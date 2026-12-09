@@ -25,6 +25,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.into.IntoOptions;
 import org.elasticsearch.xpack.esql.into.IntoStats;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
+import org.elasticsearch.xpack.esql.plan.logical.show.ShowInfo;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
@@ -49,7 +50,7 @@ public class Into extends UnaryPlan
         PipelineBreaker,
         PostAnalysisPlanVerificationAware,
         PostAnalysisVerificationAware {
-    public static final String UNSUPPORTED_SOURCE = "INTO does not currently support remote clusters as a source";
+    public static final String UNSUPPORTED_SOURCE = "INTO currently only supports ROW, SHOW or local FROM or TS as a source";
     public static final String UNBOUNDED_SORT = "INTO cannot be preceded by an unbounded SORT [{}], since indices are not sorted: "
         + "add a LIMIT after the SORT, or remove the SORT";
 
@@ -159,9 +160,14 @@ public class Into extends UnaryPlan
     }
 
     private static boolean unsupportedSource(LogicalPlan child) {
-        return child.anyMatch(
-            p -> p instanceof EsRelation relation && LOCAL_ONLY.containsAll(relation.originalIndices().keySet()) == false
-        );
+        return child.anyMatch(p -> p instanceof LeafPlan && isSupportedSource(p) == false);
+    }
+
+    /** An explicit list, so that a source added later is not allowed by default without a test. */
+    private static boolean isSupportedSource(LogicalPlan leaf) {
+        return leaf instanceof Row
+            || leaf instanceof ShowInfo
+            || (leaf instanceof EsRelation relation && LOCAL_ONLY.containsAll(relation.originalIndices().keySet()));
     }
 
     @Override

@@ -15,8 +15,17 @@ import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.common.Failure;
+import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.FileList;
+import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
+import org.elasticsearch.xpack.esql.into.IntoOptions;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -26,6 +35,7 @@ import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.junit.Before;
 
 import java.util.List;
+import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.analyzer;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
@@ -81,7 +91,7 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
     }
 
     public void testUnsupportedSources() {
-        String error = "INTO does not currently support remote clusters as a source";
+        String error = "INTO currently only supports ROW, SHOW or local FROM or TS as a source";
         analyzer().addIndex("remote:employees", "mapping-default.json").error("FROM remote:employees | INTO dst", containsString(error));
     }
 
@@ -108,6 +118,17 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
         String error = Into.UNSUPPORTED_SOURCE;
         analyzer().addIndex("remote:employees", "mapping-default.json")
             .error("FROM remote:employees | DESCRIBE | INTO dst", containsString(error));
+    }
+
+    public void testExternalSourceIsRejected() {
+        Attribute year = new ReferenceAttribute(Source.EMPTY, "year", DataType.INTEGER);
+        List<Attribute> output = List.of(year);
+        String location = "s3://bucket/data.parquet";
+        var metadata = new SimpleSourceMetadata(output, "parquet", location, null, null, Map.of(), Map.of());
+        var external = new ExternalRelation(Source.EMPTY, location, metadata, output, FileList.UNRESOLVED, Map.of());
+        Failures failures = new Failures();
+        new Into(Source.EMPTY, external, "dst", IntoOptions.DEFAULT).postAnalysisVerification(failures);
+        assertThat(failures.failures().stream().map(Failure::message).toList(), equalTo(List.of(Into.UNSUPPORTED_SOURCE)));
     }
 
     public void testDescribeIsAnEligibleSource() {

@@ -24,6 +24,7 @@ import org.elasticsearch.compute.data.DoubleRangeBlockBuilder;
 import org.elasticsearch.compute.data.FloatBlock;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
+import org.elasticsearch.compute.data.LongRangeBlockBuilder;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.escf.EscfBatch;
@@ -32,6 +33,7 @@ import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
+import org.elasticsearch.xpack.esql.core.util.SpatialCoordinateTypes;
 
 import java.io.IOException;
 import java.math.BigInteger;
@@ -292,11 +294,44 @@ public class PageToEscfBatchTests extends ComputeTestCase {
         }
     }
 
-    public void testDoubleRangeRendersAsString() throws IOException {
+    public void testDoubleRangeIsAnObjectWithAnExclusiveUpperBound() throws IOException {
         try (DoubleRangeBlockBuilder b = blockFactory().newDoubleRangeBlockBuilder(1)) {
             b.appendDoubleRange(1.0, 2.0);
-            List<Map<String, Object>> maps = rows(List.of(DataType.DOUBLE_RANGE), b.build());
-            assertThat(maps, equalTo(List.of(Map.of("c0", "1.0..2.0"))));
+            assertThat(rows(List.of(DataType.DOUBLE_RANGE), b.build()), equalTo(List.of(Map.of("c0", Map.of("gte", 1.0, "lt", 2.0)))));
+        }
+    }
+
+    public void testDateRangeIsAnObjectWithAnExclusiveUpperBound() throws IOException {
+        try (LongRangeBlockBuilder b = blockFactory().newLongRangeBlockBuilder(1)) {
+            b.appendLongRange(1_768_480_496_789L, 1_768_566_896_789L);
+            assertThat(
+                rows(List.of(DataType.DATE_RANGE), b.build()),
+                equalTo(List.of(Map.of("c0", Map.of("gte", "2026-01-15T12:34:56.789Z", "lt", "2026-01-16T12:34:56.789Z"))))
+            );
+        }
+    }
+
+    public void testGeoPointIsLatAndLon() throws IOException {
+        try (BytesRefBlock.Builder b = blockFactory().newBytesRefBlockBuilder(1)) {
+            b.appendBytesRef(SpatialCoordinateTypes.GEO.wktToWkb("POINT(1 2)"));
+            assertThat(rows(List.of(DataType.GEO_POINT), b.build()), equalTo(List.of(Map.of("c0", Map.of("lat", 2.0, "lon", 1.0)))));
+        }
+    }
+
+    public void testFlattenedIsAnObject() throws IOException {
+        try (BytesRefBlock.Builder b = blockFactory().newBytesRefBlockBuilder(1)) {
+            b.appendBytesRef(new BytesRef("{\"a\":\"b\",\"n\":[1,2],\"o\":{\"x\":true}}"));
+            assertThat(
+                rows(List.of(DataType.FLATTENED), b.build()),
+                equalTo(List.of(Map.of("c0", Map.of("a", "b", "n", List.of(1, 2), "o", Map.of("x", true)))))
+            );
+        }
+    }
+
+    public void testObjectWithoutSubColumnsKeepsItsShape() throws IOException {
+        try (BytesRefBlock.Builder b = blockFactory().newBytesRefBlockBuilder(1)) {
+            b.appendBytesRef(new BytesRef("{\"a\":[{\"b\":1}]}"));
+            assertThat(rows(List.of(DataType.FLATTENED), b.build()), equalTo(List.of(Map.of("c0", Map.of("a", List.of(Map.of("b", 1)))))));
         }
     }
 

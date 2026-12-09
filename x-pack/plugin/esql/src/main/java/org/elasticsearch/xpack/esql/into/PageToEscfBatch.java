@@ -14,13 +14,16 @@ import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.DoubleBlock;
+import org.elasticsearch.compute.data.DoubleRangeBlock;
 import org.elasticsearch.compute.data.FloatBlock;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
+import org.elasticsearch.compute.data.LongRangeBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.EscfBatchBuilder;
 import org.elasticsearch.escf.EscfRowBuffer;
+import org.elasticsearch.geometry.Point;
 import org.elasticsearch.sourcebatch.SourceBatchEncodeHelper;
 import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.xcontent.XContentParser;
@@ -31,12 +34,15 @@ import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.action.ResponseValueUtils;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
+import org.elasticsearch.xpack.esql.core.util.SpatialCoordinateTypes;
+import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Appends an ES|QL {@link Page} into an {@link EscfBatchBuilder}, one row at a time.
@@ -106,6 +112,15 @@ final class PageToEscfBatch {
     }
 
     private static void writeScalar(EscfRowBuffer row, String name, DataType type, Block block, int index, BytesRef scratch) {
+        if (type == DataType.GEO_POINT) {
+            // The mapper of a geo_point reads the batch path from lat and lon sub-columns, and not from the WKT text that ES|QL shows.
+            Point point = SpatialCoordinateTypes.GEO.wkbAsPoint(((BytesRefBlock) block).getBytesRef(index, scratch));
+            row.startObject(name);
+            row.doubleField("lat", point.getY());
+            row.doubleField("lon", point.getX());
+            row.endObject();
+            return;
+        }
         switch (toKind(type)) {
             case LONG -> row.longField(name, ((LongBlock) block).getLong(index));
             case INT -> row.longField(name, ((IntBlock) block).getInt(index));
@@ -132,6 +147,7 @@ final class PageToEscfBatch {
                 String text = ResponseValueUtils.valueExtractorFor(type, ZoneOffset.UTC).extract(block, index, scratch).toString();
                 row.stringField(name, new XContentString.UTF8Bytes(text.getBytes(StandardCharsets.UTF_8)));
             }
+            case OBJECT -> writeObjectValue(row, name, type, objectJson(type, block, index, scratch));
             default -> throw EsqlIllegalArgumentException.illegalDataType(type);
         }
     }
@@ -205,6 +221,7 @@ final class PageToEscfBatch {
                 yield SourceValueType.STRING;
             }
             case SOURCE -> throw new EsqlIllegalArgumentException("INTO cannot write a multi-value SOURCE column");
+            case OBJECT -> throw new EsqlIllegalArgumentException("INTO cannot write a multi-value [{}] column", type);
             case STRINGIFIED -> {
                 ResponseValueUtils.BlockValueExtractor extractor = ResponseValueUtils.valueExtractorFor(type, ZoneOffset.UTC);
                 for (int i = 0; i < count; i++) {
@@ -229,7 +246,9 @@ final class PageToEscfBatch {
         UNSIGNED_LONG,
         KEYWORD,
         SOURCE,
-        STRINGIFIED
+        STRINGIFIED,
+        /** A value that its field only accepts as a JSON object, which goes as a key-value column and not as the text that ES|QL shows. */
+        OBJECT
     }
 
     private static Kind toKind(DataType type) {
@@ -240,12 +259,151 @@ final class PageToEscfBatch {
             case DENSE_VECTOR -> Kind.DENSE_VECTOR;
             case BOOLEAN -> Kind.BOOLEAN;
             case UNSIGNED_LONG -> Kind.UNSIGNED_LONG;
-            case KEYWORD, TEXT, FLATTENED -> Kind.KEYWORD;
+            case KEYWORD, TEXT -> Kind.KEYWORD;
             case SOURCE -> Kind.SOURCE;
             case IP, VERSION, DATETIME, DATE_NANOS, GEO_POINT, GEO_SHAPE, CARTESIAN_POINT, CARTESIAN_SHAPE, GEOHASH, GEOTILE, GEOHEX,
-                AGGREGATE_METRIC_DOUBLE, EXPONENTIAL_HISTOGRAM, DATE_RANGE, DOUBLE_RANGE, HISTOGRAM, TSID_DATA_TYPE -> Kind.STRINGIFIED;
+                TSID_DATA_TYPE -> Kind.STRINGIFIED;
+            case AGGREGATE_METRIC_DOUBLE, EXPONENTIAL_HISTOGRAM, DATE_RANGE, DOUBLE_RANGE, HISTOGRAM, FLATTENED -> Kind.OBJECT;
             default -> throw EsqlIllegalArgumentException.illegalDataType(type);
         };
+    }
+
+    /**
+     * The JSON object of a value of a {@link Kind#OBJECT} type. A range is a half-open interval in ES|QL, so its upper bound goes as
+     * {@code lt}, which the field stores as the same bound that ES|QL reads back; the text that ES|QL shows for it, {@code from..to}, is
+     * not something that a range field parses. The other types show as JSON already.
+     */
+    private static String objectJson(DataType type, Block block, int index, BytesRef scratch) {
+        return switch (type) {
+            case DATE_RANGE -> {
+                long from = ((LongRangeBlock) block).getFromBlock().getLong(index);
+                long to = ((LongRangeBlock) block).getToBlock().getLong(index);
+                yield "{\"gte\":\""
+                    + EsqlDataTypeConverter.dateTimeToString(from)
+                    + "\",\"lt\":\""
+                    + EsqlDataTypeConverter.dateTimeToString(to)
+                    + "\"}";
+            }
+            case DOUBLE_RANGE -> {
+                double from = ((DoubleRangeBlock) block).getDoubleFromBlock().getDouble(index);
+                double to = ((DoubleRangeBlock) block).getDoubleToBlock().getDouble(index);
+                yield "{\"gte\":" + from + ",\"lt\":" + to + "}";
+            }
+            case AGGREGATE_METRIC_DOUBLE, EXPONENTIAL_HISTOGRAM, HISTOGRAM, FLATTENED -> ResponseValueUtils.valueExtractorFor(
+                type,
+                ZoneOffset.UTC
+            ).extract(block, index, scratch).toString();
+            default -> throw EsqlIllegalArgumentException.illegalDataType(type);
+        };
+    }
+
+    /**
+     * Writes a JSON object as the sub-columns of {@code name}, which is what the mappers of object-valued fields read on the batch path;
+     * they refuse one leaf that holds the whole object. An object that has no such form, like an array of objects, goes as a single
+     * key-value leaf, which the row path parses.
+     */
+    private static void writeObjectValue(EscfRowBuffer row, String name, DataType type, String json) {
+        Map<String, Object> object = parseObject(json);
+        if (hasSubColumns(object)) {
+            writeSubColumns(row, name, object);
+            return;
+        }
+        byte[] packed = keyValue(new BytesRef(json));
+        if (packed == null) {
+            throw new EsqlIllegalArgumentException("INTO cannot write a [{}] value that contains a big integer or big decimal", type);
+        }
+        row.keyValueField(name, packed);
+    }
+
+    private static Map<String, Object> parseObject(String json) {
+        try (
+            XContentParser parser = XContentHelper.createParser(XContentParserConfiguration.EMPTY, new BytesArray(json), XContentType.JSON)
+        ) {
+            parser.nextToken();
+            return parser.mapOrdered();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /** Whether the object is made of objects, scalars, and arrays of numbers or of strings, with names that are not paths. */
+    private static boolean hasSubColumns(Map<?, ?> object) {
+        for (Map.Entry<?, ?> entry : object.entrySet()) {
+            if (entry.getKey().toString().isEmpty() || entry.getKey().toString().contains(".")) {
+                return false;
+            }
+            boolean supported = switch (entry.getValue()) {
+                case null -> true;
+                case String ignored -> true;
+                case Boolean ignored -> true;
+                case Integer ignored -> true;
+                case Long ignored -> true;
+                case Double ignored -> true;
+                case Map<?, ?> nested -> hasSubColumns(nested);
+                case List<?> list -> isArrayOfNumbers(list) || isArrayOfStrings(list);
+                default -> false;
+            };
+            if (supported == false) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isArrayOfNumbers(List<?> list) {
+        return list.isEmpty() == false
+            && list.stream().allMatch(value -> value instanceof Integer || value instanceof Long || value instanceof Double);
+    }
+
+    private static boolean isArrayOfStrings(List<?> list) {
+        return list.isEmpty() == false && list.stream().allMatch(value -> value instanceof String);
+    }
+
+    private static void writeSubColumns(EscfRowBuffer row, String name, Map<?, ?> object) {
+        if (object.isEmpty()) {
+            row.emptyObject(name);
+            return;
+        }
+        row.startObject(name);
+        for (Map.Entry<?, ?> entry : object.entrySet()) {
+            String field = entry.getKey().toString();
+            switch (entry.getValue()) {
+                case null -> row.nullField(field);
+                case String text -> row.stringField(field, new XContentString.UTF8Bytes(text.getBytes(StandardCharsets.UTF_8)));
+                case Boolean bool -> row.booleanField(field, bool);
+                case Integer number -> row.longField(field, number);
+                case Long number -> row.longField(field, number);
+                case Double number -> row.doubleField(field, number);
+                case Map<?, ?> nested -> writeSubColumns(row, field, nested);
+                case List<?> list -> writeJsonArray(row, field, list);
+                default -> throw new IllegalStateException("unexpected value [" + entry.getValue() + "] of [" + field + "]");
+            }
+        }
+        row.endObject();
+    }
+
+    private static void writeJsonArray(EscfRowBuffer row, String name, List<?> list) {
+        int count = list.size();
+        long[] numeric = new long[count];
+        Object[] vars = new Object[count];
+        byte elemType;
+        if (isArrayOfStrings(list)) {
+            for (int i = 0; i < count; i++) {
+                vars[i] = new XContentString.UTF8Bytes(list.get(i).toString().getBytes(StandardCharsets.UTF_8));
+            }
+            elemType = SourceValueType.STRING;
+        } else if (list.stream().anyMatch(value -> value instanceof Double)) {
+            for (int i = 0; i < count; i++) {
+                numeric[i] = Double.doubleToRawLongBits(((Number) list.get(i)).doubleValue());
+            }
+            elemType = SourceValueType.DOUBLE;
+        } else {
+            for (int i = 0; i < count; i++) {
+                numeric[i] = ((Number) list.get(i)).longValue();
+            }
+            elemType = SourceValueType.LONG;
+        }
+        row.arrayField(name, SourceValueType.FIXED_ARRAY, SourceBatchEncodeHelper.packFixedArray(elemType, numeric, vars, count));
     }
 
     private static XContentString.UTF8Bytes copyUtf8(BytesRef ref) {

@@ -508,7 +508,7 @@ setup:
 ---
 "Downsample is rejected when the user has more privileges on the target than on the source":
   - requires:
-      cluster_features: ["security.downsample_target_privileges_check"]
+      cluster_features: ["downsample.target_index_checks"]
       test_runner_features: [ headers ]
       reason: "the privileges on the target index are checked against those on the source index"
 
@@ -569,3 +569,31 @@ setup:
       search:
         index: downsample-1h-unreadable-source
   - match: { hits.total.value: 1 }
+
+---
+"Downsample is rejected when the target is the name of a system index":
+  - requires:
+      cluster_features: ["downsample.target_index_checks"]
+      test_runner_features: [ headers, allowed_warnings_regex ]
+      reason: "the names of system indices are rejected as the target index"
+
+  - do:
+      catch: bad_request
+      headers:
+        Authorization: "Basic ZG93bnNhbXBsZV91bnJlYWRhYmxlX3NvdXJjZV91c2VyOnVucmVhZGFibGUtcGFzc3dvcmQ=" # downsample_unreadable_source_user:unreadable-password
+      indices.downsample:
+        index: unreadable-source
+        target_index: .security-7
+        body: >
+          {
+            "fixed_interval": "1h"
+          }
+  - match: { error.reason: "Downsampling into [.security-7] is not allowed, because the name is reserved for system indices and system data streams. Choose a different target name." }
+
+  - do:
+      catch: missing
+      allowed_warnings_regex:
+        - "this request accesses system indices.*"
+      indices.get:
+        index: .security-7
+        expand_wildcards: all

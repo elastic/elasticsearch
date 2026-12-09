@@ -26,6 +26,8 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefBuilder;
 import org.apache.lucene.util.automaton.CompiledAutomaton;
 import org.elasticsearch.cluster.routing.IndexRouting;
+import org.elasticsearch.columnar.string.StringBinaryPayload;
+import org.elasticsearch.columnar.string.StringColumnOptions;
 import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.logging.DeprecationLogger;
@@ -47,6 +49,7 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.index.codec.columnar.ColumnarDocValuesFormatSelector;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.index.fielddata.plain.BytesBinaryIndexFieldData;
@@ -60,6 +63,7 @@ import org.elasticsearch.index.mapper.blockloader.docvalues.fn.MvMaxBytesRefsFro
 import org.elasticsearch.index.mapper.blockloader.docvalues.fn.MvMinBytesRefsFromBinaryBlockLoader;
 import org.elasticsearch.index.mapper.blockloader.docvalues.fn.MvMinBytesRefsFromOrdsBlockLoader;
 import org.elasticsearch.index.query.SearchExecutionContext;
+import org.elasticsearch.lucene.queries.BinaryDocValuesQueries;
 import org.elasticsearch.lucene.queries.ScanningBinaryDocValuesRangeQuery;
 import org.elasticsearch.lucene.queries.XSortedSetDocValuesRangeQuery;
 import org.elasticsearch.script.IpFieldScript;
@@ -272,6 +276,23 @@ public class IpFieldMapper extends FieldMapper {
             return docValuesParams.enabled() && docValuesParams.cardinality() == DocValuesParameter.Values.Cardinality.HIGH;
         }
 
+        /**
+         * How this field frames its binary doc values, or {@code null} for sorted-set doc values. The ColumNAR codec stores
+         * high-cardinality fields, with or without points; this is kept in step with {@link IpFieldMapper#columnarStringOptions()}.
+         * Reads {@link #arrayOrderBinaryDocValues}, which {@link #build} settles first.
+         */
+        @Nullable
+        private BinaryDocValuesFormat binaryFormat() {
+            if (usesBinaryDocValues() == false) {
+                return null;
+            }
+            if (ColumnarDocValuesFormatSelector.useColumnarCodec(indexSettings)
+                && indexSettings.getIndexVersionCreated().onOrAfter(IndexVersions.COLUMNAR_IP_FIELD)) {
+                return docValuesParameters.getValue().multiValue() ? BinaryDocValuesFormat.COLUMNAR_PAYLOAD : BinaryDocValuesFormat.PLAIN;
+            }
+            return arrayOrderBinaryDocValues ? BinaryDocValuesFormat.ARRAY_ORDER_INLINE_NULL : BinaryDocValuesFormat.SEPARATE_COUNT;
+        }
+
         @Override
         public IpFieldMapper build(MapperBuilderContext context) {
             if (inheritDimensionParameterFromParentObject(context)) {
@@ -297,6 +318,11 @@ public class IpFieldMapper extends FieldMapper {
                 arrayOrderBinaryDocValues = true;
                 offsetsFieldName = null;
             }
+            final BinaryDocValuesFormat binaryFormat = binaryFormat();
+            if (isColumnarFormat(binaryFormat)) {
+                // The payload carries its own slot count and order, so there is no .offsets sidecar.
+                offsetsFieldName = null;
+            }
             boolean readInArrayOrder = offsetsFieldName != null
                 && docValuesParameters.getValue().multiValue()
                 && indexSettings.getMode().isStrictColumnar();
@@ -313,7 +339,7 @@ public class IpFieldMapper extends FieldMapper {
                     context.isSourceSynthetic(),
                     usesBinaryDocValues(),
                     readInArrayOrder,
-                    arrayOrderBinaryDocValues,
+                    binaryFormat,
                     indexSettings.getIndexVersionCreated(),
                     docValuesParameters.getValue()
                 ),
@@ -330,6 +356,10 @@ public class IpFieldMapper extends FieldMapper {
         (n, c) -> new Builder(n, c.scriptCompiler(), c.getIndexSettings())
     );
 
+    private static boolean isColumnarFormat(@Nullable BinaryDocValuesFormat format) {
+        return format == BinaryDocValuesFormat.COLUMNAR_PAYLOAD || format == BinaryDocValuesFormat.PLAIN;
+    }
+
     // The recorded value is the encoded (sortable) address; format it like the offsets-aware loader does.
     private static final CheckedBiConsumer<XContentBuilder, Comparable<?>, IOException> OFFSETS_FALLBACK = (b, v) -> {
         BytesRef formatted = convert((BytesRef) v);
@@ -345,7 +375,8 @@ public class IpFieldMapper extends FieldMapper {
         private final boolean hasPoints;
         private final boolean usesBinaryDocValues;
         private final boolean readInArrayOrder;
-        private final boolean useArrayOrderBinaryDocValues;
+        @Nullable
+        private final BinaryDocValuesFormat binaryFormat;
         private final IndexVersion indexVersion;
         private final DocValuesParameter.Values docValuesParams;
 
@@ -360,7 +391,7 @@ public class IpFieldMapper extends FieldMapper {
             boolean isSyntheticSource,
             boolean usesBinaryDocValues,
             boolean readInArrayOrder,
-            boolean useArrayOrderBinaryDocValues,
+            @Nullable BinaryDocValuesFormat binaryFormat,
             IndexVersion indexVersion,
             DocValuesParameter.Values docValuesParams
         ) {
@@ -372,7 +403,7 @@ public class IpFieldMapper extends FieldMapper {
             this.hasPoints = indexType.hasPoints();
             this.usesBinaryDocValues = usesBinaryDocValues;
             this.readInArrayOrder = readInArrayOrder;
-            this.useArrayOrderBinaryDocValues = useArrayOrderBinaryDocValues;
+            this.binaryFormat = binaryFormat;
             this.indexVersion = indexVersion;
             this.docValuesParams = docValuesParams;
         }
@@ -402,7 +433,7 @@ public class IpFieldMapper extends FieldMapper {
                 false,
                 false,
                 false,
-                false,
+                null,
                 IndexVersion.current(),
                 null
             );
@@ -443,12 +474,18 @@ public class IpFieldMapper extends FieldMapper {
         }
 
         public boolean usesArrayOrderBinaryDocValues() {
-            return useArrayOrderBinaryDocValues;
+            return binaryFormat == BinaryDocValuesFormat.ARRAY_ORDER_INLINE_NULL;
         }
 
-        /** Which framing a reader of this field's binary doc values has to decode. */
-        private BinaryDocValuesFormat binaryFormat() {
-            return useArrayOrderBinaryDocValues ? BinaryDocValuesFormat.ARRAY_ORDER_INLINE_NULL : BinaryDocValuesFormat.SEPARATE_COUNT;
+        /** Whether array elements are kept in document order inside the field's own binary doc values, with nulls. */
+        public boolean storesArrayOrderInline() {
+            return binaryFormat == BinaryDocValuesFormat.ARRAY_ORDER_INLINE_NULL || binaryFormat == BinaryDocValuesFormat.COLUMNAR_PAYLOAD;
+        }
+
+        /** Which framing a reader of this field's binary doc values has to decode; {@code null} for sorted-set doc values. */
+        @Nullable
+        public BinaryDocValuesFormat binaryFormat() {
+            return binaryFormat;
         }
 
         private static InetAddress parse(Object value) {
@@ -505,28 +542,28 @@ public class IpFieldMapper extends FieldMapper {
             }
             if (hasPoints) {
                 if (hasDocValues()) {
-                    return convertToIndexOrDocValuesQuery(query, usesBinaryDocValues, useArrayOrderBinaryDocValues, context);
+                    return convertToIndexOrDocValuesQuery(query, usesBinaryDocValues, binaryFormat, context);
                 }
                 return query;
             } else {
-                return convertToDocValuesQuery(query, usesBinaryDocValues, useArrayOrderBinaryDocValues, context);
+                return convertToDocValuesQuery(query, usesBinaryDocValues, binaryFormat, context);
             }
         }
 
         static Query convertToIndexOrDocValuesQuery(
             Query query,
             boolean usesBinaryDocValues,
-            boolean arrayOrderInlineNull,
+            @Nullable BinaryDocValuesFormat binaryFormat,
             SearchExecutionContext context
         ) {
             assert query instanceof PointRangeQuery;
-            return new IndexOrDocValuesQuery(query, convertToDocValuesQuery(query, usesBinaryDocValues, arrayOrderInlineNull, context));
+            return new IndexOrDocValuesQuery(query, convertToDocValuesQuery(query, usesBinaryDocValues, binaryFormat, context));
         }
 
         static Query convertToDocValuesQuery(
             Query query,
             boolean usesBinaryDocValues,
-            boolean arrayOrderInlineNull,
+            @Nullable BinaryDocValuesFormat binaryFormat,
             SearchExecutionContext context
         ) {
             assert query instanceof PointRangeQuery;
@@ -537,11 +574,17 @@ public class IpFieldMapper extends FieldMapper {
             final BytesRef upper = new BytesRef(pointRangeQuery.getUpperPoint());
 
             if (usesBinaryDocValues) {
+                if (isColumnarFormat(binaryFormat)) {
+                    final BinaryDocValuesQueries queries = BinaryDocValuesQueries.forFormat(binaryFormat);
+                    return lower.equals(upper) ? queries.term(field, lower) : queries.range(field, lower, upper, true, true);
+                }
                 return new ScanningBinaryDocValuesRangeQuery(
                     field,
                     lower,
                     upper,
-                    arrayOrderInlineNull ? BinaryDocValuesFormat.ARRAY_ORDER_INLINE_NULL : BinaryDocValuesFormat.SEPARATE_COUNT
+                    binaryFormat == BinaryDocValuesFormat.ARRAY_ORDER_INLINE_NULL
+                        ? BinaryDocValuesFormat.ARRAY_ORDER_INLINE_NULL
+                        : BinaryDocValuesFormat.SEPARATE_COUNT
                 );
             } else {
                 return XSortedSetDocValuesRangeQuery.newSlowRangeQuery(field, lower, upper, true, true);
@@ -589,15 +632,12 @@ public class IpFieldMapper extends FieldMapper {
                 Query query = InetAddressPoint.newRangeQuery(name(), lower, upper);
                 if (hasPoints) {
                     if (hasDocValues()) {
-                        return new IndexOrDocValuesQuery(
-                            query,
-                            convertToDocValuesQuery(query, usesBinaryDocValues, useArrayOrderBinaryDocValues, context)
-                        );
+                        return new IndexOrDocValuesQuery(query, convertToDocValuesQuery(query, usesBinaryDocValues, binaryFormat, context));
                     } else {
                         return query;
                     }
                 } else {
-                    return convertToDocValuesQuery(query, usesBinaryDocValues, useArrayOrderBinaryDocValues, context);
+                    return convertToDocValuesQuery(query, usesBinaryDocValues, binaryFormat, context);
                 }
             });
         }
@@ -648,8 +688,11 @@ public class IpFieldMapper extends FieldMapper {
                 BlockLoaderFunctionConfig cfg = blContext.blockLoaderFunctionConfig();
                 if (cfg == null) {
                     if (usesBinaryDocValues) {
-                        if (docValuesParams != null && docValuesParams.multiValue() == false) {
+                        if (binaryFormat != BinaryDocValuesFormat.COLUMNAR_PAYLOAD
+                            && docValuesParams != null
+                            && docValuesParams.multiValue() == false) {
                             // Single-valued binary doc values are written as plain (no separate counts column), so read them as plain.
+                            // A COLUMNAR_PAYLOAD carries its count in the blob and uses the multi-valued reader.
                             return new BytesRefsFromBinaryBlockLoader(name());
                         }
                         return new BytesRefsFromBinaryMultiSeparateCountBlockLoader(name(), binaryFormat());
@@ -657,7 +700,6 @@ public class IpFieldMapper extends FieldMapper {
                         return new BytesRefsFromOrdsBlockLoader(name(), blContext.ordinalsByteSize(), readInArrayOrder);
                     }
                 }
-                BinaryDocValuesFormat binaryFormat = binaryFormat();
                 return switch (cfg.function()) {
                     case MV_MAX -> usesBinaryDocValues
                         ? new MvMaxBytesRefsFromBinaryBlockLoader(name(), binaryFormat)
@@ -860,6 +902,27 @@ public class IpFieldMapper extends FieldMapper {
     }
 
     @Override
+    public StringColumnOptions columnarStringOptions() {
+        final BinaryDocValuesFormat format = fieldType().binaryFormat();
+        if (format == null) {
+            return null;
+        }
+        return switch (format) {
+            case COLUMNAR_PAYLOAD -> StringColumnOptions.DEFAULT;
+            case PLAIN -> StringColumnOptions.DEFAULT.withSingleValued(true);
+            case SEPARATE_COUNT, ARRAY_ORDER_INLINE_NULL -> null;
+        };
+    }
+
+    @Override
+    public void recordEmptyArrayInOrder(LuceneDocument doc) {
+        // Like a dropped null element, an empty array leaves nothing for the field; see ColumnarNullPolicy.
+        if (ColumnarNullPolicy.dropsNulls(indexSettings) == false) {
+            super.recordEmptyArrayInOrder(doc);
+        }
+    }
+
+    @Override
     protected String contentType() {
         return fieldType().typeName();
     }
@@ -867,8 +930,8 @@ public class IpFieldMapper extends FieldMapper {
     @Override
     protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
         final IndexMode mode = indexSettings.getMode();
-        return (mode.isStrictColumnar() || mode.isTsdb())
-            && supportsColumnarDocValues(mode)
+        return (mode.isStrictColumnar() || mode.isTsdb()) && supportsColumnarDocValues(mode)
+        // Indexed ip fields use the row path for now.
             && fieldType().indexType.hasPoints() == false
             && stored == false
             && hasScript() == false
@@ -889,7 +952,7 @@ public class IpFieldMapper extends FieldMapper {
     }
 
     private boolean supportsColumnarDocValues(IndexMode mode) {
-        if (fieldType().usesArrayOrderBinaryDocValues()) {
+        if (fieldType().storesArrayOrderInline()) {
             return true;
         }
 
@@ -930,7 +993,7 @@ public class IpFieldMapper extends FieldMapper {
             return;
         }
 
-        if (fieldType().usesArrayOrderBinaryDocValues()) {
+        if (fieldType().storesArrayOrderInline()) {
             mapColumnBatchOrdered(ctx, source);
         } else {
             mapColumnBatchUnordered(ctx, source);
@@ -947,9 +1010,11 @@ public class IpFieldMapper extends FieldMapper {
         // retainValues=false: each value is encoded and appended to the document blob before the cursor
         // advances, so no value has to outlive the nextDoc() that moves past it.
         final EscfColumnTransforms.TypedUtf8Cursor cursor = EscfColumnTransforms.typedUtf8Cursor(source, false);
+        // A columnar field's payload carries its own count, so it needs no companion column.
+        final boolean columnar = fieldType().binaryFormat() == BinaryDocValuesFormat.COLUMNAR_PAYLOAD;
         try (
             EscfColumnBuilder binaryDvs = mergeStringColumn(ctx);
-            EscfColumnBuilder dvCounts = mergeLongColumn(ctx);
+            EscfColumnBuilder dvCounts = columnar ? null : mergeLongColumn(ctx);
             BatchMalformedValues malformed = ctx.malformedValues(this, storeIgnored)
         ) {
             // The 16-byte null-value substitute, or null when no null_value is configured.
@@ -958,7 +1023,8 @@ public class IpFieldMapper extends FieldMapper {
             int currentDoc = -1;
             // Each document's slots are appended into docBlob as they are read; the finished blob is handed
             // to binaryDvs.setString, which copies it out immediately, so the buffer is free to be rewritten.
-            final BytesRefBuilder docBlob = new BytesRefBuilder();
+            final BytesRefBuilder docBlob = columnar ? null : new BytesRefBuilder();
+            final StringBinaryPayload.Builder payload = columnar ? new StringBinaryPayload.Builder() : null;
             int pos = 0;
             int docSlotCount = 0;
             // True when the current doc has at least one non-null slot; gates binary dv blob emission.
@@ -970,7 +1036,14 @@ public class IpFieldMapper extends FieldMapper {
                 if (nextDoc != currentDoc) {
                     // Flush the completed doc's elements.
                     // All-null docs write counts (matching ArrayOrderInlineNull.recordNull) but no blob.
-                    if (docSlotCount > 0) {
+                    if (docSlotCount > 0 && columnar) {
+                        // The payload keeps no null slots, so a document holding only nulls has no slot and never gets here.
+                        final BytesRef blob = payload.build();
+                        binaryDvs.setString(currentDoc, blob.bytes, blob.offset, blob.length);
+                        payload.reset();
+                        docSlotCount = 0;
+                        hasNonNull = false;
+                    } else if (docSlotCount > 0) {
                         dvCounts.setLong(currentDoc, docSlotCount);
                         if (hasNonNull) {
                             // All IP values are exactly InetAddressPoint.BYTES (16) bytes, so a single non-null
@@ -992,14 +1065,15 @@ public class IpFieldMapper extends FieldMapper {
 
                 // Explicit JSON null: apply null_value substitution if configured; otherwise record a null doc-values slot (no ignore
                 // check) for a null inside the field's own array, mirroring the row path's ArrayOrderInlineNull.recordNull. A bare
-                // null is the field being absent and records nothing, as on the row path (see ColumnarNullPolicy).
+                // null is the field being absent and records nothing, as on the row path (see ColumnarNullPolicy). A columnar payload
+                // records no null slot at all.
                 if (utf8Value == null) {
                     if (nullValueEncoded != null) {
-                        pos = MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.appendSlot(docBlob, pos, nullValueEncoded);
+                        pos = appendSlot(payload, docBlob, pos, nullValueEncoded);
                         docSlotCount++;
                         hasNonNull = true;
-                    } else if (dropsNulls == false && source.isNull(currentDoc) == false) {
-                        pos = MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.appendSlot(docBlob, pos, null);
+                    } else if (columnar == false && dropsNulls == false && source.isNull(currentDoc) == false) {
+                        pos = appendSlot(payload, docBlob, pos, null);
                         docSlotCount++;
                         // hasNonNull stays false: null slots do not produce a binary dv blob.
                     }
@@ -1012,7 +1086,7 @@ public class IpFieldMapper extends FieldMapper {
                     malformed.record(currentDoc, cursor);
                     continue;
                 }
-                pos = MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.appendSlot(docBlob, pos, encoded);
+                pos = appendSlot(payload, docBlob, pos, encoded);
                 docSlotCount++;
                 hasNonNull = true;
             }
@@ -1024,12 +1098,26 @@ public class IpFieldMapper extends FieldMapper {
                 EscfColumnData binaryDvData = binaryDvs.finish(docCount);
                 ctx.addColumn(LuceneBinaryColumn.of(binaryDvData, fieldType().name(), CustomDocValuesField.TYPE), binaryDvData);
             }
-            if (dvCounts.isEmpty() == false) {
+            if (dvCounts != null && dvCounts.isEmpty() == false) {
                 EscfColumnData dvCountData = dvCounts.finish(docCount);
                 ctx.addColumn(LuceneLongColumn.counts(dvCountData, fieldType().name()), dvCountData);
             }
             malformed.emit();
         }
+    }
+
+    /** Appends a slot to a columnar payload, or to the inline-null blob; returns the blob's new position. */
+    private static int appendSlot(
+        @Nullable StringBinaryPayload.Builder payload,
+        BytesRefBuilder docBlob,
+        int pos,
+        @Nullable BytesRef value
+    ) {
+        if (payload != null) {
+            payload.appendSlot(value);
+            return pos;
+        }
+        return MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.appendSlot(docBlob, pos, value);
     }
 
     /**
@@ -1117,11 +1205,12 @@ public class IpFieldMapper extends FieldMapper {
         if (address != null) {
             indexValue(context, address);
         }
-        if (fieldType().usesArrayOrderBinaryDocValues()) {
+        if (fieldType().storesArrayOrderInline()) {
             // In-order path: non-null values are recorded in indexValue (in document order); here we record null slots so their position
             // is preserved. Non-null values record no slot here as they are already recorded above. A null that is not an element of
-            // the field's own array has no position to preserve and is the field being absent; see keepsNullSlot.
+            // the field's own array has no position to preserve and is the field being absent; see ColumnarNullPolicy.
             if (address == null && ColumnarNullPolicy.keepsNullSlot(context)) {
+                assert fieldType().binaryFormat() != BinaryDocValuesFormat.COLUMNAR_PAYLOAD : "a columnar payload keeps no null slots";
                 MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.recordNull(context.doc(), fieldType().name());
             }
         } else if (FieldArrayContext.shouldRecordOffsets(context, offsetsFieldName, docValuesParameters.multiValue())) {
@@ -1145,19 +1234,35 @@ public class IpFieldMapper extends FieldMapper {
         if (fieldType().indexType.hasDocValues()) {
             if (fieldType().usesBinaryDocValues()) {
                 assert fieldType().indexType.hasDocValuesSkipper() == false : "skippers are not supported for binary doc values";
-                if (fieldType().usesArrayOrderBinaryDocValues()) {
-                    // In-order path: write the value into the field's own binary doc-values column directly, in document order with nulls.
-                    if (context.isPartOfArray() == false) {
-                        MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.recordSingleValue(
-                            doc,
-                            fieldType().name(),
-                            address.binaryValue()
-                        );
-                    } else {
-                        MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.recordValue(doc, fieldType().name(), address.binaryValue());
+                switch (fieldType().binaryFormat()) {
+                    case COLUMNAR_PAYLOAD -> {
+                        // The ColumNAR codec splits a document's values apart, so the count travels in the blob.
+                        final MultiValuedBinaryDocValuesField.ValueOrdering ordering =
+                            MultiValuedBinaryDocValuesField.ValueOrdering.UNSORTED;
+                        if (context.isPartOfArray() == false) {
+                            ColumnarBinaryDocValuesField.recordSingleValue(doc, fieldType().name(), address.binaryValue(), ordering);
+                        } else {
+                            ColumnarBinaryDocValuesField.recordValue(doc, fieldType().name(), address.binaryValue(), ordering);
+                        }
                     }
-                } else {
-                    dvFactory.addBinaryField(
+                    case PLAIN -> doc.add(new BinaryDocValuesField(fieldType().name(), address.binaryValue()));
+                    case ARRAY_ORDER_INLINE_NULL -> {
+                        // In-order path: write the value into the field's own binary doc-values column directly, in document order.
+                        if (context.isPartOfArray() == false) {
+                            MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.recordSingleValue(
+                                doc,
+                                fieldType().name(),
+                                address.binaryValue()
+                            );
+                        } else {
+                            MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.recordValue(
+                                doc,
+                                fieldType().name(),
+                                address.binaryValue()
+                            );
+                        }
+                    }
+                    case SEPARATE_COUNT -> dvFactory.addBinaryField(
                         doc,
                         fieldType().name(),
                         address.binaryValue(),
@@ -1224,16 +1329,24 @@ public class IpFieldMapper extends FieldMapper {
                         });
                     }
                 } else {
-                    if (fieldType().usesArrayOrderBinaryDocValues()) {
-                        layers.add(new ArrayOrderBinaryDocValuesSyntheticFieldLoaderLayer(fullPath(), IpFieldMapper::convert));
-                    } else {
-                        layers.add(new BinaryDocValuesSyntheticFieldLoaderLayer(fullPath(), indexSettings.getIndexVersionCreated()) {
+                    switch (fieldType().binaryFormat()) {
+                        case COLUMNAR_PAYLOAD -> layers.add(new ColumnarPayloadBinaryDocValuesSyntheticFieldLoaderLayer(fullPath()) {
                             @Override
                             protected void writeValue(XContentBuilder b, BytesRef value) throws IOException {
-                                BytesRef converted = IpFieldMapper.convert(value);
-                                b.utf8Value(converted.bytes, converted.offset, converted.length);
+                                writeIp(b, value);
                             }
                         });
+                        case ARRAY_ORDER_INLINE_NULL -> layers.add(
+                            new ArrayOrderBinaryDocValuesSyntheticFieldLoaderLayer(fullPath(), IpFieldMapper::convert)
+                        );
+                        case PLAIN, SEPARATE_COUNT -> layers.add(
+                            new BinaryDocValuesSyntheticFieldLoaderLayer(fullPath(), indexSettings.getIndexVersionCreated()) {
+                                @Override
+                                protected void writeValue(XContentBuilder b, BytesRef value) throws IOException {
+                                    writeIp(b, value);
+                                }
+                            }
+                        );
                     }
                 }
 
@@ -1243,6 +1356,11 @@ public class IpFieldMapper extends FieldMapper {
         }
 
         return super.syntheticSourceSupport();
+    }
+
+    private static void writeIp(XContentBuilder b, BytesRef value) throws IOException {
+        BytesRef converted = convert(value);
+        b.utf8Value(converted.bytes, converted.offset, converted.length);
     }
 
     static BytesRef convert(BytesRef value) {
@@ -1257,6 +1375,6 @@ public class IpFieldMapper extends FieldMapper {
 
     @Override
     public boolean storesArrayValuesInOrder() {
-        return fieldType().usesArrayOrderBinaryDocValues();
+        return fieldType().storesArrayOrderInline();
     }
 }

@@ -77,7 +77,7 @@ public final class QueryScheduler {
     private final ConcurrentHashMap<TaskId, Query> queries = new ConcurrentHashMap<>();
     /** Sum of the bytes charged through each query's {@link QueryCircuitBreaker}. */
     private final LongAdder totalMemory = new LongAdder();
-    /** Queries this node coordinates, admitted or exempt, and not yet forgotten. */
+    /** Queries this node coordinates, admitted or exempt, whose coordination part is still open. */
     private final AtomicInteger coordinatingQueries = new AtomicInteger();
     /** {@code -1} does not limit how many coordinating queries may be reserved. */
     private volatile int maxInFlightQueries = -1;
@@ -149,7 +149,7 @@ public final class QueryScheduler {
 
     /**
      * Opens a part of a query this node coordinates without checking the limits, and counts it. A query under a tracked
-     * ancestor uses this, so the count can pass the limit. The count ends when the query is forgotten.
+     * ancestor uses this, so the count can pass the limit. The count ends when this part closes.
      */
     public QueryPart coordinate(TaskId queryId, long ownerId) {
         coordinatingQueries.incrementAndGet();
@@ -181,7 +181,8 @@ public final class QueryScheduler {
      * limit is not applied. Throws, and leaves the count unchanged, when that many coordinating queries are already
      * counted or memory charged through the query circuit breakers already holds the configured percentage of the heap
      * available to this node.
-     * The query being reserved holds nothing yet. The count ends when the query is forgotten.
+     * The query being reserved holds nothing yet. The count ends when this part closes. Memory it still holds, and tasks
+     * still queued or running, keep the query tracked without the slot.
      */
     public QueryPart admit(TaskId queryId, org.elasticsearch.tasks.Task task) {
         long ownerId = task.getId();
@@ -214,7 +215,7 @@ public final class QueryScheduler {
 
     private QueryPart openPart(TaskId queryId, long ownerId, boolean coordinatedByThisNode) {
         assert queryId.isSet() : "query id must be set";
-        QueryPart part = new QueryPart(ownerId);
+        QueryPart part = new QueryPart(ownerId, coordinatedByThisNode);
         while (true) {
             Query query = query(queryId);
             synchronized (query) {
@@ -298,13 +299,9 @@ public final class QueryScheduler {
     }
 
     /**
-     * Drops a query that has just been forgotten. One this node coordinates leaves {@link #coordinatingQueries}.
+     * Drops a query that has just been forgotten. Its admission slot was released when its coordination part closed.
      */
     private void untrack(Query query) {
-        if (query.coordinatedByThisNode) {
-            int left = coordinatingQueries.decrementAndGet();
-            assert left >= 0 : left;
-        }
         queries.remove(query.id, query);
     }
 
@@ -316,7 +313,7 @@ public final class QueryScheduler {
     }
 
     /**
-     * Queries this node coordinates and has not forgotten, including those that skipped admission.
+     * Queries this node coordinates whose coordination part is still open, including those that skipped admission.
      */
     public int coordinatingQueries() {
         return coordinatingQueries.get();
@@ -350,14 +347,17 @@ public final class QueryScheduler {
     public final class QueryPart implements Releasable {
         /** The id of the task whose removal closes the part. */
         private final long owner;
+        /** Closing this part releases the admission slot it reserved. */
+        private final boolean holdsAdmissionSlot;
         /** The query the part keeps tracked while it is open. */
         private Query query;
         private QueryCircuitBreaker breaker;
         /** Guarded by the query. */
         private boolean closed;
 
-        private QueryPart(long owner) {
+        private QueryPart(long owner, boolean holdsAdmissionSlot) {
             this.owner = owner;
+            this.holdsAdmissionSlot = holdsAdmissionSlot;
         }
 
         /**
@@ -404,7 +404,10 @@ public final class QueryScheduler {
         }
 
         /**
-         * Ends the part. The query stays tracked while it has tasks queued or running, or memory left.
+         * Ends the part. A part that holds the admission slot releases it here, before the query is forgotten. A
+         * multi-search starts its next item once this search has answered, while a local shard task may still be
+         * running. Memory the query still holds stays under the memory limit. The query stays tracked while it has
+         * tasks queued or running, or memory left.
          */
         @Override
         public void close() {
@@ -415,6 +418,10 @@ public final class QueryScheduler {
                 }
                 closed = true;
                 query.openParts--;
+                if (holdsAdmissionSlot) {
+                    int left = coordinatingQueries.decrementAndGet();
+                    assert left >= 0 : left;
+                }
                 forget = query.forgetIfIdle();
             }
             if (forget) {
@@ -549,7 +556,7 @@ public final class QueryScheduler {
         Map<Object, QueuedShard> queuedShards;
         /** Parts of the query not closed. */
         int openParts;
-        /** Whether this query counts as one this node coordinates. */
+        /** Whether a coordination part was opened for this query on this node. */
         boolean coordinatedByThisNode;
         /** Whether the query had no task, no open part and no memory left, and is no longer tracked. */
         boolean forgotten;

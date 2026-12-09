@@ -77,7 +77,6 @@
 ::::::
 
 ::::::{dropdown} _tsid
-:applies_to: stack: ga 9.7+
 
 :::::{tab-set}
 
@@ -106,7 +105,6 @@
 ::::::
 
 ::::::{dropdown} aggregate_metric_double
-:applies_to: stack: ga 9.7+
 
 * Type: `Struct` nullable
 
@@ -327,7 +325,6 @@
 ::::::
 
 ::::::{dropdown} date_nanos
-:applies_to: stack: experimental 9.5-9.6, ga 9.7+
 
 :::::{tab-set}
 
@@ -356,7 +353,6 @@
 ::::::
 
 ::::::{dropdown} date_range
-:applies_to: stack: experimental 9.5-9.6, ga 9.7+
 
 :::::{tab-set}
 
@@ -393,7 +389,6 @@
 ::::::
 
 ::::::{dropdown} dense_vector
-:applies_to: stack: ga 9.7+
 
 * Type: `List` nullable
 
@@ -434,7 +429,6 @@
 ::::::
 
 ::::::{dropdown} double_range
-:applies_to: stack: ga 9.7+
 
 :::::{tab-set}
 
@@ -471,7 +465,6 @@
 ::::::
 
 ::::::{dropdown} exponential_histogram
-:applies_to: stack: ga 9.7+
 
 :::::{tab-set}
 
@@ -568,7 +561,6 @@
 ::::::
 
 ::::::{dropdown} flattened
-:applies_to: stack: experimental 9.5-9.6, ga 9.7+
 
 :::::{tab-set}
 
@@ -677,7 +669,6 @@
 ::::::
 
 ::::::{dropdown} geohash
-:applies_to: stack: ga 9.7+
 
 :::::{tab-set}
 
@@ -706,7 +697,6 @@
 ::::::
 
 ::::::{dropdown} geohex
-:applies_to: stack: ga 9.7+
 
 :::::{tab-set}
 
@@ -735,7 +725,6 @@
 ::::::
 
 ::::::{dropdown} geotile
-:applies_to: stack: ga 9.7+
 
 :::::{tab-set}
 
@@ -776,7 +765,6 @@
 ::::::
 
 ::::::{dropdown} histogram
-:applies_to: stack: ga 9.7+
 
 :::::{tab-set}
 
@@ -941,7 +929,6 @@
 ::::::
 
 ::::::{dropdown} tdigest
-:applies_to: stack: ga 9.7+
 
 * Type: `Struct` nullable
 
@@ -992,7 +979,6 @@
 ::::::
 
 ::::::{dropdown} unsigned_long
-:applies_to: stack: ga 9.7+
 
 :::::{tab-set}
 

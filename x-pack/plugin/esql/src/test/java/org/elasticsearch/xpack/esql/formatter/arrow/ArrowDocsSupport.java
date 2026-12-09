@@ -50,10 +50,6 @@ final class ArrowDocsSupport {
         for (var type : types) {
             var formatter = ArrowResponse.ESQL_FORMATTERS.get(type);
             reference.append("::::::{dropdown} ").append(type.outputType()).append("\n");
-            var appliesTo = appliesTo(type);
-            if (appliesTo.isEmpty() == false) {
-                reference.append(":applies_to: ").append(appliesTo).append("\n");
-            }
             reference.append("\n");
             if (mayBeMultivalued(type, formatter)) {
                 reference.append(":::::{tab-set}\n\n");

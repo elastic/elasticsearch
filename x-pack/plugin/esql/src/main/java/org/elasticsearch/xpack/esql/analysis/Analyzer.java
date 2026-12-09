@@ -678,9 +678,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
             EsIndex esIndex = indexResolution.get();
 
-            var attributes = mappingAsAttributes(plan.source(), esIndex.mapping());
-            // A child of a map-like field is an expression on that field and not a column of the index, see MapLike
-            attributes.removeIf(attribute -> esIndex.childNames().contains(attribute.name()));
+            var attributes = indexAsAttributes(plan.source(), esIndex);
             attributes.addAll(metadata.stream().map(NamedExpression::toAttribute).toList());
 
             return new EsRelation(
@@ -738,6 +736,18 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
             return result;
         }
+    }
+
+    /**
+     * The columns of {@code index}: its mapping as attributes, without the names that no index maps as a field. Such a name is a
+     * child of a map-like field, which is an expression on that field and not a column, see {@code MapLike}. Every relation over
+     * an index that a query reads rows from gets its columns here, so that a child means the same over an index, a view and a
+     * dataset.
+     */
+    private static List<Attribute> indexAsAttributes(Source source, EsIndex index) {
+        List<Attribute> attributes = mappingAsAttributes(source, index.mapping());
+        attributes.removeIf(attribute -> index.childNames().contains(attribute.name()));
+        return attributes;
     }
 
     /**
@@ -825,7 +835,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 return shadow;
             }
             EsIndex esIndex = resolution.get();
-            var attributes = mappingAsAttributes(shadow.source(), esIndex.mapping());
+            var attributes = indexAsAttributes(shadow.source(), esIndex);
             return new EsRelation(
                 shadow.source(),
                 esIndex.name(),
@@ -990,7 +1000,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 return shadow;
             }
             EsIndex esIndex = resolution.get();
-            var attributes = mappingAsAttributes(shadow.source(), esIndex.mapping());
+            var attributes = indexAsAttributes(shadow.source(), esIndex);
             return new EsRelation(
                 shadow.source(),
                 esIndex.name(),

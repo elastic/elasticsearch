@@ -496,19 +496,13 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
                     }
 
                     boolean redactSeqNo = indexMetadata.sequenceNumbersDisabled(clusterService.getSettings());
-                    // Releases the batch when its shard request completes, ahead of the ref that may start the next phase.
                     Releasable batchBytes = shardBatch == null
                         ? null
                         : indexingPressure.markCoordinatingOperationStarted(0, shardBatch.ramBytesUsed(), true);
                     undispatchedBatches.remove(shardId);
                     Releasable ref = bulkItemRequestCompleteRefCount.acquire();
-                    Releasable releaseOnFinish = () -> {
-                        try {
-                            Releasables.close(shardBatch, batchBytes);
-                        } finally {
-                            ref.close();
-                        }
-                    };
+                    // Releases the batch when its shard request completes, ahead of the ref that may start the next phase.
+                    Releasable releaseOnFinish = Releasables.wrap(shardBatch, batchBytes, ref);
                     executeBulkShardRequest(bulkShardRequest, project.id(), releaseOnFinish, redactSeqNo);
                 }
             }

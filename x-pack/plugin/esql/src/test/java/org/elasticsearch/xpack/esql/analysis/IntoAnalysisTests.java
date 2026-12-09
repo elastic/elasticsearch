@@ -46,7 +46,7 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
 
     public void testNoImplicitLimitAdded() {
         for (String query : List.of("ROW a = 1 | INTO dst", "FROM employees | KEEP emp_no | INTO dst")) {
-            Into into = as(analyzer().addEmployees().query(query), Into.class);
+            Into into = intoOfEmployees(query);
             assertThat(into.collectFirstChildren(Limit.class::isInstance), empty());
         }
     }
@@ -81,7 +81,7 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
     }
 
     public void testSortWithLimitIsAnEligibleSource() {
-        Into into = as(analyzer().addEmployees().query("FROM employees | SORT emp_no | LIMIT 10 | INTO dst"), Into.class);
+        Into into = intoOfEmployees("FROM employees | SORT emp_no | LIMIT 10 | INTO dst");
         Limit limit = as(into.child(), Limit.class);
         as(limit.child(), OrderBy.class);
         assertThat(into.collect(Limit.class), hasSize(1));
@@ -96,7 +96,7 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
     }
 
     public void testSortThatAnAggregationMakesRedundantIsAnEligibleSource() {
-        as(analyzer().addEmployees().query("FROM employees | SORT emp_no | STATS c = COUNT(*) BY gender | INTO dst"), Into.class);
+        intoOfEmployees("FROM employees | SORT emp_no | STATS c = COUNT(*) BY gender | INTO dst");
     }
 
     public void testUnsupportedSourcesBelowDescribeAreRejected() {
@@ -114,7 +114,7 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
             "FROM employees | KEEP emp_no, salary | DESCRIBE | INTO dst"
         );
         for (String query : queries) {
-            Into into = as(analyzer().addEmployees().query(query), Into.class);
+            Into into = intoOfEmployees(query);
             assertThat(query, into.child().anyMatch(LocalRelation.class::isInstance), equalTo(true));
             assertThat(query, into.child().anyMatch(p -> p instanceof Row || p instanceof EsRelation), equalTo(false));
         }
@@ -163,8 +163,8 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
 
     public void testAbortIsAllowedOnDataStreams() {
         TestAnalyzer analyzer = analyzer().projectMetadata(projectWithDataStream());
-        analyzer.query("ROW a = 1 | INTO logs-ds WITH {\"collisions\": \"abort\"}");
-        analyzer.query("ROW a = 1 | INTO auto-ds-new WITH {\"collisions\": \"abort\"}");
+        analyzer.query("ROW @timestamp = NOW(), a = 1 | INTO logs-ds WITH {\"collisions\": \"abort\"}");
+        analyzer.query("ROW @timestamp = NOW(), a = 1 | INTO auto-ds-new WITH {\"collisions\": \"abort\"}");
     }
 
     private static final String BACKING_INDEX = ".ds-logs-ds-2026.01.01-000001";
@@ -192,5 +192,62 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
                 .build()
         );
         return builder.build();
+    }
+
+    public void testUnknownColumnIsRejectedUnderStrictDynamic() {
+        TestAnalyzer analyzer = analyzer().projectMetadata(projectWithDestinations());
+        String error = "INTO cannot write column [nope]: [strict] does not map it and its root object is [dynamic: strict]";
+        analyzer.error("ROW k = \"a\", nope = 1 | INTO strict", containsString(error));
+    }
+
+    public void testUnknownColumnIsAWarningUnderFalseDynamic() {
+        analyzer().projectMetadata(projectWithDestinations()).query("ROW k = \"a\", nope = 1 | INTO loose");
+        assertWarnings(
+            "INTO column [nope] is not mapped in [loose] and will not be indexed, as [loose] is configured with [dynamic: false]"
+        );
+    }
+
+    public void testMetadataColumnsAreDroppedWithAWarning() {
+        Into into = intoOfDestinations("ROW k = \"a\", _source = 1, _score = 2.0 | INTO strict");
+        assertThat(into.child().output().stream().map(Attribute::name).toList(), equalTo(List.of("k")));
+        assertWarnings("INTO dropped metadata columns [_source, _score] from the rows it writes");
+    }
+
+    public void testIdColumnIsKeptAndDropsNothing() {
+        Into into = intoOfDestinations("ROW k = \"a\", _id = \"1\" | INTO strict");
+        assertThat(into.child().output().stream().map(Attribute::name).toList(), equalTo(List.of("k", "_id")));
+    }
+
+    public void testMissingDestinationWithoutTemplateIsNotChecked() {
+        Into into = intoOfDestinations("ROW anything = 1.5 | INTO fresh");
+        assertThat(into.destination(), equalTo("fresh"));
+    }
+
+    private Into intoOfEmployees(String query) {
+        return as(analyzer().addEmployees().query(query), Into.class);
+    }
+
+    private Into intoOfDestinations(String query) {
+        return as(analyzer().projectMetadata(projectWithDestinations()).query(query), Into.class);
+    }
+
+    private static ProjectMetadata projectWithDestinations() {
+        ProjectMetadata.Builder builder = ProjectMetadata.builder(randomProjectIdOrDefault());
+        builder.put(index("strict", """
+            {"dynamic": "strict", "properties": {
+              "k": {"type": "keyword"}, "l": {"type": "long"},
+              "amd": {"type": "aggregate_metric_double", "metrics": ["max"], "default_metric": "max"}
+            }}"""));
+        builder.put(index("loose", """
+            {"dynamic": false, "properties": {"k": {"type": "keyword"}}}"""));
+        return builder.build();
+    }
+
+    private static IndexMetadata.Builder index(String name, String mapping) {
+        return IndexMetadata.builder(name)
+            .settings(settings(IndexVersion.current()))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .putMapping(mapping);
     }
 }

@@ -486,11 +486,6 @@ tests:
   - :x-pack:plugin:ml:test
   method: testTransientFirstFetchFailureShouldStayInexactUntilIngestChangeRetries
   issue: https://github.com/elastic/elasticsearch/issues/169357
-- class: org.elasticsearch.xpack.esql.ccq.MultiClusterSpecChangePointIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:multi-clusters:v9.2.8#csvSpecTests#newToOld
-  method: test {csv-spec:change_point.null keys}
-  issue: https://github.com/elastic/elasticsearch/issues/169361
 - class: org.elasticsearch.action.admin.indices.diskusage.IndexDiskUsageAnalyzerTests
   tasks:
   - :server:test

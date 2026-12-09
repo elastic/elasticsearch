@@ -27,6 +27,7 @@ import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.node.internal.TerminationHandler;
 import org.elasticsearch.readiness.ReadinessRequest;
@@ -75,7 +76,6 @@ import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
-import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.mockito.ArgumentMatchers.any;
@@ -100,6 +100,14 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
     @After
     public void teardown() {
         terminate(threadPool);
+    }
+
+    /**
+     * Production runs the lingering node warning on its own timer thread. Tests run it on a thread pool instead, so that it uses
+     * deterministic time or is dropped when the test terminates the pool, and no thread outlives the test.
+     */
+    private static BiConsumer<Runnable, TimeValue> watchdogOn(ThreadPool pool) {
+        return (command, delay) -> pool.schedule(command, delay, EsExecutors.DIRECT_EXECUTOR_SERVICE);
     }
 
     @TestLogging(
@@ -181,6 +189,7 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
                 timeout,
                 nodeId,
                 new SigtermShutdownMetrics(meterRegistry),
+                watchdogOn(threadPool),
                 DEFAULT_LINGERING_NODE_WARN_THRESHOLD
             ).handleTermination();
 
@@ -219,6 +228,7 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
             timeout,
             nodeId,
             new SigtermShutdownMetrics(meterRegistry),
+            watchdogOn(threadPool),
             DEFAULT_LINGERING_NODE_WARN_THRESHOLD
         ).handleTermination();
         assertThat(outcome, equalTo(TerminationHandler.Outcome.NOT_READY));
@@ -265,6 +275,7 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
             timeout,
             nodeId,
             new SigtermShutdownMetrics(meterRegistry),
+            watchdogOn(threadPool),
             DEFAULT_LINGERING_NODE_WARN_THRESHOLD
         ).handleTermination();
         assertThat(outcome, equalTo(TerminationHandler.Outcome.NOT_READY));
@@ -351,6 +362,7 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
             timeout,
             nodeId,
             new SigtermShutdownMetrics(meterRegistry),
+            watchdogOn(threadPool),
             DEFAULT_LINGERING_NODE_WARN_THRESHOLD
         );
 
@@ -365,16 +377,10 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
             taskQueue.advanceTime();
             taskQueue.runAllRunnableTasks();
         }
-        // Join before moving the clock again, the handler reads it to compute the durations asserted below.
-        safeJoin(handlerThread);
-        assertThat(outcome.get(), equalTo(TerminationHandler.Outcome.READY));
-        // The only deferred task left is the lingering node warning, which stays scheduled after the handler returns. Run it, the poll
-        // count verified below shows that nothing polls again.
-        assertTrue("the lingering node warning stays scheduled", taskQueue.hasDeferredTasks());
-        taskQueue.advanceTime();
-        taskQueue.runAllRunnableTasks();
         assertFalse("no further deferred polls after overall COMPLETE", taskQueue.hasDeferredTasks());
         assertFalse(taskQueue.hasRunnableTasks());
+        safeJoin(handlerThread);
+        assertThat(outcome.get(), equalTo(TerminationHandler.Outcome.READY));
 
         verify(client, times(totalPolls)).execute(eq(GetShutdownStatusAction.INSTANCE), any(), any());
 
@@ -401,12 +407,14 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
     /**
      * Once the shard migration is complete, a node that is still running after
      * the configured threshold logs one warning that includes the last polled shutdown status. The warning outlives the handler, since
-     * the hang may be later in the shutdown.
+     * the hang may be later in the shutdown. It runs on its own watchdog queue, since the hang may be after the node thread pool shut down.
      */
     public void testWarnsWhenNodeStillRunningLongAfterMigrationComplete() throws Exception {
         final var taskQueue = new DeterministicTaskQueue(new Random(random().nextLong()));
         taskQueue.setExecutionDelayVariabilityMillis(0);
         final var deterministicThreadPool = taskQueue.getThreadPool();
+        final var watchdogQueue = new DeterministicTaskQueue(new Random(random().nextLong()));
+        watchdogQueue.setExecutionDelayVariabilityMillis(0);
         final TimeValue pollInterval = TimeValue.timeValueMillis(5);
         final TimeValue timeout = timeValueSeconds(10);
         final String nodeId = randomAlphaOfLength(10);
@@ -415,8 +423,8 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
 
         // Migration is complete on both polls and the handler finishes on the second, so the warning is scheduled once, by the first poll.
         final var polls = new AtomicInteger();
-        // The handler thread queues the warning and then the next poll, and the task queue is not thread safe. Wait for both before
-        // driving the queue from this thread.
+        // The handler thread queues the warning and then the next poll, and the task queues are not thread safe. Wait for both before
+        // driving the queues from this thread.
         final var firstPollHandled = new CountDownLatch(1);
 
         final var client = mock(Client.class);
@@ -462,6 +470,7 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
             timeout,
             nodeId,
             new SigtermShutdownMetrics(new RecordingMeterRegistry()),
+            watchdogOn(watchdogQueue.getThreadPool()),
             lingeringThreshold
         );
 
@@ -491,19 +500,38 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
             taskQueue.runAllRunnableTasks();
             safeJoin(handlerThread);
             assertThat(outcome.get(), equalTo(TerminationHandler.Outcome.READY));
-            assertThat(
-                "the warning must not fire before the threshold",
-                taskQueue.getCurrentTimeMillis(),
-                lessThan(lingeringThreshold.millis())
-            );
+            assertFalse("the warning must not depend on the node thread pool", taskQueue.hasDeferredTasks());
+            assertFalse(taskQueue.hasRunnableTasks());
 
-            assertTrue("the warning stays scheduled after the handler returns", taskQueue.hasDeferredTasks());
-            taskQueue.advanceTime();
-            taskQueue.runAllRunnableTasks();
-            assertThat(taskQueue.getCurrentTimeMillis(), greaterThanOrEqualTo(lingeringThreshold.millis()));
-            assertFalse("the warning is scheduled only once", taskQueue.hasDeferredTasks());
+            assertTrue("the warning stays scheduled after the handler returns", watchdogQueue.hasDeferredTasks());
+            assertFalse("the warning must not fire before the threshold", watchdogQueue.hasRunnableTasks());
+            watchdogQueue.advanceTime();
+            assertThat(watchdogQueue.getCurrentTimeMillis(), equalTo(lingeringThreshold.millis()));
+            watchdogQueue.runRandomTask();
+            assertFalse("the warning is scheduled only once", watchdogQueue.hasRunnableTasks() || watchdogQueue.hasDeferredTasks());
             mockLog.assertAllExpectationsMatched();
         }
+    }
+
+    /**
+     * The lingering node warning must run even after the node has shut down its thread pool, and must not keep the process alive, so it
+     * runs on a daemon thread of its own. That thread must stop once the warning has run.
+     */
+    public void testRunOnOwnTimerRunsOnceOnDaemonThreadThenStopsIt() {
+        final String threadName = randomAlphaOfLength(10);
+        final var ranOn = new AtomicReference<Thread>();
+        final var ran = new CountDownLatch(1);
+
+        SigtermTerminationHandler.runOnOwnTimer(threadName, () -> {
+            ranOn.set(Thread.currentThread());
+            ran.countDown();
+        }, TimeValue.timeValueMillis(randomIntBetween(0, 100)));
+
+        safeAwait(ran);
+        final Thread timerThread = ranOn.get();
+        assertThat(timerThread.getName(), equalTo(threadName));
+        assertTrue("the timer thread must not keep the process alive", timerThread.isDaemon());
+        safeJoin(timerThread);
     }
 
     public void testShutdownTimeoutRecordsTimedOutMetrics() {
@@ -558,6 +586,7 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
                 timeout,
                 nodeId,
                 new SigtermShutdownMetrics(meterRegistry),
+                watchdogOn(testThreadPool),
                 DEFAULT_LINGERING_NODE_WARN_THRESHOLD
             ).handleTermination();
             assertThat(outcome, equalTo(TerminationHandler.Outcome.NOT_READY));
@@ -608,6 +637,7 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
             timeout,
             nodeId,
             SigtermShutdownMetrics.NOOP,
+            watchdogOn(threadPool),
             DEFAULT_LINGERING_NODE_WARN_THRESHOLD
         ).handleTermination();
 
@@ -674,6 +704,7 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
                 timeout,
                 nodeId,
                 new SigtermShutdownMetrics(meterRegistry),
+                watchdogOn(threadPool),
                 DEFAULT_LINGERING_NODE_WARN_THRESHOLD
             ).handleTermination();
 
@@ -720,6 +751,7 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
             timeout,
             nodeId,
             SigtermShutdownMetrics.NOOP,
+            watchdogOn(threadPool),
             DEFAULT_LINGERING_NODE_WARN_THRESHOLD
         ).handleTermination();
 
@@ -747,6 +779,7 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
             TimeValue.timeValueHours(1),
             randomAlphaOfLength(10),
             SigtermShutdownMetrics.NOOP,
+            watchdogOn(threadPool),
             DEFAULT_LINGERING_NODE_WARN_THRESHOLD
         );
         final var thrown = new AtomicReference<RuntimeException>();
@@ -1015,6 +1048,7 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
             null,
             "local-node",
             SigtermShutdownMetrics.NOOP,
+            watchdogOn(threadPool),
             DEFAULT_LINGERING_NODE_WARN_THRESHOLD
         );
         handler.blockTermination();
@@ -1114,6 +1148,7 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
                 timeout,
                 nodeId,
                 new SigtermShutdownMetrics(meterRegistry),
+                watchdogOn(threadPool),
                 DEFAULT_LINGERING_NODE_WARN_THRESHOLD
             );
             assertThat(handler.handleTermination(), equalTo(TerminationHandler.Outcome.READY));

@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.stateless.shutdown;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.Setting;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.node.internal.TerminationHandler;
@@ -71,6 +72,11 @@ public class StatelessSigtermPlugin extends ShutdownPlugin {
             TIMEOUT_SETTING.get(clusterService.getSettings()),
             services.nodeEnvironment().nodeId(),
             new SigtermShutdownMetrics(services.telemetryProvider().getMeterRegistry()),
+            (command, delay) -> SigtermTerminationHandler.runOnOwnTimer(
+                EsExecutors.threadName(clusterService.getSettings(), "sigterm_lingering_node_watchdog"),
+                command,
+                delay
+            ),
             LINGERING_NODE_WARN_THRESHOLD_SETTING.get(clusterService.getSettings())
         );
 

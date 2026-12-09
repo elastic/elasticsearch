@@ -183,7 +183,7 @@ class GoogleCloudStorageBlobContainer extends AbstractBlobContainer {
             public String next() {
                 return buildKey(blobNames.next());
             }
-        }, null);
+        });
     }
 
     private String buildKey(String blobName) {

@@ -115,6 +115,12 @@ public class SpatialCoordinateTypesTests extends ESTestCase {
         );
     }
 
+    /** A dateline-crossing rectangle that starts or ends exactly on the dateline has only one half with any width. */
+    public void testWkbToJtsGeometryOfRectangleTouchingDateline() throws Exception {
+        assertWkbToJts("POLYGON ((-180 -10, -170 -10, -170 10, -180 10, -180 -10))", new Rectangle(180, -170, 10, -10));
+        assertWkbToJts("POLYGON ((170 -10, 180 -10, 180 10, 170 10, 170 -10))", new Rectangle(170, -180, 10, -10));
+    }
+
     private static void assertWkbToJts(String expectedWkt, Geometry geometry) throws Exception {
         BytesRef wkb = new BytesRef(WellKnownBinary.toWKB(geometry, ByteOrder.LITTLE_ENDIAN));
         org.locationtech.jts.geom.Geometry jts = SpatialCoordinateTypes.UNSPECIFIED.wkbToJtsGeometry(wkb);

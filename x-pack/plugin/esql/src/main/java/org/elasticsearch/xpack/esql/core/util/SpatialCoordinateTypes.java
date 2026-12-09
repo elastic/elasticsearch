@@ -174,7 +174,15 @@ public enum SpatialCoordinateTypes {
                 var geomFactory = new GeometryFactory();
                 if (rect.getMinX() > rect.getMaxX()) {
                     // Only geo rectangles can have minX > maxX, which means they cross the dateline, so split them there as
-                    // the geo indexer does, instead of covering the rest of the world between maxX and minX
+                    // the geo indexer does, instead of covering the rest of the world between maxX and minX. There is no CRS
+                    // here, so this relies on cartesian BBOX with minX > maxX being rejected at parse time.
+                    // A half with zero width would make the MULTIPOLYGON invalid, so drop it.
+                    if (rect.getMinX() == 180) {
+                        return box(geomFactory, -180, rect.getMaxX(), rect.getMinY(), rect.getMaxY());
+                    }
+                    if (rect.getMaxX() == -180) {
+                        return box(geomFactory, rect.getMinX(), 180, rect.getMinY(), rect.getMaxY());
+                    }
                     return geomFactory.createMultiPolygon(
                         new Polygon[] {
                             box(geomFactory, rect.getMinX(), 180, rect.getMinY(), rect.getMaxY()),

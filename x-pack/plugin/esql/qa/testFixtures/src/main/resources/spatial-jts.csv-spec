@@ -1461,3 +1461,29 @@ ROW bbox = TO_GEOSHAPE("BBOX (170, -170, 10, -10)")
 bbox:geo_shape | result:geo_shape
 BBOX (170.0, -170.0, 10.0, -10.0) | MULTIPOLYGON (((171.0 -9.0, 171.0 9.0, 179.0 9.0, 179.0 -9.0, 171.0 -9.0)),((-179.0 -9.0, -179.0 9.0, -171.0 9.0, -171.0 -9.0, -179.0 -9.0)))
 ;
+
+stIntersectionDatelineBbox
+required_capability: spatial_dateline_bbox_fix
+required_capability: fn_st_intersection
+
+ROW bbox = TO_GEOSHAPE("BBOX (170, -170, 10, -10)"), other = TO_GEOSHAPE("POLYGON ((160 -5, 175 -5, 175 5, 160 5, 160 -5))")
+| EVAL result = ST_INTERSECTION(bbox, other)
+| KEEP result
+;
+
+result:geo_shape
+POLYGON ((170.0 -5.0, 170.0 5.0, 175.0 5.0, 175.0 -5.0, 170.0 -5.0))
+;
+
+stUnionDatelineBbox
+required_capability: spatial_dateline_bbox_fix
+required_capability: fn_st_union
+
+ROW bbox = TO_GEOSHAPE("BBOX (170, -170, 10, -10)"), other = TO_GEOSHAPE("POLYGON ((160 -5, 175 -5, 175 5, 160 5, 160 -5))")
+| EVAL result = ST_UNION(bbox, other)
+| KEEP result
+;
+
+result:geo_shape
+MULTIPOLYGON (((170.0 5.0, 170.0 10.0, 180.0 10.0, 180.0 -10.0, 170.0 -10.0, 170.0 -5.0, 160.0 -5.0, 160.0 5.0, 170.0 5.0)),((-180.0 -10.0, -180.0 10.0, -170.0 10.0, -170.0 -10.0, -180.0 -10.0)))
+;

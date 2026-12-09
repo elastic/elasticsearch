@@ -17,11 +17,13 @@ import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SegmentReader;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.util.Accountable;
+import org.apache.lucene.util.StringHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
 import org.elasticsearch.common.util.set.Sets;
@@ -40,8 +42,10 @@ import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherDynamicSett
 import org.elasticsearch.xpack.stateless.cache.reader.AtomicMutableObjectStoreUploadTracker;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
+import org.elasticsearch.xpack.stateless.commits.MergeBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommitTestUtils;
+import org.elasticsearch.xpack.stateless.commits.TimestampFieldValueRange;
 import org.elasticsearch.xpack.stateless.lucene.SearchDirectory;
 import org.mockito.Mockito;
 
@@ -407,6 +411,30 @@ public class SearchEngineTests extends AbstractEngineTestCase {
             assertThat(Stream.of(directory.listAll()).filter(s -> s.startsWith(Store.CORRUPTED_MARKER_NAME_PREFIX)).count(), equalTo(1L));
         }
         verify(sharedBlobCacheService).forceEvict(any());
+    }
+
+    /// Without the guard, the prefetcher would fork and call the mocked cache, which never completes the listener.
+    public void testMergeBlobNotificationSkipsPrefetchWhenStoreIsClosing() throws IOException {
+        final SearchEngine searchEngine = newSearchEngine();
+        try (searchEngine) {
+            final Store store = searchEngine.config().getStore();
+            // the engine and the test each release a reference on close, so take one for close() to release
+            store.incRef();
+            store.close();
+            assertTrue(store.isClosing());
+
+            final long minMillis = randomNonNegativeLong() / 2;
+            final var future = new PlainActionFuture<Void>();
+            searchEngine.onMergeBlobNotification(
+                new MergeBlob(MergeBlob.blobName(randomByteArrayOfLength(StringHelper.ID_LENGTH)), randomLongBetween(1L, 100L)),
+                randomLongBetween(1L, ByteSizeValue.ofGb(1).getBytes()),
+                randomBoolean() ? null : new TimestampFieldValueRange(minMillis, randomLongBetween(minMillis, Long.MAX_VALUE / 2)),
+                future
+            );
+            assertTrue("responds right away, without prefetching", future.isDone());
+            safeGet(future);
+            assertThat(searchEngine.getTotalPrefetchedMergeBlobBytes(), equalTo(0L));
+        }
     }
 
     private Exception randomCorruptionException() {

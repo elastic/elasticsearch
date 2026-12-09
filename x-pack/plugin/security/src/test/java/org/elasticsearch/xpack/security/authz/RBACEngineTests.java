@@ -38,8 +38,10 @@ import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.license.GetLicenseAction;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.transport.EmptyRequest;
 import org.elasticsearch.transport.TransportRequest;
 import org.elasticsearch.xpack.core.XPackPlugin;
+import org.elasticsearch.xpack.core.esql.EsqlStreamActionNames;
 import org.elasticsearch.xpack.core.security.action.apikey.GetApiKeyAction;
 import org.elasticsearch.xpack.core.security.action.apikey.GetApiKeyRequest;
 import org.elasticsearch.xpack.core.security.action.user.AuthenticateAction;
@@ -2134,6 +2136,29 @@ public class RBACEngineTests extends ESTestCase {
                 Assert.fail(e.getMessage());
             }
         });
+    }
+
+    public void testEsqlStreamGetIsAuthorizedWithoutIndices() {
+        final RBACAuthorizationInfo authzInfo = new RBACAuthorizationInfo(Role.EMPTY, null);
+        final RequestInfo requestInfo = createRequestInfo(
+            new EmptyRequest(),
+            EsqlStreamActionNames.ESQL_STREAM_GET_RESULT_ACTION_NAME,
+            null
+        );
+        final AsyncSupplier<ResolvedIndices> indicesAsyncSupplier = () -> {
+            throw new AssertionError("the request has no indices to resolve");
+        };
+
+        final IndexAuthorizationResult result = safeAwait(
+            engine.authorizeIndexAction(
+                requestInfo,
+                authzInfo,
+                indicesAsyncSupplier,
+                ProjectMetadata.builder(randomProjectIdOrDefault()).build()
+            )
+        );
+        assertTrue(result.isGranted());
+        assertThat(result, sameInstance(IndexAuthorizationResult.ALLOW_NO_INDICES));
     }
 
     private void authorizeIndicesAction(

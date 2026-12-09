@@ -14,11 +14,11 @@ package org.elasticsearch.xpack.core.esql;
  * index themselves, with the ESQL origin. They are named {@code indices:data/read/...}, delete included, as the async actions are.
  * <p>
  * RBACEngine cannot check an index privilege for a request that names no index. For the async actions it lets every authenticated caller
- * through, and the transport action checks that the caller may access the result. The stream actions are meant to work the same way, with
- * {@code StreamSearchSecurity} as the check, which the get action already makes.
+ * through, and the transport action checks that the caller may access the result. The stream get action works the same way: it is one
+ * of {@code RBACEngine#isStreamRelatedAction}, and its transport action makes the check with {@code StreamSearchSecurity}.
  * <p>
- * TODO (follow-up): RBACEngine does not know the stream actions yet and fails them, so they do not work on a cluster with security.
- *  They have to be added to {@code RBACEngine#isAsyncRelatedAction}. The delete action deletes nothing yet.
+ * TODO (follow-up): RBACEngine does not know the stream delete action yet and fails it, so it does not work on a cluster with security.
+ *  It has to be added to {@code RBACEngine#isStreamRelatedAction} together with its owner check. The delete action deletes nothing yet.
  */
 public class EsqlStreamActionNames {
     public static final String ESQL_STREAM_GET_RESULT_ACTION_NAME = "indices:data/read/esql/stream/get";

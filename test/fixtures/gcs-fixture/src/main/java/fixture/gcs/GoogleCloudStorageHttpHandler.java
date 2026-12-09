@@ -130,14 +130,8 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
                 final String delimiter = params.getOrDefault("delimiter", "");
                 final String pageToken = params.get("pageToken");
                 final String fields = params.get("fields");
-                if (fields != null && LIST_FIELDS.equals(Sets.newHashSet(fields.split(",", -1))) == false) {
-                    final AssertionError error = new AssertionError(
-                        "unsupported fields parameter [" + fields + "], expected these fields in any order: " + LIST_FIELDS
-                    );
-                    // the JDK HTTP server logs a handler's error only at TRACE and closes the connection, so log it here
-                    // or a test that runs this fixture without a wrapper fails with no sign of why
-                    logger.error("cannot handle GCS list request", error);
-                    throw error;
+                if (isSupportedListFields(fields) == false) {
+                    throw failAndThrow("unsupported fields parameter [" + fields + "], expected these fields in any order: " + LIST_FIELDS);
                 }
 
                 final MockGcsBlobStore.PageOfBlobs pageOfBlobs;
@@ -607,6 +601,14 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
 
     /** The fields of each listed object that {@link #LIST_FIELDS} asks for. */
     private static final Set<String> LIST_ITEM_FIELDS = Set.of("bucket", "name", "size");
+
+    /**
+     * Whether the fixture can answer a list request with this {@code fields} parameter: either none, which asks for every
+     * field, or exactly {@link #LIST_FIELDS}, in any order.
+     */
+    static boolean isSupportedListFields(@Nullable String fields) {
+        return fields == null || LIST_FIELDS.equals(Sets.newHashSet(fields.split(",", -1)));
+    }
 
     /**
      * @param listFieldsOnly true if the request asked for {@link #LIST_FIELDS}, false if it had no {@code fields} parameter

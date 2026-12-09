@@ -739,21 +739,21 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
         assertEquals(blobNames, pagedNames);
     }
 
-    public void testUnsupportedFieldMasksAreRejected() {
-        final var bucket = randomIdentifier();
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+    public void testSupportedListFields() {
+        // for any other mask, failAndThrow fails the whole test from another thread, so expectThrows can't check it; test the rule directly
+        assertTrue(GoogleCloudStorageHttpHandler.isSupportedListFields(null));
+        assertTrue(GoogleCloudStorageHttpHandler.isSupportedListFields("nextPageToken,prefixes,items/bucket,items/name,items/size"));
+        assertTrue(GoogleCloudStorageHttpHandler.isSupportedListFields("items/size,items/name,items/bucket,prefixes,nextPageToken"));
         for (String fields : List.of(
             "*",
+            "",
             "items/name",
             "nextPageToken,items/name",
             "nextPageToken,prefixes,items/bucket,items/name,items/size,items/updated",
             "nextPageToken,prefixes,items/bucket,items/name,items/size,",
             "nextPageToken,prefixes,items(bucket,name,size)"
         )) {
-            expectThrows(
-                AssertionError.class,
-                () -> handleRequest(handler, "GET", "/storage/v1/b/" + bucket + "/o" + generateQueryString("fields", fields))
-            );
+            assertFalse(fields, GoogleCloudStorageHttpHandler.isSupportedListFields(fields));
         }
     }
 

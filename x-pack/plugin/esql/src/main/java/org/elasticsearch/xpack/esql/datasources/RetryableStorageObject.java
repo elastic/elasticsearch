@@ -1085,10 +1085,18 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
          * end of the object).
          */
         private long expectedCount() {
+            long known = pinnedKnownLength != READ_TO_END ? pinnedKnownLength : delegate.knownLength();
             if (length != READ_TO_END) {
+                // A closed range past a short object delivers the tail, not the requested count. S3 and
+                // local files do that; treating the shortfall as a premature end retries until the budget dies.
+                if (known != READ_TO_END) {
+                    long remaining = known - position;
+                    if (remaining < length) {
+                        return Math.max(0L, remaining);
+                    }
+                }
                 return length;
             }
-            long known = pinnedKnownLength != READ_TO_END ? pinnedKnownLength : delegate.knownLength();
             if (known == READ_TO_END) {
                 return READ_TO_END;
             }

@@ -301,9 +301,12 @@ public final class HttpStorageObject extends AbstractMeteredStorageObject {
                     // READ_TO_END: read to the end (no bound); otherwise cap at the requested length.
                     InputStream bounded = toEnd ? typed : new BoundedInputStream(typed, length);
                     return metered(bounded);
-                } else if (toEnd && statusCode == HttpStatus.SC_REQUESTED_RANGE_NOT_SATISFIABLE) {
-                    // Open-ended read at/after the end of an (empty or shorter) object: nothing to read. The SPI
-                    // contract for an open-ended read past the end is an empty stream.
+                } else if ((toEnd || position == 0L) && statusCode == HttpStatus.SC_REQUESTED_RANGE_NOT_SATISFIABLE) {
+                    // Open-ended read past the end, or a closed range that starts at byte 0 of an empty object.
+                    // Pin the length so a retry layer does not treat the empty body as a premature end.
+                    if (position == 0L) {
+                        cachedLength = 0L;
+                    }
                     return InputStream.nullInputStream();
                 } else {
                     long retryAfterMs = ExternalUnavailableException.parseRetryAfterMs(

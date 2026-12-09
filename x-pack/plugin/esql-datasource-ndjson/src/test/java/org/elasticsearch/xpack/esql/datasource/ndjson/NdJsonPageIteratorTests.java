@@ -3183,7 +3183,9 @@ public class NdJsonPageIteratorTests extends ESTestCase {
 
             @Override
             public InputStream newStream(long position, long length) {
-                return new ByteArrayInputStream(bytes, (int) position, (int) length);
+                int pos = (int) position;
+                int n = (int) Math.min(length, Math.max(0, bytes.length - pos));
+                return new ByteArrayInputStream(bytes, Math.min(pos, bytes.length), n);
             }
 
             @Override
@@ -3241,7 +3243,9 @@ public class NdJsonPageIteratorTests extends ESTestCase {
 
             @Override
             public InputStream newStream(long position, long length) {
-                return new ByteArrayInputStream(payload, (int) position, (int) length);
+                int pos = (int) position;
+                int n = (int) Math.min(length, Math.max(0, payload.length - pos));
+                return new ByteArrayInputStream(payload, Math.min(pos, payload.length), n);
             }
 
             @Override
@@ -3666,7 +3670,9 @@ public class NdJsonPageIteratorTests extends ESTestCase {
 
             @Override
             public InputStream newStream(long position, long length) {
-                return new ByteArrayInputStream(bytes, (int) position, (int) length);
+                int pos = (int) position;
+                int n = (int) Math.min(length, Math.max(0, bytes.length - pos));
+                return new ByteArrayInputStream(bytes, Math.min(pos, bytes.length), n);
             }
 
             @Override
@@ -3893,7 +3899,9 @@ public class NdJsonPageIteratorTests extends ESTestCase {
 
             @Override
             public InputStream newStream(long position, long len) {
-                throw new UnsupportedOperationException();
+                int pos = (int) position;
+                int n = (int) Math.min(len, Math.max(0, data.length - pos));
+                return new ByteArrayInputStream(data, Math.min(pos, data.length), n);
             }
 
             @Override

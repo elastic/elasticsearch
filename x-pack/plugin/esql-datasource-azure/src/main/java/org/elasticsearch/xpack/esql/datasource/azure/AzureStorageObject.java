@@ -252,9 +252,12 @@ public final class AzureStorageObject extends AbstractMeteredStorageObject {
             BlobInputStream blobStream = validateOpenedBlob(blobClient.openInputStream(range, requestConditions()));
             return metered(new AzureTransientTypingInputStream(blobStream, path));
         } catch (Exception e) {
-            if (toEnd && e instanceof BlobStorageException bse && bse.getStatusCode() == 416) {
-                // Open-ended read at/after the end of an (empty or shorter) object: nothing to read. The SPI
-                // contract for an open-ended read past the end is an empty stream.
+            if ((toEnd || position == 0L) && e instanceof BlobStorageException bse && bse.getStatusCode() == 416) {
+                // Open-ended read past the end, or a closed range that starts at byte 0 of an empty object.
+                if (position == 0L) {
+                    cachedLength = 0L;
+                    cachedExists = true;
+                }
                 return InputStream.nullInputStream();
             }
             throw throwReadFailure("Range request failed for", e);

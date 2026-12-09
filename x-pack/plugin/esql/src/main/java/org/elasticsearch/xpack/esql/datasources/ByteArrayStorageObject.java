@@ -86,6 +86,11 @@ final class ByteArrayStorageObject implements StorageObject {
     }
 
     @Override
+    public long knownLength() {
+        return length;
+    }
+
+    @Override
     public Instant lastModified() {
         return lastModified;
     }

@@ -413,7 +413,7 @@ public class MlLifeCycleServiceTests extends ESTestCase {
         verifyNoMoreInteractions(datafeedRunner, mlController, autodetectProcessManager, analyticsManager, memoryTracker);
     }
 
-    public void testMaxVacatingJobsShouldHoldNextJobsUntilVacatedJobsOpenElsewhere() {
+    public void testAutoLimitShouldHoldNextJobsUntilVacatedJobsOpenElsewhere() {
         MlLifeCycleService service = createService(2);
         when(autodetectProcessManager.vacateOpenJobsOnThisNode(anyInt(), any())).thenReturn(List.of("job-1", "job-2"));
         when(autodetectProcessManager.numberOfJobsNotYetVacating()).thenReturn(1);

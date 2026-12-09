@@ -1134,6 +1134,8 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         createIndex(indexName, indexSettings(randomIntBetween(1, 3), 1).build());
         ensureGreen(indexName);
         indexDocs(indexName, randomIntBetween(20, 50));
+        // Flush here so the handoff flushes are no-ops
+        flush(indexName);
 
         // Block all commit notifications on one shard once the shard moves to SPLIT
         final var splitStarted = new AtomicBoolean(false);

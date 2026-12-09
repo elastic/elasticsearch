@@ -24,6 +24,7 @@ import org.elasticsearch.http.HttpTransportSettings;
 import org.elasticsearch.test.rest.ObjectPath;
 
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
@@ -112,7 +113,7 @@ public class Netty4BadRequestIT extends AbstractNetty4IT {
         final String indexName = "idx-" + randomControlCharacter() + "-name";
         final HttpHost host = getClusterHosts().get(0);
         final String response;
-        try (Socket socket = new Socket(host.getHostName(), host.getPort())) {
+        try (Socket socket = new Socket(InetAddress.getByName(host.getHostName()), host.getPort())) {
             socket.setSoTimeout(30_000);
             final String request = "PUT /" + indexName + " HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             socket.getOutputStream().write(request.getBytes(StandardCharsets.ISO_8859_1));

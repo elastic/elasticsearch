@@ -90,6 +90,7 @@ public class SystemIndexStreamWriter {
 
     private volatile StreamMetadata started;
     private boolean terminated;
+    private int storedPages;
 
     /**
      * @param client the client that sends the bulks. It must be scoped to the project that owns the stream and set the ESQL origin.
@@ -145,31 +146,30 @@ public class SystemIndexStreamWriter {
      * internal representation right away, or copied if needed. The caller still owns the page and may release it as soon as this
      * method returns.
      *
-     * @param seq    the position of the page in the stream
      * @param offset the number of rows in the stream before this page
      */
-    public void appendPage(int seq, long offset, Page page) {
+    public void appendPage(long offset, Page page) {
         synchronized (this) {
             if (started == null || terminated) {
                 return;
             }
-            producer.add(new PageRow(started.streamId(), seq, offset, page, version), false);
+            producer.add(new PageRow(started.streamId(), storedPages++, offset, page, version), false);
         }
     }
 
     /** Ends the stream after all its pages were produced. */
-    public void markComplete(boolean partial, long tookMillis, long pages, long rows) {
-        terminate(() -> started.complete(partial, tookMillis, pages, rows));
+    public void markComplete(boolean partial, long tookMillis, long rows) {
+        terminate(() -> started.complete(partial, tookMillis, storedPages, rows));
     }
 
     /** Ends the stream because the query failed. */
-    public void markFailed(long tookMillis, long pages, long rows, Exception e) {
-        terminate(() -> started.failed(tookMillis, pages, rows, e));
+    public void markFailed(long tookMillis, long rows, Exception e) {
+        terminate(() -> started.failed(tookMillis, storedPages, rows, e));
     }
 
     /** Ends the stream because the query was canceled. */
-    public void markCanceled(long tookMillis, long pages, long rows) {
-        terminate(() -> started.canceled(tookMillis, pages, rows));
+    public void markCanceled(long tookMillis, long rows) {
+        terminate(() -> started.canceled(tookMillis, storedPages, rows));
     }
 
     public void onCapacity(Runnable runnable) {

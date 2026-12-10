@@ -204,9 +204,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     private volatile SystemIndexStreamWriter writer;
     private volatile Exception storeFailure;
     private volatile String streamId;
-    private final AtomicLong pagesSeen = new AtomicLong();
     private final AtomicLong rowsSeen = new AtomicLong();
-    private volatile long currentSeq;
     private volatile long currentOffset;
     private volatile Supplier<ThreadContext.StoredContext> contextRestorer;
     private boolean responseSent = false;
@@ -517,7 +515,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
 
     private void storePage(Page page) {
         if (writer != null && page.getPositionCount() > 0) {
-            writer.appendPage((int) currentSeq, currentOffset, page);
+            writer.appendPage(currentOffset, page);
         }
     }
 
@@ -682,7 +680,6 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         public void onNext(Page page) {
             int positions = page.getPositionCount();
             if (positions > 0) {
-                currentSeq = pagesSeen.getAndIncrement();
                 currentOffset = rowsSeen.getAndAdd(positions);
             }
             if (limitReached()) {
@@ -734,9 +731,9 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             if (writer != null) {
                 long tookMillis = (nanoTime.getAsLong() - startNanos) / 1_000_000L;
                 if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null) {
-                    writer.markCanceled(tookMillis, pagesSeen.get(), rowsSeen.get());
+                    writer.markCanceled(tookMillis, rowsSeen.get());
                 } else {
-                    writer.markFailed(tookMillis, pagesSeen.get(), rowsSeen.get(), e);
+                    writer.markFailed(tookMillis, rowsSeen.get(), e);
                 }
             }
             if (terminalEmitted.compareAndSet(false, true)) {
@@ -763,7 +760,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         public void onComplete() {
             if (writer != null) {
                 PageStreamPublisher.StreamFooter completed = publisher.footer();
-                writer.markComplete(completed.isPartial(), completed.tookMillis(), pagesSeen.get(), rowsSeen.get());
+                writer.markComplete(completed.isPartial(), completed.tookMillis(), rowsSeen.get());
             }
             if (terminalEmitted.compareAndSet(false, true)) {
                 PageStreamPublisher.StreamFooter footer = publisher.footer();

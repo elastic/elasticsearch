@@ -687,3 +687,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testBulkFailureStopsLaterBulks
   issue: https://github.com/elastic/elasticsearch/issues/169677
+- class: org.elasticsearch.xpack.esql.action.ExternalListingPassCountIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testPagedSortFansOutAcrossMatchingFolders
+  issue: https://github.com/elastic/elasticsearch/issues/169681

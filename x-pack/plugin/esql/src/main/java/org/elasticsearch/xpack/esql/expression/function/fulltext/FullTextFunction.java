@@ -733,24 +733,22 @@ public abstract class FullTextFunction extends Function
                     );
                 }
             });
-            return;
-        }
-        if (plan instanceof Join && plan instanceof InlineJoin == false) {
-            // Full Text Functions are allowed in LOOKUP JOIN ON conditions
-            // We are only running this code for the node containing the Full Text Function
-            // So if it is a Lookup Join we know the function is in the join on condition
-            // When LogicalVerifier checks the plan, LookupJoin becomes Join.
-            return;
-        }
-        // Full-text functions inside a HIGHLIGHT query expression are used to define highlighting
-        // terms, not as Lucene filter predicates, so the LOOKUP JOIN restriction does not apply here.
-        if (plan instanceof Highlight) {
-            return;
-        }
-        // A Lucene query runs on the document each row was read from, which is the parent of an expanded child. The field is
-        // resolved through renames and copies, which the optimizer removes, turning a search of the alias into one of the child.
-        for (FieldAttribute fieldAttribute : fields) {
-            if (isExpandedNestedChild(plan, fieldAttribute)) {
+        } else {
+            if (plan instanceof Join && plan instanceof InlineJoin == false) {
+                // Full Text Functions are allowed in LOOKUP JOIN ON conditions
+                // We are only running this code for the node containing the Full Text Function
+                // So if it is a Lookup Join we know the function is in the join on condition
+                // When LogicalVerifier checks the plan, LookupJoin becomes Join.
+                return;
+            }
+            // Full-text functions inside a HIGHLIGHT query expression are used to define highlighting
+            // terms, not as Lucene filter predicates, so the LOOKUP JOIN restriction does not apply here.
+            if (plan instanceof Highlight) {
+                return;
+            }
+            // A Lucene query runs on the document each row was read from, which is the parent of an expanded child. The field is
+            // resolved through renames and copies, which the optimizer removes, turning a search of the alias into one of the child.
+            if (fields.stream().anyMatch(fieldAttribute -> isExpandedNestedChild(plan, fieldAttribute))) {
                 failures.add(
                     fail(
                         field,
@@ -762,23 +760,23 @@ public abstract class FullTextFunction extends Function
                 );
                 return;
             }
-        }
-        // Fields from the right-hand side of a LOOKUP JOIN are not in the main index. A Lucene query on them
-        // runs against the main index shards and silently matches nothing.
-        // Traverse the plan to find any LOOKUP EsRelation outputting one of the resolved fields.
-        EsRelation lookupRelation = findLookupRelationSupplyingAny(plan, fields);
-        if (lookupRelation != null) {
-            failures.add(
-                fail(
-                    field,
-                    "[{}] {} cannot operate on [{}], supplied by an index [{}] in non-STANDARD mode [{}]",
-                    function.functionName(),
-                    function.functionType(),
-                    targetName(field),
-                    lookupRelation.indexPattern(),
-                    lookupRelation.indexMode()
-                )
-            );
+            // Fields from the right-hand side of a LOOKUP JOIN are not in the main index. A Lucene query on them
+            // runs against the main index shards and silently matches nothing.
+            // Traverse the plan to find any LOOKUP EsRelation outputting one of the resolved fields.
+            EsRelation lookupRelation = findLookupRelationSupplyingAny(plan, fields);
+            if (lookupRelation != null) {
+                failures.add(
+                    fail(
+                        field,
+                        "[{}] {} cannot operate on [{}], supplied by an index [{}] in non-STANDARD mode [{}]",
+                        function.functionName(),
+                        function.functionType(),
+                        targetName(field),
+                        lookupRelation.indexPattern(),
+                        lookupRelation.indexMode()
+                    )
+                );
+            }
         }
     }
 
@@ -889,16 +887,7 @@ public abstract class FullTextFunction extends Function
         List<Join> subqueryJoins
     ) {
         UnwrappedExpression unwrapped = unwrapSafeConversion(field, conversionTarget);
-        if (unwrapped == null) {
-            return;
-        }
-        if (unwrapped.expression() instanceof FieldAttribute fa) {
-            if (isSearchedFieldAttribute(fa, unwrapped.conversionTarget())) {
-                fields.add(fa);
-            }
-            return;
-        }
-        if (unwrapped.expression() instanceof Attribute attr) {
+        if (unwrapped != null && unwrapped.expression() instanceof Attribute attr) {
             collectAttributeOrigins(plan, attr, unwrapped.conversionTarget(), fields, subqueryJoins);
         }
     }
@@ -933,25 +922,11 @@ public abstract class FullTextFunction extends Function
                 }
             }
         } else if (plan instanceof Eval eval) {
-            for (int i = eval.fields().size() - 1; i >= 0; i--) {
-                Alias alias = eval.fields().get(i);
+            for (Alias alias : eval.fields()) {
                 if (alias.toAttribute().id().equals(current.id())) {
-                    UnwrappedExpression unwrapped = unwrapSafeConversion(alias.child(), conversionTarget);
-                    if (unwrapped == null) {
-                        return;
-                    }
-                    conversionTarget = unwrapped.conversionTarget();
-                    if (unwrapped.expression() instanceof FieldAttribute fa) {
-                        if (isSearchedFieldAttribute(fa, conversionTarget)) {
-                            fields.add(fa);
-                        }
-                        return;
-                    }
-                    if (unwrapped.expression() instanceof Attribute next) {
-                        current = next;
-                    } else {
-                        return;
-                    }
+                    // The copied column can be an earlier field of the same Eval, so the search continues at the Eval, not below it.
+                    collectSearchedOrigins(eval, alias.child(), conversionTarget, fields, subqueryJoins);
+                    return;
                 }
             }
         } else if (plan instanceof Aggregate aggregate) {

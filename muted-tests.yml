@@ -686,3 +686,8 @@ tests:
   - :qa:rolling-upgrade:v9.6.1#bwcTest
   method: testIndexing {upgradedNodes=3}
   issue: https://github.com/elastic/elasticsearch/issues/169518
+- class: org.elasticsearch.index.codec.vectors.ES814HnswScalarQuantizedVectorsFormatTests
+  tasks:
+  - :server:test
+  method: testRandomWithUpdatesAndGraph
+  issue: https://github.com/elastic/elasticsearch/issues/160957

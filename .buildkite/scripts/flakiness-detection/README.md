@@ -17,7 +17,7 @@ There are three ways to trigger flakiness detection. All of them share the same 
 
 Runs on every pull request. No action needed — the PR build includes the `flakiness-detection` sub-pipeline.
 
-It reports rather than blocks, unless your team opted in or blocking is enabled for all PRs - see [Blocking](#blocking).
+Proven flakiness fails the PR build, because blocking is currently enabled for all PRs - see [Blocking](#blocking).
 
 The pipeline compares the PR branch against its merge base and selects:
 - **Changed tests** — every test file (`*Tests.java`, `*IT.java`, `*.yml` under `src/yamlRestTest/resources/`) added or modified in the PR.
@@ -285,11 +285,11 @@ been removed.
 
 ## Blocking
 
-By default the pipeline reports and never blocks a PR: `never-fail.sh` exits 0 whatever the tests did, because Buildkite's GitHub commit-status integration mirrors step state and ignores `soft_failed`, so annotating is the only way to report a failure without reddening the PR.
+Without a blocking rule the pipeline reports and never blocks a PR: `never-fail.sh` exits 0 whatever the tests did, because Buildkite's GitHub commit-status integration mirrors step state and ignores `soft_failed`, so annotating is the only way to report a failure without reddening the PR.
 Proven flakiness fails the build in three cases, checked in this order:
 
 1. A non-PR build, i.e. the manually-triggered pipeline, whatever the labels or the switch below say. Someone asked for these exact classes to be checked, so the build reports proven flakiness as a failure.
-2. Any PR build, when `BLOCK_ALL_PRS` in `domain.ts` is `true`. Labels then have no effect.
+2. Any PR build, when `BLOCK_ALL_PRS` in `domain.ts` is `true` (the current setting). Labels then have no effect.
 3. A PR carrying a label from `BLOCKING_LABELS` in `domain.ts`. A team that trusts the signal opts its own PRs in by adding its GitHub label there.
 
 A build is a PR build when `BUILDKITE_PULL_REQUEST` holds a PR number; Buildkite sets it to `false` on every other build.

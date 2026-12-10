@@ -8066,7 +8066,8 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
         Eval evalBucket = as(aggsByTsid.child(), Eval.class);
         assertThat(evalBucket.fields(), hasSize(1));
         EsRelation relation = as(evalBucket.child(), EsRelation.class);
-        assertThat(relation.indexMode(), equalTo(IndexMode.STANDARD));
+        // Keeps the time-series source, which can skip to the newest document of each bucket of each series
+        assertThat(relation.indexMode(), equalTo(IndexMode.TIME_SERIES));
 
         assertTrue(as(Alias.unwrap(finalAgg.aggregates().get(0)), Sum.class).sumsLongAsDouble());
         as(Alias.unwrap(finalAgg.aggregates().get(1)), Count.class);

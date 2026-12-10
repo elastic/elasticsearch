@@ -346,7 +346,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         return source.with(new ReadDimsOperator.Factory(valuesSourceReader, docChannel, tsidChannel), layout.build());
     }
 
-    private static String getFieldName(Attribute attr) {
+    static String getFieldName(Attribute attr) {
         // Do not use the field attribute name, this can deviate from the field name for union types.
         return attr instanceof FieldAttribute fa ? fa.fieldName().string() : attr.name();
     }
@@ -642,6 +642,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                 context.sortBound()
             );
         } else if (esQueryExec.indexMode().isTsdb()) {
+            NewestDocPerTsid.Mode newestDocPerTsid = context.newestDocPerTsid().get();
             luceneFactory = new TimeSeriesSourceOperator.Factory(
                 shardContexts,
                 querySupplier(esQueryExec.queryBuilderAndTags()),
@@ -651,7 +652,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                 context.pageSize(esQueryExec, rowEstimatedSize),
                 limit,
                 directoryBytesRead,
-                singleValueQueryWarnings
+                singleValueQueryWarnings,
+                newestDocPerTsid != null,
+                newestDocPerTsid == null ? null : newestDocPerTsid.timeBucket()
             );
         } else {
             // A no-limit scan (e.g. STATS) visits every matching doc, so it shares the cost-threshold rule with count and

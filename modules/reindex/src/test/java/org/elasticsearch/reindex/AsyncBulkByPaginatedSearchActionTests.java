@@ -10,6 +10,8 @@
 package org.elasticsearch.reindex;
 
 import org.apache.lucene.search.TotalHits;
+import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.BytesRefIterator;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.Version;
@@ -56,6 +58,7 @@ import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.LimitedBreaker;
+import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
@@ -898,6 +901,34 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
 
         assertBusy(() -> assertEquals(1, client.bulksAttempts.get()));
         assertEquals(client.lastBulk.get().estimatedSizeInBytes() - sharedBytes, bulkReserved.get());
+    }
+
+    /**
+     * A source rewritten by a script is stored in small pages, not one large byte array. Large arrays waste heap that the circuit
+     * breaker does not account for, which can lead to an OOM on large documents.
+     */
+    public void testScriptRewrittenSourceIsPaged() throws Exception {
+        AbstractAsyncBulkByPaginatedSearchAction.RequestWrapper<IndexRequest> request = AbstractAsyncBulkByPaginatedSearchAction.wrap(
+            new IndexRequest("test").id("1")
+        );
+        // Any source larger than one page is enough: stored as a single array, it would be one chunk larger than a page
+        int size = randomIntBetween(PageCacheRecycler.BYTE_PAGE_SIZE + 1, 4 * PageCacheRecycler.BYTE_PAGE_SIZE);
+        Map<String, Object> source = Map.of("f", "x".repeat(size));
+
+        request.setSource(source);
+
+        BytesReference serialized = request.self().source();
+        assertThat(serialized.length(), greaterThan(size));
+        // The iterator returns the underlying storage chunk by chunk: one chunk per page, or a single chunk for a single array
+        BytesRefIterator iterator = serialized.iterator();
+        for (BytesRef ref = iterator.next(); ref != null; ref = iterator.next()) {
+            assertThat(
+                "source must be split into pages, not stored as one array",
+                ref.length,
+                lessThanOrEqualTo(PageCacheRecycler.BYTE_PAGE_SIZE)
+            );
+        }
+        assertEquals(source, request.self().sourceAsMap());
     }
 
     /**

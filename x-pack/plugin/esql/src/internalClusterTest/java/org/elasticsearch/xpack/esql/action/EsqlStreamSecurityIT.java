@@ -396,9 +396,12 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
             assertRejected(SUPERUSER, headers, 400, "GET", "/" + INDEX + "/_doc/" + streamId, null);
             assertRejected(SUPERUSER, headers, 400, "GET", "/" + INDEX + "/_count", null);
             assertRejected(SUPERUSER, headers, 400, "POST", "/_query", "{\"query\": \"FROM " + INDEX + "\"}");
-            // A pattern does not match it: the stream is stored, yet no hit or row comes from its index.
+            // A pattern does not match it: the stream is stored, yet no hit or row comes from its index. A system index is hidden, and
+            // "*" and "_all" leave hidden indices out by default, so they are also searched with the hidden ones included, which is
+            // what the net-new filtering has to stop.
             for (String pattern : List.of("*", "_all", ".esql-stream-*", ".esql-stream-results*")) {
-                assertSearchSkipsStreamIndex(SUPERUSER, headers, "/" + pattern + "/_search");
+                assertSearchSkipsStreamIndex(SUPERUSER, headers, "/" + pattern + "/_search?size=1000");
+                assertSearchSkipsStreamIndex(SUPERUSER, headers, "/" + pattern + "/_search?size=1000&expand_wildcards=open,hidden");
             }
             // A pattern that only matches the stream index has no index to query: no rows, not an error.
             assertQuerySkipsStreamIndex(SUPERUSER, headers, ".esql-stream-*", true);
@@ -431,7 +434,7 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
     }
 
     private static void assertSearchSkipsStreamIndex(String user, Map<String, String> headers, String path) throws IOException {
-        Map<String, Object> response = performAs(user, headers, "GET", path + "?size=1000", null);
+        Map<String, Object> response = performAs(user, headers, "GET", path, null);
         List<Map<String, Object>> hits = ObjectPath.evaluate(response, "hits.hits");
         assertThat(path + " " + headers + ": " + response, hits.stream().map(h -> (String) h.get("_index")).toList(), not(hasItem(INDEX)));
     }

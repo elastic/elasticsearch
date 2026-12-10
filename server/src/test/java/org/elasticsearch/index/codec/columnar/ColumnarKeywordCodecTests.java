@@ -509,7 +509,7 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
         );
         assertEquals(FormatVersion.BASELINE.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG));
         assertEquals(FormatVersion.VERSION_SKIP_INDEX_PLAIN.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX));
-        assertEquals(FormatVersion.VERSION_NO_NULL_SLOTS.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_VALUES_LENGTH));
+        assertEquals(FormatVersion.VERSION_VALUES_LENGTH.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_VALUES_LENGTH));
         assertThat(
             "only the newer index writes the bounds of its primary sort: " + bytes,
             bytes.get(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX),
@@ -518,13 +518,21 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
     }
 
     /**
-     * An index that drops nulls writes {@link FormatVersion#VERSION_NO_NULL_SLOTS}, and a document of only nulls has no value. An older
-     * index writes {@link FormatVersion#VERSION_SKIP_INDEX_PLAIN} and keeps that document.
+     * An index created on or after {@link IndexVersions#COLUMNAR_NO_NULL_SLOTS} writes {@link FormatVersion#VERSION_NO_NULL_SLOTS}. One
+     * created before it keeps its older format, whether it drops nulls or keeps a document of only nulls.
      */
     public void testAnIndexThatDropsNullsWritesNoNullSlots() throws IOException {
         final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
         final List<String> docs = List.of("[null]", "[\"a\", null]", "\"\"", "[]", "[null, null]", "\"b\"");
-        for (IndexVersion created : List.of(IndexVersion.current(), legacyNullsVersion())) {
+        final Map<IndexVersion, FormatVersion> formats = Map.of(
+            IndexVersion.current(),
+            FormatVersion.VERSION_NO_NULL_SLOTS,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_NO_NULL_SLOTS),
+            FormatVersion.VERSION_VALUES_LENGTH,
+            legacyNullsVersion(),
+            FormatVersion.VERSION_SKIP_INDEX_PLAIN
+        );
+        for (IndexVersion created : formats.keySet()) {
             final String index = INDEX + "-created-" + created.id();
             final Settings settings = Settings.builder().put(codecSettings(mode, created)).put("index.compound_format", false).build();
             createIndex(index, settings, "@timestamp", "type=date", "kw", "type=keyword");
@@ -545,8 +553,7 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
             // Flushes write compound files, which hide the format version. The merge writes separate files, so read it after.
             indicesAdmin().prepareForceMerge(index).setMaxNumSegments(1).get();
             indicesAdmin().prepareRefresh(index).get();
-            final FormatVersion expected = dropsNulls ? FormatVersion.VERSION_NO_NULL_SLOTS : FormatVersion.VERSION_SKIP_INDEX_PLAIN;
-            assertEquals("merged " + created, expected.version(), columnarFormatVersion(index));
+            assertEquals("merged " + created, formats.get(created).version(), columnarFormatVersion(index));
             assertEquals("merged " + created, withValue, hits(index, QueryBuilders.existsQuery("kw")));
         }
     }

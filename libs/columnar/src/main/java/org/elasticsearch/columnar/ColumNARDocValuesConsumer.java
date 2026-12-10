@@ -186,14 +186,7 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
             case STRING -> {
                 final StringColumnOptions options = stringOptions(field, type);
                 final Vocabulary.Terms vocabulary = mergedVocabulary(field, mergeState, options.dictionary(), options.summary()).terms();
-                final boolean dropsNullSlots = writeVersion.onOrAfter(FormatVersion.VERSION_NO_NULL_SLOTS);
-                writeStringColumn(
-                    field,
-                    type,
-                    options,
-                    () -> stringMergeCursor(field, mergeState, vocabulary, options, dropsNullSlots),
-                    vocabulary
-                );
+                writeStringColumn(field, type, options, () -> stringMergeCursor(field, mergeState, vocabulary, options), vocabulary);
             }
         }
     }
@@ -283,90 +276,6 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
         @Override
         public int nextDoc() throws IOException {
             return values.nextDoc();
-        }
-    }
-
-    /**
-     * Drops the null slots of a merge into {@link FormatVersion#VERSION_NO_NULL_SLOTS}, then skips a document left with no value,
-     * as the mapper does for {@code [null]} and {@code []}.
-     *
-     * <p>Reports no repeats and does not stream: a dropped null may sit between a slot and the slot it repeats.
-     */
-    private static final class NullSlotDroppingValues extends StringColumnValues {
-        private final StringColumnValues in;
-        private int valueCount;
-
-        NullSlotDroppingValues(StringColumnValues in) {
-            this.in = in;
-        }
-
-        @Override
-        public int docID() {
-            return in.docID();
-        }
-
-        @Override
-        public int nextDoc() throws IOException {
-            for (int doc = in.nextDoc(); doc != NO_MORE_DOCS; doc = in.nextDoc()) {
-                valueCount = in.valueCount() - in.nullCount();
-                if (valueCount > 0) {
-                    return doc;
-                }
-            }
-            valueCount = 0;
-            return NO_MORE_DOCS;
-        }
-
-        @Override
-        public int advance(int target) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public long cost() {
-            return in.cost();
-        }
-
-        @Override
-        public int valueCount() {
-            return valueCount;
-        }
-
-        @Override
-        public int nullCount() {
-            return 0;
-        }
-
-        @Override
-        public void nextValue() throws IOException {
-            do {
-                in.nextValue();
-            } while (in.valueLength() < 0);
-        }
-
-        @Override
-        public BytesRef value() throws IOException {
-            return in.value();
-        }
-
-        @Override
-        public void transferValue(BytesSink sink) throws IOException {
-            in.transferValue(sink);
-        }
-
-        @Override
-        public int valueLength() throws IOException {
-            return in.valueLength();
-        }
-
-        @Override
-        public boolean mayBeSorted() {
-            return in.mayBeSorted();
-        }
-
-        @Override
-        public int ordinal() throws IOException {
-            return in.ordinal();
         }
     }
 
@@ -612,8 +521,7 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
         FieldInfo field,
         MergeState mergeState,
         Vocabulary.Terms vocabulary,
-        StringColumnOptions options,
-        boolean dropsNullSlots
+        StringColumnOptions options
     ) throws IOException {
         List<ColumnMergeSub<StringColumnValues>> subs = new ArrayList<>();
         long cost = 0;
@@ -647,15 +555,10 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
                 );
             }
             // Read decoded values directly for our own columns; fall back to the payload for anything else.
-            StringColumnValues values;
+            final StringColumnValues values;
             if (binary instanceof ColumnarStringBinaryDocValues columnar) {
                 values = columnar.directValues(ordinalMap(binary, vocabulary));
                 final StringColumnReader reader = columnar.reader();
-                if (dropsNullSlots && reader.numNullSlots() > 0) {
-                    // Dropping nulls changes the totals the segment recorded, so the merge recounts them.
-                    values = new NullSlotDroppingValues(values);
-                    recorded = false;
-                }
                 numDocsWithField += reader.numDocsWithField();
                 numValues += reader.numValues();
                 // A column keeping an addressing table has a document out of step with its slots somewhere.
@@ -670,9 +573,6 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
                 recorded &= mergeState.liveDocs[i] == null;
             } else {
                 values = decodeBlobs(binary, options);
-                if (dropsNullSlots) {
-                    values = new NullSlotDroppingValues(values);
-                }
                 recorded = false;
             }
             cost += values.cost();

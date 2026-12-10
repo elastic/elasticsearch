@@ -16,11 +16,9 @@ import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.numeric.NumericPipelineSelector;
 import org.elasticsearch.columnar.string.StringColumnOptionsSelector;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
-import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 
 /**
  * Decides whether an index is eligible for the ColumNAR doc values codec, based on its index mode and index
@@ -59,19 +57,21 @@ public final class ColumnarDocValuesFormatSelector {
             fieldTypes,
             ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
             stringOptions,
-            writeVersion(indexSettings.getMode(), indexSettings.getIndexVersionCreated())
+            writeVersion(indexSettings.getIndexVersionCreated())
         );
     }
 
     /**
-     * The layout new segments of an index are written in. An index created before {@link IndexVersions#COLUMNAR_VALUES_LENGTH}, or
-     * before {@link IndexVersions#COLUMNAR_PLAIN_SKIP_INDEX}, keeps the layout its nodes could all read when it was created, so a node
-     * that does not know the newer one never receives it.
+     * The layout new segments of an index are written in. An index created before {@link IndexVersions#COLUMNAR_NO_NULL_SLOTS},
+     * {@link IndexVersions#COLUMNAR_VALUES_LENGTH}, or {@link IndexVersions#COLUMNAR_PLAIN_SKIP_INDEX}, keeps the layout its nodes could
+     * all read when it was created, so a node that does not know the newer one never receives it. Every segment of an index is
+     * written in the one layout, so a merge never takes inputs of an older one.
      *
-     * <p>An index whose mappers drop nulls ({@link ColumnarNullPolicy#dropsNulls}) gets {@link FormatVersion#VERSION_NO_NULL_SLOTS}.
+     * <p>{@link IndexVersions#COLUMNAR_NO_NULL_SLOTS} comes after {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS}, so an index
+     * written in {@link FormatVersion#VERSION_NO_NULL_SLOTS} has mappers that drop every null.
      */
-    static FormatVersion writeVersion(final IndexMode mode, final IndexVersion indexVersionCreated) {
-        if (ColumnarNullPolicy.dropsNulls(mode, indexVersionCreated)) {
+    static FormatVersion writeVersion(final IndexVersion indexVersionCreated) {
+        if (indexVersionCreated.onOrAfter(IndexVersions.COLUMNAR_NO_NULL_SLOTS)) {
             return FormatVersion.VERSION_NO_NULL_SLOTS;
         }
         if (indexVersionCreated.onOrAfter(IndexVersions.COLUMNAR_VALUES_LENGTH)) {

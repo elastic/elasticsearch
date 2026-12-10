@@ -64,7 +64,8 @@ public record FormatVersion(int version) {
 
     /**
      * The integration drops nulls before they reach the codec, so a string column holds no null slot and its metadata records
-     * no null count. A merge into this version drops the null slots of older inputs.
+     * no null count. An index writes all of its segments in one version, so a merge into this version never meets a null slot,
+     * and writing one throws.
      */
     public static final FormatVersion VERSION_NO_NULL_SLOTS = new FormatVersion(3);
 

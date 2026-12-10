@@ -95,8 +95,8 @@ The direction, the decisions that constrain it, and the build order. Update as d
   column metadata — a merge reads it off each input and the layout is not chosen until after the count.
 - From `FormatVersion.VERSION_NO_NULL_SLOTS` a string column holds no null slot: the integration drops
   nulls before they reach the codec, the metadata records no null count, and the null length code and
-  null ordinal stay reserved but are never written. A merge into that version drops the null slots of
-  older inputs and skips a document left with no value; older versions are still read.
+  null ordinal stay reserved but are never written. An index writes every segment in one version, so a
+  merge never meets an older input's null slots; writing one throws. Older versions are still read.
 
 ## Next
 

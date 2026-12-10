@@ -15,7 +15,6 @@ import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.StringField;
 import org.apache.lucene.index.BinaryDocValues;
-import org.apache.lucene.index.CodecReader;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexFileNames;
 import org.apache.lucene.index.IndexWriter;
@@ -24,7 +23,7 @@ import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LogDocMergePolicy;
 import org.apache.lucene.index.MergePolicy;
 import org.apache.lucene.index.NoMergePolicy;
-import org.apache.lucene.index.SlowCodecReaderWrapper;
+import org.apache.lucene.index.SerialMergeScheduler;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.store.Directory;
@@ -50,14 +49,14 @@ import java.util.TreeMap;
 
 import static org.elasticsearch.columnar.ColumnarTestUtils.columnarBinaryFieldType;
 import static org.elasticsearch.columnar.ColumnarTestUtils.columnarCodec;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.instanceOf;
 
 /**
- * Merges across {@link FormatVersion#VERSION_NO_NULL_SLOTS}. A merge into an older version keeps every null slot. A merge into
- * {@link FormatVersion#VERSION_NO_NULL_SLOTS} drops them, keeps the order and repeats of the values left, and skips a document
- * left with no value, whether it held only nulls or was an empty array.
- *
- * <p>Each segment has its own writer, so one merge can take inputs of different versions.
+ * Merges of columns with null slots. A merge into a version before {@link FormatVersion#VERSION_NO_NULL_SLOTS} keeps every null
+ * slot. An index writes every segment in one version, so a merge into {@link FormatVersion#VERSION_NO_NULL_SLOTS} takes no input
+ * with null slots, and fails on one rather than write it.
  */
 public class StringColumnNullSlotMergeTests extends ESTestCase {
 
@@ -76,7 +75,7 @@ public class StringColumnNullSlotMergeTests extends ESTestCase {
             writeSegments(dir, values, i -> randomFrom(LEGACY));
             merge(dir, target, deleted);
             assertHeaderVersions(dir, target);
-            assertMerged(dir, expectedKeepingNulls(values, deleted));
+            assertMerged(dir, expected(values, deleted));
         }
     }
 
@@ -87,83 +86,24 @@ public class StringColumnNullSlotMergeTests extends ESTestCase {
             writeSegments(dir, values, i -> FormatVersion.VERSION_NO_NULL_SLOTS);
             merge(dir, FormatVersion.VERSION_NO_NULL_SLOTS, deleted);
             assertHeaderVersions(dir, FormatVersion.VERSION_NO_NULL_SLOTS);
-            assertMerged(dir, expectedDroppingNulls(values, deleted));
+            assertMerged(dir, expected(values, deleted));
         }
     }
 
-    public void testALegacyMergeIntoNoNullSlotsDropsThem() throws IOException {
+    public void testANullSlotFailsAMergeIntoNoNullSlots() throws IOException {
         final String[][] values = randomValues(between(200, 1500), true);
-        final boolean[] deleted = randomDeletions(values.length);
         try (Directory dir = newDirectory()) {
             writeSegments(dir, values, i -> randomFrom(LEGACY));
-            merge(dir, FormatVersion.VERSION_NO_NULL_SLOTS, deleted);
-            assertHeaderVersions(dir, FormatVersion.VERSION_NO_NULL_SLOTS);
-            assertMerged(dir, expectedDroppingNulls(values, deleted));
-        }
-    }
-
-    /** Inputs of every version in one merge. Only the legacy segments hold nulls, since only an older writer writes them. */
-    public void testMixedVersionInputsMergeIntoNoNullSlots() throws IOException {
-        final String[][] legacyValues = randomValues(between(200, 1000), true);
-        final String[][] currentValues = randomValues(between(100, 500), false);
-        final String[][] values = new String[legacyValues.length + currentValues.length][];
-        System.arraycopy(legacyValues, 0, values, 0, legacyValues.length);
-        System.arraycopy(currentValues, 0, values, legacyValues.length, currentValues.length);
-        final boolean[] deleted = randomDeletions(values.length);
-        try (Directory dir = newDirectory()) {
-            final int half = legacyValues.length / 2;
-            writeSegment(dir, values, 0, half, FormatVersion.BASELINE);
-            writeSegment(dir, values, half, legacyValues.length, FormatVersion.VERSION_VALUES_LENGTH);
-            writeSegment(dir, values, legacyValues.length, values.length, FormatVersion.VERSION_NO_NULL_SLOTS);
-            merge(dir, FormatVersion.VERSION_NO_NULL_SLOTS, deleted);
-            assertHeaderVersions(dir, FormatVersion.VERSION_NO_NULL_SLOTS);
-            assertMerged(dir, expectedDroppingNulls(values, deleted));
-        }
-    }
-
-    /** A legacy column of only nulls and empty arrays merges into no column. */
-    public void testALegacyColumnOfOnlyNullsMergesIntoNoDocuments() throws IOException {
-        final String[][] values = new String[between(50, 500)][];
-        for (int d = 0; d < values.length; d++) {
-            values[d] = randomBoolean() ? null : new String[between(0, 4)];
-        }
-        values[0] = new String[] { null };
-        try (Directory dir = newDirectory()) {
-            writeSegments(dir, values, i -> randomFrom(LEGACY));
-            merge(dir, FormatVersion.VERSION_NO_NULL_SLOTS, new boolean[values.length]);
-            try (DirectoryReader reader = DirectoryReader.open(dir)) {
-                assertEquals(1, reader.leaves().size());
-                assertEquals(Set.of(), readByDoc(reader.leaves().get(0).reader()).keySet());
+            final Exception e = expectThrows(Exception.class, () -> merge(dir, FormatVersion.VERSION_NO_NULL_SLOTS, new boolean[0]));
+            Throwable cause = e;
+            while (cause instanceof IllegalStateException == false && cause.getCause() != null) {
+                cause = cause.getCause();
             }
-        }
-    }
-
-    /** A merge decodes a foreign input from its payloads and drops their null slots too. */
-    public void testAForeignInputMergesIntoNoNullSlots() throws IOException {
-        final String[][] foreignValues = randomValues(between(50, 300), true);
-        final String[][] ownValues = randomValues(between(50, 300), false);
-        final String[][] values = new String[foreignValues.length + ownValues.length][];
-        System.arraycopy(foreignValues, 0, values, 0, foreignValues.length);
-        System.arraycopy(ownValues, 0, values, foreignValues.length, ownValues.length);
-        try (Directory foreign = newDirectory(); Directory dir = newDirectory()) {
-            final int half = foreignValues.length;
-            writeSegment(foreign, values, 0, half, randomFrom(LEGACY));
-            writeSegment(dir, values, half, values.length, FormatVersion.VERSION_NO_NULL_SLOTS);
-            try (IndexWriter writer = new IndexWriter(dir, config(NoMergePolicy.INSTANCE, FormatVersion.VERSION_NO_NULL_SLOTS))) {
-                try (DirectoryReader source = ColumnarTestUtils.hideTheColumn(DirectoryReader.open(foreign))) {
-                    final List<CodecReader> readers = new ArrayList<>();
-                    for (var leaf : source.leaves()) {
-                        readers.add(SlowCodecReaderWrapper.wrap(leaf.reader()));
-                    }
-                    writer.addIndexes(readers.toArray(new CodecReader[0]));
-                }
-            }
-            merge(dir, FormatVersion.VERSION_NO_NULL_SLOTS, new boolean[values.length]);
-            // addIndexes appends, so the foreign half lands after the half written here.
-            final String[][] merged = new String[values.length][];
-            System.arraycopy(values, half, merged, 0, values.length - half);
-            System.arraycopy(values, 0, merged, values.length - half, half);
-            assertMerged(dir, expectedDroppingNulls(merged, new boolean[values.length]));
+            assertThat(cause, instanceOf(IllegalStateException.class));
+            assertThat(
+                cause.getMessage(),
+                containsString("null slots, which format version [" + FormatVersion.VERSION_NO_NULL_SLOTS.version() + "] cannot write")
+            );
         }
     }
 
@@ -235,7 +175,8 @@ public class StringColumnNullSlotMergeTests extends ESTestCase {
     private static void merge(Directory dir, FormatVersion version, boolean[] deleted) throws IOException {
         final LogDocMergePolicy policy = new LogDocMergePolicy();
         policy.setNoCFSRatio(0.0);
-        try (IndexWriter writer = new IndexWriter(dir, config(policy, version))) {
+        // Merges in this thread, so a failed merge is thrown here.
+        try (IndexWriter writer = new IndexWriter(dir, config(policy, version).setMergeScheduler(new SerialMergeScheduler()))) {
             for (int d = 0; d < deleted.length; d++) {
                 if (deleted[d]) {
                     writer.deleteDocuments(new Term(ID, Integer.toString(d)));
@@ -261,8 +202,8 @@ public class StringColumnNullSlotMergeTests extends ESTestCase {
         return new IndexWriterConfig().setCodec(codec).setUseCompoundFile(false).setMergePolicy(mergePolicy);
     }
 
-    /** The surviving documents, by their merged doc id, as an older version keeps them. */
-    private static TreeMap<Integer, List<String>> expectedKeepingNulls(String[][] values, boolean[] deleted) {
+    /** The surviving documents, by their merged doc id. */
+    private static TreeMap<Integer, List<String>> expected(String[][] values, boolean[] deleted) {
         final TreeMap<Integer, List<String>> expected = new TreeMap<>();
         int docId = 0;
         for (int d = 0; d < values.length; d++) {
@@ -271,30 +212,6 @@ public class StringColumnNullSlotMergeTests extends ESTestCase {
             }
             if (values[d] != null) {
                 expected.put(docId, Arrays.asList(values[d]));
-            }
-            docId++;
-        }
-        return expected;
-    }
-
-    /** The surviving documents, by their merged doc id, as the new version keeps them: no null slot, no document without a value. */
-    private static TreeMap<Integer, List<String>> expectedDroppingNulls(String[][] values, boolean[] deleted) {
-        final TreeMap<Integer, List<String>> expected = new TreeMap<>();
-        int docId = 0;
-        for (int d = 0; d < values.length; d++) {
-            if (deleted[d]) {
-                continue;
-            }
-            if (values[d] != null) {
-                final List<String> kept = new ArrayList<>();
-                for (String slot : values[d]) {
-                    if (slot != null) {
-                        kept.add(slot);
-                    }
-                }
-                if (kept.isEmpty() == false) {
-                    expected.put(docId, kept);
-                }
             }
             docId++;
         }

@@ -95,6 +95,8 @@ public class DesiredBalanceComputer {
      * <p>
      * This is a temporary, undocumented switch for operators, to be removed once starting shards inline has run in production. It
      * defaults to {@code false} so that it can be rolled out gradually, and the default is to become {@code true} before it is removed.
+     * <p>
+     * It is registered only by the stateless plugin, so that it is not exposed in stateful distributions.
      */
     public static final Setting<Boolean> START_SHARDS_INLINE_SETTING = Setting.boolSetting(
         "cluster.routing.allocation.desired_balance.simulation.start_shards_inline",
@@ -133,7 +135,7 @@ public class DesiredBalanceComputer {
         this.lastComputeRunConverged = true;
         this.convergenceLogMsgLevel = Level.DEBUG;
         clusterSettings.initializeAndWatch(PROGRESS_LOG_INTERVAL_SETTING, value -> this.progressLogInterval = value);
-        clusterSettings.initializeAndWatch(START_SHARDS_INLINE_SETTING, value -> this.startShardsInline = value);
+        clusterSettings.initializeAndWatchIfRegistered(START_SHARDS_INLINE_SETTING, value -> this.startShardsInline = value);
         clusterSettings.initializeAndWatch(
             MAX_BALANCE_COMPUTATION_TIME_DURING_INDEX_CREATION_SETTING,
             value -> this.maxBalanceComputationTimeDuringIndexCreationMillis = value.millis()

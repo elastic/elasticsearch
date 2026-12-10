@@ -7,17 +7,27 @@
 
 package org.elasticsearch.xpack.stateless.recovery;
 
+import org.apache.logging.log4j.Level;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.ActiveShardCount;
 import org.elasticsearch.cluster.ClusterInfo;
 import org.elasticsearch.cluster.InternalClusterInfoService;
 import org.elasticsearch.cluster.NodeHeapMetrics;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.routing.allocation.decider.EnableAllocationDecider;
+import org.elasticsearch.cluster.routing.allocation.decider.ThrottlingAllocationDecider;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.recovery.RecoveryStats;
+import org.elasticsearch.index.shard.IndexEventListener;
 import org.elasticsearch.index.shard.IndexShard;
+import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.recovery.CompositeRecoverySchedulingListener;
+import org.elasticsearch.indices.recovery.DataNodeRecoveryThrottlingSettings;
 import org.elasticsearch.indices.recovery.RecoveryGate;
 import org.elasticsearch.indices.recovery.RecoveryGateMonitor;
 import org.elasticsearch.indices.recovery.RecoveryMetricsCollector;
@@ -26,18 +36,25 @@ import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.TestTelemetryPlugin;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.test.MockIndexEventListener;
+import org.elasticsearch.test.MockLog;
+import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.AbstractStatelessPluginIntegTestCase;
 import org.elasticsearch.xpack.stateless.allocation.EstimatedHeapUsageAllocationDecider;
+import org.elasticsearch.xpack.stateless.allocation.EstimatedHeapUsageMonitor;
 import org.elasticsearch.xpack.stateless.memory.ShardsMappingSizeCollector;
 import org.elasticsearch.xpack.stateless.memory.StatelessMemoryMetricsService;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
 
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
@@ -56,6 +73,7 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
     protected Collection<Class<? extends Plugin>> nodePlugins() {
         final List<Class<? extends Plugin>> plugins = new ArrayList<>(super.nodePlugins());
         plugins.add(TestTelemetryPlugin.class);
+        plugins.add(MockIndexEventListener.TestPlugin.class);
         return plugins;
     }
 
@@ -68,7 +86,9 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
             // Ensure the gate is enabled even for the small (512 MB) test JVM.
             .put(EstimatedHeapUsageAllocationDecider.MINIMUM_HEAP_SIZE_FOR_ENABLEMENT.getKey(), "100mb")
             // Publish memory metrics quickly so the master's view catches up fast.
-            .put(ShardsMappingSizeCollector.PUBLISHING_FREQUENCY_SETTING.getKey(), TimeValue.timeValueMillis(10));
+            .put(ShardsMappingSizeCollector.PUBLISHING_FREQUENCY_SETTING.getKey(), TimeValue.timeValueMillis(10))
+            // Tests refresh ClusterInfo explicitly.
+            .put(InternalClusterInfoService.INTERNAL_CLUSTER_INFO_UPDATE_INTERVAL_SETTING.getKey(), TimeValue.timeValueHours(1));
     }
 
     public void testDefersRecoveriesUntilEstimateDropsBelowWatermark() throws Exception {
@@ -227,6 +247,222 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
         });
     }
 
+    /// A node's estimate can drop below the high watermark and climb back above it between two ClusterInfo refreshes, so the
+    /// master never sees the drop. The master must still reroute on its next refresh while the node remains above the high
+    /// watermark, or the node's gate will be stuck holding its queued recoveries.
+    @TestLogging(
+        value = "org.elasticsearch.xpack.stateless.allocation.EstimatedHeapUsageMonitor:DEBUG",
+        reason = "assert the monitor's reroute log"
+    )
+    public void testMasterReroutesAfterMissedDropBelowHighWatermark() throws Exception {
+        final double highWatermarkPercent = 100.0;
+        // Indices whose shards start on the first index node and push it just over the high watermark.
+        final int fillingIndexCount = 30;
+        // Indices assigned to the first index node once it is already full, priced at the placeholder.
+        final int queuedIndexCount = 20;
+        final int fieldsPerIndex = 900;
+        final long smallWorkloadOverhead = 100;
+
+        startMasterOnlyNode();
+        final String nodeA = startIndexNode();
+        ensureStableCluster(2);
+        final String nodeAId = getNodeId(nodeA);
+
+        updateClusterSettings(
+            Settings.builder()
+                // Adaptive per-shard estimate, as configured in serverless.
+                .put(StatelessMemoryMetricsService.FIXED_SHARD_MEMORY_OVERHEAD_SETTING.getKey(), "-1b")
+                .put(
+                    EstimatedHeapUsageAllocationDecider.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_HIGH_WATERMARK.getKey(),
+                    highWatermarkPercent + "%"
+                )
+                .put(EnableAllocationDecider.CLUSTER_ROUTING_REBALANCE_ENABLE_SETTING.getKey(), "none")
+                .put(ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_INITIAL_PRIMARIES_RECOVERIES_SETTING.getKey(), 64)
+                .put(DataNodeRecoveryThrottlingSettings.INDICES_RECOVERY_MAX_CONCURRENT_INCOMING_RECOVERIES_SETTING.getKey(), 2)
+        );
+        setWorkloadMemoryOverheadEverywhere(smallWorkloadOverhead);
+
+        // Every shard reports a mapping overhead of about 1MB once started, against a placeholder of about 100KB before.
+        final Map<String, Object> mapping = manyFieldsMapping(fieldsPerIndex);
+        for (int i = 0; i < fillingIndexCount; i++) {
+            // Hold the new indices unassigned until the node's baseline is calibrated.
+            createManyFieldsIndex(
+                "filling-" + i,
+                mapping,
+                fieldsPerIndex,
+                Settings.builder().put(IndexMetadata.INDEX_ROUTING_EXCLUDE_GROUP_PREFIX + "._name", nodeA).build()
+            );
+        }
+        for (int i = 0; i < queuedIndexCount; i++) {
+            createManyFieldsIndex(
+                "queued-" + i,
+                mapping,
+                fieldsPerIndex,
+                Settings.builder().put(IndexMetadata.INDEX_ROUTING_EXCLUDE_GROUP_PREFIX + "._name", nodeA).build()
+            );
+        }
+
+        // Calibrate the workload overhead so that the filling shards take node A just over the high watermark. The baseline
+        // without shards stays below the low watermark, so the master assigns every shard.
+        final long heapMax = refreshClusterInfo().getNodeHeapMetrics().get(nodeAId).totalBytes();
+        final long baselineWithSmallOverhead = heapUsage(refreshClusterInfo(), nodeAId);
+
+        // Measure the estimated heap of one started filling shard (about 1MB) by starting the first filling index on its own.
+        // Until the node publishes the shard's metrics, the master prices it at the placeholder (about 100KB), which carries
+        // no index mapping overhead.
+        updateIndexSettings(Settings.builder().putNull(IndexMetadata.INDEX_ROUTING_EXCLUDE_GROUP_PREFIX + "._name"), "filling-0");
+        ensureGreen("filling-0");
+        final ShardId probeShardId = new ShardId(resolveIndex("filling-0"), 0);
+        final AtomicReference<ClusterInfo> withProbeShard = new AtomicReference<>();
+        assertBusy(() -> {
+            final ClusterInfo clusterInfo = refreshClusterInfo();
+            assertThat(clusterInfo.getEstimatedShardHeapUsage(probeShardId).indexHeapUsageBytes(), greaterThan(0L));
+            withProbeShard.set(clusterInfo);
+        });
+        final long realShardBytes = heapUsage(withProbeShard.get(), nodeAId) - baselineWithSmallOverhead;
+        final long placeholderBytes = withProbeShard.get().getDefaultShardHeapUsageForShardsWithoutMetrics().shardHeapUsageBytes();
+
+        // All but one filling shard leave node A half a shard under the high watermark, so the last one takes it half a shard over.
+        final long targetBaseline = (long) (heapMax * highWatermarkPercent / 100) - (fillingIndexCount - 1) * realShardBytes
+            - realShardBytes / 2;
+        final long workloadOverhead = smallWorkloadOverhead + targetBaseline - baselineWithSmallOverhead;
+        setWorkloadMemoryOverheadEverywhere(workloadOverhead);
+
+        // Set the low watermark a fixed number of shards below the high watermark, so the scenario plays out the same
+        // whatever the test JVM's heap size. The gap leaves node B room for the shards that the join reroute and the final
+        // reroute move to it, while node A still accepts every other filling and queued shard at the placeholder price.
+        final long placeholdersBytes = (fillingIndexCount - 1 + queuedIndexCount) * placeholderBytes;
+        final long lowWatermarkBytes = (long) (heapMax * highWatermarkPercent / 100) - 10 * realShardBytes;
+        final double lowWatermarkPercent = 100.0 * lowWatermarkBytes / heapMax;
+        updateClusterSettings(
+            Settings.builder()
+                .put(
+                    EstimatedHeapUsageAllocationDecider.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_LOW_WATERMARK.getKey(),
+                    lowWatermarkPercent + "%"
+                )
+        );
+
+        final ClusterInfo calibrated = refreshClusterInfo();
+        logger.info(
+            "--> heap max [{}], started shard [{}] bytes, placeholder [{}] bytes, low watermark [{}%], node A with one filling shard [{}%]",
+            heapMax,
+            realShardBytes,
+            placeholderBytes,
+            lowWatermarkPercent,
+            percent(calibrated, nodeAId)
+        );
+        assertThat(heapUsage(calibrated, nodeAId) + placeholdersBytes, lessThan(lowWatermarkBytes));
+
+        // Allocate the remaining filling indices.
+        updateIndexSettings(Settings.builder().putNull(IndexMetadata.INDEX_ROUTING_EXCLUDE_GROUP_PREFIX + "._name"), "filling-*");
+        ensureGreen("filling-*");
+        safeAwait(awaitGateOutcome(nodeA, RecoveryGate.Outcome.BLOCK));
+        logger.info(
+            "--> node A gate blocked with {} started shards, gate estimate [{}%]",
+            recoveryCounts(nodeA).started(),
+            100.0 * nodeLocalEstimate(nodeA) / heapMax
+        );
+
+        // Slow each recovery down. Without the delay, node A would recover the whole queue within the one second for
+        // which its gate caches the estimate.
+        internalCluster().getInstance(MockIndexEventListener.TestEventListener.class, nodeA).setNewDelegate(new IndexEventListener() {
+            @Override
+            public void beforeIndexShardRecovery(IndexShard indexShard, IndexSettings indexSettings, ActionListener<Void> listener) {
+                safeSleep(TimeValue.timeValueMillis(200));
+                listener.onResponse(null);
+            }
+        });
+
+        // The master has not refreshed ClusterInfo since node A filled up, and prices the new shards at the placeholder, so it
+        // assigns them all to node A, whose gate queues them.
+        updateIndexSettings(Settings.builder().putNull(IndexMetadata.INDEX_ROUTING_EXCLUDE_GROUP_PREFIX + "._name"), "queued-*");
+        awaitRecoveryCountStats(
+            Map.of(nodeA, stats -> stats.currentFromStoreQueued() == queuedIndexCount && stats.currentFromStore() == 0)
+        );
+
+        // The ClusterInfo refresh sees node A above the high watermark, so the monitor reroutes. With no other index node,
+        // nothing can move and the queued shards stay on node A.
+        final ClusterInfo aboveHigh = refreshClusterInfo();
+        logger.info("--> master view of node A [{}%]", percent(aboveHigh, nodeAId));
+        assertThat(percent(aboveHigh, nodeAId), greaterThan(highWatermarkPercent));
+
+        final var gateReleased = new CountDownLatch(1);
+        final var gateReblocked = new CountDownLatch(1);
+        final var schedulingListenersA = internalCluster().getInstance(CompositeRecoverySchedulingListener.class, nodeA);
+        final var gateListener = new RecoverySchedulingListener() {
+            @Override
+            public void onRecoveriesUnblocked(long blockedTimeMillis) {
+                gateReleased.countDown();
+            }
+
+            @Override
+            public void onRecoveriesBlocked(String gateName) {
+                if (gateReleased.getCount() == 0) {
+                    gateReblocked.countDown();
+                }
+            }
+        };
+        schedulingListenersA.addListener(gateListener);
+
+        // A second index node joins with headroom. The join reroute moves shards off node A until the simulation, which
+        // counts the queued shards at the placeholder, brings node A just below the high watermark.
+        final String nodeB = startIndexNode();
+        setWorkloadMemoryOverheadEverywhere(workloadOverhead);
+        ensureStableCluster(3);
+        final String nodeBId = getNodeId(nodeB);
+
+        safeAwait(gateReleased);
+
+        // Node A blocks again once it has dispatched some of its queued recoveries. The master does not refresh ClusterInfo
+        // in between, so it misses the drop below the high watermark.
+        safeAwait(gateReblocked);
+        schedulingListenersA.removeListener(gateListener);
+        awaitRecoveryCountStats(
+            Map.of(
+                nodeA,
+                stats -> stats.currentFromStore() == 0 && stats.currentAsTarget() == 0 && stats.currentFromStoreQueued() > 0,
+                nodeB,
+                stats -> stats.currentAsTarget() == 0 && stats.currentAsTargetQueued() == 0
+            )
+        );
+
+        waitNoPendingTasksOnAll();
+        assertFalse(gateDecision(nodeA).mayRun());
+
+        // On the next refresh, node A is still above the high watermark and node B has headroom, so the monitor must reroute.
+        final var blockedCounts = recoveryCounts(nodeA);
+        final ClusterInfo blocked;
+        try (MockLog mockLog = MockLog.capture(EstimatedHeapUsageMonitor.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "reroute for node A remaining above the high watermark",
+                    EstimatedHeapUsageMonitor.class.getCanonicalName(),
+                    Level.DEBUG,
+                    "estimated heap usages exceeded the high watermark * for nodes [" + nodeAId + "], triggering reroute"
+                )
+            );
+            blocked = refreshClusterInfo();
+            mockLog.assertAllExpectationsMatched();
+        }
+        logger.info(
+            "--> gate blocked: node A master view [{}%] gate [{}%], {} started, {} queued; node B master view [{}%], {} started",
+            percent(blocked, nodeAId),
+            100.0 * nodeLocalEstimate(nodeA) / heapMax,
+            blockedCounts.started(),
+            blockedCounts.queued(),
+            percent(blocked, nodeBId),
+            recoveryCounts(nodeB).started()
+        );
+        assertThat(percent(blocked, nodeAId), greaterThan(highWatermarkPercent));
+        assertThat(percent(blocked, nodeBId), lessThan(lowWatermarkPercent));
+
+        // The reroute recomputes with the current ClusterInfo and moves more shards off node A, so its gate opens again.
+        awaitRecoveryCountStats(Map.of(nodeA, stats -> stats.currentFromStoreQueued() < blockedCounts.queued()));
+        logger.info("--> after the refresh: node A {}, node B {}", recoveryCounts(nodeA), recoveryCounts(nodeB));
+
+        assertAcked(indicesAdmin().prepareDelete("filling-*", "queued-*"));
+    }
+
     private long nodeLocalEstimate(String nodeName) {
         return internalCluster().getInstance(EstimatedHeapUsageRecoveryGate.class, nodeName).currentEstimateBytes();
     }
@@ -307,6 +543,12 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
         internalCluster().getInstance(StatelessMemoryMetricsService.class, nodeName).setWorkloadMemoryOverheadOverrideForTesting(value);
     }
 
+    private void setWorkloadMemoryOverheadEverywhere(long bytes) {
+        for (StatelessMemoryMetricsService service : internalCluster().getInstances(StatelessMemoryMetricsService.class)) {
+            service.setWorkloadMemoryOverheadOverrideForTesting(bytes);
+        }
+    }
+
     private static double getLastDoubleGaugeValue(String name, TestTelemetryPlugin telemetryPlugin) {
         return telemetryPlugin.getDoubleGaugeMeasurement(name).getLast().getDouble();
     }
@@ -322,5 +564,48 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
                 equalTo(Map.of(RecoveryMetricsCollector.RECOVERY_GATE_HAS_PENDING_RECOVERIES_ATTRIBUTE_KEY, expected))
             );
         }
+    }
+
+    private void createManyFieldsIndex(String indexName, Map<String, Object> mapping, int fieldsCount, Settings extraSettings) {
+        prepareCreate(indexName).setSettings(
+            indexSettings(1, 0).put(MapperService.INDEX_MAPPING_TOTAL_FIELDS_LIMIT_SETTING.getKey(), fieldsCount + 100).put(extraSettings)
+        ).setMapping(mapping).setWaitForActiveShards(ActiveShardCount.NONE).get();
+    }
+
+    private static Map<String, Object> manyFieldsMapping(int fieldsCount) {
+        final Map<String, Object> properties = new HashMap<>();
+        for (int i = 0; i < fieldsCount; i++) {
+            properties.put("field_" + i, Map.of("type", "keyword"));
+        }
+        return Map.of("properties", properties);
+    }
+
+    private static long heapUsage(ClusterInfo clusterInfo, String nodeId) {
+        return clusterInfo.getNodeHeapMetrics().get(nodeId).nodeHeapEstimates().totalHeapUsage();
+    }
+
+    private static double percent(ClusterInfo clusterInfo, String nodeId) {
+        final NodeHeapMetrics metrics = clusterInfo.getNodeHeapMetrics().get(nodeId);
+        assertNotNull("no heap metrics for " + nodeId, metrics);
+        return metrics.estimatedUsageAsPercentage();
+    }
+
+    private record RecoveryCounts(int started, int active, int queued) {}
+
+    private RecoveryCounts recoveryCounts(String nodeName) {
+        int started = 0;
+        int active = 0;
+        int queued = 0;
+        for (final var indexService : internalCluster().getInstance(IndicesService.class, nodeName)) {
+            for (IndexShard shard : indexService) {
+                final var stats = shard.recoveryStats();
+                active += stats.currentFromStore() + stats.currentAsTarget();
+                queued += stats.currentFromStoreQueued() + stats.currentAsTargetQueued();
+                if (shard.routingEntry().started()) {
+                    started++;
+                }
+            }
+        }
+        return new RecoveryCounts(started, active, queued);
     }
 }

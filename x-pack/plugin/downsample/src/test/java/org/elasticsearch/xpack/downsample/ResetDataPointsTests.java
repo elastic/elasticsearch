@@ -13,8 +13,12 @@ import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 
 import static org.hamcrest.Matchers.aMapWithSize;
 import static org.hamcrest.Matchers.allOf;
@@ -87,6 +91,48 @@ public class ResetDataPointsTests extends ESTestCase {
         assertTrue(timestamps.contains(10L));
         assertTrue(timestamps.contains(20L));
         assertTrue(timestamps.contains(30L));
+    }
+
+    public void testProcessDataPointsVisitsTimestampsFromNewestToOldest() throws IOException {
+        ResetDataPoints dataPoints = new ResetDataPoints();
+        Set<Long> allTimestamps = new HashSet<>();
+        int numFields = randomIntBetween(1, 5);
+        for (int field = 0; field < numFields; field++) {
+            TreeSet<Long> fieldTimestamps = new TreeSet<>();
+            int numResetPoints = randomIntBetween(1, 10);
+            while (fieldTimestamps.size() < numResetPoints) {
+                fieldTimestamps.add(randomLongBetween(0, 1_000_000));
+            }
+            for (long timestamp : fieldTimestamps) {
+                dataPoints.addDataPoint("counter_" + field, new ResetDataPoints.ResetPoint(timestamp, randomDouble()));
+            }
+            allTimestamps.addAll(fieldTimestamps);
+        }
+
+        List<Long> visited = new ArrayList<>();
+        dataPoints.processDataPoints((timestamp, values) -> visited.add(timestamp));
+
+        assertThat(visited, equalTo(allTimestamps.stream().sorted(Comparator.reverseOrder()).toList()));
+    }
+
+    public void testClear() throws IOException {
+        ResetDataPoints dataPoints = new ResetDataPoints();
+        long timestamp = randomLongBetween(100, 10000);
+        dataPoints.addDataPoint("counter_a", new ResetDataPoints.ResetPoint(timestamp, 10.0));
+        dataPoints.addDataPoint("counter_b", new ResetDataPoints.ResetPoint(timestamp + 1, 20.0));
+
+        dataPoints.clear();
+
+        assertThat(dataPoints.isEmpty(), equalTo(true));
+        assertThat(dataPoints.countResetDocuments(), equalTo(0));
+
+        // After clearing, the same (field, timestamp) pair can be added again without being considered a duplicate
+        dataPoints.addDataPoint("counter_a", new ResetDataPoints.ResetPoint(timestamp, 30.0));
+        assertThat(dataPoints.countResetDocuments(), equalTo(1));
+        dataPoints.processDataPoints((t, values) -> {
+            assertThat(t, equalTo(timestamp));
+            assertThat(values, equalTo(Map.of("counter_a", new ResetDataPoints.CounterResetValue(30.0))));
+        });
     }
 
     public void testProcessDataPointsWithMixedCountersAndTimestamps() throws IOException {

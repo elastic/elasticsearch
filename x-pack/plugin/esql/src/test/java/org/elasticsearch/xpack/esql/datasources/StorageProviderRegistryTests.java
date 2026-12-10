@@ -396,7 +396,13 @@ public class StorageProviderRegistryTests extends ESTestCase {
         try (NodeEnvironment environment = singlePathEnvironment()) {
             ThreadPool threadPool = new TestThreadPool(getTestName(), byteCachePools());
             try (
-                DatasetByteCache cache = DatasetByteCache.create(BYTE_CACHE_ON, environment, threadPool, EsqlPlugin.EXTERNAL_CACHE_FILL_THREAD_POOL_NAME, MeterRegistry.NOOP);
+                DatasetByteCache cache = DatasetByteCache.create(
+                    BYTE_CACHE_ON,
+                    environment,
+                    threadPool,
+                    EsqlPlugin.EXTERNAL_CACHE_FILL_THREAD_POOL_NAME,
+                    MeterRegistry.NOOP
+                );
                 StorageProviderRegistry registry = new StorageProviderRegistry(Settings.EMPTY)
             ) {
                 assertNotNull(cache);

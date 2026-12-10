@@ -48,7 +48,15 @@ public class DatasetByteCacheTests extends ESTestCase {
         assertEquals(0L, DatasetByteCache.resolveSize(Settings.EMPTY, () -> ByteSizeValue.ofTb(1).getBytes()));
         try (NodeEnvironment environment = singlePathEnvironment()) {
             ThreadPool threadPool = new TestThreadPool(getTestName(), fillPools(Settings.EMPTY));
-            try (DatasetByteCache cache = DatasetByteCache.create(Settings.EMPTY, environment, threadPool, EsqlPlugin.EXTERNAL_CACHE_FILL_THREAD_POOL_NAME, MeterRegistry.NOOP)) {
+            try (
+                DatasetByteCache cache = DatasetByteCache.create(
+                    Settings.EMPTY,
+                    environment,
+                    threadPool,
+                    EsqlPlugin.EXTERNAL_CACHE_FILL_THREAD_POOL_NAME,
+                    MeterRegistry.NOOP
+                )
+            ) {
                 assertFalse(cache.enabled());
                 assertFalse(Files.exists(environment.nodeDataPaths()[0].resolve(DatasetByteCache.CACHE_FILE_NAME)));
             } finally {
@@ -120,7 +128,15 @@ public class DatasetByteCacheTests extends ESTestCase {
             Settings settings = Settings.builder().put(ENABLED).putList("node.roles", roles).build();
             try (NodeEnvironment environment = singlePathEnvironment()) {
                 ThreadPool threadPool = new TestThreadPool(getTestName(), fillPools(settings));
-                try (DatasetByteCache cache = DatasetByteCache.create(settings, environment, threadPool, EsqlPlugin.EXTERNAL_CACHE_FILL_THREAD_POOL_NAME, MeterRegistry.NOOP)) {
+                try (
+                    DatasetByteCache cache = DatasetByteCache.create(
+                        settings,
+                        environment,
+                        threadPool,
+                        EsqlPlugin.EXTERNAL_CACHE_FILL_THREAD_POOL_NAME,
+                        MeterRegistry.NOOP
+                    )
+                ) {
                     assertNotNull("roles " + roles, cache);
                 } finally {
                     terminate(threadPool);
@@ -134,7 +150,15 @@ public class DatasetByteCacheTests extends ESTestCase {
         RecordingMeterRegistry registry = new RecordingMeterRegistry();
         try (NodeEnvironment environment = singlePathEnvironment()) {
             ThreadPool threadPool = new TestThreadPool(getTestName(), fillPools(ENABLED));
-            try (DatasetByteCache cache = DatasetByteCache.create(ENABLED, environment, threadPool, EsqlPlugin.EXTERNAL_CACHE_FILL_THREAD_POOL_NAME, registry)) {
+            try (
+                DatasetByteCache cache = DatasetByteCache.create(
+                    ENABLED,
+                    environment,
+                    threadPool,
+                    EsqlPlugin.EXTERNAL_CACHE_FILL_THREAD_POOL_NAME,
+                    registry
+                )
+            ) {
                 assertNotNull(cache);
                 cache.counters().asyncHits.add(3);
                 cache.counters().blockingHits.add(1);
@@ -165,7 +189,15 @@ public class DatasetByteCacheTests extends ESTestCase {
         RecordingMeterRegistry registry = new RecordingMeterRegistry();
         try (NodeEnvironment environment = singlePathEnvironment()) {
             ThreadPool threadPool = new TestThreadPool(getTestName(), fillPools(Settings.EMPTY));
-            try (DatasetByteCache cache = DatasetByteCache.create(Settings.EMPTY, environment, threadPool, EsqlPlugin.EXTERNAL_CACHE_FILL_THREAD_POOL_NAME, registry)) {
+            try (
+                DatasetByteCache cache = DatasetByteCache.create(
+                    Settings.EMPTY,
+                    environment,
+                    threadPool,
+                    EsqlPlugin.EXTERNAL_CACHE_FILL_THREAD_POOL_NAME,
+                    registry
+                )
+            ) {
                 assertFalse(cache.enabled());
                 registry.getRecorder().collect();
                 assertEquals(0L, sum(registry, InstrumentType.LONG_ASYNC_GAUGE, DatasetByteCacheMetrics.SIZE));
@@ -189,7 +221,10 @@ public class DatasetByteCacheTests extends ESTestCase {
             );
         }
         assertEquals(0L, DatasetByteCache.MAX_SIZE.get(twoPaths).getBytes());
-        assertEquals(0L, DatasetByteCache.MAX_SIZE.get(Settings.builder().put(twoPaths).put(DatasetByteCache.MAX_SIZE.getKey(), "0b").build()).getBytes());
+        assertEquals(
+            0L,
+            DatasetByteCache.MAX_SIZE.get(Settings.builder().put(twoPaths).put(DatasetByteCache.MAX_SIZE.getKey(), "0b").build()).getBytes()
+        );
     }
 
     /** As for searchable snapshots and stateless, a cache that cannot be created fails the node's start rather than going missing. */
@@ -202,7 +237,13 @@ public class DatasetByteCacheTests extends ESTestCase {
             try {
                 UncheckedIOException e = expectThrows(
                     UncheckedIOException.class,
-                    () -> DatasetByteCache.create(settings, environment, threadPool, EsqlPlugin.EXTERNAL_CACHE_FILL_THREAD_POOL_NAME, MeterRegistry.NOOP)
+                    () -> DatasetByteCache.create(
+                        settings,
+                        environment,
+                        threadPool,
+                        EsqlPlugin.EXTERNAL_CACHE_FILL_THREAD_POOL_NAME,
+                        MeterRegistry.NOOP
+                    )
                 );
                 assertTrue(e.getMessage(), e.getMessage().contains("Not enough free space"));
             } finally {
@@ -221,12 +262,26 @@ public class DatasetByteCacheTests extends ESTestCase {
             Path file = environment.nodeDataPaths()[0].resolve(DatasetByteCache.CACHE_FILE_NAME);
             ThreadPool threadPool = new TestThreadPool(getTestName(), fillPools(ENABLED));
             try {
-                DatasetByteCache cache = DatasetByteCache.create(ENABLED, environment, threadPool, EsqlPlugin.EXTERNAL_CACHE_FILL_THREAD_POOL_NAME, MeterRegistry.NOOP);
+                DatasetByteCache cache = DatasetByteCache.create(
+                    ENABLED,
+                    environment,
+                    threadPool,
+                    EsqlPlugin.EXTERNAL_CACHE_FILL_THREAD_POOL_NAME,
+                    MeterRegistry.NOOP
+                );
                 assertNotNull(cache);
                 cache.close();
                 Files.write(file, new byte[] { 1, 2, 3 });
 
-                try (DatasetByteCache off = DatasetByteCache.create(Settings.EMPTY, environment, threadPool, EsqlPlugin.EXTERNAL_CACHE_FILL_THREAD_POOL_NAME, MeterRegistry.NOOP)) {
+                try (
+                    DatasetByteCache off = DatasetByteCache.create(
+                        Settings.EMPTY,
+                        environment,
+                        threadPool,
+                        EsqlPlugin.EXTERNAL_CACHE_FILL_THREAD_POOL_NAME,
+                        MeterRegistry.NOOP
+                    )
+                ) {
                     assertFalse(off.enabled());
                 }
                 assertFalse("the cache file is deleted", Files.exists(file));
@@ -241,7 +296,15 @@ public class DatasetByteCacheTests extends ESTestCase {
         assertEquals(1, pools.length);
         try (NodeEnvironment environment = singlePathEnvironment()) {
             ThreadPool threadPool = new TestThreadPool(getTestName(), pools);
-            try (DatasetByteCache cache = DatasetByteCache.create(ENABLED, environment, threadPool, EsqlPlugin.EXTERNAL_CACHE_FILL_THREAD_POOL_NAME, MeterRegistry.NOOP)) {
+            try (
+                DatasetByteCache cache = DatasetByteCache.create(
+                    ENABLED,
+                    environment,
+                    threadPool,
+                    EsqlPlugin.EXTERNAL_CACHE_FILL_THREAD_POOL_NAME,
+                    MeterRegistry.NOOP
+                )
+            ) {
                 assertNotNull(cache);
                 assertNotNull(threadPool.executor(EsqlPlugin.EXTERNAL_CACHE_FILL_THREAD_POOL_NAME));
                 assertTrue(Files.exists(environment.nodeDataPaths()[0].resolve(DatasetByteCache.CACHE_FILE_NAME)));
@@ -256,7 +319,15 @@ public class DatasetByteCacheTests extends ESTestCase {
     public void testCountersAreLoggedAtDebugWhenTheyChange() throws Exception {
         try (NodeEnvironment environment = singlePathEnvironment()) {
             ThreadPool threadPool = new TestThreadPool(getTestName(), fillPools(ENABLED));
-            try (DatasetByteCache cache = DatasetByteCache.create(ENABLED, environment, threadPool, EsqlPlugin.EXTERNAL_CACHE_FILL_THREAD_POOL_NAME, MeterRegistry.NOOP)) {
+            try (
+                DatasetByteCache cache = DatasetByteCache.create(
+                    ENABLED,
+                    environment,
+                    threadPool,
+                    EsqlPlugin.EXTERNAL_CACHE_FILL_THREAD_POOL_NAME,
+                    MeterRegistry.NOOP
+                )
+            ) {
                 assertNotNull(cache);
                 cache.counters().fillRequests.increment();
                 try (MockLog mockLog = MockLog.capture(DatasetByteCache.class)) {

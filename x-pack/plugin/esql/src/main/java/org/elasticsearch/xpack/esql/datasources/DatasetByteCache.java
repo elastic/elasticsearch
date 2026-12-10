@@ -27,8 +27,6 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
-import org.elasticsearch.threadpool.ExecutorBuilder;
-import org.elasticsearch.threadpool.ScalingExecutorBuilder;
 import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
@@ -147,7 +145,6 @@ public final class DatasetByteCache implements Releasable {
         Setting.Property.NodeScope
     );
 
-
     /** Name of the cache file in the data path; distinct from the file of searchable snapshots and stateless. */
     static final String CACHE_FILE_NAME = "esql_external_cache";
 
@@ -216,7 +213,11 @@ public final class DatasetByteCache implements Releasable {
         DatasetByteCacheMetrics.register(meterRegistry, cache);
         if (cache.enabled()) {
             logger.info("ES|QL external byte cache enabled: size [{}], region size [{}]", size, regionSize);
-            cache.countersLog = threadPool.scheduleWithFixedDelay(cache::logCountersIfChanged, TimeValue.timeValueMinutes(1), threadPool.generic());
+            cache.countersLog = threadPool.scheduleWithFixedDelay(
+                cache::logCountersIfChanged,
+                TimeValue.timeValueMinutes(1),
+                threadPool.generic()
+            );
         }
         return cache;
     }

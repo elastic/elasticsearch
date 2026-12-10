@@ -73,6 +73,7 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -547,6 +548,35 @@ public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDat
         }
     }
 
+    /**
+     * Regression test for release-mode multi-driver profiles: on the slice-queue path every parallel
+     * {@link AsyncExternalSourceOperator} on a node reports the shared {@code sliceQueue.totalSlices()}
+     * in {@code splitsTotal()}. Summing across drivers on the same node inflates {@code splitsTotal}
+     * by driver count when {@code task_concurrency > 1} (e.g. when query pragmas are disabled).
+     */
+    public void testMultiDriverParallelProfileReportsSplitsTotalOnce() throws Exception {
+        Path dir = createTempDir();
+        int fileCount = 10;
+        int rowsPerFile = 300;
+        String grpSuffix = "_" + "x".repeat(8_000);
+        writeShuffledMultiFileStatsDataset(dir, fileCount, rowsPerFile, grpSuffix, false);
+
+        String dataset = registerDataset("multi_stats_parallel_sc", StoragePath.fileUri(dir) + "/*.parquet", Map.of());
+        String query = "FROM " + dataset + " | STATS c = COUNT(*) BY id, grp | LIMIT 10";
+        var request = syncEsqlQueryRequest(query).profile(true);
+        if (canUseQueryPragmas()) {
+            request.pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.TASK_CONCURRENCY.getKey(), 4).build()))
+                .acceptedPragmaRisks(true);
+        }
+        try (var response = run(request, LONG_TIMEOUT)) {
+            assertAscStatsTop10(getValuesList(response), grpSuffix);
+            assertNotNull("profile must be present", response.profile());
+            ProfileStats stats = extractProfileStats(response.profile().drivers());
+            assertThat("expected multi-row-group splits across files", stats.splitsTotal(), greaterThan(fileCount));
+            assertThat("expected uncoalesced leaf splits (< 32)", stats.splitsTotal(), lessThan(32));
+        }
+    }
+
     private void writeSingleStatsParquetFile(Path file, long rowGroupSize, int totalRows, String grpSuffix, boolean dictionaryEncoding)
         throws IOException {
         writeStatsParquetFile(file, rowGroupSize, 0, totalRows, dictionaryEncoding, i -> {
@@ -731,7 +761,9 @@ public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDat
         int externalStatusCount = 0;
         int parquetStatusCount = 0;
         int splitsProcessed = 0;
-        int splitsTotal = 0;
+        // On the slice-queue path every parallel AsyncExternalSourceOperator on a node shares
+        // the same sliceQueue.totalSlices(), so deduplicate splitsTotal per node.
+        Map<String, Integer> splitsTotalPerNode = new HashMap<>();
         long sourceRowsEmitted = 0L;
         long readerRowsEmitted = 0L;
         long rowGroupsInFile = 0L;
@@ -740,7 +772,7 @@ public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDat
                 if (op.status() instanceof AsyncExternalSourceOperator.Status extStatus) {
                     externalStatusCount++;
                     splitsProcessed += extStatus.splitsProcessed();
-                    splitsTotal += extStatus.splitsTotal();
+                    splitsTotalPerNode.merge(driver.nodeName(), extStatus.splitsTotal(), Math::max);
                     sourceRowsEmitted += extStatus.rowsEmitted();
                     if (extStatus.formatReader() instanceof ParquetReaderStatus parquetStatus) {
                         parquetStatusCount++;
@@ -750,6 +782,7 @@ public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDat
                 }
             }
         }
+        int splitsTotal = splitsTotalPerNode.values().stream().mapToInt(Integer::intValue).sum();
         assertThat("expected AsyncExternalSourceOperator.Status in driver profiles", externalStatusCount, greaterThan(0));
         assertThat("expected ParquetReaderStatus in driver profiles", parquetStatusCount, greaterThan(0));
         return new ProfileStats(splitsProcessed, splitsTotal, sourceRowsEmitted, readerRowsEmitted, rowGroupsInFile);

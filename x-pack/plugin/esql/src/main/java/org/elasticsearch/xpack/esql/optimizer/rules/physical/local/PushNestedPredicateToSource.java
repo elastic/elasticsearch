@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.capabilities.TranslationAware.Translatable;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.querydsl.query.MatchAll;
 import org.elasticsearch.xpack.esql.core.querydsl.query.NestedQuery;
 import org.elasticsearch.xpack.esql.core.querydsl.query.Query;
@@ -49,7 +50,10 @@ import static org.elasticsearch.xpack.esql.planner.TranslatorHandler.TRANSLATOR_
  * having searchable doc values and no keyword normalizer that changes query literals. An exact translation replaces the
  * predicate; one that needs a recheck is pushed and still evaluated; anything else stays in memory. A {@code true} predicate, as
  * in {@code NESTED_ANY(items, true)}, matches any child document. {@code NOT NESTED_ANY(<predicate>)} is pushed as
- * {@code NOT nested(<predicate>)} only when the translation is exact: negating a superset would drop parents that match.
+ * {@code NOT nested(<predicate>)} only when the translation is exact: negating a superset would drop parents that match. Even
+ * then it is a superset of the parents the negation keeps unless the predicate is never {@code null}, because a parent with a
+ * {@code null} child and no {@code true} one is {@code null}, not {@code false}, so the negation stays in the filter to be
+ * evaluated over the children.
  */
 public final class PushNestedPredicateToSource extends PhysicalOptimizerRules.ParameterizedOptimizerRule<
     FilterExec,
@@ -94,7 +98,7 @@ public final class PushNestedPredicateToSource extends PhysicalOptimizerRules.Pa
         }
         return new Pushed(
             negated ? QueryBuilders.boolQuery().mustNot(translation.query()) : translation.query(),
-            negated || translation.translatable().finish() == FinishedTranslatable.YES
+            negated ? predicate.nullable() == Nullability.FALSE : translation.translatable().finish() == FinishedTranslatable.YES
         );
     }
 

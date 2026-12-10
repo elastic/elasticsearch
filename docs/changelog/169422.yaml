@@ -1,0 +1,6 @@
+area: Geo
+issues:
+ - 165844
+pr: 169422
+summary: Fix clipping of degenerated polygons in vector tiles
+type: bug

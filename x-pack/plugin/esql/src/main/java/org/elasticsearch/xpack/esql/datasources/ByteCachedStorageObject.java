@@ -147,6 +147,9 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
         final BooleanSupplier cancellation = StorageRetryCancellation.current();
         final AtomicBoolean released = new AtomicBoolean();
         final AtomicReference<Releasable> fallbackRead = new AtomicReference<>();
+        // A miss makes the one request this read would have made without the cache, whatever regions it spans; the read holds a
+        // reference to it until it completes.
+        final SharedFetch shared = new SharedFetch(key, rangeToWrite);
         final ActionListener<Integer> completion = new ActionListener<>() {
             // Once the result is handed over it belongs to the caller: a throw from the caller's listener must not release it or
             // complete the listener a second time through the failure path.
@@ -178,13 +181,30 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
                 if (handedOver.compareAndSet(false, true) == false) {
                     return;
                 }
-                result.close();
                 FetchException fetch = fetchFailure(e);
                 // Only this read's own fetch failure is its caller's; another reader's (a cancelled query's, say) is read around.
                 if (fetch != null && fetch.origin == waits) {
+                    result.close();
                     listener.onFailure(fetch.getCause() instanceof Exception cause ? cause : fetch);
                     return;
                 }
+                // This read's own request already brought the bytes, for one: they are served from it rather than fetched again.
+                boolean served;
+                try {
+                    served = shared.copyTo(target, position, (int) length);
+                } catch (Exception copyFailure) {
+                    served = false;
+                }
+                if (served) {
+                    cache.counters().readBytes.add(length);
+                    try {
+                        listener.onResponse(result);
+                    } catch (Exception listenerFailure) {
+                        logger.warn(() -> "listener of a cached read of [" + delegate.path() + "] failed on its response", listenerFailure);
+                    }
+                    return;
+                }
+                result.close();
                 cache.counters().fallbacks.increment();
                 Releasable handle = startFallback(position, length, factory, executor, listener, barge, affinity, cancellation);
                 fallbackRead.set(handle);
@@ -197,9 +217,6 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
         final ActionListener<Integer> done = cache.threadContext() == null
             ? completion
             : ContextPreservingActionListener.wrapPreservingContext(completion, cache.threadContext());
-        // A miss makes the one request this read would have made without the cache, whatever regions it spans; the read holds a
-        // reference to it until it completes.
-        final SharedFetch shared = new SharedFetch(key, rangeToWrite);
         final ActionListener<Integer> doneAndRelease = ActionListener.runAfter(done, shared::decRef);
         long absent;
         try {
@@ -302,15 +319,27 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
         }
 
         private void start() {
-            cache.counters().fillRequests.increment();
-            int size = Math.toIntExact(range.length());
+            final int size;
+            try {
+                size = Math.toIntExact(range.length());
+            } catch (ArithmeticException e) {
+                fetched.onFailure(e);
+                return;
+            }
+            // Reserved before the request is sent, so a fill refused for heap costs no request: its readers read around the cache.
+            if (cache.tryReserveFillHeap(size) == false) {
+                fetched.onFailure(new FillHeapExhaustedException(size));
+                return;
+            }
+            AtomicBoolean reservationUsed = new AtomicBoolean();
             DirectBufferFactory fillBuffers = n -> {
-                if (cache.tryReserveFillHeap(n) == false) {
-                    throw new FillHeapExhaustedException(n);
+                if (n != size || reservationUsed.compareAndSet(false, true) == false) {
+                    throw new IllegalStateException("fill buffer of [" + n + "] bytes for a reservation of [" + size + "]");
                 }
                 return new DirectReadBuffer(ByteBuffer.allocate(n), () -> cache.releaseFillHeap(n));
             };
-            ActionListener<DirectReadBuffer> onFetched = ActionListener.wrap(buffer -> {
+            cache.counters().fillRequests.increment();
+            ActionListener<DirectReadBuffer> onFetched = ActionListener.runAfter(ActionListener.wrap(buffer -> {
                 int got = buffer.buffer().remaining();
                 if (got != size) {
                     buffer.close();
@@ -321,6 +350,11 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
             }, e -> {
                 Throwable refused = ExceptionsHelper.unwrap(e, FillHeapExhaustedException.class);
                 fetched.onFailure(refused instanceof FillHeapExhaustedException r ? r : new FetchException(e, waits));
+            }), () -> {
+                // The reservation is released with the buffer when one was made, and here when none was.
+                if (reservationUsed.compareAndSet(false, true)) {
+                    cache.releaseFillHeap(size);
+                }
             });
             // The blob cache does not fail the gap when its writer throws, so a throw starting the fetch fails it here, or the readers
             // of the gap would wait for it forever.
@@ -328,6 +362,34 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
                 fillObject(key).startReadBytesAsync(range.start(), size, fillBuffers, cache.fillExecutor(), onFetched);
             } catch (Exception e) {
                 onFetched.onFailure(e);
+            }
+        }
+
+        /**
+         * Copies {@code [position, position + length)} into {@code target} from the fetched range, if this read's request completed;
+         * a read whose cache read failed after its own request succeeded is served from it rather than fetched again.
+         */
+        boolean copyTo(ByteBuffer target, long position, int length) {
+            if (fetched.isSuccess() == false || tryIncRef() == false) {
+                return false;
+            }
+            try {
+                // Complete already, so the listener runs here.
+                AtomicReference<DirectReadBuffer> result = new AtomicReference<>();
+                fetched.addListener(ActionListener.wrap(result::set, e -> {}));
+                DirectReadBuffer buffer = result.get();
+                if (buffer == null) {
+                    return false;
+                }
+                ByteBuffer bytes = buffer.buffer().duplicate();
+                int from = bytes.position() + Math.toIntExact(position - range.start());
+                bytes.limit(from + length).position(from);
+                target.clear().put(bytes).flip();
+                return true;
+            } catch (Exception e) {
+                return false;
+            } finally {
+                decRef();
             }
         }
 
@@ -374,7 +436,7 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
         int length = (int) Math.min(target.remaining(), key.fileLength() - position);
         ByteRange rangeToRead = ByteRange.of(position, position + length);
         ByteRange rangeToWrite = pageAligned(rangeToRead, key.fileLength());
-        try (FillSource source = new FillSource(rangeToWrite.end(), waits)) {
+        try (FillSource source = new FillSource(rangeToWrite.end(), waits, true)) {
             return readThroughCache(key, rangeToRead, rangeToWrite, target, waits, source);
         } catch (CacheUnavailableException e) {
             cache.counters().fallbacks.increment();
@@ -433,6 +495,16 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
         (filled ? cache.counters().blockingMisses : cache.counters().blockingHits).increment();
 
         int length = Math.toIntExact(rangeToRead.length());
+        // Bytes that are all there are read at once. Otherwise the read waits for other readers' fills, and it does not hold its own
+        // request while it waits: that request may hold one of the few storage permits another filler is waiting for.
+        ByteBuffer ready = target.duplicate();
+        ready.limit(ready.position() + length);
+        if (cacheFile(key).tryRead(ready, rangeToRead.start())) {
+            target.position(target.position() + length);
+            cache.counters().readBytes.add(length);
+            return length;
+        }
+        source.release();
         ByteBuffer window = target.duplicate();
         window.limit(window.position() + length);
         BufferFillScope scope = BufferFillScope.of(window);
@@ -542,12 +614,20 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
     private final class FillSource implements Closeable {
         private final long end;
         private final Waits owner;
+        private final boolean reopens;
         private InputStream in;
         private long at;
+        private boolean opened;
 
-        FillSource(long end, Waits owner) {
+        /**
+         * @param reopens whether the request may be opened again once released or overtaken; a stream's may not, so a stream makes at
+         *                most one more request than it would without the cache: the one it reads the rest of its span with when its
+         *                own request cannot go on, after an eviction behind it or a wait on another reader's fill
+         */
+        FillSource(long end, Waits owner, boolean reopens) {
             this.end = end;
             this.owner = owner;
+            this.reopens = reopens;
         }
 
         /** The request's stream positioned at {@code position}, opened there if it is not open yet or has gone past it. */
@@ -556,6 +636,10 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
                 close();
             }
             if (in == null) {
+                if (opened && reopens == false) {
+                    throw new IllegalStateException("the fill request of this stream cannot be opened again");
+                }
+                opened = true;
                 cache.counters().fillRequests.increment();
                 try {
                     in = delegate.newStream(position, end - position);
@@ -579,6 +663,11 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
 
         void advanced(long bytes) {
             at += bytes;
+        }
+
+        /** Closes the request, if it is open, so that it holds nothing while its read waits. */
+        void release() {
+            close();
         }
 
         @Override
@@ -630,7 +719,8 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
             this.end = end;
             this.source = new FillSource(
                 Math.min(BlobCacheUtils.roundUpToAlignedSize(end, SharedBytes.PAGE_SIZE), key.fileLength()),
-                waitsOfThisStream
+                waitsOfThisStream,
+                false
             );
         }
 
@@ -746,7 +836,7 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
             }
             closed = true;
             waits.unregister(this);
-            source.close();
+            // The fill request is registered with this stream's waits, which close it; the source itself belongs to the reading thread.
             waitsOfThisStream.close();
             InputStream opened = fallback;
             if (opened != null) {
@@ -765,8 +855,9 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
     }
 
     /**
-     * A cached stream holds no connection to pool, and reading on would fill its gaps through the retrying delegate, so the bypass
-     * reads only what the stream already holds. Once it has switched to the delegate, the bypass is the delegate's.
+     * A cached stream's fill request is not a connection to hand to a caller, and reading on would fill its gaps through the retrying
+     * delegate, so the bypass reads only what the stream already holds. Once it has switched to the delegate, the bypass is the
+     * delegate's.
      */
     @Override
     public InputStream withoutResume(InputStream stream) {

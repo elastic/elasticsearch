@@ -427,6 +427,7 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         assertArrayEquals(slice(content, 0, 5000), readAsync(object, 0, 5000));
         assertEquals(1L, (long) cache.counters().snapshot().get("fills_refused_for_heap"));
         assertEquals(1L, (long) cache.counters().snapshot().get("fallbacks"));
+        assertEquals("a fill refused for heap sends no request: the read around it is the read's only one", 1, store.fetches.get());
     }
 
     /** The storage requests an async fill makes for a read are the read's own, so the query profile shows them. */

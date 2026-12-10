@@ -317,6 +317,11 @@ public class HashJoin extends Join implements SubPlanJoin, SortPreserving {
         return executesOn() != ExecuteLocation.COORDINATOR;
     }
 
+    @Override
+    public boolean checksCopiedResultSize() {
+        return sendsResultToDataNodes();
+    }
+
     /**
      * Replaces the right child with the materialized result of the right-side subquery.
      */

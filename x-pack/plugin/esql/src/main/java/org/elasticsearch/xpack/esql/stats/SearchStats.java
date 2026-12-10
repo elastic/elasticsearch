@@ -90,13 +90,6 @@ public interface SearchStats {
     }
 
     /**
-     * Whether a shard here reads {@code field} as a runtime field, whose value a script computes from the document when it is read.
-     */
-    default boolean isRuntimeField(FieldName field) {
-        return false;
-    }
-
-    /**
      * Whether every shard here can look up {@code field} in its terms dictionary under the resolved field name.
      * See {@link SearchContextStats#holdsValuesAsTerms(MappedFieldType)}.
      */

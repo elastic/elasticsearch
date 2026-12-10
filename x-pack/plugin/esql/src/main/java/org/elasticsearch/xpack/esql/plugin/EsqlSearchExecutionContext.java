@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
-import org.elasticsearch.action.fieldcaps.FieldCapabilities;
 import org.elasticsearch.compute.querydsl.query.QueryWarnings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.KeywordScriptFieldType;
@@ -35,7 +34,6 @@ public class EsqlSearchExecutionContext extends SearchExecutionContext {
     private final QueryWarnings queryWarnings;
     private final Set<String> unmappedFieldNames;
     private final boolean flattenedKeys;
-    private final boolean readsNestedRuntimeFields;
     private final Map<String, Optional<MappedFieldType>> unmappedFieldTypes = new ConcurrentHashMap<>();
 
     public EsqlSearchExecutionContext(SearchExecutionContext base, QueryWarnings queryWarnings) {
@@ -59,31 +57,10 @@ public class EsqlSearchExecutionContext extends SearchExecutionContext {
         Set<String> unmappedFieldNames,
         boolean flattenedKeys
     ) {
-        this(base, queryWarnings, unmappedFieldNames, flattenedKeys, true);
-    }
-
-    /**
-     * @param unmappedFieldNames the fields the plan reads that some shards may not map
-     * @param flattenedKeys whether a name under a {@code flattened} field is a field, the key of that name
-     * @param readsNestedRuntimeFields whether a runtime field named under a nested object is read, which holds only when every node
-     *                                 of the cluster reads it, see {@link FieldCapabilities#nestedRuntimeFieldsVisible}
-     */
-    public EsqlSearchExecutionContext(
-        SearchExecutionContext base,
-        QueryWarnings queryWarnings,
-        Set<String> unmappedFieldNames,
-        boolean flattenedKeys,
-        boolean readsNestedRuntimeFields
-    ) {
         super(base);
         this.queryWarnings = queryWarnings;
         this.unmappedFieldNames = Set.copyOf(unmappedFieldNames);
         this.flattenedKeys = flattenedKeys;
-        this.readsNestedRuntimeFields = readsNestedRuntimeFields;
-    }
-
-    public boolean readsNestedRuntimeFields() {
-        return readsNestedRuntimeFields;
     }
 
     @Override

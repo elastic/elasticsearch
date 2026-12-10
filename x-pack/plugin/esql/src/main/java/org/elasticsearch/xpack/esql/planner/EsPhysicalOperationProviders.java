@@ -236,12 +236,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         public boolean isExtractableMappedField(String name) {
             return isMappedField(name)
                 && (mappingLookup().nestedLookup().hasNestedParent(name) == false
-                    || (mappingLookup().getFieldType(name) instanceof AbstractScriptFieldType<?> && readsNestedRuntimeFields()));
-        }
-
-        /** Whether this shard reads a runtime field named under a nested object, see {@link EsqlSearchExecutionContext}. */
-        public boolean readsNestedRuntimeFields() {
-            return true;
+                    || mappingLookup().getFieldType(name) instanceof AbstractScriptFieldType<?>);
         }
     }
 
@@ -1192,11 +1187,6 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         @Override
         public boolean isMappedField(String name) {
             return ctx.isMappedField(name);
-        }
-
-        @Override
-        public boolean readsNestedRuntimeFields() {
-            return SearchContextStats.readsNestedRuntimeFields(ctx);
         }
 
         @Override

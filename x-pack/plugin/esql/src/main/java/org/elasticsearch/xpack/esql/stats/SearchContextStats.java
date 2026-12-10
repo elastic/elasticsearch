@@ -207,13 +207,7 @@ public class SearchContextStats implements SearchStats {
      */
     public static boolean isExtractableMappedField(SearchExecutionContext context, String field) {
         return context.isMappedField(field)
-            && (isNestedSubfield(context, field) == false
-                || (context.getFieldType(field) instanceof AbstractScriptFieldType<?> && readsNestedRuntimeFields(context)));
-    }
-
-    /** Whether {@code context} reads a runtime field named under a nested object, see {@link EsqlSearchExecutionContext}. */
-    public static boolean readsNestedRuntimeFields(SearchExecutionContext context) {
-        return context instanceof EsqlSearchExecutionContext esql ? esql.readsNestedRuntimeFields() : true;
+            && (isNestedSubfield(context, field) == false || context.getFieldType(field) instanceof AbstractScriptFieldType<?>);
     }
 
     private static boolean isNestedSubfield(SearchExecutionContext context, String field) {
@@ -336,17 +330,6 @@ public class SearchContextStats implements SearchStats {
     public boolean readsKey(FieldName field) {
         for (SearchExecutionContext context : contexts) {
             if (context instanceof EsqlSearchExecutionContext esql && esql.readsKey(field.string())) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    @Override
-    public boolean isRuntimeField(FieldName field) {
-        for (SearchExecutionContext context : contexts) {
-            if (isExtractableMappedField(context, field.string())
-                && context.getFieldType(field.string()) instanceof AbstractScriptFieldType<?>) {
                 return true;
             }
         }

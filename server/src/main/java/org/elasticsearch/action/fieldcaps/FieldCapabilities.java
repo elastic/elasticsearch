@@ -10,7 +10,6 @@
 package org.elasticsearch.action.fieldcaps;
 
 import org.elasticsearch.TransportVersion;
-import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -50,15 +49,6 @@ public class FieldCapabilities implements Writeable, ToXContentObject {
     static final TransportVersion FIELD_CAPS_PASSTHROUGH = TransportVersion.fromName("field_caps_passthrough");
     static final TransportVersion FIELD_CAPS_SINGLE_VALUED = TransportVersion.fromName("field_caps_single_valued");
     public static final TransportVersion FIELD_CAPS_RUNTIME_FIELD = TransportVersion.fromName("field_caps_runtime_field");
-
-    /**
-     * Whether a runtime field named under a nested object is a field of the parent documents in this cluster: every node reads it
-     * as one only from {@link #FIELD_CAPS_RUNTIME_FIELD}, and an older node reads it as null. Field caps reports such a field, and
-     * ES|QL reads it, only when this holds, so a cluster in the middle of an upgrade keeps the older behaviour.
-     */
-    public static boolean nestedRuntimeFieldsVisible(ClusterState state) {
-        return state.getMinTransportVersion().supports(FIELD_CAPS_RUNTIME_FIELD);
-    }
 
     public static final ParseField TYPE_FIELD = new ParseField("type");
     public static final ParseField IS_METADATA_FIELD = new ParseField("metadata_field");

@@ -865,8 +865,7 @@ public class RequestDispatcherTests extends ESAllocationTestCase {
                 indexMetadata.getSettingsVersion(),
                 indexMetadata.getMappingVersion(),
                 request.fields(),
-                request.filters(),
-                FieldCapabilities.nestedRuntimeFieldsVisible(clusterState)
+                request.filters()
             ),
             response
         );

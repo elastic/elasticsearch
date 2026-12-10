@@ -29,18 +29,7 @@ final class FieldCapsCache {
     static final int MAX_FILTERS = 3;
     static final int MAX_INDICES = 5;
 
-    /**
-     * @param nestedRuntimeFields whether the cluster reports runtime fields named under nested objects, which changes the response
-     *                            without changing the index, see {@link FieldCapabilities#nestedRuntimeFieldsVisible}
-     */
-    record Key(
-        String indexUUID,
-        long settingsVersion,
-        long mappingVersion,
-        String[] fields,
-        String[] filters,
-        boolean nestedRuntimeFields
-    ) {
+    record Key(String indexUUID, long settingsVersion, long mappingVersion, String[] fields, String[] filters) {
         int slot() {
             int h = indexUUID.hashCode();
             h = 31 * h + Arrays.hashCode(fields);
@@ -51,7 +40,6 @@ final class FieldCapsCache {
         boolean matches(Key other) {
             return settingsVersion == other.settingsVersion
                 && mappingVersion == other.mappingVersion
-                && nestedRuntimeFields == other.nestedRuntimeFields
                 && indexUUID.equals(other.indexUUID)
                 && Arrays.equals(fields, other.fields)
                 && Arrays.equals(filters, other.filters);
@@ -75,8 +63,7 @@ final class FieldCapsCache {
                 resp.getIndexSettingsVersion(),
                 resp.getMappingVersion(),
                 key.fields(),
-                key.filters(),
-                key.nestedRuntimeFields()
+                key.filters()
             );
             entries[responseKey.slot()] = new Entry(responseKey, resp);
         }

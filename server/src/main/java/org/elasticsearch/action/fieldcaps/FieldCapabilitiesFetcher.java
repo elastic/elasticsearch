@@ -63,27 +63,15 @@ class FieldCapabilitiesFetcher {
     private final IndicesService indicesService;
     private final boolean includeEmptyFields;
     private final boolean includeTimeSeriesStats;
-    private final boolean keepNestedRuntimeFields;
     private final Map<String, Map<String, IndexFieldCapabilities>> indexMappingHashToResponses = new HashMap<>();
     private static final boolean enableFieldHasValue = Booleans.parseBoolean(
         System.getProperty("es.field_caps_empty_fields_filter", Boolean.TRUE.toString())
     );
 
-    /**
-     * @param keepNestedRuntimeFields whether the {@code -nested} filter keeps a runtime field named under a nested object, which
-     *                                holds only when every node of the cluster reads such a field as a field of the parent
-     *                                documents
-     */
-    FieldCapabilitiesFetcher(
-        IndicesService indicesService,
-        boolean includeEmptyFields,
-        boolean includeTimeSeriesStats,
-        boolean keepNestedRuntimeFields
-    ) {
+    FieldCapabilitiesFetcher(IndicesService indicesService, boolean includeEmptyFields, boolean includeTimeSeriesStats) {
         this.indicesService = indicesService;
         this.includeEmptyFields = includeEmptyFields;
         this.includeTimeSeriesStats = includeTimeSeriesStats;
-        this.keepNestedRuntimeFields = keepNestedRuntimeFields;
     }
 
     FieldCapabilitiesIndexResponse fetch(
@@ -170,9 +158,7 @@ class FieldCapabilitiesFetcher {
         final MappingMetadata mapping = indexMetadata.mapping();
         String indexMappingHash;
         if (includeEmptyFields || enableFieldHasValue == false) {
-            indexMappingHash = mapping != null
-                ? mappingDedupHash(mapping, indexMode, searchExecutionContext, keepNestedRuntimeFields)
-                : null;
+            indexMappingHash = mapping != null ? mappingDedupHash(mapping, indexMode, searchExecutionContext) : null;
         } else {
             // even if the mapping is the same if we return only fields with values we need
             // to make sure that we consider all the shard-mappings pair, that is why we
@@ -207,8 +193,7 @@ class FieldCapabilitiesFetcher {
             fieldTypes,
             fieldPredicate,
             indicesService.getShardOrNull(shardId),
-            includeEmptyFields,
-            keepNestedRuntimeFields
+            includeEmptyFields
         );
         if (indexMappingHash != null) {
             indexMappingHashToResponses.put(indexMappingHash, responseMap);
@@ -251,14 +236,13 @@ class FieldCapabilitiesFetcher {
         String[] types,
         FieldPredicate fieldPredicate,
         IndexShard indexShard,
-        boolean includeEmptyFields,
-        boolean keepNestedRuntimeFields
+        boolean includeEmptyFields
     ) {
         boolean includeParentObjects = checkIncludeParents(filters);
         boolean includeDimensions = checkIncludeDimensions(filters);
         boolean excludeNested = Arrays.asList(filters).contains("-nested");
 
-        Predicate<MappedFieldType> filter = buildFilter(filters, types, context, keepNestedRuntimeFields);
+        Predicate<MappedFieldType> filter = buildFilter(filters, types, context);
         boolean isTimeSeriesIndex = context.getIndexSettings().getTimestampBounds() != null;
         Set<String> inferenceFieldNames = context.getMappingLookup().inferenceFields().keySet();
         Set<String> configuredAnalyzerNames = configuredAnalyzerNames(context);
@@ -374,24 +358,12 @@ class FieldCapabilitiesFetcher {
     private static final String RUNTIME_FIELD_FLAG_HASH_SUFFIX = "+runtime-field";
 
     /**
-     * Ends the dedup hash of a response that keeps runtime fields named under nested objects, so the coordinator does not share it
-     * with the response of a cluster that leaves them out, see {@link FieldCapabilities#nestedRuntimeFieldsVisible}.
-     */
-    private static final String NESTED_RUNTIME_FIELDS_HASH_SUFFIX = "+nested-runtime-fields";
-
-    /**
      * Indices with the same key share one response. Besides the mapping, the key includes the settings that change the response
      * without changing the mapping: {@code index.analysis} and {@code index.mapping.doc_values.multi_value}.
      */
-    static String mappingDedupHash(
-        MappingMetadata mapping,
-        IndexMode indexMode,
-        SearchExecutionContext context,
-        boolean keepNestedRuntimeFields
-    ) {
+    static String mappingDedupHash(MappingMetadata mapping, IndexMode indexMode, SearchExecutionContext context) {
         return mapping.getSha256() + indexMode + analyzerNamesDigest(configuredAnalyzerNames(context))
-            + FieldMapper.DOC_VALUES_MULTI_VALUE_SETTING.get(context.getIndexSettings().getSettings()) + RUNTIME_FIELD_FLAG_HASH_SUFFIX
-            + (keepNestedRuntimeFields ? NESTED_RUNTIME_FIELDS_HASH_SUFFIX : "");
+            + FieldMapper.DOC_VALUES_MULTI_VALUE_SETTING.get(context.getIndexSettings().getSettings()) + RUNTIME_FIELD_FLAG_HASH_SUFFIX;
     }
 
     /**
@@ -483,12 +455,7 @@ class FieldCapabilitiesFetcher {
         return indexFilter == null || indexFilter instanceof MatchAllQueryBuilder;
     }
 
-    private static Predicate<MappedFieldType> buildFilter(
-        String[] filters,
-        String[] fieldTypes,
-        SearchExecutionContext context,
-        boolean keepNestedRuntimeFields
-    ) {
+    private static Predicate<MappedFieldType> buildFilter(String[] filters, String[] fieldTypes, SearchExecutionContext context) {
         // security filters don't exclude metadata fields
         Predicate<MappedFieldType> fcf = null;
         if (fieldTypes.length > 0) {
@@ -511,8 +478,7 @@ class FieldCapabilitiesFetcher {
             Predicate<MappedFieldType> next = switch (filter) {
                 case "+metadata" -> ft -> context.isMetadataField(ft.name());
                 case "-metadata" -> ft -> context.isMetadataField(ft.name()) == false;
-                case "-nested" -> ft -> (keepNestedRuntimeFields && context.isRuntimeField(ft.name(), ft))
-                    || context.nestedLookup().getNestedParent(ft.name()) == null;
+                case "-nested" -> ft -> context.isRuntimeField(ft.name(), ft) || context.nestedLookup().getNestedParent(ft.name()) == null;
                 case "-multifield" -> ft -> context.isMultiField(ft.name()) == false;
                 default -> throw new IllegalArgumentException("Unknown field caps filter [" + filter + "]");
             };

@@ -159,8 +159,7 @@ final class RequestDispatcher {
                     imd.getSettingsVersion(),
                     imd.getMappingVersion(),
                     fields,
-                    filters,
-                    FieldCapabilities.nestedRuntimeFieldsVisible(clusterState)
+                    filters
                 );
                 FieldCapabilitiesIndexResponse cached = cache.get(key);
                 if (cached != null) {
@@ -322,19 +321,13 @@ final class RequestDispatcher {
         }
     }
 
-    private static FieldCapsCache.Key cacheKey(
-        IndexMetadata indexMetadata,
-        String[] fields,
-        String[] filters,
-        boolean nestedRuntimeFields
-    ) {
+    private static FieldCapsCache.Key cacheKey(IndexMetadata indexMetadata, String[] fields, String[] filters) {
         return new FieldCapsCache.Key(
             indexMetadata.getIndexUUID(),
             indexMetadata.getSettingsVersion(),
             indexMetadata.getMappingVersion(),
             fields,
-            filters,
-            nestedRuntimeFields
+            filters
         );
     }
 

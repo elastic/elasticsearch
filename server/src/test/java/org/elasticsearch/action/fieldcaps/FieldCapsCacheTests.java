@@ -20,41 +20,40 @@ public class FieldCapsCacheTests extends ESTestCase {
 
     public void testKey() {
         FieldCapsCache cache = new FieldCapsCache();
-        FieldCapsCache.Key key = new FieldCapsCache.Key("uuid", 2, 3, new String[] { "_index" }, new String[] { "-nested" }, true);
+        FieldCapsCache.Key key = new FieldCapsCache.Key("uuid", 2, 3, new String[] { "_index" }, new String[] { "-nested" });
         FieldCapabilitiesIndexResponse response = response(2, 3);
         cache.put(key, response);
 
         assertSame(response, cache.get(key));
-        assertNull(cache.get(new FieldCapsCache.Key("other", 2, 3, key.fields(), key.filters(), true)));
-        assertNull(cache.get(new FieldCapsCache.Key("uuid", 1, 3, key.fields(), key.filters(), true)));
-        assertNull(cache.get(new FieldCapsCache.Key("uuid", 2, 4, key.fields(), key.filters(), true)));
-        assertNull(cache.get(new FieldCapsCache.Key("uuid", 2, 3, new String[] { "other" }, key.filters(), true)));
-        assertNull(cache.get(new FieldCapsCache.Key("uuid", 2, 3, key.fields(), new String[0], true)));
-        assertNull(cache.get(new FieldCapsCache.Key("uuid", 2, 3, key.fields(), key.filters(), false)));
+        assertNull(cache.get(new FieldCapsCache.Key("other", 2, 3, key.fields(), key.filters())));
+        assertNull(cache.get(new FieldCapsCache.Key("uuid", 1, 3, key.fields(), key.filters())));
+        assertNull(cache.get(new FieldCapsCache.Key("uuid", 2, 4, key.fields(), key.filters())));
+        assertNull(cache.get(new FieldCapsCache.Key("uuid", 2, 3, new String[] { "other" }, key.filters())));
+        assertNull(cache.get(new FieldCapsCache.Key("uuid", 2, 3, key.fields(), new String[0])));
     }
 
     public void testUsesResponseVersions() {
         FieldCapsCache cache = new FieldCapsCache();
-        FieldCapsCache.Key key = new FieldCapsCache.Key("uuid", 1, 1, new String[] { "_index" }, new String[0], true);
+        FieldCapsCache.Key key = new FieldCapsCache.Key("uuid", 1, 1, new String[] { "_index" }, new String[0]);
         FieldCapabilitiesIndexResponse response = response(2, 3);
         cache.put(key, response);
 
         assertNull(cache.get(key));
-        assertSame(response, cache.get(new FieldCapsCache.Key("uuid", 2, 3, key.fields(), key.filters(), true)));
+        assertSame(response, cache.get(new FieldCapsCache.Key("uuid", 2, 3, key.fields(), key.filters())));
     }
 
     public void testNewerVersionReplacesStaleEntry() {
         FieldCapsCache cache = new FieldCapsCache();
         String[] fields = new String[] { "_index", "message" };
         String[] filters = new String[] { "-nested" };
-        FieldCapsCache.Key oldKey = new FieldCapsCache.Key("uuid", 1, 1, fields, filters, true);
+        FieldCapsCache.Key oldKey = new FieldCapsCache.Key("uuid", 1, 1, fields, filters);
         FieldCapabilitiesIndexResponse oldResponse = response(1, 1);
         cache.put(oldKey, oldResponse);
         assertSame(oldResponse, cache.get(oldKey));
 
         long newSettingsVersion = randomBoolean() ? 1 : 2;
         long newMappingVersion = newSettingsVersion == 1 ? 2 : randomIntBetween(1, 2);
-        FieldCapsCache.Key newKey = new FieldCapsCache.Key("uuid", newSettingsVersion, newMappingVersion, fields, filters, true);
+        FieldCapsCache.Key newKey = new FieldCapsCache.Key("uuid", newSettingsVersion, newMappingVersion, fields, filters);
         assertThat(newKey.slot(), equalTo(oldKey.slot()));
         FieldCapabilitiesIndexResponse newResponse = response(newSettingsVersion, newMappingVersion);
         cache.put(newKey, newResponse);

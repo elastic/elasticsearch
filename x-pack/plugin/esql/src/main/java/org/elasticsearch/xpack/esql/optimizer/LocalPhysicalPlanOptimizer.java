@@ -33,7 +33,6 @@ import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushStatsToEx
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushStatsToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushTopNIntoExternalSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushTopNToSource;
-import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.ReadParentFieldsBeforeNestedExpand;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.ReplaceRoundToWithQueryAndTags;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.ReplaceSampledStatsByExactStats;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.ReplaceSourceAttributes;
@@ -123,7 +122,6 @@ public class LocalPhysicalPlanOptimizer extends ParameterizedRuleExecutor<Physic
             new LoadNestedFromIndex(),
             new ExtractDimensionFieldsAfterAggregation(),
             new InsertFieldExtraction(),
-            new ReadParentFieldsBeforeNestedExpand(),
             new SpatialDocValuesExtraction(),
             new SpatialShapeDocValuesExtraction(),
             // Runs after PushTopNIntoExternalSource (which lives in the pushdown batch above) so we

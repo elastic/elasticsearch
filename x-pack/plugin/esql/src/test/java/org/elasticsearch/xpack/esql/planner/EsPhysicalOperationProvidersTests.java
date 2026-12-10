@@ -89,7 +89,6 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasToString;
 import static org.hamcrest.Matchers.instanceOf;
-import static org.hamcrest.Matchers.not;
 
 public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
 
@@ -483,34 +482,6 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
             ByteSizeValue.ofKb(300)
         );
         assertThat(blockLoader, equalTo(ConstantNull.INSTANCE));
-    }
-
-    /**
-     * An older node reads a runtime field named under a nested object as null, so while the cluster has one, every shard does.
-     */
-    public void testRuntimeFieldUnderNestedParentLoadsAsNullWhileSomeNodeReadsItAsNull() throws IOException {
-        SearchExecutionContext searchExecutionContext = createSearchExecutionContext(createMapperService("""
-            { "_doc": { "runtime": { "item.calc": { "type": "long" } }, "properties": { "item": { "type": "nested" } } } }"""), null);
-        assertThat(runtimeItemCalcLoader(searchExecutionContext, true), not(equalTo(ConstantNull.INSTANCE)));
-        assertThat(runtimeItemCalcLoader(searchExecutionContext, false), equalTo(ConstantNull.INSTANCE));
-    }
-
-    private static BlockLoader runtimeItemCalcLoader(SearchExecutionContext searchExecutionContext, boolean readsNestedRuntimeFields) {
-        var ctx = new EsPhysicalOperationProviders.DefaultShardContext(
-            0,
-            new NoOpReleasable(),
-            new EsqlSearchExecutionContext(searchExecutionContext, QueryWarnings.EMIT, Set.of(), false, readsNestedRuntimeFields),
-            AliasFilter.EMPTY
-        );
-        return ctx.blockLoader(
-            "item.calc",
-            false,
-            MappedFieldType.FieldExtractPreference.NONE,
-            null,
-            null,
-            ByteSizeValue.ofKb(100),
-            ByteSizeValue.ofKb(300)
-        );
     }
 
     /**

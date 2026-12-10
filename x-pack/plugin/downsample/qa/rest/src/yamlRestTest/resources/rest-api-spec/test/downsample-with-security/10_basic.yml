@@ -573,14 +573,26 @@ setup:
 ---
 "Downsample is rejected when the target is the name of a system index":
   - requires:
-      cluster_features: ["downsample.target_index_checks"]
+      cluster_features: ["downsample.target_index_checks", "downsample.target_creation_check"]
       test_runner_features: [ headers, allowed_warnings_regex ]
-      reason: "the names of system indices are rejected as the target index"
+      reason: "the names of system indices are rejected as the target index regardless of the privileges of the caller"
 
+  # System index error has priority over authorisation errors, downsampling should never claim a system index name
   - do:
       catch: bad_request
       headers:
         Authorization: "Basic ZG93bnNhbXBsZV91bnJlYWRhYmxlX3NvdXJjZV91c2VyOnVucmVhZGFibGUtcGFzc3dvcmQ=" # downsample_unreadable_source_user:unreadable-password
+      indices.downsample:
+        index: unreadable-source
+        target_index: .security-7
+        body: >
+          {
+            "fixed_interval": "1h"
+          }
+  - match: { error.reason: "Downsampling into [.security-7] is not allowed, because the name is reserved for system indices and system data streams. Choose a different target name." }
+
+  - do:
+      catch: bad_request
       indices.downsample:
         index: unreadable-source
         target_index: .security-7
@@ -665,6 +677,63 @@ setup:
             "fixed_interval": "1h"
           }
   - is_true: acknowledged
+
+---
+"Downsample into a new index with a custom name requires the create_index privilege on it":
+  - requires:
+      cluster_features: ["downsample.target_creation_check"]
+      test_runner_features: [ headers ]
+      reason: "the create_index privilege on the target is only checked by nodes that have this feature"
+
+  # The target is created without index-level authorization, so the user needs create_index on it unless the name is generated.
+  - do:
+      catch: forbidden
+      headers:
+        Authorization: "Basic ZG93bnNhbXBsZV91bnJlYWRhYmxlX3NvdXJjZV91c2VyOnVucmVhZGFibGUtcGFzc3dvcmQ=" # downsample_unreadable_source_user:unreadable-password
+      indices.downsample:
+        index: unreadable-source
+        target_index: custom-target
+        body: >
+          {
+            "fixed_interval": "1h"
+          }
+  - match: { error.reason: "Downsampling into the new index [custom-target] requires the [create_index] privilege on it, unless the index name follows the format [downsample-<any text>unreadable-source]" }
+
+  - do:
+      headers:
+        Authorization: "Basic ZG93bnNhbXBsZV91bnJlYWRhYmxlX3NvdXJjZV91c2VyOnVucmVhZGFibGUtcGFzc3dvcmQ=" # downsample_unreadable_source_user:unreadable-password
+      indices.downsample:
+        index: unreadable-source
+        target_index: downsample-x-unreadable-source
+        body: >
+          {
+            "fixed_interval": "1h"
+          }
+  - is_true: acknowledged
+
+---
+"Downsample into a new index with a custom name is allowed when the user can create it":
+  - requires:
+      cluster_features: ["downsample.target_creation_check"]
+      test_runner_features: [ headers ]
+      reason: "the create_index privilege on the target is only checked by nodes that have this feature"
+
+  - do:
+      headers:
+        Authorization: "Basic ZG93bnNhbXBsZV90YXJnZXRfY3JlYXRvcl91c2VyOmNyZWF0b3ItcGFzc3dvcmQ=" # downsample_target_creator_user:creator-password
+      indices.downsample:
+        index: unreadable-source
+        target_index: created-target-1
+        body: >
+          {
+            "fixed_interval": "1h"
+          }
+  - is_true: acknowledged
+
+  - do:
+      search:
+        index: created-target-1
+  - match: { hits.total.value: 1 }
 
 ---
 teardown:

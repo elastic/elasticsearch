@@ -27,6 +27,7 @@ import org.elasticsearch.xpack.security.audit.AuditTrailService;
 
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.action.support.ContextPreservingActionListener.wrapPreservingContext;
@@ -37,7 +38,7 @@ import static org.elasticsearch.xpack.security.audit.AuditUtil.extractRequestId;
  * <p>
  * Checks, in order:
  * <ol>
- * <li><b>Internal users</b> skip all checks.</li>
+ * <li><b>Internal users</b> or <b>system index as a target</b> skip all checks.</li>
  * <li><b>Target is not more privileged than the source</b>: every privilege the caller holds on the target must also be held on the
  * source. Otherwise, the caller could read the source's data through a target it is allowed to read. If the source is a backing index,
  * the target may alternatively be within the privileges of the parent data stream.</li>
@@ -59,15 +60,22 @@ public final class DownsampleRequestInterceptor implements RequestInterceptor {
     private final ThreadContext threadContext;
     private final AuditTrailService auditTrailService;
     private final Supplier<ProjectMetadata> projectSupplier;
+    private final Predicate<String> isSystemName;
 
+    /**
+     * @param isSystemName whether a name is reserved for system indices or system data streams. Such targets are not authorized here
+     *                     because the downsample action rejects them for every caller; see {@link #checkTargetCreation}.
+     */
     public DownsampleRequestInterceptor(
         ThreadContext threadContext,
         AuditTrailService auditTrailService,
-        Supplier<ProjectMetadata> projectSupplier
+        Supplier<ProjectMetadata> projectSupplier,
+        Predicate<String> isSystemName
     ) {
         this.threadContext = threadContext;
         this.auditTrailService = auditTrailService;
         this.projectSupplier = projectSupplier;
+        this.isSystemName = isSystemName;
     }
 
     @Override
@@ -77,7 +85,9 @@ public final class DownsampleRequestInterceptor implements RequestInterceptor {
         AuthorizationInfo authorizationInfo
     ) {
         if (requestInfo.getRequest() instanceof DownsampleAction.Request request) {
-            if (requestInfo.getAuthentication().getEffectiveSubject().getUser() instanceof InternalUser) {
+            // If the user is internal or the target index is a system index, then bypass other checks
+            if (requestInfo.getAuthentication().getEffectiveSubject().getUser() instanceof InternalUser
+                || isSystemName.test(request.getTargetIndex())) {
                 return SubscribableListener.nullSuccess();
             }
             final AuditTrail auditTrail = auditTrailService.get();

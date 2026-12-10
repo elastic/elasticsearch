@@ -61,6 +61,7 @@ public class DownsampleRequestInterceptorTests extends ESTestCase {
 
     private static final String SOURCE = "source";
     private static final String TARGET = "target";
+    private static final String SYSTEM_INDEX = ".system-target";
 
     private CompositeRolesStore rolesStore;
     private RBACEngine engine;
@@ -83,7 +84,8 @@ public class DownsampleRequestInterceptorTests extends ESTestCase {
         interceptor = new DownsampleRequestInterceptor(
             new ThreadContext(Settings.EMPTY),
             new AuditTrailService(null, licenseState, clusterService),
-            () -> project
+            () -> project,
+            name -> name.equals(SYSTEM_INDEX)
         );
     }
 
@@ -139,6 +141,12 @@ public class DownsampleRequestInterceptorTests extends ESTestCase {
             .add(IndexPrivilege.WRITE, SOURCE, TARGET)
             .build();
         assertDeniedCreation(intercept(userAuthentication(), role));
+    }
+
+    public void testGrantedWhenTargetIsSystemNameSoTheDownsampleActionRejectsIt() {
+        addIndex(SOURCE);
+        Role role = Role.builder(RESTRICTED_INDICES, "role").add(IndexPrivilege.MANAGE, SOURCE).build();
+        intercept(userAuthentication(), role, SOURCE, SYSTEM_INDEX).actionGet();
     }
 
     public void testDeniedWhenNewTargetHasCustomNameAndSourceDoesNotExist() {

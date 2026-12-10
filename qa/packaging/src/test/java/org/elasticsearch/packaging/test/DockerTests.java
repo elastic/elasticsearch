@@ -112,6 +112,13 @@ public class DockerTests extends PackagingTestCase {
     /**
      * Marks a test that starts its own container before it touches one. {@link #setupTest()} skips the default
      * container for such tests: starting it takes ~10 s, and the test would throw it away unused.
+     * <p>
+     * A marked test must not run anything in a container ({@code sh}, {@code Docker.*} helpers that exec into it,
+     * {@code copyFromContainer}) before its own {@code runContainer(...)}: no container is running until then, and
+     * {@code DockerShell} fails its assertion. Tests that read from the default container first, such as
+     * {@code test070}/{@code test072} and {@code test150}/{@code test151} (which copy config files out of it) or
+     * {@code test500} (which probes it), are left unmarked for that reason. The marker is opt-in: a test that
+     * lacks it but starts its own container still passes, it just pays for an unused default container.
      */
     @Retention(RetentionPolicy.RUNTIME)
     @Target(ElementType.METHOD)

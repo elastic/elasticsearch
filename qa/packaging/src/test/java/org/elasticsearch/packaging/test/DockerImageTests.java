@@ -68,6 +68,10 @@ public class DockerImageTests extends PackagingTestCase {
     /**
      * Starts the shared container. {@link PackagingTestCase#cleanupDocker()} removes it after the last test, and
      * {@link #shouldRemoveDockerContainerAfterTest()} keeps it between tests.
+     * <p>
+     * If the container fails to start, the whole class fails here once rather than each test failing in its own
+     * {@code @Before}. No diagnostics are lost: {@code runContainer} puts the container's logs in its failure
+     * message, which is all the per-test {@link #dumpDebug()} would print.
      */
     @BeforeClass
     public static void startSharedContainer() {
@@ -356,15 +360,27 @@ public class DockerImageTests extends PackagingTestCase {
     /**
      * Check that the native server-launcher is used instead of the Java fallback. When the native
      * launcher is executable, the bin/elasticsearch script execs it directly and the launcher forks
-     * a single JVM for the ES server. The Java fallback path would instead produce two java
-     * processes (the launcher JVM and the server JVM).
+     * a single JVM for the ES server. The Java fallback path would instead run the launcher in a JVM
+     * of its own ({@code org.elasticsearch.server.launcher.ServerLauncher}) next to the server JVM.
+     * <p>
+     * Only those two kinds of JVM are counted, not every {@code java} process: this class shares one
+     * container between tests, and earlier tests run CLI tools in it.
      */
     public void test132NativeServerLauncherIsUsed() {
         final List<ProcessInfo> launcherProcesses = ProcessInfo.getProcessInfo(sh, "server-launcher");
         assertThat("Expected native server-launcher process to be running", launcherProcesses, hasSize(1));
 
         final List<ProcessInfo> javaProcesses = ProcessInfo.getProcessInfo(sh, "java");
-        assertThat("Expected exactly one java process, indicating the native server-launcher is in use", javaProcesses, hasSize(1));
+        assertThat(
+            "Expected exactly one Elasticsearch server JVM",
+            javaProcesses.stream().filter(p -> p.commandLine().contains("org.elasticsearch.bootstrap.Elasticsearch")).toList(),
+            hasSize(1)
+        );
+        assertThat(
+            "Expected no Java server launcher, indicating the native server-launcher is in use",
+            javaProcesses.stream().filter(p -> p.commandLine().contains("org.elasticsearch.server.launcher.ServerLauncher")).toList(),
+            empty()
+        );
     }
 
     /**

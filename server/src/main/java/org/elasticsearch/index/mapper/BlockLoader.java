@@ -336,7 +336,7 @@ public interface BlockLoader {
     /**
      * Optional capability of a binary doc-values reader: reports the real peak heap bytes one decode of this
      * field's storage on this segment can allocate, so a caller building a worst-case memory estimate (see
-     * {@code BinaryDocValuesScanCost}) can use the segment's actual bound instead of a fixed, codec-wide constant.
+     * {@code BinaryDocValuesDecodeCharge}) can use the segment's actual bound instead of a fixed, codec-wide constant.
      */
     interface OptionalDecodeMemoryUsageEstimator {
         /**

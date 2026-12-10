@@ -49,9 +49,12 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
 
     private static final String VINTAGE_ENGINE_PACKAGE = "org.junit.vintage.engine.";
 
-    private final RandomizedRunner delegate;
+    private final Class<?> suiteClass;
     private final String vintageFilterClassNamePrefix;
-    private volatile Description flatDescription;
+    private final Description unfilteredDescription;
+
+    // The runner the filters were applied to, {@code null} if no one applied.
+    private RandomizedRunner filtered;
 
     @SuppressWarnings("unused") // main Runner constructor
     public ESRandomizedRunner(Class<?> suiteClass) throws InitializationError {
@@ -60,18 +63,14 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
 
     // visible for testing
     ESRandomizedRunner(Class<?> suiteClass, String vintageFilterClassNamePrefix) throws InitializationError {
-        this.delegate = new RandomizedRunner(suiteClass);
+        this.suiteClass = suiteClass;
         this.vintageFilterClassNamePrefix = vintageFilterClassNamePrefix;
+        this.unfilteredDescription = flatten(new RandomizedRunner(suiteClass).getDescription());
     }
 
     @Override
     public Description getDescription() {
-        Description flat = flatDescription;
-        if (flat == null) {
-            flat = flatten(delegate.getDescription());
-            flatDescription = flat;
-        }
-        return flat;
+        return filtered == null ? unfilteredDescription : flatten(filtered.getDescription());
     }
 
     private static Description flatten(Description suite) {
@@ -97,7 +96,7 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
         ExposingNotifier notifier = new ExposingNotifier(actualNotifier);
         // On the notifier of RandomizedRunner, so that it sees the descriptions with the seeds of the iterations.
         notifier.addListener(new ReproduceInfoPrinter());
-        delegate.run(notifier);
+        (filtered == null ? newRunner() : filtered).run(notifier);
     }
 
     /**
@@ -204,28 +203,35 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
 
     @Override
     public void filter(Filter filter) throws NoTestsRemainException {
-        try {
-            if (filter.getClass().getName().startsWith(vintageFilterClassNamePrefix) == false) {
-                delegate.filter(filter);
-                return;
+        if (filtered == null) {
+            filtered = newRunner();
+        }
+        if (filter.getClass().getName().startsWith(vintageFilterClassNamePrefix) == false) {
+            filtered.filter(filter);
+            return;
+        }
+        Set<Description> accepted = new HashSet<>();
+        collectAccepted(filtered.getDescription(), filter, accepted);
+        filtered.filter(new Filter() {
+            @Override
+            public boolean shouldRun(Description description) {
+                // The simplified (method name only) descriptions RandomizedRunner also asks about are not leaves of the
+                // description tree for parameterized tests, so they are never accepted here.
+                return accepted.contains(description);
             }
-            Set<Description> accepted = new HashSet<>();
-            collectAccepted(delegate.getDescription(), filter, accepted);
-            delegate.filter(new Filter() {
-                @Override
-                public boolean shouldRun(Description description) {
-                    // The simplified (method name only) descriptions RandomizedRunner also asks about are not leaves of the
-                    // description tree for parameterized tests, so they are never accepted here.
-                    return accepted.contains(description);
-                }
 
-                @Override
-                public String describe() {
-                    return filter.describe();
-                }
-            });
-        } finally {
-            flatDescription = null;
+            @Override
+            public String describe() {
+                return filter.describe();
+            }
+        });
+    }
+
+    private RandomizedRunner newRunner() {
+        try {
+            return new RandomizedRunner(suiteClass);
+        } catch (InitializationError e) {
+            throw new AssertionError(e);
         }
     }
 

@@ -76,7 +76,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
-import static org.elasticsearch.indices.cluster.IndicesClusterStateService.INDICES_RECOVERY_LOCAL_RETRY_SETTING;
+import static org.elasticsearch.indices.cluster.IndicesClusterStateService.INDICES_RECOVERY_LOCAL_RETRY_ENABLED_SETTING;
+import static org.elasticsearch.indices.cluster.IndicesClusterStateService.INDICES_RECOVERY_LOCAL_RETRY_MAX_ATTEMPTS_SETTING;
 import static org.elasticsearch.indices.cluster.IndicesClusterStateService.SHARD_LOCK_RETRY_INTERVAL_SETTING;
 import static org.elasticsearch.indices.cluster.IndicesClusterStateService.SHARD_LOCK_RETRY_TIMEOUT_SETTING;
 import static org.elasticsearch.indices.recovery.FailureStrategy.ABORT;
@@ -261,11 +262,88 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
     public void testRetryDisabledBecomesFailSend() {
         // Disable local retries
         clusterService.getClusterSettings()
-            .applySettings(Settings.builder().put(INDICES_RECOVERY_LOCAL_RETRY_SETTING.getKey(), false).build());
+            .applySettings(Settings.builder().put(INDICES_RECOVERY_LOCAL_RETRY_ENABLED_SETTING.getKey(), false).build());
         ShardRouting shardRouting = applyInitializingPrimary();
 
         handleRecoveryFailureWithRetry(shardRouting);
 
+        assertNull(indicesService.getShardOrNull(shardRouting.shardId()));
+        assertFalse(isAwaitingRecoveryRetry(shardRouting));
+        assertTrue(isFailureReported(shardRouting));
+        assertFalse(deterministicTaskQueue.hasRunnableTasks());
+        verify(shardStateAction).localShardFailed(eq(shardRouting), anyString(), any(), any(), any());
+    }
+
+    public void testRetryLimitExceededBecomesFailSend() {
+        final int maxAttempts = randomIntBetween(1, 4);
+        clusterService.getClusterSettings()
+            .applySettings(
+                Settings.builder()
+                    .put(INDICES_RECOVERY_LOCAL_RETRY_ENABLED_SETTING.getKey(), true)
+                    .put(INDICES_RECOVERY_LOCAL_RETRY_MAX_ATTEMPTS_SETTING.getKey(), maxAttempts)
+                    .build()
+            );
+        ShardRouting shardRouting = applyInitializingPrimary();
+
+        // The first `maxAttempts - 1` failures are retried locally, as the initial attempt counts towards the limit.
+        for (int i = 0; i < maxAttempts - 1; i++) {
+            handleRecoveryFailureWithRetry(shardRouting);
+            assertTrue(isAwaitingRecoveryRetry(shardRouting));
+            deterministicTaskQueue.runAllRunnableTasks();
+            assertThat(currentInFlight(shardRouting).localRecoveryRetries(), equalTo(i + 1));
+        }
+
+        // The next failure is the last attempt allowed by the limit, so it is reported to master instead.
+        handleRecoveryFailureWithRetry(shardRouting);
+        assertNull(indicesService.getShardOrNull(shardRouting.shardId()));
+        assertFalse(isAwaitingRecoveryRetry(shardRouting));
+        assertTrue(isFailureReported(shardRouting));
+        assertFalse(deterministicTaskQueue.hasRunnableTasks());
+        verify(shardStateAction).localShardFailed(eq(shardRouting), anyString(), any(), any(), any());
+    }
+
+    public void testRaisingRetryLimitAllowsFurtherRetries() {
+        setLocalRetryMaxAttempts(2);
+        ShardRouting shardRouting = applyInitializingPrimary();
+
+        // The first failure is retried locally. The second attempt would be the last one allowed by the limit.
+        handleRecoveryFailureWithRetry(shardRouting);
+        assertTrue(isAwaitingRecoveryRetry(shardRouting));
+        deterministicTaskQueue.runAllRunnableTasks();
+        assertThat(currentInFlight(shardRouting).localRecoveryRetries(), equalTo(1));
+
+        // Raising the limit means the next failure is retried instead of being reported to master.
+        setLocalRetryMaxAttempts(3);
+        handleRecoveryFailureWithRetry(shardRouting);
+        assertTrue(isAwaitingRecoveryRetry(shardRouting));
+        assertFalse(isFailureReported(shardRouting));
+        deterministicTaskQueue.runAllRunnableTasks();
+        assertThat(currentInFlight(shardRouting).localRecoveryRetries(), equalTo(2));
+
+        // Raising the limit did not remove it, and a third failure is reported to the master.
+        handleRecoveryFailureWithRetry(shardRouting);
+        assertNull(indicesService.getShardOrNull(shardRouting.shardId()));
+        assertFalse(isAwaitingRecoveryRetry(shardRouting));
+        assertTrue(isFailureReported(shardRouting));
+        verify(shardStateAction).localShardFailed(eq(shardRouting), anyString(), any(), any(), any());
+    }
+
+    public void testLoweringRetryLimitDoesNotCancelPendingRetry() {
+        setLocalRetryMaxAttempts(4);
+        ShardRouting shardRouting = applyInitializingPrimary();
+
+        handleRecoveryFailureWithRetry(shardRouting);
+        assertTrue(isAwaitingRecoveryRetry(shardRouting));
+
+        // Lowering the limit to the number of attempts made so far, while the retry is pending, does not cancel it.
+        setLocalRetryMaxAttempts(1);
+        assertTrue(isAwaitingRecoveryRetry(shardRouting));
+        assertTrue(deterministicTaskQueue.hasRunnableTasks());
+        deterministicTaskQueue.runAllRunnableTasks();
+        assertThat(currentInFlight(shardRouting).localRecoveryRetries(), equalTo(1));
+
+        // But the next failure is reported to master, because the lowered limit applies to future retries.
+        handleRecoveryFailureWithRetry(shardRouting);
         assertNull(indicesService.getShardOrNull(shardRouting.shardId()));
         assertFalse(isAwaitingRecoveryRetry(shardRouting));
         assertTrue(isFailureReported(shardRouting));
@@ -1691,9 +1769,10 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
 
     private IndicesClusterStateService createService(TimeValue shardLockRetryTimeout) {
         Set<Setting<?>> settingsSet = new HashSet<>(ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
-        settingsSet.add(INDICES_RECOVERY_LOCAL_RETRY_SETTING);
+        settingsSet.add(INDICES_RECOVERY_LOCAL_RETRY_ENABLED_SETTING);
+        settingsSet.add(INDICES_RECOVERY_LOCAL_RETRY_MAX_ATTEMPTS_SETTING);
         Settings settings = Settings.builder()
-            .put(INDICES_RECOVERY_LOCAL_RETRY_SETTING.getKey(), true)
+            .put(INDICES_RECOVERY_LOCAL_RETRY_ENABLED_SETTING.getKey(), true)
             .put(SHARD_LOCK_RETRY_INTERVAL_SETTING.getKey(), TimeValue.timeValueMillis(1))
             .put(SHARD_LOCK_RETRY_TIMEOUT_SETTING.getKey(), shardLockRetryTimeout)
             .build();
@@ -1774,6 +1853,16 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         var current = indicesClusterStateService.pendingAllocationStates.get(allocationKey(routing));
         assertThat(current, instanceOf(IndicesClusterStateService.PendingAllocationState.InFlight.class));
         return (IndicesClusterStateService.PendingAllocationState.InFlight) current;
+    }
+
+    private void setLocalRetryMaxAttempts(int maxAttempts) {
+        clusterService.getClusterSettings()
+            .applySettings(
+                Settings.builder()
+                    .put(INDICES_RECOVERY_LOCAL_RETRY_ENABLED_SETTING.getKey(), true)
+                    .put(INDICES_RECOVERY_LOCAL_RETRY_MAX_ATTEMPTS_SETTING.getKey(), maxAttempts)
+                    .build()
+            );
     }
 
     private void handleRecoveryFailureWithRetry(ShardRouting shardRouting) {

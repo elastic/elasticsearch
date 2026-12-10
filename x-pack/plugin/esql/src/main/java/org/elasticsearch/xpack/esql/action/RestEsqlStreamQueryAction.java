@@ -278,9 +278,13 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
      * NDJSON decides, and {@code q=0} on it means NDJSON is not acceptable.
      */
     static void validateFormat(String format, String accept) {
+        validateFormat("POST /_query/stream", format, accept);
+    }
+
+    static void validateFormat(String endpoint, String format, String accept) {
         if (format != null && NDJSON_FORMAT_VALUE.equalsIgnoreCase(format) == false) {
             throw new IllegalArgumentException(
-                "[format] must be [" + NDJSON_FORMAT_VALUE + "] for [POST /_query/stream], got [" + format + "]"
+                "[format] must be [" + NDJSON_FORMAT_VALUE + "] for [" + endpoint + "], got [" + format + "]"
             );
         }
         if (accept == null || accept.isBlank()) {
@@ -304,7 +308,7 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
         }
         if (bestSpecificity < 0 || bestQuality <= 0) {
             throw new IllegalArgumentException(
-                "[Accept] must allow [" + NDJSON_MEDIA_TYPE + "] for [POST /_query/stream], got [" + accept + "]"
+                "[Accept] must allow [" + NDJSON_MEDIA_TYPE + "] for [" + endpoint + "], got [" + accept + "]"
             );
         }
     }

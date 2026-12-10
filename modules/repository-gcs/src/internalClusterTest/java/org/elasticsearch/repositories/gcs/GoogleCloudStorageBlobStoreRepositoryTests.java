@@ -27,7 +27,6 @@ import org.apache.lucene.util.BytesRefBuilder;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.RepositoryMetadata;
-import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.BackoffPolicy;
 import org.elasticsearch.common.Strings;
@@ -339,13 +338,13 @@ public class GoogleCloudStorageBlobStoreRepositoryTests extends ESMockAPIBasedRe
         }
 
         @Override
-        protected GoogleCloudStorageService createStorageService(ClusterService clusterService, ProjectResolver projectResolver) {
+        protected GoogleCloudStorageClientBuilder createClientBuilder() {
             // We generate the client ID here, otherwise it gets generated on each nodes' snapshot thread(s)
             // and the chance of collision is greatly increased because of deterministic randomness
             final String clientId = randomUUID();
-            return new GoogleCloudStorageService(clusterService, projectResolver) {
+            return new GoogleCloudStorageClientBuilder() {
                 @Override
-                StorageOptions createStorageOptions(
+                protected StorageOptions createStorageOptions(
                     final GoogleCloudStorageClientSettings gcsClientSettings,
                     final HttpTransportOptions httpTransportOptions
                 ) {

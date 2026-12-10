@@ -2340,6 +2340,50 @@ w_avg:double | languages:integer
 // end::weighted-avg-result[]
 ;
 
+weightedAvgIgnoresWeightOfNullValueRows
+required_capability: agg_weighted_avg
+required_capability: fn_weighted_avg_ignore_weight_of_null_values
+
+FROM employees
+| EVAL v = CASE(emp_no == 10001, salary, null)
+| STATS wa_field_weight = WEIGHTED_AVG(v, height), wa_const_weight = WEIGHTED_AVG(v, 1), a = AVG(v)
+| EVAL wa_field_weight = ROUND(wa_field_weight, 2), wa_const_weight = ROUND(wa_const_weight, 2), a = ROUND(a, 2)
+;
+
+wa_field_weight:double | wa_const_weight:double | a:double
+57305.0                | 57305.0                | 57305.0
+;
+
+weightedAvgIgnoresWeightOfNullValueRowsMinimal
+required_capability: agg_weighted_avg
+required_capability: fn_weighted_avg_ignore_weight_of_null_values
+
+ROW id = [1, 2]
+| MV_EXPAND id
+| EVAL v = CASE(id == 1, 10.0, null), w = id * 0 + 1
+| STATS wa = WEIGHTED_AVG(v, w)
+;
+
+wa:double
+10.0
+;
+
+weightedAvgIgnoresWeightOfNullValueRowsGrouping
+required_capability: agg_weighted_avg
+required_capability: fn_weighted_avg_ignore_weight_of_null_values
+
+ROW id = [1, 2, 3, 4]
+| MV_EXPAND id
+| EVAL g = id % 2, v = CASE(id == 1, 10.0, id == 2, 20.0, null), w = id
+| STATS wa = WEIGHTED_AVG(v, w) BY g
+| SORT g
+;
+
+wa:double | g:integer
+20.0      | 0
+10.0      | 1
+;
+
 weightedAvgConstant
 required_capability: agg_weighted_avg
 row v = [1, 2, 3]

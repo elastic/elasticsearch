@@ -28,6 +28,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
+import org.elasticsearch.xpack.esql.plan.logical.Sample;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
@@ -96,6 +97,7 @@ public class SubPlansTests extends ESTestCase {
         SubPlans.SubPlan first = subPlans.next();
         assertThat(first.id(), equalTo(0));
         assertThat(first.plan(), sameInstance(firstRight));
+        assertThat(first.sharedWith(), empty());
         subPlans.complete(0, result(firstRight, 1), CONTEXT);
 
         SubPlans.SubPlan second = subPlans.next();
@@ -263,7 +265,152 @@ public class SubPlansTests extends ESTestCase {
     }
 
     /**
-     * Results are not reference counted yet, so two joins must not read one holder.
+     * The same subquery in two joins is two sub-plans, of which one runs. The other is named with it, with the columns of the result
+     * as its own join knows them, and gets the result too.
+     */
+    public void testSameSubqueryInTwoJoinsRunsOnce() {
+        FieldAttribute key = getFieldAttribute("k", DataType.INTEGER);
+        LogicalPlan firstRight = new Limit(
+            Source.EMPTY,
+            Literal.integer(Source.EMPTY, 10),
+            relation(getFieldAttribute("a", DataType.INTEGER))
+        );
+        LogicalPlan secondRight = new Limit(
+            Source.EMPTY,
+            Literal.integer(Source.EMPTY, 10),
+            relation(getFieldAttribute("a", DataType.INTEGER))
+        );
+        assertThat(firstRight, not(equalTo(secondRight)));
+
+        SubPlans subPlans = SubPlans.of(semiJoin(semiJoin(relation(key), firstRight, key), secondRight, key));
+        assertThat(subPlans.dependencies(), equalTo(Map.of(0, Set.of(), 1, Set.of())));
+
+        SubPlans.SubPlan subPlan = subPlans.next();
+        assertThat(subPlan.id(), equalTo(0));
+        assertThat(subPlan.plan(), sameInstance(firstRight));
+        assertThat(subPlan.sharedWith(), equalTo(List.of(new SubPlans.SharedResult(1, secondRight.output()))));
+
+        LocalRelation result = result(firstRight, 1);
+        subPlans.complete(0, result, CONTEXT);
+        subPlans.complete(1, sharedResult(result, subPlan.sharedWith().getFirst()), CONTEXT);
+
+        assertThat(subPlans.next(), nullValue());
+        Filter outerFilter = as(subPlans.mainPlan(), Filter.class);
+        assertThat(outerFilter.condition(), instanceOf(In.class));
+        assertThat(as(outerFilter.child(), Filter.class).condition(), instanceOf(In.class));
+    }
+
+    /**
+     * Two subqueries that differ in anything but their attribute ids each run.
+     */
+    public void testDifferentSubqueriesAreNotShared() {
+        FieldAttribute key = getFieldAttribute("k", DataType.INTEGER);
+        LogicalPlan firstRight = new Limit(
+            Source.EMPTY,
+            Literal.integer(Source.EMPTY, 10),
+            relation(getFieldAttribute("a", DataType.INTEGER))
+        );
+        LogicalPlan secondRight = new Limit(
+            Source.EMPTY,
+            Literal.integer(Source.EMPTY, 20),
+            relation(getFieldAttribute("a", DataType.INTEGER))
+        );
+        SubPlans subPlans = SubPlans.of(semiJoin(semiJoin(relation(key), firstRight, key), secondRight, key));
+
+        assertThat(subPlans.next().sharedWith(), empty());
+        subPlans.complete(0, result(firstRight, 1), CONTEXT);
+        SubPlans.SubPlan second = subPlans.next();
+        assertThat(second.id(), equalTo(1));
+        assertThat(second.sharedWith(), empty());
+    }
+
+    /**
+     * A subquery that samples gives other rows each time it runs, so each use of it runs.
+     */
+    public void testSampledSubqueryIsNotShared() {
+        FieldAttribute key = getFieldAttribute("k", DataType.INTEGER);
+        LogicalPlan firstRight = new Sample(
+            Source.EMPTY,
+            Literal.fromDouble(Source.EMPTY, 0.5),
+            relation(getFieldAttribute("a", DataType.INTEGER))
+        );
+        LogicalPlan secondRight = new Sample(
+            Source.EMPTY,
+            Literal.fromDouble(Source.EMPTY, 0.5),
+            relation(getFieldAttribute("a", DataType.INTEGER))
+        );
+        assertThat(SameQuery.exceptIds(firstRight, secondRight), is(true));
+        SubPlans subPlans = SubPlans.of(semiJoin(semiJoin(relation(key), firstRight, key), secondRight, key));
+
+        assertThat(subPlans.next().sharedWith(), empty());
+    }
+
+    /**
+     * Two uses of a subquery that has a subquery of its own: the inner one runs once for both, and only then are the outer ones the
+     * same query, because each has the inner result in place.
+     */
+    public void testSameNestedSubqueryRunsOnce() {
+        FieldAttribute key = getFieldAttribute("k", DataType.INTEGER);
+        LogicalPlan firstInner = relation(getFieldAttribute("b", DataType.INTEGER));
+        LogicalPlan secondInner = relation(getFieldAttribute("b", DataType.INTEGER));
+        FieldAttribute firstOuterKey = getFieldAttribute("a", DataType.INTEGER);
+        FieldAttribute secondOuterKey = getFieldAttribute("a", DataType.INTEGER);
+        LogicalPlan firstOuter = semiJoin(relation(firstOuterKey), firstInner, firstOuterKey);
+        LogicalPlan secondOuter = semiJoin(relation(secondOuterKey), secondInner, secondOuterKey);
+
+        SubPlans subPlans = SubPlans.of(semiJoin(semiJoin(relation(key), firstOuter, key), secondOuter, key));
+        assertThat(subPlans.dependencies(), equalTo(Map.of(0, Set.of(), 1, Set.of(0), 2, Set.of(), 3, Set.of(2))));
+
+        SubPlans.SubPlan inner = subPlans.next();
+        assertThat(inner.id(), equalTo(0));
+        assertThat(inner.sharedWith(), equalTo(List.of(new SubPlans.SharedResult(2, secondInner.output()))));
+        LocalRelation innerResult = result(firstInner, 1);
+        subPlans.complete(0, innerResult, CONTEXT);
+        subPlans.complete(2, sharedResult(innerResult, inner.sharedWith().getFirst()), CONTEXT);
+
+        SubPlans.SubPlan outer = subPlans.next();
+        assertThat(outer.id(), equalTo(1));
+        assertThat(outer.sharedWith(), equalTo(List.of(new SubPlans.SharedResult(3, secondOuter.output()))));
+        LocalRelation outerResult = result(firstOuter, 2);
+        subPlans.complete(1, outerResult, CONTEXT);
+        subPlans.complete(3, sharedResult(outerResult, outer.sharedWith().getFirst()), CONTEXT);
+
+        assertThat(subPlans.next(), nullValue());
+        assertThat(subPlans.mainPlan().anyMatch(p -> p instanceof SubPlanHolder), is(false));
+    }
+
+    /**
+     * Two plans are the same query only if the ids of one map to the ids of the other one for one.
+     */
+    public void testSameQueryMapsIdsOneForOne() {
+        FieldAttribute a = getFieldAttribute("a", DataType.INTEGER);
+        FieldAttribute b = getFieldAttribute("b", DataType.INTEGER);
+        FieldAttribute otherA = getFieldAttribute("a", DataType.INTEGER);
+        FieldAttribute otherB = getFieldAttribute("b", DataType.INTEGER);
+        LogicalPlan plan = new Filter(Source.EMPTY, relation(a, b), new IsNotNull(Source.EMPTY, a));
+
+        assertThat(SameQuery.exceptIds(plan, plan), is(true));
+        assertThat(
+            SameQuery.exceptIds(plan, new Filter(Source.EMPTY, relation(otherA, otherB), new IsNotNull(Source.EMPTY, otherA))),
+            is(true)
+        );
+        // The filter is on the other column
+        assertThat(
+            SameQuery.exceptIds(plan, new Filter(Source.EMPTY, relation(otherA, otherB), new IsNotNull(Source.EMPTY, otherB))),
+            is(false)
+        );
+        // A column that is not the one the relation has
+        assertThat(
+            SameQuery.exceptIds(
+                plan,
+                new Filter(Source.EMPTY, relation(otherA, otherB), new IsNotNull(Source.EMPTY, getFieldAttribute("a", DataType.INTEGER)))
+            ),
+            is(false)
+        );
+    }
+
+    /**
+     * Each join has a holder of its own, also when it shares a result, so two joins must not read one holder.
      */
     public void testSecondReaderOfAResultIsRejected() {
         FieldAttribute key = getFieldAttribute("k", DataType.LONG);
@@ -302,6 +449,13 @@ public class SubPlansTests extends ESTestCase {
 
     private static LocalRelation relation(Attribute... output) {
         return new LocalRelation(Source.EMPTY, List.of(output), EmptyLocalSupplier.EMPTY);
+    }
+
+    /**
+     * The result of a sub-plan for another one that shares it: the same blocks under the columns of that sub-plan.
+     */
+    private static LocalRelation sharedResult(LocalRelation result, SubPlans.SharedResult shared) {
+        return new LocalRelation(Source.EMPTY, shared.output(), LocalSupplier.of(result.supplier().get().shallowCopy()));
     }
 
     /**

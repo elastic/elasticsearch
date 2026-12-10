@@ -75,8 +75,8 @@ Apply a `WHERE` clause inside the subquery to pre-filter data before combining:
 :::
 
 The `WHERE` inside the subquery filters `sample_data` to only rows where
-`client_ip` is `172.21.3.15` before combining with `employees`. The `_index`
-metadata field shows which index each row originated from.
+`client_ip` is `172.21.3.15` before combining with `employees`. The `index_name`
+column, computed from the `_index` metadata field, shows which index each row originated from.
 
 ### Aggregate data inside a subquery
 
@@ -98,8 +98,8 @@ Multiple subqueries can be combined in a single `FROM` clause:
 
 Two subqueries aggregate `sample_data` and `sample_data_str` separately, each
 counting rows by `client_ip`. The results are combined and then filtered to only
-show rows where `client_ip` is `172.21.3.15`. The `_index` field confirms each
-row's source.
+show rows where `client_ip` is `172.21.3.15`. The `index_name` column, computed from the
+`_index` metadata field, confirms each row's source.
 
 ### Use LOOKUP JOIN inside a subquery
 

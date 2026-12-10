@@ -23,12 +23,26 @@ import java.util.EnumSet;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 
 /**
- * Captures the analyzed and logically optimized plans of {@code LEFT OUTER JOIN} on a subquery. The optimized plan has the
- * {@link HashJoin} that {@link ReplaceSubqueryJoinWithHashJoin} replaces the {@link SubqueryJoin} with.
+ * Captures the analyzed and logically optimized plans of {@code LEFT OUTER JOIN} and {@code INNER JOIN} on a subquery. The optimized
+ * plan has the {@link HashJoin} that {@link ReplaceSubqueryJoinWithHashJoin} replaces the {@link SubqueryJoin} with. The tests about
+ * where the {@link HashJoin} runs, on the coordinator or on the data nodes, capture the physical plans too.
  */
 public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase {
 
     private static final EnumSet<Stage> STAGES = EnumSet.of(Stage.ANALYSIS, Stage.LOGICAL_OPTIMIZATION);
+
+    private static final EnumSet<Stage> PHYSICAL_STAGES = EnumSet.of(
+        Stage.ANALYSIS,
+        Stage.LOGICAL_OPTIMIZATION,
+        Stage.PHYSICAL_OPTIMIZATION,
+        Stage.LOCAL_PHYSICAL_OPTIMIZATION
+    );
+
+    /**
+     * The first version where a data node can run a {@link HashJoin}. The tests cover the versions from here on, and
+     * {@link #testJoinBelowStatsRunsOnDataNodes} also covers the coordinator placement before it.
+     */
+    private static final String HASH_JOIN_ON_DATA_NODES = "esql_hash_join_on_data_nodes";
 
     private static final String JOIN_LANGUAGES = """
         FROM employees
@@ -43,6 +57,15 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
 
     public LogicalPlanOptimizerSubqueryJoinGoldenTests(@Name("mode") String mode) {
         super(mode);
+    }
+
+    /**
+     * The optimized {@link HashJoin} shows where it may run, which depends on whether every node supports
+     * {@link #HASH_JOIN_ON_DATA_NODES}, so the tests only cover the versions from there on.
+     */
+    @Override
+    protected void runGoldenTest(String esqlQuery, EnumSet<Stage> stages, String... nestedPath) {
+        builder(esqlQuery).stages(stages).nestedPath(nestedPath).since(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     @Before
@@ -168,7 +191,7 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
             | LEFT OUTER JOIN (FROM languages | EVAL flag = true) ON language_code
             | SORT flag
             | LIMIT 10
-            """, STAGES);
+            """, PHYSICAL_STAGES);
     }
 
     /**
@@ -187,7 +210,7 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
      * A {@code LIMIT} after the join is copied to the left side only: limiting the subquery would drop matches.
      */
     public void testLimitIsNotPushedIntoSubquery() {
-        runGoldenTest(JOIN_LANGUAGES + "| LIMIT 10", STAGES);
+        runGoldenTest(JOIN_LANGUAGES + "| LIMIT 10", PHYSICAL_STAGES);
     }
 
     /**
@@ -310,17 +333,17 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
     }
 
     /**
-     * The join runs on the coordinator, so its left side only sends the columns that are read after it, and the keys.
+     * The join's left side only produces the columns that are read after it, and the keys.
      */
     public void testLeftSideSendsOnlyColumnsReadAfterJoin() {
-        runGoldenTest(JOIN_LANGUAGES + "| KEEP emp_no, language_name", STAGES);
+        runGoldenTest(JOIN_LANGUAGES + "| KEEP emp_no, language_name", PHYSICAL_STAGES);
     }
 
     /**
      * When nothing reads a column after the join, it keeps one, so that its pages still count their rows.
      */
     public void testJoinKeepsOneColumnWhenNoneIsRead() {
-        runGoldenTest(JOIN_LANGUAGES + "| STATS c = COUNT(*)", STAGES);
+        runGoldenTest(JOIN_LANGUAGES + "| STATS c = COUNT(*)", PHYSICAL_STAGES);
     }
 
     /**
@@ -332,14 +355,14 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
             | EVAL language_code = languages
             | LEFT OUTER JOIN (FROM languages | EVAL language_code = TO_LONG(language_code)) ON language_code
             | STATS c = COUNT(*)
-            """, STAGES);
+            """, PHYSICAL_STAGES);
     }
 
     /**
      * A full-text function on a left column is pushed below the join, to the data nodes.
      */
     public void testFullTextFunctionOnLeftColumnIsPushedBelowJoin() {
-        runGoldenTest(JOIN_LANGUAGES + "| WHERE MATCH(first_name, \"Anna\")", STAGES);
+        runGoldenTest(JOIN_LANGUAGES + "| WHERE MATCH(first_name, \"Anna\")", PHYSICAL_STAGES);
     }
 
     /**
@@ -358,7 +381,7 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
                 | KEEP emp_no, language_name
               )
             | KEEP emp_no
-            """, STAGES);
+            """, PHYSICAL_STAGES);
     }
 
     /**
@@ -367,5 +390,95 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
      */
     public void testJoinBelowInlineStatsSendsOnlyColumnsReadAfterIt() {
         runGoldenTest(JOIN_LANGUAGES + "| INLINE STATS c = COUNT(*) BY language_name | KEEP emp_no, c", STAGES);
+    }
+
+    // -- physical planning --
+
+    /**
+     * With no limit below the join, the left side stays on the data nodes and the join runs there, before the aggregation. Before
+     * {@link #HASH_JOIN_ON_DATA_NODES} the join runs on the coordinator, over the left side's rows brought there by an exchange.
+     */
+    public void testJoinBelowStatsRunsOnDataNodes() {
+        builder(JOIN_LANGUAGES + "| STATS c = COUNT(*) BY language_name").stages(PHYSICAL_STAGES)
+            .expectationChangesAt(HASH_JOIN_ON_DATA_NODES)
+            .run();
+    }
+
+    // -- INNER JOIN --
+
+    public void testInnerJoinIsReplacedWithInnerHashJoin() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | INNER JOIN (FROM languages) ON language_code
+            | KEEP emp_no, language_name
+            """, STAGES);
+    }
+
+    /**
+     * A left row that a filter rejects can't be in the join's output, so the filter is pushed below the join, as for
+     * {@code LEFT OUTER JOIN}.
+     */
+    public void testFilterOnLeftColumnIsPushedBelowInnerJoin() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | INNER JOIN (FROM languages) ON language_code
+            | WHERE emp_no > 10
+            """, STAGES);
+    }
+
+    /**
+     * Pushed below the join, a full-text function on a left column reaches the data nodes.
+     */
+    public void testFullTextFunctionOnLeftColumnIsPushedBelowInnerJoin() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | INNER JOIN (FROM languages) ON language_code
+            | WHERE MATCH(first_name, "Anna")
+            """, PHYSICAL_STAGES);
+    }
+
+    /**
+     * Unlike for {@code LEFT OUTER JOIN}, a {@code LIMIT} after the join is not copied to the left side: the join drops the left
+     * rows without a match, so the first rows of the left side may not be enough.
+     */
+    public void testLimitIsNotPushedBelowInnerJoin() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | INNER JOIN (FROM languages) ON language_code
+            | LIMIT 10
+            """, STAGES);
+    }
+
+    /**
+     * Since the {@code LIMIT} is not copied below the join, a {@code SORT} before the join would stay unbounded. It is moved above the
+     * join, as for {@code INLINE STATS}, and becomes a {@code TopN} with the {@code LIMIT}.
+     */
+    public void testSortBeforeInnerJoinIsMovedAboveIt() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | SORT emp_no
+            | INNER JOIN (FROM languages) ON language_code
+            | LIMIT 10
+            """, STAGES);
+    }
+
+    /**
+     * The subquery's {@code language_name} replaces the left one that the {@code SORT} reads, so the sort moves above the join on a
+     * copy of the left column, which is dropped after it.
+     */
+    public void testSortOnColumnShadowedBySubqueryIsMovedAboveInnerJoin() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages, language_name = first_name
+            | SORT language_name
+            | INNER JOIN (FROM languages) ON language_code
+            | KEEP emp_no, language_name
+            | LIMIT 10
+            """, STAGES);
     }
 }

@@ -327,7 +327,6 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
     }
 
     public void testScorePredicateStaysWithRuntimeSearchAfterSubqueries() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         String t = " | eval t = to_text(concat(first_name, last_name))";
         String prefix = "from (from test metadata _score | where emp_no > 10010"
             + t

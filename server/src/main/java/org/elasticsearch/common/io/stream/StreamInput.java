@@ -594,14 +594,16 @@ public abstract class StreamInput extends InputStream {
     }
 
     private String tryReadUtf8StringFromBytes(final byte[] bytes, final int start, final int limit, int pos, int chars) throws IOException {
-        while (pos < limit && chars-- > 0) {
+        for (; pos < limit && chars > 0; chars--) {
             int c = bytes[pos] & 0xff;
             switch (c >> 4) {
                 case 0, 1, 2, 3, 4, 5, 6, 7 -> pos++;
                 case 12, 13 -> pos += 2;
                 case 14 -> {
-                    // surrogate pairs are incorrectly encoded, these can't be directly read from bytes
-                    if (maybeHighSurrogate(bytes, pos, limit)) return null;
+                    if (limit < pos + 3) return null;
+                    // Surrogates (U+D800 through U+DFFF) are encoded as individual UTF-16 code units, which the UTF-8 decoder cannot read.
+                    // In UTF-8 they're encoded as an 0xED followed by a byte with bit 0x20 set.
+                    if (c == 0xED && (bytes[pos + 1] & 0x20) != 0) return null;
                     pos += 3;
                 }
                 default -> throwOnBrokenChar(c);
@@ -616,18 +618,6 @@ public abstract class StreamInput extends InputStream {
 
         // not enough bytes to read all chars from array
         return null;
-    }
-
-    private static boolean maybeHighSurrogate(final byte[] bytes, final int pos, final int limit) {
-        if (pos + 2 >= limit) {
-            return true; // beyond limit, we can't tell
-        }
-        int c1 = bytes[pos] & 0xff;
-        int c2 = bytes[pos + 1] & 0xff;
-        int c3 = bytes[pos + 2] & 0xff;
-        int surrogateCandidate = ((c1 & 0x0F) << 12) | ((c2 & 0x3F) << 6) | (c3 & 0x3F);
-        // check if in the high surrogate range
-        return surrogateCandidate >= 0xD800 && surrogateCandidate <= 0xDBFF;
     }
 
     private static void throwOnBrokenChar(int c) throws IOException {

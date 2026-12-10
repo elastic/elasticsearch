@@ -1078,8 +1078,7 @@ public abstract class AbstractQueryTestCase<QB extends AbstractQueryBuilder<QB>>
             Integer.MAX_VALUE,
             context.getCircuitBreaker(),
             context::isQueryMemoryPreCharged,
-            MaxClauseCountQueryVisitor.segmentCountOrDefault(context.getIndexReader()),
-            context.getIndexReader()
+            MaxClauseCountQueryVisitor.segmentCountOrDefault(context.getIndexReader())
         );
     }
 

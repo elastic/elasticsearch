@@ -461,6 +461,7 @@ public class VectorSearchIT extends AbstractRollingUpgradeTestCase {
             // force merge the index
             client().performRequest(new Request("POST", "/" + QUANTIZED_INDEX_NAME + "/_forcemerge?max_num_segments=1"));
         }
+        // The query has the direction of doc 0, so int8 quantization error cannot reorder it against the next best docs.
         Request searchRequest = new Request("POST", "/" + QUANTIZED_INDEX_NAME + "/_search");
         searchRequest.setJsonEntity("""
             {
@@ -474,7 +475,7 @@ public class VectorSearchIT extends AbstractRollingUpgradeTestCase {
                   "script": {
                    "source": "cosineSimilarity(params.query, 'vector') + 1.0",
                     "params": {
-                      "query": [4, 5, 6]
+                      "query": [1, 1, 1]
                     }
                   }
                 }
@@ -485,7 +486,7 @@ public class VectorSearchIT extends AbstractRollingUpgradeTestCase {
         assertThat(extractValue(response, "hits.total.value"), equalTo(7));
         List<Map<String, Object>> hits = extractValue(response, "hits.hits");
         assertThat(hits.get(0).get("_id"), equalTo("0"));
-        assertThat((double) hits.get(0).get("_score"), closeTo(1.9869276, 0.0001));
+        assertThat((double) hits.get(0).get("_score"), closeTo(2.0, 0.0001));
 
         // search with knn
         searchRequest = new Request("POST", "/" + QUANTIZED_INDEX_NAME + "/_search");
@@ -493,7 +494,7 @@ public class VectorSearchIT extends AbstractRollingUpgradeTestCase {
             {
                 "knn": {
                 "field": "vector",
-                  "query_vector": [4, 5, 6],
+                  "query_vector": [1, 1, 1],
                   "k": 2,
                   "num_candidates": 5
                 }
@@ -503,7 +504,7 @@ public class VectorSearchIT extends AbstractRollingUpgradeTestCase {
         assertThat(extractValue(response, "hits.total.value"), equalTo(2));
         hits = extractValue(response, "hits.hits");
         assertThat(hits.get(0).get("_id"), equalTo("0"));
-        assertThat((double) hits.get(0).get("_score"), closeTo(0.9934857, 0.005));
+        assertThat((double) hits.get(0).get("_score"), closeTo(1.0, 0.005));
     }
 
     public void testFlatQuantizedVectorSearch() throws Exception {
@@ -533,6 +534,7 @@ public class VectorSearchIT extends AbstractRollingUpgradeTestCase {
             // force merge the index
             client().performRequest(new Request("POST", "/" + FLAT_QUANTIZED_INDEX_NAME + "/_forcemerge?max_num_segments=1"));
         }
+        // The query has the direction of doc 0, so int8 quantization error cannot reorder it against the next best docs.
         Request searchRequest = new Request("POST", "/" + FLAT_QUANTIZED_INDEX_NAME + "/_search");
         searchRequest.setJsonEntity("""
             {
@@ -546,7 +548,7 @@ public class VectorSearchIT extends AbstractRollingUpgradeTestCase {
                   "script": {
                    "source": "cosineSimilarity(params.query, 'vector') + 1.0",
                     "params": {
-                      "query": [4, 5, 6]
+                      "query": [1, 1, 1]
                     }
                   }
                 }
@@ -557,7 +559,7 @@ public class VectorSearchIT extends AbstractRollingUpgradeTestCase {
         assertThat(extractValue(response, "hits.total.value"), equalTo(7));
         List<Map<String, Object>> hits = extractValue(response, "hits.hits");
         assertThat(hits.get(0).get("_id"), equalTo("0"));
-        assertThat((double) hits.get(0).get("_score"), closeTo(1.9869276, 0.0001));
+        assertThat((double) hits.get(0).get("_score"), closeTo(2.0, 0.0001));
 
         // search with knn
         searchRequest = new Request("POST", "/" + FLAT_QUANTIZED_INDEX_NAME + "/_search");
@@ -565,7 +567,7 @@ public class VectorSearchIT extends AbstractRollingUpgradeTestCase {
             {
                 "knn": {
                 "field": "vector",
-                  "query_vector": [4, 5, 6],
+                  "query_vector": [1, 1, 1],
                   "k": 2,
                   "num_candidates": 5
                 }
@@ -575,7 +577,7 @@ public class VectorSearchIT extends AbstractRollingUpgradeTestCase {
         assertThat(extractValue(response, "hits.total.value"), equalTo(2));
         hits = extractValue(response, "hits.hits");
         assertThat(hits.get(0).get("_id"), equalTo("0"));
-        assertThat((double) hits.get(0).get("_score"), closeTo(0.9934857, 0.005));
+        assertThat((double) hits.get(0).get("_score"), closeTo(1.0, 0.005));
     }
 
     public void testBBQVectorSearch() throws Exception {

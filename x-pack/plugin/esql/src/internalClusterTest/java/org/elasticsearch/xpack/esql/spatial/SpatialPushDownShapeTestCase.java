@@ -41,6 +41,8 @@ import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.function.Function;
 
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
@@ -665,6 +667,110 @@ public abstract class SpatialPushDownShapeTestCase extends SpatialPushDownTestCa
 
         Rectangle toRectangle() {
             return new Rectangle(xMin, xMax, yMax, yMin);
+        }
+    }
+
+    /**
+     * Test that ST_SIMPLIFY produces the same results whether reading from doc-values or from source.
+     * When the original field is not in the output (only the simplified result is), the optimizer should
+     * be able to read the geometry from doc-values for indexes that support it.
+     */
+    public void testStSimplifyWithAndWithoutDocValues() {
+        assertGeometryTransformWithAndWithoutDocValues("ST_SIMPLIFY(location, 1.0)");
+    }
+
+    /** Like {@link #testStSimplifyWithAndWithoutDocValues} for ST_SIMPLIFYPRESERVETOPOLOGY. */
+    public void testStSimplifyPreserveTopologyWithAndWithoutDocValues() {
+        assertGeometryTransformWithAndWithoutDocValues("ST_SIMPLIFYPRESERVETOPOLOGY(location, 1.0)");
+    }
+
+    /** Like {@link #testStSimplifyWithAndWithoutDocValues} for ST_BUFFER, with and without options. */
+    public void testStBufferWithAndWithoutDocValues() {
+        assertGeometryTransformWithAndWithoutDocValues(
+            randomFrom("ST_BUFFER(location, 1.0)", "ST_BUFFER(location, -0.5)", "ST_BUFFER(location, 1.0, {\"endcap\": \"flat\"})")
+        );
+    }
+
+    /**
+     * Indexes with doc values compute the transform from the geometry reconstructed from them, and the others from the
+     * source, so every index must return exactly the same geometry for every document, including a multi-valued one.
+     * The {@code SORT} makes the transform run on the data nodes, where the doc values are read.
+     */
+    private void assertGeometryTransformWithAndWithoutDocValues(String transform) {
+        assumeTrue("Test for shapes only", fieldType().contains("shape"));
+        initIndexes();
+
+        String polygon1 = "POLYGON ((-5 -5, -5 5, 5 5, 5 -5, -5 -5))";
+        String polygon2 = "POLYGON ((-10 -10, -10 0, 0 0, 0 -10, -10 -10))";
+        String line1 = "LINESTRING (0 0, 1 1, 2 0, 3 1, 4 0)";
+        String polygon3 = "POLYGON ((10 10, 10 15, 15 15, 15 10, 10 10))";
+        String line2 = "LINESTRING (20 20, 21 21, 22 20, 23 21, 24 20)";
+
+        addToIndexes(0, "\"" + polygon1 + "\"", ALL_INDEXES);
+        addToIndexes(1, "\"" + polygon2 + "\"", ALL_INDEXES);
+        addToIndexes(2, "\"" + line1 + "\"", ALL_INDEXES);
+        addToIndexes(3, "[\"" + polygon3 + "\", \"" + line2 + "\"]", ALL_INDEXES);
+        refresh(ALL_INDEXES);
+
+        Map<String, Object> expected = null;
+        for (String indexName : ALL_INDEXES) {
+            String query = String.format(Locale.ROOT, """
+                FROM %s METADATA _id | EVAL transformed = %s | SORT _id | KEEP _id, transformed
+                """, indexName, transform);
+            Map<String, Object> results = new TreeMap<>();
+            try (EsqlQueryResponse response = client().execute(EsqlQueryAction.INSTANCE, syncEsqlQueryRequest(query)).actionGet()) {
+                var idCol = response.response().column(0).iterator();
+                var transformedCol = response.response().column(1).iterator();
+                while (idCol.hasNext()) {
+                    Object id = idCol.next();
+                    Object transformed = transformedCol.next();
+                    assertNotNull(transform + " result should not be null for id=" + id + " in " + indexName, transformed);
+                    results.put(id.toString(), transformed);
+                }
+            }
+            assertThat("Expected 4 rows from " + indexName, results.size(), equalTo(4));
+            if (expected == null) {
+                expected = results;
+            } else {
+                assertThat(transform + " results from " + indexName + " differ from " + ALL_INDEXES[0], results, equalTo(expected));
+            }
+        }
+    }
+
+    /**
+     * A spatial function on a shape field can make the field load from doc values, which other consumers of the field,
+     * such as {@code VALUES}, then receive too. They must still see each value of a multi-valued field separately, as
+     * they do from the source. Only the precision of the values differs, so only their counts are compared.
+     */
+    public void testValuesOfMultiValuedShapesWithAndWithoutDocValues() {
+        assumeTrue("Test for shapes only", fieldType().contains("shape"));
+        initIndexes();
+        addToIndexes(
+            0,
+            "[\"POLYGON ((10 10, 10 15, 15 15, 15 10, 10 10))\", \"LINESTRING (20 20, 21 21, 22 20, 23 21, 24 20)\"]",
+            ALL_INDEXES
+        );
+        addToIndexes(1, "\"LINESTRING (0 0, 1 1, 2 0)\"", ALL_INDEXES);
+        refresh(ALL_INDEXES);
+
+        Object expectedPoints = null;
+        for (String indexName : ALL_INDEXES) {
+            String query = String.format(Locale.ROOT, """
+                FROM %s
+                | STATS shapes = VALUES(location), points = SUM(ST_NPOINTS(location))
+                | EVAL count = MV_COUNT(shapes)
+                | KEEP count, points
+                """, indexName);
+            try (EsqlQueryResponse response = client().execute(EsqlQueryAction.INSTANCE, syncEsqlQueryRequest(query)).actionGet()) {
+                assertThat("shapes from " + indexName, response.response().column(0).iterator().next(), equalTo(3));
+                Object points = response.response().column(1).iterator().next();
+                assertNotNull("points from " + indexName, points);
+                if (expectedPoints == null) {
+                    expectedPoints = points;
+                } else {
+                    assertThat("points from " + indexName, points, equalTo(expectedPoints));
+                }
+            }
         }
     }
 

@@ -170,7 +170,11 @@ public class BlockHashTests extends BlockHashTestCase {
                 assertOrds(ordsAndKeys.ords(), 0, 1, 2, 0, 2, 1, 3, 2);
                 assertThat(ordsAndKeys.nonEmpty(), equalTo(intRange(0, 4)));
             } else {
-                assertThat(ordsAndKeys.description(), equalTo("LongBlockHash{channel=0, entries=4, seenNull=false}"));
+                // The keys never repeat twice in a row, so the page has no runs and is hashed row by row, which the description counts.
+                assertThat(
+                    ordsAndKeys.description(),
+                    equalTo("LongBlockHash{channel=0, entries=4, seenNull=false, runPages=0, rowByRowPages=1}")
+                );
                 assertOrds(ordsAndKeys.ords(), 1, 2, 3, 1, 3, 2, 4, 3);
                 assertThat(ordsAndKeys.nonEmpty(), equalTo(intRange(1, 5)));
             }

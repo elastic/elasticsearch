@@ -113,7 +113,7 @@ public class PrometheusLabelValuesRestAction extends BaseRestHandler {
         return channel -> client.execute(
             EsqlQueryAction.INSTANCE,
             esqlRequest,
-            PrometheusLabelValuesResponseListener.create(channel, limit)
+            PrometheusLabelValuesResponseListener.create(channel, limit, client.threadPool().getThreadContext())
         );
     }
 }

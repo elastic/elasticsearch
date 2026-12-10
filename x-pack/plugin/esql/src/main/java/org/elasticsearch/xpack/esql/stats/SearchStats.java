@@ -34,6 +34,13 @@ public interface SearchStats {
     boolean hasDocValues(FieldName field);
 
     /**
+     * Whether every shard that maps {@code field} has doc values or BKD points for it, and at least one shard maps it.
+     */
+    default boolean hasDocValuesOrBKD(FieldName field) {
+        return false;
+    }
+
+    /**
      * Whether {@code field}, a child of a nested object, has doc values on every shard here that maps it, and at least one
      * shard maps it. {@link #hasDocValues} answers {@code false} for these, since ES|QL does not extract them as columns.
      */
@@ -79,6 +86,14 @@ public interface SearchStats {
      * field other indices map.
      */
     default boolean readsKey(FieldName field) {
+        return false;
+    }
+
+    /**
+     * Whether every shard here can look up {@code field} in its terms dictionary under the resolved field name.
+     * See {@link SearchContextStats#holdsValuesAsTerms(MappedFieldType)}.
+     */
+    default boolean holdsValuesAsTerms(FieldName field) {
         return false;
     }
 
@@ -204,6 +219,14 @@ public interface SearchStats {
      */
     default MappedFieldType fieldType(FieldName name) {
         return null;
+    }
+
+    /**
+     * Returns true if the field's doc-values support full geometry reconstruction. This is used by the
+     * optimizer to decide whether shape fields can be read from doc-values instead of source.
+     */
+    default boolean supportsGeometryDocValueReconstruction(FieldName name) {
+        return false;
     }
 
     /**

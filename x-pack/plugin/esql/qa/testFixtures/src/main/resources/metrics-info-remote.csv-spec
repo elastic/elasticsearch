@@ -1,6 +1,7 @@
 metricsInfoBasicRemote
 required_capability: metrics_info_command
 required_capability: metadata_fields_remote_test
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 TS k8s | METRICS_INFO | SORT metric_name;
 
 metric_name:keyword    | data_stream:keyword        | unit:keyword | metric_type:keyword | field_type:keyword | dimension_fields:keyword
@@ -13,6 +14,7 @@ network.total_cost     | remote_cluster:k8s         | usd          | counter    
 metricsInfoWithWhereRemote
 required_capability: metrics_info_command
 required_capability: metadata_fields_remote_test
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 TS k8s | METRICS_INFO | WHERE metric_type == "counter" | SORT metric_name;
 
 metric_name:keyword         | data_stream:keyword        | unit:keyword | metric_type:keyword | field_type:keyword | dimension_fields:keyword
@@ -23,6 +25,7 @@ network.total_cost          | remote_cluster:k8s         | usd          | counte
 metricsInfoWithWhereOnMetricNameRemote
 required_capability: metrics_info_command
 required_capability: metadata_fields_remote_test
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 TS k8s | METRICS_INFO | WHERE metric_name LIKE "network.eth0*" | SORT metric_name;
 
 metric_name:keyword         | data_stream:keyword        | unit:keyword | metric_type:keyword | field_type:keyword | dimension_fields:keyword

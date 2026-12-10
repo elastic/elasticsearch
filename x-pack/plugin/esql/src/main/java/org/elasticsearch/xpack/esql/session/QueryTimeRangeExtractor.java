@@ -92,10 +92,18 @@ final class QueryTimeRangeExtractor {
 
         /** The range of a request filter, with a date beyond the epoch millisecond range clamped to the furthest millisecond. */
         static TimeRange of(TimestampBounds bounds) {
-            return new TimeRange(saturatedEpochMilli(bounds.start()), saturatedEpochMilli(bounds.end()));
+            return of(bounds.start(), bounds.end());
         }
 
-        private static long saturatedEpochMilli(Instant instant) {
+        /** The range between two dates, each of which is {@code null} when open, clamped like {@link #of(TimestampBounds)}. */
+        static TimeRange of(@Nullable Instant from, @Nullable Instant to) {
+            return new TimeRange(saturatedEpochMilli(from), saturatedEpochMilli(to));
+        }
+
+        private static Long saturatedEpochMilli(@Nullable Instant instant) {
+            if (instant == null) {
+                return null;
+            }
             try {
                 return instant.toEpochMilli();
             } catch (ArithmeticException e) {
@@ -326,7 +334,8 @@ final class QueryTimeRangeExtractor {
         if (timestampOnLeft == false && isTimestamp(timestamp) == false && truncationOfTimestamp(timestamp) == null) {
             return TimeRange.UNBOUNDED;
         }
-        Long value = millis(timestampOnLeft ? comparison.right() : comparison.left(), context);
+        Expression constant = timestampOnLeft ? comparison.right() : comparison.left();
+        Long value = millis(constant, context);
         if (value == null) {
             return TimeRange.UNBOUNDED;
         }
@@ -339,7 +348,12 @@ final class QueryTimeRangeExtractor {
             default -> TimeRange.UNBOUNDED;
         };
         TemporalAmount interval = truncationOfTimestamp(timestamp);
-        return interval == null ? range : rangeOfTruncated(range, interval, context);
+        if (interval == null) {
+            return range;
+        }
+        // A constant that is later than the millisecond it was read as does not leave that millisecond out
+        boolean strict = (comparison instanceof LessThan || comparison instanceof GreaterThan) && isWholeMillisecond(constant, context);
+        return rangeOfTruncated(range, strict, interval, context);
     }
 
     /** The interval of {@code DATE_TRUNC(interval, @timestamp)}, {@code null} for any other expression. */
@@ -354,15 +368,23 @@ final class QueryTimeRangeExtractor {
      * The range of {@code @timestamp} given the range of its truncation to the interval. A truncated date is never after the
      * date itself, so the lower end holds as it is. An upper end of the truncated date allows any date up to the end of the
      * bucket that this end falls into.
+     * <p>
+     * The exception is an upper end that is the start of a bucket, of a comparison that leaves the end itself out. A date of
+     * that bucket truncates to its start and does not match, so the range ends right before the bucket. Ending it with the
+     * bucket would still be correct for index resolution, but not for a caller that reads the most recent part of the range,
+     * which would be a part that no row matches.
+     *
+     * @param strict whether the comparison leaves the constant itself out, {@code <} or {@code >}
      */
-    private static TimeRange rangeOfTruncated(TimeRange truncated, TemporalAmount interval, Context context) {
+    private static TimeRange rangeOfTruncated(TimeRange truncated, boolean strict, TemporalAmount interval, Context context) {
         if (truncated.to() == null) {
             return truncated;
         }
         try {
             Rounding.Prepared rounding = DateTrunc.createRounding(interval, context.zone(), null, null);
-            long nextBucket = rounding.nextRoundingValue(rounding.round(truncated.to()));
-            return new TimeRange(truncated.from(), nextBucket - 1);
+            long bucket = rounding.round(truncated.to());
+            long to = strict && bucket == truncated.to() ? bucket - 1 : rounding.nextRoundingValue(bucket) - 1;
+            return new TimeRange(truncated.from(), to);
         } catch (RuntimeException e) {
             // An interval that cannot be rounded to, which is for the analyzer to report.
             return TimeRange.UNBOUNDED;
@@ -425,6 +447,34 @@ final class QueryTimeRangeExtractor {
             }
         }
         return null;
+    }
+
+    /**
+     * Whether a constant date is exactly the millisecond that {@link #millis} reads it as, rather than some nanoseconds into
+     * it. Anything that cannot be told is taken not to be.
+     */
+    private static boolean isWholeMillisecond(Expression expression, Context context) {
+        if (expression instanceof Literal literal && literal.value() != null) {
+            if (literal.dataType() == DataType.DATETIME) {
+                return true;
+            }
+            if (literal.dataType() == DataType.DATE_NANOS && literal.value() instanceof Long nanos) {
+                return Math.floorMod(nanos, 1_000_000L) == 0;
+            }
+            if (literal.dataType() == DataType.KEYWORD) {
+                try {
+                    return EsqlDataTypeConverter.convert(
+                        literal.value(),
+                        DataType.DATE_NANOS,
+                        context.configuration()
+                    ) instanceof Long nanos && Math.floorMod(nanos, 1_000_000L) == 0;
+                } catch (RuntimeException e) {
+                    // Not a date that nanoseconds can hold
+                    return false;
+                }
+            }
+        }
+        return false;
     }
 
     private static Long parse(Literal string, Context context) {

@@ -22,7 +22,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Builds the usage records of hosted (stateful) deployments: one record per outcome with usage in a drain, so one per node and
@@ -40,6 +39,10 @@ import java.util.concurrent.atomic.AtomicReference;
  * drain, which for the first drain after a start, a late tick or the final drain on shutdown is not the nominal interval. Usage
  * drained for an identity that is not complete is dropped, not kept: nothing can be attributed to it, and the settings check keeps a
  * node with an incomplete identity from reporting at all.
+ * <p>
+ * Precondition on the caller: two drains of one node never share a drain time. The Usage API answers a record that reuses an id with a
+ * success and keeps the first, so a second record with the same id and other content is lost silently. The reporter guarantees it
+ * by moving a drain time that would not be later than the previous one.
  */
 public final class HostedUsageRecordBuilder implements UsageRecordBuilder {
 
@@ -59,16 +62,12 @@ public final class HostedUsageRecordBuilder implements UsageRecordBuilder {
 
     private static final long NANOS_PER_MILLI = 1_000_000L;
 
-    /** The problem logged last, so that a node whose identity stays incomplete logs it once and not at every drain. */
-    private final AtomicReference<String> lastLoggedProblem = new AtomicReference<>();
-
     @Override
     public List<UsageRecord> build(UsageSnapshot snapshot, SourceIdentity identity, Duration period, Instant creationTime) {
         if (identity.isComplete() == false) {
-            reportIncompleteIdentity(identity);
+            reportIncompleteIdentity(identity, snapshot);
             return List.of();
         }
-        lastLoggedProblem.set(null);
 
         Instant drainTime = snapshot.drainTime().truncatedTo(ChronoUnit.MILLIS);
         // usage_timestamp is when the covered period starts: billing attributes a record to the range its usage_timestamp falls in, so
@@ -138,17 +137,29 @@ public final class HostedUsageRecordBuilder implements UsageRecordBuilder {
         }
     }
 
-    private void reportIncompleteIdentity(SourceIdentity identity) {
+    /** Every drain that is lost is logged, with the quantity: it cannot happen once the settings are checked, so it cannot be noisy. */
+    private void reportIncompleteIdentity(SourceIdentity identity, UsageSnapshot snapshot) {
         List<String> missing = new ArrayList<>();
         addIfMissing(missing, "node id", identity.nodeId());
         addIfMissing(missing, "deployment id", identity.deploymentId());
         addIfMissing(missing, "cluster id", identity.clusterId());
         addIfMissing(missing, "provider", identity.provider());
         addIfMissing(missing, "region", identity.region());
-        String problem = String.join(", ", missing);
-        if (problem.equals(lastLoggedProblem.getAndSet(problem)) == false) {
-            logger.error("usage records are not built because the identity of this node is incomplete, missing: [{}]", problem);
-        }
+        long lostMillis = snapshot.byOutcome().values().stream().mapToLong(c -> Math.max(0, c.totalNanos()) / NANOS_PER_MILLI).sum();
+        logger.error(
+            "{}",
+            UsageReportingLogs.line(
+                UsageReportingLogs.IDENTITY_INCOMPLETE,
+                "deployment",
+                identity.deploymentId(),
+                "missing",
+                String.join(", ", missing),
+                "quantity_ms",
+                lostMillis,
+                "detail",
+                "usage records are not built and the usage of this drain is lost"
+            )
+        );
     }
 
     private static void addIfMissing(List<String> missing, String name, String value) {

@@ -28,7 +28,8 @@ public class InterceptedInferenceMatchQueryBuilderTests extends AbstractIntercep
     private static final TransportVersion NEW_SEMANTIC_QUERY_INTERCEPTORS = TransportVersion.fromName("new_semantic_query_interceptors");
 
     @Override
-    protected MatchQueryBuilder createQueryBuilder(String field) {
+    protected MatchQueryBuilder createQueryBuilder(String field, boolean explicitInferenceId) {
+        // A match query has no inference ID, so the flag is ignored
         return new MatchQueryBuilder(field, "foo").boost(randomFloatBetween(0.1f, 4.0f, true)).queryName(randomAlphanumericOfLength(5));
     }
 

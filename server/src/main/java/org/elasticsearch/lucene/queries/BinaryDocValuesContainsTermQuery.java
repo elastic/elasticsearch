@@ -16,6 +16,7 @@ import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 import org.elasticsearch.index.mapper.BlockLoader;
+import org.elasticsearch.search.internal.ContextIndexSearcher.LeafCharger;
 import org.elasticsearch.simdvec.ESVectorUtil;
 
 import java.io.IOException;
@@ -37,11 +38,12 @@ public final class BinaryDocValuesContainsTermQuery extends AbstractBinaryDocVal
     }
 
     @Override
-    protected DocIdSetIterator getDocIdSetIterator(LeafReaderContext context, float matchCost) throws IOException {
+    protected DocIdSetIterator getDocIdSetIterator(LeafReaderContext context, float matchCost, LeafCharger charger) throws IOException {
         final BinaryDocValues values = context.reader().getBinaryDocValues(fieldName);
         if (values == null) {
             return null;
         }
+        BinaryDocValuesDecodeCharge.charge(charger, context, values);
         // tryContainsIterator scans the whole doc blob including the multi-valued length-prefix framing, so it is only
         // correct for single-valued fields where no length prefixes exist.
         final DocValuesSkipper countsSkipper = context.reader().getDocValuesSkipper(fieldName + COUNT_FIELD_SUFFIX);
@@ -51,7 +53,7 @@ public final class BinaryDocValuesContainsTermQuery extends AbstractBinaryDocVal
                 return containsIter;
             }
         }
-        return super.getDocIdSetIterator(context, matchCost);
+        return scanIterator(context, values, matchCost);
     }
 
     @Override

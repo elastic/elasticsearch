@@ -345,11 +345,16 @@ public final class SourceStatisticsSerializer {
     }
 
     /**
-     * Puts independently verified extrema back after {@link #alignHarvestWithFold}. Dataset-level poison
-     * must not discard per-split bounds used for prune. Counts stay as the fold left them.
+     * Puts a column's independently verified statistics back after {@link #alignHarvestWithFold}. Dataset-level
+     * poison must not discard per-split bounds used for prune, nor the counts that let a covering filter MATCH.
+     * {@code columns} are the ones this file rescaled exactly ({@link #rescaleDeclaredEpochColumns}: every value
+     * in range, so no cell fails coercion), which makes both its extrema and its {@code value_count} /
+     * {@code null_count} the scan's. Whether a whole row survives (another column failing under {@code skip_row})
+     * is outside this column: the split's {@code row_count} carries that same assumption, and these counts never
+     * exceed it. Other columns stay as the fold left them.
      */
     @Nullable
-    public static Map<String, Object> restoreVerifiedExtrema(
+    public static Map<String, Object> restoreVerifiedColumnStats(
         @Nullable Map<String, Object> afterFold,
         @Nullable Map<String, Object> beforeFold,
         Set<String> columns
@@ -364,11 +369,15 @@ public final class SourceStatisticsSerializer {
             if (min == null && max == null) {
                 continue;
             }
+            Object valueCount = beforeFold.get(columnValueCountKey(column));
+            Object nullCount = beforeFold.get(columnNullCountKey(column));
             boolean foldPoisoned = Boolean.TRUE.equals(afterFold.get(columnMinUnservableKey(column)))
                 || Boolean.TRUE.equals(afterFold.get(columnMaxUnservableKey(column)));
             if (foldPoisoned == false
                 && Objects.equals(afterFold.get(columnMinKey(column)), min)
-                && Objects.equals(afterFold.get(columnMaxKey(column)), max)) {
+                && Objects.equals(afterFold.get(columnMaxKey(column)), max)
+                && Objects.equals(afterFold.get(columnValueCountKey(column)), valueCount)
+                && Objects.equals(afterFold.get(columnNullCountKey(column)), nullCount)) {
                 continue;
             }
             if (out == null) {
@@ -381,6 +390,12 @@ public final class SourceStatisticsSerializer {
             if (max != null) {
                 out.put(columnMaxKey(column), max);
                 out.remove(columnMaxUnservableKey(column));
+            }
+            if (valueCount != null) {
+                out.put(columnValueCountKey(column), valueCount);
+            }
+            if (nullCount != null) {
+                out.put(columnNullCountKey(column), nullCount);
             }
         }
         return out == null ? afterFold : out;

@@ -29,6 +29,7 @@ import org.elasticsearch.test.rest.ESRestTestCase;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.action.EsqlIntoDestinationAction;
+import org.elasticsearch.xpack.esql.action.EsqlIntoReplaceDestinationAction;
 import org.junit.Before;
 import org.junit.ClassRule;
 
@@ -58,6 +59,7 @@ public class EsqlSecurityIntoIT extends ESRestTestCase {
     private static final String EXISTING = "into-existing";
     private static final String READ_ONLY_USER = "into_read_only_user";
     private static final String CREATE_DOC_USER = "into_create_doc_user";
+    private static final String DATA_STREAM_ROWS = "ROW `@timestamp` = TO_DATETIME(\"2026-01-01T00:00:00Z\"), x = 1";
     private static final String CREATE_DOC_ELSEWHERE_USER = "into_create_doc_elsewhere_user";
 
     @ClassRule
@@ -164,25 +166,41 @@ public class EsqlSecurityIntoIT extends ESRestTestCase {
     public void testDestinationDeniedWithoutWriteAccess() throws IOException {
         createDestinationWithPipeline();
 
-        assertDenied(READ_ONLY_USER, "into_read_only");
-        assertDenied(CREATE_DOC_ELSEWHERE_USER, "into_create_doc_elsewhere");
+        assertDenied(READ_ONLY_USER, "into_read_only", "", EsqlIntoDestinationAction.NAME);
+        assertDenied(CREATE_DOC_ELSEWHERE_USER, "into_create_doc_elsewhere", "", EsqlIntoDestinationAction.NAME);
     }
 
-    private static void assertDenied(String user, String role) throws IOException {
-        ResponseException existing = expectThrows(ResponseException.class, () -> intoDestination(user, EXISTING));
-        ResponseException missing = expectThrows(ResponseException.class, () -> intoDestination(user, "into-missing"));
+    /**
+     * Replacing documents sends index requests, which {@code create_doc} does not allow, so a caller who may only create documents is
+     * denied up front, as for any other write, and not by a 403 on every row. A caller who may index them is not.
+     */
+    public void testReplaceNeedsMoreThanCreateDoc() throws IOException {
+        createDestinationWithPipeline();
+
+        assertDenied(CREATE_DOC_USER, "into_create_doc_only", " WITH {\"collisions\": \"replace\"}", EsqlIntoReplaceDestinationAction.NAME);
+
+        Response response = runInto("into_writer", " WITH {\"collisions\": \"replace\", \"refresh\": false}");
+        assertSummary(response);
+    }
+
+    private static void assertDenied(String user, String role, String options, String action) throws IOException {
+        ResponseException existing = expectThrows(ResponseException.class, () -> intoDestination(user, "ROW x = 1", EXISTING, options));
+        ResponseException missing = expectThrows(
+            ResponseException.class,
+            () -> intoDestination(user, "ROW x = 1", "into-missing", options)
+        );
         String existingBody = EntityUtils.toString(existing.getResponse().getEntity());
         String missingBody = EntityUtils.toString(missing.getResponse().getEntity());
         assertThat(existingBody, existing.getResponse().getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_FORBIDDEN));
         assertThat(missingBody, missing.getResponse().getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_FORBIDDEN));
-        assertDeniedByTheFilter(existingBody, user, role, EXISTING);
-        assertDeniedByTheFilter(missingBody, user, role, "into-missing");
+        assertDeniedByTheFilter(existingBody, user, role, EXISTING, action);
+        assertDeniedByTheFilter(missingBody, user, role, "into-missing", action);
     }
 
     /** The denial is the one of the security filter, which audits it, and which names the roles and the privileges that grant it. */
-    private static void assertDeniedByTheFilter(String body, String user, String role, String destination) {
-        String action = "action [" + EsqlIntoDestinationAction.NAME + "] is unauthorized for user [test-admin] run as [";
-        assertThat(body, containsString(action + user + "] with effective roles [" + role + "]"));
+    private static void assertDeniedByTheFilter(String body, String user, String role, String destination, String action) {
+        String denial = "action [" + action + "] is unauthorized for user [test-admin] run as [";
+        assertThat(body, containsString(denial + user + "] with effective roles [" + role + "]"));
         assertThat(body, containsString("on indices [" + destination + "], this action is granted by the index privileges ["));
     }
 
@@ -248,6 +266,30 @@ public class EsqlSecurityIntoIT extends ESRestTestCase {
 
     /** A data stream is a destination too, and has to get through the filter, which leaves data streams out of a request that says so. */
     public void testWriterCanWriteToADataStream() throws IOException {
+        createDataStream();
+
+        Response response = intoDestination(CREATE_DOC_USER, DATA_STREAM_ROWS, "into-ds");
+        assertThat(response.getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_OK));
+        assertThat(countOf("into-ds"), equalTo(1));
+    }
+
+    /** A data stream is a destination like an index: a caller who may not write to it gets the denial of the filter, and writes nothing. */
+    public void testDataStreamDeniedWithoutWriteAccess() throws IOException {
+        createDataStream();
+
+        assertDeniedForDataStream(READ_ONLY_USER, "into_read_only");
+        assertDeniedForDataStream(CREATE_DOC_ELSEWHERE_USER, "into_create_doc_elsewhere");
+        assertThat(countOf("into-ds"), equalTo(0));
+    }
+
+    private static void assertDeniedForDataStream(String user, String role) throws IOException {
+        ResponseException e = expectThrows(ResponseException.class, () -> intoDestination(user, DATA_STREAM_ROWS, "into-ds"));
+        String body = EntityUtils.toString(e.getResponse().getEntity());
+        assertThat(body, e.getResponse().getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_FORBIDDEN));
+        assertDeniedByTheFilter(body, user, role, "into-ds", EsqlIntoDestinationAction.NAME);
+    }
+
+    private static void createDataStream() throws IOException {
         Request template = new Request("PUT", "_index_template/into-ds-template");
         template.setJsonEntity("""
             {
@@ -259,10 +301,6 @@ public class EsqlSecurityIntoIT extends ESRestTestCase {
             }""");
         assertOK(adminClient().performRequest(template));
         assertOK(adminClient().performRequest(new Request("PUT", "_data_stream/into-ds")));
-
-        Response response = intoDestination(CREATE_DOC_USER, "ROW `@timestamp` = TO_DATETIME(\"2026-01-01T00:00:00Z\"), x = 1", "into-ds");
-        assertThat(response.getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_OK));
-        assertThat(countOf("into-ds"), equalTo(1));
     }
 
     public void testWriterCanWriteToAnAliasWithAWriteIndex() throws IOException {
@@ -311,8 +349,12 @@ public class EsqlSecurityIntoIT extends ESRestTestCase {
     }
 
     private static Response intoDestination(String user, String rows, String destination) throws IOException {
+        return intoDestination(user, rows, destination, "");
+    }
+
+    private static Response intoDestination(String user, String rows, String destination, String options) throws IOException {
         Request request = new Request("POST", "_query");
-        String query = rows + " | INTO " + destination;
+        String query = rows + " | INTO " + destination + options;
         request.setJsonEntity(Strings.toString(JsonXContent.contentBuilder().startObject().field("query", query).endObject()));
         request.setOptions(
             RequestOptions.DEFAULT.toBuilder().addHeader("es-security-runas-user", user).setWarningsHandler(WarningsHandler.PERMISSIVE)
@@ -322,8 +364,8 @@ public class EsqlSecurityIntoIT extends ESRestTestCase {
 
     private static void assertSummary(Response response) throws IOException {
         assertThat(response.getStatusLine().getStatusCode(), equalTo(200));
-        // total, created, failures, failure_details
-        assertThat(entityAsMap(response).get("values"), equalTo(List.of(Arrays.asList(2, 2, 0, null))));
+        // total, created, updated, version_conflicts, failures, failure_details
+        assertThat(entityAsMap(response).get("values"), equalTo(List.of(Arrays.asList(2, 2, 0, 0, 0, null))));
     }
 
     private static String warning(Response response) {

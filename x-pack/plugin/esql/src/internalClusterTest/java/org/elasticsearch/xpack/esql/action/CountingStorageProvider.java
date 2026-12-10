@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.datasource.http.local.LocalStorageProvider;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.StorageIterator;
@@ -27,6 +28,10 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -55,6 +60,8 @@ public final class CountingStorageProvider implements StorageProvider {
 
     /** Listing passes issued: one increment per {@code listObjects} call, whatever it returns. */
     private static final AtomicLong LIST_OBJECT_CALLS = new AtomicLong();
+    /** One increment per {@code listObjectsPage} call. */
+    private static final AtomicLong LIST_PAGE_CALLS = new AtomicLong();
     /** Keys handed out across every pass — the drain's {@code listed} counter, observed from the store side. */
     private static final AtomicLong KEYS_VISITED = new AtomicLong();
     /**
@@ -67,14 +74,56 @@ public final class CountingStorageProvider implements StorageProvider {
     private static final AtomicLong LIST_CHILDREN_CALLS = new AtomicLong();
     /** Distinct objects opened at least once. The "files scanned" figure a limit pushdown is judged on. */
     private static final Set<String> PATHS_READ = ConcurrentHashMap.newKeySet();
+    /**
+     * Page size for {@link #listObjectsPage}. Default matches S3 ListObjectsV2. Paged-discovery ITs set 2
+     * so a small glob spans several pages.
+     */
+    private static final AtomicInteger LIST_PAGE_SIZE = new AtomicInteger(1000);
+    /** When true, a non-null listObjectsPage token fails with {@code invalid listing token}. */
+    private static final AtomicBoolean FAIL_ON_RESUME = new AtomicBoolean();
+    /** Counted down when a resume LIST page is requested; tests park cancel/STOP here. */
+    private static volatile CountDownLatch RESUME_ARRIVED;
+    /** Counted down by the test to let the parked resume LIST continue. */
+    private static volatile CountDownLatch RESUME_RELEASE;
 
     private final LocalStorageProvider delegate = new LocalStorageProvider();
 
     public static void reset() {
         LIST_OBJECT_CALLS.set(0);
+        LIST_PAGE_CALLS.set(0);
         LIST_CHILDREN_CALLS.set(0);
         KEYS_VISITED.set(0);
         PATHS_READ.clear();
+        LIST_PAGE_SIZE.set(1000);
+        FAIL_ON_RESUME.set(false);
+        RESUME_ARRIVED = null;
+        RESUME_RELEASE = null;
+    }
+
+    public static long listingPages() {
+        return LIST_PAGE_CALLS.get();
+    }
+
+    public static void listPageSize(int pageSize) {
+        LIST_PAGE_SIZE.set(pageSize);
+    }
+
+    public static void failOnResume() {
+        FAIL_ON_RESUME.set(true);
+    }
+
+    /** Parks {@link #listObjectsPage} on a non-null token until {@link #resumeRelease()} is counted down. */
+    public static void holdOnResume() {
+        RESUME_ARRIVED = new CountDownLatch(1);
+        RESUME_RELEASE = new CountDownLatch(1);
+    }
+
+    public static CountDownLatch resumeArrived() {
+        return RESUME_ARRIVED;
+    }
+
+    public static CountDownLatch resumeRelease() {
+        return RESUME_RELEASE;
     }
 
     public static long listingPasses() {
@@ -162,6 +211,56 @@ public final class CountingStorageProvider implements StorageProvider {
             @Override
             public void close() {}
         };
+    }
+
+    @Override
+    public ListingPage listObjectsPage(StoragePath prefix, String namePrefix, boolean recursive, @Nullable String token)
+        throws IOException {
+        LIST_OBJECT_CALLS.incrementAndGet();
+        LIST_PAGE_CALLS.incrementAndGet();
+        if (FAIL_ON_RESUME.get() && token != null) {
+            throw new IOException("invalid listing token");
+        }
+        CountDownLatch arrived = RESUME_ARRIVED;
+        CountDownLatch release = RESUME_RELEASE;
+        if (token != null && arrived != null && release != null) {
+            arrived.countDown();
+            try {
+                if (release.await(60, TimeUnit.SECONDS) == false) {
+                    throw new IOException("resume hold timed out");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("interrupted waiting for resume hold", e);
+            }
+        }
+        List<StorageEntry> entries = new ArrayList<>();
+        try (StorageIterator inner = delegate.listObjects(toFileScheme(prefix), namePrefix, recursive)) {
+            while (inner.hasNext()) {
+                StorageEntry entry = inner.next();
+                entries.add(new StorageEntry(toCountScheme(entry.path()), entry.length(), entry.lastModified(), entry.version()));
+            }
+        }
+        entries.sort(Comparator.comparing(e -> e.path().toString()));
+        int start = 0;
+        if (token != null) {
+            try {
+                start = Integer.parseInt(token);
+            } catch (NumberFormatException e) {
+                throw new IOException("invalid listing token");
+            }
+            if (start < 0 || start > entries.size()) {
+                throw new IOException("invalid listing token");
+            }
+        }
+        int pageSize = LIST_PAGE_SIZE.get();
+        int end = Math.min(entries.size(), start + pageSize);
+        List<StorageEntry> page = entries.subList(start, end);
+        for (int i = 0; i < page.size(); i++) {
+            KEYS_VISITED.incrementAndGet();
+        }
+        String next = end < entries.size() ? Integer.toString(end) : null;
+        return new ListingPage(page, next);
     }
 
     @Override

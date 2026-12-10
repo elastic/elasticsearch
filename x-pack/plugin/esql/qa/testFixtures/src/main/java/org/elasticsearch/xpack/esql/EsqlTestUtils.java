@@ -24,6 +24,7 @@ import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.common.logging.LoggerMessageFormat;
 import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.settings.Settings;
@@ -137,6 +138,7 @@ import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.parser.EsqlConfig;
 import org.elasticsearch.xpack.esql.parser.EsqlParser;
+import org.elasticsearch.xpack.esql.parser.ExpressionBuilder;
 import org.elasticsearch.xpack.esql.parser.QueryParam;
 import org.elasticsearch.xpack.esql.parser.QueryParams;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
@@ -425,6 +427,11 @@ public final class EsqlTestUtils {
         }
 
         @Override
+        public boolean holdsValuesAsTerms(FieldName field) {
+            return isIndexed(field);
+        }
+
+        @Override
         public boolean hasExactSubfield(FieldName field) {
             return exists(field);
         }
@@ -474,6 +481,11 @@ public final class EsqlTestUtils {
         }
 
         @Override
+        public boolean supportsGeometryDocValueReconstruction(FieldName name) {
+            return true;
+        }
+
+        @Override
         public Map<ShardId, IndexMetadata> targetShards() {
             return Map.of();
         }
@@ -497,7 +509,8 @@ public final class EsqlTestUtils {
             INDEXED,
             DOC_VALUES,
             EXACT_SUBFIELD,
-            VALUE_QUERIES
+            VALUE_QUERIES,
+            GEOMETRY_DOC_VALUE_RECONSTRUCTION
         }
 
         private final Map<Config, Set<String>> includes = new HashMap<>();
@@ -561,6 +574,11 @@ public final class EsqlTestUtils {
         @Override
         public String constantValue(FieldName name) {
             return constantValues.get(name.string());
+        }
+
+        @Override
+        public boolean supportsGeometryDocValueReconstruction(FieldName field) {
+            return isConfigationSet(Config.GEOMETRY_DOC_VALUE_RECONSTRUCTION, field.string());
         }
 
         @Override
@@ -1686,6 +1704,14 @@ public final class EsqlTestUtils {
 
     public static QueryParam paramAsConstant(String name, Object value) {
         return new QueryParam(name, value, DataType.fromJava(value), VALUE);
+    }
+
+    /**
+     * The warning the parser emits when a query names a new column {@code name} with a leading {@code _}, at the given
+     * one-based line and column.
+     */
+    public static String reservedColumnNameWarning(int line, int column, String name) {
+        return LoggerMessageFormat.format(null, ExpressionBuilder.RESERVED_COLUMN_NAME_WARNING, line, column, name);
     }
 
     public static QueryParam paramAsIdentifier(String name, Object value) {

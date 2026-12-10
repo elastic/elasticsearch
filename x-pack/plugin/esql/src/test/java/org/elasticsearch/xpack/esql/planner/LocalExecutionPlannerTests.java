@@ -575,6 +575,53 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             PlanWrap.WHERE_LIMIT
         );
         assertThat(maxDriverInstances(planned.plan()), equalTo(1));
+        assertThat(planned.context().sliceQueue().lowWater(), equalTo(0));
+    }
+
+    /**
+     * The request pragma is not a reducer stamp. Unpushed WHERE | LIMIT plus
+     * {@code external_paged_reducers} still keeps LIMIT driver count and low-water 0.
+     */
+    public void testPagedReducersPragmaDoesNotTurnUnpushedWhereLimitIntoAReducer() throws IOException {
+        int taskConcurrency = 8;
+        QueryPragmas pragmas = new QueryPragmas(
+            Settings.builder()
+                .put(QueryPragmas.TASK_CONCURRENCY.getKey(), taskConcurrency)
+                .put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), true)
+                .build()
+        );
+        PlannedExternalSource planned = planExternalSourceWithSplits(
+            Settings.EMPTY,
+            pragmas,
+            1,
+            FormatReader.NO_LIMIT,
+            null,
+            null,
+            listingContinuation(),
+            PlanWrap.WHERE_LIMIT
+        );
+        assertThat(maxDriverInstances(planned.plan()), equalTo(1));
+        assertThat(planned.context().sliceQueue().lowWater(), equalTo(0));
+    }
+
+    /**
+     * Scan-only fragment (no AggregateExec) still starts task_concurrency when the continuation
+     * carries the coordinator reducing stamp.
+     */
+    public void testReducingContinuationStartsTaskConcurrencyOnScanOnlyFragment() throws IOException {
+        int taskConcurrency = 8;
+        QueryPragmas pragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.TASK_CONCURRENCY.getKey(), taskConcurrency).build());
+        PlannedExternalSource planned = planExternalSourceWithSplits(
+            Settings.EMPTY,
+            pragmas,
+            1,
+            FormatReader.NO_LIMIT,
+            null,
+            null,
+            listingContinuation().withReducing(true)
+        );
+        assertThat(maxDriverInstances(planned.plan()), equalTo(taskConcurrency));
+        assertThat(planned.context().sliceQueue().lowWater(), equalTo(taskConcurrency));
     }
 
     /**

@@ -46,7 +46,8 @@ import static org.hamcrest.Matchers.hasSize;
 /**
  * Runs an operator that reads nested children over a real index, so the circuit breaker and random allocation failures
  * reach the child reads through {@link NestedChildren}, including the text field that loads from the parent's source.
- * Parent {@code i} has {@code i % 4} children, child {@code j} with price {@code 10 * i + j} and note {@code "n<j>"}.
+ * Parent {@code i} has {@code i % 4} children, child {@code j} with price {@code 10 * i + j}, note {@code "n<j>"} and, unless
+ * {@code (i + j) % 3 == 0}, score {@code 10 * i + j}.
  * Parents are in one segment of one shard, unless a subclass overrides {@link #parentsPerSegment} or {@link #shardCount}.
  */
 public abstract class NestedIndexOperatorTestCase extends OperatorTestCase {
@@ -60,6 +61,7 @@ public abstract class NestedIndexOperatorTestCase extends OperatorTestCase {
                 "type": "nested",
                 "properties": {
                   "price": { "type": "long" },
+                  "score": { "type": "long" },
                   "note": { "type": "text" }
                 }
               }
@@ -132,10 +134,12 @@ public abstract class NestedIndexOperatorTestCase extends OperatorTestCase {
                     b.startArray("items");
                     int children = parent % shardCount() == shardId ? parent % 4 : (parent + 1) % 4;
                     for (int j = 0; j < children; j++) {
-                        b.startObject()
-                            .field("price", 10L * parent + j + (long) shardId * SHARD_PRICE_OFFSET)
-                            .field("note", "n" + j)
-                            .endObject();
+                        b.startObject();
+                        b.field("price", 10L * parent + j + (long) shardId * SHARD_PRICE_OFFSET).field("note", "n" + j);
+                        if (score(parent, j) != null) {
+                            b.field("score", score(parent, j));
+                        }
+                        b.endObject();
                     }
                     b.endArray();
                 }));
@@ -196,6 +200,11 @@ public abstract class NestedIndexOperatorTestCase extends OperatorTestCase {
             }
             return new Page(builder.build());
         }
+    }
+
+    /** The score of child {@code j} of parent {@code i}, or {@code null} where the child has none. */
+    protected static Long score(int parent, int child) {
+        return (parent + child) % 3 == 0 ? null : 10L * parent + child;
     }
 
     /** One page of the parents at {@code indexes}, in that order, which may repeat a parent. */

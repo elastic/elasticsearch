@@ -520,10 +520,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testDirectCancellationOfSnapshotRecoveryBeforeRestore
   issue: https://github.com/elastic/elasticsearch/issues/168402
-- class: org.elasticsearch.xpack.security.BasicLicenseIT
-  tasks:
-  - :x-pack:qa:multi-cluster-search-security:yamlRestTest
-  issue: https://github.com/elastic/elasticsearch/issues/168418
 - class: org.elasticsearch.discovery.ec2.DiscoveryEc2SpecialNetworkAddressesIT
   tasks:
   - :plugins:discovery-ec2:internalClusterTest
@@ -618,11 +614,6 @@ tests:
   - :modules:data-streams:internalClusterTest
   method: testSyntheticId
   issue: https://github.com/elastic/elasticsearch/issues/169184
-- class: org.elasticsearch.xpack.remotecluster.RemoteClusterSecurityEsqlIT
-  tasks:
-  - :x-pack:plugin:security:qa:multi-cluster:javaRestTest
-  method: testCrossClusterAsyncQuery
-  issue: https://github.com/elastic/elasticsearch/issues/169188
 - class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
   tasks:
   - :qa:mixed-cluster:v9.6.1#yamlRestTest

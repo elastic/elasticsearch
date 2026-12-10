@@ -729,21 +729,18 @@ public class LocalStateCompositeXPackPlugin extends XPackPlugin
     }
 
     @Override
-    public void prepareForFeatureStateRestore(Client client, ActionListener<Void> listener) {
-        prepareForFeatureStateRestore(filterPlugins(SystemIndexPlugin.class).iterator(), client, listener);
+    public void authorizeFeatureStateRestore(ActionListener<Void> listener) {
+        authorizeFeatureStateRestore(filterPlugins(SystemIndexPlugin.class).iterator(), listener);
     }
 
     // Sequential, so that response headers added by a plugin are kept in the context the next step runs in
-    private static void prepareForFeatureStateRestore(Iterator<SystemIndexPlugin> plugins, Client client, ActionListener<Void> listener) {
+    private static void authorizeFeatureStateRestore(Iterator<SystemIndexPlugin> plugins, ActionListener<Void> listener) {
         if (plugins.hasNext() == false) {
             listener.onResponse(null);
             return;
         }
         final SystemIndexPlugin plugin = plugins.next();
-        plugin.prepareForFeatureStateRestore(
-            client,
-            listener.delegateFailureAndWrap((l, ignored) -> prepareForFeatureStateRestore(plugins, client, l))
-        );
+        plugin.authorizeFeatureStateRestore(listener.delegateFailureAndWrap((l, ignored) -> authorizeFeatureStateRestore(plugins, l)));
     }
 
     @Override

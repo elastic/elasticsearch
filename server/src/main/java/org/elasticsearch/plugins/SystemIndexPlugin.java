@@ -173,13 +173,12 @@ public interface SystemIndexPlugin extends ActionPlugin {
 
     /**
      * Called before a snapshot restore that requests this feature's state, and before any of the feature's indices are touched.
-     * Failing the listener rejects the whole restore.
+     * Failing the listener rejects the whole restore. This runs in the thread context of the user that requested the restore, so a
+     * feature can require additional privileges for restoring its state, for example by executing an action without setting an origin.
      *
-     * @param client A client in the context of the user that requested the restore. It does not set an origin, so actions executed with
-     *               it are authorized as that user. This lets a feature require additional privileges for restoring its state.
-     * @param listener A listener to complete once the feature is ready for its state to be restored.
+     * @param listener A listener to complete once the restore of this feature's state is allowed to proceed.
      */
-    default void prepareForFeatureStateRestore(Client client, ActionListener<Void> listener) {
+    default void authorizeFeatureStateRestore(ActionListener<Void> listener) {
         listener.onResponse(null);
     }
 }

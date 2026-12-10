@@ -267,7 +267,6 @@ import org.elasticsearch.xpack.security.action.apikey.TransportUpdateApiKeyActio
 import org.elasticsearch.xpack.security.action.apikey.TransportUpdateCrossClusterApiKeyAction;
 import org.elasticsearch.xpack.security.action.enrollment.TransportKibanaEnrollmentAction;
 import org.elasticsearch.xpack.security.action.enrollment.TransportNodeEnrollmentAction;
-import org.elasticsearch.xpack.security.action.featurestate.TransportRestoreSecurityFeatureStateAction;
 import org.elasticsearch.xpack.security.action.filter.SecurityActionFilter;
 import org.elasticsearch.xpack.security.action.oidc.TransportOpenIdConnectAuthenticateAction;
 import org.elasticsearch.xpack.security.action.oidc.TransportOpenIdConnectLogoutAction;
@@ -357,6 +356,7 @@ import org.elasticsearch.xpack.security.authz.AuthorizationService;
 import org.elasticsearch.xpack.security.authz.DlsFlsRequestCacheDifferentiator;
 import org.elasticsearch.xpack.security.authz.FileRoleValidator;
 import org.elasticsearch.xpack.security.authz.ReservedRoleNameChecker;
+import org.elasticsearch.xpack.security.authz.RestoreSecurityFeatureStateAuthorizer;
 import org.elasticsearch.xpack.security.authz.SecuritySearchOperationListener;
 import org.elasticsearch.xpack.security.authz.accesscontrol.OptOutQueryCache;
 import org.elasticsearch.xpack.security.authz.interceptor.BulkShardRequestInterceptor;
@@ -665,6 +665,7 @@ public class Security extends Plugin
     private final SetOnce<ReservedRoleMappingAction> reservedRoleMappingAction = new SetOnce<>();
     private final SetOnce<Realms> realms = new SetOnce<>();
     private final SetOnce<Client> client = new SetOnce<>();
+    private final SetOnce<RestoreSecurityFeatureStateAuthorizer> restoreSecurityFeatureStateAuthorizer = new SetOnce<>();
     private final SetOnce<List<ReloadableSecurityComponent>> reloadableComponents = new SetOnce<>();
     private final SetOnce<AuthorizationDenialMessages> authorizationDenialMessages = new SetOnce<>();
     private final SetOnce<ReservedRoleNameChecker.Factory> reservedRoleNameCheckerFactory = new SetOnce<>();
@@ -1286,6 +1287,7 @@ public class Security extends Plugin
         components.add(reservedRolesStore); // used by roles actions
         components.add(allRolesStore); // for SecurityInfoTransportAction and clear roles cache
         components.add(authzService);
+        restoreSecurityFeatureStateAuthorizer.set(new RestoreSecurityFeatureStateAuthorizer(settings, client, securityContext.get()));
         components.add(new PluginComponentBinding<>(AuthorizedProjectsResolver.class, authorizedProjectsResolver));
 
         final SecondaryAuthenticator secondaryAuthenticator = new SecondaryAuthenticator(
@@ -1795,7 +1797,7 @@ public class Security extends Plugin
         settingsList.add(NativePrivilegeStore.CACHE_MAX_APPLICATIONS_SETTING);
         settingsList.add(NativePrivilegeStore.CACHE_TTL_SETTING);
         settingsList.add(OPERATOR_PRIVILEGES_ENABLED);
-        settingsList.add(TransportRestoreSecurityFeatureStateAction.REQUIRE_MANAGE_SECURITY_SETTING);
+        settingsList.add(RestoreSecurityFeatureStateAuthorizer.REQUIRE_MANAGE_SECURITY_SETTING);
         settingsList.add(CachingServiceAccountTokenStore.CACHE_TTL_SETTING);
         settingsList.add(CachingServiceAccountTokenStore.CACHE_HASH_ALGO_SETTING);
         settingsList.add(CachingServiceAccountTokenStore.CACHE_MAX_TOKENS_SETTING);
@@ -1972,7 +1974,6 @@ public class Security extends Plugin
             new ActionHandler(GetSecuritySettingsAction.INSTANCE, TransportGetSecuritySettingsAction.class),
             new ActionHandler(UpdateSecuritySettingsAction.INSTANCE, TransportUpdateSecuritySettingsAction.class),
             new ActionHandler(ActionTypes.RELOAD_REMOTE_CLUSTER_CREDENTIALS_ACTION, TransportReloadRemoteClusterCredentialsAction.class),
-            new ActionHandler(TransportRestoreSecurityFeatureStateAction.TYPE, TransportRestoreSecurityFeatureStateAction.class),
             new ActionHandler(UpdateIndexMigrationVersionAction.INSTANCE, UpdateIndexMigrationVersionAction.TransportAction.class),
             new ActionHandler(GetSecurityStatsAction.INSTANCE, TransportSecurityStatsAction.class),
             usageAction,
@@ -2803,16 +2804,12 @@ public class Security extends Plugin
     }
 
     @Override
-    public void prepareForFeatureStateRestore(Client client, ActionListener<Void> listener) {
+    public void authorizeFeatureStateRestore(ActionListener<Void> listener) {
         if (enabled == false) {
             listener.onResponse(null);
             return;
         }
-        TransportRestoreSecurityFeatureStateAction.authorizeRestore(
-            client,
-            TransportRestoreSecurityFeatureStateAction.REQUIRE_MANAGE_SECURITY_SETTING.get(settings),
-            listener
-        );
+        restoreSecurityFeatureStateAuthorizer.get().authorize(listener);
     }
 
     @Override

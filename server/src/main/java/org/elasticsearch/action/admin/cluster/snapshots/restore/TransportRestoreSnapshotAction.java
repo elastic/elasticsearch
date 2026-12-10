@@ -10,10 +10,10 @@
 package org.elasticsearch.action.admin.cluster.snapshots.restore;
 
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.master.TransportMasterNodeAction;
-import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.block.ClusterBlockException;
 import org.elasticsearch.cluster.block.ClusterBlockLevel;
@@ -31,6 +31,7 @@ import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.Executor;
 
 import static org.elasticsearch.snapshots.SnapshotsService.NO_FEATURE_STATES_VALUE;
 
@@ -42,7 +43,7 @@ public class TransportRestoreSnapshotAction extends TransportMasterNodeAction<Re
     private final RestoreService restoreService;
     private final ProjectResolver projectResolver;
     private final SystemIndices systemIndices;
-    private final NodeClient client;
+    private final Executor snapshotMetaExecutor;
 
     @Inject
     public TransportRestoreSnapshotAction(
@@ -52,8 +53,7 @@ public class TransportRestoreSnapshotAction extends TransportMasterNodeAction<Re
         RestoreService restoreService,
         ActionFilters actionFilters,
         ProjectResolver projectResolver,
-        SystemIndices systemIndices,
-        NodeClient client
+        SystemIndices systemIndices
     ) {
         super(
             TYPE.name(),
@@ -68,7 +68,7 @@ public class TransportRestoreSnapshotAction extends TransportMasterNodeAction<Re
         this.restoreService = restoreService;
         this.projectResolver = projectResolver;
         this.systemIndices = systemIndices;
-        this.client = client;
+        this.snapshotMetaExecutor = threadPool.executor(ThreadPool.Names.SNAPSHOT_META);
     }
 
     @Override
@@ -91,26 +91,32 @@ public class TransportRestoreSnapshotAction extends TransportMasterNodeAction<Re
         final ClusterState state,
         final ActionListener<RestoreSnapshotResponse> listener
     ) {
-        prepareFeatureStates(requestedFeatureStates(request, systemIndices).iterator(), request, listener);
+        final Collection<SystemIndices.Feature> features = requestedFeatureStates(request, systemIndices);
+        if (features.isEmpty()) {
+            restore(request, listener);
+        } else {
+            authorizeFeatureStates(features.iterator(), request, listener);
+        }
     }
 
     /**
      * Runs the hooks one at a time and then the restore, each from the previous hook's callback. This keeps response headers that a
-     * hook adds, such as deprecation warnings, in the context the restore response is sent from.
+     * hook adds, such as deprecation warnings, in the context the restore response is sent from. Hooks may complete on any thread, so
+     * the restore is forked back to the {@code snapshot_meta} pool that {@link RestoreService} requires.
      */
-    private void prepareFeatureStates(
+    private void authorizeFeatureStates(
         Iterator<SystemIndices.Feature> features,
         RestoreSnapshotRequest request,
         ActionListener<RestoreSnapshotResponse> listener
     ) {
         if (features.hasNext() == false) {
-            restore(request, listener);
+            snapshotMetaExecutor.execute(ActionRunnable.wrap(listener, l -> restore(request, l)));
             return;
         }
         final SystemIndices.Feature feature = features.next();
         ActionListener.run(
-            listener.<Void>delegateFailureAndWrap((l, ignored) -> prepareFeatureStates(features, request, l)),
-            l -> feature.getPreRestoreFunction().prepareForFeatureStateRestore(client, l)
+            listener.<Void>delegateFailureAndWrap((l, ignored) -> authorizeFeatureStates(features, request, l)),
+            l -> feature.getRestoreAuthorizationHandler().authorizeFeatureStateRestore(l)
         );
     }
 

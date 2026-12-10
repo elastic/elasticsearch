@@ -12,7 +12,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.test.SecuritySettingsSourceField;
 import org.elasticsearch.xpack.core.security.authc.support.Hasher;
 import org.elasticsearch.xpack.core.security.authc.support.UsernamePasswordToken;
-import org.elasticsearch.xpack.security.action.featurestate.TransportRestoreSecurityFeatureStateAction;
+import org.elasticsearch.xpack.security.authz.RestoreSecurityFeatureStateAuthorizer;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 
@@ -68,7 +68,7 @@ public class RestoreSecurityFeatureStateIntegTests extends AbstractPrivilegeTest
         return Settings.builder()
             .put(super.nodeSettings())
             .put("path.repo", repositoryLocation)
-            .put(TransportRestoreSecurityFeatureStateAction.REQUIRE_MANAGE_SECURITY_SETTING.getKey(), true)
+            .put(RestoreSecurityFeatureStateAuthorizer.REQUIRE_MANAGE_SECURITY_SETTING.getKey(), true)
             .build();
     }
 
@@ -120,7 +120,9 @@ public class RestoreSecurityFeatureStateIntegTests extends AbstractPrivilegeTest
         assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(403));
         assertThat(
             e.getMessage(),
-            containsString("action [" + TransportRestoreSecurityFeatureStateAction.TYPE.name() + "] is unauthorized for user [manage_user]")
+            containsString(
+                "user [manage_user] does not have the [manage_security] cluster privilege required to restore the security feature state"
+            )
         );
         assertAccessIsDenied("manage_user", "POST", restore, "{\"include_global_state\":true," + renameIndex + "}");
 

@@ -1106,8 +1106,7 @@ public class SnapshotResiliencyTestHelper {
                         restoreService,
                         actionFilters,
                         projectResolver,
-                        EmptySystemIndices.INSTANCE,
-                        client
+                        EmptySystemIndices.INSTANCE
                     )
                 );
                 actions.put(

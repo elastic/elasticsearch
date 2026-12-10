@@ -808,7 +808,7 @@ public class SystemIndices {
         private final CleanupFunction cleanUpFunction;
         private final MigrationPreparationHandler preMigrationFunction;
         private final MigrationCompletionHandler postMigrationFunction;
-        private final RestorePreparationHandler preRestoreFunction;
+        private final RestoreAuthorizationHandler restoreAuthorizationHandler;
 
         /**
          * Construct a Feature with a custom cleanup function
@@ -840,13 +840,13 @@ public class SystemIndices {
                 cleanUpFunction,
                 preMigrationFunction,
                 postMigrationFunction,
-                Feature::noopPreRestoreFunction
+                Feature::noopRestoreAuthorizationHandler
             );
         }
 
         /**
-         * Construct a Feature with custom cleanup, migration and restore functions
-         * @param preRestoreFunction A function that will be called before this feature's state is restored from a snapshot
+         * Construct a Feature with custom cleanup, migration and restore authorization functions
+         * @param restoreAuthorizationHandler A function that can reject a restore of this feature's state from a snapshot
          */
         public Feature(
             String name,
@@ -857,7 +857,7 @@ public class SystemIndices {
             CleanupFunction cleanUpFunction,
             MigrationPreparationHandler preMigrationFunction,
             MigrationCompletionHandler postMigrationFunction,
-            RestorePreparationHandler preRestoreFunction
+            RestoreAuthorizationHandler restoreAuthorizationHandler
         ) {
             this.name = name;
             this.description = description;
@@ -867,7 +867,7 @@ public class SystemIndices {
             this.cleanUpFunction = cleanUpFunction;
             this.preMigrationFunction = preMigrationFunction;
             this.postMigrationFunction = postMigrationFunction;
-            this.preRestoreFunction = preRestoreFunction;
+            this.restoreAuthorizationHandler = restoreAuthorizationHandler;
         }
 
         /**
@@ -948,7 +948,7 @@ public class SystemIndices {
                 plugin::cleanUpFeature,
                 plugin::prepareForIndicesMigration,
                 plugin::indicesMigrationComplete,
-                plugin::prepareForFeatureStateRestore
+                plugin::authorizeFeatureStateRestore
             );
         }
 
@@ -992,8 +992,8 @@ public class SystemIndices {
             return postMigrationFunction;
         }
 
-        public RestorePreparationHandler getPreRestoreFunction() {
-            return preRestoreFunction;
+        public RestoreAuthorizationHandler getRestoreAuthorizationHandler() {
+            return restoreAuthorizationHandler;
         }
 
         private static void cleanUpFeatureForIndices(
@@ -1099,8 +1099,8 @@ public class SystemIndices {
             listener.onResponse(Collections.emptyMap());
         }
 
-        // No-op pre-restore function to be used as the default in case none are provided.
-        private static void noopPreRestoreFunction(Client client, ActionListener<Void> listener) {
+        // No-op restore authorization handler to be used as the default in case none are provided.
+        private static void noopRestoreAuthorizationHandler(ActionListener<Void> listener) {
             listener.onResponse(null);
         }
 
@@ -1133,11 +1133,11 @@ public class SystemIndices {
 
         /**
          * Type for the handler that's invoked before a feature's state is restored from a snapshot.
-         * See {@link SystemIndexPlugin#prepareForFeatureStateRestore(Client, ActionListener)}.
+         * See {@link SystemIndexPlugin#authorizeFeatureStateRestore(ActionListener)}.
          */
         @FunctionalInterface
-        public interface RestorePreparationHandler {
-            void prepareForFeatureStateRestore(Client client, ActionListener<Void> listener);
+        public interface RestoreAuthorizationHandler {
+            void authorizeFeatureStateRestore(ActionListener<Void> listener);
         }
 
         public interface CleanupFunction {

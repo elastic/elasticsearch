@@ -16,7 +16,7 @@ import org.elasticsearch.test.SecurityIntegTestCase;
 import org.elasticsearch.test.SecuritySettingsSourceField;
 import org.elasticsearch.xpack.core.security.action.role.PutRoleRequestBuilder;
 import org.elasticsearch.xpack.core.security.authc.support.Hasher;
-import org.elasticsearch.xpack.security.action.featurestate.TransportRestoreSecurityFeatureStateAction;
+import org.elasticsearch.xpack.security.authz.RestoreSecurityFeatureStateAuthorizer;
 
 import java.util.Map;
 
@@ -41,7 +41,7 @@ public class RestoreSecurityFeatureStateMultiNodeIntegTests extends SecurityInte
     protected Settings nodeSettings(int nodeOrdinal, Settings otherSettings) {
         return Settings.builder()
             .put(super.nodeSettings(nodeOrdinal, otherSettings))
-            .put(TransportRestoreSecurityFeatureStateAction.REQUIRE_MANAGE_SECURITY_SETTING.getKey(), true)
+            .put(RestoreSecurityFeatureStateAuthorizer.REQUIRE_MANAGE_SECURITY_SETTING.getKey(), true)
             .build();
     }
 
@@ -103,7 +103,9 @@ public class RestoreSecurityFeatureStateMultiNodeIntegTests extends SecurityInte
         assertThat(denied.status(), equalTo(RestStatus.FORBIDDEN));
         assertThat(
             denied.getMessage(),
-            containsString("action [" + TransportRestoreSecurityFeatureStateAction.TYPE.name() + "] is unauthorized for user [manage_user]")
+            containsString(
+                "user [manage_user] does not have the [manage_security] cluster privilege required to restore the security feature state"
+            )
         );
 
         final RestoreSnapshotResponse allowed = restoreFeatureState(clientAs(coordinatingNode, "manage_security_user"), "b_$1");

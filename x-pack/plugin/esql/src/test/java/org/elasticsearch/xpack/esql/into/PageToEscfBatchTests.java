@@ -39,10 +39,12 @@ import java.io.IOException;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.IntStream;
 
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
@@ -301,6 +303,24 @@ public class PageToEscfBatchTests extends ComputeTestCase {
         }
     }
 
+    public void testUnboundedDoubleRangeLeavesItsBoundsNull() throws IOException {
+        try (DoubleRangeBlockBuilder b = blockFactory().newDoubleRangeBlockBuilder(3)) {
+            b.appendDoubleRange(Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY);
+            b.appendDoubleRange(1.5, Double.POSITIVE_INFINITY);
+            b.appendDoubleRange(Double.NEGATIVE_INFINITY, 2.5);
+            assertThat(
+                rows(List.of(DataType.DOUBLE_RANGE), b.build()),
+                equalTo(
+                    List.of(
+                        Map.of("c0", nullableMap("gte", null, "lt", null)),
+                        Map.of("c0", nullableMap("gte", 1.5, "lt", null)),
+                        Map.of("c0", nullableMap("gte", null, "lt", 2.5))
+                    )
+                )
+            );
+        }
+    }
+
     public void testDateRangeIsAnObjectWithAnExclusiveUpperBound() throws IOException {
         try (LongRangeBlockBuilder b = blockFactory().newLongRangeBlockBuilder(1)) {
             b.appendLongRange(1_768_480_496_789L, 1_768_566_896_789L);
@@ -311,6 +331,32 @@ public class PageToEscfBatchTests extends ComputeTestCase {
         }
     }
 
+    public void testUnboundedDateRangeLeavesItsBoundsNull() throws IOException {
+        try (LongRangeBlockBuilder b = blockFactory().newLongRangeBlockBuilder(3)) {
+            b.appendLongRange(Long.MIN_VALUE, Long.MAX_VALUE);
+            b.appendLongRange(1_768_480_496_789L, Long.MAX_VALUE);
+            b.appendLongRange(Long.MIN_VALUE, 1_768_566_896_789L);
+            assertThat(
+                rows(List.of(DataType.DATE_RANGE), b.build()),
+                equalTo(
+                    List.of(
+                        Map.of("c0", nullableMap("gte", null, "lt", null)),
+                        Map.of("c0", nullableMap("gte", "2026-01-15T12:34:56.789Z", "lt", null)),
+                        Map.of("c0", nullableMap("gte", null, "lt", "2026-01-16T12:34:56.789Z"))
+                    )
+                )
+            );
+        }
+    }
+
+    // A multi-value range has no sub-column form, so it goes as the array of strings that ES|QL shows, as it did before ranges were objects
+    public void testMultiValuedDoubleRangeIsAnArrayOfStrings() throws IOException {
+        try (DoubleRangeBlockBuilder b = blockFactory().newDoubleRangeBlockBuilder(1)) {
+            b.beginPositionEntry().appendDoubleRange(1.0, 2.0).appendDoubleRange(3.0, 4.0).endPositionEntry();
+            assertThat(rows(List.of(DataType.DOUBLE_RANGE), b.build()), equalTo(List.of(Map.of("c0", List.of("1.0..2.0", "3.0..4.0")))));
+        }
+    }
+
     public void testGeoPointIsLatAndLon() throws IOException {
         try (BytesRefBlock.Builder b = blockFactory().newBytesRefBlockBuilder(1)) {
             b.appendBytesRef(SpatialCoordinateTypes.GEO.wktToWkb("POINT(1 2)"));
@@ -318,11 +364,27 @@ public class PageToEscfBatchTests extends ComputeTestCase {
         }
     }
 
+    // A dynamic destination sees two shapes for the same column: lat and lon when a point is single-valued, WKT strings when it is not
+    public void testMultiValuedGeoPointIsAnArrayOfWktStrings() throws IOException {
+        try (BytesRefBlock.Builder b = blockFactory().newBytesRefBlockBuilder(1)) {
+            b.beginPositionEntry()
+                .appendBytesRef(SpatialCoordinateTypes.GEO.wktToWkb("POINT(1 2)"))
+                .appendBytesRef(SpatialCoordinateTypes.GEO.wktToWkb("POINT(3 4)"))
+                .endPositionEntry();
+            assertThat(
+                rows(List.of(DataType.GEO_POINT), b.build()),
+                equalTo(List.of(Map.of("c0", List.of("POINT (1.0 2.0)", "POINT (3.0 4.0)"))))
+            );
+        }
+    }
+
     public void testFlattenedIsAnObject() throws IOException {
         try (BytesRefBlock.Builder b = blockFactory().newBytesRefBlockBuilder(1)) {
             b.appendBytesRef(new BytesRef("{\"a\":\"b\",\"n\":[1,2],\"o\":{\"x\":true}}"));
+            Block block = b.build();
+            assertThat(leaves(List.of(DataType.FLATTENED), block), containsInAnyOrder("c0.a", "c0.n", "c0.o.x"));
             assertThat(
-                rows(List.of(DataType.FLATTENED), b.build()),
+                rows(List.of(DataType.FLATTENED), block),
                 equalTo(List.of(Map.of("c0", Map.of("a", "b", "n", List.of(1, 2), "o", Map.of("x", true)))))
             );
         }
@@ -331,7 +393,40 @@ public class PageToEscfBatchTests extends ComputeTestCase {
     public void testObjectWithoutSubColumnsKeepsItsShape() throws IOException {
         try (BytesRefBlock.Builder b = blockFactory().newBytesRefBlockBuilder(1)) {
             b.appendBytesRef(new BytesRef("{\"a\":[{\"b\":1}]}"));
-            assertThat(rows(List.of(DataType.FLATTENED), b.build()), equalTo(List.of(Map.of("c0", Map.of("a", List.of(Map.of("b", 1)))))));
+            Block block = b.build();
+            assertThat(leaves(List.of(DataType.FLATTENED), block), equalTo(List.of("c0")));
+            assertThat(rows(List.of(DataType.FLATTENED), block), equalTo(List.of(Map.of("c0", Map.of("a", List.of(Map.of("b", 1)))))));
+        }
+    }
+
+    public void testFlattenedValuesWithoutAColumnFormAreOneLeaf() throws IOException {
+        record Shape(String json, List<String> leaves, Map<String, Object> source) {}
+        List<Shape> shapes = List.of(
+            new Shape("{\"a.b\":1}", List.of("c0"), Map.of("a.b", 1)),
+            new Shape("{\"\":1}", List.of("c0"), Map.of("", 1)),
+            new Shape("{\"a\":null,\"b\":1}", List.of("c0.a", "c0.b"), nullableMap("a", null, "b", 1)),
+            new Shape("{}", List.of("c0"), Map.of()),
+            new Shape("{\"a\":{},\"b\":1}", List.of("c0.a", "c0.b"), Map.of("a", Map.of(), "b", 1)),
+            new Shape("{\"a\":[1,2.5]}", List.of("c0"), Map.of("a", List.of(1, 2.5)))
+        );
+        for (Shape shape : shapes) {
+            try (BytesRefBlock.Builder b = blockFactory().newBytesRefBlockBuilder(1)) {
+                b.appendBytesRef(new BytesRef(shape.json()));
+                Block block = b.build();
+                assertThat(shape.json(), leaves(List.of(DataType.FLATTENED), block), equalTo(shape.leaves()));
+                assertThat(shape.json(), rows(List.of(DataType.FLATTENED), block), equalTo(List.of(Map.of("c0", shape.source()))));
+            }
+        }
+    }
+
+    public void testFlattenedBigIntegerIsRejected() {
+        try (BytesRefBlock.Builder b = blockFactory().newBytesRefBlockBuilder(1)) {
+            b.appendBytesRef(new BytesRef("{\"n\":" + oversizedInteger() + "}"));
+            EsqlIllegalArgumentException e = expectThrows(
+                EsqlIllegalArgumentException.class,
+                () -> rows(List.of(DataType.FLATTENED), b.build())
+            );
+            assertThat(e.getMessage(), containsString("big integer"));
         }
     }
 
@@ -372,6 +467,26 @@ public class PageToEscfBatchTests extends ComputeTestCase {
 
     public void testEmptyPage() throws IOException {
         assertThat(rows(List.of(DataType.LONG), blockFactory().newConstantNullBlock(0)), equalTo(List.of()));
+    }
+
+    /** The full paths of the leaf columns that the page is written as. */
+    private List<String> leaves(List<DataType> types, Block... blocks) {
+        Page page = new Page(blocks);
+        List<String> names = IntStream.range(0, types.size()).mapToObj(i -> "c" + i).toList();
+        try (EscfBatchBuilder builder = new EscfBatchBuilder(bigArrays.bytesRefRecycler())) {
+            PageToEscfBatch.append(builder, page, names, types);
+            try (EscfBatch batch = builder.buildPartition(0)) {
+                return IntStream.range(0, batch.columnCount()).mapToObj(i -> batch.schema().getFullPath(i)).toList();
+            }
+        }
+    }
+
+    /** As {@link Map#of}, which refuses the null values that a bound of an unbounded range has. */
+    private static Map<String, Object> nullableMap(String firstKey, Object firstValue, String secondKey, Object secondValue) {
+        Map<String, Object> map = new LinkedHashMap<>();
+        map.put(firstKey, firstValue);
+        map.put(secondKey, secondValue);
+        return map;
     }
 
     private List<Map<String, Object>> rows(List<DataType> types, Block... blocks) throws IOException {

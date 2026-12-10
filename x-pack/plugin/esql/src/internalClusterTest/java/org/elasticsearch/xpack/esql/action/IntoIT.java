@@ -142,7 +142,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         assertAcked(indicesAdmin().prepareCreate(DESTINATION).setMapping(MAPPING));
     }
 
-    public void testTypes() {
+    public void testRowSourceTypesSmokeTest() {
         assertInto(
             "ROW k = \"hello\", l = 42, d = 1.5, b = true, dt = TO_DATETIME(\"2026-01-15T12:34:56.789Z\"), ip = TO_IP(\"192.168.1.1\")",
             1

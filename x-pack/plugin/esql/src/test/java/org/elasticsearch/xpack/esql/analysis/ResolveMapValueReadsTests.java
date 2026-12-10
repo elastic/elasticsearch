@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.analysis;
 
-import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.ESTestCase;
@@ -16,12 +15,10 @@ import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
-import org.elasticsearch.xpack.esql.core.expression.FoldContext;
-import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
-import org.elasticsearch.xpack.esql.expression.function.scalar.string.FieldExtract;
+import org.elasticsearch.xpack.esql.expression.function.scalar.map.MapValueRead;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
@@ -107,11 +104,11 @@ public class ResolveMapValueReadsTests extends ESTestCase {
      */
     public void testNamesThatAreNoPath() {
         // An empty segment is part of the key
-        FieldExtract read = singleRead(flat().query("FROM flat | EVAL h = `attrs..x`"));
-        assertThat(read.children().get(1).fold(FoldContext.small()), equalTo(new BytesRef(".x")));
-        // These messages name the function that reads the key, which the query did not write
-        flat().error("FROM flat | EVAL h = `attrs.`", containsString("field_extract path must not be empty"));
-        flat().error("FROM flat | EVAL h = `attrs.a[0]`", containsString("Brackets and array indices are not supported"));
+        assertThat(singleRead(flat().query("FROM flat | EVAL h = `attrs..x`")).path(), equalTo(".x"));
+        // Brackets are part of the key too: a key is a name and not a path into its value
+        assertThat(singleRead(flat().query("FROM flat | EVAL h = `attrs.a[0]`")).path(), equalTo("a[0]"));
+        // No key has the empty name, so the name is under no map
+        flat().error("FROM flat | EVAL h = `attrs.`", containsString("Unknown column [attrs.]"));
     }
 
     public void testEvalMakesTheChildAColumn() {
@@ -367,21 +364,20 @@ public class ResolveMapValueReadsTests extends ESTestCase {
         return new EsField(name, type, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
     }
 
-    private static List<FieldExtract> reads(LogicalPlan plan) {
-        List<FieldExtract> reads = new ArrayList<>();
-        plan.forEachExpressionDown(FieldExtract.class, reads::add);
+    private static List<MapValueRead> reads(LogicalPlan plan) {
+        List<MapValueRead> reads = new ArrayList<>();
+        plan.forEachExpressionDown(MapValueRead.class, reads::add);
         return reads;
     }
 
-    private static FieldExtract singleRead(LogicalPlan plan) {
+    private static MapValueRead singleRead(LogicalPlan plan) {
         return EsqlTestUtils.singleValue(reads(plan));
     }
 
     /** The column that {@code read} reads a child from. */
-    private static Attribute mapOf(FieldExtract read) {
-        Expression map = read.children().get(0);
+    private static Attribute mapOf(MapValueRead read) {
+        Expression map = read.map();
         assertThat(map, instanceOf(Attribute.class));
-        assertThat(read.children().get(1), instanceOf(Literal.class));
         return (Attribute) map;
     }
 

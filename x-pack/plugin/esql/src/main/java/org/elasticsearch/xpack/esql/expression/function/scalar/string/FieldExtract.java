@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.esql.expression.function.scalar.string;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.Build;
-import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -48,7 +47,6 @@ import org.elasticsearch.xpack.esql.stats.SearchStats;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Objects;
 import java.util.Optional;
 
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.ParamOrdinal.FIRST;
@@ -85,14 +83,8 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
         .capabilities("returns_multi_value")
         .name("field_extract");
 
-    /**
-     * The transport version that adds {@link #silentMissingKey} to the wire.
-     */
-    public static final TransportVersion SILENT_MISSING_KEY = TransportVersion.fromName("esql_field_extract_silent_missing_key");
-
     private final Expression field;
     private final Expression path;
-    private final boolean silentMissingKey;
 
     @FunctionInfo(
         returnType = "keyword",
@@ -158,28 +150,13 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
                 + "Brackets and array indices are not supported. If `null`, the function returns `null`."
         ) Expression path
     ) {
-        this(source, field, path, false);
-    }
-
-    /**
-     * @param silentMissingKey whether a key that the value does not hold is {@code null} without a warning. The analyzer sets it where
-     *                         a query names a key of a {@code flattened} field: a key that some rows lack is not an error, and the fused
-     *                         field load, which is silent, must give the same result as this evaluator.
-     */
-    public FieldExtract(Source source, Expression field, Expression path, boolean silentMissingKey) {
         super(source, List.of(field, path));
         this.field = field;
         this.path = path;
-        this.silentMissingKey = silentMissingKey;
     }
 
     private FieldExtract(StreamInput in) throws IOException {
-        this(
-            Source.readFrom((PlanStreamInput) in),
-            in.readNamedWriteable(Expression.class),
-            in.readNamedWriteable(Expression.class),
-            in.getTransportVersion().supports(SILENT_MISSING_KEY) && in.readBoolean()
-        );
+        this(Source.readFrom((PlanStreamInput) in), in.readNamedWriteable(Expression.class), in.readNamedWriteable(Expression.class));
     }
 
     @Override
@@ -187,9 +164,6 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
         source().writeTo(out);
         out.writeNamedWriteable(field);
         out.writeNamedWriteable(path);
-        if (out.getTransportVersion().supports(SILENT_MISSING_KEY)) {
-            out.writeBoolean(silentMissingKey);
-        }
     }
 
     @Override
@@ -252,31 +226,37 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
     }
 
     @Evaluator(warnExceptions = IllegalArgumentException.class)
-    public static void process(BytesRefBlock.Builder builder, BytesRef flattenedJson, BytesRef path, @Fixed boolean silentMissingKey) {
+    public static void process(BytesRefBlock.Builder builder, BytesRef flattenedJson, BytesRef path) {
         String key = path.utf8ToString();
         validateFieldExtractPath(key);
-        extractTopLevelKey(builder, flattenedJson, key, silentMissingKey);
+        extractTopLevelKey(builder, flattenedJson, key);
     }
 
     @Evaluator(extraName = "Constant", warnExceptions = IllegalArgumentException.class)
-    static void processConstant(
-        BytesRefBlock.Builder builder,
-        BytesRef flattenedJson,
-        @Fixed String path,
-        @Fixed boolean silentMissingKey
-    ) {
+    static void processConstant(BytesRefBlock.Builder builder, BytesRef flattenedJson, @Fixed String path) {
         // path was validated at plan time, no need to re-check per row.
-        extractTopLevelKey(builder, flattenedJson, path, silentMissingKey);
+        extractTopLevelKey(builder, flattenedJson, path);
     }
 
-    private static void extractTopLevelKey(BytesRefBlock.Builder builder, BytesRef str, String key, boolean silentMissingKey) {
+    private static void extractTopLevelKey(BytesRefBlock.Builder builder, BytesRef str, String key) {
+        if (appendTopLevelKey(builder, str, key) == false) {
+            throw new IllegalArgumentException("path [" + key + "] does not exist");
+        }
+    }
+
+    /**
+     * Appends the value that the JSON object {@code str} holds under {@code key} to {@code builder}.
+     *
+     * @return {@code false}, with nothing appended, when {@code str} does not hold {@code key}
+     * @throws IllegalArgumentException when {@code str} is not valid JSON
+     */
+    public static boolean appendTopLevelKey(BytesRefBlock.Builder builder, BytesRef str, String key) {
         try (
             XContentParser parser = XContentType.JSON.xContent()
                 .createParser(XContentParserConfiguration.EMPTY, str.bytes, str.offset, str.length)
         ) {
             if (parser.nextToken() != XContentParser.Token.START_OBJECT) {
-                missingKey(builder, key, silentMissingKey);
-                return;
+                return false;
             }
             XContentParser.Token token;
             while ((token = parser.nextToken()) != XContentParser.Token.END_OBJECT) {
@@ -285,23 +265,15 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
                     parser.nextToken(); // advance to the value token
                     if (name.equals(key)) {
                         appendValueAtCurrentToken(builder, parser, key);
-                        return;
+                        return true;
                     }
                     parser.skipChildren();
                 }
             }
-            missingKey(builder, key, silentMissingKey);
+            return false;
         } catch (IOException | XContentParseException e) {
             throw new IllegalArgumentException("invalid JSON input");
         }
-    }
-
-    private static void missingKey(BytesRefBlock.Builder builder, String key, boolean silentMissingKey) {
-        if (silentMissingKey) {
-            builder.appendNull();
-            return;
-        }
-        throw new IllegalArgumentException("path [" + key + "] does not exist");
     }
 
     /**
@@ -396,29 +368,12 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
 
     @Override
     public Expression replaceChildren(List<Expression> newChildren) {
-        return new FieldExtract(source(), newChildren.get(0), newChildren.get(1), silentMissingKey);
-    }
-
-    boolean silentMissingKey() {
-        return silentMissingKey;
-    }
-
-    /**
-     * {@link #silentMissingKey} is not a child, so the equality of a function, which compares the children, does not see it.
-     */
-    @Override
-    public boolean equals(Object obj) {
-        return super.equals(obj) && silentMissingKey == ((FieldExtract) obj).silentMissingKey;
-    }
-
-    @Override
-    public int hashCode() {
-        return Objects.hash(super.hashCode(), silentMissingKey);
+        return new FieldExtract(source(), newChildren.get(0), newChildren.get(1));
     }
 
     @Override
     protected NodeInfo<? extends Expression> info() {
-        return NodeInfo.create(this, FieldExtract::new, field, path, silentMissingKey);
+        return NodeInfo.create(this, FieldExtract::new, field, path);
     }
 
     @Override
@@ -427,10 +382,10 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
         if (path.foldable()) {
             String pathString = ((BytesRef) path.fold(toEvaluator.foldCtx())).utf8ToString();
             validateFieldExtractPath(pathString);
-            return new FieldExtractConstantEvaluator.Factory(source(), fieldEval, pathString, silentMissingKey);
+            return new FieldExtractConstantEvaluator.Factory(source(), fieldEval, pathString);
         }
         ExpressionEvaluator.Factory pathEval = toEvaluator.apply(path);
-        return new FieldExtractEvaluator.Factory(source(), fieldEval, pathEval, silentMissingKey);
+        return new FieldExtractEvaluator.Factory(source(), fieldEval, pathEval);
     }
 
     Expression field() {

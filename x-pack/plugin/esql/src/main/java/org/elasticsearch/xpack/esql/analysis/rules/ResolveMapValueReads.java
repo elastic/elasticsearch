@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
+import org.elasticsearch.xpack.esql.expression.function.scalar.map.MapValueRead;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.CompoundOutputEval;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
@@ -282,7 +283,7 @@ public final class ResolveMapValueReads extends ParameterizedRule<LogicalPlan, L
             return null;
         }
         String path = name.name().substring(map.name().length() + 1);
-        return MapLike.of(map.dataType()).valueRead(name.source(), map, path);
+        return new MapValueRead(name.source(), map, path);
     }
 
     /**

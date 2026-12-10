@@ -18,7 +18,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.Column;
 import org.elasticsearch.xpack.esql.approximation.ApproximationSettings;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
-import org.elasticsearch.xpack.esql.expression.function.scalar.string.FieldExtract;
+import org.elasticsearch.xpack.esql.expression.function.scalar.map.MapValueRead;
 import org.elasticsearch.xpack.esql.plan.QuerySettingDef;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
@@ -431,11 +431,10 @@ public class Configuration implements Writeable {
 
     /**
      * Whether a node on {@code version} reads the key of a {@code flattened} field the way every other node does. It has to know
-     * that a name under such a field is a key, and that a read of a key that a document lacks is {@code null} without a warning,
-     * which {@link FieldExtract} only carries on the wire from {@link FieldExtract#SILENT_MISSING_KEY} on.
+     * that a name under such a field is a key, and the {@link MapValueRead} that reads it.
      */
     public static boolean supportsFlattenedKeys(TransportVersion version) {
-        return version.supports(ESQL_FLATTENED_KEYS) && version.supports(FieldExtract.SILENT_MISSING_KEY);
+        return version.supports(ESQL_FLATTENED_KEYS) && version.supports(MapValueRead.VERSION);
     }
 
     /**

@@ -32,18 +32,15 @@ public final class FieldExtractConstantEvaluator implements ExpressionEvaluator 
 
   private final String path;
 
-  private final boolean silentMissingKey;
-
   private final DriverContext driverContext;
 
   private Warnings warnings;
 
   public FieldExtractConstantEvaluator(Source source, ExpressionEvaluator flattenedJson,
-      String path, boolean silentMissingKey, DriverContext driverContext) {
+      String path, DriverContext driverContext) {
     this.source = source;
     this.flattenedJson = flattenedJson;
     this.path = path;
-    this.silentMissingKey = silentMissingKey;
     this.driverContext = driverContext;
   }
 
@@ -83,7 +80,7 @@ public final class FieldExtractConstantEvaluator implements ExpressionEvaluator 
         }
         BytesRef flattenedJson = flattenedJsonBlock.getBytesRef(flattenedJsonBlock.getFirstValueIndex(p), flattenedJsonScratch);
         try {
-          FieldExtract.processConstant(result, flattenedJson, this.path, this.silentMissingKey);
+          FieldExtract.processConstant(result, flattenedJson, this.path);
         } catch (IllegalArgumentException e) {
           warnings().registerException(e);
           result.appendNull();
@@ -99,7 +96,7 @@ public final class FieldExtractConstantEvaluator implements ExpressionEvaluator 
       position: for (int p = 0; p < positionCount; p++) {
         BytesRef flattenedJson = flattenedJsonVector.getBytesRef(p, flattenedJsonScratch);
         try {
-          FieldExtract.processConstant(result, flattenedJson, this.path, this.silentMissingKey);
+          FieldExtract.processConstant(result, flattenedJson, this.path);
         } catch (IllegalArgumentException e) {
           warnings().registerException(e);
           result.appendNull();
@@ -111,7 +108,7 @@ public final class FieldExtractConstantEvaluator implements ExpressionEvaluator 
 
   @Override
   public String toString() {
-    return "FieldExtractConstantEvaluator[" + "flattenedJson=" + flattenedJson + ", path=" + path + ", silentMissingKey=" + silentMissingKey + "]";
+    return "FieldExtractConstantEvaluator[" + "flattenedJson=" + flattenedJson + ", path=" + path + "]";
   }
 
   @Override
@@ -133,24 +130,20 @@ public final class FieldExtractConstantEvaluator implements ExpressionEvaluator 
 
     private final String path;
 
-    private final boolean silentMissingKey;
-
-    public Factory(Source source, ExpressionEvaluator.Factory flattenedJson, String path,
-        boolean silentMissingKey) {
+    public Factory(Source source, ExpressionEvaluator.Factory flattenedJson, String path) {
       this.source = source;
       this.flattenedJson = flattenedJson;
       this.path = path;
-      this.silentMissingKey = silentMissingKey;
     }
 
     @Override
     public FieldExtractConstantEvaluator get(DriverContext context) {
-      return new FieldExtractConstantEvaluator(source, flattenedJson.get(context), path, silentMissingKey, context);
+      return new FieldExtractConstantEvaluator(source, flattenedJson.get(context), path, context);
     }
 
     @Override
     public String toString() {
-      return "FieldExtractConstantEvaluator[" + "flattenedJson=" + flattenedJson + ", path=" + path + ", silentMissingKey=" + silentMissingKey + "]";
+      return "FieldExtractConstantEvaluator[" + "flattenedJson=" + flattenedJson + ", path=" + path + "]";
     }
   }
 }

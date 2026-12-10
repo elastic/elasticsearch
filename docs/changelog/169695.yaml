@@ -1,5 +1,0 @@
-area: ES|QL
-issues: []
-pr: 169695
-summary: Seed Parquet survivor pass from open-time min/max
-type: enhancement

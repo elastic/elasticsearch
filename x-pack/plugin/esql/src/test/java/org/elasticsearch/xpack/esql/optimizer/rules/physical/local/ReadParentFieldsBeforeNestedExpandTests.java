@@ -79,6 +79,19 @@ public class ReadParentFieldsBeforeNestedExpandTests extends ESTestCase {
         assertThat(apply(plan), sameInstance(plan));
     }
 
+    /** Only a runtime field named under the expanded nested path is moved. */
+    public void testRuntimeFieldOutsideTheNestedPathStaysWhereItIsRead() {
+        PhysicalPlan plan = extract(topN(expansion()), field("calc", DataType.LONG));
+
+        assertThat(apply(plan, "calc"), sameInstance(plan));
+    }
+
+    public void testRuntimeFieldWhoseNameOnlyStartsLikeTheNestedPathStaysWhereItIsRead() {
+        PhysicalPlan plan = extract(topN(expansion()), field("items_total", DataType.LONG));
+
+        assertThat(apply(plan, "items_total"), sameInstance(plan));
+    }
+
     /** Late materialization reads an ordinary column after a {@code SORT ... LIMIT}, for the rows that survive it. */
     public void testOrdinaryParentFieldReadAboveATopNStaysThere() {
         PhysicalPlan plan = extract(topN(expansion()), field("note", DataType.KEYWORD));

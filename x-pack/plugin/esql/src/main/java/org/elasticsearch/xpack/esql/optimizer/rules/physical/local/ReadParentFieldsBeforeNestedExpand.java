@@ -21,10 +21,11 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Reads the runtime fields of the parent documents used above a {@code NESTED_EXPAND} before the expansion, once per parent
- * document, and lets the expansion repeat them on each child row. Read above it, a runtime field runs its script for each child row
- * of the same parent, so a script that is not deterministic gives the children of one parent different values. Other parent columns
- * stay where they are read.
+ * Reads a runtime field named under the nested path of a {@code NESTED_EXPAND}, such as {@code items.calc} for
+ * {@code NESTED_EXPAND items}, before the expansion, once per parent document, and lets the expansion repeat it on each child row.
+ * Read above it, a runtime field runs its script for each child row of the same parent, so a script that is not deterministic gives
+ * the children of one parent different values. Other parent columns, including runtime fields outside the nested path, stay where
+ * they are read.
  */
 public final class ReadParentFieldsBeforeNestedExpand extends PhysicalOptimizerRules.ParameterizedOptimizerRule<
     FieldExtractExec,
@@ -41,6 +42,7 @@ public final class ReadParentFieldsBeforeNestedExpand extends PhysicalOptimizerR
         for (Attribute attribute : extract.attributesToExtract()) {
             boolean runtimeFieldOfTheParent = children.contains(attribute) == false
                 && attribute instanceof FieldAttribute field
+                && isNamedUnderNestedPath(expand.path(), field.fieldName().string())
                 && context.searchStats().isRuntimeField(field.fieldName());
             (runtimeFieldOfTheParent ? parent : rest).add(attribute);
         }
@@ -54,6 +56,14 @@ public final class ReadParentFieldsBeforeNestedExpand extends PhysicalOptimizerR
             return extract;
         }
         return rest.isEmpty() ? below : ((FieldExtractExec) extract.replaceChild(below)).withAttributesToExtract(rest);
+    }
+
+    /**
+     * Whether {@code fieldName} is named under {@code nestedPath}, such as {@code items.calc} under {@code items}. Only a runtime
+     * field named this way is read before the expansion.
+     */
+    public static boolean isNamedUnderNestedPath(String nestedPath, String fieldName) {
+        return fieldName.startsWith(nestedPath + ".");
     }
 
     /** The expansion that the nodes of {@code plan} lead down to, each with one input, or {@code null} if there is none. */

@@ -402,7 +402,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
             }
             this.similarity = Parameter.enumParam("similarity", false, (Supplier<VectorSimilarity>) () -> {
                 if (indexedByDefaultVersionCheck && indexed.getValue()) {
-                    return elementType.getValue().defaultSimilarity();
+                    return defaultSimilarity();
                 }
                 return null;
             }, VectorSimilarity.class).acceptsNull().setSerializerCheck((id, ic, v) -> v != null).addValidator(vectorSim -> {
@@ -440,6 +440,15 @@ public class DenseVectorFieldMapper extends FieldMapper {
                                 + VectorIndexType.BBQ_DISK
                                 + "] on indices created before version "
                                 + IndexVersions.DISK_BBQ_ES970_FORMAT.toReleaseVersion()
+                        );
+                    }
+                    if (v.getType() == VectorIndexType.BBQ_DISK
+                        && elementType.getValue() == ElementType.BYTE
+                        && similarity.getValue() == VectorSimilarity.COSINE) {
+                        throw new IllegalArgumentException(
+                            "[similarity] [cosine] is not supported with [element_type] [byte] and index type ["
+                                + VectorIndexType.BBQ_DISK
+                                + "], use [dot_product], [l2_norm] or [max_inner_product]"
                         );
                     }
                 }
@@ -491,6 +500,16 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 }
             }
             return false;
+        }
+
+        private VectorSimilarity defaultSimilarity() {
+            // diskbbq rejects bytes with cosine similarity, hence defaults to dot_product for that case
+            if (elementType.getValue() == ElementType.BYTE
+                && indexOptions.getValue() != null
+                && indexOptions.getValue().getType() == VectorIndexType.BBQ_DISK) {
+                return VectorSimilarity.DOT_PRODUCT;
+            }
+            return elementType.getValue().defaultSimilarity();
         }
 
         private DenseVectorIndexOptions defaultIndexOptions(boolean defaultInt8Hnsw, boolean defaultBBQHnsw, boolean defaultBBQDisk) {

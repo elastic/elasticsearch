@@ -1470,6 +1470,78 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
         assertThat(e.getMessage(), containsString("current license is non-compliant for [bbq_disk]"));
     }
 
+    /**
+     * Byte vectors cannot be normalized, so unlike float vectors they would reach the IVF writer as cosine, which it rejects:
+     * an explicit cosine must be rejected rather than accepted and then fail every document, and the default must not be cosine.
+     */
+    public void testBBQDiskByteVectorsRejectCosine() throws IOException {
+        Exception e = expectThrows(
+            MapperParsingException.class,
+            () -> createMapperService(
+                IndexVersions.DISK_BBQ_ES970_FORMAT,
+                fieldMapping(
+                    b -> b.field("type", "dense_vector")
+                        .field("element_type", "byte")
+                        .field("dims", 8)
+                        .field("index", true)
+                        .field("similarity", "cosine")
+                        .startObject("index_options")
+                        .field("type", "bbq_disk")
+                        .endObject()
+                )
+            )
+        );
+        assertThat(e.getMessage(), containsString("[similarity] [cosine] is not supported with [element_type] [byte]"));
+        for (String similarity : new String[] { "dot_product", "l2_norm", "max_inner_product" }) {
+            createMapperService(
+                IndexVersions.DISK_BBQ_ES970_FORMAT,
+                fieldMapping(
+                    b -> b.field("type", "dense_vector")
+                        .field("element_type", "byte")
+                        .field("dims", 8)
+                        .field("index", true)
+                        .field("similarity", similarity)
+                        .startObject("index_options")
+                        .field("type", "bbq_disk")
+                        .endObject()
+                )
+            );
+        }
+    }
+
+    public void testBBQDiskByteVectorsDefaultSimilarity() throws IOException {
+        MapperService mapperService = createMapperService(
+            IndexVersions.DISK_BBQ_ES970_FORMAT,
+            fieldMapping(
+                b -> b.field("type", "dense_vector")
+                    .field("element_type", "byte")
+                    .field("dims", 8)
+                    .field("index", true)
+                    .startObject("index_options")
+                    .field("type", "bbq_disk")
+                    .endObject()
+            )
+        );
+        DenseVectorFieldMapper.DenseVectorFieldType fieldType = (DenseVectorFieldMapper.DenseVectorFieldType) mapperService.fieldType(
+            "field"
+        );
+        assertEquals(VectorSimilarity.DOT_PRODUCT, fieldType.getSimilarity());
+        // the default of the other index types is unchanged
+        MapperService hnsw = createMapperService(
+            IndexVersions.DISK_BBQ_ES970_FORMAT,
+            fieldMapping(
+                b -> b.field("type", "dense_vector")
+                    .field("element_type", "byte")
+                    .field("dims", 8)
+                    .field("index", true)
+                    .startObject("index_options")
+                    .field("type", "hnsw")
+                    .endObject()
+            )
+        );
+        assertEquals(VectorSimilarity.COSINE, ((DenseVectorFieldMapper.DenseVectorFieldType) hnsw.fieldType("field")).getSimilarity());
+    }
+
     public void testBBQDiskAshRejectedOnPre97Index() throws IOException {
         assumeAshFeatureFlagEnabled();
         IndexVersion preAshVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.DISK_BBQ_ES970_FORMAT);

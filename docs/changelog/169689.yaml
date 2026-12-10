@@ -1,0 +1,5 @@
+area: "ES|QL, Infra/Core"
+issues: []
+pr: 169689
+summary: Do not render values a filter drops
+type: enhancement

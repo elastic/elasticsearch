@@ -221,6 +221,9 @@ public final class GlobExpander {
         private final BooleanSupplier cancelled;
         private final int maxListedObjects;
         private final int maxDiscoveredFiles;
+        /** Prior files that still count toward {@code max_discovered_files}: cumulative kept, or resident unclaimed. */
+        private final int capPrior;
+        private final boolean midStream;
         @Nullable
         private final WalkDiagnostics walkDiagnostics;
 
@@ -253,7 +256,8 @@ public final class GlobExpander {
             int maxDiscoveredFiles,
             @Nullable WalkDiagnostics walkDiagnostics,
             int listedSoFar,
-            int keptSoFar
+            int keptSoFar,
+            int discoveredCapPrior
         ) {
             this.prefixStr = prefixStr;
             this.matcher = matcher;
@@ -265,6 +269,8 @@ public final class GlobExpander {
             this.cancelled = cancelled;
             this.maxListedObjects = maxListedObjects;
             this.maxDiscoveredFiles = maxDiscoveredFiles;
+            this.capPrior = discoveredCapPrior;
+            this.midStream = listedSoFar > 0;
             this.walkDiagnostics = walkDiagnostics;
             this.listed = listedSoFar;
             this.keptPrior = keptSoFar;
@@ -274,9 +280,13 @@ public final class GlobExpander {
             return keptPrior + matched.size() - postFilterDropped;
         }
 
+        int discoveredForCap() {
+            return capPrior + matched.size() - postFilterDropped;
+        }
+
         void accept(StorageEntry entry) {
             listed++;
-            checkListedObjectsLimit(listed, maxListedObjects, walkDiagnostics);
+            checkListedObjectsLimit(listed, maxListedObjects, walkDiagnostics, midStream);
             String entryPath = entry.path().toString();
             String relativePath;
             if (entryPath.startsWith(prefixStr)) {
@@ -312,7 +322,7 @@ public final class GlobExpander {
                 if (postFilter.dropsAlone(entry)) {
                     postFilterDropped++;
                 } else {
-                    checkDiscoveredFilesLimit(keptFiles(), maxDiscoveredFiles, walkDiagnostics);
+                    checkDiscoveredFilesLimit(discoveredForCap(), maxDiscoveredFiles, walkDiagnostics, midStream);
                 }
             } else if (fileHintAnchor == null) {
                 fileHintAnchor = entry;
@@ -332,7 +342,9 @@ public final class GlobExpander {
 
     /**
      * Applies the eager drain's per-entry filters to one {@link StorageProvider.ListingPage}.
-     * Caps use {@code listedSoFar} / {@code keptSoFar} from a prior page.
+     * {@code listedSoFar} is cumulative for {@code max_listed_objects}. {@code keptSoFar} is the
+     * resume counter. {@code discoveredCapPrior} is what {@code max_discovered_files} already
+     * counts: cumulative kept on eager/LIMIT paging, resident unclaimed under streamed reducers.
      */
     public static FilteredListing filterListingPage(
         StorageProvider.ListingPage page,
@@ -346,7 +358,8 @@ public final class GlobExpander {
         int maxListedObjects,
         int maxDiscoveredFiles,
         long listedSoFar,
-        long keptSoFar
+        long keptSoFar,
+        int discoveredCapPrior
     ) {
         FolderPostFilter postFilter = FolderPostFilter.forGlob(glob, hints, partitionConfig);
         ListingDrain drain = new ListingDrain(
@@ -362,7 +375,8 @@ public final class GlobExpander {
             maxDiscoveredFiles,
             null,
             Math.toIntExact(listedSoFar),
-            Math.toIntExact(keptSoFar)
+            Math.toIntExact(keptSoFar),
+            discoveredCapPrior
         );
         for (StorageEntry entry : page.entries()) {
             drain.accept(entry);
@@ -2215,6 +2229,7 @@ public final class GlobExpander {
             maxListedObjects,
             maxDiscoveredFiles,
             walkDiagnostics,
+            0,
             0,
             0
         );
@@ -4154,8 +4169,12 @@ public final class GlobExpander {
     }
 
     static void checkDiscoveredFilesLimit(int discoveredCount, int maxDiscoveredFiles, @Nullable WalkDiagnostics walk) {
+        checkDiscoveredFilesLimit(discoveredCount, maxDiscoveredFiles, walk, false);
+    }
+
+    static void checkDiscoveredFilesLimit(int discoveredCount, int maxDiscoveredFiles, @Nullable WalkDiagnostics walk, boolean midStream) {
         if (discoveredCount > maxDiscoveredFiles) {
-            throw new DiscoveredFilesLimitException(discoveredCount, maxDiscoveredFiles, walk);
+            throw new DiscoveredFilesLimitException(discoveredCount, maxDiscoveredFiles, walk, midStream);
         }
     }
 
@@ -4164,8 +4183,12 @@ public final class GlobExpander {
     }
 
     static void checkListedObjectsLimit(int listedCount, int maxListedObjects, @Nullable WalkDiagnostics walk) {
+        checkListedObjectsLimit(listedCount, maxListedObjects, walk, false);
+    }
+
+    static void checkListedObjectsLimit(int listedCount, int maxListedObjects, @Nullable WalkDiagnostics walk, boolean midStream) {
         if (listedCount > maxListedObjects) {
-            throw new ListedObjectsLimitException(listedCount, maxListedObjects, walk);
+            throw new ListedObjectsLimitException(listedCount, maxListedObjects, walk, midStream);
         }
     }
 

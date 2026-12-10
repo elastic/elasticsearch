@@ -94,12 +94,13 @@ public final class DatasetByteCache implements Releasable {
     );
 
     /**
-     * The size of one region. A cold sequential read issues one request per region it touches, and the reader that fills a region gets
-     * its first bytes when the region's request has finished, so this trades request count against first-byte latency.
+     * The size of one region, the unit the cache allocates and evicts. A miss fetches only the bytes it reads, but they hold a whole
+     * region, so columnar reads that touch a little of many regions fill a cache of large regions long before its bytes are used. A
+     * cold sequential read issues one request per region it touches, so smaller regions cost requests on text formats.
      */
     public static final Setting<ByteSizeValue> REGION_SIZE = Setting.byteSizeSetting(
         "esql.external.cache.region_size",
-        ByteSizeValue.ofMb(16),
+        ByteSizeValue.ofMb(4),
         Setting.Property.NodeScope
     );
 

@@ -1669,6 +1669,9 @@ public class EsqlSession {
         SubPlans.SubPlan next = subPlans.next();
         if (next != null) {
             AtomicReference<Page> localRelationPage = new AtomicReference<>();
+            // The same subquery in other joins does not run again. Each of those joins gets a page of its own on the blocks of the
+            // result, so that what one join does with its page leaves the others alone. The blocks go with the last page.
+            List<AtomicReference<Page>> sharedPages = next.sharedWith().stream().map(shared -> new AtomicReference<Page>()).toList();
             subPlanAndCallback = new SubPlanAndCallback(next.id(), next.plan(), result -> {
                 // A join that may run on the data nodes sends its build side's data along with it.
                 LocalRelation resultWrapper = next.resultSentToDataNodes()
@@ -1677,7 +1680,18 @@ public class EsqlSession {
                 // An IN subquery join may release this page eagerly (filter / empty paths) or swap
                 // it for a smaller, breaker-tracked dedup page (hash-join path) so the cleanup
                 // below releases the right one at end of main plan execution.
-                localRelationPage.set(resultWrapper.supplier().get());
+                Page resultPage = resultWrapper.supplier().get();
+                localRelationPage.set(resultPage);
+                // Every page is referenced before the first join sees the result, so that a failure in between releases them all
+                List<LocalRelation> sharedResults = new ArrayList<>(sharedPages.size());
+                for (int i = 0; i < sharedPages.size(); i++) {
+                    Page sharedPage = resultPage.shallowCopy();
+                    sharedPage.allowPassingToDifferentDriver();
+                    sharedPages.get(i).set(sharedPage);
+                    sharedResults.add(
+                        new LocalRelation(resultWrapper.source(), next.sharedWith().get(i).output(), LocalSupplier.of(sharedPage))
+                    );
+                }
                 subPlans.complete(
                     next.id(),
                     resultWrapper,
@@ -1688,14 +1702,24 @@ public class EsqlSession {
                         localRelationPage
                     )
                 );
-            },
-                () -> releaseLocalRelationBlocks(localRelationPage),
-                next.isSubqueryJoin(),
-                false,
-                next.kind(),
-                next.origin(),
-                plannerSettings.intermediateLocalRelationMaxSize()
-            );
+                for (int i = 0; i < sharedPages.size(); i++) {
+                    int sharedId = next.sharedWith().get(i).id();
+                    LOGGER.debug("Sub-plan [{}] takes the result of sub-plan [{}], which is the same query", sharedId, next.id());
+                    subPlans.complete(
+                        sharedId,
+                        sharedResults.get(i),
+                        new SubPlanJoin.ResultContext(
+                            resolveInSubqueryHashJoinThreshold(configuration),
+                            this::maxIndexedInSubqueryValues,
+                            blockFactory,
+                            sharedPages.get(i)
+                        )
+                    );
+                }
+            }, () -> {
+                releaseLocalRelationBlocks(localRelationPage);
+                sharedPages.forEach(EsqlSession::releaseLocalRelationBlocks);
+            }, next.isSubqueryJoin(), false, next.kind(), next.origin(), plannerSettings.intermediateLocalRelationMaxSize());
         }
 
         LogicalPlan plan = next != null ? next.plan() : subPlans.mainPlan();

@@ -436,6 +436,14 @@ public class Configuration implements Writeable {
     }
 
     /**
+     * Returns a new Configuration whose status interval is at most the default, see {@link QueryPragmas#withStatusIntervalAtMostDefault}.
+     */
+    public Configuration withStatusIntervalAtMostDefault() {
+        QueryPragmas clamped = pragmas.withStatusIntervalAtMostDefault();
+        return clamped == pragmas ? this : new ConfigurationBuilder(this).pragmas(clamped).build();
+    }
+
+    /**
      * Returns the map of view names to their query strings.
      */
     public Map<String, String> viewQueries() {

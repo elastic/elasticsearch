@@ -342,7 +342,10 @@ final class SubPlansExecutor {
                         exchange::exchangeSource,
                         parent == null ? null : () -> parent.exchange.exchangeSink(() -> {}),
                         false
-                    ),
+                    )
+                        // not the execution info itself: this compute must not report to it. The plan of a merge reads only
+                        // exchanges, so it cannot show that the query is external
+                        .withCpuCap(execInfo.externalSource() ? execInfo.cpuCapNanos() : 0L, execInfo::cpuBaselineNanos),
                     plan,
                     computeService.plannerSettings().get(),
                     LocalPhysicalOptimization.ENABLED,

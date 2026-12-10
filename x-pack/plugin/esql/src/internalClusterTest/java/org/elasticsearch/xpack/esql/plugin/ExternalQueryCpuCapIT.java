@@ -156,6 +156,21 @@ public class ExternalQueryCpuCapIT extends AbstractExternalDataSourceIT {
         assertReportedAsCappedOnce();
     }
 
+    /** The step that merges the branches of a FORK reads only exchanges, yet its CPU counts against the cap. */
+    public void testMergeAboveTheCapFailsTheQuery() throws Exception {
+        String coordinator = startClusterWithDataNodes();
+        String dataset = registerBigDataset(FILES);
+        setCap(CAP);
+
+        Exception e = expectThrows(Exception.class, () -> {
+            EsqlQueryRequest request = request("FROM " + dataset + " | FORK (WHERE true) (WHERE true) " + HEAVY_QUERY, "round_robin");
+            client(coordinator).execute(EsqlQueryAction.INSTANCE, request).actionGet(TIMEOUT).close();
+        });
+
+        assertCapError(e);
+        assertReportedAsCappedOnce();
+    }
+
     /** The coordinator reads the files itself: the cap is enforced on its own drivers, with what planning spent. */
     public void testCoordinatorAboveTheCapFailsTheQuery() throws Exception {
         String coordinator = startClusterWithDataNodes();

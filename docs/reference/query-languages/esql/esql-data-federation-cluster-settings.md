@@ -183,9 +183,9 @@ $$$esql-external-max-query-cpu-time$$$
     - A data node checks its own CPU time while it reads, and fails its part of the query when that alone exceeds the limit. A node sets this from its own cluster settings.
     - The coordinating node adds up planning, split discovery, its own CPU time, and the CPU time of the data nodes that have finished. A data node reports its CPU time to the coordinating node only when it finishes or fails, so a query that spreads over many nodes, none of which exceeds the limit alone, is cancelled late.
 
-    The sub-plans of a query, such as those of `INLINE STATS` or `FORK`, are each checked on their own, without the CPU time that planning and the rest of the query used. Such a query can exceed the limit by more.
+    The sub-plans of a query, such as those of `INLINE STATS` or `FORK`, and the step that merges their results are each checked on their own, so the CPU time of the other sub-plans isn't added to the one being checked. Such a query can exceed the limit by more.
 
-    Drivers publish their CPU time every second, and the nodes check it as often. A query that runs for less than that can complete without being checked, and one that runs on many threads at once can exceed the limit by the CPU time that all of them spend during that second. The `status_interval` query pragma shortens the interval, for testing. A node whose operating system doesn't provide thread CPU time measures nothing, and the limit doesn't apply there.
+    Drivers publish their CPU time every second, and the nodes check it as often. A query that runs for less than that can complete without being checked, and one that runs on many threads at once can exceed the limit by the CPU time that all of them spend during that second. The `status_interval` query pragma shortens the interval, for testing; while a limit is set, a longer value is ignored. A node whose operating system doesn't provide thread CPU time measures nothing, and the limit doesn't apply there.
 
 ## Authentication
 

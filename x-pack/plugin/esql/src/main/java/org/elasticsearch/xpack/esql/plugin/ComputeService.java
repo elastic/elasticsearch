@@ -2542,6 +2542,10 @@ public class ComputeService {
             // DF producer/I/O reach QueryLoad only through this target; passing raw computeLoad
             // would charge the shard/no-shard inner target and omit the time from the query report.
             var externalCompute = new LocalExecutionPlanner.ExternalComputeContext(context.queryId(), outsideDrivers, outsideDrivers);
+            // the cap reads the CPU from the status of the drivers, which a pragma must not be able to postpone
+            final Configuration driversConfiguration = cpuCapNanos(context, hasExternalSource) > 0
+                ? context.configuration().withStatusIntervalAtMostDefault()
+                : context.configuration();
             LocalExecutionPlanner planner = new LocalExecutionPlanner(
                 context.sessionId(),
                 context.clusterAlias(),
@@ -2549,7 +2553,7 @@ public class ComputeService {
                 queryBigArrays,
                 queryBlockFactory,
                 clusterService.getSettings(),
-                context.configuration(),
+                driversConfiguration,
                 context.exchangeSourceSupplier(),
                 context.exchangeSinkSupplier(),
                 enrichLookupService,
@@ -2758,7 +2762,7 @@ public class ComputeService {
                 }
             }));
             if (capWatcher != null) {
-                capWatcher.start(threadPool, context.configuration().pragmas().statusInterval());
+                capWatcher.start(threadPool, driversConfiguration.pragmas().statusInterval());
             }
         } catch (Exception e) {
             computePart.close();
@@ -3072,6 +3076,17 @@ public class ComputeService {
      *
      * @param failure set to the failure of the cap when it is exceeded
      */
+    /** The CPU cap of the query that {@code context} computes for: the one of its execution info, else the node's. 0 when none applies. */
+    private long cpuCapNanos(ComputeContext context, boolean hasExternalSource) {
+        if (context.cpuCapNanos() > 0) {
+            return context.cpuCapNanos();
+        }
+        EsqlExecutionInfo executionInfo = context.executionInfo();
+        boolean external = hasExternalSource || (executionInfo != null && executionInfo.externalSource());
+        long cap = executionInfo != null ? executionInfo.cpuCapNanos() : maxQueryCpuNanos;
+        return external ? Math.max(cap, 0L) : 0L;
+    }
+
     private QueryCpuCap.Watcher cpuCapWatcher(
         ComputeContext context,
         List<Driver> drivers,
@@ -3079,12 +3094,14 @@ public class ComputeService {
         AtomicReference<ElasticsearchStatusException> failure
     ) {
         EsqlExecutionInfo executionInfo = context.executionInfo();
-        boolean external = hasExternalSource || (executionInfo != null && executionInfo.externalSource());
-        long cap = executionInfo != null ? executionInfo.cpuCapNanos() : maxQueryCpuNanos;
-        if (external == false || cap <= 0) {
+        long cap = cpuCapNanos(context, hasExternalSource);
+        if (cap <= 0) {
             return null;
         }
-        return new QueryCpuCap.Watcher(cap, executionInfo != null ? executionInfo::cpuBaselineNanos : () -> 0L, drivers, exceeded -> {
+        LongSupplier baseline = context.cpuBaselineNanos() != null ? context.cpuBaselineNanos()
+            : executionInfo != null ? executionInfo::cpuBaselineNanos
+            : () -> 0L;
+        return new QueryCpuCap.Watcher(cap, baseline, drivers, exceeded -> {
             failure.set(exceeded);
             LOGGER.debug("cancelling the drivers of [{}]: {}", context.description(), exceeded.getMessage());
             for (Driver driver : drivers) {

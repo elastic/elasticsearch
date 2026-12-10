@@ -1,6 +1,0 @@
-area: ES|QL
-issues: []
-pr: 169443
-summary: "ESQL:DS: Fold COUNT/MIN/MAX from footers when a filter names a partition\
-  \ column"
-type: enhancement

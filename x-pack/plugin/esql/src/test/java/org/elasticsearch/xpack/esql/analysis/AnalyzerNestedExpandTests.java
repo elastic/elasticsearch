@@ -25,6 +25,7 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
+import org.elasticsearch.xpack.esql.expression.function.scalar.map.MapValueRead;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.optimizer.rules.PlanConsistencyChecker;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -383,6 +384,47 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         );
     }
 
+    /**
+     * A {@code flattened} field under the nested object is a column of the expansion, and a key of it is no field of the nested
+     * scope: it is read from that column, as it is from any other map column.
+     */
+    public void testKeyOfExpandedFlattenedChildIsReadFromTheColumn() {
+        LogicalPlan plan = mapAnalyzer().query("FROM ne_map | NESTED_EXPAND items | EVAL color = items.attrs.color");
+        assertThat(names(expand(plan).expanded()), contains("items.attrs", "items.qty"));
+        assertThat(names(plan.output()), hasItems("items.attrs", "items.qty", "color"));
+        assertThat(names(plan.output()), not(hasItem("items.attrs.color")));
+        MapValueRead read = read(plan);
+        assertThat(read.path(), equalTo("color"));
+        assertThat(read.dataType(), equalTo(DataType.KEYWORD));
+        assertThat(((Attribute) read.map()).name(), equalTo("items.attrs"));
+        assertThat(expand(plan).expanded(), hasItem((Attribute) read.map()));
+    }
+
+    /** The read follows the column, whatever its name. */
+    public void testKeyOfRenamedExpandedFlattenedChild() {
+        LogicalPlan plan = mapAnalyzer().query("FROM ne_map | NESTED_EXPAND items | RENAME items.attrs AS a | EVAL color = a.color");
+        MapValueRead read = read(plan);
+        assertThat(read.path(), equalTo("color"));
+        assertThat(((Attribute) read.map()).name(), equalTo("a"));
+    }
+
+    /** Without the expansion no column holds the map, so there is nothing to read the key from. */
+    public void testKeyOfFlattenedChildBeforeExpansionIsUnknown() {
+        mapAnalyzer().error("FROM ne_map | EVAL color = items.attrs.color", equalTo("1:28: Unknown column [items.attrs.color]"));
+        mapAnalyzer().error(
+            "FROM ne_map | EVAL color = items.attrs.color | NESTED_EXPAND items",
+            equalTo("1:28: Unknown column [items.attrs.color]")
+        );
+    }
+
+    /** A key under a nested collection that the query does not expand has no map column either. */
+    public void testKeyOfFlattenedChildOfAnotherCollectionIsUnknown() {
+        mapAnalyzer().error(
+            "FROM ne_map | NESTED_EXPAND items | EVAL size = other.attrs.size",
+            equalTo("1:49: Unknown column [other.attrs.size]")
+        );
+    }
+
     public void testOlderNode() {
         nestedAnalyzer().minimumTransportVersion(TransportVersionUtils.randomVersionNotSupporting(NestedExpand.VERSION))
             .error("FROM ne | NESTED_EXPAND items", equalTo("1:25: NESTED_EXPAND requires all nodes to support nested expansion"));
@@ -458,6 +500,37 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
             )
             .stripErrorPrefix(true)
             .minimumTransportVersion(minimumVersion);
+    }
+
+    /** An analyzer over an index with a {@code flattened} field under each of two nested objects. */
+    private static TestAnalyzer mapAnalyzer() {
+        return EsqlTestUtils.analyzer()
+            .configuration(EsqlTestUtils.TEST_CFG.withFlattenedKeys(true))
+            .addIndex(
+                "ne_map",
+                resolution(
+                    "ne_map",
+                    index(
+                        "ne_map",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.qty", "long"),
+                        field("items.attrs", "flattened"),
+                        field("other", "nested"),
+                        field("other.attrs", "flattened")
+                    )
+                )
+            )
+            .stripErrorPrefix(true)
+            .minimumTransportVersion(TransportVersion.current());
+    }
+
+    private static MapValueRead read(LogicalPlan plan) {
+        List<MapValueRead> reads = new ArrayList<>();
+        plan.forEachExpressionDown(MapValueRead.class, reads::add);
+        assertThat(reads, hasSize(1));
+        return reads.getFirst();
     }
 
     private static FieldCapabilitiesIndexResponse nestedIndex() {

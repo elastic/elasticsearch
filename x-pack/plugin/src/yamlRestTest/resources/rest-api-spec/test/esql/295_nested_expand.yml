@@ -498,7 +498,7 @@ setup:
   - match: { values.1: [2, "the quick <em>fox</em>"] }
 
 ---
-"A key of a flattened field under a nested object resolves inside the expansion only":
+"A key of a flattened field under a nested object is read from the expanded column":
   - requires:
       test_runner_features: [capabilities]
       capabilities:
@@ -536,21 +536,33 @@ setup:
   - do:
       esql.query:
         body:
-          query: 'FROM ne_flattened | NESTED_EXPAND items | KEEP items.qty, items.attrs.color | LIMIT 10'
-  - match: { columns.1.name: items.attrs.color }
+          query: 'FROM ne_flattened | NESTED_EXPAND items | EVAL color = items.attrs.color | KEEP items.qty, color | LIMIT 10'
+  - match: { columns.1.name: color }
   - match: { columns.1.type: keyword }
   - match: { values.0: [1, "red"] }
+  # The expansion gives the flattened field as a column, and the key is read from it: the key is no column
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_flattened | NESTED_EXPAND items | KEEP items.* | LIMIT 10'
+  - length: { columns: 2 }
   - do:
       catch: /Unknown column \[items\.attrs\.color\]/
       esql.query:
         body:
-          query: 'FROM ne_flattened | KEEP items.attrs.color | LIMIT 10'
-  # Nor is one of another nested collection, which this query does not expand
+          query: 'FROM ne_flattened | NESTED_EXPAND items | KEEP items.attrs.color | LIMIT 10'
+  # Without the expansion no column holds the map
+  - do:
+      catch: /Unknown column \[items\.attrs\.color\]/
+      esql.query:
+        body:
+          query: 'FROM ne_flattened | EVAL color = items.attrs.color | LIMIT 10'
+  # Nor does one for another nested collection, which this query does not expand
   - do:
       catch: /Unknown column \[other\.attrs\.size\]/
       esql.query:
         body:
-          query: 'FROM ne_flattened | NESTED_EXPAND items | KEEP items.qty, other.attrs.size | LIMIT 10'
+          query: 'FROM ne_flattened | NESTED_EXPAND items | EVAL size = other.attrs.size | LIMIT 10'
 
 ---
 "A column of the query named _doc does not replace the document NESTED_EXPAND reads":

@@ -716,12 +716,9 @@ public class IndexResolver {
                     false,
                     indexDedupCache,
                     true
-                ),
-                fieldsInfo.keyNames(),
-                (name, fields) -> {
-                    IndexFieldCapabilities root = flattenedRoot(fields, name);
-                    return root != null && NestedScopeField.inNestedScope(root, fields) ? key(name, root) : null;
-                }
+                )
+                // The key of a flattened field under a nested object is no field of the nested scope, as it is no column outside
+                // it: an expansion gives the flattened field as a column, and the key is read from that column, see MapLike.
             )
             : null;
         if (nestedNamespace != null) {

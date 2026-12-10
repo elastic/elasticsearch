@@ -274,18 +274,20 @@ public final class NodeHeapUsageCalculator {
     }
 
     /**
-     * The heap each index contributes to any node hosting it. Shards of one index can report different index heap while a mapping update
-     * is still propagating, and mappings only grow, so the largest value reported by any shard of the index is used. This makes the
-     * value independent of which shards are on a node, so incremental and one-shot calculations agree. An index with no shard in the
-     * estimates takes the default's index heap.
+     * The heap each index contributes to a node hosting it. Mapping updates can reach shards at different times, so use the largest
+     * reported estimate to avoid underestimating the index overhead when a shard's metrics are missing or stale. An index with no
+     * reported shard metrics uses the default index overhead.
      */
-    private record IndexHeapUsages(Map<Index, Long> perIndex, long defaultIndexHeapUsage) {
+    record IndexHeapUsages(Map<Index, Long> perIndex, long defaultIndexHeapUsage) {
 
         static IndexHeapUsages of(ShardHeapUsageEstimates shardHeapUsageEstimates) {
+            return of(shardHeapUsageEstimates.perShard(), shardHeapUsageEstimates.defaultForShardsWithoutMetrics());
+        }
+
+        static IndexHeapUsages of(Map<ShardId, ShardAndIndexHeapUsage> perShard, ShardAndIndexHeapUsage defaultForShardsWithoutMetrics) {
             final Map<Index, Long> perIndex = new HashMap<>();
-            shardHeapUsageEstimates.perShard()
-                .forEach((shardId, usage) -> perIndex.merge(shardId.getIndex(), usage.indexHeapUsageBytes(), Math::max));
-            return new IndexHeapUsages(perIndex, shardHeapUsageEstimates.defaultForShardsWithoutMetrics().indexHeapUsageBytes());
+            perShard.forEach((shardId, usage) -> perIndex.merge(shardId.getIndex(), usage.indexHeapUsageBytes(), Math::max));
+            return new IndexHeapUsages(perIndex, defaultForShardsWithoutMetrics.indexHeapUsageBytes());
         }
 
         long get(Index index) {

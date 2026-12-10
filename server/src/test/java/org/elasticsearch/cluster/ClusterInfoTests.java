@@ -44,6 +44,68 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
         );
     }
 
+    public void testIndexHeapUsageUsesLargestReportedEstimate() throws Exception {
+        final Index index = new Index("index", "uuid");
+        final Index otherIndex = new Index("index", "other-uuid");
+        final var clusterInfo = ClusterInfo.builder()
+            .estimatedShardHeapUsages(
+                Map.of(
+                    new ShardId(index, 0),
+                    new ShardAndIndexHeapUsage(10, 100, 0),
+                    new ShardId(index, 1),
+                    new ShardAndIndexHeapUsage(20, 200, 0),
+                    new ShardId(otherIndex, 0),
+                    new ShardAndIndexHeapUsage(30, 300, 0)
+                )
+            )
+            .defaultShardHeapUsageForShardsWithoutMetrics(new ShardAndIndexHeapUsage(40, 50, 0))
+            .build();
+
+        assertThat(clusterInfo.getEstimatedIndexHeapUsage(index), equalTo(200L));
+        assertThat(clusterInfo.getEstimatedIndexHeapUsage(otherIndex), equalTo(300L));
+        assertThat(clusterInfo.getEstimatedIndexHeapUsage(new Index("unknown", "uuid")), equalTo(50L));
+        // Keep the individual shard estimates intact while using the conservative index overhead for allocation.
+        assertThat(clusterInfo.getEstimatedShardHeapUsage(new ShardId(index, 0)).indexHeapUsageBytes(), equalTo(100L));
+
+        final var copy = copyInstance(clusterInfo, TransportVersion.current());
+        assertThat(copy.getEstimatedIndexHeapUsage(index), equalTo(200L));
+        assertThat(copy.getEstimatedIndexHeapUsage(otherIndex), equalTo(300L));
+        assertThat(copy.getEstimatedIndexHeapUsage(new Index("unknown", "uuid")), equalTo(50L));
+    }
+
+    public void testIndexHeapUsageReflectsUpdatedShardEstimates() {
+        final ShardId shardId = new ShardId("index", "uuid", 0);
+        final var clusterInfo = ClusterInfo.builder()
+            .estimatedShardHeapUsages(Map.of(shardId, new ShardAndIndexHeapUsage(10, 100, 0)))
+            .build();
+        final var unchanged = clusterInfo.updateWith(
+            Map.of(),
+            Map.of(),
+            Map.of(),
+            Map.of(),
+            Map.of(),
+            clusterInfo.getEstimatedShardHeapUsages(),
+            Map.of(),
+            Map.of(),
+            Map.of()
+        );
+        assertThat(unchanged.getEstimatedIndexHeapUsage(shardId.getIndex()), equalTo(100L));
+
+        final var updated = unchanged.updateWith(
+            Map.of(),
+            Map.of(),
+            Map.of(),
+            Map.of(),
+            Map.of(),
+            Map.of(shardId, new ShardAndIndexHeapUsage(10, 200, 0)),
+            Map.of(),
+            Map.of(),
+            Map.of()
+        );
+        assertThat(updated.getEstimatedIndexHeapUsage(shardId.getIndex()), equalTo(200L));
+        assertThat(clusterInfo.getEstimatedIndexHeapUsage(shardId.getIndex()), equalTo(100L));
+    }
+
     public void testShardSizesAreCopiedUnlessLayered() {
         final var layered = LayeredMap.of(Map.of("a", 1L)).with("b", 2L);
         assertThat(ClusterInfo.builder().shardSizes(layered).build().shardSizes, sameInstance(layered));

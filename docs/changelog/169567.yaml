@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169567
+summary: Unregister exchange sink before `sourcesFinished` reply
+type: bug

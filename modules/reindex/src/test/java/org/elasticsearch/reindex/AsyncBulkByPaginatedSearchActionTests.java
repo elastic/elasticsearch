@@ -2906,9 +2906,9 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     /**
-     * Assert a page that fits the fixed budget of the no-arg settings is sent as a single bulk and counts as one batch.
+     * Assert the no-arg settings, which enrich reindex uses, send a page as a single bulk that counts as one batch.
      */
-    public void testPageWithinTheFixedBudgetIsSentAsOneBulk() {
+    public void testNoArgSettingsSendAPageAsOneBulk() {
         final int hitCount = between(1, 30);
         final var page = page(hitCount, between(1, 1000));
 
@@ -3024,9 +3024,9 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     /**
-     * Assert delete-by-query sends one bulk per page at the fixed budget of the no-arg settings, because a delete carries no source.
+     * Assert delete-by-query sends the deletes of a page as one bulk with the no-arg settings.
      */
-    public void testDeletesOfAPageAreSentAsOneBulkAtTheFixedBudget() {
+    public void testNoArgSettingsSendDeletesOfAPageAsOneBulk() {
         final int hitCount = between(1, 200);
         final var page = page(hitCount, between(1, 1000));
 

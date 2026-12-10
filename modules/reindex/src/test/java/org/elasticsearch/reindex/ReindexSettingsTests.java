@@ -568,13 +568,12 @@ public class ReindexSettingsTests extends ESTestCase {
     }
 
     /**
-     * Assert the constructors without a cluster service give the fixed size with no ceiling, even when the node sets another size.
+     * Assert the constructors without a cluster service never split, even when the node sets a size.
      */
-    public void testNoArgSettingsUseFixedDefaultWithoutCeiling() {
-        long fixed = ByteSizeValue.of(16, ByteSizeUnit.MB).getBytes();
-        assertThat(budgetInBytes(new ReindexSettings()), equalTo(fixed));
+    public void testNoArgSettingsNeverSplit() {
+        assertThat(budgetInBytes(new ReindexSettings()), equalTo(Long.MAX_VALUE));
         Settings nodeSettings = bulkMaxSize(randomBoolean() ? ByteSizeValue.MINUS_ONE : ByteSizeValue.of(between(1, 100), ByteSizeUnit.KB));
-        assertThat(budgetInBytes(new ReindexSettings(clusterSettings(nodeSettings))), equalTo(fixed));
+        assertThat(budgetInBytes(new ReindexSettings(clusterSettings(nodeSettings))), equalTo(Long.MAX_VALUE));
     }
 
     private void assertCappedAndLogged(ReindexSettings reindexSettings, long configured, long ceiling) {

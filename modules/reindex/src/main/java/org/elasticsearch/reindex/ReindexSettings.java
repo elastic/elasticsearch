@@ -79,11 +79,6 @@ public final class ReindexSettings {
         Property.ProjectScope
     );
 
-    /**
-     * The fixed bulk size for instances that don't read {@link #REINDEX_BULK_MAX_SIZE_SETTING}, which today means enrich reindex.
-     */
-    static final long FIXED_BULK_MAX_SIZE_IN_BYTES = ByteSizeValue.of(16, ByteSizeUnit.MB).getBytes();
-
     private static final long NO_SPLITTING = -1L;
 
     private static void validateBulkMaxSize(ByteSizeValue value) {
@@ -110,8 +105,8 @@ public final class ReindexSettings {
 
     /**
      * {@link ClusterSettings#initializeAndWatch} keeps the value of the settings updated.
-     * The bulk size is the fixed {@link #FIXED_BULK_MAX_SIZE_IN_BYTES} with no ceiling, no watch and no project, so enrich reindex
-     * ({@code TransportEnrichReindexAction}) splits pages at that size and ignores {@link #REINDEX_BULK_MAX_SIZE_SETTING}.
+     * Pages are never split, with no ceiling, no watch and no project, so enrich reindex ({@code TransportEnrichReindexAction})
+     * ignores {@link #REINDEX_BULK_MAX_SIZE_SETTING}.
      */
     public ReindexSettings() {
         // For nodes that do not load ReindexPlugin, the TransportEnrichReindexAction constructor, and some tests,
@@ -120,18 +115,18 @@ public final class ReindexSettings {
         this.pitKeepAlive = REINDEX_PIT_KEEP_ALIVE_SETTING.get(Settings.EMPTY);
         this.memoryAccountingThresholdInBytes = REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING.get(Settings.EMPTY).getBytes();
         this.ceilingInBytes = Long.MAX_VALUE;
-        this.clusterBulkMaxSizeInBytes = FIXED_BULK_MAX_SIZE_IN_BYTES;
+        this.clusterBulkMaxSizeInBytes = NO_SPLITTING;
         this.clusterService = null;
         this.projectResolver = null;
     }
 
     /**
      * {@link ClusterSettings#initializeAndWatch} keeps the value of the settings updated.
-     * The bulk size is the fixed {@link #FIXED_BULK_MAX_SIZE_IN_BYTES} with no ceiling and no project, like {@link #ReindexSettings()}.
+     * Pages are never split, with no ceiling and no project, like {@link #ReindexSettings()}.
      */
     public ReindexSettings(ClusterSettings clusterSettings) {
         this.ceilingInBytes = Long.MAX_VALUE;
-        this.clusterBulkMaxSizeInBytes = FIXED_BULK_MAX_SIZE_IN_BYTES;
+        this.clusterBulkMaxSizeInBytes = NO_SPLITTING;
         this.clusterService = null;
         this.projectResolver = null;
         clusterSettings.initializeAndWatch(REINDEX_PIT_KEEP_ALIVE_SETTING, this::setPitKeepAlive);

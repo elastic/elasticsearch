@@ -548,6 +548,9 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
         if (plan == null) {
             return; // no vectors in this segment / slice
         }
+        // the order and budget are the plan's slice's: a part of another slice would visit lists outside its own
+        assert sliceOrd(query.esAcceptDocs()) == plan.sliceOrd()
+            : "a part searches slice [" + sliceOrd(query.esAcceptDocs()) + "] of a scan planned for slice [" + plan.sliceOrd() + "]";
         // own live docs per part (Lucene's test readers check that the acquiring thread reads them); a filter's are shared
         Bits visitorBits = acceptDocs instanceof ESAcceptDocs.BitsAcceptDocs ? acceptDocs.bits() : plan.acceptBits();
         PostingVisitor visitor = postingVisitor(query, visitorBits);
@@ -618,7 +621,12 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
             visitRatio
         );
         long budget = maxVectorsToVisit(entry, visitRatio, numVectors);
-        return new SegmentSearchPlan(centroidOrder, budget, numVectors, percentFiltered, acceptDocs.bits());
+        return new SegmentSearchPlan(centroidOrder, budget, numVectors, percentFiltered, acceptDocs.bits(), sliceOrd(esAcceptDocs));
+    }
+
+    /** The data slice a search is of, or -1 for the whole segment. */
+    private static int sliceOrd(ESAcceptDocs esAcceptDocs) {
+        return esAcceptDocs == null ? -1 : esAcceptDocs.sliceOrd();
     }
 
     /**

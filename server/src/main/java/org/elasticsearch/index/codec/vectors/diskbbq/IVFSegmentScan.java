@@ -40,8 +40,16 @@ public final class IVFSegmentScan {
     /**
      * What any search of a segment needs before it visits a posting list. The budget is in posting list entries.
      * @param centroidOrder the segment's posting lists, best centroid first
+     * @param sliceOrd the data slice searched, or -1 for the whole segment
      */
-    record SegmentSearchPlan(CentroidIterator centroidOrder, long budget, int numVectors, float percentFiltered, Bits acceptBits) {}
+    record SegmentSearchPlan(
+        CentroidIterator centroidOrder,
+        long budget,
+        int numVectors,
+        float percentFiltered,
+        Bits acceptBits,
+        int sliceOrd
+    ) {}
 
     private static final PostingMetadata[] NO_LISTS = new PostingMetadata[0];
 

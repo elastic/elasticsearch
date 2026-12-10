@@ -63,7 +63,7 @@ public class IVFSegmentScanTests extends ESTestCase {
         long budget = (long) taken * ENTRIES_PER_LIST - 5;
         IVFSegmentScan scan = new IVFSegmentScan(parts);
         List<String> events = new ArrayList<>();
-        plan(scan, new SegmentSearchPlan(iteratorOf(), budget, listed * ENTRIES_PER_LIST, 1f, null), lists(listed), events);
+        plan(scan, new SegmentSearchPlan(iteratorOf(), budget, listed * ENTRIES_PER_LIST, 1f, null, -1), lists(listed), events);
         runInTurn(scan, () -> new ListsOfTenEntries(events), events, 1);
 
         assertEquals(firstLists(Math.min(parts, listed)), listsIn(events, "first prefetch"));
@@ -181,7 +181,7 @@ public class IVFSegmentScanTests extends ESTestCase {
      * half the entries it used.
      */
     private static SegmentSearchPlan filteredPlan(PostingMetadata[] centroidOrder) {
-        return new SegmentSearchPlan(iteratorOf(centroidOrder), 100, 600, 0.25f, new Bits.MatchAllBits(600));
+        return new SegmentSearchPlan(iteratorOf(centroidOrder), 100, 600, 0.25f, new Bits.MatchAllBits(600), -1);
     }
 
     /** Plans the scan with that order. It asks for the first list of each part through a view that logs "first prefetch". */

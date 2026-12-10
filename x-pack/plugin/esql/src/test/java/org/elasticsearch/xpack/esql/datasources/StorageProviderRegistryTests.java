@@ -58,6 +58,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.elasticsearch.xpack.esql.datasources.cache.StorageProviderCache.unwrap;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
@@ -427,11 +428,11 @@ public class StorageProviderRegistryTests extends ESTestCase {
                     datasource(Map.of(FileDataSourceValidator.CACHE_SETTING, "true"))
                 );
 
-                assertThat(plain, not(instanceOf(ByteCachedStorageProvider.class)));
-                assertThat(declined, not(instanceOf(ByteCachedStorageProvider.class)));
-                assertThat(cached, instanceOf(ByteCachedStorageProvider.class));
-                assertThat(cachedWithNothingElse, instanceOf(ByteCachedStorageProvider.class));
-                assertNotSame(plain, cached);
+                assertThat(unwrap(plain), not(instanceOf(ByteCachedStorageProvider.class)));
+                assertThat(unwrap(declined), not(instanceOf(ByteCachedStorageProvider.class)));
+                assertThat(unwrap(cached), instanceOf(ByteCachedStorageProvider.class));
+                assertThat(unwrap(cachedWithNothingElse), instanceOf(ByteCachedStorageProvider.class));
+                assertNotSame(unwrap(plain), unwrap(cached));
                 for (Map<String, Object> config : seenByFactory) {
                     assertFalse("the storage client must not see " + config, config.containsKey(FileDataSourceValidator.CACHE_SETTING));
                 }
@@ -450,7 +451,7 @@ public class StorageProviderRegistryTests extends ESTestCase {
                 Settings.EMPTY,
                 datasource(Map.of("endpoint", "e", FileDataSourceValidator.CACHE_SETTING, true))
             );
-            assertThat(provider, instanceOf(RetryableStorageProvider.class));
+            assertThat(unwrap(provider), instanceOf(RetryableStorageProvider.class));
         }
     }
 

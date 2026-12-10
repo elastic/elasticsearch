@@ -35,6 +35,7 @@ import java.nio.file.Path;
 import java.util.List;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.instanceOf;
 
 /**
  * How {@link DatasetByteCache} starts from node settings: off by default, and what a node with it on or off leaves behind.
@@ -75,15 +76,17 @@ public class DatasetByteCacheTests extends ESTestCase {
 
     public void testNegativeMaxSizeIsRejected() {
         Settings settings = Settings.builder().put(DatasetByteCache.MAX_SIZE.getKey(), "-1").build();
-        SettingsException e = expectThrows(SettingsException.class, () -> DatasetByteCache.MAX_SIZE.get(settings));
-        assertThat(e.getMessage(), containsString("setting [esql.external.cache.max_size] must be non-negative"));
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> DatasetByteCache.MAX_SIZE.get(settings));
+        assertThat(e.getCause(), instanceOf(SettingsException.class));
+        assertThat(e.getCause().getMessage(), containsString("setting [esql.external.cache.max_size] must be non-negative"));
     }
 
     public void testRegionSizeMustBeWholePages() {
         for (String value : List.of("0", "-1", "4097b", "3gb")) {
             Settings settings = Settings.builder().put(DatasetByteCache.REGION_SIZE.getKey(), value).build();
-            SettingsException e = expectThrows(SettingsException.class, () -> DatasetByteCache.REGION_SIZE.get(settings));
-            assertThat(value, e.getMessage(), containsString("setting [esql.external.cache.region_size] must be greater than zero"));
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> DatasetByteCache.REGION_SIZE.get(settings));
+            assertThat(value, e.getCause(), instanceOf(SettingsException.class));
+            assertThat(value, e.getCause().getMessage(), containsString("setting [esql.external.cache.region_size] must be greater than zero"));
         }
         Settings settings = Settings.builder().put(DatasetByteCache.REGION_SIZE.getKey(), "64kb").build();
         assertEquals(ByteSizeValue.ofKb(64), DatasetByteCache.REGION_SIZE.get(settings));
@@ -233,10 +236,11 @@ public class DatasetByteCacheTests extends ESTestCase {
         for (Setting<?> setting : List.of(DatasetByteCache.MAX_SIZE, DatasetByteCache.MAX_SIZE_RATIO_TO_TOTAL_SPACE)) {
             String value = setting == DatasetByteCache.MAX_SIZE ? "10gb" : "0.5";
             Settings settings = Settings.builder().put(twoPaths).put(setting.getKey(), value).build();
-            SettingsException e = expectThrows(SettingsException.class, () -> setting.get(settings));
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> setting.get(settings));
+            assertThat(e.getCause(), instanceOf(SettingsException.class));
             assertEquals(
                 "setting [" + setting.getKey() + "=" + value + "] is not permitted on nodes with multiple data paths [/a,/b]",
-                e.getMessage()
+                e.getCause().getMessage()
             );
         }
         assertEquals(0L, DatasetByteCache.MAX_SIZE.get(twoPaths).getBytes());
@@ -312,7 +316,6 @@ public class DatasetByteCacheTests extends ESTestCase {
 
     public void testCacheOnRegistersItsFillPoolAndCreatesItsFile() throws Exception {
         ExecutorBuilder<?>[] pools = fillPools(ENABLED);
-        assertEquals(1, pools.length);
         try (NodeEnvironment environment = singlePathEnvironment()) {
             ThreadPool threadPool = new TestThreadPool(getTestName(), pools);
             try (

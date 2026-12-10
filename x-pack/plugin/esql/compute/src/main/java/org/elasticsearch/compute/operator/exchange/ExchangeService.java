@@ -230,26 +230,46 @@ public final class ExchangeService extends AbstractLifecycleComponent {
      */
     @Nullable
     public ExchangeSinkHandler createSinkHandlerIfNotFinished(String exchangeId, int maxBufferSize) {
-        ExchangeSinkHandler existing = sinks.get(exchangeId);
-        if (existing != null) {
-            return existing;
+        final ExchangeSinkHandler sinkHandler;
+        // Under the lock, so that the coordinator's close either finds the sink or is seen here, see rememberSourcesFinishedIfNoSink.
+        synchronized (pendingFetchesLock) {
+            ExchangeSinkHandler existing = sinks.get(exchangeId);
+            if (existing != null) {
+                return existing;
+            }
+            if (sourcesFinishedSinks.containsKey(exchangeId)) {
+                sinkHandler = null;
+            } else if (fetchCancelledSinks.containsKey(exchangeId)) {
+                // As in getSinkHandlerIfOpen: the coordinator may still count on the results, so the request fails rather than
+                // run on a sink that no fetch will read.
+                throw new TaskCancelledException("exchange [" + exchangeId + "] was removed because a fetch for it was cancelled");
+            } else {
+                sinkHandler = new ExchangeSinkHandler(maxBufferSize, threadPool.relativeTimeInMillisSupplier());
+                sinks.put(exchangeId, sinkHandler);
+            }
         }
-        if (sourcesFinishedSinks.containsKey(exchangeId)) {
+        if (sinkHandler == null) {
             finishPendingFetches(exchangeId);
             return null;
         }
-        if (fetchCancelledSinks.containsKey(exchangeId)) {
-            // As in getSinkHandlerIfOpen: the coordinator may still count on the results, so the request fails rather than
-            // run on a sink that no fetch will read.
-            throw new TaskCancelledException("exchange [" + exchangeId + "] was removed because a fetch for it was cancelled");
-        }
-        ExchangeSinkHandler sinkHandler = new ExchangeSinkHandler(maxBufferSize, threadPool.relativeTimeInMillisSupplier());
-        ExchangeSinkHandler raced = sinks.putIfAbsent(exchangeId, sinkHandler);
-        if (raced != null) {
-            return raced;
-        }
         attachPendingFetches(exchangeId, sinkHandler);
         return sinkHandler;
+    }
+
+    /**
+     * Records that the coordinator finished an exchange that has no sink, so that the compute request does not create one
+     * afterwards. Returns the sink instead when the compute request created it in the meantime: the close must then finish
+     * that sink, which nothing else would until the inactive sink reaper.
+     */
+    @Nullable
+    private ExchangeSinkHandler rememberSourcesFinishedIfNoSink(String exchangeId) {
+        synchronized (pendingFetchesLock) {
+            ExchangeSinkHandler created = sinks.get(exchangeId);
+            if (created == null) {
+                rememberSourcesFinished(exchangeId);
+            }
+            return created;
+        }
     }
 
     /** Hands the fetches that arrived before the sink to the sink that now exists. */
@@ -535,18 +555,23 @@ public final class ExchangeService extends AbstractLifecycleComponent {
                     new ChannelActionListener<ExchangeResponse>(channel).onFailure(e);
                 }
             };
-            final ExchangeSinkHandler sinkHandler = sinks.get(exchangeId);
-            if (sinkHandler == null) {
-                if (request.sourcesFinished() && (request.waitForSink() || fetchCancelledSinks.containsKey(exchangeId))) {
-                    // The coordinator has stopped reading. Either it is done before the compute request created the sink, and the
-                    // request must not create it (createSinkHandlerIfNotFinished), or a cancelled fetch removed the sink before
-                    // this close, and the close is recorded as it is for a sink that is still there. In both cases a late compute
-                    // request completes empty, and fetches parked for the sink are finished right here. A close for any other id
-                    // leaves nothing behind.
-                    rememberSourcesFinished(exchangeId);
+            ExchangeSinkHandler found = sinks.get(exchangeId);
+            if (found == null && request.sourcesFinished() && (request.waitForSink() || fetchCancelledSinks.containsKey(exchangeId))) {
+                // The coordinator has stopped reading. Either it is done before the compute request created the sink, and the
+                // request must not create it (createSinkHandlerIfNotFinished), or a cancelled fetch removed the sink before
+                // this close, and the close is recorded as it is for a sink that is still there. In both cases a late compute
+                // request completes empty, and fetches parked for the sink are finished right here. A close for any other id
+                // leaves nothing behind. A sink that the compute request created since the lookup is closed like any other.
+                found = rememberSourcesFinishedIfNoSink(exchangeId);
+                if (found == null) {
                     finishPendingFetches(exchangeId);
                     listener.onResponse(new ExchangeResponse(null, true));
-                } else if (request.waitForSink() && mustWaitForSink(exchangeId)) {
+                    return;
+                }
+            }
+            final ExchangeSinkHandler sinkHandler = found;
+            if (sinkHandler == null) {
+                if (request.waitForSink() && mustWaitForSink(exchangeId)) {
                     parkFetch(exchangeId, listener, (CancellableTask) exchangeTask);
                 } else {
                     listener.onResponse(new ExchangeResponse(null, true));

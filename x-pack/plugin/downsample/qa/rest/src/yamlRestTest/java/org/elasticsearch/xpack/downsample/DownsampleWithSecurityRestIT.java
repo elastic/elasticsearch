@@ -31,8 +31,6 @@ public class DownsampleWithSecurityRestIT extends ESClientYamlSuiteTestCase {
         .setting("xpack.security.enabled", "true")
         .rolesFile(Resource.fromClasspath("roles.yml"))
         .user(USERNAME, PASSWORD)
-        // A user with index privileges only, see downsample-with-security/10_basic.yml
-        .user("downsample_limited_user", "limited-password", "downsample_limited_role", false)
         // A user that manages a source it cannot read, see downsample-with-security/10_basic.yml
         .user("downsample_unreadable_source_user", "unreadable-password", "downsample_unreadable_source_role", false)
         // A user with the same privileges on a data stream and on the targets, see downsample-with-security/10_basic.yml

@@ -389,11 +389,9 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
 
     public void testAReadBelowTheFirstStoredRowOfAnOverflowStreamIsRejected() throws Exception {
         // As the POST stores a stream with store: overflow when its limit is in the fourth page: the first three pages, 60 rows,
-        // were sent to the client and never stored, and the pages from the fourth on are stored with their own seq and offset.
+        // were sent to the client and never stored, and the pages from the fourth on are stored from seq 0 with their own offset.
         Writer writer = createStream("overflow");
-        writer.pages = 3;
         writer.rows = 60;
-        writer.pagesChecked = 3;
         writer.append(40).complete();
         String id = id("overflow");
         assertThat("from the first stored row", getFrom(readNode, id, "offset", "60").values(), equalTo(range(60, 100)));
@@ -765,7 +763,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
             }
             Page page = new Page(pageFactory.newLongArrayVector(values, pageRows).asBlock());
             try {
-                writer.appendPage(pages, rows, page);
+                writer.appendPage(rows, page);
             } finally {
                 page.releaseBlocks();
             }
@@ -782,7 +780,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         }
 
         Writer complete() {
-            writer.markComplete(false, 5, pages, rows);
+            writer.markComplete(false, 5, rows);
             status = StreamMetadata.Status.COMPLETE;
             return this;
         }

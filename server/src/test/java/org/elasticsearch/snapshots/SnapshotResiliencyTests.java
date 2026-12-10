@@ -215,21 +215,28 @@ public class SnapshotResiliencyTests extends ESTestCase {
         // Initialize repository generation tracking so both requests can enqueue their master tasks synchronously.
         getRepositoryData(master.repositoriesService().repository(DEFAULT_PROJECT_ID, repoName));
 
-        final String policy = "test-policy";
-        final var slmRequest = new CreateSnapshotRequest(TEST_REQUEST_TIMEOUT, repoName, "slm-snapshot").userMetadata(
+        final var policy = "test-policy";
+        final var slmSnapshotName = randomSnapshotName();
+        final var slmRequest = new CreateSnapshotRequest(TEST_REQUEST_TIMEOUT, repoName, slmSnapshotName).userMetadata(
             Map.of(SnapshotsService.POLICY_ID_METADATA_FIELD, policy)
         );
-        final var slmSnapshot = new Snapshot(DEFAULT_PROJECT_ID, repoName, new SnapshotId(slmRequest.snapshot(), slmRequest.uuid()));
         final var registrationObserved = ClusterServiceUtils.addTemporaryStateListener(clusterService, state -> {
             if (state.metadata()
                 .getProject(DEFAULT_PROJECT_ID)
                 .custom(RegisteredPolicySnapshots.TYPE, RegisteredPolicySnapshots.EMPTY)
                 .getSnapshotsByPolicy(policy)
-                .contains(slmSnapshot.getSnapshotId()) == false) {
+                .stream()
+                .noneMatch(s -> Objects.equals(s.getName(), slmSnapshotName))) {
                 return false;
             }
-            assertNotNull(SnapshotsInProgress.get(state).snapshot(slmSnapshot));
-            return true;
+            for (var repoEntries : SnapshotsInProgress.get(state).entriesByRepo(DEFAULT_PROJECT_ID)) {
+                for (var snapshotInProgress : repoEntries) {
+                    if (Objects.equals(snapshotInProgress.snapshot().getSnapshotId().getName(), slmSnapshotName)) {
+                        return true;
+                    }
+                }
+            }
+            throw new AssertionError("SLM snapshot registered before start");
         });
 
         clusterService.submitUnbatchedStateUpdateTask("advance pending repository generation", new ClusterStateUpdateTask() {

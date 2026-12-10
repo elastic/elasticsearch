@@ -3902,7 +3902,11 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 if (slices.isRestricted() == false) {
                     throw new SearchSliceMissingException("knn search on field [" + name() + "]");
                 }
-                if (indexOptions instanceof BBQIVFIndexOptions && resolved instanceof ResolvedVector.Bits == false) {
+                // Only the ES970 (and newer) DiskBBQ formats lay vectors out per slice. Older indices keep their
+                // ES950/ES940 format, so they restrict to the slice with a filter like every other index type.
+                if (indexOptions instanceof BBQIVFIndexOptions
+                    && indexVersionCreated.onOrAfter(IndexVersions.DISK_BBQ_ES970_FORMAT)
+                    && resolved instanceof ResolvedVector.Bits == false) {
                     sliceIds = toSliceIds(slices);
                 } else {
                     filter = filterBySlice(filter, context.sliceFilter());

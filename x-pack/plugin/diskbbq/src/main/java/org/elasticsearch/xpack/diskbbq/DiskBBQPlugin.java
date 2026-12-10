@@ -85,8 +85,11 @@ public class DiskBBQPlugin extends Plugin implements InternalVectorFormatProvide
                     boolean onDiskMerge = diskbbq.isOnDiskMerge();
                     boolean doPrecondition = diskbbq.doPrecondition();
                     int flatIndexThreshold = diskbbq.getFlatIndexThreshold();
-                    final String sliceField = indexSettings.isSliceEnabled() ? SliceIndexing.SLICE_KEY_FIELD_NAME : null;
                     IndexVersion indexVersionCreated = indexSettings.getIndexVersionCreated();
+                    // Lay vectors out per slice only on indices whose kNN queries search per slice; older slice indices
+                    // restrict to a slice with a filter (see DenseVectorFieldType#createKnnQuery), even in ESNext segments.
+                    final String sliceField = indexSettings.isSliceEnabled()
+                        && indexVersionCreated.onOrAfter(IndexVersions.DISK_BBQ_ES970_FORMAT) ? SliceIndexing.SLICE_KEY_FIELD_NAME : null;
                     boolean experimentalFeaturesEnabled = IndexSettings.DENSE_VECTOR_EXPERIMENTAL_FEATURES_SETTING.get(
                         indexSettings.getSettings()
                     );

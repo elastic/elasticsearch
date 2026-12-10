@@ -54,8 +54,9 @@ import java.util.function.IntConsumer;
  * looks at the file type.
  *
  * <p>Async reads are filled by the cache's fill pool through a second delegate object, because a fill may outlive the read that
- * started it; closing this object closes that one, which ends the fills it started. Blocking reads ({@link #readBytes} and streams) fill their own gaps on the reading thread through this object's
- * delegate, so closing the stream or this object ends the fill as it would end an uncached read.
+ * started it; closing this object closes that one, which ends the fills it started. Blocking reads ({@link #readBytes} and
+ * streams) fill their own gaps on the reading thread through this object's delegate, so closing the stream or this object ends
+ * the fill as it would end an uncached read.
  *
  * <p>The executor an async read is given runs only reads that go around the cache. A hit completes on the calling thread and a miss
  * on the thread that filled it: the fill pool, or the thread of a blocking read that was filling the same bytes. A native async read

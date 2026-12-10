@@ -99,7 +99,7 @@ The following settings can be used to customize the [OTLP endpoint](docs-content
 `xpack.otel_data.registry.enabled`
 :   Specifies whether OpenTelemetry related index templates should be created on startup. Defaults to *true*.
 
-`xpack.otel_data.histogram_field_type` {applies_to}`stack: preview =9.3, ga 9.4+` {applies_to}`serverless: ga`
+`xpack.otel_data.histogram_field_type` {applies_to}`serverless: ga` {applies_to}`stack: preview =9.3, ga 9.4+`
 :   Defines how OTLP histograms are mapped in Elasticsearch.
     Valid values are:
 
@@ -108,7 +108,7 @@ The following settings can be used to customize the [OTLP endpoint](docs-content
 
     The default depends on the version of your deployment:
 
-    * {applies_to}`stack: ga 9.4+` {applies_to}`serverless: ga` `exponential_histogram`
+    * {applies_to}`serverless: ga` {applies_to}`stack: ga 9.4+` `exponential_histogram`
     * {applies_to}`stack: preview =9.3` `histogram`
 
 ## Reindex settings [reindex-settings]

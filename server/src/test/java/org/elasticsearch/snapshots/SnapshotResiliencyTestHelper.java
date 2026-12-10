@@ -1330,7 +1330,6 @@ public class SnapshotResiliencyTestHelper {
                 return repositoriesService;
             }
 
-            /** Returns the snapshot service so tests can submit requests without a transport hop. */
             public SnapshotsService snapshotsService() {
                 return snapshotsService;
             }

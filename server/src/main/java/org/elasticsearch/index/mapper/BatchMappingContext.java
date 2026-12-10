@@ -111,6 +111,11 @@ public final class BatchMappingContext implements Releasable {
      *     "data stream timestamp field [@timestamp] is missing" error from
      *     {@link DataStreamTimestampFieldMapper#extractTimestampValue})
      */
+    /** Whether the {@code @timestamp} column has been recorded, so that {@link #timestamps()} returns it. */
+    public boolean hasTimestamps() {
+        return timestamps != null;
+    }
+
     public EscfLongColumn timestamps() {
         if (timestamps == null) {
             throw new IllegalArgumentException(

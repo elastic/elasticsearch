@@ -2,21 +2,21 @@ import { readFileSync, readdirSync, statSync } from "fs";
 import { join } from "path";
 import { describe, expect, test } from "vitest";
 
-// checkPartN only runs the share of `check` that .ci/test-parts/assignment.json gives part N, so a
-// pipeline that runs some parts but not all of them silently skips tests. These checks keep every
-// pipeline in step with the assignment's part count.
+// Each part task only runs the share of its suite that .ci/test-parts/<suite>.json gives that part, so a pipeline
+// that runs some parts but not all of them silently skips tests. These checks keep every pipeline in step with the
+// assignments' part counts.
 
 const PROJECT_ROOT = join(import.meta.dirname, "..", "..");
 const PIPELINES = join(PROJECT_ROOT, ".buildkite", "pipelines");
-const readPartCount = (): number => {
-  const assignment: unknown = JSON.parse(readFileSync(join(PROJECT_ROOT, ".ci", "test-parts", "assignment.json"), "utf-8"));
+const readPartCount = (suite: string): number => {
+  const assignment: unknown = JSON.parse(readFileSync(join(PROJECT_ROOT, ".ci", "test-parts", `${suite}.json`), "utf-8"));
   if (typeof assignment !== "object" || assignment === null || !("parts" in assignment) || typeof assignment.parts !== "number") {
-    throw new Error("assignment.json has no numeric 'parts'");
+    throw new Error(`${suite}.json has no numeric 'parts'`);
   }
   return assignment.parts;
 };
-const PARTS = readPartCount();
-const ALL_PARTS = Array.from({ length: PARTS }, (_, i) => i + 1);
+const allParts = (suite: string): number[] => Array.from({ length: readPartCount(suite) }, (_, i) => i + 1);
+const ALL_PARTS = allParts("check");
 
 const pipelineFiles = (dir: string): string[] =>
   readdirSync(dir).flatMap((name) => {
@@ -54,6 +54,27 @@ describe("CI parts", () => {
     expect([...byVariant.keys()].sort()).toEqual(["", "-arm", "-fips", "-fips-140-3", "-windows"]);
     for (const [variant, parts] of byVariant) {
       expect(parts.sort((a, b) => a - b), `part-N${variant}.yml`).toEqual(ALL_PARTS);
+    }
+  });
+
+  // the BWC and upgrade jobs name their parts one by one or in PART matrices; every job must run all of them
+  const partSets = (text: string, task: string): number[][] => {
+    const sorted = (parts: number[]): number[] => [...new Set(parts)].sort((a, b) => a - b);
+    const named = [...text.matchAll(new RegExp(`\\b${task}(\\d+)\\b`, "g"))].map((m) => Number(m[1]));
+    const matrices = [...text.matchAll(/PART: \[([^\]]*)\]/g)].map((m) => sorted([...m[1].matchAll(/\d+/g)].map((n) => Number(n[0]))));
+    return [...(named.length > 0 ? [sorted(named)] : []), ...matrices];
+  };
+
+  test.each([
+    ["bwc", "bwcTestPart", ".buildkite/pipelines/pull-request/bwc-snapshots.yml"],
+    ["bwc", "bwcTestPart", ".buildkite/pipelines/pull-request/later-branch-bwc.yml"],
+    ["bc-upgrade", "bcUpgradeTestPart", ".buildkite/scripts/run-pr-upgrade-tests.sh"],
+    ["bc-upgrade", "bcUpgradeTestPart", ".buildkite/scripts/run-bc-upgrade-tests.sh"],
+  ])("%s parts: %s in %s runs all of them", (suite, task, file) => {
+    const sets = partSets(readFileSync(join(PROJECT_ROOT, file), "utf-8"), task);
+    expect(sets.length, file).toBeGreaterThan(0);
+    for (const parts of sets) {
+      expect(parts, file).toEqual(allParts(suite));
     }
   });
 });

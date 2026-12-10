@@ -3789,7 +3789,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     private void releaseOperator() {
         if (operatorRefCount.decrementAndGet() == 0) {
             if (sliceQueue != null) {
-                sliceQueue.dropPrefetch();
+                sliceQueue.close();
             }
             closeDynamicThreshold();
             FormatReaders.closeDistinctFrom(formatReader, registryPrototype);

@@ -2641,9 +2641,6 @@ public class LocalExecutionPlanner {
          * zero splits: refill may still find survivors. instanceCount stays at least 1 so one driver starts.
          */
         boolean useSliceQueue = splitCount > 0 || listingContinuation != null;
-        if (useSliceQueue) {
-            sliceQueue = new ExternalSliceQueue(externalSource.splits(), listingContinuation);
-        }
         int taskConcurrency = context.queryPragmas().taskConcurrency(context.settings());
         if (splitCount > 1) {
             instanceCount = limitDriverCount(pushedLimit, splitCount, taskConcurrency);
@@ -2664,8 +2661,24 @@ public class LocalExecutionPlanner {
         // splits. limitDriverCount(splitCount<=1) would start a single driver and refill would feed it
         // alone. LIMIT-only paging, including unpushed WHERE | LIMIT (filter not pushed so LIMIT is
         // not either, pushedLimit == NO_LIMIT), keeps the existing driver count.
-        if (listingContinuation != null && pushedLimit == FormatReader.NO_LIMIT && context.reducingExternalScan()) {
+        int lowWater = 0;
+        int coalesceFloor = 0;
+        // The scan fragment often has no AggregateExec/TopNExec (those sit above the exchange),
+        // so reducingExternalScan is false there. ListingContinuation.reducing is the coordinator
+        // stamp from requestPagedListing; the request pragma is not a reducer signal (unpushed
+        // WHERE | LIMIT also has a continuation and NO_LIMIT).
+        if (listingContinuation != null
+            && pushedLimit == FormatReader.NO_LIMIT
+            && (context.reducingExternalScan() || listingContinuation.reducing())) {
             instanceCount = Math.max(1, taskConcurrency);
+            lowWater = instanceCount;
+            // Page 1 was coalesced with ComputeService.externalCoalesceFloor (task_concurrency
+            // times eligible workers). Refill pages use this node's instanceCount. Coordinator-only
+            // and single-node scans are the same value; a later multi-node hop is Step 3.
+            coalesceFloor = instanceCount;
+        }
+        if (useSliceQueue) {
+            sliceQueue = new ExternalSliceQueue(externalSource.splits(), listingContinuation, lowWater, coalesceFloor);
         }
         int effectiveBufferSize = externalSourceBufferSize(scanBoundingLimit, instanceCount, pageSize);
         // Hive-style partition column names from the serialized PARTITION_COLUMNS_KEY stamp via the
@@ -3511,7 +3524,10 @@ public class LocalExecutionPlanner {
             context.plannerSettings,
             configuration
         );
-        return source.with(new NestedExpandOperator.Factory(docChannel, children, expand.path(), types), layout.build());
+        return source.with(
+            new NestedExpandOperator.Factory(docChannel, children, expand.path(), context.pageSize(expand, expand.estimatedRowSize())),
+            layout.build()
+        );
     }
 
     private PhysicalOperation planTimeSeriesCollapse(TimeSeriesCollapseExec collapse, LocalExecutionPlannerContext context) {

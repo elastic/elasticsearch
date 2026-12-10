@@ -118,8 +118,10 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BooleanSupplier;
@@ -885,6 +887,11 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         @Nullable
         private final UnmappedFields.Walk sourceWalk;
         private final LongAdder rowsEmitted;
+        /**
+         * The source loaders of this shard, by the paths they load. Every driver that reads the shard for the request shares
+         * them, see {@link #newSourceLoader}.
+         */
+        private final Map<Set<String>, SourceLoader> sourceLoaders;
 
         public DefaultShardContext(int index, Releasable releasable, SearchExecutionContext ctx, AliasFilter aliasFilter) {
             this(index, releasable, ctx, aliasFilter, new LongAdder());
@@ -906,6 +913,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             this.shardSearchStats = ctx.stats();
             this.sourceWalk = null;
             this.rowsEmitted = rowsEmitted;
+            this.sourceLoaders = new ConcurrentHashMap<>();
         }
 
         private DefaultShardContext(DefaultShardContext context, UnmappedFields.Walk sourceWalk) {
@@ -917,6 +925,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             this.shardSearchStats = context.shardSearchStats;
             this.sourceWalk = sourceWalk;
             this.rowsEmitted = context.rowsEmitted;
+            this.sourceLoaders = context.sourceLoaders;
         }
 
         /** This context, reading the fields it reads from {@code _source} through {@code sourceWalk} when it reads them. */
@@ -1064,8 +1073,28 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             return shardIdentifier;
         }
 
+        /**
+         * The loader for {@code sourcePaths}, built on the first call for them and shared by every later one. Building a
+         * synthetic source loader builds the loader of every mapped field once, and each driver reading the shard would
+         * otherwise build its own.
+         * <p>
+         *     Sharing one loader between drivers that run at the same time is safe because a loader built here keeps no
+         *     state of a read: it never loads nested documents, and ES|QL never announces documents to it. Each
+         *     {@link SourceLoader.Leaf} it builds belongs to one driver. Concurrent segment search shares a loader between
+         *     threads the same way, see {@code ConcurrentSegmentSourceProvider}. Its {@link SourceFilter} compiles its
+         *     automata on first use without a lock, which is safe because an automaton only has final fields.
+         * </p>
+         */
         @Override
         public SourceLoader newSourceLoader(Set<String> sourcePaths) {
+            if (sourcePaths == null) {
+                // the whole document, which is rare enough to build each time
+                return buildSourceLoader(null);
+            }
+            return sourceLoaders.computeIfAbsent(Set.copyOf(sourcePaths), this::buildSourceLoader);
+        }
+
+        private SourceLoader buildSourceLoader(@Nullable Set<String> sourcePaths) {
             var filter = buildSourceFilter(sourcePaths, ctx.getMappingLookup(), ctx.getIndexSettings());
             return ctx.newSourceLoader(filter, false);
         }

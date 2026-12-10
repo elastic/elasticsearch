@@ -326,6 +326,14 @@ public class ValuesSourceReaderOperator extends AbstractPageMappingToIteratorOpe
     private SourceLoader sourceLoader;
 
     /**
+     * The source leaf the last page of one segment loaded with, so the next page of that segment loads on with it, or
+     * {@code null}. Building a synthetic source leaf builds the loader of every field and opens their doc values, which
+     * costs more than loading a few dozen documents. The fetch phase reads a segment in pages that small.
+     */
+    @Nullable
+    private KeptSourceLeaf keptSourceLeaf;
+
+    /**
      * The maximum raw byte size of _source observed so far. This persists across pages so
      * the pre-reservation for source parsing overhead can protect even the first (and only)
      * document in a page. On a 512MB JVM, jumboBytes is ~512KB, so each 5MB text field
@@ -497,6 +505,36 @@ public class ValuesSourceReaderOperator extends AbstractPageMappingToIteratorOpe
         return sourceLoader;
     }
 
+    /**
+     * A leaf of {@code loader} for {@code ctx} that can load {@code firstDoc} and the documents after it: the one
+     * {@link #keepSourceLeaf} kept if it can, or a new one. A leaf only moves forwards, like the doc values it reads,
+     * and stays on the thread that built it, like {@link BlockLoader.Reader#canReuse}. Hand it back to
+     * {@link #keepSourceLeaf} once the page loaded.
+     */
+    SourceLoader.Leaf takeSourceLeaf(SourceLoader loader, LeafReaderContext ctx, int firstDoc) throws IOException {
+        KeptSourceLeaf kept = keptSourceLeaf;
+        // Out until the page loads, so a page that fails never leaves a leaf at an unknown document
+        keptSourceLeaf = null;
+        if (kept != null && kept.canLoad(loader, ctx, firstDoc)) {
+            return kept.leaf;
+        }
+        return loader.leaf(ctx, null);
+    }
+
+    /**
+     * Keeps {@code leaf}, which {@link #takeSourceLeaf} gave for {@code loader} and {@code ctx} and which loaded no
+     * document after {@code lastDoc}, for the next page.
+     */
+    void keepSourceLeaf(SourceLoader loader, LeafReaderContext ctx, SourceLoader.Leaf leaf, int lastDoc) {
+        keptSourceLeaf = new KeptSourceLeaf(loader, ctx, leaf, Thread.currentThread(), lastDoc);
+    }
+
+    private record KeptSourceLeaf(SourceLoader loader, LeafReaderContext ctx, SourceLoader.Leaf leaf, Thread thread, int lastDoc) {
+        boolean canLoad(SourceLoader loader, LeafReaderContext ctx, int firstDoc) {
+            return this.loader == loader && this.ctx == ctx && thread == Thread.currentThread() && lastDoc <= firstDoc;
+        }
+    }
+
     void positionFieldWork(int shard, int segment, int firstDoc) {
         if (lastShard == shard) {
             if (lastSegment == segment) {
@@ -554,6 +592,7 @@ public class ValuesSourceReaderOperator extends AbstractPageMappingToIteratorOpe
 
     @Override
     public void close() {
+        keptSourceLeaf = null;
         if (sourceLoadingReservation > 0) {
             driverContext.blockFactory().adjustBreaker(-sourceLoadingReservation);
             sourceLoadingReservation = 0;

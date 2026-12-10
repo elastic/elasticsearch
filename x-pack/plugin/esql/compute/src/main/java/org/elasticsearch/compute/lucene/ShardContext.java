@@ -50,7 +50,12 @@ public interface ShardContext extends RefCounted {
     String shardIdentifier();
 
     /**
-     * Build something to load source {@code _source}.
+     * Something to load {@code _source}, restricted to {@code sourcePaths}, or the whole document if they are
+     * {@code null} or empty.
+     * <p>
+     *     It may be the loader an earlier call returned, which another driver uses at the same time. So callers build
+     *     each {@link SourceLoader.Leaf} without the documents they will load and never call {@link SourceLoader#announce}.
+     * </p>
      */
     SourceLoader newSourceLoader(Set<String> sourcePaths);
 

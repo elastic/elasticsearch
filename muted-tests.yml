@@ -622,11 +622,6 @@ tests:
   - :x-pack:plugin:esql:test
   method: testSimpleLargeInput
   issue: https://github.com/elastic/elasticsearch/issues/167981
-- class: org.elasticsearch.xpack.test.rest.XPackRestIT
-  tasks:
-  - :x-pack:plugin:yamlRestTest
-  method: test {yaml=terms_enum/10_basic/Test security}
-  issue: https://github.com/elastic/elasticsearch/issues/167988
 - class: org.elasticsearch.xpack.esql.CsvIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest

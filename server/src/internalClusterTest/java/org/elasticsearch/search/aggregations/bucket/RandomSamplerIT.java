@@ -120,7 +120,8 @@ public class RandomSamplerIT extends ESIntegTestCase {
         double[] sampleMonotonicValue = new double[1];
         double[] sampleNumericValue = new double[1];
         long[] sampledDocCount = new long[1];
-        double tolerance = 1e-14;
+        // Partial-reduce grouping across shards can shift double averages by a few ULPs.
+        double relativeTolerance = 1e-12;
         // initialize the values
         assertResponse(
             prepareSearch("idx").setPreference("shard:0")
@@ -144,9 +145,9 @@ public class RandomSamplerIT extends ESIntegTestCase {
             double monotonicValue = ((Avg) sampler.getAggregations().get("mean_monotonic")).getValue();
             double numericValue = ((Avg) sampler.getAggregations().get("mean_numeric")).getValue();
             long docCount = sampler.getDocCount();
-            assertEquals(monotonicValue, sampleMonotonicValue[0], tolerance);
-            assertEquals(numericValue, sampleNumericValue[0], tolerance);
-            assertEquals(docCount, sampledDocCount[0]);
+            assertEquals(sampleMonotonicValue[0], monotonicValue, Math.abs(sampleMonotonicValue[0]) * relativeTolerance);
+            assertEquals(sampleNumericValue[0], numericValue, Math.abs(sampleNumericValue[0]) * relativeTolerance);
+            assertEquals(sampledDocCount[0], docCount);
         },
             IntStream.rangeClosed(0, NUM_SAMPLE_RUNS - 1)
                 .mapToObj(

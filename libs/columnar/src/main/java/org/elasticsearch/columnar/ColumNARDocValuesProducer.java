@@ -60,8 +60,11 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
     private final Map<Integer, Column> columns = new HashMap<>();
     private boolean closed = false;
 
-    /** A read-side column: its declared type, how a string column's blobs are framed, and the metadata needed to open it. */
-    private record Column(ColumnarFieldType type, boolean singleValued, ColumnMetadata metadata) {}
+    /**
+     * A read-side column: its declared type, how a string column's blobs are framed, the metadata needed to open it, and the bytes
+     * that metadata takes in the meta file.
+     */
+    private record Column(ColumnarFieldType type, boolean singleValued, ColumnMetadata metadata, long metadataLength) {}
 
     ColumNARDocValuesProducer(SegmentReadState state) throws IOException {
         this.maxDoc = state.segmentInfo.maxDoc();
@@ -82,7 +85,8 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
                     state.segmentSuffix
                 );
                 for (int fieldNumber = meta.readInt(); fieldNumber != -1; fieldNumber = meta.readInt()) {
-                    columns.put(fieldNumber, readColumn(ColumnarFieldType.fromId(meta.readByte()), meta, metaVersion));
+                    final long entryStart = meta.getFilePointer() - Integer.BYTES;
+                    columns.put(fieldNumber, readColumn(ColumnarFieldType.fromId(meta.readByte()), meta, metaVersion, entryStart));
                 }
             } catch (Throwable e) {
                 priorException = e;
@@ -156,12 +160,17 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
         }
     }
 
-    private Column readColumn(ColumnarFieldType type, ChecksumIndexInput meta, final FormatVersion formatVersion) throws IOException {
+    private Column readColumn(ColumnarFieldType type, ChecksumIndexInput meta, final FormatVersion formatVersion, long entryStart)
+        throws IOException {
         return switch (type) {
-            case LONG, DOUBLE -> new Column(type, false, NumericColumnMetadata.readFrom(meta, maxDoc, formatVersion));
+            case LONG, DOUBLE -> {
+                final NumericColumnMetadata numeric = NumericColumnMetadata.readFrom(meta, maxDoc, formatVersion);
+                yield new Column(type, false, numeric, meta.getFilePointer() - entryStart);
+            }
             case STRING -> {
                 final boolean singleValued = readSingleValued(meta);
-                yield new Column(type, singleValued, StringColumnMetadata.readFrom(meta, maxDoc, formatVersion));
+                final StringColumnMetadata string = StringColumnMetadata.readFrom(meta, maxDoc, formatVersion);
+                yield new Column(type, singleValued, string, meta.getFilePointer() - entryStart);
             }
         };
     }
@@ -228,6 +237,16 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
     }
 
     @Override
+    public boolean visitDiskUsage(FieldInfo field, Visitor visitor) {
+        final Column column = columns.get(field.number);
+        if (column == null || column.metadata().visitDiskUsage(visitor) == false) {
+            return false;
+        }
+        visitor.docValuesMetadata(column.metadataLength());
+        return true;
+    }
+
+    @Override
     public DocValuesSkipper getSkipper(FieldInfo field) {
         // Deliberately unsupported: a ColumNAR column is exposed as a BINARY field, and a BINARY field
         // cannot carry a Lucene skip index, so Lucene never calls this. Range pushdown does not rely on
@@ -240,12 +259,6 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
         return new UnsupportedOperationException(
             "ColumNAR is a binary doc-values format and does not serve " + shape + " doc values; read the column at getBinary"
         );
-    }
-
-    /** Sizes are not kept per column, so a scan of the values reports them; only the filters are told apart. */
-    @Override
-    public boolean visitDiskUsage(FieldInfo field, Visitor visitor) {
-        return false;
     }
 
     @Override

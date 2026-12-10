@@ -54,12 +54,23 @@ public record FormatVersion(int version) {
     public static final FormatVersion VERSION_SKIP_INDEX_PLAIN = new FormatVersion(1);
 
     /**
+     * The metadata records how many bytes each of its blocks of values occupies in the data file, which it kept only the
+     * start of before: the values of a numeric column, the values of a block sequence, and the chunks of a chunked byte
+     * stream. A reader of older metadata does not know them, so it cannot say how much disk those parts use without reading
+     * them.
+     */
+    public static final FormatVersion VERSION_VALUES_LENGTH = new FormatVersion(2);
+
+    /** The length a reader reports for a part whose length the metadata of its format version does not record. */
+    public static final long UNKNOWN_LENGTH = -1;
+
+    /**
      * A dictionary column's metadata records, after its escape ranks, whether the Bloom filters of its escaped values are
      * in the skip index, and where. A column with escapes may then keep the bounds of its ordinals, which an older reader
      * would take to hold no escape. Membership filters on plain chunks are written at this version too. {@link #BASELINE}
      * and {@link #VERSION_SKIP_INDEX_PLAIN} metadata have none of this.
      */
-    public static final FormatVersion VERSION_MEMBERSHIP_FILTER = new FormatVersion(2);
+    public static final FormatVersion VERSION_MEMBERSHIP_FILTER = new FormatVersion(3);
 
     /** The layout a new segment is written in. */
     public static final FormatVersion CURRENT = VERSION_MEMBERSHIP_FILTER;

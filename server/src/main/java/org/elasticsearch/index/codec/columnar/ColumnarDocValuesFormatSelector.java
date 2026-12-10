@@ -62,12 +62,16 @@ public final class ColumnarDocValuesFormatSelector {
     }
 
     /**
-     * The layout new segments of an index are written in. An index created before {@link IndexVersions#COLUMNAR_MEMBERSHIP_FILTER}
-     * keeps the layout its nodes could all read when it was created, so a node that does not know the newer one never receives it.
+     * The layout new segments of an index are written in. An index created before {@link IndexVersions#COLUMNAR_MEMBERSHIP_FILTER},
+     * {@link IndexVersions#COLUMNAR_VALUES_LENGTH} or {@link IndexVersions#COLUMNAR_PLAIN_SKIP_INDEX} keeps the layout its nodes could
+     * all read when it was created, so a node that does not know the newer one never receives it.
      */
     static FormatVersion writeVersion(final IndexVersion indexVersionCreated) {
         if (indexVersionCreated.onOrAfter(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER)) {
             return FormatVersion.VERSION_MEMBERSHIP_FILTER;
+        }
+        if (indexVersionCreated.onOrAfter(IndexVersions.COLUMNAR_VALUES_LENGTH)) {
+            return FormatVersion.VERSION_VALUES_LENGTH;
         }
         return indexVersionCreated.onOrAfter(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX)
             ? FormatVersion.VERSION_SKIP_INDEX_PLAIN

@@ -219,13 +219,13 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
         });
     }
 
-    public void testTheCurrentLayoutAddsOnlyTheSkipperKindByte() throws IOException {
+    public void testVersionOneAddsOnlyTheSkipperKindByte() throws IOException {
         final BytesRef[] docValues = uniqueValues(between(50, 400));
         withColumn(singleValued(docValues), NO_SUMMARY, (metadata, reader) -> {
             assertFalse(metadata.hasSummary());
             assertNull(plainOf(metadata).skipper());
             final byte[] baseline = written(metadata, FormatVersion.BASELINE);
-            final byte[] current = written(metadata, FormatVersion.CURRENT);
+            final byte[] current = written(metadata, FormatVersion.VERSION_SKIP_INDEX_PLAIN);
             final int presence = presenceOffset(baseline);
             assertEquals(baseline.length + 1, current.length);
             assertEquals("no skipper", 0, current[presence]);
@@ -267,19 +267,23 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
         final BytesRef[] docValues = uniqueValues(between(50, 400));
         withColumn(singleValued(docValues), NO_SUMMARY, (metadata, reader) -> {
             assertFalse(metadata.hasSummary());
-            final byte[] current = written(metadata, FormatVersion.CURRENT);
+            final byte[] current = written(metadata, FormatVersion.VERSION_SKIP_INDEX_PLAIN);
             final int presence = presenceOffset(written(metadata, FormatVersion.BASELINE));
             final byte unknown = randomFrom((byte) 3, (byte) 127, (byte) -1);
             current[presence] = unknown;
             final CorruptIndexException e = expectThrows(
                 CorruptIndexException.class,
-                () -> StringColumnMetadata.readFrom(new ByteArrayDataInput(current), docValues.length, FormatVersion.CURRENT)
+                () -> StringColumnMetadata.readFrom(
+                    new ByteArrayDataInput(current),
+                    docValues.length,
+                    FormatVersion.VERSION_SKIP_INDEX_PLAIN
+                )
             );
             assertThat(e.getMessage(), containsString("unknown plain skip kind [" + unknown + "]"));
         });
     }
 
-    public void testADictionaryColumnIsTheSameInBothVersions() throws IOException {
+    public void testADictionaryColumnIsTheSameInBaselineAndVersionOne() throws IOException {
         final BytesRef[] docValues = new BytesRef[between(50, 400)];
         for (int d = 0; d < docValues.length; d++) {
             docValues[d] = new BytesRef(randomBoolean() ? "head" : "tail");
@@ -292,7 +296,7 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
             new DictionaryPolicy(512 * 1024, 0.0, Double.MAX_VALUE),
             (metadata, reader) -> {
                 assertEquals(StringColumnLayout.DICTIONARY, metadata.layout());
-                assertArrayEquals(written(metadata, FormatVersion.BASELINE), written(metadata, FormatVersion.CURRENT));
+                assertArrayEquals(written(metadata, FormatVersion.BASELINE), written(metadata, FormatVersion.VERSION_SKIP_INDEX_PLAIN));
             }
         );
     }
@@ -327,10 +331,16 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
                     dictionaryOf(StringColumnMetadata.readFrom(new ByteArrayDataInput(without), docValues.length, version)).escapeFilters()
                 );
                 // The versions before it have no room for the presence byte, so what they write is what they always did.
-                for (FormatVersion older : new FormatVersion[] { FormatVersion.BASELINE, FormatVersion.VERSION_SKIP_INDEX_PLAIN }) {
+                for (FormatVersion older : new FormatVersion[] {
+                    FormatVersion.BASELINE,
+                    FormatVersion.VERSION_SKIP_INDEX_PLAIN,
+                    FormatVersion.VERSION_VALUES_LENGTH }) {
                     expectThrows(IllegalStateException.class, () -> written(with, older));
                     final byte[] old = written(dictionary.withEscapeFilters(null), older);
-                    assertEquals(without.length - 1, old.length);
+                    if (older == FormatVersion.VERSION_VALUES_LENGTH) {
+                        // The layout before it is the same but for the presence byte.
+                        assertEquals(without.length - 1, old.length);
+                    }
                     assertNull(
                         dictionaryOf(StringColumnMetadata.readFrom(new ByteArrayDataInput(old), docValues.length, older)).escapeFilters()
                     );

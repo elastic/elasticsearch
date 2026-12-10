@@ -43,8 +43,9 @@ public interface DocValuesDiskUsage {
     boolean visitDiskUsage(FieldInfo field, Visitor visitor) throws IOException;
 
     /**
-     * Bytes of Bloom filters that the doc values of {@code field} keep in a file a scan of the values does not read, which
-     * {@link #visitDiskUsage} does not report when it returns {@code false}. Zero when there are none.
+     * Bytes of Bloom filters that the doc values of {@code field} keep apart from the values. When {@link #visitDiskUsage} returns
+     * {@code true} they are part of what it reports; when it returns {@code false} a scan of the values does not read them. Zero
+     * when there are none.
      */
     default long bloomFilterBytes(FieldInfo field) throws IOException {
         return 0L;

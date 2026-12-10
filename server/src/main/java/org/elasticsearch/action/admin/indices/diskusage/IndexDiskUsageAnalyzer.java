@@ -273,9 +273,13 @@ final class IndexDiskUsageAnalyzer {
                 }
                 final DocValuesSizes sizes = new DocValuesSizes();
                 if (diskUsage.visitDiskUsage(field, sizes)) {
-                    stats.addDocValues(field.name, sizes.dataAndMetadataBytes);
-                    if (field.docValuesSkipIndexType() != DocValuesSkipIndexType.NONE) {
-                        stats.addDocValuesSkipper(field.name, sizes.skipperBytes);
+                    // What the producer reports holds the filters, which are reported on their own, so they are not counted twice.
+                    if (field.docValuesSkipIndexType() == DocValuesSkipIndexType.NONE) {
+                        // A skip index that Lucene does not know of is still doc values data of the field.
+                        stats.addDocValues(field.name, sizes.dataAndMetadataBytes + sizes.skipperBytes - bloomFilterBytes);
+                    } else {
+                        stats.addDocValues(field.name, sizes.dataAndMetadataBytes);
+                        stats.addDocValuesSkipper(field.name, sizes.skipperBytes - bloomFilterBytes);
                     }
                     continue;
                 }

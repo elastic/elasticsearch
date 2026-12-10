@@ -738,8 +738,8 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
 
             final VirtualBatchedCompoundCommit virtualBcc;
             final Optional<IndexShardRoutingTable> shardRoutingTable = shardRoutingFinder.apply(shardId);
-            // reads the timestamp field value range outside the commit state synchronized block (because this does blocking IO)
-            var timestampFieldValueRange = readLuceneSegmentsMetadata(commitState, reference).timestampFieldValueRange();
+            // reads the segments metadata outside the commit state synchronized block (because this does blocking IO)
+            final var segmentsMetadata = readLuceneSegmentsMetadata(commitState, reference);
             synchronized (commitState) {
                 // Have to check under lock before creating vbcc to ensure that the shard has not closed.
                 if (commitState.isClosed()) {
@@ -753,7 +753,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                     IOUtils.closeWhileHandlingException(reference);
                     return;
                 }
-                virtualBcc = commitState.appendCommit(reference, timestampFieldValueRange);
+                virtualBcc = commitState.appendCommit(reference, segmentsMetadata);
                 virtualBcc.addNotifiedSearchNodeIds(
                     shardRoutingTable.map(IndexShardRoutingTable::assignedUnpromotableShards)
                         .orElse(List.of())
@@ -2031,13 +2031,10 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
          * one will be created with the {@link StatelessCommitRef}'s generation and set to be the current
          * before appending.
          * @param reference The reference to be added
-         * @param timestampFieldValueRange The `@timestamp` field value range from the passed-in commit
+         * @param segmentsMetadata The metadata of the segments of the passed-in commit, including its `@timestamp` field value range
          * @return The VBCC that the given {@link StatelessCommitRef} has been added into.
          */
-        private VirtualBatchedCompoundCommit appendCommit(
-            StatelessCommitRef reference,
-            @Nullable TimestampFieldValueRange timestampFieldValueRange
-        ) {
+        private VirtualBatchedCompoundCommit appendCommit(StatelessCommitRef reference, LuceneSegmentsMetadata segmentsMetadata) {
             assert Thread.holdsLock(this);
 
             final String nodeEphemeralId = calculateNodeEphemeralId(reference);
@@ -2054,7 +2051,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                     estimatedMaxHeaderSizeInBytes,
                     uploadStreamHook()
                 );
-                final boolean appended = newVirtualBcc.appendCommit(reference, useInternalFilesReplicatedContent, timestampFieldValueRange);
+                final boolean appended = newVirtualBcc.appendCommit(reference, useInternalFilesReplicatedContent, segmentsMetadata);
                 assert appended : "append must be successful since the VBCC is new and empty";
                 logger.trace(
                     () -> Strings.format(
@@ -2067,11 +2064,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             } else {
                 // we know we flush after translog recovery.
                 assert currentVirtualBcc.assertSameNodeEphemeralId(nodeEphemeralId);
-                final boolean appended = currentVirtualBcc.appendCommit(
-                    reference,
-                    useInternalFilesReplicatedContent,
-                    timestampFieldValueRange
-                );
+                final boolean appended = currentVirtualBcc.appendCommit(reference, useInternalFilesReplicatedContent, segmentsMetadata);
                 assert appended : "append must be successful since append and freeze have exclusive access";
                 logger.trace(
                     () -> Strings.format(

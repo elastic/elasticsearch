@@ -124,7 +124,7 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
             // Descending values are in order, so their entries may still be waiting.
             unorder();
             flush();
-            return new StringColumnMetadata.Plain.Skipper(BloomSkip.ID, regionOffset, written, 0);
+            return new StringColumnMetadata.Plain.Skipper(BloomSkip.ID, regionOffset, written, (long) written * filter.filterBytes());
         } finally {
             close();
         }

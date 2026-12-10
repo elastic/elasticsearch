@@ -2305,11 +2305,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     if (isAsh) {
                         if (IvfSegmentConfig.AshConfig.isValidBitsPerDim(quantizeBits) == false) {
                             throw new IllegalArgumentException(
-                                "'bits' must be 1, 2, 3, 4 for ASH quantization, got: "
-                                    + quantizeBits
-                                    + " for field ["
-                                    + fieldName
-                                    + "]"
+                                "'bits' must be 1, 2, 3, 4 for ASH quantization, got: " + quantizeBits + " for field [" + fieldName + "]"
                             );
                         }
                     } else {

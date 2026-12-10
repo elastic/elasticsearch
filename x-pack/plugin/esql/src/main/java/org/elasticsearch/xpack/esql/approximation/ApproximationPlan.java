@@ -160,6 +160,7 @@ public class ApproximationPlan {
      * Bucket columns only need rough quantile estimates for BCa bootstrap CI computation,
      * so full compression is unnecessary and wastes significant memory.
      */
+    // visible for testing
     static final double PERCENTILE_BUCKET_TDIGEST_STATE_COMPRESSION = QuantileStates.DEFAULT_COMPRESSION / 10.0;
 
     /**
@@ -261,6 +262,54 @@ public class ApproximationPlan {
     private static final Logger logger = LogManager.getLogger(ApproximationPlan.class);
 
     /**
+     * The original plan to approximate.
+     */
+    private final LogicalPlan logicalPlan;
+
+    private final ApproximationVerifier.QueryProperties queryProperties;
+
+    /**
+     * The confidence level of the confidence intervals, or {@code null} if no
+     * confidence intervals (and therefore no buckets) are computed.
+     */
+    @Nullable
+    private final Double confidenceLevel;
+
+    /**
+     * The keys are the IDs of the fields that have buckets. Confidence intervals are computed
+     * for these fields at the end of the computation. They map to the list of buckets for
+     * that field.
+     */
+    private final Map<NameId, List<Attribute>> fieldBuckets = new HashMap<>();
+
+    /**
+     * For each rounded expression, also keep track of the not rounded expression.
+     * These are used when a division between two rounded expressions is encountered.
+     * This results in more accurate values, because no round-off errors occur in
+     * the numerator and denominator. The most common use case is AVG, which
+     * is rewritten to AVG::double = SUM::double / COUNT::long.
+     */
+    private final Map<NameId, Attribute> notRoundedExpressions = new HashMap<>();
+
+    /**
+     * The ID of the next {@link SampleProbabilityPlaceHolder}.
+     */
+    private int nextSampleProbabilityId = 0;
+
+    /**
+     * An instance holds the state of building a single approximation plan, see {@link #get}.
+     */
+    private ApproximationPlan(
+        LogicalPlan logicalPlan,
+        ApproximationVerifier.QueryProperties queryProperties,
+        ApproximationSettings settings
+    ) {
+        this.logicalPlan = logicalPlan;
+        this.queryProperties = queryProperties;
+        this.confidenceLevel = settings.confidenceLevel();
+    }
+
+    /**
      * Returns whether the logical plan is an approximation plan.
      */
     public static boolean is(LogicalPlan logicalPlan) {
@@ -333,9 +382,12 @@ public class ApproximationPlan {
         ApproximationSettings settings
     ) {
         logger.debug("generating approximation plan");
+        LogicalPlan approximationPlan = new ApproximationPlan(logicalPlan, queryProperties, settings).getApproximationPlan();
+        logger.debug("approximation plan:\n{}", approximationPlan);
+        return approximationPlan;
+    }
 
-        Double confidenceLevel = settings.confidenceLevel();
-
+    private LogicalPlan getApproximationPlan() {
         // Collect all plans inside merge branches that cannot be approximated
         // (as indicated by: queryProperties.forkBranchProperties[i] == null).
         // When rewriting the query, don't rewrite any such plans.
@@ -355,21 +407,6 @@ public class ApproximationPlan {
         // Logical plans that have STATS somewhere in their children.
         Set<LogicalPlan> plansThatEncounteredStats = new HashSet<>();
 
-        // The keys are the IDs of the fields that have buckets. Confidence intervals are computed
-        // for these fields at the end of the computation. They map to the list of buckets for
-        // that field.
-        // If confidenceLevel is null, no buckets are needed, and this map is not used.
-        Map<NameId, List<Attribute>> fieldBuckets = confidenceLevel != null ? new HashMap<>() : null;
-
-        // For each rounded expression, also keep track of the not rounded expression.
-        // These are used when a division between two rounded expressions is encountered.
-        // This results in more accurate values, because no round-off errors occur in
-        // the numerator and denominator. The most common use case is AVG, which
-        // is rewritten to AVG::double = SUM::double / COUNT::long.
-        Map<NameId, Attribute> notRoundedExpressions = new HashMap<>();
-
-        Holder<Integer> sampleProbabilityId = new Holder<>(0);
-
         // In a time-series query, the sampled time-series aggregate, for the first STATS after it.
         Holder<SampledTimeSeriesAggregate> sampledTimeSeriesAggregate = new Holder<>();
 
@@ -383,35 +420,16 @@ public class ApproximationPlan {
                 if (plan instanceof TimeSeriesAggregate timeSeriesAggregate) {
                     // Replace TimeSeriesAggregate by SampledTimeSeriesAggregate, which samples
                     // full time series with a probability.
-                    Expression sampleProbability = new SampleProbabilityPlaceHolder(Source.EMPTY, sampleProbabilityId.get());
-                    sampleProbabilityId.set(sampleProbabilityId.get() + 1);
                     // The seed is picked here, so that all nodes sample the same time series.
                     long seed = Randomness.get().nextLong();
                     assert sampledTimeSeriesAggregate.get() == null;
-                    sampledTimeSeriesAggregate.set(SampledTimeSeriesAggregate.of(timeSeriesAggregate, sampleProbability, seed));
+                    sampledTimeSeriesAggregate.set(SampledTimeSeriesAggregate.of(timeSeriesAggregate, newSampleProbability(), seed));
                     return sampledTimeSeriesAggregate.get();
                 } else if (plan instanceof Aggregate aggregate) {
                     // The first STATS function should be replaced by a STATS with buckets
                     // (for computing confidence intervals), whose input rows are sampled with a probability.
-                    Expression sampleProbability;
-                    SampledTimeSeriesAggregate sampledTimeSeries = sampledTimeSeriesAggregate.get();
-                    if (sampledTimeSeries == null) {
-                        // The input rows are sampled with a new probability.
-                        sampleProbability = new SampleProbabilityPlaceHolder(Source.EMPTY, sampleProbabilityId.get());
-                        sampleProbabilityId.set(sampleProbabilityId.get() + 1);
-                    } else {
-                        // The time-series aggregate before it samples whole time series, so its output rows, which
-                        // are the input rows of the aggregate, are sampled with the same probability.
-                        sampleProbability = sampledTimeSeries.sampleProbability();
-                        sampledTimeSeriesAggregate.set(null);
-                    }
-                    plan = sampleCorrectedAggregateAndBuckets(
-                        aggregate,
-                        sampleProbability,
-                        sampledTimeSeries,
-                        fieldBuckets,
-                        notRoundedExpressions
-                    );
+                    plan = sampleCorrectedAggregateAndBuckets(aggregate, sampledTimeSeriesAggregate.get());
+                    sampledTimeSeriesAggregate.set(null);
                     plansThatEncounteredStats.add(plan);
                     return plan;
                 } else {
@@ -422,7 +440,7 @@ public class ApproximationPlan {
                 // After the STATS command, any processing of fields that have buckets, should
                 // also process the buckets, so that confidence intervals for the dependent fields
                 // can be computed.
-                plan = planIncludingBuckets(plan, fieldBuckets, notRoundedExpressions);
+                plan = planIncludingBuckets(plan);
                 plansThatEncounteredStats.add(plan);
                 return plan;
             }
@@ -431,21 +449,20 @@ public class ApproximationPlan {
 
         // Add the confidence intervals for all fields with buckets.
         if (confidenceLevel != null) {
-            List<Alias> confidenceIntervals = getConfidenceIntervals(approximationPlan, fieldBuckets, confidenceLevel);
-            approximationPlan = new Eval(Source.EMPTY, approximationPlan, confidenceIntervals);
+            approximationPlan = new Eval(Source.EMPTY, approximationPlan, getConfidenceIntervals(approximationPlan));
         }
 
         // Drop all bucket fields and not rounded fields from the output.
         Set<Attribute> dropAttributes = new HashSet<>(notRoundedExpressions.values());
-        if (fieldBuckets != null) {
-            dropAttributes.addAll(fieldBuckets.values().stream().flatMap(List::stream).toList());
-        }
+        dropAttributes.addAll(fieldBuckets.values().stream().flatMap(List::stream).toList());
 
         List<Attribute> keepAttributes = new ArrayList<>(approximationPlan.output());
         keepAttributes.removeAll(dropAttributes);
-        approximationPlan = new Project(Source.EMPTY, approximationPlan, keepAttributes);
-        logger.debug("approximation plan:\n{}", approximationPlan);
-        return approximationPlan;
+        return new Project(Source.EMPTY, approximationPlan, keepAttributes);
+    }
+
+    private SampleProbabilityPlaceHolder newSampleProbability() {
+        return new SampleProbabilityPlaceHolder(Source.EMPTY, nextSampleProbabilityId++);
     }
 
     /**
@@ -472,13 +489,17 @@ public class ApproximationPlan {
      *      }
      * </pre>
      */
-    private static LogicalPlan sampleCorrectedAggregateAndBuckets(
+    private LogicalPlan sampleCorrectedAggregateAndBuckets(
         Aggregate aggregate,
-        Expression sampleProbability,
-        @Nullable SampledTimeSeriesAggregate sampledTimeSeriesAggregate,
-        Map<NameId, List<Attribute>> fieldBuckets,
-        Map<NameId, Attribute> notRoundedExpressions
+        @Nullable SampledTimeSeriesAggregate sampledTimeSeriesAggregate
     ) {
+        // Without a time-series aggregate before it, the input rows are sampled with a new probability.
+        // With one, that aggregate samples whole time series, so its output rows, which are the input
+        // rows of the aggregate, are sampled with the same probability.
+        Expression sampleProbability = sampledTimeSeriesAggregate == null
+            ? newSampleProbability()
+            : sampledTimeSeriesAggregate.sampleProbability();
+
         Expression bucketIds = bucketId(sampledTimeSeriesAggregate);
         for (int trialId = 1; trialId < TRIAL_COUNT; trialId++) {
             bucketIds = new MvAppend(Source.EMPTY, bucketIds, bucketId(sampledTimeSeriesAggregate));
@@ -543,7 +564,7 @@ public class ApproximationPlan {
             }
             originalAggregates.add(agg);
 
-            if (fieldBuckets != null && ApproximationVerifier.SUPPORTED_SINGLE_VALUED_AGGS.contains(aggFn.getClass())) {
+            if (confidenceLevel != null && ApproximationVerifier.SUPPORTED_SINGLE_VALUED_AGGS.contains(aggFn.getClass())) {
                 // For the supported single-valued aggregations, add buckets with sampled
                 // values, that will be used to compute a confidence interval.
                 // For multivalued aggregations, confidence intervals do not make sense.
@@ -693,16 +714,12 @@ public class ApproximationPlan {
      * Luckily, there's only a limited set of commands that have to do something
      * with the buckets: EVAL, PROJECT and MV_EXPAND.
      */
-    private static LogicalPlan planIncludingBuckets(
-        LogicalPlan plan,
-        Map<NameId, List<Attribute>> fieldBuckets,
-        Map<NameId, Attribute> notRoundedExpressions
-    ) {
+    private LogicalPlan planIncludingBuckets(LogicalPlan plan) {
         return switch (plan) {
-            case Eval eval -> evalIncludingBuckets(eval, fieldBuckets, notRoundedExpressions);
-            case Project project -> projectIncludingBuckets(project, fieldBuckets, notRoundedExpressions);
-            case MvExpand mvExpand -> mvExpandIncludingBuckets(mvExpand, fieldBuckets);
-            case MergePlan mergePlan -> mergePlanIncludingBuckets(mergePlan, fieldBuckets);
+            case Eval eval -> evalIncludingBuckets(eval);
+            case Project project -> projectIncludingBuckets(project);
+            case MvExpand mvExpand -> mvExpandIncludingBuckets(mvExpand);
+            case MergePlan mergePlan -> mergePlanIncludingBuckets(mergePlan);
             default -> plan;
         };
     }
@@ -713,13 +730,9 @@ public class ApproximationPlan {
      * non-numeric or multivalued, though, confidence intervals don't apply anymore,
      * and the buckets not computed.
      */
-    private static LogicalPlan evalIncludingBuckets(
-        Eval eval,
-        Map<NameId, List<Attribute>> fieldBuckets,
-        Map<NameId, Attribute> notRoundedExpressions
-    ) {
+    private LogicalPlan evalIncludingBuckets(Eval eval) {
         List<Alias> fields = new ArrayList<>(eval.fields());
-        if (fieldBuckets != null) {
+        if (confidenceLevel != null) {
             for (Alias field : eval.fields()) {
                 // Don't create buckets for non-numeric or multivalued fields.
                 if (field.dataType().isNumeric() == false
@@ -781,12 +794,8 @@ public class ApproximationPlan {
      * For PROJECT, if it renames a field with buckets, add the renamed field
      * to the map of fields with buckets.
      */
-    private static LogicalPlan projectIncludingBuckets(
-        Project project,
-        Map<NameId, List<Attribute>> fieldBuckets,
-        Map<NameId, Attribute> notRoundedExpressions
-    ) {
-        if (fieldBuckets == null) {
+    private LogicalPlan projectIncludingBuckets(Project project) {
+        if (confidenceLevel == null) {
             return project;
         }
 
@@ -844,8 +853,8 @@ public class ApproximationPlan {
      * do anything and the buckets of the expanded field are the same as those
      * of the target field.
      */
-    private static LogicalPlan mvExpandIncludingBuckets(MvExpand mvExpand, Map<NameId, List<Attribute>> fieldBuckets) {
-        if (fieldBuckets != null && fieldBuckets.containsKey(mvExpand.target().id())) {
+    private LogicalPlan mvExpandIncludingBuckets(MvExpand mvExpand) {
+        if (confidenceLevel != null && fieldBuckets.containsKey(mvExpand.target().id())) {
             fieldBuckets.put(mvExpand.expanded().id(), fieldBuckets.get(mvExpand.target().id()));
         }
         return mvExpand;
@@ -856,8 +865,8 @@ public class ApproximationPlan {
      * added to the merge output as well. Furthermore, if other branches
      * don't contain the buckets, they must be added in it too with null value.
      */
-    private static LogicalPlan mergePlanIncludingBuckets(MergePlan mergePlan, Map<NameId, List<Attribute>> fieldBuckets) {
-        if (fieldBuckets == null) {
+    private LogicalPlan mergePlanIncludingBuckets(MergePlan mergePlan) {
+        if (confidenceLevel == null) {
             return mergePlan;
         }
 
@@ -933,11 +942,7 @@ public class ApproximationPlan {
      * for each field {@code s} that has buckets. The output of {@code CONFIDENCE_INTERVAL}
      * is separated into two fields: the confidence interval itself, and a certified field.
      */
-    private static List<Alias> getConfidenceIntervals(
-        LogicalPlan logicalPlan,
-        Map<NameId, List<Attribute>> fieldBuckets,
-        double confidenceLevel
-    ) {
+    private List<Alias> getConfidenceIntervals(LogicalPlan approximationPlan) {
         Expression constNaN = new Literal(Source.EMPTY, Double.NaN, DataType.DOUBLE);
         Expression trialCount = Literal.integer(Source.EMPTY, TRIAL_COUNT);
         Expression bucketCount = Literal.integer(Source.EMPTY, BUCKET_COUNT);
@@ -945,7 +950,7 @@ public class ApproximationPlan {
 
         // Compute the confidence interval for all output fields that have buckets.
         List<Alias> confidenceIntervalsAndCertified = new ArrayList<>();
-        for (Attribute output : logicalPlan.output()) {
+        for (Attribute output : approximationPlan.output()) {
             if (fieldBuckets.containsKey(output.id())) {
                 List<Attribute> buckets = fieldBuckets.get(output.id());
                 // Collect a multivalued expression with all bucket values, and pass that to the

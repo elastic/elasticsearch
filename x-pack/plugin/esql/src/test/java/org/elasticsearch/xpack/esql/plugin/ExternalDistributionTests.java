@@ -382,6 +382,14 @@ public class ExternalDistributionTests extends ESTestCase {
         assertEquals(1, result.distributionPlan().nodeAssignments().get("index-1").size());
     }
 
+    public void testStampReducingContinuationsMarksReducerNotLimit() {
+        ExternalSourceExec exec = createExternalSourceExec().withListingContinuation(listingContinuation());
+        ExternalSourceExec stamped = (ExternalSourceExec) ComputeService.stampReducingContinuations(statsPlan(null), exec);
+        assertTrue(stamped.listingContinuation().reducing());
+        ExternalSourceExec limit = (ExternalSourceExec) ComputeService.stampReducingContinuations(createExternalSourceExec(), exec);
+        assertFalse(limit.listingContinuation().reducing());
+    }
+
     public void testIsExternalSourceComputeIncludesEmptySplitsWithContinuation() {
         PhysicalPlan with = createExternalSourceExec().withListingContinuation(listingContinuation());
         PhysicalPlan flagged = createExternalSourceExec().withPagedListing(true);

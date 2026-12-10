@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -129,7 +130,7 @@ public final class ExternalPlanningReservation implements Releasable {
      * gather. {@link #close()} is idempotent, so the owner and
      * {@link ExternalPlanningReservation#close()} can both release it.
      */
-    public final class Run implements Releasable {
+    public final class Run implements Releasable, PlanningMemory {
         private final AtomicLong held = new AtomicLong();
         private final AtomicBoolean released = new AtomicBoolean();
 
@@ -142,6 +143,27 @@ public final class ExternalPlanningReservation implements Releasable {
             admit(held, bytes, released, "run");
         }
 
+        @Override
+        public void reserve(long bytes) {
+            charge(bytes);
+        }
+
+        /**
+         * Page-scoped charge: closing the handle refunds these bytes unless {@link #close()} already
+         * refunded the whole run.
+         */
+        @Override
+        public Releasable reservePage(long bytes) {
+            charge(bytes);
+            AtomicBoolean pageReleased = new AtomicBoolean();
+            return () -> {
+                if (pageReleased.compareAndSet(false, true) == false) {
+                    return;
+                }
+                refundPage(bytes);
+            };
+        }
+
         public long held() {
             return held.get();
         }
@@ -152,6 +174,28 @@ public final class ExternalPlanningReservation implements Releasable {
                 return;
             }
             refund(held, released);
+        }
+
+        private void refundPage(long bytes) {
+            if (bytes <= 0) {
+                return;
+            }
+            long toRefund;
+            synchronized (released) {
+                if (released.get()) {
+                    return;
+                }
+                long next = held.addAndGet(-bytes);
+                if (next < 0) {
+                    held.addAndGet(bytes);
+                    toRefund = 0;
+                } else {
+                    toRefund = bytes;
+                }
+            }
+            if (toRefund > 0) {
+                breaker.addWithoutBreaking(-toRefund, EsqlExecutionInfo.EXTERNAL_PLANNING_LABEL);
+            }
         }
     }
 }

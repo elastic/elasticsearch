@@ -217,8 +217,26 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     public void testMatchOnRenamedExpandedChildIsRejected() {
         nestedAnalyzer().error(
             "FROM ne | NESTED_EXPAND items | RENAME items.sku AS s | WHERE MATCH(s, \"a\") | KEEP id",
-            containsString("Full-text matching on expanded nested fields is not supported yet")
+            containsString("Full-text matching on expanded nested fields is not supported yet: [MATCH] function cannot operate on [s]")
         );
+    }
+
+    public void testMatchOnEvalCopyAndMergedExpandedChildIsRejected() {
+        for (String query : List.of(
+            "FROM ne | NESTED_EXPAND items | EVAL s = items.sku | WHERE MATCH(s, \"a\") | KEEP id",
+            "FROM ne | NESTED_EXPAND items | EVAL s = items.sku | SORT s | LIMIT 5 | WHERE MATCH(s, \"a\") | KEEP id",
+            "FROM ne | NESTED_EXPAND items | FORK (RENAME items.sku AS s | LIMIT 5) (RENAME items.sku AS s | LIMIT 5) | WHERE MATCH(s, \"a\")",
+            "FROM (FROM ne | NESTED_EXPAND items | RENAME items.sku AS s), (ROW s = \"a\") | SORT s | LIMIT 5 | WHERE MATCH(s, \"a\")"
+        )) {
+            nestedAnalyzer().error(
+                query,
+                containsString("Full-text matching on expanded nested fields is not supported yet: [MATCH] function cannot operate on [s]")
+            );
+        }
+
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | RENAME items.sku AS s | WHERE MATCH(TO_TEXT(s), \"a\") | KEEP id");
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | EVAL s = items.sku | WHERE MATCH(TO_TEXT(s), \"a\") | KEEP id");
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | EVAL s = TO_TEXT(items.sku) | WHERE MATCH(s, \"a\") | KEEP id");
     }
 
     public void testMatchOnParentFieldAroundExpansionIsAccepted() {

@@ -5949,6 +5949,95 @@ public class VerifierTests extends AnalyzerTestCase {
         );
     }
 
+    public void testFullTextFunctionOnLookupFieldConsistency() {
+        String lookup = """
+            FROM test
+            | EVAL language_code = languages
+            | LOOKUP JOIN languages_lookup ON language_code
+            """;
+        String lookupError =
+            "[MATCH] function cannot operate on [%s], supplied by an index [languages_lookup] in non-STANDARD mode [lookup]";
+
+        for (String query : List.of(lookup + """
+            | EVAL l = language_name
+            | WHERE MATCH(l, "English")
+            """, lookup + """
+            | EVAL a = language_name, l = a
+            | WHERE MATCH(l, "English")
+            """, lookup + """
+            | EVAL l = TO_STRING(language_name)
+            | WHERE MATCH(l, "English")
+            """, lookup + """
+            | EVAL l = language_name
+            | SORT l
+            | LIMIT 5
+            | WHERE MATCH(l, "English")
+            """, lookup + """
+            | EVAL l = language_name
+            | STATS c = COUNT(*) BY l
+            | WHERE MATCH(l, "English")
+            """, lookup + """
+            | STATS c = COUNT(*) BY l = language_name
+            | WHERE MATCH(l, "English")
+            """, lookup + """
+            | EVAL l = language_name
+            | MV_EXPAND l
+            | WHERE MATCH(l, "English")
+            """, lookup + """
+            | EVAL l = language_name
+            | EVAL s = SCORE(MATCH(l, "English"))
+            """, lookup + """
+            | FORK (RENAME language_name AS l | LIMIT 5) (RENAME language_name AS l | LIMIT 5)
+            | WHERE MATCH(l, "English")
+            """, lookup + """
+            | EVAL l = language_name
+            | FORK (WHERE emp_no > 10050 | LIMIT 5) (WHERE emp_no < 10010 | LIMIT 5)
+            | WHERE MATCH(l, "English")
+            """)) {
+            analyzerWithLanguagesLookup().error(query, containsString(Strings.format(lookupError, "l")));
+        }
+
+        for (String query : List.of(lookup + """
+            | KEEP language_name
+            | WHERE MATCH(language_name, "English")
+            """, lookup + """
+            | STATS c = COUNT(*) WHERE MATCH(language_name, "English")
+            """, """
+            FROM
+              (FROM test | EVAL language_code = languages | LOOKUP JOIN languages_lookup ON language_code),
+              (FROM languages)
+            | SORT language_code
+            | LIMIT 5
+            | WHERE MATCH(language_name, "English")
+            """, """
+            FROM
+              (FROM languages),
+              (FROM test | EVAL language_code = languages | LOOKUP JOIN languages_lookup ON language_code)
+            | SORT language_code
+            | LIMIT 5
+            | WHERE MATCH(language_name, "English")
+            """)) {
+            analyzerWithLanguagesLookup().addLanguages().error(query, containsString(Strings.format(lookupError, "language_name")));
+        }
+
+        for (String query : List.of(lookup + """
+            | RENAME language_name AS l
+            | WHERE MATCH(TO_TEXT(l), "English")
+            """, lookup + """
+            | EVAL l = language_name
+            | WHERE MATCH(TO_TEXT(l), "English")
+            """, lookup + """
+            | EVAL l = TO_TEXT(language_name)
+            | WHERE MATCH(l, "English")
+            """, lookup + """
+            | FILLNULL "none" ON language_name
+            | EVAL l = language_name
+            | WHERE MATCH(l, "English")
+            """)) {
+            analyzerWithLanguagesLookup().query(query);
+        }
+    }
+
     public void testHighlightAnalyzerOption() {
         supportsHighlight(defaultAnalyzer()).error(
             "FROM test | HIGHLIGHT \"search\" ON first_name WITH { \"analyzer\": \"not_a_real_analyzer\" }",

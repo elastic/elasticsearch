@@ -107,16 +107,13 @@ public class SubqueryJoinFullTextIT extends AbstractEsqlIntegTestCase {
             """, "[MATCH] function cannot operate on [info], supplied by a JOIN on a subquery [%s JOIN (FROM lookup) ON key]");
     }
 
-    /**
-     * The optimizer replaces the copy with the column it copies, and then rejects the search.
-     */
     public void testSearchOnEvalCopyOfSubqueryColumnIsRejected() {
         assertRejectedForEachJoin("""
             FROM data
             | %s JOIN (FROM lookup) ON key
             | EVAL i = info
             | WHERE MATCH(i, "Britain")
-            """, "[MATCH] function cannot operate on [info], supplied by a JOIN on a subquery [%s JOIN (FROM lookup) ON key]");
+            """, "[MATCH] function cannot operate on [i], supplied by a JOIN on a subquery [%s JOIN (FROM lookup) ON key]");
     }
 
     /**
@@ -144,19 +141,14 @@ public class SubqueryJoinFullTextIT extends AbstractEsqlIntegTestCase {
             """, "[MATCH] function cannot operate on [info], supplied by a JOIN on a subquery [%s JOIN (FROM lookup) ON key]");
     }
 
-    /**
-     * Each branch of the {@code FORK} outputs the copy, not the subquery column, so the search is of the values of each row, as for a
-     * copy of a field of a {@code LOOKUP JOIN}.
-     */
-    public void testSearchOnEvalCopyOfSubqueryColumnAfterFork() {
-        assertRowsForEachJoin("""
+    public void testSearchOnEvalCopyOfSubqueryColumnAfterForkIsRejected() {
+        assertRejectedForEachJoin("""
             FROM data
             | %s JOIN (FROM lookup) ON key
             | EVAL i = info
             | FORK (WHERE key == "us" | LIMIT 5) (WHERE key == "uk" | LIMIT 5)
             | WHERE MATCH(i, "Britain")
-            | KEEP key, i
-            """, List.of(List.of("uk", "Britain")));
+            """, "[MATCH] function cannot operate on [i], supplied by a JOIN on a subquery [%s JOIN (FROM lookup) ON key]");
     }
 
     public void testSearchOnConvertedSubqueryColumn() {

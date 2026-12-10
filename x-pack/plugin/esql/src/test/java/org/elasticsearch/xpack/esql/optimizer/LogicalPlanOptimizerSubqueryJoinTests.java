@@ -95,6 +95,23 @@ public class LogicalPlanOptimizerSubqueryJoinTests extends AbstractLogicalPlanOp
         );
     }
 
+    public void testFullTextFunctionPushedIntoUnionAllBranch() {
+        LogicalPlan analyzed = analyzer().addEmployees("test").addLanguages().query("""
+            FROM
+              (FROM test | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code),
+              (FROM languages)
+            | WHERE MATCH(language_name, "French")
+            """);
+        expectThrows(
+            VerificationException.class,
+            containsString(
+                "[MATCH] function cannot operate on [FROM languages], "
+                    + "supplied by a JOIN on a subquery [LEFT OUTER JOIN (FROM languages) ON language_code]"
+            ),
+            () -> optimize(analyzed)
+        );
+    }
+
     /**
      * The optimizer replaces the join with a hash join, which is the only join on a subquery the mapper can plan.
      */

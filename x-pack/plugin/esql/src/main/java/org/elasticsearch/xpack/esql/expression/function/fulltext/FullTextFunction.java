@@ -746,20 +746,25 @@ public abstract class FullTextFunction extends Function
     }
 
     /**
-     * Whether {@code plan} is a join that adds {@code column} from a query of its own: a {@code JOIN} on a subquery, or the
-     * {@link HashJoin} the optimizer replaces it with, whose build side is that query. A PromQL vector match is a {@link HashJoin}
-     * too, but its build side is an operand of the same expression, so the labels it adds are searched as the operand outputs them.
+     * Returns {@code plan} as a {@link Join} when it adds {@code column} from a query of its own: a {@code JOIN} on a subquery,
+     * or the {@link HashJoin} the optimizer replaces it with, whose build side is that query. A PromQL vector match is a
+     * {@link HashJoin} too, but its build side is an operand of the same expression, so the labels it adds are searched as the
+     * operand outputs them. Returns {@code null} otherwise.
      */
-    private static boolean suppliesSubqueryColumn(LogicalPlan plan, Attribute column) {
+    @Nullable
+    private static Join subqueryJoinSupplying(LogicalPlan plan, Attribute column) {
+        Join join;
         List<Attribute> subqueryColumns;
-        if (plan instanceof SubqueryJoin join) {
-            subqueryColumns = join.rightOutputFields();
-        } else if (plan instanceof HashJoin join && join.buildSideIsSeparateQuery()) {
-            subqueryColumns = join.addedFields();
+        if (plan instanceof SubqueryJoin subqueryJoin) {
+            join = subqueryJoin;
+            subqueryColumns = subqueryJoin.rightOutputFields();
+        } else if (plan instanceof HashJoin hashJoin && hashJoin.buildSideIsSeparateQuery()) {
+            join = hashJoin;
+            subqueryColumns = hashJoin.addedFields();
         } else {
-            return false;
+            return null;
         }
-        return subqueryColumns.stream().anyMatch(subqueryColumn -> subqueryColumn.id().equals(column.id()));
+        return subqueryColumns.stream().anyMatch(subqueryColumn -> subqueryColumn.id().equals(column.id())) ? join : null;
     }
 
     private static boolean isExpandedNestedChild(LogicalPlan plan, FieldAttribute field) {
@@ -779,9 +784,10 @@ public abstract class FullTextFunction extends Function
     private record SearchedColumn(@Nullable FieldAttribute field, @Nullable Join subqueryJoin) {}
 
     /**
-     * Resolves the given field expression to a {@link FieldAttribute} by following rename alias chains
-     * through {@link Project} nodes in the plan. A column that a {@code JOIN} on a subquery outputs from its subquery
-     * holds the subquery's result, not a field of the indices the main query reads, so the chain ends at that join.
+     * Resolves the given field expression to a {@link SearchedColumn} (either a {@link FieldAttribute} or the supplying subquery
+     * {@link Join}) by following rename alias chains through {@link Project} nodes in the plan. A column that a {@code JOIN} on a
+     * subquery outputs from its subquery holds the subquery's result, not a field of the indices the main query reads, so the chain
+     * ends at that join.
      */
     private SearchedColumn resolveSearchedColumn(LogicalPlan plan, Expression field) {
         FieldAttribute fa = fieldAsFieldAttribute(field);
@@ -804,9 +810,10 @@ public abstract class FullTextFunction extends Function
         Holder<FieldAttribute> resolved = new Holder<>();
         Holder<Join> subqueryJoin = new Holder<>();
         plan.forEachDownMayReturnEarly((p, breakEarly) -> {
-            if (suppliesSubqueryColumn(p, current.get())) {
+            Join suppliedBy = subqueryJoinSupplying(p, current.get());
+            if (suppliedBy != null) {
                 if (searchesConvertedValues == false) {
-                    subqueryJoin.set((Join) p);
+                    subqueryJoin.set(suppliedBy);
                 }
                 breakEarly.set(true);
                 return;
@@ -894,9 +901,12 @@ public abstract class FullTextFunction extends Function
         plan.forEachDownMayReturnEarly((p, breakEarly) -> {
             if (p instanceof FillNull fillNull && fillNull.fills(column)) {
                 breakEarly.set(true);
-            } else if (suppliesSubqueryColumn(p, column)) {
-                join.set((Join) p);
-                breakEarly.set(true);
+            } else {
+                Join suppliedBy = subqueryJoinSupplying(p, column);
+                if (suppliedBy != null) {
+                    join.set(suppliedBy);
+                    breakEarly.set(true);
+                }
             }
         });
         return join.get();

@@ -34,6 +34,7 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.junit.After;
 import org.junit.Before;
 
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
@@ -233,10 +234,14 @@ public class ReindexSettingsTests extends ESTestCase {
     }
 
     /**
-     * Assert the setting accepts 1b and any larger size.
+     * Assert the setting accepts -1, 1b and any larger size.
      */
-    public void testBulkMaxSizeSettingAcceptsOneByteAndAbove() {
+    public void testBulkMaxSizeSettingAcceptsMinusOneAndOneByteAndAbove() {
         String key = ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey();
+        assertThat(
+            ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.get(Settings.builder().put(key, "-1").build()),
+            equalTo(ByteSizeValue.MINUS_ONE)
+        );
         assertThat(
             ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.get(Settings.builder().put(key, "1b").build()),
             equalTo(ByteSizeValue.ofBytes(1))
@@ -249,9 +254,10 @@ public class ReindexSettingsTests extends ESTestCase {
     }
 
     /**
-     * Assert zero is rejected with a message that says to use -1 to turn splitting off or at least 1b, whatever unit it is written in.
+     * Assert zero is rejected with a message that says to use -1 to turn splitting off or at least 1b, whatever unit it is written in,
+     * and that so is a fraction of a byte, anything below -1, and a settings update to zero.
      */
-    public void testBulkMaxSizeSettingRejectsZero() {
+    public void testBulkMaxSizeSettingRejectsZeroFractionsAndAnythingBelowMinusOne() {
         String key = ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey();
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
@@ -264,37 +270,16 @@ public class ReindexSettingsTests extends ESTestCase {
             () -> ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.get(Settings.builder().put(key, otherUnit).build())
         );
         assertThat(e.getMessage(), containsString("[" + key + "] must be -1 to turn off splitting, or at least 1b, but was ["));
-    }
-
-    /**
-     * Assert a fraction of a byte is rejected as a malformed size, and that a settings update to zero is rejected.
-     */
-    public void testBulkMaxSizeSettingRejectsSizeBelowOneByteAndZeroOnUpdate() {
-        String key = ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey();
-        IllegalArgumentException e = expectThrows(
-            IllegalArgumentException.class,
-            () -> ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.get(Settings.builder().put(key, "0.5b").build())
-        );
-        assertThat(e.getMessage(), containsString(key));
+        for (String malformed : List.of("0.5b", "-" + between(2, 1000))) {
+            e = expectThrows(
+                IllegalArgumentException.class,
+                () -> ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.get(Settings.builder().put(key, malformed).build())
+            );
+            assertThat(e.getMessage(), containsString(key));
+        }
         ClusterSettings clusterSettings = clusterSettings(Settings.EMPTY);
         e = expectThrows(IllegalArgumentException.class, () -> clusterSettings.validate(bulkMaxSize(ByteSizeValue.ofBytes(0)), true));
         assertThat(e.getMessage(), containsString("[" + key + "] must be -1 to turn off splitting, or at least 1b"));
-    }
-
-    /**
-     * Assert the setting accepts -1 and rejects anything below it.
-     */
-    public void testBulkMaxSizeSettingMinimumIsMinusOne() {
-        String key = ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey();
-        assertThat(
-            ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.get(Settings.builder().put(key, "-1").build()),
-            equalTo(ByteSizeValue.MINUS_ONE)
-        );
-        IllegalArgumentException e = expectThrows(
-            IllegalArgumentException.class,
-            () -> ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.get(Settings.builder().put(key, "-" + between(2, 1000)).build())
-        );
-        assertThat(e.getMessage(), containsString(key));
     }
 
     /**

@@ -1177,7 +1177,8 @@ public class IndexEngineTests extends AbstractEngineTestCase {
         assertThat(store.refCount(), equalTo(1));
 
         final StatelessCommitService commitService = mockCommitService(config.getIndexSettings().getNodeSettings());
-        // Fail either early, when most of the IndexEngine fields are not set yet, or late, when tracking the initial local reader
+        // Fail either early, when creating the refresh manager, or late, when tracking the initial local reader. Fields the merge
+        // scheduler reads are assigned before either failure, so closing the half-built engine can abort merges.
         final boolean failEarly = randomBoolean();
         final RefreshManagerService refreshManagerService = failEarly ? new RefreshManagerService.Noop() {
             @Override

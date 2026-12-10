@@ -246,7 +246,9 @@ public class DatasetResolver {
         // dataset (see DatasetRewriter.rewrite, crossProjectEnabled=true), which is how a remote INDEX of the same name
         // still federates in.
         boolean crossProjectEnabled = crossProjectModeDecider.crossProjectEnabled();
-        chain.andThenApply(ignored -> {
+        // Run inside addListener rather than andThenApply(...).addListener(listener) so HeaderWarning.addWarning
+        // always lands on the ThreadContext of the thread that invokes listener.onResponse.
+        chain.addListener(listener.delegateFailureAndWrap((l, ignored) -> {
             // Record federation usage only now that resolution has confirmed at least one dataset was matched.
             // A closed dataset is refused or skipped by the rewrite below, so it is not a use of federation.
             boolean anyDatasetResolved = resolutions.values()
@@ -268,8 +270,8 @@ public class DatasetResolver {
                     )
                 )
             );
-            return DatasetRewriter.rewrite(parsed, projectMetadata, resolutions, crossProjectEnabled, pragmas, flags);
-        }).addListener(listener);
+            l.onResponse(DatasetRewriter.rewrite(parsed, projectMetadata, resolutions, crossProjectEnabled, pragmas, flags));
+        }));
     }
 
     /** The names of the registered datasets that are open, on first use. Only a wildcard needs them. */

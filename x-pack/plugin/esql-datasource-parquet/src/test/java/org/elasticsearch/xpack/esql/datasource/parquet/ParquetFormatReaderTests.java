@@ -81,6 +81,7 @@ import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.datasources.ExternalIoExecutors;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.FormatNameResolver;
+import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
@@ -147,6 +148,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 import static org.hamcrest.Matchers.allOf;
@@ -10713,6 +10715,95 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
+     * A writer may flag a string bound inexact ({@code is_min_value_exact} / {@code is_max_value_exact} false).
+     * That bound still skips row groups, but it is not a MIN or MAX answer. Only the flagged side is withheld;
+     * an unset flag and an explicit true stay servable, and the null count is kept.
+     */
+    public void testInexactStringBoundsAreNotServed() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("id")
+            .optional(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("s")
+            .named("test_schema");
+
+        byte[] untouched = Files.readAllBytes(writeSingleRowGroupStrings(schema, Set.of(), false));
+        ParquetFormatReader plainReader = new ParquetFormatReader(blockFactory);
+        SourceMetadata plain = plainReader.metadata(createStorageObject(untouched));
+        var plainS = plain.statistics().get().columnStatistics().orElseThrow().get("s");
+        assertEquals("an unset exactness flag still publishes the minimum", "aaa", plainS.minValue().orElseThrow());
+        assertEquals("an unset exactness flag still publishes the maximum", "eee", plainS.maxValue().orElseThrow());
+
+        byte[] merged = mergeRowGroups(
+            schema,
+            writeSingleRowGroupStrings(schema, Set.of(), false),
+            writeSingleRowGroupStrings(schema, Set.of(), false)
+        );
+        // Row group 0: min flagged inexact, max left unset. Row group 1: min explicitly exact, max flagged inexact.
+        byte[] flagged = rewriteColumnStats(merged, 0, "s", stats -> stats.setIs_min_value_exact(false));
+        flagged = rewriteColumnStats(flagged, 1, "s", stats -> {
+            stats.setIs_min_value_exact(true);
+            stats.setIs_max_value_exact(false);
+        });
+
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        StorageObject so = createStorageObject(flagged);
+        assertInexactFileStats(reader.metadata(so));
+        assertInexactRowGroups(reader.discoverSplitRanges(so));
+
+        reader.clearFooterCachesForTests();
+        PlainActionFuture<List<RangeAwareFormatReader.SplitRange>> asyncRanges = new PlainActionFuture<>();
+        reader.discoverSplitRangesAsync(so, Runnable::run, asyncRanges);
+        assertInexactRowGroups(asyncRanges.actionGet(30, TimeUnit.SECONDS));
+        // The async parse seeded the holder. A later metadata() must still withhold, not refill from the cache.
+        assertInexactFileStats(reader.metadata(so));
+    }
+
+    private static void assertInexactFileStats(SourceMetadata metadata) {
+        var cols = metadata.statistics().get().columnStatistics().orElseThrow();
+        var s = cols.get("s");
+        assertTrue("file min is inexact in one row group, so it is not a MIN answer", s.minValue().isEmpty());
+        assertTrue("file max is inexact in one row group, so it is not a MAX answer", s.maxValue().isEmpty());
+        assertEquals("null count is independent of the exactness flags", OptionalLong.of(0L), s.nullCount());
+        assertEquals("id was not flagged", 0L, cols.get("id").minValue().orElseThrow());
+        assertEquals(4L, cols.get("id").maxValue().orElseThrow());
+
+        // No file-level marker: alignHarvestWithFold would copy one onto every row group.
+        Map<String, Object> embedded = SourceStatisticsSerializer.embedStatistics(Map.of(), metadata.statistics().get());
+        assertNull(embedded.get(SourceStatisticsSerializer.columnMinKey("s")));
+        assertNull(embedded.get(SourceStatisticsSerializer.columnMaxKey("s")));
+        assertNull(embedded.get(SourceStatisticsSerializer.columnMinUnservableKey("s")));
+        assertNull(embedded.get(SourceStatisticsSerializer.columnMaxUnservableKey("s")));
+        assertEquals(0L, embedded.get(SourceStatisticsSerializer.columnNullCountKey("s")));
+        assertEquals(0L, embedded.get(SourceStatisticsSerializer.columnMinKey("id")));
+    }
+
+    private static void assertInexactRowGroups(List<RangeAwareFormatReader.SplitRange> ranges) {
+        assertEquals("small row groups stay one split each", 2, ranges.size());
+        Map<String, Object> rg0 = ranges.get(0).statistics();
+        Map<String, Object> rg1 = ranges.get(1).statistics();
+        assertEquals(Boolean.TRUE, rg0.get(SourceStatisticsSerializer.columnMinUnservableKey("s")));
+        assertNull("the flagged minimum is not published", rg0.get(SourceStatisticsSerializer.columnMinKey("s")));
+        assertEquals("an unset max flag stays servable", "eee", rg0.get(SourceStatisticsSerializer.columnMaxKey("s")));
+        assertNull(rg0.get(SourceStatisticsSerializer.columnMaxUnservableKey("s")));
+        assertEquals(0L, rg0.get(SourceStatisticsSerializer.columnNullCountKey("s")));
+
+        assertEquals("an explicit true stays servable", "aaa", rg1.get(SourceStatisticsSerializer.columnMinKey("s")));
+        assertNull(rg1.get(SourceStatisticsSerializer.columnMinUnservableKey("s")));
+        assertEquals(Boolean.TRUE, rg1.get(SourceStatisticsSerializer.columnMaxUnservableKey("s")));
+        assertNull(rg1.get(SourceStatisticsSerializer.columnMaxKey("s")));
+        assertEquals(0L, rg1.get(SourceStatisticsSerializer.columnNullCountKey("s")));
+
+        Map<String, Object> merged = SourceStatisticsSerializer.mergeStatistics(List.of(rg0, rg1));
+        assertEquals(Boolean.TRUE, merged.get(SourceStatisticsSerializer.columnMinUnservableKey("s")));
+        assertEquals(Boolean.TRUE, merged.get(SourceStatisticsSerializer.columnMaxUnservableKey("s")));
+        assertNull(merged.get(SourceStatisticsSerializer.columnMinKey("s")));
+        assertNull(merged.get(SourceStatisticsSerializer.columnMaxKey("s")));
+        assertEquals(0L, merged.get(SourceStatisticsSerializer.columnNullCountKey("s")));
+    }
+
+    /**
      * Rewrites the Parquet footer of {@code parquetBytes} so that column {@code columnName} in
      * row group {@code rowGroupIndex} has its min/max statistics stripped while its
      * {@code null_count} is preserved. The result has {@code hasNonNullValue() == false},
@@ -10720,6 +10811,24 @@ public class ParquetFormatReaderTests extends ESTestCase {
      * the shape pyarrow produces when a value exceeds the statistics size threshold.
      */
     private static byte[] stripBoundsFromColumn(byte[] parquetBytes, int rowGroupIndex, String columnName) throws IOException {
+        return rewriteColumnStats(parquetBytes, rowGroupIndex, columnName, stats -> {
+            stats.unsetMin();
+            stats.unsetMax();
+            stats.unsetMin_value();
+            stats.unsetMax_value();
+        });
+    }
+
+    /**
+     * Rewrites the Parquet footer of {@code parquetBytes}, handing the Thrift statistics of column {@code columnName}
+     * in row group {@code rowGroupIndex} to {@code patch}. Fails if that column chunk records no statistics.
+     */
+    private static byte[] rewriteColumnStats(
+        byte[] parquetBytes,
+        int rowGroupIndex,
+        String columnName,
+        Consumer<org.apache.parquet.format.Statistics> patch
+    ) throws IOException {
         int len = parquetBytes.length;
         int footerLen = ByteBuffer.wrap(parquetBytes, len - 8, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
         int footerStart = len - 8 - footerLen;
@@ -10729,20 +10838,17 @@ public class ParquetFormatReaderTests extends ESTestCase {
             thriftMeta = Util.readFileMetaData(in);
         }
 
+        boolean patched = false;
         for (ColumnChunk cc : thriftMeta.getRow_groups().get(rowGroupIndex).getColumns()) {
-            if (cc.getMeta_data() != null) {
-                String dotPath = String.join(".", cc.getMeta_data().getPath_in_schema());
-                if (dotPath.equals(columnName)) {
-                    org.apache.parquet.format.Statistics stats = cc.getMeta_data().getStatistics();
-                    if (stats != null) {
-                        stats.unsetMin();
-                        stats.unsetMax();
-                        stats.unsetMin_value();
-                        stats.unsetMax_value();
-                    }
+            if (cc.getMeta_data() != null && String.join(".", cc.getMeta_data().getPath_in_schema()).equals(columnName)) {
+                org.apache.parquet.format.Statistics stats = cc.getMeta_data().getStatistics();
+                if (stats != null) {
+                    patch.accept(stats);
+                    patched = true;
                 }
             }
         }
+        assertTrue("no statistics for column [" + columnName + "] in row group [" + rowGroupIndex + "]", patched);
 
         ByteArrayOutputStream newFooterBuf = new ByteArrayOutputStream();
         Util.writeFileMetaData(thriftMeta, newFooterBuf);

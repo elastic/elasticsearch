@@ -371,3 +371,51 @@ setup:
         body:
           query: 'FROM nest_root, obj_root | STATS c = COUNT(item.value)'
   - match: { values.0: [ 2 ] }
+
+---
+"runtime field named under a nested object is a column of the parent":
+  - requires:
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ method, path, parameters, capabilities ]
+          capabilities: [ fix_nested_subfield_extraction, runtime_field_under_nested_path ]
+      reason: "A runtime field is defined at the root of the mapping, whatever its name"
+  - do:
+      indices.create:
+        index: nest_runtime
+        body:
+          mappings:
+            runtime:
+              item.calc:
+                type: long
+            properties:
+              id:
+                type: keyword
+              item:
+                type: nested
+                dynamic: false
+                properties:
+                  value:
+                    type: long
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "nest_runtime" } }
+          - { "id": "a", "item": [ { "value": 1, "calc": 3 }, { "value": 2, "calc": 4 } ] }
+          - { "index": { "_index": "nest_runtime" } }
+          - { "id": "b" }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM nest_runtime | KEEP id, item.calc | SORT id | LIMIT 10'
+  - match: { columns.1.name: "item.calc" }
+  - match: { columns.1.type: "long" }
+  - match: { values.0: [ "a", [ 3, 4 ] ] }
+  - match: { values.1: [ "b", null ] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM nest_runtime | WHERE item.calc IS NULL | KEEP id | LIMIT 10'
+  - match: { values: [ [ "b" ] ] }

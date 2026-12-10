@@ -5199,6 +5199,12 @@ public class EsqlCapabilities {
         OPTIONAL_FIELDS_LOAD_ALL_ROW(OPTIONAL_FIELDS_LOAD_ALL_V2.isEnabled()),
 
         /**
+         * A runtime field named under a nested object is an ordinary column: a runtime field is defined at the root of the
+         * mapping, so the {@code -nested} field caps filter keeps it.
+         */
+        RUNTIME_FIELD_UNDER_NESTED_PATH,
+
+        /**
          * {@code NESTED_EXPAND} turns one parent row into one row per object of a mapped nested field.
          * Snapshot-only until the command is advertised.
          */

@@ -620,7 +620,7 @@ public class MultiClustersIT extends ESRestTestCase {
     }
 
     public void testRuntimeFieldUnderNestedPathCanBeTestedForNullOnTheRemote() throws Exception {
-        assumeTrue("not supported", capabilitiesSupportedNewAndOld(List.of("nested_runtime_fields")));
+        assumeTrue("not supported", capabilitiesSupportedNewAndOld(List.of("runtime_field_under_nested_path")));
         createNestedRuntimeIndex(client(), "ne-local", true);
         try (RestClient remoteClient = remoteClusterClient()) {
             createNestedRuntimeIndex(remoteClient, "ne-remote", true);

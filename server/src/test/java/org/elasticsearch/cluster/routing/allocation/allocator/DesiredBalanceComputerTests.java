@@ -119,7 +119,6 @@ import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
-import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasEntry;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.lessThan;
@@ -657,139 +656,6 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
         assertDrained(computeWithShardsStartedInline(input, true, allocateCalls), shards, dataNodes);
         // the shards on node-0 are drained in batches
         assertThat(allocateCalls.get(), lessThan(callsWithOneChangeEach));
-    }
-
-    /**
-     * New shards are assigned and the computer gets control back at once, so that it can publish them, instead of waiting for the
-     * allocator to finish draining a node.
-     */
-    public void testNewShardsAreReturnedWithoutWaitingForADrain() {
-        final int dataNodes = between(3, 6);
-        final int shards = between(60, 100);
-        final int startedShards = shards / 2;
-        final var input = drainInput(dataNodes, shards, startedShards, Decision.NO, state -> ClusterInfo.EMPTY, true);
-        final var settings = Settings.builder()
-            // do not allow any grace period to finish the computation
-            .put(DesiredBalanceComputer.MAX_BALANCE_COMPUTATION_TIME_DURING_INDEX_CREATION_SETTING.getKey(), "0s")
-            .put(DesiredBalanceComputer.START_SHARDS_INLINE_SETTING.getKey(), true)
-            .build();
-
-        final var desiredBalance = computeDrain(input, settings, TimeProviderUtils.create(() -> 0L), new AtomicInteger());
-
-        assertThat(desiredBalance.finishReason(), equalTo(DesiredBalance.ComputationFinishReason.STOP_EARLY));
-        // the new shards were assigned and the computer got control back before a single shard was moved off the drained node
-        assertThat(shardsOnNode0(desiredBalance), equalTo(startedShards));
-    }
-
-    /**
-     * The time allowed for assigning new shards is checked while the allocator makes moves, not only between its calls, so a call, which
-     * is unlimited by default, does not make every move of a drain before the computer checks it.
-     */
-    public void testNewShardsAreReturnedWhenTheTimeAllowedEndsDuringACall() {
-        final int dataNodes = between(3, 6);
-        final int shards = between(60, 100);
-        final int startedShards = shards / 2;
-        // all on the drained node, so that a few moves cannot drain it
-        final var input = drainInput(dataNodes, shards, startedShards, Decision.NO, state -> ClusterInfo.EMPTY, true);
-        // every reading of the clock advances it by a millisecond
-        final var clock = new AtomicLong();
-        final var settings = Settings.builder()
-            .put(DesiredBalanceComputer.MAX_BALANCE_COMPUTATION_TIME_DURING_INDEX_CREATION_SETTING.getKey(), "5ms")
-            .put(DesiredBalanceComputer.START_SHARDS_INLINE_SETTING.getKey(), true)
-            .build();
-
-        final var allocateCalls = new AtomicInteger();
-
-        final var desiredBalance = computeDrain(input, settings, TimeProviderUtils.create(clock::incrementAndGet), allocateCalls);
-
-        assertThat(desiredBalance.finishReason(), equalTo(DesiredBalance.ComputationFinishReason.STOP_EARLY));
-        // the call that assigned the new shards went on to make some moves and was stopped by the time allowed, so there was only one
-        assertThat(allocateCalls.get(), equalTo(1));
-        // the clock allows only a few moves, and node-0 started with many more shards than that
-        assertThat(shardsOnNode0(desiredBalance), allOf(greaterThan(0), lessThan(startedShards)));
-    }
-
-    /**
-     * Newer input is yielded to while the allocator makes moves, not only between its calls, so a call, which is unlimited by default,
-     * does not make every move of a drain before the computer checks for it.
-     */
-    public void testYieldsToNewInputDuringACall() {
-        final int dataNodes = between(3, 6);
-        final int shards = between(60, 100);
-        final var input = drainInput(dataNodes, shards, shards, Decision.NO, state -> ClusterInfo.EMPTY, true);
-        final var freshnessChecks = new AtomicInteger();
-        final int checksBeforeNewInput = between(2, 5);
-
-        final var desiredBalance = computeDrain(
-            input,
-            Settings.builder().put(DesiredBalanceComputer.START_SHARDS_INLINE_SETTING.getKey(), true).build(),
-            TimeProviderUtils.create(() -> 0L),
-            new AtomicInteger(),
-            ignored -> {},
-            ignored -> freshnessChecks.incrementAndGet() <= checksBeforeNewInput
-        );
-
-        assertThat(desiredBalance.finishReason(), equalTo(DesiredBalance.ComputationFinishReason.YIELD_TO_NEW_INPUT));
-        // some shards were moved before the newer input was seen, but not all of them
-        assertThat(shardsOnNode0(desiredBalance), greaterThan(0));
-        assertThat(shardsOnNode0(desiredBalance), lessThan(shards));
-    }
-
-    /**
-     * The time allowed for assigning new shards also ends a later call of the allocator, not only the call that assigned them. The first
-     * call assigns the new shards and has nothing else to do, as nothing can yet be moved off node-0, so it returns within the time
-     * allowed. By the second call every shard on node-0 has to move, which is far more than fits in the time that is left.
-     */
-    public void testNewShardsDeadlineEndsALaterCallOfTheAllocator() {
-        final int dataNodes = between(3, 6);
-        final int shards = between(200, 260);
-        final int startedShards = shards / 2;
-        final var clusterState = drainClusterState(dataNodes, shards, startedShards, true);
-        final var allocateCalls = new AtomicInteger();
-        final var input = DesiredBalanceInput.create(
-            randomInt(),
-            TestRoutingAllocationFactory.forClusterState(clusterState).allocationDeciders(new AllocationDecider() {
-                @Override
-                public Decision canRemain(
-                    IndexMetadata indexMetadata,
-                    ShardRouting shardRouting,
-                    RoutingNode node,
-                    RoutingAllocation allocation
-                ) {
-                    // the first call of the allocator is the one that has already started when this is asked, so it keeps every shard
-                    return node.nodeId().equals("node-0") && allocateCalls.get() > 1 ? Decision.NO : Decision.YES;
-                }
-
-                @Override
-                public Decision canAllocate(ShardRouting shardRouting, RoutingNode node, RoutingAllocation allocation) {
-                    return node.nodeId().equals("node-0") ? Decision.NO : Decision.YES;
-                }
-
-                @Override
-                public Decision canRebalance(RoutingAllocation allocation) {
-                    // so that the first call has nothing to move
-                    return Decision.NO;
-                }
-            }).build()
-        );
-        // every reading of the clock advances it by a millisecond
-        final var clock = new AtomicLong();
-        final var settings = Settings.builder()
-            .put(DesiredBalanceComputer.MAX_BALANCE_COMPUTATION_TIME_DURING_INDEX_CREATION_SETTING.getKey(), "40ms")
-            .put(DesiredBalanceComputer.START_SHARDS_INLINE_SETTING.getKey(), true)
-            .build();
-
-        final var desiredBalance = computeDrain(input, settings, TimeProviderUtils.create(clock::incrementAndGet), allocateCalls);
-
-        assertThat(desiredBalance.finishReason(), equalTo(DesiredBalance.ComputationFinishReason.STOP_EARLY));
-        // the first call returned within the time allowed, and the time ran out in the second
-        assertThat(allocateCalls.get(), equalTo(2));
-        // the clock allows only a few moves, and node-0 started with many more shards than that
-        assertThat(shardsOnNode0(desiredBalance), greaterThan(0));
-    }
-
-    private static int shardsOnNode0(DesiredBalance desiredBalance) {
-        return (int) desiredBalance.assignments().values().stream().filter(assignment -> assignment.nodeIds().contains("node-0")).count();
     }
 
     /**
@@ -1494,47 +1360,6 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
             .metadata(Metadata.builder().put(indexMetadata, false))
             .routingTable(RoutingTable.builder().add(IndexRoutingTable.builder(indexMetadata.getIndex()).addShard(shard)))
             .build();
-    }
-
-    /** A cluster state with a single primary initializing on node-0, as the allocator leaves it when it assigns a shard. */
-    private static ClusterState clusterStateWithInitializingShard() {
-        final var indexMetadata = IndexMetadata.builder("index").settings(indexSettings(IndexVersion.current(), 1, 0)).build();
-        final var shardId = new ShardId(indexMetadata.getIndex(), 0);
-        return twoNodeClusterState(indexMetadata, newShardRouting(shardId, "node-0", null, true, INITIALIZING));
-    }
-
-    public void testStopsAfterFirstChangeReportsEachChangeOnceWhenCollecting() {
-        final var allocation = routingAllocationOf(clusterStateWithInitializingShard()).mutableCloneForSimulation();
-        final var strategy = new DesiredBalanceComputer.StopsAfterFirstChange(allocation, new ClusterInfoSimulator(allocation));
-
-        // the shard is left initializing by the allocator, and collecting starts it
-        assertTrue(strategy.collectChanges());
-        assertFalse(allocation.routingNodes().node("node-0").iterator().next().initializing());
-
-        // nothing is initializing now, so there is nothing more to report
-        assertFalse(strategy.collectChanges());
-    }
-
-    public void testStartsShardsInlineReportsEachChangeOnceWhenCollecting() {
-        final var clusterState = clusterStateWithInitializingShard();
-        final var allocation = routingAllocationOf(clusterState).mutableCloneForSimulation();
-        final var strategy = new DesiredBalanceComputer.StartsShardsInline(
-            allocation,
-            new ClusterInfoSimulator(allocation),
-            new DesiredBalanceComputer.EarlyTermination(ignored -> true, createInput(clusterState), 0L, Long.MAX_VALUE),
-            TimeProviderUtils.create(() -> 0L)
-        );
-
-        // nothing has been started yet
-        assertFalse(strategy.collectChanges());
-
-        // the shard is started when the allocator reports it, so it is a change although nothing is left initializing
-        final var initializing = allocation.routingNodes().node("node-0").iterator().next();
-        assertTrue(strategy.shardInitialized(initializing).started());
-        assertTrue(strategy.collectChanges());
-
-        // the change has been reported, so it is not reported again
-        assertFalse(strategy.collectChanges());
     }
 
     public void testComputeConsideringShardSizes() {
@@ -2900,65 +2725,6 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
         assertDesiredAssignments(desiredBalance, finalExpectedAssignments);
 
         /* The third computation round should do nothing, since there are no more shards, but should report finished (converged). */
-        desiredBalance = desiredBalanceComputer.compute(
-            desiredBalance,
-            new DesiredBalanceInput(randomInt(), routingAllocation, List.of()),
-            queue(),
-            input -> true
-        );
-        assertThat(desiredBalance.finishReason(), equalTo(DesiredBalance.ComputationFinishReason.CONVERGED));
-        assertDesiredAssignments(desiredBalance, finalExpectedAssignments);
-    }
-
-    /**
-     * As {@link #testComputationEarlyReturnForNewPrimaryAndReplicaAssignments} with the shards started inline, where the primaries are
-     * started as soon as they are assigned, so that the replicas are assigned in the same round.
-     */
-    public void testComputationEarlyReturnForNewPrimaryAndReplicaAssignmentsWithShardsStartedInline() {
-        var desiredBalanceComputer = createDesiredBalanceComputer(
-            new BalancedShardsAllocator(),
-            // Force the DesiredBalanceComputer#compute() method to return early after any newly created shard assignment, removing the
-            // small grace period to try to finish computation.
-            Settings.builder()
-                .put(DesiredBalanceComputer.MAX_BALANCE_COMPUTATION_TIME_DURING_INDEX_CREATION_SETTING.getKey(), "0s")
-                .put(DesiredBalanceComputer.START_SHARDS_INLINE_SETTING.getKey(), true)
-                .build()
-        );
-        var clusterState = createInitialClusterState(4, 4, 3);
-        var index = clusterState.metadata().getProject().index(TEST_INDEX).getIndex();
-
-        var routingAllocation = TestRoutingAllocationFactory.forClusterState(clusterState)
-            .allocationDeciders(
-                new ReplicaAfterPrimaryActiveAllocationDecider(),
-                new SameShardAllocationDecider(createBuiltInClusterSettings())
-            )
-            .build();
-
-        var finalExpectedAssignments = Map.of(
-            new ShardId(index, 0),
-            new ShardAssignment(Set.of("node-0", "node-1", "node-2", "node-3"), 4, 0, 0),
-            new ShardId(index, 1),
-            new ShardAssignment(Set.of("node-0", "node-1", "node-2", "node-3"), 4, 0, 0),
-            new ShardId(index, 2),
-            new ShardAssignment(Set.of("node-0", "node-1", "node-2", "node-3"), 4, 0, 0),
-            new ShardId(index, 3),
-            new ShardAssignment(Set.of("node-0", "node-1", "node-2", "node-3"), 4, 0, 0)
-        );
-
-        /*
-         * The first computation round should have returned early after the new shards were assigned. The primaries are started as soon as
-         * they are assigned, so their replicas are assigned in the same round.
-         */
-        var desiredBalance = desiredBalanceComputer.compute(
-            DesiredBalance.BECOME_MASTER_INITIAL,
-            new DesiredBalanceInput(randomInt(), routingAllocation, List.of()),
-            queue(),
-            input -> true
-        );
-        assertThat(desiredBalance.finishReason(), equalTo(DesiredBalance.ComputationFinishReason.STOP_EARLY));
-        assertDesiredAssignments(desiredBalance, finalExpectedAssignments);
-
-        /* The second computation round should do nothing, since there are no more shards, but should report finished (converged). */
         desiredBalance = desiredBalanceComputer.compute(
             desiredBalance,
             new DesiredBalanceInput(randomInt(), routingAllocation, List.of()),

@@ -20,6 +20,8 @@ import org.elasticsearch.cluster.routing.allocation.decider.AllocationDeciders;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.snapshots.SnapshotShardSizeInfo;
 
+import java.util.function.UnaryOperator;
+
 final class ImmutableRoutingAllocation extends RoutingAllocation {
 
     /**
@@ -104,7 +106,7 @@ final class ImmutableRoutingAllocation extends RoutingAllocation {
     }
 
     @Override
-    public void setAllocationProgressStrategy(AllocationProgressStrategy allocationProgressStrategy) {
+    public void setInlineShardStarter(UnaryOperator<ShardRouting> inlineShardStarter) {
         assert false : "This should never be called on an immutable routing allocation";
     }
 }

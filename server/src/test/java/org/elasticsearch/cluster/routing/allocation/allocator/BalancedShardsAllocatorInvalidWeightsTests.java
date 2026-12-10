@@ -122,9 +122,7 @@ public class BalancedShardsAllocatorInvalidWeightsTests extends ESTestCase {
             balancingWeightsFactory.returnInvalidWeightsForRandomNodes(clusterState);
             final var allocation = TestRoutingAllocationFactory.forClusterState(clusterState)
                 .allocationDeciders(allocationDecider)
-                .build()
-                .mutableCloneForSimulation();
-            allocation.setAllocationProgressStrategy(BalancedShardsAllocatorTests.STOPS_AFTER_FIRST_CHANGE);
+                .mutable();
             assertInvalidWeightsMessageIsLogged(() -> allocator.allocate(allocation));
             // A shard on the nominated node should have been moved (we stop after 1 move by default)
             assertEquals(1, allocation.routingNodes().getRelocatingShardCount());

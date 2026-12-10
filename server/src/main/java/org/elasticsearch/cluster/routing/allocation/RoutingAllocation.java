@@ -37,6 +37,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.UnaryOperator;
 
 import static java.util.Collections.emptySet;
 
@@ -411,16 +412,18 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
     public abstract void setSimulatedClusterInfo(ClusterInfo clusterInfo);
 
     /**
-     * Sets how the allocator is told of the shards it assigns and relocates, and asked whether to stop making changes.
+     * Sets a function that starts the shard of each move the allocator makes as soon as the allocator initializes it, and returns the
+     * started shard, so that the allocator can carry on to its next decision with the move applied. Only while simulating.
      */
-    public abstract void setAllocationProgressStrategy(AllocationProgressStrategy allocationProgressStrategy);
+    public abstract void setInlineShardStarter(@Nullable UnaryOperator<ShardRouting> inlineShardStarter);
 
     /**
-     * @return how the allocator is told of the shards it assigns and relocates, and asked whether to stop making changes. By default it is
-     *         never stopped and the shards it initializes are left in flight.
+     * @return the function that starts the shard of each move as the allocator makes it, or {@code null} if the allocator leaves its moves
+     *         in flight, which is how it allocates for real.
      */
-    public AllocationProgressStrategy allocationProgressStrategy() {
-        return AllocationProgressStrategy.DEFAULT;
+    @Nullable
+    public UnaryOperator<ShardRouting> inlineShardStarter() {
+        return null;
     }
 
     public RoutingAllocation immutableClone() {

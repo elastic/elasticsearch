@@ -141,7 +141,8 @@ public class TimeSeriesAggregationOperator extends HashAggregationOperator {
             null,
             driverContext,
             parallelConfig,
-            false
+            false,
+            new HashAggregationKeyStats().newTracker()
         );
         this.timeBucket = timeBucket;
         this.timeResolution = timeResolution;

@@ -16,6 +16,7 @@ import org.elasticsearch.compute.aggregation.SumLongAggregatorFunction;
 import org.elasticsearch.compute.aggregation.SumLongAggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.SumLongGroupingAggregatorFunctionTests;
 import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
+import org.elasticsearch.compute.aggregation.blockhash.PartitionedBlockHash;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockUtils;
@@ -26,6 +27,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.PartitionedAggregationBlock;
 import org.elasticsearch.compute.test.TestWarningsSource;
 import org.elasticsearch.compute.test.operator.blocksource.TupleLongLongBlockSourceOperator;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.Tuple;
 import org.hamcrest.Matcher;
 
@@ -38,7 +40,9 @@ import java.util.function.Function;
 import java.util.stream.LongStream;
 
 import static java.util.stream.IntStream.range;
+import static org.hamcrest.Matchers.either;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
@@ -420,7 +424,8 @@ public class HashAggregationOperatorTests extends ForkingOperatorTestCase {
                 null,
                 driverContext,
                 config,
-                true
+                true,
+                new HashAggregationKeyStats().newTracker()
             )
         ) {
             List<Object> values = LongStream.range(0, 100L).mapToObj(n -> (Object) n).toList();
@@ -431,5 +436,149 @@ public class HashAggregationOperatorTests extends ForkingOperatorTestCase {
                 assertThat(output.getBlock(0), not(instanceOf(PartitionedAggregationBlock.class)));
             }
         }
+    }
+
+    /**
+     * Many drivers that each hold half of the partitioning threshold send well over the threshold to the final
+     * aggregation. Each of them partitions its last batch, though none of them reached the threshold on its own.
+     * Keys that the drivers have in common count once per driver, because every driver sends them.
+     */
+    public void testPartitionLastBatchWhenDriversTogetherPassThreshold() {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        int threshold = 2 * between(512, 2048);
+        HashAggregationOperator.Factory factory = partitionedOutputFactory(threshold);
+        boolean sameKeys = randomBoolean();
+        List<HashAggregationOperator> operators = new ArrayList<>();
+        try {
+            int drivers = between(3, 8);
+            for (int d = 0; d < drivers; d++) {
+                HashAggregationOperator operator = factory.get(driverContext());
+                operators.add(operator);
+                operator.addInput(keysPage(sameKeys ? 0 : (long) d * threshold, threshold / 2));
+            }
+            for (HashAggregationOperator operator : operators) {
+                assertTrue(finishAndCheckPartitioned(operator));
+            }
+        } finally {
+            Releasables.close(operators);
+        }
+    }
+
+    /**
+     * Drivers that together send less than 150% of the partitioning threshold emit their last batches as regular
+     * pages, however close a single driver gets to the threshold.
+     */
+    public void testKeepLastBatchWhenDriversTogetherBelowThreshold() {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        int threshold = 2 * between(512, 2048);
+        HashAggregationOperator.Factory factory = partitionedOutputFactory(threshold);
+        List<HashAggregationOperator> operators = new ArrayList<>();
+        try {
+            int drivers = between(1, 4);
+            int keysPerDriver = Math.min(threshold - 1, (threshold + threshold / 2 - 1) / drivers);
+            for (int d = 0; d < drivers; d++) {
+                HashAggregationOperator operator = factory.get(driverContext());
+                operators.add(operator);
+                operator.addInput(keysPage((long) d * threshold, keysPerDriver));
+            }
+            for (HashAggregationOperator operator : operators) {
+                assertFalse(finishAndCheckPartitioned(operator));
+            }
+        } finally {
+            Releasables.close(operators);
+        }
+    }
+
+    /**
+     * The decision is made when a driver finishes, with what all drivers have emitted or hold at that moment. A driver
+     * that finishes before the others have seen anything emits regular pages, and the keys it emitted still count
+     * for the drivers that finish later.
+     */
+    public void testEmittedKeysCountForLaterDrivers() {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        int threshold = 2 * between(512, 2048);
+        HashAggregationOperator.Factory factory = partitionedOutputFactory(threshold);
+        List<HashAggregationOperator> operators = new ArrayList<>();
+        try {
+            HashAggregationOperator first = factory.get(driverContext());
+            operators.add(first);
+            first.addInput(keysPage(0, threshold / 2));
+            assertFalse(finishAndCheckPartitioned(first));
+            for (int d = 1; d <= 2; d++) {
+                HashAggregationOperator operator = factory.get(driverContext());
+                operators.add(operator);
+                operator.addInput(keysPage((long) d * threshold, threshold / 2));
+            }
+            for (HashAggregationOperator operator : operators.subList(1, operators.size())) {
+                assertTrue(finishAndCheckPartitioned(operator));
+            }
+        } finally {
+            Releasables.close(operators);
+        }
+    }
+
+    /**
+     * A factory for the partial aggregation of drivers whose final aggregation runs on the same node, so they may emit
+     * partitioned output. Triggers partitioning either on the number of keys or on their bytes; a long key takes 8 bytes.
+     */
+    private static HashAggregationOperator.Factory partitionedOutputFactory(int keysThreshold) {
+        var config = randomBoolean()
+            ? new HashAggregationOperator.ParallelConfig(EsExecutors.DIRECT_EXECUTOR_SERVICE, 1, 1, keysThreshold)
+            : new HashAggregationOperator.ParallelConfig(
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                1,
+                1,
+                Integer.MAX_VALUE,
+                (long) keysThreshold * Long.BYTES
+            );
+        return new HashAggregationOperator.Builder().groups(List.of(new BlockHash.GroupSpec(0, ElementType.LONG)))
+            .mode(AggregatorMode.INITIAL)
+            .aggregators(List.of(new MaxLongAggregatorFunctionSupplier().groupingAggregatorFactory(AggregatorMode.INITIAL, List.of(1))))
+            .parallelConfig(config)
+            .allowPartitionedOutput(true)
+            .build();
+    }
+
+    /**
+     * A page of {@code count} distinct grouping keys starting at {@code firstKey}, with a value for each.
+     */
+    private Page keysPage(long firstKey, int count) {
+        BlockFactory blockFactory = blockFactory();
+        try (
+            LongVector.FixedBuilder keys = blockFactory.newLongVectorFixedBuilder(count);
+            LongVector.FixedBuilder values = blockFactory.newLongVectorFixedBuilder(count)
+        ) {
+            for (int i = 0; i < count; i++) {
+                keys.appendLong(firstKey + i);
+                values.appendLong(randomLong());
+            }
+            Block keysBlock = keys.build().asBlock();
+            try {
+                return new Page(keysBlock, values.build().asBlock());
+            } catch (Exception e) {
+                keysBlock.close();
+                throw e;
+            }
+        }
+    }
+
+    /**
+     * Finishes the operator, drains it and returns whether it emitted its last batch partitioned.
+     */
+    private static boolean finishAndCheckPartitioned(HashAggregationOperator operator) {
+        operator.finish();
+        int pages = 0;
+        int partitionedPages = 0;
+        for (Page page = operator.getOutput(); page != null; page = operator.getOutput()) {
+            try (Page p = page) {
+                pages++;
+                if (p.getBlock(0) instanceof PartitionedAggregationBlock) {
+                    partitionedPages++;
+                }
+            }
+        }
+        assertThat(pages, greaterThan(0));
+        assertThat(partitionedPages, either(equalTo(0)).or(equalTo(pages)));
+        return partitionedPages > 0;
     }
 }

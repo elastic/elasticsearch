@@ -35,6 +35,7 @@ import org.elasticsearch.simdvec.internal.Int8VectorScorerSupplier;
 import org.elasticsearch.simdvec.internal.MemorySegmentES92NativeInt7VectorsScorer;
 import org.elasticsearch.simdvec.internal.PanamaFlatVectorScorer;
 import org.elasticsearch.simdvec.internal.vectorization.ES970AshBBQVectorsScorer;
+import org.elasticsearch.simdvec.internal.vectorization.AshFastScanScorer;
 import org.elasticsearch.simdvec.internal.vectorization.MemorySegmentES940OSQVectorsScorer;
 import org.elasticsearch.simdvec.internal.vectorization.NativeBBQDotProduct;
 import org.elasticsearch.simdvec.internal.vectorization.NativeBinaryQuantizedVectorScorer;
@@ -111,6 +112,11 @@ final class Native22VectorScorerFactory implements VectorScorerFactory {
         return new ES970AshBBQVectorsScorer(
             NativeBBQDotProduct.create(unwrappedInput, nDims, new BBQEncoding(bitsPerDim, queryBitsPerDim))
         );
+    }
+
+    @Override
+    public AshBlockScorer newAshFastScanScorer(IndexInput input, int nDims, int bitsPerDim) {
+        return new AshFastScanScorer(input, nDims, bitsPerDim);
     }
 
     @Override

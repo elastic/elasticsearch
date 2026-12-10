@@ -80,6 +80,11 @@ public class ESVectorUtil {
         return SCORERS.newES970AshIntegerVectorsScorer(input, nDims, bitsPerDim, queryBitsPerDim);
     }
 
+    /** Creates an ASH scorer for codes in the {@link AshFastScan} layout. */
+    public static AshBlockScorer getAshFastScanScorer(IndexInput input, int nDims, int bitsPerDim) throws IOException {
+        return SCORERS.newAshFastScanScorer(input, nDims, bitsPerDim);
+    }
+
     public static ES93BinaryQuantizedVectorScorer getES93BinaryQuantizedVectorScorer(
         IndexInput input,
         int dimension,

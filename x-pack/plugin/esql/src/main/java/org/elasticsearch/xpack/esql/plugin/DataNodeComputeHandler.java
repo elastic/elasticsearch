@@ -262,11 +262,13 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 var childSessionId = computeService.newChildSession(sessionId);
                 // For each target node, first open a remote exchange on the remote node, then link the exchange source to
                 // the new remote exchange sink, and initialize the computation on the target node via data-node-request.
+                // A node that is shutting down may refuse the open, and this sender then retries the shards elsewhere.
                 ExchangeService.openExchange(
                     transportService,
                     connection,
                     childSessionId,
                     queryPragmas.exchangeBufferSize(),
+                    ExchangeService.OpenKind.SHARD_BOUND,
                     searchExecutor,
                     listener.delegateFailureAndWrap((l, unused) -> {
                         computeNodeFailure.set(DataNodeRequestSender.NodeFailure.OTHER);

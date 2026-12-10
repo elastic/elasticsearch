@@ -224,9 +224,9 @@ public class ComputeService {
     static final String LOCAL_CLUSTER = RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
 
     /**
-     * Inner load of an external data compute, keyed by project and dataset like shards are keyed
-     * by shard. Charge is a no-op until datasets have their own stats; time still reaches the query
-     * report through {@link QueryLoad.Charging}.
+     * Inner load of an external data compute (on a data node or coordinator), keyed by project
+     * and dataset like shards are keyed by shard. Charge is a no-op until datasets have their own
+     * stats; time still reaches the query report through {@link QueryLoad.Charging}.
      */
     record DatasetLoad(ProjectId projectId, Set<String> datasets) implements TaskLoadAttribution.Target {
         DatasetLoad {
@@ -253,6 +253,22 @@ public class ComputeService {
             }
         }));
         return new DatasetLoad(projectId, datasets);
+    }
+
+    /**
+     * Returns the {@link DatasetLoad} for a coordinator-only ({@code "single"}) compute when
+     * {@code coordinatorPlan} holds an external scan, or {@code null} for index-free or
+     * stats-pushdown plans that read no external splits.
+     */
+    static @Nullable DatasetLoad coordinatorSingleLoad(ProjectId projectId, PhysicalPlan coordinatorPlan) {
+        return hasExternalSource(coordinatorPlan) ? datasetLoad(projectId, coordinatorPlan) : null;
+    }
+
+    private static boolean hasExternalSource(PhysicalPlan plan) {
+        return plan.anyMatch(
+            p -> p instanceof ExternalSourceExec
+                || (p instanceof FragmentExec f && f.fragment().anyMatch(ExternalRelation.class::isInstance))
+        );
     }
 
     private static final Logger LOGGER = LogManager.getLogger(ComputeService.class);
@@ -1871,6 +1887,7 @@ public class ComputeService {
                 listener.onFailure(new IllegalStateException(error));
                 return;
             }
+            DatasetLoad singleLoad = coordinatorSingleLoad(projectResolver.getProjectId(), coordinatorPlan);
             var computeContext = new ComputeContext(
                 newChildSession(sessionId),
                 queryId(rootTask),
@@ -1884,7 +1901,7 @@ public class ComputeService {
                 exchangeSinkSupplier,
                 false,
                 null,
-                null,
+                singleLoad,
                 FetchOperatorProvider.UNSUPPORTED,
                 execInfo,
                 new QueryLoad()
@@ -2482,10 +2499,7 @@ public class ComputeService {
             singleValueQueryWarnings
         );
         // the time its sources do not attribute to a shard goes to the shards of the compute, or to its load
-        boolean hasExternalSource = plan.anyMatch(
-            p -> p instanceof ExternalSourceExec
-                || (p instanceof FragmentExec f && f.fragment().anyMatch(ExternalRelation.class::isInstance))
-        );
+        boolean hasExternalSource = hasExternalSource(plan);
         TaskLoadAttribution.Target computeLoad = context.description().equals(DATA_DESCRIPTION)
             ? shardsLoad(shardContexts)
             : context.load();
@@ -2493,14 +2507,15 @@ public class ComputeService {
             // empty-shard DATA is the external path, which supplies a no-shard target
             computeLoad = context.load();
             // Stats pushdown can replace ExternalSourceExec with LocalSourceExec, so do not key
-            // this on plan shape. The external handler is the only caller that passes DatasetLoad.
+            // this on plan shape. Both the external data-node handler (for DATA) and
+            // coordinator-local external scans (for "single") pass DatasetLoad.
             assert computeLoad instanceof DatasetLoad : "empty-shard DATA compute without a dataset load";
         }
         assert context.description().equals(REDUCE_DESCRIPTION) == false || computeLoad != null : "node reduce without a load target";
         QueryLoad queryLoad = context.queryLoad();
         // the tasks of the compute outside its drivers, which report what they charged through the query's load
         TaskLoadAttribution.Target outsideDrivers = computeLoad == null ? null : queryLoad.charging(computeLoad);
-        // a compute that charges no load, such as on the coordinator, takes none of the query's waiting either
+        // a compute that charges no load, such as the coordinator's final or index-free compute, takes none of the query's waiting either
         QueryLoad waitingLoad = computeLoad == null ? null : queryLoad;
         Executor parallelWorkers = searchService.queryScheduler().executor(context.queryId(), computeExecutor, List.of(), waitingLoad);
         // the compute allocates through the query's breaker until it completes

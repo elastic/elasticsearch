@@ -52,6 +52,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
+import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
@@ -61,6 +62,7 @@ import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitByExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
+import org.elasticsearch.xpack.esql.plan.physical.LocalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.TopNByExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
@@ -934,6 +936,34 @@ public class ExternalDistributionTests extends ESTestCase {
     public void testDatasetLoadSkipsUnnamedSources() {
         ComputeService.DatasetLoad load = ComputeService.datasetLoad(ProjectId.DEFAULT, createExternalSourceExec());
         assertEquals(Set.of(), load.datasets());
+    }
+
+    public void testCoordinatorSingleLoad() {
+        // External physical source -> DatasetLoad with dataset name
+        ExternalSourceExec source = createExternalSourceExec().withDatasetName("csv_load");
+        ComputeService.DatasetLoad sourceLoad = ComputeService.coordinatorSingleLoad(ProjectId.DEFAULT, source);
+        assertNotNull(sourceLoad);
+        assertEquals(ProjectId.DEFAULT, sourceLoad.projectId());
+        assertEquals(Set.of("csv_load"), sourceLoad.datasets());
+
+        // External source with a listing continuation and 0 splits still gets DatasetLoad (later pages read on coordinator)
+        ExternalSourceExec pagedEmpty = source.withListingContinuation(listingContinuation());
+        assertTrue(pagedEmpty.splits().isEmpty());
+        ComputeService.DatasetLoad pagedLoad = ComputeService.coordinatorSingleLoad(ProjectId.DEFAULT, pagedEmpty);
+        assertNotNull(pagedLoad);
+        assertEquals(Set.of("csv_load"), pagedLoad.datasets());
+
+        // Fragment wrapping an ExternalRelation -> DatasetLoad
+        ExternalRelation relation = createExternalRelationWithDatasetName("logs");
+        ComputeService.DatasetLoad fragmentLoad = ComputeService.coordinatorSingleLoad(ProjectId.DEFAULT, new FragmentExec(relation));
+        assertNotNull(fragmentLoad);
+        assertEquals(Set.of("logs"), fragmentLoad.datasets());
+
+        // Index-free ROW / LocalSourceExec plan -> null
+        LocalSourceExec localSource = new LocalSourceExec(SRC, List.of(), EmptyLocalSupplier.EMPTY);
+        assertNull(ComputeService.coordinatorSingleLoad(ProjectId.DEFAULT, localSource));
+        EvalExec rowPlan = new EvalExec(SRC, localSource, List.of());
+        assertNull(ComputeService.coordinatorSingleLoad(ProjectId.DEFAULT, rowPlan));
     }
 
     public void testRunsExternalScanLocally() {

@@ -52,6 +52,7 @@ import org.elasticsearch.xpack.slm.history.SnapshotHistoryStore;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -227,11 +228,12 @@ public class SnapshotLifecycleTask implements SchedulerEngine.Listener {
     ) {
         ProjectId projectId = projectMetadata.id();
         Optional<SnapshotLifecyclePolicyMetadata> maybeMetadata = getSnapPolicyMetadata(projectMetadata, jobId);
-        String snapshotName = maybeMetadata.map(policyMetadata -> {
+        String issuedSnapshotName = maybeMetadata.map(policyMetadata -> {
             String policyId = policyMetadata.getPolicy().getId();
             // don't time out on this request to not produce failed SLM runs in case of a temporarily slow master node
             CreateSnapshotRequest request = policyMetadata.getPolicy().toRequest(TimeValue.MAX_VALUE);
-            final SnapshotId snapshotId = new SnapshotId(request.snapshot(), request.uuid());
+            // The master assigns the snapshot uuid, so identify this snapshot by its name, which SLM makes unique with a random suffix.
+            final String snapshotName = request.snapshot();
 
             final LifecyclePolicySecurityClient clientWithHeaders = new LifecyclePolicySecurityClient(
                 client,
@@ -273,7 +275,7 @@ public class SnapshotLifecycleTask implements SchedulerEngine.Listener {
                                     WriteJobStatus.success(
                                         projectId,
                                         policyId,
-                                        snapshotId,
+                                        snapshotName,
                                         snapshotStartTime,
                                         timestamp,
                                         completedRegisteredSnapshotInfos
@@ -291,7 +293,7 @@ public class SnapshotLifecycleTask implements SchedulerEngine.Listener {
                                     WriteJobStatus.success(
                                         projectId,
                                         policyId,
-                                        snapshotId,
+                                        snapshotName,
                                         snapshotStartTime,
                                         timestamp,
                                         CompletedRegisteredSnapshotInfos.EMPTY
@@ -327,9 +329,10 @@ public class SnapshotLifecycleTask implements SchedulerEngine.Listener {
                         // SnapshotInfo failures pass recordFailureIfUnregistered=false so a peer cleanup is not confused
                         // with a never-registered CreateSnapshot failure (#136759).
                         ProjectState currentProjectState = clusterService.state().projectState(projectId);
-                        final boolean snapshotNeverRegistered = currentProjectState.metadata()
-                            .custom(RegisteredPolicySnapshots.TYPE, RegisteredPolicySnapshots.EMPTY)
-                            .contains(snapshotId) == false;
+                        final boolean snapshotNeverRegistered = containsSnapshotNamed(
+                            currentProjectState.metadata().custom(RegisteredPolicySnapshots.TYPE, RegisteredPolicySnapshots.EMPTY),
+                            snapshotName
+                        ) == false;
                         recordSnapshotFailure(e, snapshotNeverRegistered, currentProjectState);
                     });
                 }
@@ -370,7 +373,7 @@ public class SnapshotLifecycleTask implements SchedulerEngine.Listener {
                                 WriteJobStatus.failure(
                                     projectId,
                                     policyMetadata.getPolicy().getId(),
-                                    snapshotId,
+                                    snapshotName,
                                     timestamp,
                                     completedRegisteredSnapshotInfos,
                                     e,
@@ -392,7 +395,7 @@ public class SnapshotLifecycleTask implements SchedulerEngine.Listener {
                                 WriteJobStatus.failure(
                                     projectId,
                                     policyMetadata.getPolicy().getId(),
-                                    snapshotId,
+                                    snapshotName,
                                     timestamp,
                                     CompletedRegisteredSnapshotInfos.EMPTY,
                                     e,
@@ -406,7 +409,7 @@ public class SnapshotLifecycleTask implements SchedulerEngine.Listener {
             return request.snapshot();
         }).orElse(null);
 
-        return Optional.ofNullable(snapshotName);
+        return Optional.ofNullable(issuedSnapshotName);
     }
 
     @SuppressForbidden(reason = "legacy usage of unbatched task") // TODO add support for batching here
@@ -443,6 +446,17 @@ public class SnapshotLifecycleTask implements SchedulerEngine.Listener {
             ElasticsearchException.generateThrowableXContent(builder, params, ex);
             return builder;
         }, ToXContent.EMPTY_PARAMS);
+    }
+
+    private static boolean containsSnapshotNamed(RegisteredPolicySnapshots registeredPolicySnapshots, String snapshotName) {
+        return containsSnapshotNamed(
+            registeredPolicySnapshots.getSnapshots().stream().map(PolicySnapshot::getSnapshotId).toList(),
+            snapshotName
+        );
+    }
+
+    private static boolean containsSnapshotNamed(Collection<SnapshotId> snapshotIds, String snapshotName) {
+        return snapshotIds.stream().anyMatch(snapshotId -> snapshotId.getName().equals(snapshotName));
     }
 
     static Set<SnapshotId> currentlyRunningSnapshots(ClusterState clusterState) {
@@ -482,7 +496,11 @@ public class SnapshotLifecycleTask implements SchedulerEngine.Listener {
 
         private final ProjectId projectId;
         private final String policyName;
-        private final SnapshotId snapshotId;
+        /**
+         * Name of the snapshot this job created. Its uuid is assigned by the master and is not known up front, but SLM snapshot names
+         * end with a random suffix so the name alone identifies the snapshot.
+         */
+        private final String snapshotName;
         private final long snapshotStartTime;
         private final long snapshotFinishTime;
         private final Optional<Exception> exception;
@@ -506,7 +524,7 @@ public class SnapshotLifecycleTask implements SchedulerEngine.Listener {
         private WriteJobStatus(
             ProjectId projectId,
             String policyName,
-            SnapshotId snapshotId,
+            String snapshotName,
             long snapshotStartTime,
             long snapshotFinishTime,
             CompletedRegisteredSnapshotInfos completedRegisteredSnapshotInfos,
@@ -515,21 +533,21 @@ public class SnapshotLifecycleTask implements SchedulerEngine.Listener {
         ) {
             this.projectId = projectId;
             this.policyName = policyName;
-            this.snapshotId = snapshotId;
+            this.snapshotName = snapshotName;
             this.exception = exception;
             this.snapshotStartTime = snapshotStartTime;
             this.snapshotFinishTime = snapshotFinishTime;
             this.registeredSnapshotInfo = completedRegisteredSnapshotInfos.snapshotInfos();
             this.queriedSnapshotIds = completedRegisteredSnapshotInfos.queriedSnapshotIds();
             this.recordFailureIfUnregistered = recordFailureIfUnregistered;
-            assert recordFailureIfUnregistered == false || queriedSnapshotIds.contains(snapshotId) == false
-                : "snapshot [" + snapshotId + "] was flagged as never registered but appeared in the queried set";
+            assert recordFailureIfUnregistered == false || containsSnapshotNamed(queriedSnapshotIds, snapshotName) == false
+                : "snapshot [" + snapshotName + "] was flagged as never registered but appeared in the queried set";
         }
 
         static WriteJobStatus success(
             ProjectId projectId,
             String policyId,
-            SnapshotId snapshotId,
+            String snapshotName,
             long snapshotStartTime,
             long snapshotFinishTime,
             CompletedRegisteredSnapshotInfos completedRegisteredSnapshotInfos
@@ -537,7 +555,7 @@ public class SnapshotLifecycleTask implements SchedulerEngine.Listener {
             return new WriteJobStatus(
                 projectId,
                 policyId,
-                snapshotId,
+                snapshotName,
                 snapshotStartTime,
                 snapshotFinishTime,
                 completedRegisteredSnapshotInfos,
@@ -549,7 +567,7 @@ public class SnapshotLifecycleTask implements SchedulerEngine.Listener {
         static WriteJobStatus failure(
             ProjectId projectId,
             String policyId,
-            SnapshotId snapshotId,
+            String snapshotName,
             long timestamp,
             CompletedRegisteredSnapshotInfos completedRegisteredSnapshotInfos,
             Exception exception,
@@ -558,7 +576,7 @@ public class SnapshotLifecycleTask implements SchedulerEngine.Listener {
             return new WriteJobStatus(
                 projectId,
                 policyId,
-                snapshotId,
+                snapshotName,
                 timestamp,
                 timestamp,
                 completedRegisteredSnapshotInfos,
@@ -579,7 +597,7 @@ public class SnapshotLifecycleTask implements SchedulerEngine.Listener {
                 logger.warn(
                     "failed to record snapshot [{}] for snapshot [{}] in policy [{}]: policy not found",
                     exception.isPresent() ? "failure" : "success",
-                    snapshotId.getName(),
+                    snapshotName,
                     policyName
                 );
                 return currentState;
@@ -591,14 +609,14 @@ public class SnapshotLifecycleTask implements SchedulerEngine.Listener {
             final SnapshotLifecyclePolicyMetadata.Builder newPolicyMetadata = SnapshotLifecyclePolicyMetadata.builder(policyMetadata);
             SnapshotLifecycleStats newStats = snapMeta.getStats();
 
-            final boolean snapshotIsRegistered = registeredSnapshots.contains(snapshotId);
+            final boolean snapshotIsRegistered = containsSnapshotNamed(registeredSnapshots, snapshotName);
             final Set<SnapshotId> runningSnapshots = currentlyRunningSnapshots(currentState);
             final List<PolicySnapshot> newRegistered = new ArrayList<>();
 
             // go through the registered set to find stale snapshots and calculate stats
             for (PolicySnapshot registeredSnapshot : registeredSnapshots.getSnapshots()) {
                 SnapshotId registeredSnapshotId = registeredSnapshot.getSnapshotId();
-                if (registeredSnapshotId.equals(snapshotId)) {
+                if (registeredSnapshotId.getName().equals(snapshotName)) {
                     // skip the snapshot just completed, it will be handled later
                     continue;
                 }
@@ -657,17 +675,19 @@ public class SnapshotLifecycleTask implements SchedulerEngine.Listener {
             // longer names B, so matching on that name would count B a second time.
             if (snapshotIsRegistered == false) {
                 // If lookup saw this id, it was registered then; a peer cleanup must not be treated as never-registered.
-                if (exception.isPresent() && recordFailureIfUnregistered && queriedSnapshotIds.contains(snapshotId) == false) {
+                if (exception.isPresent()
+                    && recordFailureIfUnregistered
+                    && containsSnapshotNamed(queriedSnapshotIds, snapshotName) == false) {
                     // Expected for CreateSnapshot failures that never reached registration (e.g. missing index).
                     logger.debug(
                         "Snapshot [{}] not found in registered set after snapshot failure. Recording failure stats"
                             + " (snapshot failed before registration).",
-                        snapshotId.getName()
+                        snapshotName
                     );
                     newStats = newStats.withFailedIncremented(policyName);
                     newPolicyMetadata.setLastFailure(
                         new SnapshotInvocationRecord(
-                            snapshotId.getName(),
+                            snapshotName,
                             null,
                             snapshotFinishTime,
                             exception.map(SnapshotLifecycleTask::exceptionToString).orElse(null)
@@ -678,7 +698,7 @@ public class SnapshotLifecycleTask implements SchedulerEngine.Listener {
                     logger.warn(
                         "Snapshot [{}] not found in registered set after snapshot {}. This means snapshot was"
                             + " already recorded by another snapshot's cleanup run.",
-                        snapshotId.getName(),
+                        snapshotName,
                         exception.isPresent() ? "failure" : "completion"
                     );
                 }
@@ -686,7 +706,7 @@ public class SnapshotLifecycleTask implements SchedulerEngine.Listener {
                 newStats = newStats.withFailedIncremented(policyName);
                 newPolicyMetadata.setLastFailure(
                     new SnapshotInvocationRecord(
-                        snapshotId.getName(),
+                        snapshotName,
                         null,
                         snapshotFinishTime,
                         exception.map(SnapshotLifecycleTask::exceptionToString).orElse(null)
@@ -695,9 +715,7 @@ public class SnapshotLifecycleTask implements SchedulerEngine.Listener {
                 newPolicyMetadata.incrementInvocationsSinceLastSuccess();
             } else {
                 newStats = newStats.withTakenIncremented(policyName);
-                newPolicyMetadata.setLastSuccess(
-                    new SnapshotInvocationRecord(snapshotId.getName(), snapshotStartTime, snapshotFinishTime, null)
-                );
+                newPolicyMetadata.setLastSuccess(new SnapshotInvocationRecord(snapshotName, snapshotStartTime, snapshotFinishTime, null));
                 newPolicyMetadata.setInvocationsSinceLastSuccess(0L);
             }
 
@@ -717,7 +735,7 @@ public class SnapshotLifecycleTask implements SchedulerEngine.Listener {
                 format(
                     "failed to record snapshot policy execution status [%s] for snapshot [%s] in policy [%s]",
                     exception.isPresent() ? "failure" : "success",
-                    snapshotId.getName(),
+                    snapshotName,
                     policyName
                 ),
                 e

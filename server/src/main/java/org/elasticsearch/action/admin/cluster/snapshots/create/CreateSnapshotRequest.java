@@ -15,7 +15,6 @@ import org.elasticsearch.action.IndicesRequest;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.master.MasterNodeRequest;
 import org.elasticsearch.common.Strings;
-import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -96,7 +95,6 @@ public class CreateSnapshotRequest extends MasterNodeRequest<CreateSnapshotReque
         this(masterNodeTimeout);
         this.snapshot = snapshot;
         this.repository = repository;
-        this.uuid = UUIDs.randomBase64UUID();
     }
 
     public CreateSnapshotRequest(StreamInput in) throws IOException {
@@ -378,8 +376,9 @@ public class CreateSnapshotRequest extends MasterNodeRequest<CreateSnapshotReque
     }
 
     /**
-     * Set a uuid to identify snapshot.
-     * If no uuid is specified, one will be created within SnapshotService
+     * Set the uuid carried by this request. The master no longer uses this value: it generates a fresh uuid for each attempt to
+     * create the snapshot, because a request may be retried and an earlier attempt may already have completed and been deleted.
+     * The field is only kept on the wire for compatibility with older masters, which use it if set and generate one otherwise.
      */
     public CreateSnapshotRequest uuid(String uuid) {
         this.uuid = uuid;
@@ -387,22 +386,10 @@ public class CreateSnapshotRequest extends MasterNodeRequest<CreateSnapshotReque
     }
 
     /**
-     * Get the uuid, generating it if one does not yet exist.
-     * Because the uuid can be set, this method is NOT thread-safe.
-     * <p>
-     * The uuid was previously generated in SnapshotService.createSnapshot
-     * but was moved to the CreateSnapshotRequest constructor so that the caller could
-     * uniquely identify the snapshot. Unfortunately, in a mixed-version cluster,
-     * the CreateSnapshotRequest could be created on a node which does not yet
-     * generate the uuid in the constructor. In this case, the uuid
-     * must be generated when it is first accessed with this getter.
-     *
-     * @return the uuid that will be used for the snapshot
+     * @return the uuid carried by this request, or {@code null} if none was set; see {@link #uuid(String)}
      */
+    @Nullable
     public String uuid() {
-        if (this.uuid == null) {
-            this.uuid = UUIDs.randomBase64UUID();
-        }
         return this.uuid;
     }
 

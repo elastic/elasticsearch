@@ -333,7 +333,9 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
         final String repositoryName = request.repository();
         final String snapshotName = IndexNameExpressionResolver.resolveDateMathExpression(request.snapshot());
         SnapshotsServiceUtils.validate(repositoryName, snapshotName);
-        final SnapshotId snapshotId = new SnapshotId(snapshotName, request.uuid());
+        // A fresh UUID for every attempt: the same request may be retried (e.g. after a master failover), and if an earlier attempt
+        // already completed and was deleted then reusing its UUID could let the post-deletion cleanup remove this snapshot's blobs.
+        final SnapshotId snapshotId = new SnapshotId(snapshotName, UUIDs.randomBase64UUID());
         Repository repository = repositoriesService.repository(projectId, request.repository());
         if (repository.isReadOnly()) {
             listener.onFailure(

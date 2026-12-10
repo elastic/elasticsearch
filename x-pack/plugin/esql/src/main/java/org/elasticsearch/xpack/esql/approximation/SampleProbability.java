@@ -42,6 +42,10 @@ import java.util.stream.Collectors;
  * The sample probability of an approximation plan. It isn't known when the plan is built by
  * {@link ApproximationPlan}, so the plan contains {@link PlaceHolder}s, which are substituted
  * by the actual probability after the subplans have run, see {@link Approximation}.
+ * <p>
+ * A probability of 1.0 means there's no sampling. Then the substitution also turns the plan
+ * back into an exact one: the sampled aggregates become regular aggregates, and the confidence
+ * intervals become zero-width intervals around the exact values.
  */
 public class SampleProbability {
 

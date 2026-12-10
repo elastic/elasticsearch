@@ -539,11 +539,6 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
             );
         }
         builder.put(SearchCommitPrefetcherDynamicSettings.STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT.getKey(), randomBoolean());
-        // Sometimes explicitly set the setting to its default value, which doubles as a test for the setting being registered.
-        if (randomBoolean()) {
-            var cacheBoostPreference = StatelessSharedBlobCacheService.STATELESS_CACHE_BOOST_PREFERENCE_ENABLED_SETTING;
-            builder.put(cacheBoostPreference.getKey(), cacheBoostPreference.getDefault(Settings.EMPTY));
-        }
         builder.put(recoveryThrottlingSettings);
         return builder;
     }

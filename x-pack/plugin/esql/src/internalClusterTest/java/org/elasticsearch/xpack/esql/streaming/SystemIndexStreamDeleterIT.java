@@ -232,34 +232,6 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    /**
-     * With "store: overflow" only the pages the client did not take right away are stored. So the page numbers of a stream have gaps,
-     * and its number of pages counts them all. A page that is not there is nothing to delete, and not a failure.
-     */
-    public void testDeleteOfStreamWithUnorderedPages() {
-        Writer writer = createStream(streamId(randomNonNegativeLong())).skip(randomIntBetween(1, 10)).append(randomIntBetween(1, 10));
-        List<Integer> stored = new ArrayList<>(List.of(1));
-        int pages = randomIntBetween(2, 12);
-        for (int seq = 2; seq < pages; seq++) {
-            if (randomBoolean()) {
-                writer.append(randomIntBetween(1, 10));
-                stored.add(seq);
-            } else {
-                writer.skip(randomIntBetween(1, 10));
-            }
-        }
-        String id = writer.complete().id;
-        StreamIndexClient client = new StreamIndexClient();
-
-        assertThat(delete(streamDeleter(client, randomIntBetween(2, 5)), metadata(id)), is(true));
-
-        assertThat("one delete for each page number", pageDeletes(client), equalTo(pages));
-        assertThat(metadata(id), nullValue());
-        for (int seq : stored) {
-            assertThat(pageExists(id, seq), is(false));
-        }
-    }
-
     // The status of the stream: a running stream needs force, and only a completed stream knows its number of pages
 
     /**
@@ -578,11 +550,6 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
         ).canceled();
     }
 
-    /** How many pages the bulks sent through this client delete. */
-    private static int pageDeletes(StreamIndexClient client) {
-        return client.bulks().stream().mapToInt(bulk -> bulk.requests().size()).sum();
-    }
-
     /** The response items of a bulk whose every item failed with {@code cause}. */
     private static BulkItemResponse[] failAll(BulkRequest request, Exception cause) {
         BulkItemResponse[] items = new BulkItemResponse[request.requests().size()];
@@ -699,14 +666,14 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
             awaitStored(() -> assertThat(metadata(id), notNullValue()));
         }
 
-        /** Stores the next page of the stream, numbered from 0 as the stream POST numbers them. */
+        /** Stores the next page of the stream, numbered from 0 in the order the pages are stored. */
         Writer append(int pageRows) {
             CountDownLatch capacity = new CountDownLatch(1);
             writer.onCapacity(capacity::countDown);
             safeAwait(capacity);
             int seq = pages;
             try (Page page = new Page(TestBlockFactory.getNonBreakingInstance().newConstantLongBlockWith(seq, pageRows))) {
-                writer.appendPage(seq, rows, page);
+                writer.appendPage(rows, page);
             }
             rows += pageRows;
             pages++;
@@ -714,18 +681,8 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
             return this;
         }
 
-        /**
-         * Counts the next page of the stream without storing it. This is what the stream POST does with "store: overflow" for a
-         * page the client took right away: the page has a number and counts in the total, and there is no document for it.
-         */
-        Writer skip(int pageRows) {
-            rows += pageRows;
-            pages++;
-            return this;
-        }
-
         Writer complete() {
-            writer.markComplete(false, 10, pages, rows);
+            writer.markComplete(false, 10, rows);
             return awaitStatus(StreamMetadata.Status.COMPLETE);
         }
 

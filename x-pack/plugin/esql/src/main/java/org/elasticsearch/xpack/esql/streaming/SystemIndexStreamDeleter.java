@@ -65,9 +65,6 @@ public class SystemIndexStreamDeleter {
      *     <li>Store the number of pages with every final status, so the pages of failed and cancelled streams are deleted too.</li>
      *     <li>When the number of pages is unknown, as for a forced delete of a running stream, find the pages with a refresh and a
      *     search.</li>
-     *     <li>Delete from the first stored page rather than from page 0 once pages can be dropped, as in overflow mode: store the first
-     *     stored sequence number with the number of pages, and delete {@code [first, pages)}, as a delete of a missing page still costs.
-     *     </li>
      *     <li>Make pages left behind by a failed delete findable, for a retry or for the cleanup of expired streams.</li>
      * </ul>
      *

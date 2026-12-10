@@ -57,6 +57,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.LongAdder;
 
 /**
  * {@link ExchangeService} is responsible for exchanging pages between exchange sinks and sources on the same or different nodes.
@@ -86,15 +87,25 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     public static final TimeValue INACTIVE_SINKS_INTERVAL_DEFAULT = TimeValue.timeValueMinutes(5);
 
     static final TransportVersion ESQL_OPEN_EXCHANGE_KIND = TransportVersion.fromName("esql_open_exchange_kind");
+    static final TransportVersion ESQL_OPEN_EXCHANGE_DATA_FEDERATION = TransportVersion.fromName("esql_open_exchange_data_federation");
 
     /**
      * What a peer opens an exchange for. A draining node admits, records or refuses an open by its kind, see
      * {@link #closeAdmission()}. Written to the wire by ordinal: append only. A node that does not know a constant fails to read the
-     * request, so a new constant needs a transport version of its own and is sent only to nodes that have it.
+     * request, so a new constant comes with a transport version of its own and is sent only to nodes that have it.
      */
     public enum OpenKind {
         /** A data node leg over shards. Its sender resolves the shards again when the open is refused. */
-        SHARD_BOUND
+        SHARD_BOUND(ESQL_OPEN_EXCHANGE_KIND),
+        /** A worker leg over external splits. Its sender hands the splits to another worker when the open is refused. */
+        DATA_FEDERATION(ESQL_OPEN_EXCHANGE_DATA_FEDERATION);
+
+        /** The transport version a node reads this constant from. */
+        private final TransportVersion since;
+
+        OpenKind(TransportVersion since) {
+            this.since = since;
+        }
     }
 
     private final ThreadPool threadPool;
@@ -124,7 +135,7 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     private final Map<String, BidirectionalBatchExchangeServer> batchExchangeServers = ConcurrentCollections.newConcurrentMap();
 
     /**
-     * Makes the admission decision for a {@link OpenKind#SHARD_BOUND shard-bound} open atomic with creating its sink, and
+     * Makes the admission decision for an open with a kind atomic with creating its sink, and
      * {@link #closeAdmission()} atomic with capturing the exchanges admitted before it. Without that, an open could pass the check, the
      * drain could find nothing outstanding and complete, and the sink would then be created on a node that is about to close.
      * It also guards the removal of {@link #sinks}, so that a sink cannot leave the map between its creation and its being recorded.
@@ -133,12 +144,14 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     /** Set once by {@link #closeAdmission()}, and never cleared: the node is shutting down. */
     private boolean admissionClosed; // guarded by admissionMutex
     /**
-     * The exchanges admitted through a {@link OpenKind#SHARD_BOUND shard-bound} open that are not over yet. An exchange stays here
-     * while its sink is registered and, after that, until the abort of the sink has returned, see {@link #finishSinkHandler}.
+     * The exchanges admitted through an open with a kind that are not over yet. An exchange stays here while its sink is registered
+     * and, after that, until the abort of the sink has returned, see {@link #finishSinkHandler}.
      */
-    private final Set<String> admittedShardBoundExchanges = new HashSet<>(); // guarded by admissionMutex
+    private final Set<String> admittedExchanges = new HashSet<>(); // guarded by admissionMutex
+    /** The {@link OpenKind#DATA_FEDERATION data federation} opens refused since admission was closed. */
+    private final LongAdder refusedDataFederationOpens = new LongAdder();
     /**
-     * Completes once admission is closed and every exchange in {@link #admittedShardBoundExchanges} has been removed. It is completed
+     * Completes once admission is closed and every exchange in {@link #admittedExchanges} has been removed. It is completed
      * by the call that closes admission if there is nothing to wait for then, and otherwise by the finisher of the last exchange.
      */
     private final SubscribableListener<Void> admittedExchangesFinished = new SubscribableListener<>();
@@ -304,9 +317,7 @@ public final class ExchangeService extends AbstractLifecycleComponent {
         } finally {
             final boolean lastAdmittedExchange;
             synchronized (admissionMutex) {
-                lastAdmittedExchange = admittedShardBoundExchanges.remove(exchangeId)
-                    && admissionClosed
-                    && admittedShardBoundExchanges.isEmpty();
+                lastAdmittedExchange = admittedExchanges.remove(exchangeId) && admissionClosed && admittedExchanges.isEmpty();
             }
             if (lastAdmittedExchange) {
                 logger.debug("all admitted exchanges finished after admission was closed");
@@ -321,23 +332,27 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     }
 
     /**
-     * Creates the sink of an exchange that a peer opens, unless admission has been closed by {@link #closeAdmission()} and the open is
-     * {@link OpenKind#SHARD_BOUND shard-bound}. Such an open is recorded until its sink is removed, so that the drain waits for it.
-     * An open without a kind, from a node that predates the kinds or for work that has none, is always admitted and not recorded.
+     * Creates the sink of an exchange that a peer opens, unless admission has been closed by {@link #closeAdmission()} and the open has
+     * a kind. An open of either kind is recorded until its sink is removed, so that the drain waits for it. An open without a kind,
+     * from a node that predates the kind, for work that has none, or that a node sends to itself, is always admitted and not
+     * recorded.
      *
      * @return {@code false} if the open was refused, in which case no sink was created
      */
     boolean admitOpen(String exchangeId, int maxBufferSize, @Nullable OpenKind kind) {
         switch (kind) {
             case null -> createSinkHandler(exchangeId, maxBufferSize);
-            case SHARD_BOUND -> {
+            case SHARD_BOUND, DATA_FEDERATION -> {
                 // the check, the sink and the record are one step: see admissionMutex
                 synchronized (admissionMutex) {
                     if (admissionClosed) {
+                        if (kind == OpenKind.DATA_FEDERATION) {
+                            refusedDataFederationOpens.increment();
+                        }
                         return false;
                     }
                     createSinkHandler(exchangeId, maxBufferSize);
-                    admittedShardBoundExchanges.add(exchangeId);
+                    admittedExchanges.add(exchangeId);
                 }
             }
         }
@@ -345,8 +360,8 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     }
 
     /**
-     * Stops admitting {@link OpenKind#SHARD_BOUND shard-bound} exchanges, and returns a listener that completes once all of those
-     * admitted so far are over. Called when the node shuts down gracefully, once its shards can be served elsewhere; admission
+     * Stops admitting exchanges opened with a kind, and returns a listener that completes once all of those admitted so far are
+     * over. Called when the node shuts down gracefully, once its shards can be served elsewhere; admission
      * is not reopened. The exchanges are removed when their compute finishes, when the coordinator finishes them early, or, for one
      * whose compute request never arrives, by the inactive-sink reaper, so the listener always completes eventually. An exchange
      * whose sink is being aborted when this is called is still waited for.
@@ -361,9 +376,9 @@ public final class ExchangeService extends AbstractLifecycleComponent {
         synchronized (admissionMutex) {
             firstCall = admissionClosed == false;
             admissionClosed = true;
-            outstanding = admittedShardBoundExchanges.size();
+            outstanding = admittedExchanges.size();
             // names what a drain that does not end waits for
-            outstandingIds = firstCall && logger.isDebugEnabled() ? List.copyOf(admittedShardBoundExchanges) : List.of();
+            outstandingIds = firstCall && logger.isDebugEnabled() ? List.copyOf(admittedExchanges) : List.of();
         }
         if (firstCall) {
             logger.info("stopped admitting new exchanges, waiting for [{}] admitted exchanges to finish", outstanding);
@@ -374,6 +389,13 @@ public final class ExchangeService extends AbstractLifecycleComponent {
             }
         }
         return admittedExchangesFinished;
+    }
+
+    /**
+     * How many {@link OpenKind#DATA_FEDERATION data federation} opens this node refused because admission was closed.
+     */
+    public long refusedDataFederationOpens() {
+        return refusedDataFederationOpens.sum();
     }
 
     /**
@@ -404,8 +426,9 @@ public final class ExchangeService extends AbstractLifecycleComponent {
      * Opens a remote sink handler on the remote node for the given session ID.
      *
      * @param kind what the exchange is opened for, which is what a remote node that is shutting down goes by, see
-     *             {@link #closeAdmission()}. It refuses a {@link OpenKind#SHARD_BOUND} open: the listener then fails with a
-     *             {@link NodeClosedException} from the remote node. Nodes that predate the kinds admit every open.
+     *             {@link #closeAdmission()}. It refuses an open with a kind: the listener then fails with a
+     *             {@link NodeClosedException} from the remote node. A kind is not sent to a node that predates it, which admits
+     *             the open.
      */
     public static void openExchange(
         TransportService transportService,
@@ -475,7 +498,7 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     static final class OpenExchangeRequest extends AbstractTransportRequest {
         private final String sessionId;
         private final int exchangeBuffer;
-        /** See {@link #openExchange}. Optional on the wire, and never sent to a node that predates it. */
+        /** See {@link #openExchange}. Optional on the wire, and never sent to a node that predates its constant. */
         @Nullable
         private final OpenKind kind;
 
@@ -498,7 +521,7 @@ public final class ExchangeService extends AbstractLifecycleComponent {
             out.writeString(sessionId);
             out.writeVInt(exchangeBuffer);
             if (out.getTransportVersion().supports(ESQL_OPEN_EXCHANGE_KIND)) {
-                out.writeOptionalEnum(kind);
+                out.writeOptionalEnum(kind != null && out.getTransportVersion().supports(kind.since) ? kind : null);
             }
         }
 

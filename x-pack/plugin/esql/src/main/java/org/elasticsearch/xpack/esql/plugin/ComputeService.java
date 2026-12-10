@@ -502,6 +502,7 @@ public class ComputeService {
         EsqlExecutionInfo execInfo,
         BooleanSupplier isCancelled,
         ExternalPlanningReservation.Run run,
+        TransportVersion plannedFor,
         ActionListener<PhysicalPlan> listener
     ) {
         ActionListener.run(listener, l -> {
@@ -525,7 +526,7 @@ public class ComputeService {
                     FormatReader.NO_LIMIT,
                     discoveryMemory(run),
                     configuration.pragmas().taskConcurrency(clusterService.getSettings()),
-                    minTransportVersion(),
+                    plannedFor,
                     false,
                     requestPagedListing(
                         plan,
@@ -640,6 +641,19 @@ public class ComputeService {
      */
     private DiscoveryNodes externalWorkers() {
         return externalWorkerReadiness.readyNodes(clusterService.state().nodes());
+    }
+
+    /** The eligible external workers of the current cluster state that may be given splits now, for a walk that ran out of them. */
+    List<DiscoveryNode> readyExternalWorkers() {
+        return NodeEligibilityStrategy.EXTERNAL_WORKER_NODES.eligibleNodes(externalWorkers());
+    }
+
+    /**
+     * Waits until {@code satisfied} holds, for a walk of external splits that ran out of workers; see
+     * {@link ExternalWorkerReadiness#awaitEligibleWorker}, whose handle it returns.
+     */
+    Runnable awaitExternalWorker(BooleanSupplier satisfied, CancellableTask task, String what, ActionListener<Void> listener) {
+        return externalWorkerReadiness.awaitEligibleWorker(satisfied, task, what, listener);
     }
 
     /**
@@ -1040,8 +1054,12 @@ public class ComputeService {
         return () -> warnIndexCoordinatorOnce(localNode, alreadyWarned);
     }
 
-    /** Bundles the (possibly rewritten) plan produced by split discovery with the splits collected from it. */
-    record CollectedSplits(PhysicalPlan plan, List<ExternalSplit> splits) {}
+    /**
+     * Bundles the (possibly rewritten) plan produced by split discovery with the splits collected from it.
+     *
+     * @param plannedFor the minimum transport version the splits were shaped for: a worker below it is not given them
+     */
+    record CollectedSplits(PhysicalPlan plan, List<ExternalSplit> splits, TransportVersion plannedFor) {}
 
     record ExternalDistributionResult(PhysicalPlan plan, ExternalDistributionPlan distributionPlan, List<ExternalSplit> coordinatorSplits) {
         boolean isDistributed() {
@@ -1059,17 +1077,18 @@ public class ComputeService {
         EsqlExecutionInfo execInfo,
         BooleanSupplier isCancelled,
         ExternalPlanningReservation.Run run,
+        TransportVersion plannedFor,
         ActionListener<CollectedSplits> listener
     ) {
         List<ExternalSplit> splits = new ArrayList<>();
         plan.forEachDown(ExternalSourceExec.class, exec -> splits.addAll(exec.splits()));
         if (splits.isEmpty() == false) {
-            listener.onResponse(new CollectedSplits(dropCopiedListingState(plan), splits));
+            listener.onResponse(new CollectedSplits(dropCopiedListingState(plan), splits, plannedFor));
             return;
         }
         if (canSkipSplitDiscovery(plan, formatReaderRegistry)) {
             recordExternalWarmAggregates(execInfo, plan);
-            listener.onResponse(new CollectedSplits(plan, splits));
+            listener.onResponse(new CollectedSplits(plan, splits, plannedFor));
             return;
         }
         discoverSplitsFromFragmentsAsync(
@@ -1088,13 +1107,14 @@ public class ComputeService {
                 formatReaderRegistry
             ),
             ExternalDistributionStrategy.hasReducingOperator(plan),
+            plannedFor,
             ActionListener.wrap(rewritten -> {
                 if (keepListingOrder(rewritten) == false && SplitCoalescer.shouldCoalesce(splits.size())) {
                     List<ExternalSplit> coalesced = SplitCoalescer.coalesce(splits, externalCoalesceFloor(configuration));
                     splits.clear();
                     splits.addAll(coalesced);
                 }
-                listener.onResponse(new CollectedSplits(rewritten, splits));
+                listener.onResponse(new CollectedSplits(rewritten, splits, plannedFor));
             }, listener::onFailure)
         );
     }
@@ -1299,6 +1319,7 @@ public class ComputeService {
         int taskConcurrency,
         boolean pagedListing,
         boolean reducingScan,
+        TransportVersion plannedFor,
         ActionListener<PhysicalPlan> listener
     ) {
         if (operatorFactoryRegistry == null) {
@@ -1333,6 +1354,7 @@ public class ComputeService {
             taskConcurrency,
             pagedListing,
             reducingScan,
+            plannedFor,
             ioExecutor,
             ActionListener.wrap(ignored -> listener.onResponse(rewriteSettledFragments(plan, settled)), listener::onFailure)
         );
@@ -1350,6 +1372,7 @@ public class ComputeService {
         int taskConcurrency,
         boolean pagedListing,
         boolean reducingScan,
+        TransportVersion plannedFor,
         Executor ioExecutor,
         ActionListener<Void> listener
     ) {
@@ -1374,7 +1397,7 @@ public class ComputeService {
                 work.guarded().rowLimit(),
                 discoveryMemory(run),
                 taskConcurrency,
-                minTransportVersion(),
+                plannedFor,
                 work.guarded().filteredLimit(),
                 pagedListing,
                 ioExecutor,
@@ -1403,6 +1426,7 @@ public class ComputeService {
                         taskConcurrency,
                         pagedListing,
                         reducingScan,
+                        plannedFor,
                         ioExecutor,
                         listener
                     );
@@ -1746,7 +1770,7 @@ public class ComputeService {
         }, releasing::onFailure), threadPool.getThreadContext());
         // Skip-path: no footer/probe scheduling. SEARCH inbound stays inline (sync-fast).
         if (operatorFactoryRegistry == null) {
-            afterDiscovery.onResponse(new CollectedSplits(physicalPlan, List.of()));
+            afterDiscovery.onResponse(new CollectedSplits(physicalPlan, List.of(), minTransportVersion()));
             return;
         }
         startPhase2OrSkip(physicalPlan, configuration, execInfo, rootTask::isCancelled, run, afterDiscovery);
@@ -1765,13 +1789,15 @@ public class ComputeService {
         ExternalPlanningReservation.Run run,
         ActionListener<CollectedSplits> afterDiscovery
     ) {
+        // read once, so that every split of the query is shaped for the version the dispatch then holds workers to
+        final TransportVersion plannedFor = minTransportVersion();
         if (execInfo != null && execInfo.isStopped()) {
-            afterDiscovery.onResponse(new CollectedSplits(physicalPlan, List.of()));
+            afterDiscovery.onResponse(new CollectedSplits(physicalPlan, List.of(), plannedFor));
             return;
         }
         if (canSkipSplitDiscovery(physicalPlan, formatReaderRegistry)) {
             recordExternalWarmAggregates(execInfo, physicalPlan);
-            afterDiscovery.onResponse(new CollectedSplits(physicalPlan, List.of()));
+            afterDiscovery.onResponse(new CollectedSplits(physicalPlan, List.of(), plannedFor));
             return;
         }
         startSplitDiscovery(
@@ -1780,8 +1806,9 @@ public class ComputeService {
             execInfo,
             isCancelled,
             run,
+            plannedFor,
             afterDiscovery.delegateFailureAndWrap(
-                (l, splitPlan) -> collectExternalSplitsAsync(splitPlan, configuration, execInfo, isCancelled, run, l)
+                (l, splitPlan) -> collectExternalSplitsAsync(splitPlan, configuration, execInfo, isCancelled, run, plannedFor, l)
             )
         );
     }
@@ -1952,6 +1979,7 @@ public class ComputeService {
                 coordinatorPlan,
                 resolvedPlan,
                 distributionResult.distributionPlan(),
+                collected.plannedFor(),
                 collectedPages,
                 execInfo,
                 profileQualifier,
@@ -2157,6 +2185,7 @@ public class ComputeService {
         PhysicalPlan coordinatorPlan,
         PhysicalPlan resolvedPlan,
         ExternalDistributionPlan distributionPlan,
+        TransportVersion plannedFor,
         List<Page> collectedPages,
         EsqlExecutionInfo execInfo,
         String profileQualifier,
@@ -2210,6 +2239,7 @@ public class ComputeService {
                 configuration,
                 dataNodePlan,
                 distributionPlan,
+                plannedFor,
                 exchangeSource,
                 cancelQueryOnFailure,
                 computeListener
@@ -3023,6 +3053,20 @@ public class ComputeService {
      */
     CancellableTask createGroupTask(Task parentTask, Supplier<String> description, Transport.Connection connection, String childSessionId)
         throws TaskCancelledException {
+        try {
+            return createGroupTask(parentTask, description);
+        } catch (TaskCancelledException e) {
+            exchangeService.finishUnusedRemoteSink(transportService, connection, childSessionId);
+            throw e;
+        }
+    }
+
+    /**
+     * Registers the group task of a compute before any of its exchanges is opened, so there is no sink to finish if it cannot be.
+     *
+     * @throws TaskCancelledException if the task cannot be registered because the query was cancelled
+     */
+    CancellableTask createGroupTask(Task parentTask, Supplier<String> description) throws TaskCancelledException {
         final TaskManager taskManager = transportService.getTaskManager();
         try (var ignored = transportService.getThreadPool().getThreadContext().newTraceContext()) {
             return (CancellableTask) taskManager.register(
@@ -3030,9 +3074,6 @@ public class ComputeService {
                 "esql_compute_group",
                 new ComputeGroupTaskRequest(parentTask.taskInfo(transportService.getLocalNode().getId(), false).taskId(), description)
             );
-        } catch (TaskCancelledException e) {
-            exchangeService.finishUnusedRemoteSink(transportService, connection, childSessionId);
-            throw e;
         }
     }
 

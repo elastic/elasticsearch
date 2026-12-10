@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.parser;
 
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.capabilities.UnresolvedException;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.expression.AnyParam;
@@ -295,6 +296,7 @@ public class AnyParamParserTests extends ESTestCase {
     }
 
     public void testJoinOnSubqueryConditionIsRejected() {
+        assumeTrue("requires subquery JOIN", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled());
         QueryParams params = params(paramAsConstant("x", ANY), paramAsIdentifier("i", ANY));
         for (String join : List.of("LEFT OUTER JOIN", "INNER JOIN")) {
             assertThat(

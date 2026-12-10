@@ -349,6 +349,15 @@ if (project.gradle.startParameter.taskNames.any(isCiSplitTask)) {
   bwc_tests_enabled = false
 }
 
+// Which CI part's checkPartN runs each project's check. .ci/test-parts/assignment.json places projects by measured
+// duration (see .ci/test-parts/README.md); a project it doesn't list goes to a part picked by a stable hash of its path,
+// so the assignment only needs regenerating to keep the parts balanced, never to keep them complete.
+def ciPartAssignment = new ObjectMapper().readTree(file('.ci/test-parts/assignment.json'))
+def ciCheckPart = { String path ->
+  JsonNode assigned = ciPartAssignment.get('projects').get(path)
+  int part = assigned != null ? assigned.asInt() : Math.floorMod(path.hashCode(), ciPartAssignment.get('parts').asInt()) + 1
+  return "Part" + part
+}
 
 allprojects {
   // We disable this plugin for now till we shaked out the issues we see
@@ -393,8 +402,9 @@ allprojects {
     }
   }
 
+  // partString only places the BWC and bcUpgrade part tasks, whose jobs still run six parts; check uses the assignment
   def splitForCI = { proj, partString ->
-    proj.tasks.register("check$partString") {
+    proj.tasks.register("check${ciCheckPart(proj.path)}") {
       dependsOn 'check'
       withReleaseBuild {
         dependsOn 'assemble'
@@ -572,9 +582,6 @@ tasks.named("validateChangelogs").configure {
 tasks.named("precommit") {
   dependsOn gradle.includedBuild('build-tools').task(':precommit')
   dependsOn gradle.includedBuild('build-tools-internal').task(':precommit')
-}
-
-tasks.named("checkPart1").configure {
 }
 
 tasks.register("validateBuildGradleScripts", ValidateBuildGradleScriptsTask).configure {

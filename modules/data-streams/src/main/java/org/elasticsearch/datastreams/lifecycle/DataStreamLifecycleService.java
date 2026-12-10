@@ -546,6 +546,10 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
                 backingIndex,
                 round.config().getFixedInterval()
             );
+            if (downsampleIndexName.equals(indexName)) {
+                // The backing index is the downsampled index for this round, so this round is already complete.
+                continue;
+            }
             IndexMetadata targetDownsampleIndexMeta = metadata.index(downsampleIndexName);
             boolean targetDownsampleIndexExists = targetDownsampleIndexMeta != null;
             boolean roundInProgress = targetDownsampleIndexExists

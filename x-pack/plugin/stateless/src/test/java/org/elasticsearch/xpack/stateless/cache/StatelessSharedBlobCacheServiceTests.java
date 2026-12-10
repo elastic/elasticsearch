@@ -426,7 +426,7 @@ public class StatelessSharedBlobCacheServiceTests extends ESTestCase {
 
     public void testCacheMaintenanceSettingsDefaultToTrue() {
         for (Setting<Boolean> maintenanceSetting : CACHE_MAINTENANCE_SETTINGS) {
-            assertThat(maintenanceSetting.get(Settings.EMPTY), is(true));
+            assertThat(maintenanceSetting.getKey(), maintenanceSetting.get(Settings.EMPTY), is(true));
         }
     }
 

@@ -309,7 +309,7 @@ class SignificanceLookup implements Releasable {
     public void close() {
         termsEnum = null;
         if (backgroundFilterBytes > 0) {
-            context.breaker().addWithoutBreaking(-backgroundFilterBytes);
+            context.breaker().addWithoutBreaking(-backgroundFilterBytes, BREAKER_LABEL);
             backgroundFilterBytes = 0;
         }
     }

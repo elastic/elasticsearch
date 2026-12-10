@@ -147,8 +147,6 @@ public final class DatasetByteCache implements Releasable {
         Setting.Property.NodeScope
     );
 
-    /** The pool that fills the gaps async reads claim; blocking reads fill on their own thread. Registered only when the cache is on. */
-    public static final String FILL_THREAD_POOL = "esql_external_cache_fill";
 
     /** Name of the cache file in the data path; distinct from the file of searchable snapshots and stateless. */
     static final String CACHE_FILE_NAME = "esql_external_cache";
@@ -181,20 +179,17 @@ public final class DatasetByteCache implements Releasable {
     }
 
     /**
-     * The fill pool, registered on every node as searchable snapshots and stateless register the pools of their caches: it scales from
-     * zero, so a node whose cache has no size pays nothing for it. It rejects after shutdown, so a read waiting for a region to fill
-     * is failed rather than left waiting for a fill that will never run.
-     */
-    public static ExecutorBuilder<?> fillExecutorBuilder(Settings settings) {
-        return new ScalingExecutorBuilder(FILL_THREAD_POOL, 0, ExternalSourceSettings.externalIoThreads(settings), TimeValue.timeValueSeconds(30), true);
-    }
-
-    /**
      * Builds the cache from node settings, as searchable snapshots and stateless build theirs: on every node, with a size of zero
      * when neither size setting is set, in which case the blob cache creates no file and deletes the one an earlier start left. A
      * failure to create it, such as too little free space for the file, fails the node's start, as it does for them.
      */
-    public static DatasetByteCache create(Settings settings, NodeEnvironment environment, ThreadPool threadPool, MeterRegistry meterRegistry) {
+    public static DatasetByteCache create(
+        Settings settings,
+        NodeEnvironment environment,
+        ThreadPool threadPool,
+        String fillPoolName,
+        MeterRegistry meterRegistry
+    ) {
         ByteSizeValue size = ByteSizeValue.ofBytes(resolveSize(settings, () -> SharedBlobCacheService.totalFsSize(environment)));
         ByteSizeValue regionSize = REGION_SIZE.get(settings);
         // The blob cache reads its configuration from its own settings, which on this node belong to searchable snapshots and
@@ -205,7 +200,7 @@ public final class DatasetByteCache implements Releasable {
             .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), regionSize.getStringRep())
             .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), regionSize.getStringRep())
             .build();
-        Executor fillExecutor = threadPool.executor(FILL_THREAD_POOL);
+        Executor fillExecutor = threadPool.executor(fillPoolName);
         SharedBlobCacheService<ByteCacheKey> service = new SharedBlobCacheService<>(
             environment,
             shared,
@@ -217,7 +212,7 @@ public final class DatasetByteCache implements Releasable {
             CACHE_FILE_NAME
         );
         long fillHeap = JvmInfo.jvmInfo().getMem().getHeapMax().getBytes() / 32;
-        DatasetByteCache cache = new DatasetByteCache(service, fillExecutor, FILL_THREAD_POOL, threadPool.getThreadContext(), fillHeap);
+        DatasetByteCache cache = new DatasetByteCache(service, fillExecutor, fillPoolName, threadPool.getThreadContext(), fillHeap);
         DatasetByteCacheMetrics.register(meterRegistry, cache);
         if (cache.enabled()) {
             logger.info("ES|QL external byte cache enabled: size [{}], region size [{}]", size, regionSize);

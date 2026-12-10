@@ -59,7 +59,7 @@ public class EsqlWorkerThreadPoolTests extends ESTestCase {
                 builders.get(2)
                     .getRegisteredSettings()
                     .stream()
-                    .anyMatch(s -> s.getKey().equals("thread_pool." + DatasetByteCache.FILL_THREAD_POOL + ".max"))
+                    .anyMatch(s -> s.getKey().equals("thread_pool." + EsqlPlugin.EXTERNAL_CACHE_FILL_THREAD_POOL_NAME + ".max"))
             );
         }
     }

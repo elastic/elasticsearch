@@ -295,6 +295,13 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
      */
     public static final String EXTERNAL_IO_THREAD_POOL_NAME = "esql_external_io";
 
+    /**
+     * Name of the scaling pool that fills the node's disk cache of dataset reads, sized like {@link #EXTERNAL_IO_THREAD_POOL_NAME}.
+     * Separate from it because readers on that pool wait for the fills of other readers: a fill queued behind readers that wait
+     * for it would never run. Searchable snapshots keep their cache's fetches on a pool of their own for the same reason.
+     */
+    public static final String EXTERNAL_CACHE_FILL_THREAD_POOL_NAME = "esql_external_cache_fill";
+
     public static final Setting<Integer> ESQL_WORKER_THREAD_POOL_SIZE = Setting.intSetting(
         "esql.worker.thread_pool_size",
         -1,
@@ -467,7 +474,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         ThreadPool threadPool,
         MeterRegistry meterRegistry
     ) {
-        return DatasetByteCache.create(settings, nodeEnvironment, threadPool, meterRegistry);
+        return DatasetByteCache.create(settings, nodeEnvironment, threadPool, EXTERNAL_CACHE_FILL_THREAD_POOL_NAME, meterRegistry);
     }
 
     @Override
@@ -1162,7 +1169,25 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 EsExecutors.HotThreadsOnLargeQueueConfig.DISABLED
             )
         );
-        return CollectionUtils.appendToCopy(pools, DatasetByteCache.fillExecutorBuilder(settings));
+        return CollectionUtils.appendToCopy(
+            pools,
+            // The disk cache's fill pool, sized and tracked like esql_external_io, whose reads it fills. It rejects after shutdown,
+            // as searchable snapshots' fetch pool does, so a reader waiting for a fill is failed instead of waiting for a fill that
+            // will never run.
+            new ScalingExecutorBuilder(
+                EXTERNAL_CACHE_FILL_THREAD_POOL_NAME,
+                0,
+                ExternalSourceSettings.externalIoThreads(settings),
+                TimeValue.timeValueSeconds(30),
+                true,
+                "thread_pool." + EXTERNAL_CACHE_FILL_THREAD_POOL_NAME,
+                EsExecutors.TaskTrackingConfig.builder()
+                    .trackExecutionTime(ESQL_WORKER_EXECUTION_TIME_EWMA_ALPHA)
+                    .attributeTaskLoad()
+                    .build(),
+                EsExecutors.HotThreadsOnLargeQueueConfig.DISABLED
+            )
+        );
     }
 
     @Override

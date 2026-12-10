@@ -89,7 +89,7 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
             new DefaultEvictionPolicy<>(),
             DatasetByteCache.CACHE_FILE_NAME
         );
-        cache = new DatasetByteCache(service, fillExecutor, DatasetByteCache.FILL_THREAD_POOL, null, maxFillHeap);
+        cache = new DatasetByteCache(service, fillExecutor, EsqlPlugin.EXTERNAL_CACHE_FILL_THREAD_POOL_NAME, null, maxFillHeap);
     }
 
     @After

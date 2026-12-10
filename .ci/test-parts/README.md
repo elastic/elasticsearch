@@ -61,17 +61,26 @@ across the `pr-upgrade` and `bc-upgrade` jobs (`.buildkite/scripts/run-pr-upgrad
 one whole task at a time, so the longest task sets the slowest part. Durations come from `pr-upgrade-part-*` jobs.
 Regenerate with `./gradlew generateBcUpgradeTestPartAssignment`.
 
+### ES|QL release test parts
+
+`esql-release/` holds the three files for `releaseTestCheckEsqlPart1..N`, the ES|QL release test jobs
+(`.buildkite/pipelines/pull-request/esql-release-tests.yml`, release builds run on ES|QL-labelled PRs). Its `config.json`
+also lists the projects those jobs cover (`roots`), each with the tasks its home part runs: `releaseTestCheck` for most,
+only the test suites for `single-node`, whose precommit runs in `checkPartN`; so the suite declares no `rootTask`. Add a
+project there to cover it; only listed projects are in the suite. Durations come from those jobs, because release builds turn feature flags off and test
+times differ from snapshot builds. Regenerate with `./gradlew generateEsqlReleaseTestPartAssignment`.
+
 ## Refreshing
 
 1. Export durations from the CI stats cluster with a read-only key for its `gradle-tasks` index:
    ```bash
    CI_STATS_URL=... CI_STATS_API_KEY=... node .buildkite/scripts/ci-parts/export.ts --suite check
    ```
-   `--suite` is `check` or `bc-upgrade`. By default it reads the last 14 days of the suite's pull request jobs
-   (`--days`); `--builds` reads only the given builds instead, for when main doesn't run the part layout being planned.
+   `--suite` is `check`, `bc-upgrade` or `esql-release`. By default it reads the last 14 days of the suite's pull
+   request jobs (`--days`); `--builds` reads only the given builds instead, for when main doesn't run the part layout being planned.
 2. Regenerate the assignment and review the per-part estimates it prints:
    ```bash
    ./gradlew generateCiPartAssignment --rerun
    ```
-   (or `generateBcUpgradeTestPartAssignment`).
+   (or `generateBcUpgradeTestPartAssignment`, `generateEsqlReleaseTestPartAssignment`).
 3. Commit `durations.json` and `assignment.json` together.

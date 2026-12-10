@@ -25,7 +25,10 @@ public abstract class CiPartSuiteSpec implements Named {
     /** Part tasks are named {@code <partTaskPrefix>1..N}; required. */
     public abstract Property<String> getPartTaskPrefix();
 
-    /** The task a project's home part runs; required. */
+    /**
+     * The task a project's home part runs. Without one, the suite's assignment lists the projects in it and the tasks each
+     * one's home part runs (see {@link CiPartAssignment#roots()}).
+     */
     public abstract Property<String> getRootTask();
 
     /** Directory of the suite's {@code config.json}, {@code durations.json} and {@code assignment.json}, relative to the build root; required. */
@@ -45,7 +48,7 @@ public abstract class CiPartSuiteSpec implements Named {
         return new CiPartSuite(
             name,
             required(getPartTaskPrefix(), "partTaskPrefix"),
-            required(getRootTask(), "rootTask"),
+            getRootTask().getOrNull(),
             required(getDirectory(), "directory"),
             getAssembles().getOrElse(false),
             getGenerateTaskName().getOrElse(

@@ -202,8 +202,9 @@ include 'qa:vector'
 
 // Suites of CI part tasks, which split a suite's tasks across CI jobs one project at a time, as a checked-in assignment
 // places the projects. Each suite gets <partTaskPrefix>1..N in every project with lifecycle tasks, the home part
-// running the project's tasks of the suite, and a task in the root project that regenerates its assignment
-// (generate<Name>PartAssignment unless generateTaskName is set). See .ci/test-parts/README.md.
+// running the project's rootTask (or, for a suite without one, the tasks its assignment lists for the project), and a
+// task in the root project that regenerates its assignment (generate<Name>PartAssignment unless generateTaskName is
+// set). See .ci/test-parts/README.md.
 ciParts {
   suites {
     check {
@@ -217,6 +218,11 @@ ciParts {
       partTaskPrefix = 'bcUpgradeTestPart'
       rootTask = 'bcUpgradeTest'
       directory = '.ci/test-parts/bc-upgrade'
+    }
+    // the ES|QL release test jobs; no root task, as config.json lists the projects and the tasks each one's part runs
+    esqlReleaseTest {
+      partTaskPrefix = 'releaseTestCheckEsqlPart'
+      directory = '.ci/test-parts/esql-release'
     }
   }
 }

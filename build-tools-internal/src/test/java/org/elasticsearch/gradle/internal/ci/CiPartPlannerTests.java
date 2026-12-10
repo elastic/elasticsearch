@@ -11,6 +11,8 @@ package org.elasticsearch.gradle.internal.ci;
 
 import org.junit.Test;
 
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -113,6 +115,21 @@ public class CiPartPlannerTests {
     @Test(expected = IllegalArgumentException.class)
     public void testRejectsNonPositiveWorkers() {
         new CiPartPlanner.Config(2, 0, false);
+    }
+
+    @Test
+    public void testRootsLimitTheSuiteToItsProjects() {
+        Map<String, List<String>> roots = Map.of(":a", List.of("releaseTestCheck"), ":new", List.of("releaseTestCheck"));
+        CiPartPlanner.Config config = new CiPartPlanner.Config(2, 8, true, 0, roots);
+        // the suite's jobs also run :other's tasks, which its parts do not own
+        CiPartPlanner.Durations durations = new CiPartPlanner.Durations(Map.of(":a:test", 100.0, ":other:test", 900.0), Map.of());
+
+        CiPartAssignment assignment = CiPartPlanner.plan(config, durations);
+
+        // a project in the suite without durations is placed too
+        assertThat(assignment.projects().keySet(), equalTo(Set.of(":a", ":new")));
+        assertThat(assignment.roots(), equalTo(roots));
+        assertThat(Arrays.stream(CiPartPlanner.estimatedMinutes(assignment, config, durations)).max().orElse(0), closeTo(100.0 / 60, 1e-9));
     }
 
     @Test

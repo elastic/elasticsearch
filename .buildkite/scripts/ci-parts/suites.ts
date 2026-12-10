@@ -17,4 +17,7 @@ export const SUITES: Record<string, Suite> = {
   check: { dir: ".ci/test-parts", jobName: "part-[0-9]+", projectWork: "all" },
   // bcUpgradeTestPartN only run upgrade tests
   "bc-upgrade": { dir: ".ci/test-parts/bc-upgrade", jobName: "pr-upgrade-part-[0-9]+", projectWork: "none" },
+  // the ES|QL release test jobs ("releaseTestCheckEsqlPart1 / release-tests"; job names are stored as lowercase slugs)
+  // also run tasks of projects outside the suite, which their parts do not own
+  "esql-release": { dir: ".ci/test-parts/esql-release", jobName: "releasetestcheckesql.*_release-tests", projectWork: "withTests" },
 };

@@ -10,13 +10,13 @@ import { SUITES } from "./suites.ts";
 // planner to turn into an assignment. Needs CI_STATS_URL and CI_STATS_API_KEY (a read-only key for the CI stats
 // cluster's gradle-tasks index).
 //
-//   node .buildkite/scripts/ci-parts/export.ts --suite check|bc-upgrade [--days 14] [--builds 197107,197162]
+//   node .buildkite/scripts/ci-parts/export.ts --suite check|bc-upgrade|esql-release [--days 14] [--builds 197107,197162]
 //
 // --builds reads only those pull request builds (within --days), for when main doesn't run the part layout being
 // planned yet, for example from builds of a pull request that changes it.
 //
 // The suites are listed in suites.ts. Then regenerate the assignment: ./gradlew generateCiPartAssignment
-// (generateBcUpgradeTestPartAssignment).
+// (generateBcUpgradeTestPartAssignment, generateEsqlReleaseTestPartAssignment).
 
 const PROJECT_ROOT = resolve(import.meta.dirname, "..", "..", "..");
 

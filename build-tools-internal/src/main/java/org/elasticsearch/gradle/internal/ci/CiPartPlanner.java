@@ -47,13 +47,17 @@ public final class CiPartPlanner {
      *                             cache)
      * @param heavyTestLimit       test tasks that start clusters a part runs at once ({@link CiHeavyTestThrottle});
      *                             0 for no limit beyond {@code workers}
+     * @param roots                for a suite whose projects do not all share one root task, the projects in the suite
+     *                             and the tasks each one's home part runs ({@link CiPartAssignment#roots()}); only these
+     *                             projects are placed
      */
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record Config(
         @JsonProperty("parts") int parts,
         @JsonProperty("workers") int workers,
         @JsonProperty("parallelProjectTasks") boolean parallelProjectTasks,
-        @JsonProperty("heavyTestLimit") int heavyTestLimit
+        @JsonProperty("heavyTestLimit") int heavyTestLimit,
+        @JsonProperty("roots") Map<String, List<String>> roots
     ) {
         public Config {
             if (parts < 1 || workers < 1) {
@@ -62,6 +66,11 @@ public final class CiPartPlanner {
             if (heavyTestLimit < 0) {
                 throw new IllegalArgumentException("heavyTestLimit must not be negative");
             }
+            roots = roots == null ? Map.of() : roots;
+        }
+
+        public Config(int parts, int workers, boolean parallelProjectTasks, int heavyTestLimit) {
+            this(parts, workers, parallelProjectTasks, heavyTestLimit, Map.of());
         }
 
         public Config(int parts, int workers, boolean parallelProjectTasks) {
@@ -163,7 +172,7 @@ public final class CiPartPlanner {
             parts.place(unit, part);
             projects.put(unit.project(), part + 1);
         }
-        return new CiPartAssignment(config.parts(), projects);
+        return new CiPartAssignment(config.parts(), projects, config.roots());
     }
 
     /**
@@ -183,12 +192,22 @@ public final class CiPartPlanner {
     }
 
     private static List<Unit> units(Config config, Durations durations) {
-        Map<String, Double> seconds = new TreeMap<>(durations.projects());
+        Map<String, Double> seconds = new TreeMap<>();
+        durations.projects().forEach((project, projectSeconds) -> {
+            if (inSuite(config, project)) {
+                seconds.put(project, projectSeconds);
+            }
+        });
+        // a project in the suite still has a home part, even without durations
+        config.roots().keySet().forEach(project -> seconds.putIfAbsent(project, 0.0));
         Map<String, Double> longestTest = new TreeMap<>();
         Map<String, Double> heavySeconds = new TreeMap<>();
         for (Map.Entry<String, Double> e : durations.tests().entrySet()) {
             String taskPath = e.getKey();
             String project = projectOf(taskPath);
+            if (inSuite(config, project) == false) {
+                continue;
+            }
             boolean heavy = CiHeavyTestThrottle.isHeavy(taskPath.substring(taskPath.lastIndexOf(':') + 1));
             seconds.merge(project, e.getValue(), Double::sum);
             longestTest.merge(project, e.getValue(), Math::max);
@@ -200,6 +219,11 @@ public final class CiPartPlanner {
             units.add(new Unit(project, total, chain, heavySeconds.getOrDefault(project, 0.0)));
         });
         return units;
+    }
+
+    /** Whether {@code project} is placed: every project, unless the suite lists its projects in {@link Config#roots()}. */
+    private static boolean inSuite(Config config, String project) {
+        return config.roots().isEmpty() || config.roots().containsKey(project);
     }
 
     private static int bestPart(Unit unit, Parts parts) {

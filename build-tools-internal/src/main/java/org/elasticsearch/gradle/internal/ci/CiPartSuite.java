@@ -20,7 +20,8 @@ import java.util.regex.Pattern;
  *
  * @param name             the name of the suite in the {@code ciParts} block
  * @param partTaskPrefix   the part tasks are named {@code <partTaskPrefix>1..N}
- * @param rootTask         the task the home part of a project runs
+ * @param rootTask         the task the home part of a project runs, or null for a suite whose assignment lists its projects
+ *                         and their tasks (see {@link CiPartAssignment#roots()})
  * @param directory        directory of {@code config.json}, {@code durations.json} and {@code assignment.json}, relative to
  *                         the root of the build
  * @param assembles        whether the home part also runs {@code assemble} when {@link CiPartsExtension#getIncludeAssemble()}

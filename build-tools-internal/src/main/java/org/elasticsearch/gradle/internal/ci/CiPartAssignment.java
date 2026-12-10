@@ -10,6 +10,7 @@
 package org.elasticsearch.gradle.internal.ci;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonPropertyOrder;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -17,6 +18,7 @@ import com.fasterxml.jackson.databind.SerializationFeature;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 
@@ -30,10 +32,16 @@ import java.util.TreeMap;
  *
  * @param parts    the number of CI parts; part numbers are {@code 1..parts}
  * @param projects project path to the part that runs its {@code check}
+ * @param roots    for a suite whose projects do not all share one root task, the projects in the suite, each with the
+ *                 names of the tasks its home part runs; copied from the planner config
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
-@JsonPropertyOrder({ "comment", "parts", "projects" })
-public record CiPartAssignment(@JsonProperty("parts") int parts, @JsonProperty("projects") Map<String, Integer> projects) {
+@JsonPropertyOrder({ "comment", "parts", "projects", "roots" })
+public record CiPartAssignment(
+    @JsonProperty("parts") int parts,
+    @JsonProperty("projects") Map<String, Integer> projects,
+    @JsonProperty("roots") @JsonInclude(JsonInclude.Include.NON_EMPTY) Map<String, List<String>> roots
+) {
 
     static final String COMMENT =
         "Generated from config.json and durations.json in this directory, see .ci/test-parts/README.md. Do not edit.";
@@ -46,11 +54,27 @@ public record CiPartAssignment(@JsonProperty("parts") int parts, @JsonProperty("
             throw new IllegalArgumentException("parts must be positive but was " + parts);
         }
         projects = new TreeMap<>(projects == null ? Map.of() : projects);
+        roots = new TreeMap<>(roots == null ? Map.of() : roots);
         for (Map.Entry<String, Integer> e : projects.entrySet()) {
             if (e.getValue() == null || e.getValue() < 1 || e.getValue() > parts) {
                 throw new IllegalArgumentException("[" + e.getKey() + "] is assigned to part " + e.getValue() + " of " + parts);
             }
         }
+    }
+
+    public CiPartAssignment(int parts, Map<String, Integer> projects) {
+        this(parts, projects, Map.of());
+    }
+
+    /**
+     * The tasks the home part of {@code projectPath} runs: those listed in {@link #roots()} when the suite lists its
+     * projects there (none for a project it does not list), else {@code defaultRoot}.
+     */
+    public List<String> rootTasks(String projectPath, String defaultRoot) {
+        if (roots.isEmpty()) {
+            return defaultRoot == null ? List.of() : List.of(defaultRoot);
+        }
+        return roots.getOrDefault(projectPath, List.of());
     }
 
     @JsonProperty("comment")

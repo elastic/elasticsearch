@@ -13,12 +13,8 @@ steps:
         matrix:
           setup:
             CHECK_TASK:
-              - releaseTestCheckEsqlEngine
-              - releaseTestCheckEsqlQa1
-              - releaseTestCheckEsqlQa2
-              - releaseTestCheckEsqlQa3
-              - releaseTestCheckEsqlDatasourceCore
-              - releaseTestCheckEsqlDatasourceQa
+              - releaseTestCheckEsqlPart1
+              - releaseTestCheckEsqlPart2
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404

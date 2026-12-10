@@ -33,8 +33,10 @@ import static org.elasticsearch.gradle.internal.util.ParamsUtils.loadBuildParams
  * {@code check} suite, {@code checkPart1..N} split {@code check} across CI jobs one whole project at a time, as listed in the
  * checked-in {@link CiPartAssignment}: in each project, the part task of the project's home part depends on its
  * {@code check}, and the others on nothing. Running every part therefore runs exactly what {@code check} runs. Other
- * suites, like {@code bcUpgradeTestPartN}, work the same way with their own root task and assignment. One build runs the
- * part tasks of one suite.
+ * suites, like {@code bcUpgradeTestPartN}, work the same way with their own root task and assignment. A suite without a
+ * root task, like the ES|QL release tests' {@code releaseTestCheckEsqlPartN}, has its assignment list the projects in it
+ * and the tasks each one's home part runs (see {@link CiPartAssignment#roots()}). One build runs the part tasks of one
+ * suite.
  *
  * <p>The suites come from {@link CiPartSuitesService}; in a build without it the plugin registers no part tasks. Everything
  * else here reads only the project's own tasks, by name, so the plugin works with isolated projects.
@@ -89,25 +91,32 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
 
     private static void registerPartTasks(Project project, CiPartSuite suite, CiPartAssignment assignment, CiPartsExtension extension) {
         int home = assignment.homePart(project.getPath());
+        List<String> roots = assignment.rootTasks(project.getPath(), suite.rootTask());
         for (int part = 1; part <= assignment.parts(); part++) {
             int thisPart = part;
             project.getTasks().register(suite.partTaskPrefix() + part, t -> {
                 t.setGroup(LifecycleBasePlugin.VERIFICATION_GROUP);
-                t.setDescription(
-                    "Runs '" + suite.rootTask() + "' if CI part " + thisPart + " of " + assignment.parts() + " holds this project."
-                );
+                t.setDescription("Runs " + roots + " if CI part " + thisPart + " of " + assignment.parts() + " holds this project.");
                 if (thisPart == home) {
                     // Most projects have no bcUpgradeTest; their part tasks are empty. A project that has the root task but
                     // that the assignment does not place still runs it here, in the part its path hashes to; this is the
                     // one place that warns about that, for every suite.
                     t.dependsOn((Callable<List<String>>) () -> {
-                        if (project.getTasks().getNames().contains(suite.rootTask()) == false) {
-                            return List.of();
+                        List<String> found = existing(project, roots);
+                        if (suite.rootTask() == null && found.size() < roots.size()) {
+                            // the assignment names these tasks, so one that does not exist is stale configuration
+                            project.getLogger()
+                                .warn(
+                                    "Project [{}] has no task {} that [{}] lists for it; see .ci/test-parts/README.md.",
+                                    project.getPath(),
+                                    roots.stream().filter(name -> found.contains(name) == false).toList(),
+                                    suite.assignmentFile()
+                                );
                         }
-                        if (assignment.places(project.getPath()) == false) {
+                        if (found.isEmpty() == false && assignment.places(project.getPath()) == false) {
                             warnUnplaced(project, suite, thisPart);
                         }
-                        return List.of(suite.rootTask());
+                        return found;
                     });
                     if (suite.assembles()) {
                         t.dependsOn(
@@ -119,6 +128,12 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
                 }
             });
         }
+    }
+
+    /** The tasks of {@code names} that {@code project} has. */
+    private static List<String> existing(Project project, List<String> names) {
+        Set<String> existing = project.getTasks().getNames();
+        return names.stream().filter(existing::contains).toList();
     }
 
     /**

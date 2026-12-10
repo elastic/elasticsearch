@@ -11,6 +11,7 @@ package org.elasticsearch.gradle.internal.ci;
 
 import org.junit.Test;
 
+import java.util.List;
 import java.util.Map;
 
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -31,6 +32,18 @@ public class CiPartAssignmentTests {
     public void testUnknownProjectsFallBackToTheHash() {
         assertThat(assignment.places(":new"), equalTo(false));
         assertThat(assignment.homePart(":new"), equalTo(1 + CiShards.bucket(":new", 4)));
+    }
+
+    @Test
+    public void testRootTasksComeFromTheRootsWhenTheSuiteListsItsProjects() {
+        assertThat(assignment.rootTasks(":server", "check"), equalTo(List.of("check")));
+        assertThat(assignment.rootTasks(":server", null), equalTo(List.of()));
+        CiPartAssignment listed = new CiPartAssignment(2, Map.of(":a", 1), Map.of(":a", List.of("x", "y")));
+        assertThat(listed.rootTasks(":a", null), equalTo(List.of("x", "y")));
+        assertThat(listed.rootTasks(":b", null), equalTo(List.of()));
+        assertThat(CiPartAssignment.parse(listed.toJson()), equalTo(listed));
+        // an assignment without roots does not write them
+        assertThat(assignment.toJson().contains("roots"), equalTo(false));
     }
 
     @Test

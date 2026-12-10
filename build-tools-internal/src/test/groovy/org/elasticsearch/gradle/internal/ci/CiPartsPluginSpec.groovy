@@ -30,6 +30,14 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
         false,
         "generateBcUpgradeTestPartAssignment"
     )
+    static final CiPartSuite ESQL_RELEASE = new CiPartSuite(
+        "esqlReleaseTest",
+        "releaseTestCheckEsqlPart",
+        null,
+        ".ci/test-parts/esql-release",
+        false,
+        "generateEsqlReleaseTestPartAssignment"
+    )
 
     @TempDir
     File workspace
@@ -47,9 +55,15 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
         new File(workspace, CHECK.assignmentFile()).text = new CiPartAssignment(3, [(":lib"): 2, (":qa"): 3]).toJson()
         new File(workspace, ".ci/test-parts/bc-upgrade").mkdirs()
         new File(workspace, BC_UPGRADE.assignmentFile()).text = new CiPartAssignment(2, [(":lib"): 1]).toJson()
+        new File(workspace, ".ci/test-parts/esql-release").mkdirs()
+        new File(workspace, ESQL_RELEASE.assignmentFile()).text = new CiPartAssignment(
+            2,
+            [(":lib"): 2],
+            [(":lib"): ["releaseTestCheckRest", "releaseTestCheckGone"]]
+        ).toJson()
         rootProject = buildProject("elasticsearch", null, workspace)
         // what CiPartsSettingsPlugin registers from the ciParts block of settings.gradle
-        CiPartSuitesService.register(rootProject.gradle, [CHECK, BC_UPGRADE])
+        CiPartSuitesService.register(rootProject.gradle, [CHECK, BC_UPGRADE, ESQL_RELEASE])
         project = buildProject("lib", rootProject)
         project.pluginManager.apply(JavaPlugin)
         project.tasks.register("internalClusterTest", Test)
@@ -207,6 +221,20 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
 
         expect:
         (1..2).findAll { dependencies(other, it, "bcUpgradeTestPart").contains(":other:bcUpgradeTest") } == [home]
+    }
+
+    def "a suite that lists its projects runs their listed tasks, leaving out ones that do not exist"() {
+        given:
+        project.tasks.register("releaseTestCheckRest") { dependsOn "internalClusterTest" }
+        def other = buildProject("other", rootProject)
+        applyPlugin(project)
+        applyPlugin(other)
+
+        expect:
+        dependencies("releaseTestCheckEsqlPart", 2) == [":lib:releaseTestCheckRest"] as Set
+        dependencies("releaseTestCheckEsqlPart", 1) == [] as Set
+        // projects outside the suite run nothing in it
+        (1..2).every { dependencies(other, it, "releaseTestCheckEsqlPart").isEmpty() }
     }
 
     def "part tasks of two suites cannot be requested in one build"() {

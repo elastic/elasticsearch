@@ -14,6 +14,8 @@ import org.elasticsearch.action.support.ContextPreservingActionListener;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.common.cache.Cache;
+import org.elasticsearch.common.logging.DeprecationCategory;
+import org.elasticsearch.common.logging.DeprecationLogger;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.license.XPackLicenseState;
 import org.elasticsearch.xpack.core.common.IteratingActionListener;
@@ -49,6 +51,7 @@ import static org.elasticsearch.xpack.core.security.SecurityField.DOCUMENT_LEVEL
 public class RoleDescriptorStore implements RoleReferenceResolver {
 
     private static final Logger logger = LogManager.getLogger(RoleDescriptorStore.class);
+    private static final DeprecationLogger deprecationLogger = DeprecationLogger.getLogger(RoleDescriptorStore.class);
 
     private final RoleProviders roleProviders;
     private final ApiKeyService apiKeyService;
@@ -58,7 +61,6 @@ public class RoleDescriptorStore implements RoleReferenceResolver {
     private final ThreadContext threadContext;
     private final Consumer<Collection<RoleDescriptor>> effectiveRoleDescriptorsConsumer;
     private final Cache<ProjectScoped<String>, Boolean> negativeLookupCache;
-    private final RoleResolutionDeprecations deprecations;
 
     public RoleDescriptorStore(
         RoleProviders roleProviders,
@@ -78,24 +80,6 @@ public class RoleDescriptorStore implements RoleReferenceResolver {
         this.threadContext = threadContext;
         this.effectiveRoleDescriptorsConsumer = Objects.requireNonNull(effectiveRoleDescriptorsConsumer);
         this.negativeLookupCache = negativeLookupCache;
-        this.deprecations = RoleResolutionDeprecations.LOG_IMMEDIATELY;
-    }
-
-    private RoleDescriptorStore(RoleDescriptorStore store, RoleResolutionDeprecations deprecations) {
-        this.roleProviders = store.roleProviders;
-        this.apiKeyService = store.apiKeyService;
-        this.serviceAccountService = store.serviceAccountService;
-        this.projectResolver = store.projectResolver;
-        this.licenseState = store.licenseState;
-        this.threadContext = store.threadContext;
-        this.effectiveRoleDescriptorsConsumer = store.effectiveRoleDescriptorsConsumer;
-        this.negativeLookupCache = store.negativeLookupCache;
-        this.deprecations = deprecations;
-    }
-
-    /** Reports deprecations to the lookup initiator while sharing the same stores and caches. */
-    RoleDescriptorStore withDeprecations(RoleResolutionDeprecations deprecations) {
-        return new RoleDescriptorStore(this, deprecations);
     }
 
     @Override
@@ -122,8 +106,7 @@ public class RoleDescriptorStore implements RoleReferenceResolver {
         final List<RoleDescriptor> roleDescriptors = apiKeyService.parseRoleDescriptorsBytes(
             apiKeyRoleReference.getApiKeyId(),
             apiKeyRoleReference.getRoleDescriptorsBytes(),
-            apiKeyRoleReference.getRoleType(),
-            deprecations.apiKeyFields(apiKeyRoleReference.getApiKeyId())
+            apiKeyRoleReference.getRoleType()
         );
         final RolesRetrievalResult rolesRetrievalResult = new RolesRetrievalResult();
         rolesRetrievalResult.addDescriptors(Set.copyOf(roleDescriptors));
@@ -143,8 +126,7 @@ public class RoleDescriptorStore implements RoleReferenceResolver {
         final List<RoleDescriptor> roleDescriptors = apiKeyService.parseRoleDescriptors(
             bwcApiKeyRoleReference.getApiKeyId(),
             bwcApiKeyRoleReference.getRoleDescriptorsMap(),
-            bwcApiKeyRoleReference.getRoleType(),
-            deprecations.apiKeyFields(bwcApiKeyRoleReference.getApiKeyId())
+            bwcApiKeyRoleReference.getRoleType()
         );
         final RolesRetrievalResult rolesRetrievalResult = new RolesRetrievalResult();
         rolesRetrievalResult.addDescriptors(Set.copyOf(roleDescriptors));
@@ -202,8 +184,7 @@ public class RoleDescriptorStore implements RoleReferenceResolver {
         final List<RoleDescriptor> roleDescriptors = apiKeyService.parseRoleDescriptorsBytes(
             crossClusterApiKeyRoleReference.getApiKeyId(),
             crossClusterApiKeyRoleReference.getRoleDescriptorsBytes(),
-            crossClusterApiKeyRoleReference.getRoleType(),
-            deprecations.apiKeyFields(crossClusterApiKeyRoleReference.getApiKeyId())
+            crossClusterApiKeyRoleReference.getRoleType()
         );
         final RolesRetrievalResult rolesRetrievalResult = new RolesRetrievalResult();
         rolesRetrievalResult.addDescriptors(Set.copyOf(roleDescriptors));
@@ -236,8 +217,6 @@ public class RoleDescriptorStore implements RoleReferenceResolver {
 
             // TODO: replace with a class that better represent the result, e.g. carry info for disabled role
             final RolesRetrievalResult finalResult = new RolesRetrievalResult();
-            // Use the original descriptors so license filtering does not suppress deprecations.
-            recordRoleDeprecations(rolesRetrievalResult.getRoleDescriptors());
             finalResult.addDescriptors(effectiveDescriptors);
             finalResult.setMissingRoles(rolesRetrievalResult.getMissingRoles());
             if (false == rolesRetrievalResult.isSuccess()) {
@@ -283,17 +262,24 @@ public class RoleDescriptorStore implements RoleReferenceResolver {
         loadRoleDescriptorsAsync(filteredRoleNames, rolesResultListener);
     }
 
-    private void recordRoleDeprecations(Set<RoleDescriptor> roleDescriptors) {
-        for (RoleDescriptor descriptor : roleDescriptors) {
-            if (Boolean.TRUE.equals(descriptor.getMetadata().get(MetadataUtils.DEPRECATED_METADATA_KEY))) {
-                final String name = descriptor.getName();
-                final String reason = Objects.toString(
-                    descriptor.getMetadata().get(MetadataUtils.DEPRECATED_REASON_METADATA_KEY),
+    /**
+     * Logs a deprecation warning for each deprecated role. This is not done while resolving roles, because role lookups are shared between
+     * requests, so callers log the deprecations from their own thread context once they have the resolved roles.
+     */
+    static void logDeprecatedRoles(Collection<RoleDescriptor> roleDescriptors) {
+        roleDescriptors.stream()
+            .filter(rd -> Boolean.TRUE.equals(rd.getMetadata().get(MetadataUtils.DEPRECATED_METADATA_KEY)))
+            .forEach(rd -> {
+                String reason = Objects.toString(
+                    rd.getMetadata().get(MetadataUtils.DEPRECATED_REASON_METADATA_KEY),
                     "Please check the documentation"
                 );
-                deprecations.deprecatedRole(name, reason);
-            }
-        }
+                deprecationLogger.critical(
+                    DeprecationCategory.SECURITY,
+                    "deprecated_role-" + rd.getName(),
+                    "The role [" + rd.getName() + "] is deprecated and will be removed in a future version of Elasticsearch. " + reason
+                );
+            });
     }
 
     private void loadRoleDescriptorsAsync(Set<String> roleNames, ActionListener<RolesRetrievalResult> listener) {

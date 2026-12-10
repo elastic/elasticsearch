@@ -29,8 +29,10 @@ import org.elasticsearch.common.util.concurrent.ReleasableLock;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.license.XPackLicenseState;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.core.XPackSettings;
 import org.elasticsearch.xpack.core.security.authc.Authentication;
 import org.elasticsearch.xpack.core.security.authc.Subject;
@@ -75,8 +77,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicLong;
@@ -112,6 +116,11 @@ public class CompositeRolesStore {
      */
     private static final int ROLE_DESCRIPTOR_FORK_THRESHOLD = 100;
     private static final int INDEX_PRIVILEGE_FORK_THRESHOLD = 1000;
+    /**
+     * A lookup that has not completed after this long is failed and evicted. Shared lookups serve every later caller, so without a bound
+     * a role provider that never responds would hang all of them, where previously it would hang a single request.
+     */
+    private static final TimeValue LOOKUP_TIMEOUT = TimeValue.timeValueMinutes(2);
 
     private final RoleProviders roleProviders;
     private final NativePrivilegeStore privilegeStore;
@@ -132,6 +141,9 @@ public class CompositeRolesStore {
     private final RestrictedIndices restrictedIndices;
     private final ThreadContext threadContext;
     private final Executor roleBuildingExecutor;
+    /** Subscribers of a pending lookup are completed here, so a burst does not run serially on the thread that finishes the lookup. */
+    private final Executor lookupCompletionExecutor;
+    private final ThreadPool threadPool;
     private final List<ImplicitPrivilegesProvider> implicitPrivilegesProviders;
     private final boolean dlsFlsEnabled;
 
@@ -218,6 +230,8 @@ public class CompositeRolesStore {
         this.anonymousUser = new AnonymousUser(settings);
         this.threadContext = threadContext;
         this.roleBuildingExecutor = roleBuildingExecutor;
+        this.threadPool = clusterService.threadPool();
+        this.lookupCompletionExecutor = threadPool.generic();
         this.implicitPrivilegesProviders = implicitPrivilegesProviders;
         this.dlsFlsEnabled = XPackSettings.DLS_FLS_ENABLED.get(settings);
     }
@@ -250,10 +264,11 @@ public class CompositeRolesStore {
         final ActionListener<Role> workflowListener = roleActionListener.delegateFailureAndWrap(
             (l, role) -> l.onResponse(role.forWorkflow(workflow))
         );
-        final var deprecations = new RoleResolutionDeprecations.Collector();
+        // Only filled when this request started the lookup (joiners share its role), so only that request logs deprecations.
+        final Queue<RoleDescriptor> rolesFromOwnLookup = new ConcurrentLinkedQueue<>();
         roleReferenceIntersection.buildRole(
-            (roleReference, listener) -> buildRoleFromRoleReference(roleReference, projectId, deprecations, listener),
-            ActionListener.runBefore(workflowListener, deprecations::emit)
+            (roleReference, listener) -> buildRoleFromRoleReference(roleReference, projectId, rolesFromOwnLookup, listener),
+            ActionListener.runBefore(workflowListener, () -> RoleDescriptorStore.logDeprecatedRoles(rolesFromOwnLookup))
         );
     }
 
@@ -285,7 +300,7 @@ public class CompositeRolesStore {
     private void buildRoleFromRoleReference(
         RoleReference roleReference,
         ProjectId projectId,
-        RoleResolutionDeprecations deprecations,
+        Queue<RoleDescriptor> rolesFromOwnLookup,
         ActionListener<Role> roleActionListener
     ) {
         final RoleKey roleKey = roleReference.id();
@@ -299,6 +314,12 @@ public class CompositeRolesStore {
         }
 
         final var cacheKey = new ProjectScoped<>(projectId, roleKey);
+        // Lock-free fast path: a completed or pending lookup is joined without the update lock and without allocating.
+        final SubscribableListener<Role> existingLookup = roleCache.get(cacheKey);
+        if (existingLookup != null) {
+            existingLookup.addListener(roleActionListener, lookupCompletionExecutor, threadContext);
+            return;
+        }
         final SubscribableListener<Role> newLookup = new SubscribableListener<>();
         final SubscribableListener<Role> sharedLookup;
         final InvalidationCounters invalidationCounters;
@@ -310,13 +331,8 @@ public class CompositeRolesStore {
             roleActionListener.onFailure(e);
             return;
         }
-        if (sharedLookup.isDone()) {
-            // A completed lookup delivers its result on this thread in the current request context.
-            sharedLookup.addListener(roleActionListener);
-            return;
-        }
-        // Callers restore their own context without merging response headers from the completing thread.
-        sharedLookup.addListener(new ContextPreservingActionListener<>(threadContext.newRestorableContext(false), roleActionListener));
+
+        sharedLookup.addListener(roleActionListener, lookupCompletionExecutor, threadContext);
         if (sharedLookup != newLookup) {
             // Only the caller that resolves descriptors records deprecations.
             return;
@@ -324,37 +340,46 @@ public class CompositeRolesStore {
 
         // Detach the shared lookup from caller authentication while preserving project and tracing headers.
         try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
-            final ActionListener<Role> lookupResultListener = sharedLookup.delegateResponse((subscribers, e) -> {
-                // Evict before notifying subscribers so a retry starts a fresh lookup instead of joining the failed one.
-                invalidateRoleCache(cacheKey, sharedLookup);
-                // Because superuser does not have write access to restricted indices, it is valid to mix superuser with other roles to
-                // gain addition access. However, if retrieving those roles fails for some reason, then that could leave admins in a
-                // situation where they are unable to administer their cluster (in order to resolve the problem that is leading to failures
-                // in role retrieval). So if a role reference includes superuser, but role retrieval failed, we fallback to the static
-                // superuser role.
-                if (includesSuperuserRole(roleReference)) {
-                    logger.warn(
-                        () -> format(
-                            "there was a failure resolving the roles [%s], falling back to the [%s] role instead",
-                            roleReference.id(),
-                            Strings.arrayToCommaDelimitedString(superuserRole.names())
-                        ),
-                        e
-                    );
-                    subscribers.onResponse(superuserRole);
-                } else {
-                    subscribers.onFailure(e);
-                }
-            });
-            ActionListener.run(lookupResultListener.<RolesRetrievalResult>delegateFailureAndWrap((resultListener, rolesRetrievalResult) -> {
+            // The retrieval completes this and the timeout can fail it; both complete the shared lookup via the listener below.
+            final SubscribableListener<Role> roleResolution = new SubscribableListener<>();
+            roleResolution.addTimeout(LOOKUP_TIMEOUT, threadPool, lookupCompletionExecutor);
+            // Complete in an empty context, so subscribers cannot inherit response headers from the completing thread.
+            roleResolution.addListener(
+                new ContextPreservingActionListener<>(threadContext::newEmptyContext, sharedLookup).delegateResponse((subscribers, e) -> {
+                    // Evict before notifying subscribers so a retry starts a fresh lookup instead of joining the failed one.
+                    invalidateRoleCache(cacheKey, sharedLookup);
+                    // Because superuser does not have write access to restricted indices, it is valid to mix superuser with other roles to
+                    // gain addition access. However, if retrieving those roles fails for some reason, then that could leave admins in a
+                    // situation where they are unable to administer their cluster (in order to resolve the problem that is leading to
+                    // failures
+                    // in role retrieval). So if a role reference includes superuser, but role retrieval failed, we fallback to the static
+                    // superuser role.
+                    if (includesSuperuserRole(roleReference)) {
+                        logger.warn(
+                            () -> format(
+                                "there was a failure resolving the roles [%s], falling back to the [%s] role instead",
+                                roleReference.id(),
+                                Strings.arrayToCommaDelimitedString(superuserRole.names())
+                            ),
+                            e
+                        );
+                        subscribers.onResponse(superuserRole);
+                    } else {
+                        subscribers.onFailure(e);
+                    }
+                })
+            );
+
+            ActionListener.run(ActionListener.<RolesRetrievalResult>wrap(rolesRetrievalResult -> {
+                rolesFromOwnLookup.addAll(rolesRetrievalResult.getRoleDescriptors());
                 if (rolesRetrievalResult == RolesRetrievalResult.EMPTY) {
                     invalidateRoleCache(cacheKey, sharedLookup);
-                    resultListener.onResponse(Role.EMPTY);
+                    roleResolution.onResponse(Role.EMPTY);
                     return;
                 }
                 if (rolesRetrievalResult == RolesRetrievalResult.SUPERUSER) {
                     invalidateRoleCache(cacheKey, sharedLookup);
-                    resultListener.onResponse(superuserRole);
+                    roleResolution.onResponse(superuserRole);
                     return;
                 }
                 if (rolesRetrievalResult.isSuccess() == false) {
@@ -363,7 +388,7 @@ public class CompositeRolesStore {
                 }
 
                 final ActionRunnable<Role> buildRole = ActionRunnable.wrap(
-                    resultListener,
+                    roleResolution,
                     buildListener -> buildRoleAndCacheMissingRoles(cacheKey, rolesRetrievalResult, invalidationCounters, buildListener)
                 );
                 if (shouldForkRoleBuilding(rolesRetrievalResult.getRoleDescriptors())) {
@@ -371,7 +396,7 @@ public class CompositeRolesStore {
                 } else {
                     buildRole.run();
                 }
-            }), retrievalListener -> roleReference.resolve(roleReferenceResolver.withDeprecations(deprecations), retrievalListener));
+            }, roleResolution::onFailure), retrievalListener -> roleReference.resolve(roleReferenceResolver, retrievalListener));
         }
     }
 
@@ -479,6 +504,7 @@ public class CompositeRolesStore {
             assert roleReferences.size() == 1; // we only handle the singleton case today, but that may change with derived API keys
 
             ActionListener.run(listener.<RolesRetrievalResult>map(rolesRetrievalResult -> {
+                RoleDescriptorStore.logDeprecatedRoles(rolesRetrievalResult.getRoleDescriptors());
                 if (rolesRetrievalResult.isSuccess() == false) {
                     throw new ElasticsearchException("role retrieval had one or more failures");
                 }

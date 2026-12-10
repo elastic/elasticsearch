@@ -11,6 +11,7 @@ import org.elasticsearch.action.support.broadcast.BroadcastResponse;
 import org.elasticsearch.blobcache.shared.SharedBlobCacheService;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.routing.IndexShardRoutingTable;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.ShardRoutingState;
 import org.elasticsearch.cluster.service.ClusterService;
@@ -36,6 +37,7 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcke
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.elasticsearch.xpack.core.searchablesnapshots.MountSearchableSnapshotRequest.Storage;
 import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
@@ -120,6 +122,19 @@ public class NodesCachesStatsIntegTests extends BaseFrozenSearchableSnapshotsInt
             .map(ShardRouting::currentNodeId)
             .collect(toSet())
             .toArray(String[]::new);
+        // Selecting only STARTED shards above would silently skip a shard which had started to relocate since the mount completed, so
+        // check that nothing has moved rather than checking fewer nodes.
+        assertThat(
+            "all shards should be started before the searches, routing:\n"
+                + stateBeforeSearches.routingTable().index(mountedIndex).prettyPrint(),
+            stateBeforeSearches.routingTable()
+                .index(mountedIndex)
+                .allShards()
+                .flatMap(IndexShardRoutingTable::allShards)
+                .filter(shard -> shard.state() != ShardRoutingState.STARTED)
+                .toList(),
+            empty()
+        );
 
         // Make sure we have at least one query that matches docs on all shards. Shard failures are not ignored, because a shard that
         // failed to search did not use its node's cache either.

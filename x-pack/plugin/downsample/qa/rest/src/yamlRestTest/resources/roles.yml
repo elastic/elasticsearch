@@ -1,0 +1,6 @@
+# Index privileges only: no cluster privilege at all, in particular none that matches the internal action
+# that records the completion of a downsample shard. Used by downsample-with-security/20_limited_privileges.yml.
+downsample_limited_role:
+  indices:
+    - names: [ "limited-source", "limited-target" ]
+      privileges: [ "read", "manage" ]

@@ -397,14 +397,24 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
         }
 
         @Override
-        protected void warmCache(
+        protected void warmCacheForShardOpen(
             Type type,
+            IndexShard indexShard,
+            StatelessCompoundCommit commit,
+            BlobStoreCacheDirectory blobStoreCacheDirectory,
+            boolean preWarmForIdLookup,
+            ActionListener<Void> listener
+        ) {
+            listener.onResponse(null);
+        }
+
+        @Override
+        protected void warmSearchCacheOffline(
             IndexShard indexShard,
             StatelessCompoundCommit commit,
             BlobStoreCacheDirectory blobStoreCacheDirectory,
             WarmingRatioProvider warmingRatioProvider,
             @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
-            boolean preWarmForIdLookup,
             ActionListener<Void> listener
         ) {
             listener.onResponse(null);
@@ -520,9 +530,6 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
             builder.put(HollowShardsService.SETTING_HOLLOW_INGESTION_TTL.getKey(), TimeValue.ZERO);
         }
         builder.put(StatelessPrimaryRelocationSourceService.TRANSFER_HOLLOW_COMMIT_METADATA_SETTING.getKey(), randomBoolean());
-        if (randomBoolean()) {
-            builder.put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING.getKey(), randomBoolean());
-        }
         // Chosen for every node so that the tests cover both ways of ordering the fetches of the offline warming.
         builder.put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING.getKey(), randomBoolean());
         if (randomBoolean()) {

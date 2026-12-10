@@ -258,7 +258,7 @@ $$$esql-external-cache-footer-size$$$
 $$$esql-external-cache-footer-parsed-size$$$
 
 `esql.external.cache.footer.parsed.size` {applies_to}`stack: preview 9.6+`
-:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Memory budget for cached deserialized footers, which avoid re-parsing a footer in every query phase. A parsed footer costs several times its serialized form and grows with column count rather than file size, so raise this when querying wide schemas across large file sets. Applies per columnar format reader, like `esql.external.cache.footer.size`.
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Memory budget for cached deserialized footers, which avoid re-parsing a footer in every query phase. A parsed footer costs several times its serialized form and grows with column count rather than file size, so raise this when querying wide schemas across large file sets. Applies per columnar format reader, like `esql.external.cache.footer.size`. Parquet also keeps the split ranges derived from those footers in a second cache of this same size, so parsed Parquet data can use up to twice this budget, on top of `esql.external.cache.footer.size`.
 
     - **Default:** 1% of heap
     - **Valid values:** A percentage of heap or an absolute size
@@ -266,7 +266,7 @@ $$$esql-external-cache-footer-parsed-size$$$
 $$$esql-external-cache-footer-ttl$$$
 
 `esql.external.cache.footer.ttl` {applies_to}`stack: preview 9.6+`
-:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) How long a cached footer is kept after it was last read. Shared by the raw and parsed footer caches.
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) How long a cached footer is kept after it was last read. Shared by the raw footer cache, the parsed footer cache, and Parquet's split-range cache.
 
     - **Default:** `5m`
     - **Valid values:** A positive time value

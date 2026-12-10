@@ -858,6 +858,7 @@ public abstract class AbstractEngineTestCase extends ESTestCase {
 
                 var vbcc = new VirtualBatchedCompoundCommit(
                     shardId,
+                    indexCommitRef.getIndexCommit().getDirectory(),
                     "node-id",
                     primaryTerm,
                     indexCommitRef.getIndexCommit().getGeneration(),
@@ -877,7 +878,7 @@ public abstract class AbstractEngineTestCase extends ESTestCase {
                         0    // not used, stubbing value for translogReleaseEndFile
                     ),
                     randomBoolean(),
-                    null
+                    LuceneSegmentsMetadata.EMPTY
                 );
 
                 vbcc.freeze();

@@ -81,8 +81,8 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
             )
         )
         .optional("external_warm_aggregates", ProfileSchema.integer())
-        .optional(SPLIT_DISCOVERY, ProfileSchema.integer())
-        .optional(SPLIT_DISCOVERY_CPU, ProfileSchema.integer())
+        .required(SPLIT_DISCOVERY, ProfileSchema.integer())
+        .required(SPLIT_DISCOVERY_CPU, ProfileSchema.integer())
         .optional(PLANNING_BYTES_READ, ProfileSchema.integer())
         .optional(PLANNING_REQUESTS, ProfileSchema.integer())
         .optional(RESOLUTION_BYTES_READ, ProfileSchema.integer())
@@ -983,14 +983,11 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         if (warm > 0) {
             builder.field("external_warm_aggregates", warm);
         }
-        long splitDiscovery = profile.splitDiscoveryNanos.get();
-        if (splitDiscovery > 0) {
-            builder.field(SPLIT_DISCOVERY, splitDiscovery);
-        }
-        long splitDiscoveryCpu = profile.splitDiscoveryCpuNanos.get();
-        if (splitDiscoveryCpu > 0) {
-            builder.field(SPLIT_DISCOVERY_CPU, splitDiscoveryCpu);
-        }
+        // Always emitted, with its CPU sibling and like planning_cpu_nanos: the CPU is one of the four billed CPU components, and a
+        // consumer that sums them, or compares the CPU with the wall time, cannot tell a zero (e.g. a Parquet query answered from
+        // the footer, or thread CPU time not measurable) from an absent field.
+        builder.field(SPLIT_DISCOVERY, profile.splitDiscoveryNanos.get());
+        builder.field(SPLIT_DISCOVERY_CPU, profile.splitDiscoveryCpuNanos.get());
         long planningBytes = profile.externalPlanningBytesRead.get();
         if (planningBytes > 0) {
             builder.field(PLANNING_BYTES_READ, planningBytes);

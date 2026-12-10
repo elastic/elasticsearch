@@ -61,12 +61,13 @@ public class TransportPrefetchMergeBlobAction extends TransportBroadcastUnpromot
 
     @Override
     protected void unpromotableShardOperation(Task task, PrefetchMergeBlobRequest request, ActionListener<ActionResponse.Empty> listener) {
-        logger.trace("received merge blob prefetch request [{}]", request);
+        logger.trace("{} received merge blob prefetch request [{}]", request.shardId(), request);
         final ActionListener<Void> loggingListener = ActionListener.wrap(ignored -> {
-            logger.trace("completed merge blob prefetch request [{}]", request);
+            logger.trace("{} completed merge blob prefetch request [{}]", request.shardId(), request);
             listener.onResponse(ActionResponse.Empty.INSTANCE);
         }, e -> {
-            logger.info(() -> "failed merge blob prefetch request [" + request + "]", e);
+            // todo(merge-blobs): log expected exceptions at DEBUG (e.g. `IndexNotFoundException` and `IndexClosedException`)
+            logger.info(() -> request.shardId() + " failed merge blob prefetch request [" + request + "]", e);
             listener.onFailure(e);
         });
         ActionListener.run(loggingListener, l -> {

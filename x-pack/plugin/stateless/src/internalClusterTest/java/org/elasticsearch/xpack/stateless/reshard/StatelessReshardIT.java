@@ -118,6 +118,7 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.translog.Translog;
 import org.elasticsearch.indices.IndexClosedException;
 import org.elasticsearch.indices.InvalidIndexNameException;
+import org.elasticsearch.indices.recovery.DataNodeRecoveryThrottlingSettings;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.aggregations.AggregationBuilders;
 import org.elasticsearch.search.aggregations.InternalMultiBucketAggregation;
@@ -195,6 +196,7 @@ import java.util.stream.IntStream;
 import java.util.stream.StreamSupport;
 
 import static org.elasticsearch.action.admin.indices.ResizeIndexTestUtils.resizeRequest;
+import static org.elasticsearch.cluster.metadata.IndexReshardingState.Split.TargetShardState.HANDOFF;
 import static org.elasticsearch.cluster.routing.IndexRoutingTestHelper.makeIdThatRoutesToShard;
 import static org.elasticsearch.cluster.routing.allocation.decider.MaxRetryAllocationDecider.SETTING_ALLOCATION_MAX_RETRY;
 import static org.elasticsearch.common.blobstore.OperationPurpose.INDICES;
@@ -4556,6 +4558,65 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
             ReshardMetrics.RESHARD_TARGET_HANDOFF_THROTTLE_WAIT_DURATION
         );
         assertEquals(2, waits.size());
+    }
+
+    public void testFailedHandoffTargetDoesNotHoldHandoffSlot() {
+        startMasterOnlyNode();
+        // reshard.split.max_concurrent_handoff_percentage is 12.5% by default, so only 1 target shard can be in HANDOFF at a time
+        String indexNode = startIndexNode(
+            Settings.builder()
+                .put(DataNodeRecoveryThrottlingSettings.INDICES_RECOVERY_MAX_CONCURRENT_INCOMING_RECOVERIES_SETTING.getKey(), 1)
+                .put(
+                    DataNodeRecoveryThrottlingSettings.INDICES_RECOVERY_MAX_NON_CRITICAL_INCOMING_RECOVERIES_PROPORTION_SETTING.getKey(),
+                    "100%"
+                )
+                .build()
+        );
+        ensureStableCluster(2);
+
+        final String indexName = randomIndexName();
+        createIndex(indexName, indexSettings(2, 0).build());
+        ensureGreen(indexName);
+        indexDocs(indexName, randomIntBetween(10, 100));
+        final Index index = resolveIndex(indexName);
+        var projectId = internalCluster().clusterService(indexNode).state().metadata().projectFor(index).id();
+
+        // Block transition of the targets to SPLIT so the first stays in HANDOFF
+        var splitBlocked = new CountDownLatch(1);
+        MockTransportService.getInstance(indexNode).addSendBehavior((connection, requestId, action, request, options) -> {
+            if (TransportUpdateSplitTargetShardStateAction.TYPE.name().equals(action)
+                && MasterNodeRequestHelper.unwrapTermOverride(request) instanceof SplitStateRequest splitStateRequest
+                && splitStateRequest.getNewTargetShardState() == IndexReshardingState.Split.TargetShardState.SPLIT) {
+                safeAwait(splitBlocked, TimeValue.timeValueSeconds(60));
+            }
+            connection.sendRequest(requestId, action, request, options);
+        });
+
+        client(indexNode).execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)).actionGet(SAFE_AWAIT_TIMEOUT);
+
+        awaitClusterState(
+            state -> indexMetadata(state, index).getReshardingMetadata().getSplit().targetStates().anyMatch(s -> s == HANDOFF)
+        );
+        awaitRecoveryCountStats(Map.of(indexNode, stats -> stats.currentFromStore() == 1 && stats.currentFromStoreQueued() == 0));
+
+        var split = indexMetadata(internalCluster().clusterService(indexNode).state(), index).getReshardingMetadata().getSplit();
+        int handoffTarget = split.shardCountBefore() + split.targetStates().toList().indexOf(HANDOFF);
+        awaitClusterState(state -> state.routingTable(projectId).index(index).shard(handoffTarget).primaryShard().started());
+
+        // Fail the target in HANDOFF, the other will proceed with recovery
+        var listener = new PlainActionFuture<Void>();
+        internalCluster().getInstance(ShardStateAction.class, indexNode)
+            .localShardFailed(findIndexShard(index, handoffTarget, indexNode).routingEntry(), "broken", new Exception("boom"), listener);
+        safeGet(listener);
+
+        // The failed target should not hold a handoff slot
+        awaitClusterState(
+            state -> indexMetadata(state, index).getReshardingMetadata().getSplit().targetStates().allMatch(s -> s == HANDOFF)
+        );
+        splitBlocked.countDown();
+
+        waitForReshardCompletion(indexName);
+        ensureGreen(indexName);
     }
 
     public void testReshardFailureMetrics() {

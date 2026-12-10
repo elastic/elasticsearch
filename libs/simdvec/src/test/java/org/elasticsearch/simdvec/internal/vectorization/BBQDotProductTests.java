@@ -16,13 +16,10 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
-import org.apache.lucene.store.MMapDirectory;
-import org.apache.lucene.store.NIOFSDirectory;
 import org.elasticsearch.simdvec.BBQEncoding;
 import org.elasticsearch.simdvec.BaseVectorizationTests;
 import org.elasticsearch.simdvec.BulkMask;
 import org.elasticsearch.simdvec.ScoringQuery;
-import org.elasticsearch.xpack.searchablesnapshots.store.SearchableSnapshotDirectoryFactory;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -33,12 +30,6 @@ import static org.hamcrest.Matchers.equalTo;
 public class BBQDotProductTests extends BaseVectorizationTests {
 
     private static final int BULK_SIZE = 32;
-
-    public enum DirectoryType {
-        NIOFS,
-        MMAP,
-        SNAP
-    }
 
     public enum Implementation {
         SCALAR,
@@ -90,7 +81,7 @@ public class BBQDotProductTests extends BaseVectorizationTests {
             vectors[i] = randomPackedVector(encoding.dataBits(), planeBytes, nDims);
         }
 
-        try (Directory dir = newParametrizedDirectory()) {
+        try (Directory dir = newParametrizedDirectory(directoryType)) {
             write(dir, vectors);
             try (IndexInput in = dir.openInput("vecs.bin", IOContext.DEFAULT)) {
 
@@ -126,7 +117,7 @@ public class BBQDotProductTests extends BaseVectorizationTests {
         byte[] query = randomPackedVector(encoding.queryBits(), planeBytes, nDims);
         byte[][] vectors = new byte[][] { randomPackedVector(encoding.dataBits(), planeBytes, nDims) };
 
-        try (Directory dir = newParametrizedDirectory()) {
+        try (Directory dir = newParametrizedDirectory(directoryType)) {
             write(dir, vectors);
             try (IndexInput in = dir.openInput("vecs.bin", IOContext.DEFAULT)) {
                 long expected = basicBitImplementation(query, vectors[0], planeBytes, nDims);
@@ -165,7 +156,7 @@ public class BBQDotProductTests extends BaseVectorizationTests {
             mask = BulkMask.select(mask, randomIntBetween(0, count - 1));
         }
 
-        try (Directory dir = newParametrizedDirectory()) {
+        try (Directory dir = newParametrizedDirectory(directoryType)) {
             write(dir, vectors);
             try (IndexInput in = dir.openInput("vecs.bin", IOContext.DEFAULT)) {
                 for (Implementation impl : Implementation.values()) {
@@ -250,11 +241,4 @@ public class BBQDotProductTests extends BaseVectorizationTests {
         return what + " (directoryType=" + directoryType + ", " + encoding + ")";
     }
 
-    private Directory newParametrizedDirectory() throws IOException {
-        return switch (directoryType) {
-            case NIOFS -> new NIOFSDirectory(createTempDir());
-            case MMAP -> new MMapDirectory(createTempDir());
-            case SNAP -> SearchableSnapshotDirectoryFactory.newDirectory(createTempDir());
-        };
-    }
 }

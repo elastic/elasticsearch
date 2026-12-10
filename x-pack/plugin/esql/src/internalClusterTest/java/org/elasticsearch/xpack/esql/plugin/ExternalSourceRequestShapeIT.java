@@ -17,9 +17,14 @@ import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.transport.AbstractTransportRequest;
 import org.elasticsearch.transport.RemoteClusterAware;
+import org.elasticsearch.transport.RemoteClusterPortSettings;
+import org.elasticsearch.transport.TestTransportChannel;
+import org.elasticsearch.transport.TransportChannel;
+import org.elasticsearch.transport.TransportRequestHandler;
 import org.elasticsearch.transport.TransportResponse;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.action.AbstractExternalDataSourceIT;
@@ -48,11 +53,10 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 
 /**
- * A plan carrying an external source is accepted only in the request shapes a coordinator sends. These tests send the
- * shapes no coordinator produces straight to the transport actions and assert they are refused before any planning,
- * whatever the dataset: a data node request with neither shards nor splits, a remote-cluster compute (datasets are
- * local to the cluster that registered them), and a request naming a dataset this node never registered. They run
- * without security, where the authorization round-trip resolves against the registry alone.
+ * A plan carrying an external source is accepted only in the request shapes a coordinator sends, and only from inside
+ * the cluster. These tests send what no coordinator produces straight to the transport actions and assert it is refused
+ * before any planning: a data node request with neither shards nor splits, a remote-cluster compute (datasets are local
+ * to the cluster that registered them), and a data node request that arrived on the remote-cluster server port.
  */
 public class ExternalSourceRequestShapeIT extends AbstractExternalDataSourceIT {
 
@@ -113,14 +117,22 @@ public class ExternalSourceRequestShapeIT extends AbstractExternalDataSourceIT {
         assertThat(e.getMessage(), containsString("local to the cluster that registered them"));
     }
 
-    public void testUnregisteredDatasetIsRefusedBeforePlanning() throws Exception {
+    /**
+     * A data node request in the shape a coordinator sends, but received on the remote-cluster server port, is refused
+     * whatever identity it carries: a linked serverless project calls in there as a user. Driven through the handler the
+     * node registered for the data action, with a channel that reports that port.
+     */
+    public void testDataNodeRequestFromTheRemoteClusterPortIsRefused() throws Exception {
         Path csv = createTempDir().resolve("rows.csv");
         Files.writeString(csv, "a\n1\n2\n", StandardCharsets.UTF_8);
+        String dataset = registerDataset("shape_remote_port", StoragePath.fileUri(csv), Map.of("format", "csv"));
         String node = randomFrom(internalCluster().getNodeNames());
-        ExternalSourceExec exec = exec("shape_never_registered", csv);
+        TransportService transportService = internalCluster().getInstance(TransportService.class, node);
+        ExternalSourceExec exec = exec(dataset, csv);
+        TaskId parent = new TaskId(transportService.getLocalNode().getId(), randomNonNegativeLong());
         DataNodeRequest request = new DataNodeRequest(
-            "shape-unregistered-" + randomAlphaOfLength(8),
-            new TaskId(randomAlphaOfLength(10), randomNonNegativeLong()),
+            "shape-remote-port-" + randomAlphaOfLength(8),
+            parent,
             TEST_CFG,
             RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY,
             List.of(),
@@ -133,14 +145,31 @@ public class ExternalSourceRequestShapeIT extends AbstractExternalDataSourceIT {
             false,
             exec.splits()
         );
+        @SuppressWarnings("unchecked")
+        TransportRequestHandler<DataNodeRequest> handler = (TransportRequestHandler<DataNodeRequest>) transportService.getRequestHandler(
+            ComputeService.DATA_ACTION_NAME
+        ).getHandler();
+        PlainActionFuture<TransportResponse> future = new PlainActionFuture<>();
+        TransportChannel remotePort = new TestTransportChannel(future) {
+            @Override
+            public String getProfileName() {
+                return RemoteClusterPortSettings.REMOTE_CLUSTER_PROFILE;
+            }
+        };
+        handler.messageReceived(
+            request,
+            remotePort,
+            new CancellableTask(randomNonNegativeLong(), "transport", ComputeService.DATA_ACTION_NAME, "", parent, Map.of())
+        );
 
-        ElasticsearchStatusException e = expectRefusal(node, ComputeService.DATA_ACTION_NAME, request, in -> {
-            throw new AssertionError("no response expected");
-        });
-        assertThat(e.getMessage(), containsString("external dataset [shape_never_registered] is not registered on this node"));
+        Exception e = expectThrows(Exception.class, () -> future.actionGet(TIMEOUT));
+        Throwable cause = ExceptionsHelper.unwrapCause(e);
+        assertThat(cause, instanceOf(ElasticsearchStatusException.class));
+        assertThat(((ElasticsearchStatusException) cause).status(), is(RestStatus.BAD_REQUEST));
+        assertThat(cause.getMessage(), containsString("local to the cluster that registered them"));
     }
 
-    private static ExternalSourceExec exec(String dataset, Path file) throws Exception {
+    static ExternalSourceExec exec(String dataset, Path file) throws Exception {
         List<Attribute> output = List.of(
             new FieldAttribute(Source.EMPTY, "a", new EsField("a", DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE))
         );

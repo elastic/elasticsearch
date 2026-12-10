@@ -9,12 +9,17 @@ package org.elasticsearch.xpack.esql.qa.rest.generative;
 
 import org.apache.http.HttpEntity;
 import org.elasticsearch.client.ResponseException;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.esql.CsvTestsDataLoader;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.generator.AllowedGeneratorFailureException;
 import org.elasticsearch.xpack.esql.generator.Column;
 import org.elasticsearch.xpack.esql.generator.EsqlQueryGenerator;
@@ -35,79 +40,82 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * Differential generative test for {@code INTO}: every step of a random pipeline is run as a plain query, then again with
  * {@code | INTO target} writing its rows to a fresh, dynamically mapped index of a random mode, and the target is read
  * back with {@code FROM target}. The rows read back must be the rows the plain query returned, and the statistics row
  * {@code INTO} answers with must account for every one of them.
- * <p>
- * What the destination keeps is not exactly what the query produced, by design of dynamic mapping, so the comparison
- * normalizes both sides the way {@link CrossIndexModeGenerativeRestRunner} does and adds the round-trip rules: doubles
- * are mapped as {@code float}, strings of every flavour (dates, ips, versions included) come back from a sorted,
- * de-duplicated keyword, and a column that only ever held nulls is never mapped. Columns the destination cannot take
- * (metadata other than {@code _id}, unsupported types) are dropped from both sides, and types that cannot round-trip at
- * all (spatial, unsigned long, exotic aggregates, a double column long enough to be mapped as a quantized
- * {@code dense_vector}) are compared only by presence.
- * <p>
- * Nondeterministic pipelines (sampling, unsorted limits, {@code NOW()}, ...) are not compared, see
- * {@link #updateDeterminismGate}. A write the destination refuses for reasons dynamic mapping makes inevitable (two rows
- * mapping a field to different shapes, an id collision, a time series index without a timestamp) is skipped and
- * counted; any other failure of the write or the read-back fails the test.
  */
 public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestTest {
 
     private static final Logger logger = LogManager.getLogger(IntoGenerativeRestRunner.class);
 
-    /** Pipelines per run; fewer than the plain generative test since every step runs three queries and builds an index. */
-    static final int INTO_ITERATIONS = Integer.parseInt(System.getProperty("tests.into.generative.iterations", "40"));
+    /** Every step runs three queries and builds an index, so a run has half the pipelines of the plain generative test. */
+    static final int INTO_ITERATIONS = Integer.getInteger("tests.into.generative.iterations", ITERATIONS / 2);
 
-    /** Index modes a target may use; time series needs dimensions and a routing path, so it is out. */
-    private static final List<String> MODES = List.of("standard", "lookup", "columnar", "vectordb_document", "vectordb_columnar");
-    /** Modes that also need every row to carry a {@code @timestamp}; only used when the query produces one. */
-    private static final List<String> TIMESTAMP_MODES = List.of("logsdb", "logsdb_columnar");
+    /** Time series needs dimensions and a routing path, so it is out. */
+    private static final List<IndexMode> MODES = List.of(
+        IndexMode.STANDARD,
+        IndexMode.LOOKUP,
+        IndexMode.COLUMNAR,
+        IndexMode.VECTORDB_DOCUMENT,
+        IndexMode.VECTORDB_COLUMNAR
+    );
+    private static final List<IndexMode> TIMESTAMP_MODES = List.of(IndexMode.LOGSDB, IndexMode.LOGSDB_COLUMNAR);
 
     /** Types whose values do not survive dynamic mapping in a comparable form; such columns are compared by presence only. */
-    private static final Set<String> PRESENCE_ONLY_TYPES = Set.of(
-        "geo_point",
-        "cartesian_point",
-        "geo_shape",
-        "cartesian_shape",
-        "flattened",
-        "unsigned_long",
-        "aggregate_metric_double",
-        "dense_vector",
-        "tdigest",
-        "histogram",
-        "exponential_histogram",
-        "date_range",
-        "double_range"
+    private static final Set<DataType> PRESENCE_ONLY_TYPES = Set.of(
+        DataType.GEO_POINT,
+        DataType.CARTESIAN_POINT,
+        DataType.GEO_SHAPE,
+        DataType.CARTESIAN_SHAPE,
+        DataType.FLATTENED,
+        DataType.UNSIGNED_LONG,
+        DataType.AGGREGATE_METRIC_DOUBLE,
+        DataType.DENSE_VECTOR,
+        DataType.TDIGEST,
+        DataType.HISTOGRAM,
+        DataType.EXPONENTIAL_HISTOGRAM,
+        DataType.DATE_RANGE,
+        DataType.DOUBLE_RANGE
     );
 
     /** Types that come back from a keyword, so multi-values are sorted and de-duplicated on both sides. */
-    private static final Set<String> STRING_LIKE_TYPES = Set.of("keyword", "text", "ip", "version", "wildcard", "date", "date_nanos");
+    private static final Set<DataType> STRING_LIKE_TYPES = Set.of(
+        DataType.KEYWORD,
+        DataType.TEXT,
+        DataType.IP,
+        DataType.VERSION,
+        DataType.DATETIME,
+        DataType.DATE_NANOS
+    );
 
     /**
-     * Refusals a dynamically mapped destination can legitimately produce for a random pipeline. Anything else that
-     * stops the write is a failure of the test.
+     * Refusals a dynamically mapped destination can legitimately produce for a random pipeline: two rows mapping a field to
+     * different shapes, an ID collision, a time series index without a timestamp, or a pipeline that ends in an unbounded
+     * {@code SORT}. Anything else that stops the write is a failure of the test.
      */
-    private static final List<Pattern> ALLOWED_INTO_FAILURES = List.of(
-        Pattern.compile("failed to parse field"),
-        Pattern.compile("mapper_parsing_exception|document_parsing_exception|strict_dynamic_mapping_exception"),
-        Pattern.compile("can't merge|mapping update|Could not dynamically add mapping|object mapping|Limit of total fields"),
-        Pattern.compile("version conflict, document already exists"),
-        Pattern.compile("timestamp field \\[@timestamp\\] is missing"),
-        Pattern.compile("INTO cannot be preceded by an unbounded SORT"),
-        Pattern.compile("Field \\[[^]]*\\] .* cannot be used in columnar|doc values|reconstruct"),
-        Pattern.compile("INTO column \\[_id\\] must be of type")
-    );
+    private static final List<Pattern> ALLOWED_INTO_FAILURES = Stream.of(
+        "failed to parse field",
+        "mapper_parsing_exception|document_parsing_exception|strict_dynamic_mapping_exception",
+        "can't merge|mapping update|Could not dynamically add mapping|object mapping|Limit of total fields",
+        "version conflict, document already exists",
+        "timestamp field \\[@timestamp\\] is missing",
+        "INTO cannot be preceded by an unbounded SORT",
+        "Field \\[[^]]*\\] .* cannot be used in columnar|doc values|reconstruct",
+        "INTO column \\[_id\\] must be of type"
+    ).map(Pattern::compile).toList();
 
     /** A FORK, or a subquery in FROM: the shapes that INTO writes through a merge of branches. */
     private static final Pattern BRANCHING = Pattern.compile("\\|\\s*fork\\b|\\(\\s*from\\b", Pattern.CASE_INSENSITIVE);
 
-    private static final Pattern SAMPLES_OR_TRUNCATES = Pattern.compile("\\b(SAMPLE|LIMIT)\\b");
+    private static final Pattern SAMPLES_OR_TRUNCATES = Pattern.compile("\\b(SAMPLE|LIMIT)\\b", Pattern.CASE_INSENSITIVE);
 
     protected IntoGenerativeRestRunner(GenerativeFeature feature) {
         super(feature);
@@ -200,9 +208,9 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
     /**
      * Whether the rows of the plain query can be compared with the rows written by running it again. Unlike the cross-index-mode
      * test, both runs read the same index, so only what differs from one run to the next closes the gate: random draws, the clock,
-     * and a truncation that may keep other rows on a tie. Differences in multi-value order or in what a physical layout returns for
-     * {@code FORK}, {@code DEDUP} or {@code HIGHLIGHT} do not matter, and the rows are compared as multisets.
-     * The gate latches to {@code false} for the rest of the pipeline.
+     * and a truncation that may keep other rows on a tie (sampling, unsorted limits, {@code NOW()}, ...). Differences in multi-value
+     * order or in what a physical layout returns for {@code FORK}, {@code DEDUP} or {@code HIGHLIGHT} do not matter, and the rows are
+     * compared as multisets. The gate latches to {@code false} for the rest of the pipeline.
      */
     static boolean updateDeterminismGate(
         boolean currentGate,
@@ -231,10 +239,12 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
             return false;
         }
         boolean truncates = "limit".equals(current.commandName()) || "limit_by".equals(current.commandName());
-        if (truncates && prevRef != null && prevRef.result() != null && refResult.result() != null) {
-            if (refResult.result().size() < prevRef.result().size()) {
-                return false;
-            }
+        if (truncates
+            && prevRef != null
+            && prevRef.result() != null
+            && refResult.result() != null
+            && refResult.result().size() < prevRef.result().size()) {
+            return false;
         }
         // The implicit LIMIT 1000 may have kept an arbitrary 1000 rows.
         return refResult.result() == null || refResult.result().size() != 1000;
@@ -254,20 +264,11 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
         if (written.isEmpty()) {
             return;
         }
-        String mode = randomMode(written);
+        IndexMode mode = randomMode(written);
         String target = "into_target_" + (targets++);
-        try {
-            createIndex(target, targetSettings(mode), """
-                {"dynamic": true, "date_detection": false, "numeric_detection": false}
-                """);
-        } catch (Exception e) {
-            // A mode this cluster does not know; the step is not lost, just written to a plain index.
-            logger.info("could not create a [{}] target ({}), using standard", mode, e.getMessage());
-            mode = "standard";
-            createIndex(target, targetSettings(mode), """
-                {"dynamic": true, "date_detection": false, "numeric_detection": false}
-                """);
-        }
+        createIndex(target, targetSettings(mode), """
+            {"dynamic": true, "date_detection": false, "numeric_detection": false}
+            """);
         try {
             StringBuilder producer = new StringBuilder(ref.query());
             if (dropped.isEmpty() == false) {
@@ -276,10 +277,6 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
                     producer.append(i == 0 ? "" : ", ").append('`').append(dropped.get(i).replace("`", "``")).append('`');
                 }
             }
-            // The plain query is capped by the implicit limit; the write is not, so the cap is made explicit. The determinism gate has
-            // already ruled out the case where it bit. A query with subqueries has no implicit limit and can return more rows.
-            int cap = Math.max(1000, ref.result().size());
-            producer.append(" | LIMIT ").append(cap);
             QueryExecuted into = execute(producer + " | INTO " + target, ref.depth());
             if (into.exception() != null) {
                 String message = into.exception().getMessage();
@@ -289,24 +286,27 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
                     return;
                 }
                 throw new AssertionError(
-                    "INTO failed where the plain query succeeded\n  mode: " + mode + "\n" + failureReport(into.query(), message)
+                    Strings.format(
+                        "INTO failed where the plain query succeeded\n  mode: %s\n%s",
+                        mode.getName(),
+                        failureReport(into.query(), message)
+                    )
                 );
             }
             long totalWritten = ((Number) into.result().get(0).get(0)).longValue();
             if (totalWritten != ref.result().size()) {
-                // Tell INTO apart from the plain query: does the producer alone, with the LIMIT that was appended, return the rows?
-                QueryExecuted capped = execute(producer.toString(), ref.depth());
+                // Tell INTO apart from the plain query: does the producer alone return the rows?
+                QueryExecuted withoutInto = execute(producer.toString(), ref.depth());
                 throw new AssertionError(
-                    "INTO wrote ["
-                        + totalWritten
-                        + "] rows, the plain query returned ["
-                        + ref.result().size()
-                        + "], and the plain query with the appended LIMIT returned ["
-                        + (capped.result() == null ? "an error: " + capped.exception() : capped.result().size())
-                        + "]\n  mode: "
-                        + mode
-                        + "\n  query: "
-                        + into.query()
+                    Strings.format(
+                        "INTO wrote [%d] rows, the plain query returned [%d], and the same query without INTO returned [%s]\n"
+                            + "  mode: %s\n  query: %s",
+                        totalWritten,
+                        ref.result().size(),
+                        withoutInto.result() == null ? "an error: " + withoutInto.exception() : withoutInto.result().size(),
+                        mode.getName(),
+                        into.query()
+                    )
                 );
             }
             compared++;
@@ -314,9 +314,17 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
                 comparedBranching++;
             }
             checkStats(into, ref.result().size(), mode);
+            if (totalWritten == 0) {
+                // Nothing was written, so nothing is mapped, and reading an index without fields back only answers with a placeholder
+                // column.
+                return;
+            }
 
-            boolean hasId = written.stream().anyMatch(c -> c.name().equals("_id"));
-            QueryExecuted back = execute("FROM " + target + (hasId ? " METADATA _id" : "") + " | LIMIT " + cap, ref.depth());
+            boolean hasId = written.stream().anyMatch(c -> c.name().equals(IdFieldMapper.NAME));
+            QueryExecuted back = execute(
+                "FROM " + target + (hasId ? " METADATA " + IdFieldMapper.NAME : "") + " | LIMIT " + totalWritten,
+                ref.depth()
+            );
             if (back.exception() != null
                 && back.exception().getMessage().contains("missing references [<no-fields>")
                 && allNull(ref, written)) {
@@ -327,10 +335,11 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
             }
             if (back.exception() != null) {
                 throw new AssertionError(
-                    "reading the INTO target back failed\n  mode: "
-                        + mode
-                        + "\n"
-                        + failureReport(back.query(), back.exception().getMessage())
+                    Strings.format(
+                        "reading the INTO target back failed\n  mode: %s\n%s",
+                        mode.getName(),
+                        failureReport(back.query(), back.exception().getMessage())
+                    )
                 );
             }
             compareRows(current, ref, written, back, mode);
@@ -345,8 +354,7 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
             try {
                 HttpEntity entity = response.getResponse().getEntity();
                 XContentType type = XContentType.fromMediaType(entity.getContentType().getValue());
-                Map<String, Object> body = EsqlTestUtils.entityToMap(entity, type);
-                Object error = body.get("error");
+                Object error = EsqlTestUtils.entityToMap(entity, type).get("error");
                 if (error instanceof Map<?, ?> map && map.get("reason") != null) {
                     return map.get("reason").toString();
                 }
@@ -357,33 +365,28 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
         return e.getMessage().lines().findFirst().orElse(e.getMessage());
     }
 
-    /** Whether the columns that were written held only nulls, whatever the columns that were dropped held. */
     private static boolean allNull(QueryExecuted ref, List<Column> columns) {
-        for (Column column : columns) {
-            int index = indexOf(ref.outputSchema(), column.name());
-            for (List<Object> row : ref.result()) {
-                if (row.get(index) != null) {
-                    return false;
-                }
-            }
-        }
-        return true;
+        return columns.stream()
+            .map(column -> indexOf(ref.outputSchema(), column.name()))
+            .allMatch(index -> ref.result().stream().allMatch(row -> row.get(index) == null));
     }
 
-    private static Settings targetSettings(String mode) {
+    /** The settings of a target index with the given {@code index.mode}; {@code standard} is the default and sets nothing. */
+    private static Settings targetSettings(IndexMode mode) {
         Settings.Builder settings = Settings.builder().put("index.number_of_replicas", 0);
-        if (mode.equals("standard") == false) {
-            settings.put("index.mode", mode);
+        if (mode != IndexMode.STANDARD) {
+            settings.put("index.mode", mode.getName());
         }
-        if (mode.equals("lookup")) {
+        if (mode == IndexMode.LOOKUP) {
             settings.put("index.number_of_shards", 1);
         }
         return settings.build();
     }
 
-    private static String randomMode(List<Column> written) {
-        boolean hasTimestamp = written.stream().anyMatch(c -> c.name().equals("@timestamp") && c.type().equals("date"));
-        List<String> modes = new ArrayList<>(MODES);
+    /** A random mode for the target; the ones that need a {@code @timestamp} only when the rows have one. */
+    private static IndexMode randomMode(List<Column> written) {
+        boolean hasTimestamp = written.stream().anyMatch(c -> c.name().equals("@timestamp") && dataType(c) == DataType.DATETIME);
+        List<IndexMode> modes = new ArrayList<>(MODES);
         if (hasTimestamp) {
             modes.addAll(TIMESTAMP_MODES);
         }
@@ -395,14 +398,11 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
      * the {@code _sequence} of EQL) and unsupported types are not written, so the query drops them and the comparison leaves them out.
      */
     private static boolean writable(Column column) {
-        if (column.name().equals("_id")) {
-            return true;
-        }
-        return column.name().startsWith("_") == false && column.type().equals("unsupported") == false;
+        return column.name().equals(IdFieldMapper.NAME)
+            || (column.name().startsWith("_") == false && dataType(column) != DataType.UNSUPPORTED);
     }
 
-    /** The statistics row must account for every row of the plain query, all of them created, none refused. */
-    private static void checkStats(QueryExecuted into, int rows, String mode) {
+    private static void checkStats(QueryExecuted into, int rows, IndexMode mode) {
         List<String> names = into.outputSchema().stream().map(Column::name).toList();
         assertEquals(
             "INTO answers with its statistics row\n  query: " + into.query(),
@@ -411,7 +411,7 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
         );
         assertEquals("one statistics row\n  query: " + into.query(), 1, into.result().size());
         List<Object> stats = into.result().get(0);
-        String context = "\n  mode: " + mode + "\n  stats: " + stats + "\n  query: " + into.query();
+        String context = Strings.format("\n  mode: %s\n  stats: %s\n  query: %s", mode.getName(), stats, into.query());
         assertEquals("total" + context, rows, ((Number) stats.get(0)).intValue());
         assertEquals("created" + context, rows, ((Number) stats.get(1)).intValue());
         assertEquals("updated" + context, 0, ((Number) stats.get(2)).intValue());
@@ -421,49 +421,58 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
     }
 
     /**
-     * The rows read back must be the rows written, as a multiset, after both sides are normalized for what dynamic
-     * mapping does to values: see the class comment.
+     * The rows read back must be the rows written, as a multiset. What the destination keeps is not exactly what the query
+     * produced, by design of dynamic mapping, so both sides are normalized the way {@link CrossIndexModeGenerativeRestRunner} does,
+     * with the round-trip rules added: doubles are mapped as {@code float}, strings of every flavour (dates, IPs, versions included)
+     * come back from a sorted, de-duplicated keyword, and a column that only ever held nulls is never mapped. Columns the destination
+     * cannot take (metadata other than {@code _id}, unsupported types) are dropped from both sides, and types that cannot round-trip
+     * at all (spatial, unsigned long, exotic aggregates, a double column long enough to be mapped as a quantized
+     * {@code dense_vector}) are compared only by presence.
      */
     private void compareRows(
         CommandGenerator.CommandDescription current,
         QueryExecuted ref,
         List<Column> written,
         QueryExecuted back,
-        String mode
+        IndexMode mode
     ) {
         List<Column> backSchema = back.outputSchema();
-        String context = "\n  mode: " + mode + "\n  reference query: " + ref.query() + "\n  read-back query: " + back.query();
+        String context = Strings.format(
+            "\n  mode: %s\n  reference query: %s\n  read-back query: %s",
+            mode.getName(),
+            ref.query(),
+            back.query()
+        );
 
-        // Every column read back is one that was written, or a keyword multi-field dynamic mapping added to a string.
-        Set<String> writtenNames = new HashSet<>();
-        written.forEach(c -> writtenNames.add(c.name()));
+        Set<String> writtenNames = written.stream().map(Column::name).collect(Collectors.toSet());
         for (Column column : backSchema) {
             String name = column.name();
             if (writtenNames.contains(name) == false
                 && (name.endsWith(".keyword") && writtenNames.contains(name.substring(0, name.length() - 8))) == false) {
-                fail("the target holds a column [" + name + "] that was never written" + context);
+                fail(Strings.format("the target holds a column [%s] that was never written%s", name, context));
             }
         }
 
-        // A row without an id gets one from the destination, so the ids cannot be compared row by row: each id that the query set has
+        // A row without an ID gets one from the destination, so the IDs cannot be compared row by row: each ID that the query set has
         // to be read back, and the other columns are compared without them.
         List<Column> compared = written;
-        int refId = indexOf(ref.outputSchema(), "_id");
+        int refId = indexOf(ref.outputSchema(), IdFieldMapper.NAME);
         if (refId >= 0 && ref.result().stream().anyMatch(row -> row.get(refId) == null)) {
-            int backId = indexOf(backSchema, "_id");
+            int backId = indexOf(backSchema, IdFieldMapper.NAME);
             Set<Object> readBackIds = new HashSet<>();
             back.result().forEach(row -> readBackIds.add(row.get(backId)));
             for (List<Object> row : ref.result()) {
                 if (row.get(refId) != null && readBackIds.contains(row.get(refId)) == false) {
-                    fail("the id [" + row.get(refId) + "] was set by the query but is not in the target" + context);
+                    fail(Strings.format("the ID [%s] was set by the query but is not in the target%s", row.get(refId), context));
                 }
             }
-            compared = written.stream().filter(c -> c.name().equals("_id") == false).toList();
+            compared = written.stream().filter(c -> c.name().equals(IdFieldMapper.NAME) == false).toList();
         }
 
         // Rows restricted to the compared columns, in that order; a column the target never mapped only ever held nulls.
         int[] refIndex = new int[compared.size()];
         int[] backIndex = new int[compared.size()];
+        List<DataType> compareTypes = new ArrayList<>(compared.size());
         List<Column> compareSchema = new ArrayList<>(compared.size());
         for (int i = 0; i < compared.size(); i++) {
             Column column = compared.get(i);
@@ -471,18 +480,20 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
             backIndex[i] = indexOf(backSchema, column.name());
             // A double column whose rows hold enough values (32 in the vectordb modes, 128 elsewhere) is dynamically
             // mapped as a dense_vector, which quantizes what it stores; such a column is compared by presence only.
-            String type = backIndex[i] >= 0 && backSchema.get(backIndex[i]).type().equals("dense_vector") ? "dense_vector" : column.type();
-            compareSchema.add(new Column(column.name(), compareType(type), column.originalTypes()));
+            boolean mappedAsVector = backIndex[i] >= 0 && dataType(backSchema.get(backIndex[i])) == DataType.DENSE_VECTOR;
+            DataType type = compareType(mappedAsVector ? DataType.DENSE_VECTOR : dataType(column));
+            compareTypes.add(type);
+            compareSchema.add(new Column(column.name(), type.typeName().toLowerCase(Locale.ROOT), column.originalTypes()));
             if (backIndex[i] < 0) {
                 for (List<Object> row : ref.result()) {
                     if (row.get(refIndex[i]) != null) {
-                        fail("column [" + column.name() + "] was written but is missing from the target" + context);
+                        fail(Strings.format("column [%s] was written but is missing from the target%s", column.name(), context));
                     }
                 }
             }
         }
-        List<List<Object>> refRows = project(ref.result(), refIndex, compareSchema, true);
-        List<List<Object>> backRows = project(back.result(), backIndex, compareSchema, false);
+        List<List<Object>> refRows = project(ref.result(), refIndex, compareTypes, true);
+        List<List<Object>> backRows = project(back.result(), backIndex, compareTypes, false);
         assertEquals("row count read back" + context, refRows.size(), backRows.size());
 
         List<List<String>> refCells = CrossIndexModeGenerativeRestRunner.toCanonicalCells(refRows, compareSchema);
@@ -500,24 +511,22 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
         for (int row = 0; row < refCanon.size(); row++) {
             if (refCanon.get(row).equals(backCanon.get(row)) == false) {
                 fail(
-                    "INTO round trip divergence at sorted row "
-                        + row
-                        + " in ["
-                        + current.commandName()
-                        + "]:\n  written:   "
-                        + refCanon.get(row)
-                        + "\n  read back: "
-                        + backCanon.get(row)
-                        + "\n  columns: "
-                        + compareSchema.stream().map(c -> c.name() + ":" + c.type()).toList()
-                        + context
+                    Strings.format(
+                        "INTO round trip divergence at sorted row %d in [%s]:\n  written:   %s\n  read back: %s\n  columns: %s%s",
+                        row,
+                        current.commandName(),
+                        refCanon.get(row),
+                        backCanon.get(row),
+                        compareSchema.stream().map(c -> c.name() + ":" + c.type()).toList(),
+                        context
+                    )
                 );
             }
         }
     }
 
     /** Picks the compared columns out of each row; on the reference side, doubles are narrowed to the float they were mapped as. */
-    private static List<List<Object>> project(List<List<Object>> rows, int[] indices, List<Column> schema, boolean reference) {
+    private static List<List<Object>> project(List<List<Object>> rows, int[] indices, List<DataType> types, boolean reference) {
         List<List<Object>> projected = new ArrayList<>(rows.size());
         for (List<Object> row : rows) {
             List<Object> cells = new ArrayList<>(indices.length);
@@ -526,12 +535,10 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
                 if (value instanceof List<?> values) {
                     // Strings come back from a keyword, which keeps one copy of each value; and a one-element list is
                     // the same document as a scalar once indexed.
-                    List<Object> kept = schema.get(i).type().equals("keyword")
-                        ? new ArrayList<>(new LinkedHashSet<>(values))
-                        : new ArrayList<>(values);
+                    List<Object> kept = new ArrayList<>(types.get(i) == DataType.KEYWORD ? new LinkedHashSet<>(values) : values);
                     value = kept.size() == 1 ? kept.get(0) : kept;
                 }
-                if (reference && schema.get(i).type().equals("double")) {
+                if (reference && types.get(i) == DataType.DOUBLE) {
                     value = narrowToFloat(value);
                 }
                 cells.add(value);
@@ -546,43 +553,42 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
      * refuses the row, or, where {@code ignore_malformed} is on as in the logsdb modes, drops the value. Either way it reads back
      * as null.
      */
+    @Nullable
     private static Object narrowToFloat(Object value) {
         if (value instanceof Number number) {
             float narrowed = (float) number.doubleValue();
-            return Float.isFinite(narrowed) ? (Object) (double) narrowed : null;
+            return Float.isFinite(narrowed) ? Double.valueOf(narrowed) : null;
         }
         if (value instanceof List<?> values) {
-            List<Object> narrowed = new ArrayList<>(values.size());
-            for (Object v : values) {
-                Object n = narrowToFloat(v);
-                if (n != null) {
-                    narrowed.add(n);
-                }
-            }
+            List<Object> narrowed = values.stream().map(IntoGenerativeRestRunner::narrowToFloat).filter(Objects::nonNull).toList();
             return narrowed.isEmpty() ? null : narrowed.size() == 1 ? narrowed.get(0) : narrowed;
         }
         return value;
     }
 
     /** The type the comparison treats a written column as: what dynamic mapping turned it into, as far as values go. */
-    private static String compareType(String type) {
-        String lower = type.toLowerCase(Locale.ROOT);
-        if (PRESENCE_ONLY_TYPES.contains(lower)) {
+    private static DataType compareType(DataType type) {
+        if (PRESENCE_ONLY_TYPES.contains(type)) {
             // Compared by presence only, like the cross-mode test does for spatial columns.
-            return "geo_point";
+            return DataType.GEO_POINT;
         }
-        if (STRING_LIKE_TYPES.contains(lower)) {
-            return "keyword";
+        if (STRING_LIKE_TYPES.contains(type)) {
+            return DataType.KEYWORD;
         }
-        return lower;
+        return type;
     }
 
-    private static int indexOf(List<Column> schema, String name) {
-        for (int i = 0; i < schema.size(); i++) {
-            if (schema.get(i).name().equals(name)) {
-                return i;
-            }
+    /** The type of a column, which the REST response gives as a name; an unknown name means the test needs to learn about a type. */
+    private static DataType dataType(Column column) {
+        DataType type = DataType.fromTypeName(column.type());
+        if (type == null) {
+            throw new AssertionError("column [" + column.name() + "] has the unknown type [" + column.type() + "]");
         }
-        return -1;
+        return type;
+    }
+
+    /** The position of the column called {@code name}, or -1 if there is none. */
+    private static int indexOf(List<Column> schema, String name) {
+        return schema.stream().map(Column::name).toList().indexOf(name);
     }
 }

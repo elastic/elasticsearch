@@ -23,9 +23,7 @@ import org.junit.ClassRule;
 import java.util.List;
 
 /**
- * Single-node differential generative test for {@code INTO}, once per {@link GenerativeFeature}: random pipelines, starting from
- * every kind of source that feature generates, are written to a dynamically mapped index of a random mode and read back, and the
- * rows have to match what the plain query returned.
+ * Single-node run of {@link IntoGenerativeRestRunner}, once per {@link GenerativeFeature}.
  */
 @ThreadLeakFilters(filters = TestClustersThreadFilter.class)
 public class IntoGenerativeIT extends IntoGenerativeRestRunner {
@@ -38,8 +36,6 @@ public class IntoGenerativeIT extends IntoGenerativeRestRunner {
     @ClassRule
     public static ElasticsearchCluster cluster = Clusters.testCluster(spec -> {
         spec.feature(FeatureFlag.BATCH_INDEXING).setting("indices.batch_indexing", "true");
-        spec.setting("esql.query.settings.wildcards_match_datasets", randomFrom("false", "true"));
-        spec.setting("esql.query.settings.wildcards_match_views", randomFrom("false", "true"));
         // PROMQL generation finds the metrics with METRICS_INFO and TS_INFO, which read the most recent day by default.
         // The test data is older than that, so they would find nothing.
         spec.setting("esql.query.metrics_info_max_time_range", "-1");

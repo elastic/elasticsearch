@@ -14,6 +14,8 @@
 #include <immintrin.h>
 #include <algorithm>
 #include "vec.h"
+#include "vec_common.h"
+#include "amd64/amd64_vec_common.h"
 
 // Scores a block of 32 vectors, in the terms of org.elasticsearch.simdvec.AshFastScan: codes holds 32 bytes per pair
 // (vector i at byte i, group 2p in the low nibble, 2p+1 in the high one) and tables 32 bytes per pair (the 16 entries of
@@ -21,8 +23,9 @@
 // lanes (vectors 0-15 and 16-31) get the same table. The two lookups of a pair are added in u8 (at most 254); each u16 lane
 // element k then accumulates vector 2k in its low byte and, shifted, vector 2k+1, which a second accumulator of the bytes
 // shifted down by 8 separates when flushing: the low byte sum is E - (O << 8) mod 2^16, exact while the true sums stay
-// below 65536, i.e. for 256 pairs.
-EXPORT void vec_ash_fastscan_bulk(const int8_t* codes, const int8_t* tables, const int32_t pairs, const int32_t count, f32_t* results) {
+// below 65536, i.e. for 256 pairs. The raw scores of all 32 vectors are written to results, however many vectors the block
+// holds.
+EXPORT void vec_ash_fastscan_bulk(const int8_t* codes, const int8_t* tables, const int32_t pairs, f32_t* results) {
     const uint8_t* c8 = (const uint8_t*)codes;
     const uint8_t* t8 = (const uint8_t*)tables;
     const __m256i mask = _mm256_set1_epi8(0x0F);
@@ -61,16 +64,12 @@ EXPORT void vec_ash_fastscan_bulk(const int8_t* codes, const int8_t* tables, con
         acc32[2] = _mm256_add_epi32(acc32[2], _mm256_cvtepu16_epi32(_mm256_castsi256_si128(o)));
         acc32[3] = _mm256_add_epi32(acc32[3], _mm256_cvtepu16_epi32(_mm256_extracti128_si256(o, 1)));
     }
-    int32_t sums[32];
-    for (int k = 0; k < 4; k++) {
-        _mm256_storeu_si256((__m256i*)(sums + 8 * k), acc32[k]);
-    }
-    f32_t all[32];
-    for (int k = 0; k < 8; k++) {
-        all[2 * k] = (f32_t)sums[k];
-        all[16 + 2 * k] = (f32_t)sums[8 + k];
-        all[2 * k + 1] = (f32_t)sums[16 + k];
-        all[16 + 2 * k + 1] = (f32_t)sums[24 + k];
-    }
-    std::copy_n(all, count, results);
+    // interleave the even and odd vectors of each half back into vector order: unpacking gives vectors 0-3 and 8-11 of the
+    // half (lo) and 4-7 and 12-15 (hi), and the lane permutes put them in order
+    apply_indexed<2>([&](auto H) {
+        const __m256i lo = _mm256_unpacklo_epi32(acc32[H], acc32[2 + H]);
+        const __m256i hi = _mm256_unpackhi_epi32(acc32[H], acc32[2 + H]);
+        _mm256_storeu_ps(results + 16 * H, _mm256_cvtepi32_ps(_mm256_permute2x128_si256(lo, hi, 0x20)));
+        _mm256_storeu_ps(results + 16 * H + 8, _mm256_cvtepi32_ps(_mm256_permute2x128_si256(lo, hi, 0x31)));
+    });
 }

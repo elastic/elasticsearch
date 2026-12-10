@@ -20,8 +20,9 @@
 // (vector i at byte i, group 2p in the low nibble, 2p+1 in the high one) and tables 32 bytes per pair (the 16 entries of
 // the table of group 2p, then those of 2p+1), each entry at most 127. The two lookups of a pair are added in u8 (at most
 // 254), widened into u16 accumulators, and those are flushed to u32 before they can overflow. Two sets of u16 accumulators,
-// for even and odd pairs, keep the add chains independent.
-EXPORT void vec_ash_fastscan_bulk(const int8_t* codes, const int8_t* tables, const int32_t pairs, const int32_t count, f32_t* results) {
+// for even and odd pairs, keep the add chains independent. The raw scores of all 32 vectors are written to results, however
+// many vectors the block holds.
+EXPORT void vec_ash_fastscan_bulk(const int8_t* codes, const int8_t* tables, const int32_t pairs, f32_t* results) {
     const uint8_t* c8 = (const uint8_t*)codes;
     const uint8_t* t8 = (const uint8_t*)tables;
     const uint8x16_t mask = vdupq_n_u8(0x0F);
@@ -64,11 +65,5 @@ EXPORT void vec_ash_fastscan_bulk(const int8_t* codes, const int8_t* tables, con
             acc32[2 * K + 1] = vaddw_high_u16(acc32[2 * K + 1], s);
         });
     }
-    if (count == 32) {
-        apply_indexed<8>([&](auto K) { vst1q_f32(results + 4 * K, vcvtq_f32_u32(acc32[K])); });
-    } else {
-        f32_t all[32];
-        apply_indexed<8>([&](auto K) { vst1q_f32(all + 4 * K, vcvtq_f32_u32(acc32[K])); });
-        std::copy_n(all, count, results);
-    }
+    apply_indexed<8>([&](auto K) { vst1q_f32(results + 4 * K, vcvtq_f32_u32(acc32[K])); });
 }

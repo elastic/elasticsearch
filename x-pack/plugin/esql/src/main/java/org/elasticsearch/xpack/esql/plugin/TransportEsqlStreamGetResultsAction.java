@@ -126,11 +126,10 @@ public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStre
         SystemIndexStreamReader reader = new SystemIndexStreamReader(
             EsqlStreamResultsIndexDescriptor.createSystemIndexClient(client, projectResolver.getProjectId())
         );
-        // taken when the GET starts: an update during the lookup of the stream applies to the next GET
-        int batchRows = maxBatchRows;
-        long batchBytes = maxBatchBytes;
+        // the limits only apply to reads of data pages, not to the lookup of the stream: they are fixed once the producer is created
         findStream(reader, request.streamId(), listener.delegateFailureAndWrap((l, metadata) -> {
-            new StoredStreamPageProducer((CancellableTask) task, request, metadata, reader, blockFactory, l, batchRows, batchBytes).start();
+            new StoredStreamPageProducer((CancellableTask) task, request, metadata, reader, blockFactory, l, maxBatchRows, maxBatchBytes)
+                .start();
         }));
     }
 

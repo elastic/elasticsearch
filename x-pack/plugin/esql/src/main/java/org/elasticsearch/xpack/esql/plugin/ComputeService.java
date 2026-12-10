@@ -95,7 +95,6 @@ import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.util.Holder;
-import org.elasticsearch.xpack.esql.datasources.DatasetConfigResolver;
 import org.elasticsearch.xpack.esql.datasources.ExternalIoExecutors;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
@@ -225,9 +224,9 @@ public class ComputeService {
     static final String LOCAL_CLUSTER = RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
 
     /**
-     * Inner load of an external data compute, keyed by project and dataset like shards are keyed
-     * by shard. Charge is a no-op until datasets have their own stats; time still reaches the query
-     * report through {@link QueryLoad.Charging}.
+     * Inner load of an external data compute (on a data node or coordinator), keyed by project
+     * and dataset like shards are keyed by shard. Charge is a no-op until datasets have their own
+     * stats; time still reaches the query report through {@link QueryLoad.Charging}.
      */
     record DatasetLoad(ProjectId projectId, Set<String> datasets) implements TaskLoadAttribution.Target {
         DatasetLoad {
@@ -254,6 +253,35 @@ public class ComputeService {
             }
         }));
         return new DatasetLoad(projectId, datasets);
+    }
+
+    /**
+     * Returns the {@link DatasetLoad} for a coordinator-only ({@code "single"}) compute when
+     * {@code coordinatorPlan} holds an external scan, or {@code null} for index-free plans and
+     * source-level stats-pushdown plans ({@link #canSkipSplitDiscovery}) where metadata answers
+     * the query without scanning splits. Per-split stats folds after split discovery still
+     * receive a {@code DatasetLoad}, as the coordinator listed and read dataset metadata.
+     */
+    static @Nullable DatasetLoad coordinatorSingleLoad(
+        ProjectId projectId,
+        PhysicalPlan coordinatorPlan,
+        @Nullable FormatReaderRegistry formatReaderRegistry
+    ) {
+        if (hasExternalSource(coordinatorPlan) == false) {
+            return null;
+        }
+        if (coordinatorPlan.anyMatch(ExternalSourceExec.class::isInstance) == false
+            && canSkipSplitDiscovery(coordinatorPlan, formatReaderRegistry)) {
+            return null;
+        }
+        return datasetLoad(projectId, coordinatorPlan);
+    }
+
+    static boolean hasExternalSource(PhysicalPlan plan) {
+        return plan.anyMatch(
+            p -> p instanceof ExternalSourceExec
+                || (p instanceof FragmentExec f && f.fragment().anyMatch(ExternalRelation.class::isInstance))
+        );
     }
 
     private static final Logger LOGGER = LogManager.getLogger(ComputeService.class);
@@ -306,7 +334,8 @@ public class ComputeService {
         Client client,
         ExternalWorkerReadiness externalWorkerReadiness,
         EscfBulkService escfBulkService,
-        SearchTransportService searchTransportService
+        SearchTransportService searchTransportService,
+        ReplicaSelectionStats replicaSelectionStats
     ) {
         this.externalWorkerReadiness = externalWorkerReadiness;
         this.escfBulkService = escfBulkService;
@@ -342,7 +371,7 @@ public class ComputeService {
             transportService,
             exchangeService,
             searchExecutor,
-            client
+            replicaSelectionStats
         );
         this.clusterComputeHandler = new ClusterComputeHandler(
             this,
@@ -455,7 +484,7 @@ public class ComputeService {
      * the budget right.
      */
     private static PlanningMemory discoveryMemory(ExternalPlanningReservation.Run run) {
-        return run == null ? PlanningMemory.NONE : run::charge;
+        return run == null ? PlanningMemory.NONE : run;
     }
 
     /**
@@ -498,12 +527,20 @@ public class ComputeService {
                     configuration.pragmas().taskConcurrency(clusterService.getSettings()),
                     minTransportVersion(),
                     false,
-                    requestPagedListing(plan, configuration.pragmas()),
+                    requestPagedListing(
+                        plan,
+                        configuration.pragmas(),
+                        clusterService.state().nodes(),
+                        clusterService.localNode(),
+                        formatReaderRegistry
+                    ),
                     ioExecutor,
                     ActionListener.wrap(result -> {
                         try {
                             recordExternalScanStats(execInfo, result);
-                            l.onResponse(coalesceSplits(result.plan(), () -> externalCoalesceFloor(configuration)));
+                            l.onResponse(
+                                coalesceSplits(stampReducingContinuations(plan, result.plan()), () -> externalCoalesceFloor(configuration))
+                            );
                         } catch (TaskCancelledException e) {
                             l.onFailure(e);
                         } catch (Exception e) {
@@ -671,20 +708,95 @@ public class ComputeService {
     }
 
     /**
-     * Whether Phase-2 should list one page and return a resume. LIMIT queries that stay on the
+     * Whether Phase-2 should list one page and return a resume. LIMIT-only queries that stay on the
      * coordinator (adaptive or {@code coordinator_only}) can page, including {@code WHERE | LIMIT}.
-     * A reducing operator ({@code STATS}, {@code SORT}/{@code TopN}, {@code LIMIT BY}) or a
-     * distributing pragma stays eager.
+     * A reducing operator ({@code STATS}, {@code SORT}/{@code TopN}, {@code LIMIT BY}) stays eager
+     * unless {@link #requestPagedListing(PhysicalPlan, QueryPragmas, DiscoveryNodes, DiscoveryNode, FormatReaderRegistry)
+     * the overload} is used with {@code external_paged_reducers} and a coordinator-only scan.
+     * A distributing pragma stays eager.
      */
     static boolean requestPagedListing(PhysicalPlan plan, QueryPragmas pragmas) {
+        return requestPagedListing(plan, pragmas, DiscoveryNodes.EMPTY_NODES, null, null);
+    }
+
+    /**
+     * Whether Phase-2 should list one page and return a resume. Pure: cluster state is passed in,
+     * not read here.
+     * <p>
+     * LIMIT-only is unchanged from {@link #requestPagedListing(PhysicalPlan, QueryPragmas)}. A reducing
+     * plan pages only when {@code external_paged_reducers} is on, the scan is guaranteed on the
+     * coordinator ({@link #pinnedToCoordinator} or eligible workers ⊆ {local}), and
+     * {@link #canSkipSplitDiscovery} is false. That skip is the source-level stats path only;
+     * {@code PushStatsToExternalSource}'s per-split fold still scans a paged plan (the
+     * {@code #169231} guard), which is slower than eager and accepted.
+     * <p>
+     * Eligible workers are the cluster-state set, joining nodes included. Using ready-only nodes
+     * would treat a joining remote as "no worker" and page a reducing scan on the coordinator
+     * instead of waiting to distribute. A paged reducing continuation cannot leave this node, so a
+     * truly single-node (or pinned) cluster still pages.
+     */
+    public static boolean requestPagedListing(
+        PhysicalPlan plan,
+        QueryPragmas pragmas,
+        DiscoveryNodes externalWorkers,
+        @Nullable DiscoveryNode localNode,
+        @Nullable FormatReaderRegistry formatReaderRegistry
+    ) {
         String value = pragmas.externalDistribution();
         if ("round_robin".equals(value) || "weighted_round_robin".equals(value)) {
             return false;
         }
         if (ExternalDistributionStrategy.hasReducingOperator(plan)) {
-            return false;
+            return pragmas.externalPagedReducers()
+                && coordinatorOnlyScan(pragmas, externalWorkers, localNode)
+                && canSkipSplitDiscovery(plan, formatReaderRegistry) == false;
         }
         return hasLimit(plan);
+    }
+
+    /**
+     * Stamps {@link ListingContinuation#reducing()} on discovered sources so the scan fragment,
+     * which has no AggregateExec, still starts low-water refill. The request pragma is not this
+     * signal: unpushed WHERE | LIMIT also pages with {@code pushedLimit == NO_LIMIT}.
+     */
+    static PhysicalPlan stampReducingContinuations(PhysicalPlan originalPlan, PhysicalPlan discovered) {
+        if (ExternalDistributionStrategy.hasReducingOperator(originalPlan) == false) {
+            return discovered;
+        }
+        return discovered.transformDown(ExternalSourceExec.class, exec -> stampReducingContinuation(true, exec));
+    }
+
+    static ExternalSourceExec stampReducingContinuation(boolean reducing, ExternalSourceExec exec) {
+        if (reducing == false) {
+            return exec;
+        }
+        ListingContinuation continuation = exec.listingContinuation();
+        if (continuation == null || continuation.reducing()) {
+            return exec;
+        }
+        return exec.withListingContinuation(continuation.withReducing(true));
+    }
+
+    /**
+     * True when every eligible external worker is the local node (or there is none), so a reducing
+     * scan cannot leave this coordinator. Pass the cluster-state nodes, not the ready subset:
+     * joining remotes still mean the scan is not guaranteed local. {@code localNode == null} is
+     * not coordinator-only unless the query pinned {@code coordinator_only}.
+     */
+    static boolean coordinatorOnlyScan(QueryPragmas pragmas, DiscoveryNodes externalWorkers, @Nullable DiscoveryNode localNode) {
+        if (pinnedToCoordinator(pragmas)) {
+            return true;
+        }
+        if (localNode == null) {
+            return false;
+        }
+        String localId = localNode.getId();
+        for (DiscoveryNode node : NodeEligibilityStrategy.EXTERNAL_WORKER_NODES.eligibleNodes(externalWorkers)) {
+            if (localId.equals(node.getId()) == false) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean hasLimit(PhysicalPlan plan) {
@@ -738,6 +850,18 @@ public class ComputeService {
         // for those relations instead of scanning the whole dataset only to have a downstream row filter drop it all.
         PhysicalPlan resolvedPlan = collected.plan();
         List<ExternalSplit> externalSplits = collected.splits();
+        String localNodeId = clusterService.localNode().getId();
+        // A continuation always stays on this node. Skip the strategy so a reducing plan cannot
+        // be marked distributed, including the 0-split page-1 case that used to collapse.
+        if (hasListingContinuation(resolvedPlan)) {
+            ExternalDistributionResult local = placeCoordinatorScan(resolvedPlan, externalSplits, localNodeId);
+            if (local.distributionPlan() != null
+                && local.distributionPlan().nodeAssignments().keySet().equals(Set.of(localNodeId)) == false) {
+                assert false : "paged listing continuation cannot be distributed";
+                return localExternalScanResult(resolvedPlan, externalSplits, localNodeId);
+            }
+            return local;
+        }
         if (externalSplits.isEmpty()) {
             return new ExternalDistributionResult(collapseExternalSourceExchanges(resolvedPlan), null, List.of());
         }
@@ -752,11 +876,6 @@ public class ComputeService {
         );
 
         ExternalDistributionPlan distributionPlan = strategy.planDistribution(context);
-        if (hasListingContinuation(resolvedPlan) && distributionPlan.distributed()) {
-            assert false : "paged listing continuation cannot be distributed";
-            return localExternalScanResult(resolvedPlan, externalSplits, clusterService.localNode().getId());
-        }
-
         if (distributionPlan.distributed()) {
             LOGGER.debug(
                 "external distribution: distributing {} splits across {} nodes",
@@ -766,14 +885,30 @@ public class ComputeService {
             return new ExternalDistributionResult(resolvedPlan, distributionPlan, List.of());
         }
 
-        return localExternalScanResult(resolvedPlan, externalSplits, clusterService.localNode().getId());
+        return localExternalScanResult(resolvedPlan, externalSplits, localNodeId);
+    }
+
+    /**
+     * Coordinator placement that still self-assigns a gather-boundary continuation when the first
+     * page planned zero splits. Without a continuation, empty splits collapse as they always have.
+     */
+    static ExternalDistributionResult placeCoordinatorScan(
+        PhysicalPlan resolvedPlan,
+        List<ExternalSplit> externalSplits,
+        String localNodeId
+    ) {
+        if (hasListingContinuation(resolvedPlan) == false && externalSplits.isEmpty()) {
+            return new ExternalDistributionResult(collapseExternalSourceExchanges(resolvedPlan), null, List.of());
+        }
+        return localExternalScanResult(resolvedPlan, externalSplits, localNodeId);
     }
 
     /**
      * Coordinator-local placement after a strategy returned {@code LOCAL}. A gather-boundary plan
-     * with more than one split is self-assigned on the coordinator so the exchange stays in place;
-     * everything else is collapsed onto local drivers. The coordinator is not added to the worker
-     * list to reach this path -- {@code LOCAL} already means "run here".
+     * with more than one split, or with a listing continuation (including 0 or 1 splits), is
+     * self-assigned on the coordinator so the exchange stays in place; everything else is collapsed
+     * onto local drivers. The coordinator is not added to the worker list to reach this path --
+     * {@code LOCAL} already means "run here".
      */
     static ExternalDistributionResult localExternalScanResult(
         PhysicalPlan resolvedPlan,
@@ -786,14 +921,80 @@ public class ComputeService {
         // Restricted to plans that actually hold an operator unsafe to replicate per driver: a collapsed scan is the cheaper
         // path (no exchange, no self transport hop), and it stays correct for everything else — notably a limit-only plan,
         // where all drivers share one Limiter. Widening this would reroute queries that were never broken.
-        if (externalSplits.size() > 1
-            && ExternalDistributionStrategy.needsGatherBoundary(resolvedPlan)
-            && hasCollapsibleExternalExchange(resolvedPlan)) {
+        // A listing continuation always self-assigns when a gather is required, including 0 or 1 splits:
+        // collapsing would drop the exchange and emit one partial row per driver as later pages arrive.
+        boolean selfAssign = ExternalDistributionStrategy.needsGatherBoundary(resolvedPlan)
+            && hasCollapsibleExternalExchange(resolvedPlan)
+            && (hasListingContinuation(resolvedPlan) || externalSplits.size() > 1);
+        if (selfAssign) {
             ExternalDistributionPlan localNodePlan = new ExternalDistributionPlan(Map.of(localNodeId, externalSplits), true);
             return new ExternalDistributionResult(resolvedPlan, localNodePlan, List.of());
         }
 
         return new ExternalDistributionResult(collapseExternalSourceExchanges(resolvedPlan), null, externalSplits);
+    }
+
+    /**
+     * Whether this data-node request is an external scan, including a 0-split first page that still
+     * holds a listing continuation or the serialized {@code pagedListing} flag. Empty shards plus
+     * empty splits without either is not external and follows the indexed path. The flag is what
+     * routes a serialized hop into {@code handleExternalSourceRequest} so
+     * {@link #requirePagedListingHasContinuation} can fail closed instead of answering page 1 only.
+     */
+    static boolean isExternalSourceCompute(List<ExternalSplit> splits, PhysicalPlan plan) {
+        return splits.isEmpty() == false || hasPagedListing(plan);
+    }
+
+    /**
+     * True when any relation or exec on {@code plan} still holds a paged-listing resume, or the
+     * serialized {@code pagedListing} flag that survives a hop which dropped the resume object.
+     */
+    static boolean hasPagedListing(PhysicalPlan plan) {
+        boolean[] found = { false };
+        plan.forEachDown(ExternalSourceExec.class, exec -> {
+            if (exec.pagedListing() || exec.listingContinuation() != null) {
+                found[0] = true;
+            }
+        });
+        if (found[0]) {
+            return true;
+        }
+        plan.forEachDown(FragmentExec.class, fragment -> {
+            fragment.fragment().forEachDown(ExternalRelation.class, relation -> {
+                if (relation.pagedListing() || relation.listingContinuation() != null) {
+                    found[0] = true;
+                }
+            });
+        });
+        return found[0];
+    }
+
+    /**
+     * Fail closed when paging was requested and the continuation is gone. A serialized hop drops
+     * the coordinator-only continuation but keeps {@code pagedListing}; scanning that plan would
+     * return page 1 only. {@code sendLocalRequest} passes the same object, so the live hop still
+     * has the continuation; this is the backstop if transport starts copying the request. No
+     * session registry.
+     */
+    static void requirePagedListingHasContinuation(PhysicalPlan plan) {
+        if (hasPagedListing(plan) && hasListingContinuation(plan) == false) {
+            throw new IllegalStateException(
+                "paged listing flag is set but the continuation is missing; refusing to run a page-1-only scan"
+            );
+        }
+    }
+
+    /**
+     * Fail closed when the incoming plan asked for paging and local planning dropped the
+     * continuation. Covers a live hop whose continuation {@code localPlan} stripped, and a
+     * serialized hop whose incoming plan already has only the flag.
+     */
+    static void requireListingContinuationAfterLocalPlan(PhysicalPlan incoming, PhysicalPlan planned) {
+        if (hasPagedListing(incoming) && hasListingContinuation(planned) == false) {
+            throw new IllegalStateException(
+                "paged listing continuation was dropped during local planning; refusing to run a page-1-only scan"
+            );
+        }
     }
 
     static boolean hasNonEmptyExternalSplits(ExternalDistributionResult result) {
@@ -879,7 +1080,14 @@ public class ComputeService {
             isCancelled,
             run,
             configuration.pragmas().taskConcurrency(clusterService.getSettings()),
-            requestPagedListing(plan, configuration.pragmas()),
+            requestPagedListing(
+                plan,
+                configuration.pragmas(),
+                clusterService.state().nodes(),
+                clusterService.localNode(),
+                formatReaderRegistry
+            ),
+            ExternalDistributionStrategy.hasReducingOperator(plan),
             ActionListener.wrap(rewritten -> {
                 if (keepListingOrder(rewritten) == false && SplitCoalescer.shouldCoalesce(splits.size())) {
                     List<ExternalSplit> coalesced = SplitCoalescer.coalesce(splits, externalCoalesceFloor(configuration));
@@ -1090,6 +1298,7 @@ public class ComputeService {
         ExternalPlanningReservation.Run run,
         int taskConcurrency,
         boolean pagedListing,
+        boolean reducingScan,
         ActionListener<PhysicalPlan> listener
     ) {
         if (operatorFactoryRegistry == null) {
@@ -1123,6 +1332,7 @@ public class ComputeService {
             run,
             taskConcurrency,
             pagedListing,
+            reducingScan,
             ioExecutor,
             ActionListener.wrap(ignored -> listener.onResponse(rewriteSettledFragments(plan, settled)), listener::onFailure)
         );
@@ -1139,6 +1349,7 @@ public class ComputeService {
         ExternalPlanningReservation.Run run,
         int taskConcurrency,
         boolean pagedListing,
+        boolean reducingScan,
         Executor ioExecutor,
         ActionListener<Void> listener
     ) {
@@ -1170,6 +1381,7 @@ public class ComputeService {
                 ActionListener.wrap(result -> {
                     try {
                         if (result.plan() instanceof ExternalSourceExec withSplits) {
+                            withSplits = stampReducingContinuation(reducingScan, withSplits);
                             splits.addAll(withSplits.splits());
                             settled.computeIfAbsent(work.fragment(), k -> new ArrayList<>())
                                 .add(settledListing(work.guarded().relation(), withSplits));
@@ -1190,6 +1402,7 @@ public class ComputeService {
                         run,
                         taskConcurrency,
                         pagedListing,
+                        reducingScan,
                         ioExecutor,
                         listener
                     );
@@ -1511,7 +1724,13 @@ public class ComputeService {
             final UnaryOperator<DiscoveryNodes> ready = externalWorkerReadiness::readyNodes;
             if (collected.splits().isEmpty()
                 || pinnedToCoordinator(configuration.pragmas())
-                || requestPagedListing(collected.plan(), configuration.pragmas())
+                || requestPagedListing(
+                    collected.plan(),
+                    configuration.pragmas(),
+                    clusterService.state().nodes(),
+                    clusterService.localNode(),
+                    formatReaderRegistry
+                )
                 || hasListingContinuation(collected.plan())
                 || allExternalWorkersJoining(clusterService.state().nodes(), ready) == false) {
                 runAfterDiscovery.accept(0L);
@@ -1681,6 +1900,7 @@ public class ComputeService {
                 listener.onFailure(new IllegalStateException(error));
                 return;
             }
+            DatasetLoad singleLoad = coordinatorSingleLoad(projectResolver.getProjectId(), coordinatorPlan, formatReaderRegistry);
             var computeContext = new ComputeContext(
                 newChildSession(sessionId),
                 queryId(rootTask),
@@ -1694,7 +1914,7 @@ public class ComputeService {
                 exchangeSinkSupplier,
                 false,
                 null,
-                null,
+                singleLoad,
                 FetchOperatorProvider.UNSUPPORTED,
                 execInfo,
                 new QueryLoad()
@@ -2292,10 +2512,7 @@ public class ComputeService {
             singleValueQueryWarnings
         );
         // the time its sources do not attribute to a shard goes to the shards of the compute, or to its load
-        boolean hasExternalSource = plan.anyMatch(
-            p -> p instanceof ExternalSourceExec
-                || (p instanceof FragmentExec f && f.fragment().anyMatch(ExternalRelation.class::isInstance))
-        );
+        boolean readsExternal = hasExternalSource(plan);
         TaskLoadAttribution.Target computeLoad = context.description().equals(DATA_DESCRIPTION)
             ? shardsLoad(shardContexts)
             : context.load();
@@ -2303,14 +2520,16 @@ public class ComputeService {
             // empty-shard DATA is the external path, which supplies a no-shard target
             computeLoad = context.load();
             // Stats pushdown can replace ExternalSourceExec with LocalSourceExec, so do not key
-            // this on plan shape. The external handler is the only caller that passes DatasetLoad.
+            // this on plan shape. Both the external data-node handler (for DATA) and
+            // coordinator-local external scans (for "single") pass DatasetLoad.
             assert computeLoad instanceof DatasetLoad : "empty-shard DATA compute without a dataset load";
         }
         assert context.description().equals(REDUCE_DESCRIPTION) == false || computeLoad != null : "node reduce without a load target";
         QueryLoad queryLoad = context.queryLoad();
         // the tasks of the compute outside its drivers, which report what they charged through the query's load
         TaskLoadAttribution.Target outsideDrivers = computeLoad == null ? null : queryLoad.charging(computeLoad);
-        // a compute that charges no load, such as on the coordinator, takes none of the query's waiting either
+        // a compute that charges no load, such as the coordinator's final or index-free compute,
+        // takes none of the query's waiting either
         QueryLoad waitingLoad = computeLoad == null ? null : queryLoad;
         Executor parallelWorkers = searchService.queryScheduler().executor(context.queryId(), computeExecutor, List.of(), waitingLoad);
         // the compute allocates through the query's breaker until it completes
@@ -2326,11 +2545,7 @@ public class ComputeService {
             // EqlSearchAction and INTO's bulk writes. They run as children of the compute task, so cancelling the ES|QL
             // query cancels the delegated EQL search instead of orphaning it (and hanging the driver that waits on it).
             var taskClient = new ParentTaskAssigningClient(client, task.taskInfo(transportService.getLocalNode().getId(), false).taskId());
-            // One snapshot of the project for the dataset rebind below and for the planner. The external request handler
-            // rebinds under its own snapshot before calling here; the planner does not consult datasets, so the two
-            // snapshots cannot disagree on anything that is read.
             ProjectMetadata projectMetadata = projectResolver.getProjectMetadata(clusterService.state());
-            DatasetConfigResolver datasetConfigResolver = DatasetConfigResolver.forProduction(projectMetadata);
             // DF producer/I/O reach QueryLoad only through this target; passing raw computeLoad
             // would charge the shard/no-shard inner target and omit the time from the query report.
             var externalCompute = new LocalExecutionPlanner.ExternalComputeContext(context.queryId(), outsideDrivers, outsideDrivers);
@@ -2353,7 +2568,6 @@ public class ComputeService {
                 projectMetadata,
                 physicalOperationProviders,
                 operatorFactoryRegistry,
-                datasetConfigResolver.snapshotBuild(),
                 context.fetchOperators(),
                 // the workers of parallel operators are tasks of the query, with no shard of their own
                 outsideDrivers == null ? parallelWorkers : TaskLoadAttribution.charging(parallelWorkers, outsideDrivers),
@@ -2375,7 +2589,7 @@ public class ComputeService {
             if (localPhysicalOptimization == LocalPhysicalOptimization.ENABLED) {
                 // Planning sees the fields the plan reads as each shard resolves them
                 SearchStats localStats = SearchContextStats.fromShards(shardContexts.iterable());
-                if (hasExternalSource) {
+                if (readsExternal) {
                     localPlan = PlannerUtils.localPlan(
                         plannerSettings,
                         context.flags(),
@@ -2385,8 +2599,7 @@ public class ComputeService {
                         localStats,
                         formatReaderRegistry,
                         coordinatorExternalSplits,
-                        planTimeProfile,
-                        datasetConfigResolver
+                        planTimeProfile
                     );
                     logicalPlanString = null;
                     logicalPlanJson = null;
@@ -2407,10 +2620,7 @@ public class ComputeService {
                     approximationApplied = localPlanResult.approximationApplied();
                 }
             } else {
-                // No reduce plan carries an external source today (reductionPlan replaces the breaker's children with
-                // an exchange source), and the external request handler rebinds before it gets here; the rebind is
-                // idempotent and free on a plan without external sources, so apply it rather than rely on that.
-                localPlan = plan.transformUp(ExternalSourceExec.class, datasetConfigResolver::rebind);
+                localPlan = plan;
                 logicalPlanString = null;
                 logicalPlanJson = null;
                 approximationApplied = false;

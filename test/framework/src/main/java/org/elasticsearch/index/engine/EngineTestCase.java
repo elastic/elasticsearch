@@ -24,12 +24,14 @@ import org.apache.lucene.index.FilterCodecReader;
 import org.apache.lucene.index.FilterDirectoryReader;
 import org.apache.lucene.index.FilterLeafReader;
 import org.apache.lucene.index.IndexCommit;
+import org.apache.lucene.index.IndexFileNames;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.LiveIndexWriterConfig;
 import org.apache.lucene.index.MergePolicy;
+import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.index.SegmentReader;
 import org.apache.lucene.index.Term;
@@ -45,6 +47,10 @@ import org.apache.lucene.search.TotalHitCountCollectorManager;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.store.FilterDirectory;
+import org.apache.lucene.store.FilterIndexInput;
+import org.apache.lucene.store.IOContext;
+import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
@@ -107,6 +113,7 @@ import org.elasticsearch.index.seqno.SequenceNumbers;
 import org.elasticsearch.index.shard.EngineResetLock;
 import org.elasticsearch.index.shard.SearcherHelper;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.index.store.LuceneFilesExtensions;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.translog.Translog;
 import org.elasticsearch.index.translog.TranslogConfig;
@@ -143,6 +150,7 @@ import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiFunction;
@@ -155,6 +163,7 @@ import java.util.stream.Collectors;
 import static org.elasticsearch.index.engine.Engine.Operation.Origin.PEER_RECOVERY;
 import static org.elasticsearch.index.engine.Engine.Operation.Origin.PRIMARY;
 import static org.elasticsearch.index.engine.Engine.Operation.Origin.REPLICA;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
@@ -1806,5 +1815,73 @@ public abstract class EngineTestCase extends ESTestCase {
             new BytesRef(new byte[docCount * 8]),
             new BytesRef(new byte[docCount * 8])
         );
+    }
+
+    /**
+     * Checks that a {@link ReadOnlyEngine} that reads the segments in its constructor, after the {@link ReadOnlyEngine} constructor
+     * acquired a store reference, the index writer lock and a reader manager, releases these resources if reading the segments fails,
+     * either when opening the segment files or when closing the reader over them. Otherwise the store (and with it the shard lock) is
+     * never closed, since the caller never gets hold of the engine to close it. Uses its own store, so callers may close the default
+     * {@link #engine} and {@link #store} first.
+     */
+    protected void assertReleasesResourcesWhenFailingToReadSegments(Function<EngineConfig, Engine> engineFactory) throws IOException {
+        final AtomicBoolean failSegmentReads = new AtomicBoolean(false);
+        final boolean failOnClose = randomBoolean();
+        final Directory directory = new FilterDirectory(newDirectory()) {
+            @Override
+            public IndexInput openInput(String name, IOContext context) throws IOException {
+                // Only fail the files that are read after the ReadOnlyEngine constructor completed, which itself reads only the
+                // segments_N file and the segment infos
+                if (failSegmentReads.get() == false
+                    || name.startsWith(IndexFileNames.SEGMENTS)
+                    || name.endsWith("." + LuceneFilesExtensions.SI.getExtension())) {
+                    return super.openInput(name, context);
+                }
+                if (failOnClose == false) {
+                    throw new IOException("simulated failure to read [" + name + "]");
+                }
+                final IndexInput input = super.openInput(name, context);
+                // Fail closing the compound file or the stored fields data (whichever the segment uses), which the segment reader keeps
+                // open until it is closed itself, so that reading the segments succeeds and only closing the reader fails.
+                if (name.endsWith("." + LuceneFilesExtensions.CFS.getExtension())
+                    || name.endsWith("." + LuceneFilesExtensions.FDT.getExtension())) {
+                    return new FilterIndexInput("failing on close", input) {
+                        @Override
+                        public void close() throws IOException {
+                            super.close();
+                            throw new IOException("simulated failure to close [" + name + "]");
+                        }
+                    };
+                }
+                return input;
+            }
+        };
+
+        final AtomicLong globalCheckpoint = new AtomicLong(SequenceNumbers.NO_OPS_PERFORMED);
+        try (Store store = createStore(directory)) {
+            final EngineConfig config = config(defaultSettings, store, createTempDir(), NoMergePolicy.INSTANCE, globalCheckpoint::get);
+            try (InternalEngine internalEngine = createEngine(config)) {
+                final int numDocs = randomIntBetween(1, 10);
+                for (int i = 0; i < numDocs; i++) {
+                    internalEngine.index(indexForDoc(createParsedDoc(Integer.toString(i), null)));
+                }
+                internalEngine.syncTranslog(); // advance persisted local checkpoint
+                globalCheckpoint.set(internalEngine.getPersistedLocalCheckpoint());
+                internalEngine.flush(true, true);
+            }
+            assertThat(store.refCount(), equalTo(1));
+
+            failSegmentReads.set(true);
+            final UncheckedIOException e = expectThrows(UncheckedIOException.class, () -> engineFactory.apply(config));
+            assertThat(e.getCause().getMessage(), containsString(failOnClose ? "simulated failure to close" : "simulated failure to read"));
+            assertThat("store reference leaked by the failed engine", store.refCount(), equalTo(1));
+
+            // the index writer lock must have been released as well
+            failSegmentReads.set(false);
+            try (Engine readOnlyEngine = engineFactory.apply(config)) {
+                assertThat(readOnlyEngine.docStats().getCount(), greaterThanOrEqualTo(1L));
+            }
+            assertThat(store.refCount(), equalTo(1));
+        }
     }
 }

@@ -7,11 +7,14 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
+import com.netflix.gradle.plugins.deb.Deb
 import org.elasticsearch.gradle.internal.conventions.filters.ReplaceTokens
 import org.elasticsearch.gradle.OS
 import org.elasticsearch.gradle.internal.distribution.CreateEmptyDirectories
 import org.elasticsearch.gradle.internal.distribution.PackageMetadata
 import org.elasticsearch.gradle.internal.distribution.TokenExpansions
+import org.gradle.api.services.BuildService
+import org.gradle.api.services.BuildServiceParameters
 import org.redline_rpm.header.Flags
 import org.redline_rpm.payload.Directive
 
@@ -49,6 +52,24 @@ buildscript {
 }
 plugins {
   alias(buildLibs.plugins.ospackage)
+}
+
+/**
+ * Every ospackage Deb task stages its control files in the same fixed directory, {@code build/debian} of this project.
+ * With the configuration cache and parallel execution enabled, Gradle runs tasks of one project concurrently, so
+ * buildDeb and buildAarch64Deb overwrite each other's control file and one package ends up with the wrong
+ * Architecture. Limiting the service to one concurrent user serializes the Deb tasks.
+ *
+ * TEMPORARY WORKAROUND: remove once the ospackage plugin stages Deb control files in a per-task directory and we
+ * have upgraded to a release containing that fix, see https://github.com/nebula-plugins/gradle-ospackage-plugin/pull/510
+ */
+abstract class DebStagingDirLock implements BuildService<BuildServiceParameters.None> {}
+
+def debStagingDirLock = gradle.sharedServices.registerIfAbsent('debStagingDirLock', DebStagingDirLock) {
+  maxParallelUsages = 1
+}
+tasks.withType(Deb).configureEach {
+  usesService(debStagingDirLock)
 }
 
 ['deb', 'rpm'].each { type ->

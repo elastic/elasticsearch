@@ -15,6 +15,7 @@ import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
@@ -611,9 +612,11 @@ final class FileSourceFactory implements ExternalSourceFactory {
             StoragePath path = context.path();
             Map<String, Object> config = context.config();
 
-            // Enforce the file:// allowlist confinement at execution time on the data node, before either branch.
-            // The bare-read branch (provider(path)) checks this internally, but the config-bearing branch goes through
-            // createProvider, which only enforces the scheme-level on/off gate; checking here keeps both paths uniform.
+            // Check the source path against the file:// allowlist before either branch. The bare-read branch (provider(path))
+            // checks it internally, but the config-bearing branch goes through createProvider, which only enforces the
+            // scheme-level on/off gate; checking here keeps both paths uniform. The splits' own paths are not checked: this
+            // node runs the read as the coordinator planned it, after the coordinator checked this same source path, and only
+            // a sender holding this cluster's transport certificate can send other splits (see ReceivedExternalPlans).
             localFileAccess.check(path);
 
             StorageProvider storage;
@@ -791,22 +794,42 @@ final class FileSourceFactory implements ExternalSourceFactory {
         final Executor io = fileIo != null ? fileIo : Runnable::run;
         ThreadContext threadContext = storageRegistry.threadContext();
         Supplier<ThreadContext.StoredContext> restorable = threadContext == null ? null : threadContext.newRestorableContext(true);
-        queue.setRefill((cont, cancelled, listener) -> {
-            Executor restoring = ExternalIoExecutors.restoring(io, restorable, cancelled);
-            restoring.execute(new AbstractRunnable() {
-                @Override
-                protected void doRun() {
-                    try (Releasable ignored = ExternalPlanningIo.activate(cont.planningIo())) {
-                        SplitDiscoveryResult result = provider.discoverSplits(cont.refillContext(cancelled, cont.seed().listingMemory()));
-                        listener.onResponse(result);
-                    }
-                }
+        queue.setRefill((cont, cancelled, listener) -> runPagedIo(io, restorable, cancelled, cont, listener, () -> {
+            SplitDiscoveryResult result = provider.discoverSplits(cont.refillContext(cancelled, cont.seed().listingMemory()));
+            listener.onResponse(result);
+        }));
+        if (provider instanceof FileSplitProvider files) {
+            queue.setPrefetch((cont, cancelled, listener) -> runPagedIo(io, restorable, cancelled, cont, listener, () -> {
+                FileSplitProvider.ListedPage listed = files.listListingPage(cont.refillContext(cancelled, cont.seed().listingMemory()));
+                listener.onResponse(listed.toPrefetch(cont.resume()));
+            }));
+            queue.setPlanPage((page, cont, cancelled, listener) -> runPagedIo(io, restorable, cancelled, cont, listener, () -> {
+                listener.onResponse(files.planListedPage(cont.refillContext(cancelled, cont.seed().listingMemory()), page));
+            }));
+        }
+    }
 
-                @Override
-                public void onFailure(Exception e) {
-                    listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e));
+    private static void runPagedIo(
+        Executor io,
+        Supplier<ThreadContext.StoredContext> restorable,
+        BooleanSupplier cancelled,
+        ListingContinuation cont,
+        ActionListener<?> listener,
+        CheckedRunnable<Exception> body
+    ) {
+        Executor restoring = ExternalIoExecutors.restoring(io, restorable, cancelled);
+        restoring.execute(new AbstractRunnable() {
+            @Override
+            protected void doRun() throws Exception {
+                try (Releasable ignored = ExternalPlanningIo.activate(cont.planningIo())) {
+                    body.run();
                 }
-            });
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e));
+            }
         });
     }
 

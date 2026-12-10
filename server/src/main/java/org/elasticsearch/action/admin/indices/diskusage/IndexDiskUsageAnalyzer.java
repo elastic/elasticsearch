@@ -268,8 +268,11 @@ final class IndexDiskUsageAnalyzer {
             if (reader.getDocValuesReader() instanceof DocValuesDiskUsage diskUsage) {
                 final DocValuesSizes sizes = new DocValuesSizes();
                 if (diskUsage.visitDiskUsage(field, sizes)) {
-                    stats.addDocValues(field.name, sizes.dataAndMetadataBytes);
-                    if (field.docValuesSkipIndexType() != DocValuesSkipIndexType.NONE) {
+                    if (field.docValuesSkipIndexType() == DocValuesSkipIndexType.NONE) {
+                        // A skip index that Lucene does not know of is still doc values data of the field.
+                        stats.addDocValues(field.name, sizes.dataAndMetadataBytes + sizes.skipperBytes);
+                    } else {
+                        stats.addDocValues(field.name, sizes.dataAndMetadataBytes);
                         stats.addDocValuesSkipper(field.name, sizes.skipperBytes);
                     }
                     continue;

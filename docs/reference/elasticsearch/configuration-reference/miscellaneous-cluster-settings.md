@@ -168,6 +168,16 @@ This setting does not affect the persistent tasks that are already being execute
 
 ### Time series data stream settings [time-series-data-stream]
 
+$$$time-series-poll-interval$$$
+
+`time_series.poll_interval`
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting), [time unit value](/reference/elasticsearch/rest-apis/api-conventions.md#time-units)) How often {{es}} advances the [`index.time_series.end_time`](/reference/elasticsearch/index-settings/time-series.md#index-time-series-end-time) of the write index of each time series data stream (TSDS). Accepts values from `1m` (one minute) to `10m` (ten minutes).
+
+    Default value:
+    * {applies_to}`stack: ga 9.7+` 1 minute
+    * {applies_to}`stack: ga =9.6` 3 minutes
+    * {applies_to}`stack: ga 9.0-9.5` 5 minutes
+
 `data_streams.past_tsdb_index_interval` {applies_to}`serverless: ga` {applies_to}`stack: ga 9.5`
 :   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Controls the covered interval of each past TSDB backing index created when back-filling past timestamps into a time series data stream. Defaults to `1d`. The minimum value is `1h` and the maximum value is `7d`.
 

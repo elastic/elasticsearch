@@ -993,6 +993,7 @@ public final class ListingWalkHarness implements StorageProvider {
         }
     }
 
+    /** Prefix listing is always recursive, like S3; {@code recursive} is ignored. */
     @Override
     public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, @Nullable String token) throws IOException {
         String p = withTrailingSlash(dir.toString());

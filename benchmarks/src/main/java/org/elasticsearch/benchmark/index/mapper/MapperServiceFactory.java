@@ -12,6 +12,7 @@ package org.elasticsearch.benchmark.index.mapper;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
 import org.apache.lucene.search.IndexSearcher;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.benchmark.internal.BenchmarkLogging;
 import org.elasticsearch.cluster.ClusterModule;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.compress.CompressedXContent;
@@ -65,6 +66,8 @@ public class MapperServiceFactory {
      * (e.g. {@code index.mode}, {@code index.mapping.source.mode}).
      */
     public static MapperService create(String mappings, List<MapperPlugin> mapperPlugins, Settings extraSettings) {
+        // Building the mapper service reaches code that needs a logger factory, and a benchmark does not install one on its own.
+        BenchmarkLogging.configure();
         Settings settings = Settings.builder()
             .put("index.number_of_replicas", 0)
             .put("index.number_of_shards", 1)

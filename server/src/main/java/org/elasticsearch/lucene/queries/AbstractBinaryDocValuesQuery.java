@@ -26,11 +26,11 @@ import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.TwoPhaseIterator;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.BytesRef;
-import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 import org.elasticsearch.index.mapper.blockloader.docvalues.MultiValueArrayOrderInlineNullBinaryDocValuesReader;
 import org.elasticsearch.index.mapper.blockloader.docvalues.MultiValueSeparateCountBinaryDocValuesReader;
 import org.elasticsearch.search.internal.ContextIndexSearcher;
+import org.elasticsearch.search.internal.ContextIndexSearcher.LeafCharger;
 
 import java.io.IOException;
 import java.util.Objects;
@@ -38,7 +38,7 @@ import java.util.function.Predicate;
 
 import static org.elasticsearch.index.mapper.MultiValuedBinaryDocValuesField.SeparateCount.COUNT_FIELD_SUFFIX;
 
-abstract class AbstractBinaryDocValuesQuery extends Query implements BinaryDocValuesScanCost {
+abstract class AbstractBinaryDocValuesQuery extends Query {
 
     protected final String fieldName;
     protected final Predicate<BytesRef> matcher;
@@ -48,11 +48,6 @@ abstract class AbstractBinaryDocValuesQuery extends Query implements BinaryDocVa
         this.fieldName = Objects.requireNonNull(fieldName);
         this.matcher = Objects.requireNonNull(matcher);
         this.binaryFormat = rejectColumnar(binaryFormat, fieldName);
-    }
-
-    @Override
-    public String field() {
-        return fieldName;
     }
 
     /**
@@ -73,9 +68,7 @@ abstract class AbstractBinaryDocValuesQuery extends Query implements BinaryDocVa
     @Override
     public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) throws IOException {
         float matchCost = matchCost();
-        // Captured for the binary doc values decode checkpoint below. These are full-column scans, so every surviving decoder actually
-        // decodes and allocates its buffer - the circuit breaker is the primary guard here.
-        final CircuitBreaker breaker = ContextIndexSearcher.circuitBreakerOrNull(searcher);
+        final LeafCharger charger = ContextIndexSearcher.getLeafCharger(searcher);
         return new ConstantScoreWeight(this, boost) {
 
             @Override
@@ -92,10 +85,7 @@ abstract class AbstractBinaryDocValuesQuery extends Query implements BinaryDocVa
 
                     @Override
                     public DocIdSetIterator iterator(long leadCost) throws IOException {
-                        // Checkpoint before opening: the probe is 0-byte heap sampling, so
-                        // checking before the allocation skips it entirely when under pressure.
-                        ContextIndexSearcher.checkBinaryDvDecodeBreaker(breaker);
-                        final DocIdSetIterator disi = getDocIdSetIterator(context, matchCost);
+                        final DocIdSetIterator disi = getDocIdSetIterator(context, matchCost, charger);
                         if (disi == null) {
                             return DocIdSetIterator.empty();
                         }
@@ -111,11 +101,23 @@ abstract class AbstractBinaryDocValuesQuery extends Query implements BinaryDocVa
         };
     }
 
-    protected DocIdSetIterator getDocIdSetIterator(LeafReaderContext context, float matchCost) throws IOException {
+    /**
+     * Opens the field's doc values and reserves their decode buffer with {@code charger} before
+     * anything is decoded. Returns {@code null} if the segment has no values for the field.
+     */
+    protected DocIdSetIterator getDocIdSetIterator(LeafReaderContext context, float matchCost, LeafCharger charger) throws IOException {
         final BinaryDocValues values = context.reader().getBinaryDocValues(fieldName);
         if (values == null) {
             return null;
         }
+        BinaryDocValuesDecodeCharge.charge(charger, context, values);
+        return scanIterator(context, values, matchCost);
+    }
+
+    /**
+     * Scans {@code values}, a reader opened and already charged by {@link #getDocIdSetIterator}.
+     */
+    protected final DocIdSetIterator scanIterator(LeafReaderContext context, BinaryDocValues values, float matchCost) throws IOException {
         return switch (binaryFormat) {
             // Refused by the constructor, so a query holding this format does not exist.
             case COLUMNAR_PAYLOAD, PLAIN -> throw new AssertionError("columnar field [" + fieldName + "]");

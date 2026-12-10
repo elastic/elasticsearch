@@ -278,8 +278,8 @@ public class FileSourceFactoryTests extends ESTestCase {
     /**
      * A refill {@link SplitDiscoveryResult#warnings()} must land in {@link DriverContext} after operator
      * close. Exclusion notices do not: a listing that still has files logs them and does not carry them.
-     * After the hive gate, {@code FileSplitProvider} emits no listing warnings on pages; this stub is
-     * the listing-warning source the emit path still has to carry.
+     * This stub is the listing-warning source the emit path still has to carry, including
+     * partition-fit warnings a hive page can now produce.
      */
     public void testPagedRefillWarningsReachTheDriverSink() {
         String warning = "paged listing warning from page 2";

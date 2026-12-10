@@ -142,10 +142,27 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
     );
 
     /// Enable / disable local retry functionality on recovery failure. When `false`, [FailureStrategy#RETRY]
-    /// will be treated as [FailureStrategy#FAIL_SEND] by [ShardRecoveryListener].
-    public static final Setting<Boolean> INDICES_RECOVERY_LOCAL_RETRY_SETTING = Setting.boolSetting(
-        "indices.recovery.local_retry",
+    /// will be treated as [FailureStrategy#FAIL_SEND] by [ShardRecoveryListener]. When `true`, the number of local retries will be limited
+    /// by [#INDICES_RECOVERY_LOCAL_RETRY_MAX_ATTEMPTS_SETTING].
+    public static final Setting<Boolean> INDICES_RECOVERY_LOCAL_RETRY_ENABLED_SETTING = Setting.boolSetting(
+        "indices.recovery.local_retry.enabled",
         false,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /// The maximum number of times recovery of a single shard allocation will be attempted locally, after which a [FailureStrategy#RETRY]
+    /// is treated as a [FailureStrategy#FAIL_SEND] and the failure is reported to the master. This count includes the original attempt, so
+    /// a value of 1 means no local retries at all.
+    ///
+    /// This only takes effect if [#INDICES_RECOVERY_LOCAL_RETRY_ENABLED_SETTING] is enabled.
+    ///
+    /// If this setting is adjusted dynamically, it only applies to future retries. Lowering it does not cause in-flight retries that are
+    /// now over the limit to be cancelled.
+    public static final Setting<Integer> INDICES_RECOVERY_LOCAL_RETRY_MAX_ATTEMPTS_SETTING = Setting.intSetting(
+        "indices.recovery.local_retry.max_attempts",
+        Integer.MAX_VALUE,
+        1,
         Setting.Property.NodeScope,
         Setting.Property.Dynamic
     );
@@ -287,6 +304,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
     private final TimeValue shardLockRetryInterval;
     private final TimeValue shardLockRetryTimeout;
     private volatile boolean localRecoveryRetryEnabled;
+    private volatile int localRecoveryMaxAttempts;
 
     private final Executor shardCloseExecutor;
 
@@ -362,9 +380,11 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         this.shardLockRetryInterval = SHARD_LOCK_RETRY_INTERVAL_SETTING.get(settings);
         this.shardLockRetryTimeout = SHARD_LOCK_RETRY_TIMEOUT_SETTING.get(settings);
         this.shardCloseExecutor = new ShardCloseExecutor(settings, threadPool.generic());
-        // setting only registered in tests today
+        // settings only registered in serverless and in tests today:
         clusterService.getClusterSettings()
-            .initializeAndWatchIfRegistered(INDICES_RECOVERY_LOCAL_RETRY_SETTING, b -> localRecoveryRetryEnabled = b);
+            .initializeAndWatchIfRegistered(INDICES_RECOVERY_LOCAL_RETRY_ENABLED_SETTING, b -> localRecoveryRetryEnabled = b);
+        clusterService.getClusterSettings()
+            .initializeAndWatchIfRegistered(INDICES_RECOVERY_LOCAL_RETRY_MAX_ATTEMPTS_SETTING, n -> localRecoveryMaxAttempts = n);
     }
 
     @Override
@@ -1773,7 +1793,9 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
 
         final FailureStrategy finalStrategy;
         if (failureStrategy == FailureStrategy.RETRY) {
-            finalStrategy = canRetryRecovery(shardRouting) ? FailureStrategy.RETRY : FailureStrategy.FAIL_SEND;
+            finalStrategy = canRetryRecovery(shardRouting, inFlightTicket.localRecoveryRetries() + 1)
+                ? FailureStrategy.RETRY
+                : FailureStrategy.FAIL_SEND;
         } else {
             finalStrategy = failureStrategy;
         }
@@ -1903,16 +1925,27 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         }
     }
 
-    private boolean canRetryRecovery(ShardRouting shardRouting) {
+    private boolean canRetryRecovery(ShardRouting shardRouting, int attemptsSoFar) {
+        final int maxAttempts = localRecoveryMaxAttempts;
         if (localRecoveryRetryEnabled == false) {
-            // local recovery retry is disabled
+            logger.debug("Not retrying recovery locally: local recovery retry is disabled {}", shardRouting);
+            return false;
+        } else if (attemptsSoFar >= maxAttempts) {
+            logger.debug(
+                "Not retrying recovery locally: already made [{}] attempts, limit is [{}] {}",
+                attemptsSoFar,
+                maxAttempts,
+                shardRouting
+            );
             return false;
         } else if (shardRouting.recoverySource().getType().equals(Type.RESHARD_SPLIT)) {
             // TODO: Remove RESHARD_SPLIT exclusion once local retries support it (elasticsearch-team/#5759)
+            logger.debug("Not retrying recovery locally: local retry not supported for {} recovery {}", Type.RESHARD_SPLIT, shardRouting);
             return false;
         } else if (shardRouting.recoverySource().getType().equals(Type.PEER)) {
             // TODO: Remove PEER exclusion once local retries support it
             // (elasticsearch-team/#4347, elasticsearch-team/#4348, elasticsearch-team/#4334)
+            logger.debug("Not retrying recovery locally: local retry not supported for {} recovery {}", Type.PEER, shardRouting);
             return false;
         }
         return true;

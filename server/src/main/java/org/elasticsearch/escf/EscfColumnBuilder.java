@@ -1548,11 +1548,28 @@ public final class EscfColumnBuilder implements Releasable {
             return (values == null ? 0 : values.ramBytesUsed()) + validityBytes();
         }
 
+        /**
+         * Value bitset (bit set = {@code true}), or {@code null} while every value so far is {@code false}.
+         * <p>
+         * It is grown only far enough to hold its last {@code true} (and never below 64 bits), so unlike the
+         * validity bitset it does <b>not</b> cover {@code [0, count)}: a column whose trues all fall early is
+         * routinely longer than its own bitset. That keeps an all-false column free, at the cost of making
+         * every read of this field bounds-sensitive. Read it through {@link #valueAt} rather than directly;
+         * {@code values.get(row)} throws once {@code row} passes the end. Readers downstream of
+         * {@link #finish} have the same obligation &mdash; see {@link EscfColumn#windowBitSet} and
+         * {@link EscfBatchCodec#bitsetToRef}, which both pad the tail with zeroes.
+         */
         private FixedBitSet values;
 
         @Override
         public byte kind() {
             return EscfColumnKind.BOOL;
+        }
+
+        /** The value at {@code row}, reading the tail past the end of the bitset as {@code false}. */
+        private boolean valueAt(int row) {
+            assert row >= 0 && row < count : "row " + row + " out of bounds for " + count + " rows";
+            return values != null && row < values.length() && values.get(row);
         }
 
         @Override
@@ -1576,9 +1593,8 @@ public final class EscfColumnBuilder implements Releasable {
 
         @Override
         public void repeatLastRow(int additionalCopies) {
-            // The bitset is only grown up to its last true, so a null or short one means the last value is false,
-            // which needs no bits set at all.
-            if (values != null && count - 1 < values.length() && values.get(count - 1)) {
+            // A last value of false needs no bits set at all.
+            if (valueAt(count - 1)) {
                 values = FixedBitSet.ensureCapacity(values, count + additionalCopies);
                 values.set(count, count + additionalCopies);
             }
@@ -1604,7 +1620,7 @@ public final class EscfColumnBuilder implements Releasable {
                 if (isAbsentAt(i)) {
                     typeVec[i] = SourceValueType.ABSENT;
                 } else {
-                    typeVec[i] = (values != null && values.get(i)) ? SourceValueType.TRUE : SourceValueType.FALSE;
+                    typeVec[i] = valueAt(i) ? SourceValueType.TRUE : SourceValueType.FALSE;
                 }
             }
             return new UnionBuilder(newStream(recycler), typeVec, new int[count + 1], 0, count, validity);

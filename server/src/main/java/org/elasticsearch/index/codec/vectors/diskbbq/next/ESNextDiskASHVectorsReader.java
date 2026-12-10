@@ -9,13 +9,9 @@
 
 package org.elasticsearch.index.codec.vectors.diskbbq.next;
 
-<<<<<<< HEAD
-import org.apache.lucene.codecs.hnsw.FlatVectorsReader;
-=======
 import org.apache.lucene.codecs.KnnVectorsReader;
-import org.apache.lucene.codecs.perfield.PerFieldKnnVectorsFormat;
+import org.apache.lucene.codecs.hnsw.FlatVectorsReader;
 import org.apache.lucene.index.CodecReader;
->>>>>>> 9a2f63eaee38cbe1f71c5f8938bde408c197b3ba
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.KnnVectorValues;
 import org.apache.lucene.index.LeafReader;
@@ -271,9 +267,7 @@ public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVe
     public static Optional<UUID> projectionMatrixId(LeafReader leafReader, String field) throws IOException {
         if (leafReader instanceof CodecReader codecReader) {
             KnnVectorsReader vectorsReader = codecReader.getVectorReader();
-            if (vectorsReader instanceof PerFieldKnnVectorsFormat.FieldsReader fieldsReader) {
-                vectorsReader = fieldsReader.getFieldReader(field);
-            }
+            vectorsReader = vectorsReader.unwrapReaderForField(field);
             FieldInfo fieldInfo = leafReader.getFieldInfos().fieldInfo(field);
             if (vectorsReader instanceof ESNextDiskASHVectorsReader ashReader && fieldInfo != null) {
                 return Optional.ofNullable(ashReader.getProjectionMatrixHeader(fieldInfo)).map(AshProjectionMatrix.Header::id);

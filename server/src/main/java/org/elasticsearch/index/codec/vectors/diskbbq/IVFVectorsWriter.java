@@ -788,18 +788,7 @@ public abstract class IVFVectorsWriter<CI> extends KnnVectorsWriter {
                 vectorValues = byteVectorValues;
             } else {
                 byteVectorValues = null;
-<<<<<<< HEAD
-                floatVectorValues = getKMeansFloatVectorValues(fieldInfo, docs, vectors, numVectors);
-=======
-                floatVectorValues = getKMeansFloatVectorValues(
-                    fieldInfo,
-                    docs,
-                    vectors,
-                    numVectors,
-                    sequentialContext,
-                    mergeState::checkAborted
-                );
->>>>>>> 9a2f63eaee38cbe1f71c5f8938bde408c197b3ba
+                floatVectorValues = getKMeansFloatVectorValues(fieldInfo, docs, vectors, numVectors, mergeState::checkAborted);
                 vectorValues = floatVectorValues;
             }
 
@@ -886,7 +875,7 @@ public abstract class IVFVectorsWriter<CI> extends KnnVectorsWriter {
                     ) {
                         final ClusteringVectorValues<?> postingsVectorValues = isByte
                             ? KMeansByteVectorValues.build(postingsVectors, docs, numVectors, fieldInfo.getVectorDimension())
-                            : getKMeansFloatVectorValues(fieldInfo, docs, postingsVectors, numVectors);
+                            : getKMeansFloatVectorValues(fieldInfo, docs, postingsVectors, numVectors, mergeState::checkAborted);
                         centroidOffsetAndLength = buildAndWritePostingsLists(
                             fieldInfo,
                             centroidSupplier,
@@ -954,17 +943,10 @@ public abstract class IVFVectorsWriter<CI> extends KnnVectorsWriter {
         FieldInfo fieldInfo,
         IndexInput docs,
         IndexInput vectors,
-<<<<<<< HEAD
-        int numVectors
-    ) throws IOException {
-        return KMeansFloatVectorValues.build(vectors, docs, numVectors, fieldInfo.getVectorDimension());
-=======
         int numVectors,
-        IOContext baseContext,
         IORunnable abortCheck
     ) throws IOException {
-        return KMeansFloatVectorValues.build(vectors, docs, numVectors, fieldInfo.getVectorDimension(), baseContext, abortCheck);
->>>>>>> 9a2f63eaee38cbe1f71c5f8938bde408c197b3ba
+        return KMeansFloatVectorValues.build(vectors, docs, numVectors, fieldInfo.getVectorDimension(), abortCheck);
     }
 
     private static int writeVectorValues(

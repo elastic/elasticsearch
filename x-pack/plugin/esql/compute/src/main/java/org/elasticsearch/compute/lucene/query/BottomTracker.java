@@ -104,16 +104,6 @@ final class BottomTracker extends FieldComparatorSource {
         }
 
         @Override
-        public void setSingleSort() {
-            in.setSingleSort();
-        }
-
-        @Override
-        public void disableSkipping() {
-            in.disableSkipping();
-        }
-
-        @Override
         public LeafFieldComparator getLeafComparator(LeafReaderContext context) throws IOException {
             return new TrackingLeaf(in.getLeafComparator(context));
         }

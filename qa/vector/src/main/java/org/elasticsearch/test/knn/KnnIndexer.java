@@ -61,11 +61,8 @@ import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.mapper.MappingParserContext;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.index.store.FsDirectoryFactory;
-<<<<<<< HEAD
-import org.elasticsearch.script.ScriptCompiler;
-=======
 import org.elasticsearch.index.store.ShardCodecStateDirectory;
->>>>>>> 9a2f63eaee38cbe1f71c5f8938bde408c197b3ba
+import org.elasticsearch.script.ScriptCompiler;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -315,12 +312,8 @@ public class KnnIndexer {
         Directory dir = FSDirectory.open(indexPath);
         if (dir instanceof MMapDirectory mmapDir) {
             mmapDir.setReadAdvice(getReadAdviceFunc()); // enable madvise
-<<<<<<< HEAD
             MappingLookup mapping = vectorFieldMapping(onDiskRescore);
-            return new FsDirectoryFactory.HybridDirectory(NativeFSLockFactory.INSTANCE, mmapDir, 64, () -> mapping);
-=======
-            dir = new FsDirectoryFactory.HybridDirectory(NativeFSLockFactory.INSTANCE, mmapDir, 64);
->>>>>>> 9a2f63eaee38cbe1f71c5f8938bde408c197b3ba
+            dir = new FsDirectoryFactory.HybridDirectory(NativeFSLockFactory.INSTANCE, mmapDir, 64, () -> mapping);
         }
         // per-shard codec state, as a shard's Store provides it; each call starts with empty state, as a shard does when it opens
         return ShardCodecStateDirectory.wrap(dir);

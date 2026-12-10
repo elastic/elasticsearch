@@ -96,54 +96,25 @@ public final class KMeansFloatVectorValues extends ClusteringFloatVectorValues {
      */
     public static KMeansFloatVectorValues build(IndexInput vectors, @Nullable IndexInput docs, int numVectors, int dims)
         throws IOException {
-<<<<<<< HEAD
-        long vectorLength = (long) dims * Float.BYTES;
-        float[] vector = new float[dims];
-        VectorSupplier vectorSupplier = new OffHeapVectorSupplier(vectors, vector, vectorLength);
-=======
-        return build(vectors, docs, numVectors, dims, IOContext.DEFAULT, ClusteringVectorValues.NO_ABORT_CHECK);
+        return build(vectors, docs, numVectors, dims, ClusteringVectorValues.NO_ABORT_CHECK);
     }
 
     /**
      * Like {@link #build(IndexInput, IndexInput, int, int)} but polls {@code abortCheck} while the vectors are read.
-     */
-    public static KMeansFloatVectorValues build(
-        IndexInput vectors,
-        @Nullable IndexInput docs,
-        int numVectors,
-        int dims,
-        IORunnable abortCheck
-    ) throws IOException {
-        return build(vectors, docs, numVectors, dims, IOContext.DEFAULT, abortCheck);
-    }
-
-    /**
-     * Builds an instance from off-heap data structures, remembering the {@link IOContext} the backing
-     * {@code vectors} input was opened with so that {@link #updateReadAdvice(DataAccessHint)} can swap
-     * only the read-advice hint while preserving the rest of the context (e.g. merge flags).
      *
-     * @param vectors     Vectors as little-endian floats concatenated together.
-     * @param docs        Document IDs in ordinal order, as little-endian int32. Null if ordinal == docID.
-     * @param numVectors  The number of vectors
-     * @param dims        Vector dimensions
-     * @param baseContext the IOContext the {@code vectors} input was opened with
-     * @param abortCheck  polled from {@link #vectorValue(int)} every {@link ClusteringVectorValues#ABORT_CHECK_INTERVAL}
-     *                    reads, so that a merge can be abandoned part-way through clustering or quantization (see
-     *                    {@code MergeState#checkAborted()}). Pass {@link ClusteringVectorValues#NO_ABORT_CHECK} outside
-     *                    a merge.
+     * @param abortCheck polled from {@link #vectorValue(int)} every {@link ClusteringVectorValues#ABORT_CHECK_INTERVAL}
+     *                   reads, so that a merge can be abandoned part-way through clustering or quantization
      */
     public static KMeansFloatVectorValues build(
         IndexInput vectors,
         @Nullable IndexInput docs,
         int numVectors,
         int dims,
-        IOContext baseContext,
         IORunnable abortCheck
     ) throws IOException {
         long vectorLength = (long) dims * Float.BYTES;
         float[] vector = new float[dims];
-        VectorSupplier vectorSupplier = new OffHeapVectorSupplier(vectors, vector, vectorLength, baseContext, abortCheck);
->>>>>>> 9a2f63eaee38cbe1f71c5f8938bde408c197b3ba
+        VectorSupplier vectorSupplier = new OffHeapVectorSupplier(vectors, vector, vectorLength, abortCheck);
         DocSupplier docSupplier;
         if (docs == null) {
             docSupplier = null;
@@ -228,9 +199,6 @@ public final class KMeansFloatVectorValues extends ClusteringFloatVectorValues {
         }
     }
 
-<<<<<<< HEAD
-    private record OffHeapVectorSupplier(IndexInput vectors, float[] vector, long vectorLength) implements VectorSupplier {
-=======
     /**
      * Reads vectors from an {@link IndexInput}. Each thread must use its own {@link #copy()}.
      */
@@ -238,18 +206,15 @@ public final class KMeansFloatVectorValues extends ClusteringFloatVectorValues {
         private final IndexInput vectors;
         private final float[] vector;
         private final long vectorLength;
-        private final IOContext baseContext;
         private final IORunnable abortCheck;
         private long reads;
 
-        OffHeapVectorSupplier(IndexInput vectors, float[] vector, long vectorLength, IOContext baseContext, IORunnable abortCheck) {
+        OffHeapVectorSupplier(IndexInput vectors, float[] vector, long vectorLength, IORunnable abortCheck) {
             this.vectors = vectors;
             this.vector = vector;
             this.vectorLength = vectorLength;
-            this.baseContext = baseContext;
             this.abortCheck = abortCheck;
         }
->>>>>>> 9a2f63eaee38cbe1f71c5f8938bde408c197b3ba
 
         @Override
         public float[] vector(int ord) throws IOException {
@@ -268,11 +233,7 @@ public final class KMeansFloatVectorValues extends ClusteringFloatVectorValues {
 
         @Override
         public VectorSupplier copy() {
-<<<<<<< HEAD
-            return new OffHeapVectorSupplier(vectors.clone(), vector.clone(), vectorLength);
-=======
-            return new OffHeapVectorSupplier(vectors.clone(), vector.clone(), vectorLength, baseContext, abortCheck);
->>>>>>> 9a2f63eaee38cbe1f71c5f8938bde408c197b3ba
+            return new OffHeapVectorSupplier(vectors.clone(), vector.clone(), vectorLength, abortCheck);
         }
     }
 

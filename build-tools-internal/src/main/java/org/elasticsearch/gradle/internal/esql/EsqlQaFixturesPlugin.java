@@ -14,6 +14,7 @@ import org.gradle.api.Action;
 import org.gradle.api.NamedDomainObjectProvider;
 import org.gradle.api.Plugin;
 import org.gradle.api.Project;
+import org.gradle.api.Task;
 import org.gradle.api.artifacts.ResolvableConfiguration;
 import org.gradle.api.attributes.Bundling;
 import org.gradle.api.attributes.Category;
@@ -53,7 +54,6 @@ import java.util.Set;
 public class EsqlQaFixturesPlugin implements Plugin<Project> {
 
     public static final String EXTENSION_NAME = "esqlQaFixtures";
-    public static final String DEFAULT_GENERATOR_PROJECT = ":x-pack:plugin:esql:qa:server";
     public static final String GENERATE_COMPRESSED_TEXT_FIXTURES = "generateCompressedTextFixtures";
     public static final String GENERATE_PARQUET_CODEC_FIXTURES = "generateParquetCodecFixtures";
 
@@ -71,7 +71,6 @@ public class EsqlQaFixturesPlugin implements Plugin<Project> {
         Action<EsqlQaFixturesExtension.ParquetCodecFixtures> onParquetCodecs = spec -> registerParquetCodecFixtures(project, spec);
         EsqlQaFixturesExtension extension = project.getExtensions()
             .create(EXTENSION_NAME, EsqlQaFixturesExtension.class, onCompressedText, onParquetCodecs);
-        extension.getGeneratorProject().convention(DEFAULT_GENERATOR_PROJECT);
         extension.getParquetCodecFixtures().getAllMultifileCodecs().convention(false);
     }
 
@@ -117,8 +116,8 @@ public class EsqlQaFixturesPlugin implements Plugin<Project> {
                 File parquet = outputDir.file("standalone-" + codecName + "/" + baseName + ".parquet").getAsFile();
                 tasks.add(registerParquetTask(project, "generateParquet_" + baseName + "_" + codecName, classpath, task -> {
                     task.args(csv.getPath(), parquet.getPath(), codec);
-                    task.getInputs().file(csv).withPathSensitivity(PathSensitivity.NONE);
-                    task.getOutputs().file(parquet);
+                    publicTask(task).getInputs().file(csv).withPathSensitivity(PathSensitivity.NONE);
+                    publicTask(task).getOutputs().file(parquet);
                 }));
             }
         }
@@ -135,8 +134,8 @@ public class EsqlQaFixturesPlugin implements Plugin<Project> {
                     classpath,
                     task -> {
                         task.args(multifileCsv.getPath(), splitDir.getPath(), Integer.toString(MULTIFILE_SPLIT_PARTS), codec);
-                        task.getInputs().file(multifileCsv).withPathSensitivity(PathSensitivity.NONE);
-                        task.getOutputs().dir(splitDir);
+                        publicTask(task).getInputs().file(multifileCsv).withPathSensitivity(PathSensitivity.NONE);
+                        publicTask(task).getOutputs().dir(splitDir);
                     }
                 )
             );
@@ -165,6 +164,14 @@ public class EsqlQaFixturesPlugin implements Plugin<Project> {
 
     private static String codecDirectoryName(String codec) {
         return codec.toLowerCase(Locale.ROOT).replace("_", "");
+    }
+
+    /**
+     * Views a task through the public {@link Task} type: {@code JavaExec#getInputs()} and {@code getOutputs()} are statically
+     * bound to Gradle-internal covariant return types, which would make this plugin depend on Gradle internal APIs.
+     */
+    private static Task publicTask(Task task) {
+        return task;
     }
 
     /**

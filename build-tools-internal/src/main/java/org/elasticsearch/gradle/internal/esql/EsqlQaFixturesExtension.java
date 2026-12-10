@@ -52,7 +52,7 @@ public abstract class EsqlQaFixturesExtension {
         this.onParquetCodecFixtures = onParquetCodecFixtures;
     }
 
-    /** Path of the project that hosts the fixture generators. */
+    /** Path of the project that hosts the fixture generators; required. */
     public abstract Property<String> getGeneratorProject();
 
     @Nested

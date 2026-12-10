@@ -323,6 +323,7 @@ esqlDataSourceBwc {
 // Compressed variants of the CSV/TSV fixtures for the LOCAL storage backend. They are generated
 // here because the test tasks of this project share the resource directory and run in parallel.
 esqlQaFixtures {
+  generatorProject = xpackModule('esql:qa:server')
   compressedTextFixtures {
     roots.from(csvIcebergFixtureRoot, tsvFixtureOutputRoot)
     roots.builtBy 'syncCsvIcebergFixtures', 'syncCsvIcebergMultifileFixtures', 'syncCsvIcebergMultifileUbnFixtures',

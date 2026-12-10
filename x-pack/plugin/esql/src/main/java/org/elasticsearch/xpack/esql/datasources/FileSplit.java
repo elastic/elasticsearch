@@ -507,7 +507,33 @@ public class FileSplit implements ExternalSplit {
 
     @Override
     public long estimatedSizeInBytes() {
-        return length;
+        long slice = configLong(ParquetRowWindows.SLICE_BYTES);
+        return slice > 0 ? slice : length;
+    }
+
+    /** Inclusive in-group row index of a Parquet window, or {@code -1} when this split is the whole group. */
+    long parquetRowWindowStart() {
+        return configLong(ParquetRowWindows.ROW_START);
+    }
+
+    /** Exclusive in-group row index of a Parquet window, or {@code -1} when this split is the whole group. */
+    long parquetRowWindowEnd() {
+        return configLong(ParquetRowWindows.ROW_END);
+    }
+
+    private long configLong(String key) {
+        Object value = config.get(key);
+        if (value instanceof Number number) {
+            return number.longValue();
+        }
+        if (value instanceof String s) {
+            try {
+                return Long.parseLong(s);
+            } catch (NumberFormatException e) {
+                return -1;
+            }
+        }
+        return -1;
     }
 
     @Override

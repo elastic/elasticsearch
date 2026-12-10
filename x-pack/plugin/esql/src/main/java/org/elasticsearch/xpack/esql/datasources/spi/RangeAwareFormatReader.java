@@ -201,6 +201,16 @@ public interface RangeAwareFormatReader extends FormatReader {
     }
 
     /**
+     * Row count of the single row group whose bytes lie in {@code [rangeStart, rangeEnd)}, read from a footer
+     * this reader has already parsed. {@code -1} when the range is not exactly one group, the file cannot be
+     * sliced by row, or the footer is not cached. Must not read storage: a miss means the caller leaves the
+     * split whole.
+     */
+    default long cachedSingleRowGroupRows(StorageObject object, long rangeStart, long rangeEnd) {
+        return -1;
+    }
+
+    /**
      * Per-split descriptor passed to {@link #readAll}. Carries the storage object together
      * with the byte range {@code [offset, offset+length)} that identifies the row groups
      * belonging to this split within the file.

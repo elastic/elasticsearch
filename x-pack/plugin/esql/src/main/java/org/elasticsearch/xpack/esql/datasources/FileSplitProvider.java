@@ -1715,7 +1715,11 @@ public class FileSplitProvider implements SplitProvider {
 
             // Phase 4: turn the plan results into splits, now that every boundary either was known at planning time
             // or has been probed.
-            List<ExternalSplit> splits = splitsFromPlanResults(planned, probedOutcomes);
+            List<ExternalSplit> splits = subdivideFewParquetGroups(
+                context,
+                splitsFromPlanResults(planned, probedOutcomes),
+                hoistedProvider
+            );
 
             // Each surviving file produces at least one split, so the survivor count is the number of
             // distinct files that are actually scanned after coordinator-side pruning.
@@ -1996,7 +2000,11 @@ public class FileSplitProvider implements SplitProvider {
                                     completion.onFailure(new TaskCancelledException(RecordBoundaryProbe.CANCELLED_MESSAGE));
                                     return;
                                 }
-                                List<ExternalSplit> splits = splitsFromPlanResults(planned, probedOutcomes);
+                                List<ExternalSplit> splits = subdivideFewParquetGroups(
+                                    context,
+                                    splitsFromPlanResults(planned, probedOutcomes),
+                                    hoistedProvider
+                                );
                                 completion.onResponse(
                                     new Attempt(
                                         resultOver(
@@ -5432,6 +5440,110 @@ public class FileSplitProvider implements SplitProvider {
         PlanResult.Splits planned = (PlanResult.Splits) result;
         List<ExternalSplit> kept = dropStatsMisses(planned.splits(), statsFilter);
         return kept == planned.splits() ? result : new PlanResult.Splits(kept);
+    }
+
+    /**
+     * When pruning left fewer splits than this node can run, cut an ambiguous single Parquet row group into row
+     * windows so the driver count is not capped by the surviving group count. Only a local file whose footer is
+     * already cached is cut: a remote read would ignore the window, and a cache miss must not GET during discovery.
+     * A group that min/max can fold exactly is left whole.
+     */
+    private List<ExternalSplit> subdivideFewParquetGroups(
+        SplitDiscoveryContext context,
+        List<ExternalSplit> splits,
+        @Nullable StorageProvider hoistedProvider
+    ) {
+        if (context.minTransportVersion().supports(ParquetRowWindows.VERSION) == false || context.rowLimit() != FormatReader.NO_LIMIT) {
+            return splits;
+        }
+        int target = Math.max(1, context.taskConcurrency());
+        if (splits.isEmpty() || splits.size() >= target) {
+            return splits;
+        }
+        List<Expression> filter = dataColumnStatsFilter(context);
+        if (filter.isEmpty()) {
+            return splits;
+        }
+        Expression rewritten = PushdownLiteralConversion.rewrite(filter.size() == 1 ? filter.getFirst() : Predicates.combineAnd(filter));
+        FormatReader base = null;
+        FormatReader reader = null;
+        int[] indexes = new int[splits.size()];
+        long[] rows = new long[splits.size()];
+        int candidates = 0;
+        try {
+            try {
+                base = FormatNameResolver.resolveReader(context.config(), "rows.parquet", formatRegistry);
+                reader = base.withConfig(context.config());
+            } catch (Exception e) {
+                // Resolving the reader is optional. A failure leaves every split whole.
+                return splits;
+            }
+            if (reader instanceof RangeAwareFormatReader rangeReader) {
+                for (int i = 0; i < splits.size(); i++) {
+                    if (splits.get(i) instanceof FileSplit fileSplit
+                        && fileSplit.splitStats() != null
+                        && FormatNameResolver.FORMAT_PARQUET.equals(fileSplit.format())
+                        && SplitFilterClassifier.classifyRewritten(
+                            rewritten,
+                            fileSplit.splitStats(),
+                            true
+                        ) == SplitFilterClassifier.SplitMatch.AMBIGUOUS) {
+                        long groupRows = singleRowGroupRows(rangeReader, fileSplit, context, hoistedProvider);
+                        if (groupRows >= 2L * ParquetRowWindows.MIN_ROWS) {
+                            indexes[candidates] = i;
+                            rows[candidates] = groupRows;
+                            candidates++;
+                        }
+                    }
+                }
+            }
+        } finally {
+            FormatReaders.closeDistinctFrom(reader, base);
+        }
+        if (candidates == 0) {
+            return splits;
+        }
+        int[] pieces = ParquetRowWindows.pieces(Arrays.copyOf(rows, candidates), target - splits.size());
+        boolean any = false;
+        for (int piece : pieces) {
+            if (piece > 1) {
+                any = true;
+                break;
+            }
+        }
+        if (any == false) {
+            return splits;
+        }
+        List<ExternalSplit> out = new ArrayList<>(splits.size() + target - splits.size());
+        int cursor = 0;
+        for (int i = 0; i < splits.size(); i++) {
+            if (cursor < candidates && indexes[cursor] == i) {
+                int pieceCount = pieces[cursor];
+                out.addAll(
+                    pieceCount > 1 ? ParquetRowWindows.windows((FileSplit) splits.get(i), rows[cursor], pieceCount) : List.of(splits.get(i))
+                );
+                cursor++;
+            } else {
+                out.add(splits.get(i));
+            }
+        }
+        return out;
+    }
+
+    /** Row count of the one cached group in this split, or {@code -1} when it cannot be cut. A failure skips the split. */
+    private long singleRowGroupRows(
+        RangeAwareFormatReader reader,
+        FileSplit fileSplit,
+        SplitDiscoveryContext context,
+        @Nullable StorageProvider hoistedProvider
+    ) {
+        try {
+            StorageProvider provider = resolveProvider(fileSplit.path(), context.config(), hoistedProvider);
+            StorageObject object = newObjectForFile(provider, fileSplit);
+            return reader.cachedSingleRowGroupRows(object, fileSplit.offset(), fileSplit.offset() + fileSplit.length());
+        } catch (Exception e) {
+            return -1;
+        }
     }
 
     /**

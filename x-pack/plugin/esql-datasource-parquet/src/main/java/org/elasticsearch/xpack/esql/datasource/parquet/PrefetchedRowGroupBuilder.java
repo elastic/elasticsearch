@@ -31,6 +31,7 @@ import org.apache.parquet.internal.column.columnindex.OffsetIndex;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 
 import java.io.ByteArrayInputStream;
@@ -195,7 +196,17 @@ final class PrefetchedRowGroupBuilder {
                         decodeBudget
                     );
                 } else {
-                    reader = buildSequential(column, primitiveType, source, decompressor, breaker, rowGroupOrdinal, decodeBudget);
+                    reader = buildSequential(
+                        column,
+                        primitiveType,
+                        source,
+                        decompressor,
+                        breaker,
+                        rowGroupOrdinal,
+                        decodeBudget,
+                        rowRanges,
+                        descriptor.getMaxRepetitionLevel() == 0
+                    );
                 }
                 try {
                     PrefetchedPageReader previous = readers.putIfAbsent(descriptor, reader);
@@ -283,7 +294,10 @@ final class PrefetchedRowGroupBuilder {
 
     /**
      * Sequential path: walk the fully prefetched column chunk page-by-page until every value is
-     * covered. Used when no offset index is available or no row ranges were supplied.
+     * covered. Used when no offset index is available. A flat column with a real {@link RowRanges}
+     * enqueues only overlapping pages and stamps each page's first row, so a dropped prefix is not
+     * decompressed and is not mistaken for row 0. A repeated column keeps every page: its header
+     * counts values, not rows.
      */
     private static PrefetchedPageReader buildSequential(
         ColumnChunkMetaData column,
@@ -292,20 +306,26 @@ final class PrefetchedRowGroupBuilder {
         BytesInputDecompressor decompressor,
         CircuitBreaker breaker,
         int rowGroupOrdinal,
-        ParquetDecodeBudget decodeBudget
+        ParquetDecodeBudget decodeBudget,
+        @Nullable RowRanges rowRanges,
+        boolean valuesAreRows
     ) {
         long startingPos = column.getStartingPos();
         long totalSize = column.getTotalSize();
         long totalValues = column.getValueCount();
+        boolean filterPages = valuesAreRows && rowRanges != null && rowRanges.isAll() == false && rowRanges.isEmpty() == false;
+        long stopAt = filterPages ? rowRanges.rangeEnd(rowRanges.rangeCount() - 1) : Long.MAX_VALUE;
         try (ByteBufferPageHeaderStream stream = source.openStream(startingPos, totalSize, column.getPath().toDotString())) {
             DictionaryPage dictPage = null;
             long valueCount = 0;
+            long seenValues = 0;
+            long rowCursor = 0;
             List<PrefetchedPageReader.CompressedPage> pages = new ArrayList<>();
             // Loop on value count rather than byte count: total_compressed_size in the column
             // metadata occasionally undercounts actual on-disk page bytes (CRC/padding), so a
             // byte-based loop can spuriously continue into bytes that belong to the next column.
             // parquet-mr uses the same value-count termination in ColumnChunkPageReadStore.
-            while (valueCount < totalValues) {
+            while (seenValues < totalValues) {
                 PageHeader header = readPageHeader(stream, column.getPath().toDotString(), rowGroupOrdinal);
                 int compressedPageSize = header.getCompressed_page_size();
                 ByteBuffer payload = stream.readPayload(compressedPageSize);
@@ -322,13 +342,44 @@ final class PrefetchedRowGroupBuilder {
                     }
                     dictPage = makeDictionaryPage(header, payload, column.getPath().toDotString(), rowGroupOrdinal);
                 } else if (header.type == PageType.DATA_PAGE || header.type == PageType.DATA_PAGE_V2) {
-                    DataPage page = makeDataPage(header, payload, primitiveType, -1L, -1, column.getPath().toDotString(), rowGroupOrdinal);
-                    // Sequential path: no offset index, so we cannot recover firstRowIndex per
-                    // page. Pair with -1; PageColumnReader treats that as "page starts at the
-                    // current cursor" and falls back to its rowRanges overlap check (which is
-                    // why rowRanges must remain non-null on the sequential builder path).
-                    pages.add(new PrefetchedPageReader.CompressedPage(page, -1L));
-                    valueCount += page.getValueCount();
+                    long pageValues = dataPageValueCount(header);
+                    if (filterPages) {
+                        long pageRows = dataPageRowCount(header);
+                        if (rowRanges.overlaps(rowCursor, rowCursor + pageRows)) {
+                            int indexRows = pageRows > Integer.MAX_VALUE ? -1 : (int) pageRows;
+                            long firstRow = indexRows >= 0 ? rowCursor : -1L;
+                            DataPage page = makeDataPage(
+                                header,
+                                payload,
+                                primitiveType,
+                                firstRow,
+                                indexRows,
+                                column.getPath().toDotString(),
+                                rowGroupOrdinal
+                            );
+                            pages.add(new PrefetchedPageReader.CompressedPage(page, firstRow));
+                            valueCount += page.getValueCount();
+                        }
+                        rowCursor += pageRows;
+                        seenValues += pageValues;
+                        if (rowCursor >= stopAt) {
+                            break;
+                        }
+                    } else {
+                        DataPage page = makeDataPage(
+                            header,
+                            payload,
+                            primitiveType,
+                            -1L,
+                            -1,
+                            column.getPath().toDotString(),
+                            rowGroupOrdinal
+                        );
+                        // No row index: PageColumnReader treats the page as starting at the cursor.
+                        pages.add(new PrefetchedPageReader.CompressedPage(page, -1L));
+                        valueCount += page.getValueCount();
+                        seenValues += page.getValueCount();
+                    }
                 }
             }
             return new PrefetchedPageReader(decompressor, breaker, pages, dictPage, valueCount, decodeBudget, column.getCodec());
@@ -338,6 +389,28 @@ final class PrefetchedRowGroupBuilder {
                 "Failed to read column [" + column.getPath().toDotString() + "] in row group [" + rowGroupOrdinal + "]"
             );
         }
+    }
+
+    /** Values in a data-page header. A non-data header counts as none. */
+    private static long dataPageValueCount(PageHeader header) {
+        if (header.type == PageType.DATA_PAGE && header.data_page_header != null) {
+            return header.data_page_header.num_values;
+        }
+        if (header.type == PageType.DATA_PAGE_V2 && header.data_page_header_v2 != null) {
+            return header.data_page_header_v2.num_values;
+        }
+        return 0;
+    }
+
+    /**
+     * Rows in a data-page header. For a non-repeated column a v1 page's value count is its row count.
+     * A v2 header carries the row count directly.
+     */
+    private static long dataPageRowCount(PageHeader header) {
+        if (header.type == PageType.DATA_PAGE_V2 && header.data_page_header_v2 != null) {
+            return header.data_page_header_v2.num_rows;
+        }
+        return dataPageValueCount(header);
     }
 
     private static DictionaryPage readDictionaryPageIfPresent(

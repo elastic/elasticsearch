@@ -97,6 +97,7 @@ csvToParquetFixtures.each { baseName ->
 // Generate compressed Parquet fixtures for each supported internal codec.
 // Each codec gets its own directory: standalone-snappy/, standalone-gzip/, etc.
 esqlQaFixtures {
+  generatorProject = xpackModule('esql:qa:server')
   parquetCodecFixtures {
     csvDir = testFixturesDataDir
     outputDir = parquetFixtureOutputDir

@@ -984,6 +984,111 @@ public class ExternalSliceQueueTests extends ESTestCase {
         assertSame(p2Low, paged.nextSplit());
     }
 
+    public void testRankedMergePreservesPerPageLeasesAndResidentFiles() {
+        AtomicInteger p1Released = new AtomicInteger();
+        AtomicInteger p2Released = new AtomicInteger();
+        AtomicInteger p3Released = new AtomicInteger();
+
+        // Page 1 has two coalesced splits of 3 files and 1 file (4 resident files total).
+        CoalescedSplit p1Mid = new CoalescedSplit(
+            "test",
+            List.of(
+                splitWithLongRange("s3://bucket/p1_a.parquet", "value", 10, 20),
+                splitWithLongRange("s3://bucket/p1_b.parquet", "value", 12, 18),
+                splitWithLongRange("s3://bucket/p1_c.parquet", "value", 14, 16)
+            )
+        );
+        CoalescedSplit p1Low = new CoalescedSplit("test", List.of(splitWithLongRange("s3://bucket/p1_d.parquet", "value", 1, 5)));
+        ListingContinuation firstPage = new ListingContinuation(
+            continuation("tok-1").seed(),
+            new ListingResume("tok-1", 0, 0),
+            null,
+            p1Released::incrementAndGet
+        );
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(p1Low, p1Mid), firstPage, 2, 0);
+        queue.reorder(SplitThresholdSkip.bestFirstOrder("value", ElementType.LONG, false, false));
+        assertEquals(4, queue.residentFiles());
+
+        // Page 2 has 1 split (1 file) with the highest rank, so it jumps ahead of Page 1.
+        FileSplit p2Highest = splitWithLongRange("s3://bucket/p2_high.parquet", "value", 50, 60);
+        queue.appendPageForTest(
+            new SplitDiscoveryResult(List.of(p2Highest), 1, false, 0L, null, null, List.of()).withPlanningReservation(
+                p2Released::incrementAndGet
+            )
+        );
+        assertEquals(5, queue.residentFiles());
+
+        // Page 3 has 1 coalesced split (2 files) ranking between p1Mid (max 20) and p1Low (max 5).
+        CoalescedSplit p3Between = new CoalescedSplit(
+            "test",
+            List.of(
+                splitWithLongRange("s3://bucket/p3_a.parquet", "value", 6, 15),
+                splitWithLongRange("s3://bucket/p3_b.parquet", "value", 7, 14)
+            )
+        );
+        queue.appendPageForTest(
+            new SplitDiscoveryResult(List.of(p3Between), 2, false, 0L, null, null, List.of()).withPlanningReservation(
+                p3Released::incrementAndGet
+            )
+        );
+        assertEquals(7, queue.residentFiles());
+
+        // Polling p2Highest must refund only Page 2 and debit 1 file, leaving Page 1 (4) + Page 3 (2) = 6.
+        assertSame(p2Highest, queue.nextSplit());
+        assertEquals(1, p2Released.get());
+        assertEquals(0, p1Released.get());
+        assertEquals(0, p3Released.get());
+        assertEquals(6, queue.residentFiles());
+
+        // Polling p1Mid (3 files) leaves p1Low (1 file) queued, so Page 1 stays unreleased and 3 files remain.
+        assertSame(p1Mid, queue.nextSplit());
+        assertEquals(0, p1Released.get());
+        assertEquals(0, p3Released.get());
+        assertEquals(3, queue.residentFiles());
+
+        // Polling p3Between (2 files) refunds Page 3, leaving only p1Low (1 file).
+        assertSame(p3Between, queue.nextSplit());
+        assertEquals(1, p3Released.get());
+        assertEquals(0, p1Released.get());
+        assertEquals(1, queue.residentFiles());
+
+        // Polling p1Low refunds Page 1 and drains residentFiles to 0.
+        assertSame(p1Low, queue.nextSplit());
+        assertEquals(1, p1Released.get());
+        assertEquals(0, queue.residentFiles());
+    }
+
+    public void testReorderConcurrentAppendDoesNotDropSplits() throws Exception {
+        int extraPages = 16;
+        List<ExternalSplit> initial = List.of(splitWithLongRange("s3://bucket/init.parquet", "value", 5, 10));
+        ExternalSliceQueue queue = new ExternalSliceQueue(initial, continuation("tok-1"), 0, 0);
+        CountDownLatch start = new CountDownLatch(1);
+        AtomicReference<Throwable> error = new AtomicReference<>();
+        Thread appender = new Thread(() -> {
+            try {
+                start.await();
+                for (int i = 1; i <= extraPages; i++) {
+                    FileSplit split = splitWithLongRange("s3://bucket/p_" + i + ".parquet", "value", 10L * i, 10L * i + 5L);
+                    queue.appendPageForTest(new SplitDiscoveryResult(List.of(split), 1, false, 0L, null, null, List.of()));
+                }
+            } catch (Throwable t) {
+                error.set(t);
+            }
+        });
+        appender.start();
+        start.countDown();
+        queue.reorder(SplitThresholdSkip.bestFirstOrder("value", ElementType.LONG, false, false));
+        appender.join();
+        assertNull(error.get());
+
+        List<ExternalSplit> drained = new ArrayList<>();
+        ExternalSplit next;
+        while ((next = queue.nextSplit()) != null) {
+            drained.add(next);
+        }
+        assertEquals(1 + extraPages, drained.size());
+    }
+
     public void testReleaseClaimsWakesWaiter() {
         ExternalSliceQueue queue = new ExternalSliceQueue(
             List.of(fileSplit("s3://bucket/a.csv"), fileSplit("s3://bucket/b.csv")),

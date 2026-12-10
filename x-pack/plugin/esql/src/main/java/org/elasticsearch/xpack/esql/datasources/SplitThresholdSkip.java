@@ -167,12 +167,16 @@ final class SplitThresholdSkip {
             RankedSplit[] ranked = new RankedSplit[splits.size()];
             int i = 0;
             for (ExternalSplit split : splits) {
-                ranked[i++] = rankSplit(split, column, elementType, ascending, nullsFirst);
+                ranked[i++] = rank(split);
             }
             if (ranked.length > 1) {
                 Arrays.sort(ranked, this::compareRanked);
             }
             return ranked;
+        }
+
+        RankedSplit rank(ExternalSplit split) {
+            return rankSplit(split, column, elementType, ascending, nullsFirst);
         }
 
         int compareRanked(RankedSplit a, RankedSplit b) {

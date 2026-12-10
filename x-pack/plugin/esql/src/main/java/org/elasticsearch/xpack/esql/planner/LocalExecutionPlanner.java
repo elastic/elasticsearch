@@ -1375,14 +1375,20 @@ public class LocalExecutionPlanner {
         }
         // The sort key must be a column the source reads straight from the file (matched by id), so
         // the published bound and the reader's column statistics speak about the same values.
-        boolean sortIsSourceColumn = false;
+        Attribute sourceSortAttribute = null;
         for (Attribute attribute : externalSource.output()) {
             if (attribute.id().equals(sortAttribute.id())) {
-                sortIsSourceColumn = true;
+                sourceSortAttribute = attribute;
                 break;
             }
         }
-        if (sortIsSourceColumn == false) {
+        if (sourceSortAttribute == null) {
+            return null;
+        }
+        // Under UNION_BY_NAME widening (e.g. DATETIME widened to DATE_NANOS), ColumnMapping casts
+        // values above the reader, so the reader's raw/file-unit bounds do not match the published
+        // unified-unit threshold. Disable side-channel pruning when the sort column needs a cast.
+        if (externalSource.reconciliationCastColumnNames(Set.of(sourceSortAttribute.name())).isEmpty() == false) {
             return null;
         }
         ElementType elementType = PlannerUtils.toElementType(dataType);
@@ -1391,7 +1397,7 @@ public class LocalExecutionPlanner {
         SharedMinCompetitive.Supplier supplier = preexisting != null
             ? preexisting
             : new SharedMinCompetitive.Supplier(blockFactory.breaker(), topNExec.minCompetitiveKeyConfig());
-        externalSourceFactory.setMinCompetitiveSupplier(supplier, sortAttribute.name(), elementType, asc, nullsFirst);
+        externalSourceFactory.setMinCompetitiveSupplier(supplier, sourceSortAttribute.name(), elementType, asc, nullsFirst);
         externalSourceFactory.reorderSplitsForThreshold();
         return supplier;
     }
@@ -1507,9 +1513,18 @@ public class LocalExecutionPlanner {
         boolean asc = sortOrder.direction() == Order.OrderDirection.ASC;
         boolean nullsFirst = sortOrder.nullsPosition() == Order.NullsPosition.FIRST;
         SharedNumericThreshold.Supplier thresholdSupplier = null;
-        if (source.sourceOperatorFactory instanceof AsyncExternalSourceOperatorFactory externalSourceFactory) {
+        Attribute sourceSortAttribute = sourceOutput.get(0);
+        if (source.sourceOperatorFactory instanceof AsyncExternalSourceOperatorFactory externalSourceFactory
+            && sourceSortAttribute.id().equals(sortAttribute.id())
+            && externalSource.reconciliationCastColumnNames(Set.of(sourceSortAttribute.name())).isEmpty()) {
             thresholdSupplier = new SharedNumericThreshold.Supplier(asc, nullsFirst);
-            externalSourceFactory.setNumericThresholdSupplier(thresholdSupplier, sortAttribute.name(), keyElementType, asc, nullsFirst);
+            externalSourceFactory.setNumericThresholdSupplier(
+                thresholdSupplier,
+                sourceSortAttribute.name(),
+                keyElementType,
+                asc,
+                nullsFirst
+            );
             externalSourceFactory.reorderSplitsForThreshold();
         }
         return new NumericTopNOperator.NumericTopNOperatorFactory(limit, keyElementType, asc, nullsFirst, thresholdSupplier);

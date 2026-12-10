@@ -32,12 +32,14 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.function.IntFunction;
+import java.util.function.IntToLongFunction;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.EXTERNAL_COMMAND;
@@ -346,6 +348,99 @@ public class ExternalParquetStringTopNSideChannelIT extends AbstractExternalData
             ProfileStats stats = extractProfileStats(response);
             assertThat("expected TopN to publish competitive bound updates", stats.minCompetitiveUpdates(), greaterThan(0));
         }
+    }
+
+    public void testUnionByNameMixedDatetimeAndDateNanosTopN() throws Exception {
+        Path dir = createTempDir();
+        // Name the older DATE_NANOS file first so it is scanned before the DATETIME file and
+        // publishes a nanosecond bound into TopN before the DATETIME file opens.
+        long olderBaseMicros = 1767225600_000_000L; // 2026-01-01T00:00:00Z
+        writeTimestampParquet(
+            dir.resolve("part_00_date_nanos.parquet"),
+            "TIMESTAMP(MICROS,true)",
+            20,
+            i -> olderBaseMicros + i * 60_000_000L,
+            i -> (long) i
+        );
+        // File 2: DATETIME (TIMESTAMP(MILLIS)) with newer timestamps (2026-01-02T00:00:00Z + i minutes).
+        long newerBaseMillis = 1767312000000L; // 2026-01-02T00:00:00Z
+        writeTimestampParquet(
+            dir.resolve("part_01_datetime.parquet"),
+            "TIMESTAMP(MILLIS,true)",
+            10,
+            i -> newerBaseMillis + i * 60_000L,
+            i -> 100L + i
+        );
+
+        String dataset = registerDataset(
+            "ubn_mixed_ts_topn",
+            StoragePath.fileUri(dir) + "/*.parquet",
+            Map.of("schema_resolution", "union_by_name")
+        );
+        QueryPragmas boundedPragmas = canUseQueryPragmas()
+            ? new QueryPragmas(
+                Settings.builder().put(QueryPragmas.TASK_CONCURRENCY.getKey(), 1).put(QueryPragmas.PAGE_SIZE.getKey(), 5).build()
+            )
+            : null;
+
+        // Multi-key SORT ts DESC, id ASC | LIMIT 5: File 2 (DATETIME) rows are newer and must win
+        // even when File 1 (DATE_NANOS) is scanned first.
+        String multiKey = "FROM " + dataset + " | SORT ts DESC, id ASC | LIMIT 5 | KEEP id";
+        var multiReq = syncEsqlQueryRequest(multiKey);
+        if (boundedPragmas != null) {
+            multiReq.pragmas(boundedPragmas).acceptedPragmaRisks(true);
+        }
+        try (var response = run(multiReq, LONG_TIMEOUT)) {
+            List<List<Object>> rows = getValuesList(response);
+            assertEquals(5, rows.size());
+            for (int i = 0; i < 5; i++) {
+                assertEquals(109L - i, ((Number) rows.get(i).get(0)).longValue());
+            }
+        }
+
+        // Single-key SORT ts DESC | LIMIT 5 (NumericTopNOperator path): same requirement.
+        String singleKey = "FROM " + dataset + " | SORT ts DESC | LIMIT 5 | KEEP ts";
+        var singleReq = syncEsqlQueryRequest(singleKey);
+        if (boundedPragmas != null) {
+            singleReq.pragmas(boundedPragmas).acceptedPragmaRisks(true);
+        }
+        try (var response = run(singleReq, LONG_TIMEOUT)) {
+            List<List<Object>> rows = getValuesList(response);
+            assertEquals(5, rows.size());
+            for (int i = 0; i < 5; i++) {
+                Instant expected = Instant.ofEpochMilli(newerBaseMillis + (9 - i) * 60_000L);
+                assertEquals(expected, Instant.parse(rows.get(i).get(0).toString()));
+            }
+        }
+    }
+
+    private void writeTimestampParquet(
+        Path target,
+        String timestampLogicalType,
+        int rowCount,
+        IntToLongFunction tsForRow,
+        IntToLongFunction idForRow
+    ) throws IOException {
+        MessageType schema = MessageTypeParser.parseMessageType(
+            "message test { required int64 ts (" + timestampLogicalType + "); required int64 id; }"
+        );
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(createOutputFile(baos))
+                .withConf(new PlainParquetConfiguration())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .build()
+        ) {
+            for (int i = 0; i < rowCount; i++) {
+                Group group = factory.newGroup();
+                group.add("ts", tsForRow.applyAsLong(i));
+                group.add("id", idForRow.applyAsLong(i));
+                writer.write(group);
+            }
+        }
+        Files.write(target, baos.toByteArray());
     }
 
     private void writeMultiColParquet(Path target, long rowGroupSize, int startInclusive, int endExclusive) throws IOException {

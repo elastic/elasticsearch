@@ -22,6 +22,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -56,7 +57,7 @@ public final class ExternalSliceQueue {
     @Nullable
     private final Object lock;
     @Nullable
-    private final ArrayDeque<ExternalSplit> pending;
+    private final ArrayDeque<QueuedSplit> pending;
     @Nullable
     private volatile ListingContinuation continuation;
     @Nullable
@@ -88,7 +89,7 @@ public final class ExternalSliceQueue {
     @Nullable
     private volatile SplitThresholdSkip.SplitOrder splitOrder;
     @Nullable
-    private ArrayDeque<SplitThresholdSkip.RankedSplit> rankedPending;
+    private ArrayDeque<RankedEntry> rankedPending;
     private final AtomicInteger skippedByThreshold = new AtomicInteger();
     /** Splits returned by {@link #nextSplit()} that the producer has not {@link #releaseClaim()}ed. */
     private int claimed;
@@ -100,7 +101,7 @@ public final class ExternalSliceQueue {
     private final int lowWater;
     /** Coalesce refill pages to this floor. Zero means leave listing order (paged LIMIT). */
     private final int coalesceFloor;
-    private final ArrayDeque<PageLease> pageLeases;
+    private final Set<PageLease> pageLeases;
     private int residentFiles;
     /**
      * Task-level cancel for fire-and-forget low-water kicks. First writer wins so a later
@@ -161,7 +162,7 @@ public final class ExternalSliceQueue {
         }
         this.lowWater = continuation == null ? 0 : lowWater;
         this.coalesceFloor = continuation == null ? 0 : coalesceFloor;
-        this.pageLeases = continuation == null ? null : new ArrayDeque<>();
+        this.pageLeases = continuation == null ? null : new LinkedHashSet<>();
         if (continuation == null) {
             this.splits = splits.toArray(ExternalSplit[]::new);
             this.index = new AtomicInteger(0);
@@ -174,7 +175,7 @@ public final class ExternalSliceQueue {
             this.splits = null;
             this.index = null;
             this.lock = new Object();
-            this.pending = new ArrayDeque<>(splits);
+            this.pending = new ArrayDeque<>(splits.size());
             Releasable firstPage = continuation.planningReservation();
             this.continuation = firstPage == null ? continuation : continuation.withoutPlanningReservation();
             this.cancelSignal = continuation.seed().isCancelled();
@@ -182,7 +183,11 @@ public final class ExternalSliceQueue {
             int files = fileCount(splits);
             this.residentFiles = files;
             if (splits.isEmpty() == false) {
-                this.pageLeases.add(new PageLease(splits.size(), files, firstPage));
+                PageLease firstLease = new PageLease(splits.size(), files, firstPage);
+                this.pageLeases.add(firstLease);
+                for (ExternalSplit split : splits) {
+                    this.pending.add(new QueuedSplit(split, firstLease));
+                }
             } else {
                 Releasables.close(firstPage);
             }
@@ -289,34 +294,54 @@ public final class ExternalSliceQueue {
             }
             return;
         }
-        List<ExternalSplit> snapshot;
-        synchronized (lock) {
-            if (claimed != 0 || discovered != pendingSizeLocked()) {
-                assert false : "cannot reorder splits after claims have started";
-                return;
-            }
-            if (rankedPending != null) {
-                snapshot = new ArrayList<>(rankedPending.size());
-                for (SplitThresholdSkip.RankedSplit entry : rankedPending) {
-                    snapshot.add(entry.split());
+        while (true) {
+            List<QueuedSplit> snapshot;
+            int snapshotDiscovered;
+            synchronized (lock) {
+                if (claimed != 0 || discovered != pendingSizeLocked()) {
+                    assert false : "cannot reorder splits after claims have started";
+                    return;
                 }
-            } else {
-                snapshot = new ArrayList<>(pending);
+                snapshotDiscovered = discovered;
+                if (rankedPending != null) {
+                    snapshot = new ArrayList<>(rankedPending.size());
+                    for (RankedEntry entry : rankedPending) {
+                        snapshot.add(new QueuedSplit(entry.ranked().split(), entry.lease()));
+                    }
+                } else {
+                    snapshot = new ArrayList<>(pending);
+                }
             }
-        }
-        SplitThresholdSkip.RankedSplit[] ranked = order.rankAndSort(snapshot);
-        synchronized (lock) {
-            if (claimed != 0 || discovered != pendingSizeLocked()) {
-                assert false : "cannot reorder splits after claims have started";
+            RankedEntry[] ranked = rankAndSortEntries(order, snapshot);
+            synchronized (lock) {
+                if (claimed != 0 || discovered != pendingSizeLocked()) {
+                    assert false : "cannot reorder splits after claims have started";
+                    return;
+                }
+                if (discovered != snapshotDiscovered) {
+                    continue;
+                }
+                this.splitOrder = order;
+                pending.clear();
+                this.rankedPending = new ArrayDeque<>(ranked.length);
+                for (RankedEntry entry : ranked) {
+                    this.rankedPending.addLast(entry);
+                }
                 return;
             }
-            this.splitOrder = order;
-            pending.clear();
-            this.rankedPending = new ArrayDeque<>(ranked.length);
-            for (SplitThresholdSkip.RankedSplit entry : ranked) {
-                this.rankedPending.addLast(entry);
-            }
         }
+    }
+
+    private static RankedEntry[] rankAndSortEntries(SplitThresholdSkip.SplitOrder order, List<QueuedSplit> entries) {
+        RankedEntry[] ranked = new RankedEntry[entries.size()];
+        for (int i = 0; i < entries.size(); i++) {
+            QueuedSplit entry = entries.get(i);
+            ranked[i] = new RankedEntry(order.rank(entry.split()), entry.lease());
+        }
+        if (ranked.length > 1) {
+            Arrays.sort(ranked, (a, b) -> order.compareRanked(a.ranked(), b.ranked()));
+        }
+        return ranked;
     }
 
     /**
@@ -705,7 +730,7 @@ public final class ExternalSliceQueue {
                     prefetchCont = null;
                     loader = null;
                 } else {
-                    leftover = appendPage(result, sortedPage);
+                    leftover = appendPage(result, sortedPage, order);
                     owned = true;
                     drop = false;
                     storedFailure = null;
@@ -893,32 +918,17 @@ public final class ExternalSliceQueue {
             : null;
         Releasable leftover;
         synchronized (lock) {
-            leftover = appendPage(result, sortedPage);
+            leftover = appendPage(result, sortedPage, order);
         }
         Releasables.close(leftover);
     }
 
-    private Releasable appendPage(SplitDiscoveryResult result, @Nullable SplitThresholdSkip.RankedSplit[] sortedPage) {
+    private Releasable appendPage(
+        SplitDiscoveryResult result,
+        @Nullable SplitThresholdSkip.RankedSplit[] sortedPage,
+        @Nullable SplitThresholdSkip.SplitOrder sortedOrder
+    ) {
         List<ExternalSplit> page = result.splits();
-        SplitThresholdSkip.SplitOrder order = this.splitOrder;
-        if (order == null) {
-            for (ExternalSplit split : page) {
-                pending.add(split);
-                discovered++;
-            }
-        } else if (page.isEmpty() == false) {
-            if (sortedPage == null) {
-                sortedPage = order.rankAndSort(page);
-            }
-            discovered += sortedPage.length;
-            if (rankedPending.isEmpty()) {
-                for (SplitThresholdSkip.RankedSplit entry : sortedPage) {
-                    rankedPending.addLast(entry);
-                }
-            } else {
-                mergeRankedPendingLocked(order, sortedPage);
-            }
-        }
         pageWarnings.addAll(result.warnings());
         int files = result.filesScanned() > 0 ? result.filesScanned() : fileCount(page);
         residentFiles += files;
@@ -929,6 +939,25 @@ public final class ExternalSliceQueue {
         } else {
             pageLeases.add(lease);
         }
+        SplitThresholdSkip.SplitOrder order = this.splitOrder;
+        if (order == null) {
+            for (ExternalSplit split : page) {
+                pending.add(new QueuedSplit(split, lease));
+                discovered++;
+            }
+        } else if (page.isEmpty() == false) {
+            if (sortedPage == null || sortedOrder != order) {
+                sortedPage = order.rankAndSort(page);
+            }
+            discovered += sortedPage.length;
+            if (rankedPending.isEmpty()) {
+                for (SplitThresholdSkip.RankedSplit entry : sortedPage) {
+                    rankedPending.addLast(new RankedEntry(entry, lease));
+                }
+            } else {
+                mergeRankedPendingLocked(order, sortedPage, lease);
+            }
+        }
         if (result.resume() == null || continuation == null) {
             continuation = null;
         } else {
@@ -937,16 +966,20 @@ public final class ExternalSliceQueue {
         return emptyRefund;
     }
 
-    private void mergeRankedPendingLocked(SplitThresholdSkip.SplitOrder order, SplitThresholdSkip.RankedSplit[] sortedPage) {
-        ArrayDeque<SplitThresholdSkip.RankedSplit> merged = new ArrayDeque<>(rankedPending.size() + sortedPage.length);
+    private void mergeRankedPendingLocked(
+        SplitThresholdSkip.SplitOrder order,
+        SplitThresholdSkip.RankedSplit[] sortedPage,
+        PageLease lease
+    ) {
+        ArrayDeque<RankedEntry> merged = new ArrayDeque<>(rankedPending.size() + sortedPage.length);
         int pageIdx = 0;
         while (rankedPending.isEmpty() == false && pageIdx < sortedPage.length) {
-            SplitThresholdSkip.RankedSplit head = rankedPending.peekFirst();
+            RankedEntry head = rankedPending.peekFirst();
             SplitThresholdSkip.RankedSplit incoming = sortedPage[pageIdx];
-            if (order.compareRanked(head, incoming) <= 0) {
+            if (order.compareRanked(head.ranked(), incoming) <= 0) {
                 merged.addLast(rankedPending.pollFirst());
             } else {
-                merged.addLast(incoming);
+                merged.addLast(new RankedEntry(incoming, lease));
                 pageIdx++;
             }
         }
@@ -954,7 +987,7 @@ public final class ExternalSliceQueue {
             merged.addLast(rankedPending.pollFirst());
         }
         while (pageIdx < sortedPage.length) {
-            merged.addLast(sortedPage[pageIdx++]);
+            merged.addLast(new RankedEntry(sortedPage[pageIdx++], lease));
         }
         rankedPending = merged;
     }
@@ -968,10 +1001,10 @@ public final class ExternalSliceQueue {
     }
 
     @Nullable
-    private ExternalSplit pollPendingLocked() {
+    private QueuedSplit pollPendingLocked() {
         if (rankedPending != null) {
-            SplitThresholdSkip.RankedSplit entry = rankedPending.poll();
-            return entry == null ? null : entry.split();
+            RankedEntry entry = rankedPending.poll();
+            return entry == null ? null : new QueuedSplit(entry.ranked().split(), entry.lease());
         }
         return pending.poll();
     }
@@ -1013,12 +1046,13 @@ public final class ExternalSliceQueue {
         List<Releasable> refunds = null;
         synchronized (lock) {
             while (true) {
-                ExternalSplit split = pollPendingLocked();
-                if (split == null) {
+                QueuedSplit polled = pollPendingLocked();
+                if (polled == null) {
                     kick = shouldKickLowWaterLocked();
                     break;
                 }
-                refunds = collectRefund(refunds, onPolledLocked(split));
+                refunds = collectRefund(refunds, onPolledLocked(polled));
+                ExternalSplit split = polled.split();
                 if (skipDominated(split)) {
                     continue;
                 }
@@ -1160,8 +1194,9 @@ public final class ExternalSliceQueue {
             } else {
                 taken = new ArrayList<>(Math.min(max, pendingSizeLocked()));
                 while (taken.size() < max && pendingIsEmptyLocked() == false) {
-                    ExternalSplit split = pollPendingLocked();
-                    refunds = collectRefund(refunds, onPolledLocked(split));
+                    QueuedSplit polled = pollPendingLocked();
+                    refunds = collectRefund(refunds, onPolledLocked(polled));
+                    ExternalSplit split = polled.split();
                     if (skipDominated(split) == false) {
                         taken.add(split);
                     }
@@ -1182,27 +1217,27 @@ public final class ExternalSliceQueue {
         return lowWater > 0 && continuation != null && pendingSizeLocked() <= lowWater && (inFlight == null || inFlight.isDone());
     }
 
-    private Releasable onPolledLocked(ExternalSplit split) {
-        PageLease lease = pageLeases.peekFirst();
+    private Releasable onPolledLocked(QueuedSplit polled) {
+        PageLease lease = polled.lease();
         if (lease == null) {
             return null;
         }
-        Releasable refund = lease.onPolled(this, fileCount(split));
+        Releasable refund = lease.onPolled(this, fileCount(polled.split()));
         if (lease.remaining == 0) {
-            pageLeases.pollFirst();
+            pageLeases.remove(lease);
         }
         return refund;
     }
 
     private List<Releasable> takeAllPageLeasesLocked() {
-        List<Releasable> refunds = new ArrayList<>();
-        PageLease lease;
-        while ((lease = pageLeases.poll()) != null) {
+        List<Releasable> refunds = new ArrayList<>(pageLeases.size());
+        for (PageLease lease : pageLeases) {
             Releasable refund = lease.takeRelease(this);
             if (refund != null) {
                 refunds.add(refund);
             }
         }
+        pageLeases.clear();
         residentFiles = 0;
         return refunds;
     }
@@ -1249,6 +1284,10 @@ public final class ExternalSliceQueue {
             paths.add(split.getClass().getName() + '@' + System.identityHashCode(split));
         }
     }
+
+    private record QueuedSplit(ExternalSplit split, @Nullable PageLease lease) {}
+
+    private record RankedEntry(SplitThresholdSkip.RankedSplit ranked, @Nullable PageLease lease) {}
 
     private static final class PageLease {
         int remaining;

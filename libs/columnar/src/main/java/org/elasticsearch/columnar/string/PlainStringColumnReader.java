@@ -91,22 +91,13 @@ public final class PlainStringColumnReader extends StringColumnReader {
         return skipper == null ? iterator() : presenceWithin(query, newBoundsReader());
     }
 
-    /**
-     * Returns the documents an any-of has to look at. Skipping costs a check on every document, so the bounds are used
-     * only where they rule out at least one entry.
-     */
     private ColumnIterator presenceForAnyOf(NavigableSet<BytesRef> terms) throws IOException {
         if (skipper == null || skipper.kind() != ChunkRangeSkip.ID) {
             return iterator();
         }
         final PlainSkipQuery query = PlainSkipQuery.terms(terms);
         final PlainSkipKind.Reader bounds = newBoundsReader();
-        for (int entry = 0; entry < bounds.entryCount(); entry++) {
-            if (bounds.excludes(entry, query)) {
-                return presenceWithin(query, bounds);
-            }
-        }
-        return iterator();
+        return SkipUsage.isWorthIt(bounds, query) ? presenceWithin(query, bounds) : iterator();
     }
 
     private PlainSkipKind.Reader newBoundsReader() throws IOException {

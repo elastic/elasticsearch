@@ -156,6 +156,13 @@ public class EsqlCapabilities {
         ST_BUFFER_OPTIONS,
 
         /**
+         * Spatial functions that convert geometries to JTS, such as {@code ST_SIMPLIFY} and {@code ST_BUFFER}, split a geo
+         * {@code BBOX} that crosses the dateline there into two polygons, instead of treating it as the planar box that
+         * covers the rest of the world.
+         */
+        SPATIAL_DATELINE_BBOX_FIX,
+
+        /**
          * The introduction of the {@code VALUES} agg.
          */
         AGG_VALUES,
@@ -3807,6 +3814,18 @@ public class EsqlCapabilities {
          * without the position of the call.
          */
         UNION_TYPES_CONVERSION_WITH_BASE,
+
+        /**
+         * Fix INLINE STATS whose aggregations all fold to null dropping left-hand side columns that only exist as aliases.
+         * https://github.com/elastic/elasticsearch/issues/161123
+         */
+        FIX_INLINE_STATS_NULL_AGGS_KEEP_LEFT_COLUMNS(INLINE_STATS.enabled),
+
+        /**
+         * {@code LOOKUP JOIN} on a {@code keyword} key that does not hold its values as terms (a runtime field, an alias,
+         * {@code index: false}, a normalizer) matches as a term query does, instead of matching nothing.
+         */
+        LOOKUP_JOIN_KEYWORD_KEY_WITHOUT_EXACT_TERMS,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

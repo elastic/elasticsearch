@@ -33,6 +33,7 @@ import org.apache.lucene.util.IORunnable;
 import org.apache.lucene.util.LongValues;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.SuppressForbidden;
+import org.elasticsearch.index.codec.vectors.cluster.ClusteringVectorValues;
 import org.elasticsearch.index.codec.vectors.cluster.KMeansFloatVectorValues;
 import org.elasticsearch.simdvec.ESVectorUtil;
 
@@ -161,10 +162,22 @@ public abstract class IVFVectorsWriter<CI> extends KnnVectorsWriter {
         IvfSegmentConfig ivfSegmentConfig
     ) throws IOException;
 
+    /**
+     * Creates a {@link CentroidSupplier} from off-heap centroid data as part of a merge. Clustering the centroids again
+     * for the second level can take a while on large merges, so the values the supplier exposes through
+     * {@link CentroidSupplier#asKmeansFloatVectorValues()} must poll {@link MergeState#checkAborted()} while they are
+     * read.
+     *
+     * @param centroidsInput        The centroids as concatenated float32 values
+     * @param centroidAssignments   Centroid assignment information
+     * @param fieldInfo             field info
+     * @param mergeState            the merge whose abort state the supplier polls
+     */
     public abstract CentroidSupplier createCentroidSupplier(
         IndexInput centroidsInput,
         CentroidAssignments centroidAssignments,
-        FieldInfo fieldInfo
+        FieldInfo fieldInfo,
+        MergeState mergeState
     ) throws IOException;
 
     public abstract CentroidSupplier createCentroidSupplier(FieldInfo info, float[][] centroids, float[] globalCentroid) throws IOException;
@@ -377,6 +390,7 @@ public abstract class IVFVectorsWriter<CI> extends KnnVectorsWriter {
             writeMeta(fieldInfo, 0, 0, 0, 0, 0, null, 0, 0, 0, 0, IvfSegmentConfig.NONE);
         }
         // we merge the vectors at the end so we only have two copies of the vectors on disk at the same time.
+        mergeState.checkAborted();
         rawVectorDelegate.mergeOneField(fieldInfo, mergeState);
         return null;
     }
@@ -467,7 +481,7 @@ public abstract class IVFVectorsWriter<CI> extends KnnVectorsWriter {
                 }
                 // TODO do this better, we shouldn't have to write to a temp file, we should be able to
                 // to just from the merged vector values, the tricky part is the random access.
-                numVectors = writeFloatVectorValues(fieldInfo, docsOut, vectorsOut, mergedFloatVectorValues);
+                numVectors = writeFloatVectorValues(fieldInfo, docsOut, vectorsOut, mergedFloatVectorValues, mergeState);
                 CodecUtil.writeFooter(vectorsOut);
                 if (docsOut != null) {
                     CodecUtil.writeFooter(docsOut);
@@ -499,7 +513,13 @@ public abstract class IVFVectorsWriter<CI> extends KnnVectorsWriter {
                 ? null
                 : mergeState.segmentInfo.dir.openInput(docsFileName, IOContext.DEFAULT.withHints(DataAccessHint.SEQUENTIAL))
         ) {
-            final KMeansFloatVectorValues floatVectorValues = getKMeansFloatVectorValues(fieldInfo, docs, vectors, numVectors);
+            final KMeansFloatVectorValues floatVectorValues = getKMeansFloatVectorValues(
+                fieldInfo,
+                docs,
+                vectors,
+                numVectors,
+                mergeState::checkAborted
+            );
 
             final long centroidOffset;
             final long centroidLength;
@@ -538,7 +558,7 @@ public abstract class IVFVectorsWriter<CI> extends KnnVectorsWriter {
                 IOUtils.close(centroidTemp);
 
                 try (IndexInput centroidsInput = mergeState.segmentInfo.dir.openInput(centroidTempName, IOContext.DEFAULT)) {
-                    CentroidSupplier centroidSupplier = createCentroidSupplier(centroidsInput, assignments, fieldInfo);
+                    CentroidSupplier centroidSupplier = createCentroidSupplier(centroidsInput, assignments, fieldInfo, mergeState);
 
                     // write initial centroid index (we might need to read it later for overspilling)
                     centroidOffset = ivfCentroids.alignFilePointer(Float.BYTES);
@@ -611,21 +631,26 @@ public abstract class IVFVectorsWriter<CI> extends KnnVectorsWriter {
         FieldInfo fieldInfo,
         IndexInput docs,
         IndexInput vectors,
-        int numVectors
+        int numVectors,
+        IORunnable abortCheck
     ) throws IOException {
-        return KMeansFloatVectorValues.build(vectors, docs, numVectors, fieldInfo.getVectorDimension());
+        return KMeansFloatVectorValues.build(vectors, docs, numVectors, fieldInfo.getVectorDimension(), abortCheck);
     }
 
     private static int writeFloatVectorValues(
         FieldInfo fieldInfo,
         IndexOutput docsOut,
         IndexOutput vectorsOut,
-        FloatVectorValues floatVectorValues
+        FloatVectorValues floatVectorValues,
+        MergeState mergeState
     ) throws IOException {
         int numVectors = 0;
         final ByteBuffer buffer = ByteBuffer.allocate(fieldInfo.getVectorDimension() * Float.BYTES).order(ByteOrder.LITTLE_ENDIAN);
         final KnnVectorValues.DocIndexIterator iterator = floatVectorValues.iterator();
         for (int docV = iterator.nextDoc(); docV != NO_MORE_DOCS; docV = iterator.nextDoc()) {
+            if ((numVectors & (ClusteringVectorValues.ABORT_CHECK_INTERVAL - 1)) == 0) {
+                mergeState.checkAborted();
+            }
             numVectors++;
             buffer.asFloatBuffer().put(floatVectorValues.vectorValue(iterator.index()));
             vectorsOut.writeBytes(buffer.array(), buffer.array().length);

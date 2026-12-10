@@ -29,6 +29,14 @@ public interface SearchStats {
 
     boolean hasDocValues(FieldName field);
 
+    /**
+     * Whether every shard here can look up {@code field} in its terms dictionary under the resolved field name.
+     * See {@link SearchContextStats#holdsValuesAsTerms(MappedFieldType)}.
+     */
+    default boolean holdsValuesAsTerms(FieldName field) {
+        return false;
+    }
+
     boolean hasExactSubfield(FieldName field);
 
     long count();

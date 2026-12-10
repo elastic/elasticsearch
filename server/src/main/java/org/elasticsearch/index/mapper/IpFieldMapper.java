@@ -89,6 +89,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.BiFunction;
+import java.util.function.UnaryOperator;
 
 import static org.elasticsearch.index.mapper.FieldArrayContext.getOffsetsFieldName;
 import static org.elasticsearch.index.mapper.FieldMapper.Parameter.useTimeSeriesDocValuesSkippers;
@@ -989,14 +990,49 @@ public class IpFieldMapper extends FieldMapper {
 
     @Override
     protected void doMapColumnBatch(BatchMappingContext ctx, EscfColumn source) {
+        mapEncoded(ctx, source, IpFieldMapper::tryEncodeIp);
+    }
+
+    /**
+     * Maps a batch whose values a parent mapper has already encoded in the 16-byte {@link InetAddressPoint} form, so
+     * that no address is parsed. It must be a single-valued {@code STRING} column; the checks that
+     * {@link #mapColumnBatch} applies to source columns do not apply to it.
+     */
+    public void mapEncodedColumnBatch(BatchMappingContext ctx, EscfColumn encoded) {
+        if (encoded.kind() != EscfColumnKind.STRING) {
+            throw new IllegalArgumentException(
+                "an encoded column for ip field [" + fullPath() + "] must be STRING but was [" + EscfColumnKind.name(encoded.kind()) + "]"
+            );
+        }
+        mapEncoded(ctx, encoded, IpFieldMapper::requireEncoded);
+    }
+
+    /**
+     * Indexes one address that a parent mapper has already decoded, as {@link #parse} indexes a parsed address.
+     */
+    public void indexValue(DocumentParserContext context, InetAddress address) {
+        indexValue(context, new ESInetAddressPoint(fieldType().name(), address));
+    }
+
+    private static BytesRef requireEncoded(BytesRef value) {
+        if (value.length != InetAddressPoint.BYTES) {
+            throw new IllegalArgumentException("an encoded ip must be " + InetAddressPoint.BYTES + " bytes but was " + value.length);
+        }
+        return value;
+    }
+
+    /**
+     * @param encoder turns a source value into its 16-byte encoding, or returns {@code null} when the value is malformed
+     */
+    private void mapEncoded(BatchMappingContext ctx, EscfColumn source, UnaryOperator<BytesRef> encoder) {
         if (fieldType().hasDocValues() == false) {
             return;
         }
 
         if (fieldType().storesArrayOrderInline()) {
-            mapColumnBatchOrdered(ctx, source);
+            mapColumnBatchOrdered(ctx, source, encoder);
         } else {
-            mapColumnBatchUnordered(ctx, source);
+            mapColumnBatchUnordered(ctx, source, encoder);
         }
     }
 
@@ -1005,7 +1041,7 @@ public class IpFieldMapper extends FieldMapper {
      * format stores element positions inline (array-order binary doc values), so that round-trip
      * retrieval returns values in insertion order.
      */
-    private void mapColumnBatchOrdered(BatchMappingContext ctx, EscfColumn source) {
+    private void mapColumnBatchOrdered(BatchMappingContext ctx, EscfColumn source, UnaryOperator<BytesRef> encoder) {
         final int docCount = ctx.docCount();
         // retainValues=false: each value is encoded and appended to the document blob before the cursor
         // advances, so no value has to outlive the nextDoc() that moves past it.
@@ -1081,7 +1117,7 @@ public class IpFieldMapper extends FieldMapper {
                 }
 
                 // A malformed value takes no array-order slot.
-                final BytesRef encoded = tryEncodeIp(utf8Value);
+                final BytesRef encoded = encoder.apply(utf8Value);
                 if (encoded == null) {
                     malformed.record(currentDoc, cursor);
                     continue;
@@ -1125,7 +1161,7 @@ public class IpFieldMapper extends FieldMapper {
      * {@code SORTED_SET} doc values (TSDB dimensions), where Lucene itself sorts and deduplicates values
      * per document. Supports both single-value and multi-value ({@code multi_value=true}) documents.
      */
-    private void mapColumnBatchUnordered(BatchMappingContext ctx, EscfColumn source) {
+    private void mapColumnBatchUnordered(BatchMappingContext ctx, EscfColumn source, UnaryOperator<BytesRef> encoder) {
         final int docCount = ctx.docCount();
         // retainValues=false: every value is consumed within one loop iteration, before the cursor advances.
         final EscfColumnTransforms.TypedUtf8Cursor cursor = EscfColumnTransforms.typedUtf8Cursor(source, false);
@@ -1160,7 +1196,7 @@ public class IpFieldMapper extends FieldMapper {
                     continue;
                 }
 
-                final BytesRef encoded = tryEncodeIp(utf8Value);
+                final BytesRef encoded = encoder.apply(utf8Value);
                 if (encoded == null) {
                     malformed.record(currentDoc, cursor);
                     continue;

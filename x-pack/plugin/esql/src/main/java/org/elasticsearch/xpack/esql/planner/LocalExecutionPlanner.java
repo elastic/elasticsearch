@@ -1645,10 +1645,14 @@ public class LocalExecutionPlanner {
     }
 
     /**
-     * Walk down a {@link UnaryExec} spine looking for an {@link ExternalSourceExec}; returns
-     * {@code null} when the spine ends in any other leaf. Mirrors the traversal used by
-     * {@code InsertExternalFieldExtraction#findExternalSource} (inlined here so the planner does
-     * not depend on an optimizer-rule class).
+     * Walk down a spine of stateless pass-through {@link UnaryExec} nodes ({@link FilterExec},
+     * {@link EvalExec}, {@link ProjectExec}), matching {@link #canObserveExternalLimit}, looking
+     * for an {@link ExternalSourceExec}; returns {@code null} when the spine ends in any other
+     * node. Stopping at stateful, limiting, or aggregating nodes ({@link AggregateExec},
+     * {@link TopNExec}, {@link TopNPreFilterExec}, {@link LimitExec}, {@link ExchangeExec}, etc.)
+     * guarantees that no two threshold installers can ever reach the same
+     * {@link ExternalSourceExec}. Intentionally excludes {@link DissectExec}, {@link GrokExec},
+     * {@link MvExpandExec}, {@link EnrichExec}, and {@link SampleExec}.
      */
     private static ExternalSourceExec findExternalSourceBelow(PhysicalPlan start) {
         PhysicalPlan p = start;
@@ -1656,8 +1660,8 @@ public class LocalExecutionPlanner {
             if (p instanceof ExternalSourceExec es) {
                 return es;
             }
-            if (p instanceof UnaryExec u) {
-                p = u.child();
+            if (p instanceof FilterExec || p instanceof EvalExec || p instanceof ProjectExec) {
+                p = ((UnaryExec) p).child();
                 continue;
             }
             return null;
@@ -3617,17 +3621,57 @@ public class LocalExecutionPlanner {
         ElementType keyType = PlannerUtils.toElementType(preFilter.key().dataType());
         int channel = getAttributeChannel(preFilter.key(), source.layout, "TOP N PRE-FILTER key must be an attribute");
         int limit = Math.toIntExact(((Number) Foldables.valueOf(context.foldCtx(), preFilter.limit())).longValue());
+        SharedMinCompetitive.Supplier minCompetitiveSupplier = minCompetitive != null
+            ? minCompetitive.supplier()
+            : tryBuildExternalMinCompetitivePreFilter(preFilter, source);
         return source.with(
-            new TopNPreFilterOperator.Factory(
-                keyType,
-                channel,
-                preFilter.asc(),
-                preFilter.nullsFirst(),
-                limit,
-                minCompetitive == null ? null : minCompetitive.supplier()
-            ),
+            new TopNPreFilterOperator.Factory(keyType, channel, preFilter.asc(), preFilter.nullsFirst(), limit, minCompetitiveSupplier),
             source.layout
         );
+    }
+
+    @Nullable
+    private SharedMinCompetitive.Supplier tryBuildExternalMinCompetitivePreFilter(TopNPreFilterExec preFilter, PhysicalOperation source) {
+        if (preFilter.nullsFirst() || preFilter.key().dataType() != DataType.LONG) {
+            return null;
+        }
+        if (source.sourceOperatorFactory instanceof AsyncExternalSourceOperatorFactory == false) {
+            return null;
+        }
+        AsyncExternalSourceOperatorFactory externalSourceFactory = (AsyncExternalSourceOperatorFactory) source.sourceOperatorFactory;
+        ExternalSourceExec externalSource = findExternalSourceBelow(preFilter.child());
+        if (externalSource == null || externalSource.pushedTopN() != null) {
+            return null;
+        }
+        Attribute sourceKey = null;
+        for (Attribute attribute : externalSource.output()) {
+            if (attribute.id().equals(preFilter.key().id())) {
+                sourceKey = attribute;
+                break;
+            }
+        }
+        if (sourceKey == null) {
+            return null;
+        }
+        if (externalSource.reconciliationCastColumnNames(Set.of(sourceKey.name())).isEmpty() == false) {
+            return null;
+        }
+        var keyConfig = new SharedMinCompetitive.KeyConfig(
+            ElementType.LONG,
+            TopNEncoder.DEFAULT_SORTABLE,
+            preFilter.asc(),
+            preFilter.nullsFirst()
+        );
+        var supplier = new SharedMinCompetitive.Supplier(blockFactory.breaker(), List.of(keyConfig));
+        externalSourceFactory.setMinCompetitiveSupplier(
+            supplier,
+            sourceKey.name(),
+            ElementType.LONG,
+            preFilter.asc(),
+            preFilter.nullsFirst()
+        );
+        externalSourceFactory.reorderSplitsForThreshold();
+        return supplier;
     }
 
     @Nullable

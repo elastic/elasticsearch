@@ -498,6 +498,13 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         this.readConfigFingerprinter = readConfigFingerprinter == null ? schema -> "" : readConfigFingerprinter;
         this.unifiedReadSchema = unifiedReadSchema;
         this.sliceQueue = sliceQueue;
+        if (this.sliceQueue != null) {
+            this.sliceQueue.setThresholdSkip(split -> {
+                DynamicThreshold live = dynamicThreshold();
+                return live != null && SplitThresholdSkip.dominated(split, live, thresholdColumnName);
+            });
+            this.sliceQueue.setSkipPlan(this::noFurtherCandidates);
+        }
         this.errorPolicy = errorPolicy != null ? errorPolicy : formatReader.defaultErrorPolicy();
         this.parsingParallelism = Math.max(1, parsingParallelism);
         this.statsStripeSize = statsStripeSize;
@@ -982,7 +989,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             driverContext.addAsyncAction();
             // Implements async STOP semantics for coordinator-only EXTERNAL plans: when the user fires
             // {@code POST /_query/async/{id}/stop}, the task's stop-hook list fans out to each driver's
-            // {@link DriverContext}, which calls this hook. {@code buffer.finish(false)} flips
+            // {@link DriverContext}, which calls this hook. {@code buffer.stop()} is {@code finish(false)}
+            // that also records the cut in the same transition, so the operator status reports it as partial
+            // even if the query stores its async response before STOP gets to mark it. It flips
             // {@code noMoreInputs} on the buffer — the {@code false} here (not draining) is what keeps
             // pages already accepted into the queue reachable to the driver loop so they flow through
             // the pipeline, while producer threads observe the flag and exit instead of accepting more
@@ -998,7 +1007,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             // {@code buffer.noMoreInputs()} and {@code buffer.finish(false)}: STOP marking the response
             // {@code is_partial=true} now requires a genuine live cut, not merely observing "already
             // finished".
-            driverContext.addStopHook(() -> buffer.finish(false));
+            driverContext.addStopHook(buffer::stop);
 
             // Mint per-operator counters so each parallel driver's reads accumulate independently.
             // The operator reader is the factory's shared reader — node-shared caches (footer
@@ -3779,6 +3788,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
 
     private void releaseOperator() {
         if (operatorRefCount.decrementAndGet() == 0) {
+            if (sliceQueue != null) {
+                sliceQueue.dropPrefetch();
+            }
             closeDynamicThreshold();
             FormatReaders.closeDistinctFrom(formatReader, registryPrototype);
             if (onClose != null) {
@@ -4175,6 +4187,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         } else {
             asyncMode = "sync-wrapper";
         }
+        String skipped = sliceQueue != null && sliceQueue.skippedByThreshold() > 0
+            ? ", splits_skipped_by_threshold=" + sliceQueue.skippedByThreshold()
+            : "";
         return "ExternalDataSourceOperator["
             + "storage="
             + storageProvider.getClass().getSimpleName()
@@ -4188,6 +4203,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             + batchSize
             + ", maxBufferBytes="
             + ((long) maxBufferSize * Operator.TARGET_PAGE_SIZE)
+            + skipped
             + "]";
     }
 

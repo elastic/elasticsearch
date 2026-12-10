@@ -839,7 +839,7 @@ public class BooleanFieldMapper extends FieldMapper {
                 ctx.addColumn(LuceneBinaryColumn.of(termsData, fieldType().name(), BOOL_STORED_FIELD_TYPE));
             }
         }
-        // As for numbers, the row path records no positions for the values of a script.
+        // As for numbers, the row path records array element positions for source values only.
         if (origin == ColumnOrigin.SOURCE && offsetsFieldName != null && outData.kind() == EscfColumnKind.ARRAY) {
             LuceneBinaryColumn offsets = ColumnarOffsetsBuilder.build(
                 EscfColumn.from(outData),

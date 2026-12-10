@@ -3021,7 +3021,6 @@ public class NumberFieldMapper extends FieldMapper {
         };
     }
 
-    /** Only {@code long} and {@code double} fields have a script; the script's values go through the same columns as source values. */
     @Override
     protected boolean doSupportsColumnarScript(IndexSettings indexSettings) {
         return doSupportsColumnarParse(indexSettings, Set.of());
@@ -3055,8 +3054,7 @@ public class NumberFieldMapper extends FieldMapper {
                 )
             );
         }
-        // The row path records the positions of the elements of an array when it parses a source value, but not for the values that a
-        // script emits, which indexScriptValues indexes one by one.
+        // The row path records array element positions for source values only, not for the values a script emits.
         final boolean recordsOffsets = origin == ColumnOrigin.SOURCE
             && offsetsFieldName != null
             && indexSettings.getMode().isStrictColumnar();

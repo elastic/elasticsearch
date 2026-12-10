@@ -47,10 +47,8 @@ import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.not;
 
 /**
- * The mapper hooks for index-time scripts on the batch path: which scripted fields {@link FieldMapper#supportsColumnarScript} accepts,
- * and that {@link FieldMapper#mapScriptColumnBatch} maps the values of a script to the fields that the row path indexes for them.
- * The batch driver that runs the scripts and hands their values to the mappers is not part of this change, so the tests give the mapper
- * the column of the source field that a {@code copy} script would emit.
+ * Tests the mapper hooks for batch index-time scripts. The batch driver is not part of this change, so the tests feed the mapper
+ * the {@code src} column that a {@code copy} script would emit.
  */
 public class IndexTimeScriptColumnarMapperTests extends MapperServiceTestCase {
 
@@ -64,7 +62,6 @@ public class IndexTimeScriptColumnarMapperTests extends MapperServiceTestCase {
         return randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
     }
 
-    /** A mapping with a source field {@code src} and a scripted field {@code out}; {@code extra} adds parameters to {@code out}. */
     private static XContentBuilder mapping(IndexMode mode, String type, CheckedConsumer<XContentBuilder, IOException> extra)
         throws IOException {
         return mapping(b -> {
@@ -142,13 +139,11 @@ public class IndexTimeScriptColumnarMapperTests extends MapperServiceTestCase {
         assertFalse(out.supportsColumnarScript(mapperService.getIndexSettings()));
     }
 
-    /** A scripted field whose mapper has not opted in stays on the row path, however the index is set up. */
     public void testTypeThatHasNotOptedInIsNotSupported() throws IOException {
         IndexMode mode = randomStrictColumnarMode();
         assertFalse(supportsColumnarScript(modeSettings(mode), mapping(mode, "date", b -> {})));
     }
 
-    /** A scripted field is still refused as a source column, because the row path reports a value written to it. */
     public void testScriptedFieldDoesNotSupportColumnarParse() throws IOException {
         IndexMode mode = randomStrictColumnarMode();
         for (String type : SUPPORTED_TYPES) {
@@ -158,11 +153,7 @@ public class IndexTimeScriptColumnarMapperTests extends MapperServiceTestCase {
         }
     }
 
-    /**
-     * The values of a script are mapped to the fields that the row path indexes for them. For numbers and booleans the row path records
-     * no positions of array elements for a script ({@code out.offsets}), although it does for a source field, so a script column
-     * must not either.
-     */
+    /** Script columns must produce the same fields as the row path, including no {@code out.offsets} for numbers and booleans. */
     public void testScriptColumnMatchesRowPath() throws IOException {
         for (String type : SUPPORTED_TYPES) {
             assertScriptColumnMatchesRowPath(type, b -> {});
@@ -173,11 +164,7 @@ public class IndexTimeScriptColumnarMapperTests extends MapperServiceTestCase {
         assertScriptColumnMatchesRowPath("keyword", b -> b.field("ignore_above", 3));
     }
 
-    /**
-     * A script is not source: with {@code empty_keyword_string_as_null} on, the {@code ""} that a script emits is still indexed, as the
-     * row path's {@code indexScriptValues} does (only {@code parseCreateField}, which scripts do not go through, reads it as null). The
-     * row path cannot be compared here, because this test's script copies {@code src}, which has already dropped the {@code ""}.
-     */
+    /** A script's {@code ""} is indexed even with {@code empty_keyword_string_as_null}; no row-path comparison, as {@code src} drops it. */
     public void testKeywordScriptColumnKeepsEmptyString() throws IOException {
         Settings settings = Settings.builder()
             .put(modeSettings(IndexMode.COLUMNAR))
@@ -191,7 +178,7 @@ public class IndexTimeScriptColumnarMapperTests extends MapperServiceTestCase {
         assertThat("the empty string is kept next to another value", withOther, not(equalTo(onlyOther)));
     }
 
-    /** Guards {@link #testScriptColumnMatchesRowPath}: a source column of the same values does record offsets, so the test can see them. */
+    /** Guards {@link #testScriptColumnMatchesRowPath}: a source column does record offsets, so their absence there is meaningful. */
     public void testSourceColumnRecordsOffsets() throws IOException {
         for (String type : new String[] { "long", "double", "boolean" }) {
             MapperService mapperService = createMapperService(modeSettings(IndexMode.COLUMNAR), mapping(IndexMode.COLUMNAR, type, b -> {}));
@@ -201,7 +188,6 @@ public class IndexTimeScriptColumnarMapperTests extends MapperServiceTestCase {
         }
     }
 
-    /** A mapper that did not opt in refuses the values of a script instead of mapping them as source values. */
     public void testMapperThatHasNotOptedInRefusesScriptColumn() throws IOException {
         MapperService mapperService = createMapperService(modeSettings(IndexMode.COLUMNAR), mapping(IndexMode.COLUMNAR, "date", b -> {}));
         FieldMapper out = (FieldMapper) mapperService.mappingLookup().getMapper("out");
@@ -226,15 +212,14 @@ public class IndexTimeScriptColumnarMapperTests extends MapperServiceTestCase {
 
     private void assertScriptColumnMatchesRowPath(String type, CheckedConsumer<XContentBuilder, IOException> outParams) throws IOException {
         MapperService mapperService = createMapperService(modeSettings(IndexMode.COLUMNAR), mapping(IndexMode.COLUMNAR, type, outParams));
-        // The values of each document, none for a document without the field. The first document has several values, and the second one.
+        // The first document has several values, the second one, and the rest are random, possibly none.
         List<List<String>> values = new ArrayList<>();
         values.add(List.of(randomValue(type), randomValue(type), randomValue(type)));
         values.add(List.of(randomValue(type)));
         for (int i = between(0, 8); i > 0; i--) {
             values.add(randomBoolean() ? List.of() : Stream.generate(() -> randomValue(type)).limit(between(1, 3)).toList());
         }
-        // The row path reads each document as it was written, but a chunk with any array takes all of its documents with values as arrays,
-        // as the column that the batch driver builds from the output of a script does.
+        // The row path reads documents as written, but a script column holds all documents with values as arrays once any has several.
         List<String> rowDocs = values.stream().map(v -> sourceOf(v, v.size() > 1)).toList();
         List<String> columnDocs = values.stream().map(v -> sourceOf(v, true)).toList();
         Set<String> names = new HashSet<>();
@@ -263,9 +248,8 @@ public class IndexTimeScriptColumnarMapperTests extends MapperServiceTestCase {
     }
 
     /**
-     * Maps the {@code src} column of these documents with the mapper of {@code out} as the values of its script when {@code script} is
-     * {@code true}, or with the mapper of {@code src} as source values otherwise, and returns a summary of the fields of {@code field}
-     * and its sidecars for each document. A script that copies {@code src} computes the same values as the column holds.
+     * Maps the {@code src} column as {@code out}'s script values or as {@code src}'s source values, and summarizes each document's
+     * fields.
      */
     private List<List<String>> mappedFields(MapperService mapperService, List<String> docs, String field, boolean script, Set<String> names)
         throws IOException {
@@ -304,10 +288,7 @@ public class IndexTimeScriptColumnarMapperTests extends MapperServiceTestCase {
         }
     }
 
-    /**
-     * The fields of {@code field}, its sidecars and {@code _ignored} as sorted strings, so that the order of fields and of their values
-     * is not compared.
-     */
+    /** The fields of {@code field}, its sidecars and {@code _ignored} as sorted strings, so order is not compared. */
     private static List<String> fieldSummaries(List<IndexableField> fields, String field) {
         List<String> summaries = new ArrayList<>();
         for (IndexableField f : fields) {

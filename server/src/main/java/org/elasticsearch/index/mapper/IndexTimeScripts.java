@@ -17,19 +17,14 @@ import org.elasticsearch.search.lookup.LeafFieldLookupProvider;
 import org.elasticsearch.search.lookup.SearchLookup;
 import org.elasticsearch.search.lookup.SourceProvider;
 
-/**
- * The {@link SearchLookup} that index-time scripts read their document through, shared by the row path
- * ({@link DocumentParser}) and the batch path ({@code BatchIndexTimeScripts}) so that a script sees the same fields on both.
- */
+/** Builds the {@link SearchLookup} for index-time scripts, shared by the row and batch paths so scripts see the same fields on both. */
 final class IndexTimeScripts {
 
     private IndexTimeScripts() {}
 
     /**
-     * Fields resolve against the mapping without its runtime fields, field data is built without a cache or a circuit breaker
-     * because the reader it reads is a document that is not indexed yet, and stored fields come from that reader.
-     *
-     * @param sourceProvider gives {@code _source} of the document that is being indexed
+     * Resolves fields against the mapping without runtime fields; field data needs no cache or breaker since the document is not
+     * indexed yet.
      */
     static SearchLookup searchLookup(MappingLookup mappingLookup, IndexSettings indexSettings, SourceProvider sourceProvider) {
         return new SearchLookup(

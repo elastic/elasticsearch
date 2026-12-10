@@ -1717,7 +1717,6 @@ public final class KeywordFieldMapper extends FieldMapper {
         return supportsColumnarKeyword(indexSettings);
     }
 
-    /** A script's values go through the same columns as source values, so they need the same of the field. */
     @Override
     protected boolean doSupportsColumnarScript(IndexSettings indexSettings) {
         return supportsColumnarKeyword(indexSettings);
@@ -1829,11 +1828,7 @@ public final class KeywordFieldMapper extends FieldMapper {
         doMapColumnBatch(ctx, source, ColumnOrigin.SOURCE);
     }
 
-    /**
-     * A keyword field records no positions of array elements on the batch path, so the origin of the values changes nothing there. It
-     * does for an empty string: {@link FieldMapper#EMPTY_KEYWORD_STRING_AS_NULL_SETTING} reads one of the source as a null in
-     * {@code parseCreateField}, which the values of a script do not go through, so a script's empty string is indexed.
-     */
+    /** The origin only matters for {@code empty_keyword_string_as_null}, which applies to a source {@code ""} but not to a script's. */
     @Override
     protected void doMapColumnBatch(BatchMappingContext ctx, EscfColumn source, ColumnOrigin origin) {
         final boolean emitTerms = fieldType.indexOptions() != IndexOptions.NONE || fieldType.stored();

@@ -257,11 +257,24 @@ public class ComputeService {
 
     /**
      * Returns the {@link DatasetLoad} for a coordinator-only ({@code "single"}) compute when
-     * {@code coordinatorPlan} holds an external scan, or {@code null} for index-free or
-     * stats-pushdown plans that read no external splits.
+     * {@code coordinatorPlan} holds an external scan, or {@code null} for index-free plans and
+     * source-level stats-pushdown plans ({@link #canSkipSplitDiscovery}) where metadata answers
+     * the query without scanning splits. Per-split stats folds after split discovery still
+     * receive a {@code DatasetLoad}, as the coordinator listed and read dataset metadata.
      */
-    static @Nullable DatasetLoad coordinatorSingleLoad(ProjectId projectId, PhysicalPlan coordinatorPlan) {
-        return hasExternalSource(coordinatorPlan) ? datasetLoad(projectId, coordinatorPlan) : null;
+    static @Nullable DatasetLoad coordinatorSingleLoad(
+        ProjectId projectId,
+        PhysicalPlan coordinatorPlan,
+        @Nullable FormatReaderRegistry formatReaderRegistry
+    ) {
+        if (hasExternalSource(coordinatorPlan) == false) {
+            return null;
+        }
+        if (coordinatorPlan.anyMatch(ExternalSourceExec.class::isInstance) == false
+            && canSkipSplitDiscovery(coordinatorPlan, formatReaderRegistry)) {
+            return null;
+        }
+        return datasetLoad(projectId, coordinatorPlan);
     }
 
     static boolean hasExternalSource(PhysicalPlan plan) {
@@ -1887,7 +1900,7 @@ public class ComputeService {
                 listener.onFailure(new IllegalStateException(error));
                 return;
             }
-            DatasetLoad singleLoad = coordinatorSingleLoad(projectResolver.getProjectId(), coordinatorPlan);
+            DatasetLoad singleLoad = coordinatorSingleLoad(projectResolver.getProjectId(), coordinatorPlan, formatReaderRegistry);
             var computeContext = new ComputeContext(
                 newChildSession(sessionId),
                 queryId(rootTask),

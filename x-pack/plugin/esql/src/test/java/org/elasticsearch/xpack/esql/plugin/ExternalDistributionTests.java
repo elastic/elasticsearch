@@ -15,12 +15,15 @@ import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.compute.operator.topn.TopNOperator.InputOrdering;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -31,16 +34,26 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
+import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.PartitionMetadata;
+import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitCoalescer;
+import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
+import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
+import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.Order;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.Abs;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
@@ -940,7 +953,7 @@ public class ExternalDistributionTests extends ESTestCase {
 
     public void testCoordinatorSingleLoadExternalSource() {
         ExternalSourceExec source = createExternalSourceExec().withDatasetName("csv_load");
-        ComputeService.DatasetLoad sourceLoad = ComputeService.coordinatorSingleLoad(ProjectId.DEFAULT, source);
+        ComputeService.DatasetLoad sourceLoad = ComputeService.coordinatorSingleLoad(ProjectId.DEFAULT, source, null);
         assertNotNull(sourceLoad);
         assertEquals(ProjectId.DEFAULT, sourceLoad.projectId());
         assertEquals(Set.of("csv_load"), sourceLoad.datasets());
@@ -950,23 +963,61 @@ public class ExternalDistributionTests extends ESTestCase {
         ExternalSourceExec pagedEmpty = createExternalSourceExec().withDatasetName("csv_load")
             .withListingContinuation(listingContinuation());
         assertTrue(pagedEmpty.splits().isEmpty());
-        ComputeService.DatasetLoad pagedLoad = ComputeService.coordinatorSingleLoad(ProjectId.DEFAULT, pagedEmpty);
+        ComputeService.DatasetLoad pagedLoad = ComputeService.coordinatorSingleLoad(ProjectId.DEFAULT, pagedEmpty, null);
         assertNotNull(pagedLoad);
         assertEquals(Set.of("csv_load"), pagedLoad.datasets());
     }
 
     public void testCoordinatorSingleLoadFragmentRelation() {
         ExternalRelation relation = createExternalRelationWithDatasetName("logs");
-        ComputeService.DatasetLoad fragmentLoad = ComputeService.coordinatorSingleLoad(ProjectId.DEFAULT, new FragmentExec(relation));
+        ComputeService.DatasetLoad fragmentLoad = ComputeService.coordinatorSingleLoad(ProjectId.DEFAULT, new FragmentExec(relation), null);
         assertNotNull(fragmentLoad);
         assertEquals(Set.of("logs"), fragmentLoad.datasets());
     }
 
+    public void testCoordinatorSingleLoadStatsPushdownSkipDiscoveryIsNull() {
+        List<Attribute> output = List.of(
+            new FieldAttribute(SRC, "name", new EsField("name", DataType.KEYWORD, Map.of(), false, EsField.TimeSeriesFieldType.NONE))
+        );
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(
+            output,
+            "parquet",
+            "s3://bucket/data/*.parquet",
+            null,
+            null,
+            Map.of(SourceStatisticsSerializer.STATS_ROW_COUNT, 1_000L),
+            null
+        );
+        ExternalRelation external = new ExternalRelation(
+            SRC,
+            "s3://bucket/data/*.parquet",
+            metadata,
+            output,
+            null,
+            Map.of(),
+            "parquet_stats"
+        );
+        Alias countAlias = EsqlTestUtils.alias("c", new Count(SRC, Literal.keyword(SRC, "*")));
+        Aggregate aggregate = new Aggregate(SRC, external, List.of(), List.of(countAlias));
+        // Mirror the coordinator "single" plan before RunCompute / localPlan: Mapper + collapseExternalSourceExchanges.
+        PhysicalPlan mapped = new Mapper().map(new Versioned<>(aggregate, TransportVersion.current()));
+        PhysicalPlan coordinatorPlan = ComputeService.collapseExternalSourceExchanges(mapped);
+
+        FormatReaderRegistry registry = parquetStatsRegistry();
+        assertTrue(ComputeService.canSkipSplitDiscovery(coordinatorPlan, registry));
+        assertNull(ComputeService.coordinatorSingleLoad(ProjectId.DEFAULT, coordinatorPlan, registry));
+
+        // Without a stats-capable reader (or without a registry), split discovery did not skip and the compute keeps its load.
+        ComputeService.DatasetLoad fallbackLoad = ComputeService.coordinatorSingleLoad(ProjectId.DEFAULT, coordinatorPlan, null);
+        assertNotNull(fallbackLoad);
+        assertEquals(Set.of("parquet_stats"), fallbackLoad.datasets());
+    }
+
     public void testCoordinatorSingleLoadIndexFreeIsNull() {
         LocalSourceExec localSource = new LocalSourceExec(SRC, List.of(), EmptyLocalSupplier.EMPTY);
-        assertNull(ComputeService.coordinatorSingleLoad(ProjectId.DEFAULT, localSource));
+        assertNull(ComputeService.coordinatorSingleLoad(ProjectId.DEFAULT, localSource, null));
         EvalExec rowPlan = new EvalExec(SRC, localSource, List.of());
-        assertNull(ComputeService.coordinatorSingleLoad(ProjectId.DEFAULT, rowPlan));
+        assertNull(ComputeService.coordinatorSingleLoad(ProjectId.DEFAULT, rowPlan, null));
     }
 
     public void testRunsExternalScanLocally() {
@@ -1193,5 +1244,55 @@ public class ExternalDistributionTests extends ESTestCase {
             List.of()
         ).withPagedListing(true);
         return new ListingContinuation(seed, new ListingResume("tok-1", 0, 0));
+    }
+
+    private static FormatReaderRegistry parquetStatsRegistry() {
+        FormatReaderRegistry registry = new FormatReaderRegistry(null);
+        AggregatePushdownSupport support = (aggregates, groupings) -> {
+            if (groupings.isEmpty() == false) {
+                return AggregatePushdownSupport.Pushability.NO;
+            }
+            for (Expression agg : aggregates) {
+                if (agg instanceof Count == false) {
+                    return AggregatePushdownSupport.Pushability.NO;
+                }
+            }
+            return AggregatePushdownSupport.Pushability.YES;
+        };
+        registry.registerLazy("parquet", (settings, blockFactory) -> new NoConfigFormatReader() {
+            @Override
+            public RowPositionStrategy rowPositionStrategy() {
+                return PassThroughRowPositionStrategy.INSTANCE;
+            }
+
+            @Override
+            public SourceMetadata metadata(StorageObject object) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public String formatName() {
+                return "parquet";
+            }
+
+            @Override
+            public List<String> fileExtensions() {
+                return List.of(".parquet");
+            }
+
+            @Override
+            public AggregatePushdownSupport aggregatePushdownSupport() {
+                return support;
+            }
+
+            @Override
+            public void close() {}
+        }, null, null);
+        return registry;
     }
 }

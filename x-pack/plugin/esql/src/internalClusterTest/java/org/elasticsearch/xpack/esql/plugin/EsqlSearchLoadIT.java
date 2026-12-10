@@ -258,6 +258,28 @@ public class EsqlSearchLoadIT extends AbstractExternalDataSourceIT {
         assertCoordinatorExternalQueryReportsSearchLoad(dataNode, coordinator, "FROM " + dataset + " | LIMIT 100");
     }
 
+    public void testExternalParquetStatsPushdownLeavesSearchLoadZero() throws Exception {
+        internalCluster().startNode();
+        String coordinator = internalCluster().startCoordinatingOnlyNode(Settings.EMPTY);
+        Path dir = createTempDir();
+        writeParquet(dir.resolve("a.parquet"), 1_000, 128);
+        String dataset = registerDataset("parquet_stats_load", StoragePath.fileUri(dir) + "/*.parquet", Map.of());
+
+        ThreadPool coordPool = internalCluster().getInstance(ThreadPool.class, coordinator);
+        var coordWorkers = (TaskExecutionTimeTrackingEsThreadPoolExecutor) coordPool.executor(EsqlPlugin.computePool());
+        long coordAttributedBefore = coordWorkers.getAttributedTaskExecutionTime();
+
+        try (
+            var response = client(coordinator).execute(
+                EsqlQueryAction.INSTANCE,
+                syncEsqlQueryRequest("FROM " + dataset + " | STATS c = COUNT(*)")
+            ).actionGet()
+        ) {
+            assertThat(response.searchLoad().loadNanos(), equalTo(0L));
+        }
+        assertThat(coordWorkers.getAttributedTaskExecutionTime() - coordAttributedBefore, equalTo(0L));
+    }
+
     private void assertCoordinatorExternalQueryReportsSearchLoad(String dataNode, String coordinator, String query) throws Exception {
         ThreadPool dataPool = internalCluster().getInstance(ThreadPool.class, dataNode);
         ThreadPool coordPool = internalCluster().getInstance(ThreadPool.class, coordinator);

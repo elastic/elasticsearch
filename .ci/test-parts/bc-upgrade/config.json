@@ -1,0 +1,7 @@
+{
+  "parts": 6,
+  "workers": 4,
+  "parallelProjectTasks": false,
+  "shardTargetSeconds": 720,
+  "maxShards": 1
+}

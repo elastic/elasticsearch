@@ -1,0 +1,26 @@
+{
+  "comment" : "Generated from config.json and durations.json in this directory, see .ci/test-parts/README.md. Do not edit.",
+  "parts" : 6,
+  "projects" : {
+    ":modules:ingest-geoip:qa:full-cluster-restart" : 5,
+    ":modules:ip-location:qa:full-cluster-restart" : 5,
+    ":qa:full-cluster-restart" : 4,
+    ":qa:rolling-upgrade" : 3,
+    ":x-pack:plugin:ent-search:qa:full-cluster-restart" : 6,
+    ":x-pack:plugin:eql:qa:mixed-node" : 5,
+    ":x-pack:plugin:esql:qa:server:mixed-cluster" : 5,
+    ":x-pack:plugin:inference:qa:mixed-cluster" : 6,
+    ":x-pack:plugin:inference:qa:rolling-upgrade" : 6,
+    ":x-pack:plugin:logsdb:qa:legacy-rolling-upgrade" : 5,
+    ":x-pack:plugin:logsdb:qa:rolling-upgrade" : 1,
+    ":x-pack:plugin:security:qa:multi-cluster" : 6,
+    ":x-pack:plugin:shutdown:qa:full-cluster-restart" : 6,
+    ":x-pack:plugin:shutdown:qa:rolling-upgrade" : 6,
+    ":x-pack:plugin:sql:qa:mixed-node" : 5,
+    ":x-pack:qa:full-cluster-restart" : 6,
+    ":x-pack:qa:rolling-upgrade" : 2,
+    ":x-pack:qa:rolling-upgrade-basic" : 6
+  },
+  "splits" : { },
+  "shards" : { }
+}

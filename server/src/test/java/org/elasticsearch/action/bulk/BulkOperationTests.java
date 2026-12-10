@@ -1623,6 +1623,7 @@ public class BulkOperationTests extends ESTestCase {
         bulkRequest.incrementalState(new BulkRequest.IncrementalState(shortCircuited, false));
         Set<ShardId> batchShards = ConcurrentCollections.newConcurrentSet();
         long totalCoordinatingBytesBefore = indexingPressure.stats().getTotalCoordinatingBytes();
+        long totalCoordinatingRequestsBefore = indexingPressure.stats().getTotalCoordinatingRequests();
         AtomicLong sentBatchBytes = new AtomicLong();
         NodeClient client = getNodeClient((request, listener) -> {
             if (request.getBulkShardBatch() != null) {
@@ -1660,6 +1661,11 @@ public class BulkOperationTests extends ESTestCase {
             assertThat(scenario + " did not count the short-circuited batches", chargedBytes, greaterThan(sentBatchBytes.get()));
         }
         assertThat(scenario + " still counts batch bytes", pressure.getCurrentCoordinatingBytes(), equalTo(0L));
+        assertThat(
+            scenario + " counted batches as coordinating requests",
+            pressure.getTotalCoordinatingRequests(),
+            equalTo(totalCoordinatingRequestsBefore)
+        );
         return new BatchResult(response.get(), failure.get(), batchShards);
     }
 

@@ -479,12 +479,11 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
         }
 
         Map<ShardId, Releasable> undispatchedBatches = new HashMap<>(shardBatches.size());
-        shardBatches.forEach(
-            (shardId, batch) -> undispatchedBatches.put(
-                shardId,
-                Releasables.wrap(batch, indexingPressure.markCoordinatingOperationStarted(0, batch.ramBytesUsed(), true))
-            )
-        );
+        shardBatches.forEach((shardId, batch) -> {
+            IndexingPressure.Coordinating batchPressure = indexingPressure.createCoordinatingOperation(true);
+            batchPressure.addBytes(batch.ramBytesUsed());
+            undispatchedBatches.put(shardId, Releasables.wrap(batch, batchPressure));
+        });
         try {
             BatchModeRouter.validateBatchAlignment(requestsByShard, shardBatches);
 

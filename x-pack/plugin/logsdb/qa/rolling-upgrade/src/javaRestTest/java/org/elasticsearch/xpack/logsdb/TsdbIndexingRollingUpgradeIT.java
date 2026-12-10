@@ -20,6 +20,7 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.test.rest.ObjectPath;
+import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
 
@@ -222,7 +223,7 @@ public class TsdbIndexingRollingUpgradeIT extends AbstractLogsdbRollingUpgradeTe
             assertThat(column(response, rows.getFirst(), "max_rx"), notNullValue());
         }
         if (clusterSupportsEsql("metrics_info_command")) {
-            Map<String, Object> response = esql("TS " + dataStreamName + " | METRICS_INFO | SORT metric_name | LIMIT 10");
+            Map<String, Object> response = esqlInfo("TS " + dataStreamName + " | METRICS_INFO | SORT metric_name | LIMIT 10");
             List<List<Object>> rows = ObjectPath.evaluate(response, "values");
             assertThat(rows, hasSize(2));
             assertThat(column(response, rows.get(0), "metric_name"), equalTo("k8s.pod.network.rx"));
@@ -235,7 +236,7 @@ public class TsdbIndexingRollingUpgradeIT extends AbstractLogsdbRollingUpgradeTe
         if (clusterSupportsEsql("ts_info_command")) {
             // Every document has its own uid, so there are far more series than the limit. The limit is pushed down to
             // TS_INFO, which sends it to the data nodes with the plan.
-            Map<String, Object> response = esql("TS " + dataStreamName + " | TS_INFO | KEEP metric_name, data_stream | LIMIT 10");
+            Map<String, Object> response = esqlInfo("TS " + dataStreamName + " | TS_INFO | KEEP metric_name, data_stream | LIMIT 10");
             List<List<Object>> rows = ObjectPath.evaluate(response, "values");
             assertThat(rows, hasSize(10));
             for (List<Object> row : rows) {
@@ -257,8 +258,25 @@ public class TsdbIndexingRollingUpgradeIT extends AbstractLogsdbRollingUpgradeTe
     }
 
     private static Map<String, Object> esql(String query) throws IOException {
+        return esql(JsonXContent.contentBuilder().startObject().field("query", query).endObject());
+    }
+
+    /**
+     * Runs a query with {@code METRICS_INFO} or {@code TS_INFO}. A new node reads the most recent day for these commands unless
+     * the request filter has a time range, and returns a warning when it does so, which fails the request. The documents are an
+     * hour old, so the filter covers them.
+     */
+    private static Map<String, Object> esqlInfo(String query) throws IOException {
+        XContentBuilder body = JsonXContent.contentBuilder().startObject().field("query", query);
+        body.startObject("filter").startObject("range").startObject("@timestamp");
+        body.field("gte", "now-6h").field("lte", "now");
+        body.endObject().endObject().endObject();
+        return esql(body.endObject());
+    }
+
+    private static Map<String, Object> esql(XContentBuilder body) throws IOException {
         Request request = new Request("POST", "/_query");
-        request.setJsonEntity(Strings.toString(JsonXContent.contentBuilder().startObject().field("query", query).endObject()));
+        request.setJsonEntity(Strings.toString(body));
         Response response = client().performRequest(request);
         assertOK(response);
         return entityAsMap(response);

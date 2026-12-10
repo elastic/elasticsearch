@@ -915,6 +915,7 @@ public final class DateFieldMapper extends FieldMapper {
         @Override
         public Query distanceFeatureQuery(Object origin, String pivot, SearchExecutionContext context) {
             failIfNotIndexedNorDocValuesFallback(context);
+            failIfNoDocValuesForDistanceFeature();
             long originLong = parseToLong(origin, true, null, null, context::nowInMillis);
             TimeValue pivotTime = TimeValue.parseTimeValue(pivot, "distance_feature.pivot");
             long pivotLong = resolution.convert(pivotTime);
@@ -1273,7 +1274,7 @@ public final class DateFieldMapper extends FieldMapper {
     }
 
     @Override
-    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<String> relativeKeys) {
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
         // ignore_malformed is not enforced by mapColumnBatch — it falls back per document at parse time.
         return docValuesParameters.enabled();
     }

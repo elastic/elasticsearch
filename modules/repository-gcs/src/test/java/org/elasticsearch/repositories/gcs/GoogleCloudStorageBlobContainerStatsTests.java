@@ -128,10 +128,7 @@ public class GoogleCloudStorageBlobContainerStatsTests extends ESTestCase {
         httpServer = MockHttpServer.createHttp(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
         httpServer.start();
         // Override retry strategy to dump threads on SocketTimeoutException
-        googleCloudStorageService = new GoogleCloudStorageService(
-            ClusterServiceUtils.createClusterService(threadPool),
-            TestProjectResolvers.DEFAULT_PROJECT_ONLY
-        ) {
+        var clientBuilder = new GoogleCloudStorageClientBuilder() {
             @Override
             protected StorageRetryStrategy getRetryStrategy() {
                 return ShouldRetryDecorator.decorate(
@@ -147,6 +144,15 @@ public class GoogleCloudStorageBlobContainerStatsTests extends ESTestCase {
                 );
             }
         };
+        var clusterService = ClusterServiceUtils.createClusterService(threadPool);
+        googleCloudStorageService = new GoogleCloudStorageService(
+            clusterService.getSettings(),
+            new GoogleCloudStorageClientsManager(
+                clusterService,
+                clientBuilder,
+                TestProjectResolvers.DEFAULT_PROJECT_ONLY.supportsMultipleProjects()
+            )
+        );
         googleCloudStorageHttpHandler = new GoogleCloudStorageHttpHandler(BUCKET);
         httpServer.createContext("/", new RequestLoggingHttpHandler(googleCloudStorageHttpHandler));
         httpServer.createContext("/token", new RequestLoggingHttpHandler(new FakeOAuth2HttpHandler()));

@@ -13,7 +13,7 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.BitArray;
 import org.elasticsearch.common.util.$Hash$Table;
-$if(int)$
+$if(runs)$
 import org.elasticsearch.compute.aggregation.GroupRuns;
 $endif$
 import org.elasticsearch.compute.aggregation.GroupingAggregatorFunction;
@@ -72,7 +72,7 @@ $endif$
      */
     private boolean seenNull;
 
-$if(int)$
+$if(runs)$
     /**
      * Scratch for the runs of the page being added, reused for every page.
      */
@@ -158,7 +158,7 @@ $if(hasVector)$
             }
             return;
         }
-$if(int)$
+$if(runs)$
         if (vector.getPositionCount() > 0) {
             addRuns(vector, addInput);
             return;
@@ -219,7 +219,7 @@ $endif$
     }
 $endif$
 
-$if(int)$
+$if(runs)$
     /**
      * Path of {@link #add(Page, GroupingAggregatorFunction.AddInput)} for a vector page. Keys often arrive in runs of equal
      * adjacent values: the primary {@code index.sort.field} of the shard, a time series, or just a dominant value. This
@@ -711,7 +711,7 @@ $elseif(DoubleRange)$
         b.append(", size=").append(ByteSizeValue.ofBytes(hash.ramBytesUsed()));
 $endif$
         b.append(", seenNull=").append(seenNull);
-$if(int)$
+$if(runs)$
         if (runPages + rowByRowPages > 0) {
             b.append(", runPages=").append(runPages).append(", rowByRowPages=").append(rowByRowPages);
         }

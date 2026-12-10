@@ -8,23 +8,27 @@
 package org.elasticsearch.xpack.sql.logging;
 
 import org.elasticsearch.common.logging.activity.QueryCaptureContextBuilder;
-import org.elasticsearch.tasks.Task;
 import org.elasticsearch.xpack.sql.action.SqlQueryRequest;
 import org.elasticsearch.xpack.sql.action.SqlQueryResponse;
+import org.elasticsearch.xpack.sql.action.SqlQueryTask;
 
 public class SqlCaptureContextBuilder extends QueryCaptureContextBuilder<SqlCaptureContext, SqlQueryRequest, SqlQueryResponse> {
 
-    public SqlCaptureContextBuilder(Task task, SqlQueryRequest request) {
+    // The task as its own type: it carries the index pattern of the query
+    private final SqlQueryTask sqlTask;
+
+    public SqlCaptureContextBuilder(SqlQueryTask task, SqlQueryRequest request) {
         super(task, request);
+        this.sqlTask = task;
     }
 
     @Override
     public SqlCaptureContext build(SqlQueryResponse response) {
-        return new SqlCaptureContext(task, request, elapsed(), response);
+        return new SqlCaptureContext(sqlTask, request, elapsed(), response);
     }
 
     @Override
     public SqlCaptureContext build(Exception e) {
-        return new SqlCaptureContext(task, request, elapsed(), e);
+        return new SqlCaptureContext(sqlTask, request, elapsed(), e);
     }
 }

@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.streaming;
 
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xcontent.ToXContent;
@@ -21,6 +22,7 @@ import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
 
 import java.io.IOException;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -40,6 +42,7 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_TOTAL_PAGES;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_TOTAL_ROWS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_WARNINGS;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_ZONE_ID;
 
 final class StreamMetadataDocument {
 
@@ -62,13 +65,12 @@ final class StreamMetadataDocument {
             .field(STREAM_ID_FIELD, metadata.streamId())
             .field(PAGE_SEQ_FIELD, METADATA_PAGE_SEQ)
             .field(STREAM_TASK, metadata.taskId().toString())
+            .field(STREAM_EXPIRATION_TIME_FIELD, metadata.expiration().toEpochMilli())
+            .field(STREAM_ZONE_ID, metadata.zoneId().getId())
             .field(STREAM_STATUS, metadata.status().name())
             .field(STREAM_COLUMNS, Strings.toString(columns))
             .field(STREAM_HEADERS, Strings.toString(jsonBuilder().map(metadata.headers())))
             .field(STREAM_WARNINGS, Strings.toString(jsonBuilder().value(metadata.warnings())));
-        if (metadata.expiration() != null) {
-            source.field(STREAM_EXPIRATION_TIME_FIELD, metadata.expiration().toEpochMilli());
-        }
         StreamMetadata.StreamCompletionInfo completion = metadata.completionInfo();
         if (completion != null) {
             source.field(STREAM_PARTIAL, completion.partial()).field(STREAM_TOOK, completion.tookMillis());
@@ -85,7 +87,11 @@ final class StreamMetadataDocument {
         return source.endObject();
     }
 
+    @Nullable
     static StreamMetadata fromSource(Map<String, Object> source) throws IOException {
+        if ((source.get(PAGE_SEQ_FIELD) instanceof Number seq && seq.longValue() == METADATA_PAGE_SEQ) == false) {
+            return null;
+        }
         StreamMetadata.StreamCompletionInfo completion = null;
         if (source.containsKey(STREAM_PARTIAL)) {
             completion = new StreamMetadata.StreamCompletionInfo(
@@ -119,7 +125,8 @@ final class StreamMetadataDocument {
         return new StreamMetadata(
             (String) source.get(STREAM_ID_FIELD),
             new TaskId((String) source.get(STREAM_TASK)),
-            source.get(STREAM_EXPIRATION_TIME_FIELD) instanceof Number expiration ? Instant.ofEpochMilli(expiration.longValue()) : null,
+            Instant.ofEpochMilli(((Number) source.get(STREAM_EXPIRATION_TIME_FIELD)).longValue()),
+            ZoneId.of((String) source.get(STREAM_ZONE_ID)),
             columns,
             headers,
             warnings,

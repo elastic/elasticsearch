@@ -14,7 +14,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.hamcrest.Matchers.containsString;
 
-public class ColumnarNullFailureReportingTests extends AbstractColumnarNullContractTestCase {
+public class ColumnarNullFailureReportingTests extends AbstractColumnarContractTestCase {
 
     public void testFailureNamesTheScenarioTheStrategyAndTheConfiguration() {
         final AssertionError error = expectThrows(

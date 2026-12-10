@@ -31,6 +31,12 @@ final class DataNodeComputeResponse extends TransportResponse {
     private static final TransportVersion ESQL_DOCUMENTS_FOUND_AND_VALUES_LOADED = TransportVersion.fromName(
         "esql_documents_found_and_values_loaded"
     );
+    static final TransportVersion ESQL_DATA_NODE_LOAD = TransportVersion.fromName("esql_data_node_load");
+
+    /**
+     * The value of {@link #nodeQueueSize()} and {@link #serviceTimeEWMA()} when the data node didn't report its load.
+     */
+    static final int UNKNOWN_LOAD = -1;
 
     /** Also guards the sink creation by the data node request; see {@link ExchangeService#SINK_CREATED_BY_DATA_REQUEST}. */
     private static final TransportVersion ESQL_DATA_NODE_PAGES_SENT = TransportVersion.fromName("esql_data_node_exchange_protocol");
@@ -38,26 +44,50 @@ final class DataNodeComputeResponse extends TransportResponse {
     private final Map<ShardId, Exception> shardLevelFailures;
     /** Pages the data node pushed through its exchange sink, or -1 when unknown (older nodes); see {@link #pagesSent()}. */
     private final long pagesSent;
+    private final int nodeQueueSize;
+    private final long serviceTimeEWMA;
 
     DataNodeComputeResponse(DriverCompletionInfo completionInfo, Map<ShardId, Exception> shardLevelFailures) {
         this(completionInfo, shardLevelFailures, -1);
     }
 
     DataNodeComputeResponse(DriverCompletionInfo completionInfo, Map<ShardId, Exception> shardLevelFailures, long pagesSent) {
+        this(completionInfo, shardLevelFailures, pagesSent, UNKNOWN_LOAD, UNKNOWN_LOAD);
+    }
+
+    private DataNodeComputeResponse(
+        DriverCompletionInfo completionInfo,
+        Map<ShardId, Exception> shardLevelFailures,
+        long pagesSent,
+        int nodeQueueSize,
+        long serviceTimeEWMA
+    ) {
         this.completionInfo = completionInfo;
         this.shardLevelFailures = shardLevelFailures;
         this.pagesSent = pagesSent;
+        this.nodeQueueSize = nodeQueueSize;
+        this.serviceTimeEWMA = serviceTimeEWMA;
     }
 
     DataNodeComputeResponse(StreamInput in, ThreadContext threadContext) throws IOException {
         if (supportsCompletionInfo(in.getTransportVersion())) {
             this.completionInfo = DriverCompletionInfo.readFrom(in, threadContext);
             this.shardLevelFailures = in.readMap(ShardId::new, StreamInput::readException);
+            if (in.getTransportVersion().supports(ESQL_DATA_NODE_LOAD)) {
+                this.nodeQueueSize = in.readInt();
+                this.serviceTimeEWMA = in.readLong();
+            } else {
+                this.nodeQueueSize = UNKNOWN_LOAD;
+                this.serviceTimeEWMA = UNKNOWN_LOAD;
+            }
             this.pagesSent = in.getTransportVersion().supports(ESQL_DATA_NODE_PAGES_SENT) ? in.readZLong() : -1;
             return;
         }
+        this.nodeQueueSize = UNKNOWN_LOAD;
+        this.serviceTimeEWMA = UNKNOWN_LOAD;
         if (DataNodeComputeHandler.supportShardLevelRetryFailure(in.getTransportVersion())) {
             this.completionInfo = new DriverCompletionInfo(
+                0,
                 0,
                 0,
                 0,
@@ -88,6 +118,10 @@ final class DataNodeComputeResponse extends TransportResponse {
         if (supportsCompletionInfo(out.getTransportVersion())) {
             completionInfo.writeTo(out);
             out.writeMap(shardLevelFailures, (o, v) -> v.writeTo(o), StreamOutput::writeException);
+            if (out.getTransportVersion().supports(ESQL_DATA_NODE_LOAD)) {
+                out.writeInt(nodeQueueSize);
+                out.writeLong(serviceTimeEWMA);
+            }
             if (out.getTransportVersion().supports(ESQL_DATA_NODE_PAGES_SENT)) {
                 out.writeZLong(pagesSent);
             }
@@ -123,5 +157,27 @@ final class DataNodeComputeResponse extends TransportResponse {
      */
     long pagesSent() {
         return pagesSent;
+    }
+
+    /**
+     * This response with the load of the data node's {@code esql_worker} pool, see {@link ReplicaSelectionStats}.
+     */
+    DataNodeComputeResponse withNodeLoad(int queueSize, long executionTimeEWMA) {
+        return new DataNodeComputeResponse(completionInfo, shardLevelFailures, pagesSent, queueSize, executionTimeEWMA);
+    }
+
+    /**
+     * The tasks queued in the data node's {@code esql_worker} pool when it answered, or {@link #UNKNOWN_LOAD}.
+     */
+    int nodeQueueSize() {
+        return nodeQueueSize;
+    }
+
+    /**
+     * The EWMA of the execution time of the tasks of the data node's {@code esql_worker} pool in nanoseconds, or
+     * {@link #UNKNOWN_LOAD}.
+     */
+    long serviceTimeEWMA() {
+        return serviceTimeEWMA;
     }
 }

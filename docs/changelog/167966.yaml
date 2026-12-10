@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 167966
+summary: Split time-series rate queries by tsid range
+type: enhancement

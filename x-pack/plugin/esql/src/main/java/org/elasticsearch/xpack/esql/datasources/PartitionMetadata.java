@@ -531,7 +531,7 @@ public final class PartitionMetadata {
      * do not fit rather than falling on every file the schema's listing did not reach.
      */
     @Nullable
-    private static Object under(@Nullable String token, DataType declared) {
+    static Object under(@Nullable String token, DataType declared) {
         if (token == null) {
             return null;
         }

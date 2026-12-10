@@ -78,8 +78,8 @@ public class EsQueryExec extends LeafExec {
             request = () -> source(session, false).sort(SortBuilders.pitTiebreaker());
             client = new PITAwareQueryClient(session);
         } else {
-            // endpoint - fetch all source
-            request = () -> source(session, true).fetchSource(FetchSourceContext.FETCH_SOURCE);
+            // endpoint - fetch all source, unless the caller reads none
+            request = () -> source(session, true).fetchSource(FetchSourceContext.of(session.configuration().fetchSource()));
             client = new BasicQueryClient(session);
         }
         boolean reverse = shouldReverse(request);

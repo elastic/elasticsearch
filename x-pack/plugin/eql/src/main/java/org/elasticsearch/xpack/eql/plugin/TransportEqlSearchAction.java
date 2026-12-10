@@ -378,6 +378,7 @@ public final class TransportEqlSearchAction extends HandledTransportAction<EqlSe
                 // supplied it, so the engine skips its own resolution; null (every other caller) means self-resolve.
                 request.takePreResolvedFieldCaps(),
                 request.ccsMinimizeRoundtrips(),
+                request.fetchSource(),
                 request.externalPointInTime()
             );
             planExecutor.eql(cfg, request.query(), params, wrap(r -> {

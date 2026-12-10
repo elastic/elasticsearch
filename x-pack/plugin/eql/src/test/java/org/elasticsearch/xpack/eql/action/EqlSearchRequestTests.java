@@ -195,6 +195,14 @@ public class EqlSearchRequestTests extends AbstractBWCSerializationTestCase<EqlS
         assertThat(e.validationErrors(), contains(startsWith("invalid external point in time id: ")));
     }
 
+    public void testTurningOffTheSourceIsCoordinatorLocal() throws IOException {
+        EqlSearchRequest request = createTestInstance();
+        assertTrue(request.fetchSource());
+        assertTrue(copyInstance(request).fetchSource());
+        request.fetchSource(false);
+        expectThrows(AssertionError.class, () -> copyInstance(request));
+    }
+
     @Override
     protected Writeable.Reader<EqlSearchRequest> instanceReader() {
         return EqlSearchRequest::new;

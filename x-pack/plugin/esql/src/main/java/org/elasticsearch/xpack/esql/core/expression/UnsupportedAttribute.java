@@ -208,8 +208,7 @@ public final class UnsupportedAttribute extends FieldAttribute implements Unreso
      * type ES|QL does not support, a column the {@code EQL} command cannot extract, and a merge whose inputs either have such a
      * column or lack the column. Any other unsupported column, such as a type conflict between subqueries, may hold values, and
      * is {@code false} by default. Only analysis on the coordinator reads it, so it is not serialized and a deserialized attribute is
-     * never marked. For the same reason it is not part of {@link #equals} and {@link #hashCode}: an attribute equals its
-     * serialized copy.
+     * never marked.
      */
     public boolean isAlwaysNull() {
         return alwaysNull;
@@ -227,13 +226,16 @@ public final class UnsupportedAttribute extends FieldAttribute implements Unreso
 
     @Override
     protected int innerHashCode(boolean ignoreIds) {
-        return Objects.hash(super.innerHashCode(ignoreIds), hasCustomMessage, message);
+        return Objects.hash(super.innerHashCode(ignoreIds), hasCustomMessage, message, alwaysNull);
     }
 
     @Override
     protected boolean innerEquals(Object o, boolean ignoreIds) {
         var other = (UnsupportedAttribute) o;
-        return super.innerEquals(other, ignoreIds) && hasCustomMessage == other.hasCustomMessage && Objects.equals(message, other.message);
+        return super.innerEquals(other, ignoreIds)
+            && hasCustomMessage == other.hasCustomMessage
+            && Objects.equals(message, other.message)
+            && alwaysNull == other.alwaysNull;
     }
 
     /**

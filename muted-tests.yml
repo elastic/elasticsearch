@@ -682,3 +682,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testCancelAtARandomMoment
   issue: https://github.com/elastic/elasticsearch/issues/169670
+- class: org.elasticsearch.xpack.esql.streaming.SystemIndexStreamDeleterIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testBulkFailureStopsLaterBulks
+  issue: https://github.com/elastic/elasticsearch/issues/169677

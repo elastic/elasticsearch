@@ -766,6 +766,8 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         client(coordinator).execute(EsqlAsyncStopAction.INSTANCE, new AsyncStopRequest(asyncId), ActionListener.wrap(response -> {
             synchronized (lock) {
                 if (abandoned[0] == false) {
+                    // AsyncResultsService decRefs its ref in finally after onResponse returns; retain a ref for the caller
+                    // (like AbstractClient.RefCountedFuture), or skip when abandoned so that finally drops it to 0.
                     response.mustIncRef();
                     received[0] = response;
                     stopFuture.onResponse(response);

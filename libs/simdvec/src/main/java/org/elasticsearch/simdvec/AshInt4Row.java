@@ -16,7 +16,7 @@ package org.elasticsearch.simdvec;
  * these instructions do faster.
  *
  * <h2>Terms</h2>
- * Levels, codes, nibbles and raw scores are as in {@link AshFastScan}. In addition:
+ * Levels, codes, nibbles and raw scores are as in {@link AshFastScan}, except that a level here has 4 bits. In addition:
  * <ul>
  *   <li><b>row</b>: the code of one vector, {@link #rowBytes} bytes, one nibble per dimension.</li>
  *   <li><b>chunk</b>: {@link #CHUNK_DIMS} consecutive dimensions of a row, the 64 bytes of one load. A row ends in a full

@@ -17,19 +17,21 @@ import java.util.Optional;
 
 public interface DataExtractor {
 
-    record Result(SearchInterval searchInterval, Optional<InputStream> data, List<LinkedClusterState> linkedClusterStates, long rowCount) {
+    /** One batch of extracted data. ES|QL extractors return the subtype {@code EsqlResult}, which also carries the row count. */
+    interface Result {
+        SearchInterval searchInterval();
 
-        // MUST FIX before production: rowCount is ES|QL-specific; move to an ES|QL result type and drop from this shared record.
-        // See https://github.com/elastic/elasticsearch/issues/161207
-        /** {@code rowCount} value for extractors that do not report the number of extracted rows (e.g. the DSL extractors). */
-        public static final long ROW_COUNT_UNKNOWN = -1L;
+        Optional<InputStream> data();
 
-        public Result {
+        List<LinkedClusterState> linkedClusterStates();
+    }
+
+    /** The result of every extractor that does not need to report anything beyond the data itself. */
+    record DataResult(SearchInterval searchInterval, Optional<InputStream> data, List<LinkedClusterState> linkedClusterStates)
+        implements
+            Result {
+        public DataResult {
             linkedClusterStates = List.copyOf(Objects.requireNonNull(linkedClusterStates));
-        }
-
-        public Result(SearchInterval searchInterval, Optional<InputStream> data, List<LinkedClusterState> linkedClusterStates) {
-            this(searchInterval, data, linkedClusterStates, ROW_COUNT_UNKNOWN);
         }
     }
 

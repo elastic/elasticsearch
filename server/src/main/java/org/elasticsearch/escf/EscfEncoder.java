@@ -118,6 +118,9 @@ public final class EscfEncoder implements SourceBatchEncoder {
     /** Element buffers reused by every top-level array this encoder packs on the Jackson path. */
     private final SourceBatchEncodeHelper.ArrayScratch arrayScratch = new SourceBatchEncodeHelper.ArrayScratch();
 
+    /** As {@link #arrayScratch}, for every array of the documents walked directly. */
+    private final EscfArrayAccumulators arrayAccumulators = new EscfArrayAccumulators();
+
     public EscfEncoder() {
         this(BytesRefRecycler.NON_RECYCLING_INSTANCE, true);
     }
@@ -278,7 +281,8 @@ public final class EscfEncoder implements SourceBatchEncoder {
                 rawTextMode,
                 floatElementPaths,
                 floatArrayColumns,
-                doubleBuffer
+                doubleBuffer,
+                arrayAccumulators
             );
             docParser.parseDocument(buf, offset, len, handler);
             row.finishRow();
@@ -287,10 +291,12 @@ public final class EscfEncoder implements SourceBatchEncoder {
             // The handler may have written part of the row already; the next beginRow() discards it.
             // It may also have reported leaves to the sink, which the Jackson pass reports again.
             sink.reset();
+            arrayAccumulators.clear();
             logger.debug(() -> "Direct walk failed, falling back to Jackson: " + e.getMessage());
             return false;
         } catch (RuntimeException e) {
             sink.reset();
+            arrayAccumulators.clear();
             logger.warn("Unexpected direct walk failure, falling back to Jackson", e);
             return false;
         }

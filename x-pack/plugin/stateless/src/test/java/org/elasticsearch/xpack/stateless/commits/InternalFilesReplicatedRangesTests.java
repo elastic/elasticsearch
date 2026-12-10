@@ -10,10 +10,13 @@ package org.elasticsearch.xpack.stateless.commits;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.test.AbstractXContentSerializingTestCase;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xcontent.XContentParseException;
 import org.elasticsearch.xcontent.XContentParser;
+import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.stateless.commits.InternalFilesReplicatedRanges.InternalFileReplicatedRange;
 
 import java.io.IOException;
+import java.util.List;
 
 public class InternalFilesReplicatedRangesTests extends AbstractXContentSerializingTestCase<InternalFileReplicatedRange> {
 
@@ -45,5 +48,13 @@ public class InternalFilesReplicatedRangesTests extends AbstractXContentSerializ
     @Override
     protected InternalFileReplicatedRange doParseInstance(XContentParser parser) throws IOException {
         return InternalFileReplicatedRange.PARSER.parse(parser, null);
+    }
+
+    public void testParserRejectsInvalidRanges() throws IOException {
+        for (var range : List.of(new long[] { 0, 0 }, new long[] { -1, 10 }, new long[] { 0, 65_546 }, new long[] { 0, 40_000 })) {
+            try (var parser = createParser(JsonXContent.jsonXContent, "{\"position\":" + range[0] + ",\"length\":" + range[1] + "}")) {
+                expectThrows(XContentParseException.class, () -> InternalFileReplicatedRange.PARSER.parse(parser, null));
+            }
+        }
     }
 }

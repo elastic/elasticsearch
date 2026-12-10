@@ -546,6 +546,9 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         ColumnStatistics cs = orcStats[colId];
         long totalValues = cs.getNumberOfValues();
         long nullCount = rowCount - totalValues;
+        // Primitive leaves: getNumberOfValues() is the row-level non-null count. LIST/MAP report
+        // element counts, which are not a valid COUNT(col) / matchableColumn value_count.
+        final OptionalLong valueCount = type.getCategory().isPrimitive() ? OptionalLong.of(totalValues) : OptionalLong.empty();
         Object minVal = extractOrcMin(cs);
         Object maxVal = extractOrcMax(cs);
         long decodedBytes = decodedColumnBytes(cs);
@@ -554,6 +557,11 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
             @Override
             public OptionalLong nullCount() {
                 return OptionalLong.of(nullCount);
+            }
+
+            @Override
+            public OptionalLong valueCount() {
+                return valueCount;
             }
 
             @Override
@@ -739,6 +747,9 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
             long totalValues = cs.getNumberOfValues();
             long nullCount = stripe.getNumberOfRows() - totalValues;
             map.put(SourceStatisticsSerializer.columnNullCountKey(colName), nullCount);
+            if (children.get(i).getCategory().isPrimitive()) {
+                map.put(SourceStatisticsSerializer.columnValueCountKey(colName), totalValues);
+            }
             long columnSizeBytes = decodedColumnBytes(cs);
             if (columnSizeBytes >= 0) {
                 map.put(SourceStatisticsSerializer.columnSizeBytesKey(colName), columnSizeBytes);

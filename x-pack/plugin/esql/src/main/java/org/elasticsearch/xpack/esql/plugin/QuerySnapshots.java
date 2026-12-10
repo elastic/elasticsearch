@@ -10,10 +10,14 @@ package org.elasticsearch.xpack.esql.plugin;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.search.ClosePointInTimeRequest;
 import org.elasticsearch.action.search.OpenPointInTimeRequest;
+import org.elasticsearch.action.search.RenewPointInTimeRequest;
+import org.elasticsearch.action.search.RenewPointInTimeResponse;
 import org.elasticsearch.action.search.SearchContextId;
 import org.elasticsearch.action.search.TransportClosePointInTimeAction;
 import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
+import org.elasticsearch.action.search.TransportRenewPointInTimeAction;
 import org.elasticsearch.action.support.IndicesOptions;
+import org.elasticsearch.action.support.ListenerTimeouts;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.ParentTaskAssigningClient;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
@@ -26,11 +30,13 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.tasks.TaskManager;
+import org.elasticsearch.threadpool.ThreadPool;
 
 import java.util.function.Supplier;
 
 /**
- * Opens and closes the snapshot of a query, see {@link QuerySnapshot}.
+ * Opens, renews and closes the snapshot of a query, see {@link QuerySnapshot}.
  */
 final class QuerySnapshots {
     private static final Logger logger = LogManager.getLogger(QuerySnapshots.class);
@@ -62,12 +68,13 @@ final class QuerySnapshots {
     }
 
     /**
-     * Opens the point in time as a child of the query's task. It's closed if the task is cancelled, otherwise by
-     * {@link #close}.
+     * Opens the point in time as a child of the query's task, and renews it until it's closed. The caller closes it when the
+     * query ends. Otherwise it's closed when the task is cancelled, or at the first renewal after the task ends.
      */
     static void open(
         Client client,
         NamedWriteableRegistry registry,
+        TaskManager taskManager,
         String localNodeId,
         CancellableTask task,
         OpenPointInTimeRequest request,
@@ -88,11 +95,66 @@ final class QuerySnapshots {
                     owner
                 );
                 task.addListener(() -> close(client, snapshot));
+                scheduleRenewal(
+                    client,
+                    taskManager,
+                    task,
+                    parent,
+                    snapshot,
+                    new RenewPointInTimeRequest(response.getPointInTimeId(), request.keepAlive())
+                );
                 if (task.notifyIfCancelled(l) == false) {
                     l.onResponse(snapshot);
                 }
             })
         );
+    }
+
+    /**
+     * A quarter of the keep-alive. A renewal times out after half of that, so the readers survive one that fails.
+     */
+    static TimeValue renewalInterval(TimeValue keepAlive) {
+        return TimeValue.timeValueMillis(Math.max(1, keepAlive.millis() / 4));
+    }
+
+    /**
+     * Renews the point in time an interval after the previous renewal ended, so renewals don't pile up on a slow cluster. Once
+     * the query's task ended, it closes the snapshot instead.
+     */
+    private static void scheduleRenewal(
+        Client client,
+        TaskManager taskManager,
+        CancellableTask task,
+        TaskId parent,
+        QuerySnapshot snapshot,
+        RenewPointInTimeRequest request
+    ) {
+        ThreadPool threadPool = client.threadPool();
+        TimeValue interval = renewalInterval(request.keepAlive());
+        threadPool.schedule(() -> {
+            if (snapshot.isClosed()) {
+                return;
+            }
+            if (taskManager.getTask(task.getId()) != task) {
+                close(client, snapshot);
+                return;
+            }
+            ActionListener<RenewPointInTimeResponse> listener = ActionListener.runAfter(ActionListener.wrap(r -> {
+                if (r.renewed() < r.total()) {
+                    logger.debug("renewed [{}] of the [{}] readers of a query's snapshot", r.renewed(), r.total());
+                }
+            }, e -> logger.debug("failed to renew the point in time of a query's snapshot", e)),
+                () -> scheduleRenewal(client, taskManager, task, parent, snapshot, request)
+            );
+            TimeValue timeout = TimeValue.timeValueMillis(Math.max(1, interval.millis() / 2));
+            try (ThreadContext.StoredContext ignored = snapshot.owner().get()) {
+                new ParentTaskAssigningClient(client, parent).execute(
+                    TransportRenewPointInTimeAction.TYPE,
+                    request,
+                    ListenerTimeouts.wrapWithTimeout(threadPool, listener, timeout, threadPool.generic(), "renew a query's snapshot")
+                );
+            }
+        }, interval, threadPool.generic());
     }
 
     /**

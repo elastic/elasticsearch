@@ -113,6 +113,8 @@ The request and byte counts can differ from what AWS bills:
 - `request_count` doesn't include retries made inside the AWS SDK, so the actual request count can be higher.
 - `planning_requests` counts `LIST`, `HEAD`, and `GET` requests together, although AWS bills `LIST` requests at the higher `PUT` rate.
 - `bytes_read` includes bytes read from indices when the query also reads indices. {applies_to}`stack: preview 9.6` Bytes read from indices are only measured on nodes where `indices.store.metrics.enabled` is `true`.
+- For Parquet files, a `SORT ... | LIMIT` query can defer some columns until after sorting. Materializing those columns can fetch whole column chunks from the row groups that contain the surviving rows. Neither `bytes_read` nor `request_count` includes these reads, so the actual values can be higher.
+- {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` To see only the bytes read from external sources while the query ran, read `bytes_scanned` in `profile`. Like `bytes_read`, it doesn't include the columns read after sorting. It reflects skipped row groups, unread columns, and a `LIMIT` that stops early. The response omits `bytes_scanned` when the metered total is zero; don't substitute `bytes_planned`, which is the size of the file ranges the query planned to read. In 9.6, `bytes_scanned` is that planned size.
 
 ## Check bytes read for a query in {{kib}} [s3-kibana-bytes-read]
 

@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168690
+summary: Fold declared epoch stats on cold siblings
+type: bug

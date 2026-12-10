@@ -10,12 +10,15 @@
 package org.elasticsearch.index.mapper.blockloader.docvalues;
 
 import org.apache.lucene.index.BinaryDocValues;
+import org.apache.lucene.index.DocValuesSkipper;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.util.ArrayUtil;
 import org.elasticsearch.columnar.numeric.ColumnarNumericBinaryDocValues;
 import org.elasticsearch.columnar.numeric.NumericBinaryPayload;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.blockloader.ConstantNull;
+import org.elasticsearch.index.mapper.blockloader.docvalues.fn.RoundToLongsFromDocValuesBlockLoader;
 import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
 
 import java.io.IOException;
@@ -29,9 +32,19 @@ import java.io.IOException;
 public class ColumnarLongsBlockLoader extends BlockDocValuesReader.DocValuesBlockLoader {
 
     private final String fieldName;
+    @Nullable
+    private final long[] roundToPoints;
 
     public ColumnarLongsBlockLoader(String fieldName) {
+        this(fieldName, null);
+    }
+
+    /**
+     * Loads each value rounded down to one of {@code roundToPoints}, as {@link RoundToLongsFromDocValuesBlockLoader} does.
+     */
+    public ColumnarLongsBlockLoader(String fieldName, @Nullable long[] roundToPoints) {
         this.fieldName = fieldName;
+        this.roundToPoints = roundToPoints;
     }
 
     @Override
@@ -45,27 +58,53 @@ public class ColumnarLongsBlockLoader extends BlockDocValuesReader.DocValuesBloc
         if (dv == null) {
             return ConstantNull.COLUMN_READER;
         }
-        return new Reader(dv);
+        if (roundToPoints == null) {
+            return new Reader(dv, null, null);
+        }
+        try {
+            // A constant block holds one value per document.
+            DocValuesSkipper skipper = dv.docValues() instanceof ColumnarNumericBinaryDocValues columnar && columnar.isSingleValued()
+                ? columnar.skipper()
+                : null;
+            return new Reader(dv, roundToPoints, skipper);
+        } catch (IOException e) {
+            dv.close();
+            throw e;
+        }
     }
 
     @Override
     public String toString() {
-        return "ColumnarLongsFromDocValues[" + fieldName + "]";
+        return roundToPoints == null
+            ? "ColumnarLongsFromDocValues[" + fieldName + "]"
+            : "ColumnarRoundToLongsFromDocValues[" + fieldName + "]";
     }
 
     private static final class Reader extends BlockDocValuesReader {
         private final TrackingBinaryDocValues docValues;
+        @Nullable
+        private final long[] roundToPoints;
+        @Nullable
+        private final DocValuesSkipper skipper;
         private final long[][] decoded = { new long[8] };
         private int[] docIds = new int[0];
 
-        Reader(TrackingBinaryDocValues docValues) {
+        Reader(TrackingBinaryDocValues docValues, @Nullable long[] roundToPoints, @Nullable DocValuesSkipper skipper) {
             super(null);
             this.docValues = docValues;
+            this.roundToPoints = roundToPoints;
+            this.skipper = skipper;
         }
 
         @Override
         public Block read(BlockFactory factory, Docs docs, int offset, boolean nullsFiltered) throws IOException {
             final int count = docs.count() - offset;
+            if (skipper != null) {
+                Block constant = RoundToLongsFromDocValuesBlockLoader.tryConstantBlock(factory, docs, offset, roundToPoints, skipper);
+                if (constant != null) {
+                    return constant;
+                }
+            }
             // Values come out in the order they were written, not sorted ascending, so the block can't claim the order
             // longsFromDocValues promises.
             try (LongBuilder builder = factory.longs(count)) {
@@ -106,24 +145,28 @@ public class ColumnarLongsBlockLoader extends BlockDocValuesReader.DocValuesBloc
             }
             return columnar.bulkLongs(docIds, 0, count, docs.mayContainDuplicates(), (values, from, length) -> {
                 for (int i = from; i < from + length; i++) {
-                    builder.appendLong(values[i]);
+                    builder.appendLong(value(values[i]));
                 }
             });
         }
 
-        private static void readDoc(ColumnarNumericBinaryDocValues columnar, int doc, LongBuilder builder) throws IOException {
+        private long value(long value) {
+            return roundToPoints == null ? value : RoundToLongsFromDocValuesBlockLoader.roundTo(value, roundToPoints);
+        }
+
+        private void readDoc(ColumnarNumericBinaryDocValues columnar, int doc, LongBuilder builder) throws IOException {
             if (columnar.advanceExact(doc) == false) {
                 builder.appendNull();
                 return;
             }
             final int count = columnar.docValueCount();
             if (count == 1) {
-                builder.appendLong(columnar.valueAt(0));
+                builder.appendLong(value(columnar.valueAt(0)));
                 return;
             }
             builder.beginPositionEntry();
             for (int i = 0; i < count; i++) {
-                builder.appendLong(columnar.valueAt(i));
+                builder.appendLong(value(columnar.valueAt(i)));
             }
             builder.endPositionEntry();
         }
@@ -136,11 +179,11 @@ public class ColumnarLongsBlockLoader extends BlockDocValuesReader.DocValuesBloc
             }
             final int count = NumericBinaryPayload.decode(binary.binaryValue(), decoded);
             if (count == 1) {
-                builder.appendLong(decoded[0][0]);
+                builder.appendLong(value(decoded[0][0]));
             } else {
                 builder.beginPositionEntry();
                 for (int i = 0; i < count; i++) {
-                    builder.appendLong(decoded[0][i]);
+                    builder.appendLong(value(decoded[0][i]));
                 }
                 builder.endPositionEntry();
             }
@@ -158,7 +201,7 @@ public class ColumnarLongsBlockLoader extends BlockDocValuesReader.DocValuesBloc
 
         @Override
         public String toString() {
-            return "BlockDocValuesReader.ColumnarLongs";
+            return roundToPoints == null ? "BlockDocValuesReader.ColumnarLongs" : "BlockDocValuesReader.ColumnarRoundToLongs";
         }
     }
 }

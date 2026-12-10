@@ -55,6 +55,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.core.util.DateUtils;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
+import org.elasticsearch.xpack.esql.datasources.SchemaSampleStream;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SyntheticColumns;
 import org.elasticsearch.xpack.esql.datasources.TextAggregatePushdownSupport;
@@ -324,7 +325,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * {@code DateUtils.UTC_DATE_TIME_FORMATTER}). The downstream {@code DateFormatters.from} call
      * already defaults to {@link ZoneOffset#UTC} when the parsed accessor carries no zone, so the
      * extra {@code withZone} call would only allocate a second {@link DateFormatter} for no
-     * behavioural difference on this hot path.
+     * behavioural difference on this hot path. A zoned formatter also declines every
+     * {@link DateFormatter#tryParseMillis}, which would turn {@link #tryParseIsoDate} off.
      */
     private static final DateFormatter ISO_DATETIME_FAST_FORMATTER = DateFormatter.forPattern("strict_date_optional_time");
 
@@ -412,6 +414,40 @@ public class CsvFormatReader implements SegmentableFormatReader {
             result = result * 10 + (c - '0');
         }
         return result;
+    }
+
+    /** Longest cell {@link #tryParseIsoDate} takes: {@code YYYY-MM-DDTHH:MM:SS.fffffffff+HH:MM}. */
+    private static final int MAX_ISO_DATE_LENGTH = 35;
+
+    /**
+     * Allocation-free parse of a UTF-8 ISO-8601 date cell to the epoch millis or nanos the String path
+     * ({@code tryParseDatetime} / {@code tryParseDateNanos}) yields for a column without a format;
+     * {@link DateFormatter#DECLINED} defers to that path.
+     * Millis also take the {@link #tryParseSpaceSeparatedDatetimeMillis} shapes, with the space in {@code b} swapped
+     * for a {@code T} during the parse only.
+     */
+    static long tryParseIsoDate(byte[] b, int len, boolean nanos) {
+        if (nanos) {
+            return EsqlDataTypeConverter.DEFAULT_DATE_NANOS_FORMATTER.tryParseNanos(b, 0, len);
+        }
+        boolean space = (len == 19 || (len == 23 && b[19] == '.' && b[22] >= '0' && b[22] <= '9')) && b[10] == ' ';
+        if (space) {
+            b[10] = 'T';
+        }
+        long millis = ISO_DATETIME_FAST_FORMATTER.tryParseMillis(b, 0, len);
+        if (space) {
+            b[10] = ' ';
+        }
+        return millis;
+    }
+
+    /** Cheap necessary condition for {@link #tryParseIsoDate} to take a cell; one failing it is spared the UTF-8 copy. */
+    static boolean isIsoDateShaped(char[] buf, int start, int len, boolean nanos) {
+        return len >= 10
+            && len <= MAX_ISO_DATE_LENGTH
+            && buf[start + 4] == '-'
+            && (len == 10
+                || (len >= 19 && (buf[start + 10] == 'T' || (nanos == false && buf[start + 10] == ' ' && (len == 19 || len == 23)))));
     }
 
     static final String CONFIG_DELIMITER = "delimiter";
@@ -1804,17 +1840,16 @@ public class CsvFormatReader implements SegmentableFormatReader {
     private InferredSchema readSchema(StorageObject object, Consumer<String> warningSink, Consumer<WidenedColumn> widenedColumnSink)
         throws IOException {
         String sourceLocation = object.path().objectName();
-        InputStream stream = object.newStream();
-        // Abort rather than close: providers like S3 drain remaining bytes on close() to reuse
-        // the connection. We read only the schema prefix of what may be a multi-GB file, so
-        // draining would block for the full object transfer time. Schema results are cached,
-        // so discarding the connection here is acceptable. The abort is wrapped in a Closeable
-        // so try-with-resources attaches any abort-time error as a suppressed exception on the
-        // primary failure rather than replacing it.
-        try (stream) {
+        InputStream stream = SchemaSampleStream.open(object, schemaSampleBytes);
+        // A finished sample drains a short tail so the connection can return to the pool. A leftover
+        // past the pool threshold is dropped. A typed header, and a failed sample, abort.
+        boolean drain = false;
+        try {
             CsvLogicalRecordReader recordReader = openLeadingRecords(stream);
             if (options.headerRow() == false) {
-                return inferSchemaWithSyntheticNames(recordReader, sourceLocation, warningSink, widenedColumnSink);
+                InferredSchema inferred = inferSchemaWithSyntheticNames(recordReader, sourceLocation, warningSink, widenedColumnSink);
+                drain = true;
+                return inferred;
             }
             String headerLine = consumeHeaderLine(recordReader);
             if (headerLine == null) {
@@ -1836,7 +1871,10 @@ public class CsvFormatReader implements SegmentableFormatReader {
             }
             InferredSchema inferred = inferSchemaFromSample(headerLine, recordReader, sourceLocation, warningSink, widenedColumnSink);
             checkUniqueAttributeNames(inferred.schema());
+            drain = true;
             return inferred;
+        } finally {
+            SchemaSampleStream.release(stream, drain);
         }
     }
 
@@ -4616,7 +4654,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
         private final boolean directBlockPlain;
         /** True when the direct-to-block quoted (RFC 4180) path is eligible (decided once in {@link #read}). */
         private final boolean directBlockQuoted;
-        /** Per-projected-column reusable UTF-8 scratch for keyword/text fields; null until first use. */
+        /** Per-projected-column reusable UTF-8 scratch for keyword/text and date fields; null until first use. */
         private BytesRef[] keywordScratch;
         /** Reusable accumulator for quoted/escaped field content on the direct quoted path. */
         private StringBuilder quotedBuf;
@@ -7043,7 +7081,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
          * Direct-to-block field splitting and typed conversion for the plain (unquoted, unescaped,
          * non-bracket) path. Walks the record range {@code [from, to)} once, splitting on the delimiter,
          * and converts each projected field straight from its character range into the typed staging
-         * slots, with no per-cell {@link String} for integers, longs, doubles, or keyword/text values.
+         * slots, with no per-cell {@link String} for integers, longs, doubles, ISO-8601 dates, or keyword/text values.
          *
          * @return {@code true} if the row was accepted, {@code false} if rejected by the error policy
          */
@@ -7094,8 +7132,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
         /**
          * Converts the character range {@code [start, end)} of {@code line} for the given target type
          * and stores the result in the typed staging slot {@code bufIdx} (see {@link #appendStagedRow}).
-         * The hot numeric, double, and keyword types are parsed directly from the character range; the
-         * remaining types fall back to the shared {@link #emitConvertedStageField} path on a (cold)
+         * The hot numeric, double, keyword, and ISO-8601 date types are parsed directly from the character range; the
+         * remaining types and cells fall back to the shared {@link #emitConvertedStageField} path on a (cold)
          * substring so error handling and value semantics stay identical to the Jackson path.
          *
          * @return {@code true} if the field was accepted, {@code false} if a row-level error was
@@ -7207,10 +7245,25 @@ public class CsvFormatReader implements SegmentableFormatReader {
                         return emitConvertedStageField(new String(buf, start, len), bufIdx, dt);
                     }
                 }
+                case DATETIME, DATE_NANOS -> {
+                    // An ISO-8601 cell of a column without a format parses with no String; the rest keeps the String path.
+                    boolean nanos = dt == DataType.DATE_NANOS;
+                    if (datetimeFormatter == null
+                        && (declaredFormatters == null || declaredFormatters[bufIdx] == null)
+                        && isIsoDateShaped(buf, start, len, nanos)) {
+                        BytesRef utf8 = keywordRef(bufIdx, buf, start, len);
+                        long epoch = tryParseIsoDate(utf8.bytes, utf8.length, nanos);
+                        if (epoch != DateFormatter.DECLINED) {
+                            stageLongValue(bufIdx, epoch);
+                            return true;
+                        }
+                    }
+                    return emitConvertedStageField(new String(buf, start, len), bufIdx, dt);
+                }
                 // UNSIGNED_LONG must stay on this cold path: the LONG fast arm above accumulates a raw signed
                 // value and can neither sign-flip nor represent anything above Long.MAX_VALUE, so routing
                 // unsigned_long through it would silently corrupt exactly the (2^63, 2^64) values it exists for.
-                case UNSIGNED_LONG, DATETIME, DATE_NANOS, BOOLEAN, IP, VERSION, NULL -> {
+                case UNSIGNED_LONG, BOOLEAN, IP, VERSION, NULL -> {
                     return emitConvertedStageField(new String(buf, start, len), bufIdx, dt);
                 }
                 default -> throw new IllegalArgumentException("Unsupported data type: " + dt);
@@ -7296,7 +7349,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
          * {@link BytesRef} and returns it. The caller stages the reference in a typed staging slot and
          * the page builder copies the bytes synchronously on append, so reusing one scratch per column
          * across rows is safe (a distinct scratch per column avoids in-row aliasing between two
-         * keyword columns).
+         * keyword columns). A date column only parses the bytes, right away.
          */
         private BytesRef keywordRef(int bufIdx, char[] buf, int start, int len) {
             BytesRef ref = keywordScratch[bufIdx];

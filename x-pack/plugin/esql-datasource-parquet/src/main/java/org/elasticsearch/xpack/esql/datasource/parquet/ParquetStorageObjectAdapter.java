@@ -30,7 +30,6 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.NavigableMap;
 import java.util.concurrent.ExecutionException;
 import java.util.function.Supplier;
@@ -670,15 +669,11 @@ public class ParquetStorageObjectAdapter implements org.apache.parquet.io.InputF
             if (chunks == null) {
                 return false;
             }
-            Map.Entry<Long, ColumnChunkPrefetcher.PrefetchedChunk> entry = chunks.floorEntry(pos);
-            if (entry == null) {
+            ColumnChunkPrefetcher.PrefetchedChunk chunk = ColumnChunkPrefetcher.findCoveringChunk(chunks, pos, 1);
+            if (chunk == null) {
                 return false;
             }
-            ColumnChunkPrefetcher.PrefetchedChunk chunk = entry.getValue();
             long chunkEnd = chunk.offset() + chunk.length();
-            if (pos >= chunkEnd) {
-                return false;
-            }
             long availableInChunk = chunkEnd - pos;
             int copyLen = (int) Math.min(toRead, availableInChunk);
 

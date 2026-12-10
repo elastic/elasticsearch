@@ -13,7 +13,6 @@ import io.opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceResponse;
 import io.opentelemetry.proto.metrics.v1.Exemplar;
 
 import org.apache.lucene.util.BytesRef;
-import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
@@ -35,6 +34,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexSettings;
@@ -43,6 +43,7 @@ import org.elasticsearch.ingest.IngestService;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -56,7 +57,7 @@ import org.elasticsearch.xpack.oteldata.otlp.datapoint.TargetIndex;
 import org.elasticsearch.xpack.oteldata.otlp.docbuilder.ExemplarDocumentBuilder;
 import org.elasticsearch.xpack.oteldata.otlp.docbuilder.MappingHints;
 import org.elasticsearch.xpack.oteldata.otlp.docbuilder.MetricDocumentBuilder;
-import org.elasticsearch.xpack.oteldata.otlp.docbuilder.OTLPMetricBatchBuilder;
+import org.elasticsearch.xpack.oteldata.otlp.docbuilder.OTLPMetricBatchWriter;
 import org.elasticsearch.xpack.oteldata.otlp.proto.BufferedByteStringAccessor;
 
 import java.io.IOException;
@@ -146,10 +147,9 @@ public class OTLPMetricsTransportAction extends AbstractOTLPTransportAction {
 
         ProjectMetadata projectMetadata = clusterService.state().projectState(ProjectId.DEFAULT).metadata();
 
-        // A BulkRequest carries at most one pre-built batch (keyed by index-abstraction name), so the ESCF
-        // path requires all groups to target the same data stream. Groups targeting different data streams
-        // fall through to doc-mode. Within a single data stream, BatchModeRouter handles routing to
-        // multiple backing indices automatically via timestamp-based resolution.
+        // The ESCF path builds one pre-built batch per target data stream (keyed by index-abstraction name).
+        // Within a single data stream, BatchModeRouter handles routing to multiple backing indices automatically
+        // via timestamp-based resolution.
         List<DataPointGroupingContext.ResourceGroup> resourceGroups = new ArrayList<>(context.resourceGroups());
         List<DataPointGroupingContext.DataPointGroup> allGroups = new ArrayList<>();
         context.forEachGroup(allGroups::add);
@@ -161,17 +161,16 @@ public class OTLPMetricsTransportAction extends AbstractOTLPTransportAction {
         int totalItems = allGroups.stream().mapToInt(group -> group.dataPoints().size()).sum();
         ExpandedContentTracker expandedContentTracker = expandedContentTracker(request, totalItems);
         if (canUseBatchIndexing(exemplarIngestionEnabled, projectMetadata, allGroups)) {
-            String firstTarget = allGroups.getFirst().targetIndex().index();
             // Optimistically try to write every group as scalar ESCF columns in one pass, rather than first
             // scanning all groups to rule out non-scalar attributes/data points. If a later group turns out
-            // ineligible, tryAddEscfBatch discards everything it built and returns false; we then fall
+            // ineligible, tryAddEscfBatches discards everything it built and returns false; we then fall
             // through to the doc-mode loop below for the whole request, exactly as if canUseBatchIndexing
             // had returned false in the first place.
-            if (tryAddEscfBatch(bulkRequestBuilder, resourceGroups, firstTarget, expandedContentTracker)) {
-                logger.trace("built an ESCF batch of [{}] rows for [{}]", totalItems, firstTarget);
+            if (tryAddEscfBatches(bulkRequestBuilder, resourceGroups, expandedContentTracker)) {
+                logger.trace("built ESCF batches of [{}] data points", totalItems);
                 return context;
             }
-            logger.debug("[{}] is batch-indexed but a data point or attribute value is not expressible as ESCF columns", firstTarget);
+            logger.debug("targets are batch-indexed but a data point or attribute value is not expressible as ESCF columns");
         }
 
         MetricDocumentBuilder metricDocumentBuilder = new MetricDocumentBuilder(byteStringAccessor, defaultMappingHints);
@@ -218,11 +217,30 @@ public class OTLPMetricsTransportAction extends AbstractOTLPTransportAction {
         if (exemplarIngestionEnabled && hasExemplars(groups)) {
             return false;
         }
-        String firstTarget = groups.getFirst().targetIndex().index();
-        // Deliberately no data-dependent scalar-value check here: tryAddEscfBatch attempts the ESCF path
+        if (batchIndexingEnabled.isEnabled() == false || metricsBatchIndexingEnabled == false) {
+            return false;
+        }
+        // Deliberately no data-dependent scalar-value check here: tryAddEscfBatches attempts the ESCF path
         // optimistically and falls back to doc-mode for the whole request if it turns out ineligible.
-        return groups.stream().allMatch(group -> firstTarget.equals(group.targetIndex().index()))
-            && resolveEscfEligible(projectMetadata, firstTarget, groups);
+        Map<String, List<DataPointGroupingContext.DataPointGroup>> groupsByTarget = new HashMap<>();
+        for (DataPointGroupingContext.DataPointGroup group : groups) {
+            groupsByTarget.computeIfAbsent(group.targetIndex().index(), target -> new ArrayList<>()).add(group);
+        }
+        for (Map.Entry<String, List<DataPointGroupingContext.DataPointGroup>> entry : groupsByTarget.entrySet()) {
+            DataStream dataStream = resolveDataStream(projectMetadata, entry.getKey());
+            // Data stream not yet initialised → fall back to doc-mode so the first export creates it.
+            if (dataStream == null) {
+                return false;
+            }
+            // Bulk rejects pre-built batches when an ingest pipeline applies, so leave the request to doc-mode to run the pipelines.
+            if (hasIngestPipelines(projectMetadata, entry.getKey())) {
+                return false;
+            }
+            if (resolveEscfEligible(projectMetadata, dataStream, entry.getValue()) == false) {
+                return false;
+            }
+        }
+        return true;
     }
 
     static boolean hasExemplars(List<DataPointGroupingContext.DataPointGroup> groups) {
@@ -241,75 +259,80 @@ public class OTLPMetricsTransportAction extends AbstractOTLPTransportAction {
     // -------------------------------------------------------------------------
 
     /**
-     * Optimistically attempts to write every group in {@code resourceGroups} as ESCF columns into a single
-     * {@link OTLPMetricBatchBuilder}, registering the resulting batch on {@code bulkRequestBuilder} on
-     * success. Returns {@code false} without mutating {@code bulkRequestBuilder} if any group turns out
-     * ineligible (a non-scalar attribute) —
-     * {@link OTLPMetricBatchBuilder#buildMetricRows} discovers this the moment it tries to write the
+     * Optimistically attempts to write every group in {@code resourceGroups} as ESCF columns into one batch per
+     * target index via an {@link OTLPMetricBatchWriter}, registering the resulting batches on
+     * {@code bulkRequestBuilder} on success. Returns {@code false} without mutating {@code bulkRequestBuilder}
+     * if any group turns out ineligible (a non-scalar attribute) —
+     * {@link OTLPMetricBatchWriter#writeMetricRows} discovers this the moment it tries to write the
      * offending value, rather than this method scanning every group's data upfront. On failure, the
      * caller falls back to the doc-mode (XContent) path for the whole request.
      */
-    private boolean tryAddEscfBatch(
+    private boolean tryAddEscfBatches(
         BulkRequestBuilder bulkRequestBuilder,
         Collection<DataPointGroupingContext.ResourceGroup> resourceGroups,
-        String target,
         ExpandedContentTracker expandedContentTracker
     ) throws IOException {
-        // Collect the per-row IndexRequests locally; they are only added to the real bulkRequestBuilder
-        // (and the batch only registered) once every group has been written successfully, so a mid-batch
-        // failure leaves bulkRequestBuilder untouched and safe to replay via doc-mode.
-        int[] totalDataPoints = new int[1]; // needs to be an object because we update it from the lambda expression below
-        List<IndexRequest> indexRequests = new ArrayList<>();
-        try (OTLPMetricBatchBuilder batchBuilder = new OTLPMetricBatchBuilder(bytesRefRecycler, defaultMappingHints)) {
+        // IndexRequests are only created and added to bulkRequestBuilder (and the batches only registered) once
+        // every group has been written successfully, so a mid-batch failure leaves bulkRequestBuilder untouched
+        // and safe to replay via doc-mode.
+        try (OTLPMetricBatchWriter batchWriter = new OTLPMetricBatchWriter(bytesRefRecycler, defaultMappingHints)) {
             for (DataPointGroupingContext.ResourceGroup resourceGroup : resourceGroups) {
-                boolean ok = batchBuilder.buildMetricRows(resourceGroup, (group, dynamicTemplates, dynamicTemplateParams) -> {
-                    Instant tsTimestamp = DataStream.getCanonicalTimestampBound(
-                        Instant.ofEpochMilli(TimeUnit.NANOSECONDS.toMillis(group.getTimestampUnixNano()))
-                    );
-                    IndexRequest indexRequest = new IndexRequest(target).opType(DocWriteRequest.OpType.CREATE)
-                        .setRequireDataStream(true)
-                        .setIncludeSourceOnError(false)
-                        .setDynamicTemplates(dynamicTemplates)
-                        .setDynamicTemplateParams(dynamicTemplateParams)
-                        .setTimeSeriesTimestamp(tsTimestamp);
-                    // Source row will be attached after build() below.
-                    totalDataPoints[0] += group.dataPoints().size();
-                    indexRequests.add(indexRequest);
-                });
-                if (ok == false) {
+                if (batchWriter.writeMetricRows(resourceGroup) == false) {
                     return false;
                 }
             }
 
-            EscfBatch batch = batchBuilder.build();
-
-            // Guard against coordinator heap exhaustion on large fan-out OTLP exports (resource/scope
-            // attributes copied into every row mean the batch can be significantly larger than the
-            // incoming protobuf payload).
-            // TODO: make this more granular, this only tracks the bytes after the explosion might have already happened
+            Map<TargetIndex, EscfBatch> batches = batchWriter.build();
+            boolean registered = false;
             try {
-                expandedContentTracker.add(batch.ramBytesUsed(), indexRequests.size(), totalDataPoints[0]);
-            } catch (ElasticsearchStatusException e) {
-                batch.close();
-                throw e;
-            }
+                List<OTLPMetricBatchWriter.MetricRow> rows = batchWriter.rows();
+                // Guard against coordinator heap exhaustion on large fan-out OTLP exports (resource/scope
+                // attributes copied into every row mean the batches can be significantly larger than the
+                // incoming protobuf payload).
+                // TODO: make this more granular, this only tracks the bytes after the explosion might have already happened
+                long ramBytesUsed = 0;
+                for (EscfBatch batch : batches.values()) {
+                    ramBytesUsed += batch.ramBytesUsed();
+                }
+                int totalDataPoints = 0;
+                for (OTLPMetricBatchWriter.MetricRow row : rows) {
+                    totalDataPoints += row.dataPointCount();
+                }
+                expandedContentTracker.add(ramBytesUsed, rows.size(), totalDataPoints);
 
-            // Attach source rows now that the batch object is stable, then register the real requests.
-            for (int rowIndex = 0; rowIndex < indexRequests.size(); rowIndex++) {
-                IndexRequest indexRequest = indexRequests.get(rowIndex);
-                indexRequest.indexSource().setSourceRow(batch, rowIndex, XContentType.JSON);
-                bulkRequestBuilder.add(indexRequest);
-            }
+                for (OTLPMetricBatchWriter.MetricRow row : rows) {
+                    Instant tsTimestamp = DataStream.getCanonicalTimestampBound(
+                        Instant.ofEpochMilli(TimeUnit.NANOSECONDS.toMillis(row.timestampUnixNano()))
+                    );
+                    IndexRequest indexRequest = new IndexRequest(row.targetIndex().index()).opType(DocWriteRequest.OpType.CREATE)
+                        .setRequireDataStream(true)
+                        .setIncludeSourceOnError(false)
+                        .setDynamicTemplates(row.dynamicTemplates())
+                        .setDynamicTemplateParams(row.dynamicTemplateParams())
+                        .setTimeSeriesTimestamp(tsTimestamp);
+                    indexRequest.indexSource().setSourceRow(batches.get(row.targetIndex()), row.rowIndex(), XContentType.JSON);
+                    bulkRequestBuilder.add(indexRequest);
+                }
 
-            // Register the pre-built batch. BatchModeRouter will scatter it to shards and invoke
-            // ForIndexDimensions.indexShard(requests, batch), which calls ColumnarTsidCalculator to
-            // derive _tsid column-major (no pre-set tsid required on the IndexRequests).
-            // Ownership of the batch transfers to the bulk request here. OTLPMetricBatchBuilder.close() is
-            // a no-op after a successful build() (which transfers column ownership to the EscfBatch), so
-            // closing the builder below does NOT close or invalidate the batch; ownership passes to the
-            // bulk action, which releases it, and AbstractOTLPTransportAction releases it if the bulk is
-            // rejected before the action takes it.
-            bulkRequestBuilder.setPreBuiltBatches(Map.of(target, batch));
+                // Register the pre-built batches, keyed by the name their items target. BatchModeRouter will scatter
+                // each to shards and invoke ForIndexDimensions.indexShard(requests, batch), which calls
+                // ColumnarTsidCalculator to derive _tsid column-major (no pre-set tsid required on the IndexRequests).
+                // Ownership of the batches transfers to the bulk request here. OTLPMetricBatchWriter.close() is
+                // a no-op after a successful build() (which transfers column ownership to the EscfBatches), so
+                // closing the writer below does NOT close or invalidate the batches; ownership passes to the
+                // bulk action, which releases them, and AbstractOTLPTransportAction releases them if the bulk is
+                // rejected before the action takes them.
+                Map<String, SourceBatch> preBuiltBatches = Maps.newHashMapWithExpectedSize(batches.size());
+                for (Map.Entry<TargetIndex, EscfBatch> entry : batches.entrySet()) {
+                    preBuiltBatches.put(entry.getKey().index(), entry.getValue());
+                }
+                bulkRequestBuilder.setPreBuiltBatches(preBuiltBatches);
+                registered = true;
+            } finally {
+                if (registered == false) {
+                    Releasables.close(batches.values());
+                }
+            }
         }
         return true;
     }
@@ -372,35 +395,17 @@ public class OTLPMetricsTransportAction extends AbstractOTLPTransportAction {
         return tsidLayoutForIndex(projectMetadata, index, tsidLayouts);
     }
 
-    private boolean resolveEscfEligible(
+    private static boolean resolveEscfEligible(
         ProjectMetadata projectMetadata,
-        String dataStreamName,
-        List<DataPointGroupingContext.DataPointGroup> allGroups
+        DataStream dataStream,
+        List<DataPointGroupingContext.DataPointGroup> groups
     ) {
-        if (batchIndexingEnabled.isEnabled() == false || metricsBatchIndexingEnabled == false) {
-            return false;
-        }
-        DataStream dataStream = projectMetadata.dataStreams().get(dataStreamName);
-        if (dataStream == null) {
-            DataStreamAlias alias = projectMetadata.dataStreamAliases().get(dataStreamName);
-            if (alias != null && alias.getWriteDataStream() != null) {
-                dataStream = projectMetadata.dataStreams().get(alias.getWriteDataStream());
-            }
-        }
-        // Data stream not yet initialised → fall back to doc-mode so the first export creates it.
-        if (dataStream == null) {
-            return false;
-        }
-        // Bulk rejects pre-built batches when an ingest pipeline applies, so leave the request to doc-mode to run the pipelines.
-        if (hasIngestPipelines(projectMetadata, dataStreamName)) {
-            return false;
-        }
         // Determine which backing indices the batch actually targets based on document timestamps,
         // then verify each one supports ESCF (has dimensions and supports batch indexing). index.batch_indexing is deliberately
         // not checked: it only controls the conversion of JSON items in _bulk, not pre-built batches like the one built here.
-        long[] timestamps = new long[allGroups.size()];
-        for (int i = 0; i < allGroups.size(); i++) {
-            timestamps[i] = allGroups.get(i).getTimestampUnixNano();
+        long[] timestamps = new long[groups.size()];
+        for (int i = 0; i < groups.size(); i++) {
+            timestamps[i] = groups.get(i).getTimestampUnixNano();
         }
         for (Index index : dataStream.selectTimeSeriesWriteIndices(timestamps, projectMetadata)) {
             IndexMetadata im = projectMetadata.getIndexSafe(index);

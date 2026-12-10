@@ -11,6 +11,7 @@ import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.test.XContentTestUtils;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetReaderStatus;
@@ -125,7 +126,13 @@ public class ExternalSourceProfileIT extends AbstractExternalDataSourceIT {
                 // A single Parquet file is scanned, split into one or more row-group ranges.
                 assertEquals("exactly one file scanned", 1, profile.filesScanned());
                 assertThat("at least one split scanned", profile.splitsScanned(), greaterThanOrEqualTo(1));
-                assertThat("bytes scanned populated", profile.bytesScanned(), greaterThan(0L));
+                assertThat("planned bytes populated", profile.bytesPlanned(), greaterThan(0L));
+                // Not necessarily positive: planning fetches a file this small whole, with its footer, so the scan may read nothing.
+                assertEquals(
+                    "bytes scanned is what the scan read, not what was planned",
+                    externalScanStatuses(response).stream().mapToLong(AsyncExternalSourceOperator.Status::bytesRead).sum(),
+                    profile.bytesScanned()
+                );
                 assertThat("split discovery time should be metered", profile.splitDiscoveryNanos(), greaterThan(0L));
             }
         } finally {
@@ -136,7 +143,8 @@ public class ExternalSourceProfileIT extends AbstractExternalDataSourceIT {
     /**
      * A {@code COUNT(*)} that can be answered from the source's row-count metadata must not scan any
      * files: split discovery is skipped (see {@code ComputeService.canSkipSplitDiscovery}), so the
-     * scan counters stay at zero and are omitted from the profile JSON.
+     * scan counters stay at zero and are omitted from the profile JSON. The time and CPU of split discovery are reported as 0,
+     * not omitted.
      */
     public void testMetadataOnlyCountStarScansNoFiles() throws Exception {
         Path parquetFile = writeParquetFile(300, 25);
@@ -152,8 +160,16 @@ public class ExternalSourceProfileIT extends AbstractExternalDataSourceIT {
                 EsqlQueryProfile profile = response.getExecutionInfo().queryProfile();
                 assertEquals("metadata-only COUNT(*) must scan no files", 0, profile.filesScanned());
                 assertEquals("metadata-only COUNT(*) must scan no splits", 0, profile.splitsScanned());
+                assertEquals("metadata-only COUNT(*) must plan no bytes", 0L, profile.bytesPlanned());
                 assertEquals("metadata-only COUNT(*) must scan no bytes", 0L, profile.bytesScanned());
                 assertEquals("metadata-only COUNT(*) must have no split discovery time", 0L, profile.splitDiscoveryNanos());
+                assertEquals("metadata-only COUNT(*) must have no split discovery CPU", 0L, profile.splitDiscoveryCpuNanos());
+                // a zero is reported as a zero, not left out: a consumer summing the CPU components cannot tell it from absent
+                Map<String, Object> rendered = XContentTestUtils.convertToMap(response);
+                @SuppressWarnings("unchecked")
+                Map<String, Object> renderedProfile = (Map<String, Object>) rendered.get("profile");
+                XContentTestUtils.assertLongValueEquals(renderedProfile.get("split_discovery_cpu_nanos"), 0L);
+                XContentTestUtils.assertLongValueEquals(renderedProfile.get("split_discovery_nanos"), 0L);
             }
         } finally {
             Files.deleteIfExists(parquetFile);
@@ -201,6 +217,7 @@ public class ExternalSourceProfileIT extends AbstractExternalDataSourceIT {
                 // the exact split count also proves the scan stats are recorded once: if the top-level and
                 // fragment discovery paths ever both counted this source, splitsScanned would read 2.
                 assertEquals("cold COUNT(*) scans exactly one split", 1, profile.splitsScanned());
+                assertEquals("cold COUNT(*) plans the whole CSV file", Files.size(csvFile), profile.bytesPlanned());
                 assertEquals("cold COUNT(*) reads the whole CSV file", Files.size(csvFile), profile.bytesScanned());
                 assertEquals("cold COUNT(*) does not short-circuit warm", 0, profile.externalWarmAggregates());
                 assertThat("split discovery time should be metered", profile.splitDiscoveryNanos(), greaterThan(0L));
@@ -213,6 +230,7 @@ public class ExternalSourceProfileIT extends AbstractExternalDataSourceIT {
                 EsqlQueryProfile profile = response.getExecutionInfo().queryProfile();
                 assertEquals("warm COUNT(*) scans no files", 0, profile.filesScanned());
                 assertEquals("warm COUNT(*) scans no splits", 0, profile.splitsScanned());
+                assertEquals("warm COUNT(*) plans no bytes", 0L, profile.bytesPlanned());
                 assertEquals("warm COUNT(*) scans no bytes", 0L, profile.bytesScanned());
                 assertEquals("warm COUNT(*) must report exactly one aggregate served from stripes", 1, profile.externalWarmAggregates());
                 assertThat(

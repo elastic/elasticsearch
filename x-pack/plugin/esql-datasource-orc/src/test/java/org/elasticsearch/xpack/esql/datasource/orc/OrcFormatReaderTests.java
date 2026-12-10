@@ -93,6 +93,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 
 import static org.hamcrest.Matchers.allOf;
@@ -1513,6 +1514,7 @@ public class OrcFormatReaderTests extends ESTestCase {
         assertNotNull("Statistics should be present", range.statistics());
         assertEquals(3L, range.statistics().get("_stats.row_count"));
         assertEquals(0L, range.statistics().get("_stats.columns.id.null_count"));
+        assertEquals("primitive leaf value_count equals rowCount", 3L, range.statistics().get("_stats.columns.id.value_count"));
         assertNotNull("Column min should be present", range.statistics().get("_stats.columns.id.min"));
         assertNotNull("Column max should be present", range.statistics().get("_stats.columns.id.max"));
     }
@@ -3636,7 +3638,8 @@ public class OrcFormatReaderTests extends ESTestCase {
         var evIdStats = colStats.get("event.id");
         assertEquals(java.util.Optional.of(0L), evIdStats.minValue());
         assertEquals(java.util.Optional.of(1049L), evIdStats.maxValue());
-        assertEquals(java.util.OptionalLong.of(0L), evIdStats.nullCount());
+        assertEquals(OptionalLong.of(0L), evIdStats.nullCount());
+        assertEquals("primitive nested leaf value_count equals rowCount", OptionalLong.of(100L), evIdStats.valueCount());
 
         // event.action min/max are STRING; just assert presence rather than exact value.
         var evActionStats = colStats.get("event.action");
@@ -3647,6 +3650,59 @@ public class OrcFormatReaderTests extends ESTestCase {
         var topIdStats = colStats.get("id");
         assertEquals(java.util.Optional.of(0L), topIdStats.minValue());
         assertEquals(java.util.Optional.of(1049L), topIdStats.maxValue());
+        assertEquals(OptionalLong.of(100L), topIdStats.valueCount());
+    }
+
+    /**
+     * Primitive ORC leaves publish {@code valueCount == getNumberOfValues()}. LIST/MAP leaves
+     * withhold it — {@code getNumberOfValues()} is element-level and is not a row-level COUNT.
+     */
+    public void testPrimitiveValueCountHarvestedAtFileAndStripeGrain() throws Exception {
+        TypeDescription schema = TypeDescription.createStruct()
+            .addField("id", TypeDescription.createLong())
+            .addField("rare", TypeDescription.createDouble())
+            .addField("tags", TypeDescription.createList(TypeDescription.createLong()));
+
+        byte[] orcData = createOrcFile(schema, batch -> {
+            batch.size = 10;
+            LongColumnVector idCol = (LongColumnVector) batch.cols[0];
+            DoubleColumnVector rareCol = (DoubleColumnVector) batch.cols[1];
+            ListColumnVector tagsCol = (ListColumnVector) batch.cols[2];
+            LongColumnVector tagsChild = (LongColumnVector) tagsCol.child;
+            tagsChild.ensureSize(16, false);
+            rareCol.noNulls = false;
+            int tagSlot = 0;
+            for (int i = 0; i < 10; i++) {
+                idCol.vector[i] = i;
+                if (i < 4) {
+                    rareCol.vector[i] = i;
+                } else {
+                    rareCol.isNull[i] = true;
+                }
+                tagsCol.offsets[i] = tagSlot;
+                tagsCol.lengths[i] = 2;
+                tagsChild.vector[tagSlot++] = i;
+                tagsChild.vector[tagSlot++] = i + 100;
+            }
+            tagsCol.childCount = tagSlot;
+        });
+
+        OrcFormatReader reader = new OrcFormatReader(blockFactory);
+        StorageObject so = createStorageObject(orcData);
+        SourceMetadata metadata = reader.metadata(so);
+        var colStats = metadata.statistics().get().columnStatistics().orElseThrow();
+        assertEquals("no-null primitive: value_count == rowCount", OptionalLong.of(10L), colStats.get("id").valueCount());
+        assertEquals("primitive with nulls: value_count == numberOfValues", OptionalLong.of(4L), colStats.get("rare").valueCount());
+        assertEquals("LIST leaf must not publish value_count", OptionalLong.empty(), colStats.get("tags").valueCount());
+
+        List<SplitRange> ranges = reader.discoverSplitRanges(so);
+        assertFalse(ranges.isEmpty());
+        for (SplitRange range : ranges) {
+            Map<String, Object> stats = range.statistics();
+            assertEquals(10L, stats.get("_stats.columns.id.value_count"));
+            assertEquals(4L, stats.get("_stats.columns.rare.value_count"));
+            assertFalse("LIST stripe stats must not publish value_count", stats.containsKey("_stats.columns.tags.value_count"));
+        }
     }
 
     public void testReadNestedStructAncestorNullPropagation() throws Exception {

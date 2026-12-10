@@ -92,6 +92,9 @@ public class TBucket extends GroupingFunction.EvaluatableGroupingFunction
         briefSummary = "Creates timestamp-based buckets aligned to calendar boundaries.",
         description = """
             Creates groups of values - buckets - out of a `@timestamp` attribute.
+            `TBUCKET` always uses `@timestamp`, so unlike
+            [`BUCKET`](/reference/query-languages/esql/functions-operators/grouping-functions/bucket.md)
+            it doesn't take a field argument. Write `TBUCKET(1 hour)`, not `TBUCKET(@timestamp, 1 hour)`.
             The size of the buckets can be provided directly as a duration or period.
             Alternatively, the bucket size can be chosen based on a recommended count
             and a range {applies_to}`stack: ga 9.4`.

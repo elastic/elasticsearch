@@ -38,6 +38,7 @@ public final class DataNodeComputeResponses {
                     info.valuesLoaded(),
                     info.rowsEmitted(),
                     info.bytesRead(),
+                    info.externalBytesRead(),
                     info.readNanos(),
                     info.readCpuNanos(),
                     info.cpuNanos(),

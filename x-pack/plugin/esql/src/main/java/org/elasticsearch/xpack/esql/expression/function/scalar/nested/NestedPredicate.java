@@ -16,6 +16,7 @@ import org.elasticsearch.compute.lucene.query.LuceneQueryEvaluator.ShardConfig;
 import org.elasticsearch.compute.lucene.query.LuceneQueryExpressionEvaluator;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
@@ -67,11 +68,19 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
     /**
      * The nested query this predicate is exactly equivalent to on the shards of the node that plans it, or {@code null}.
      * With it the predicate is evaluated by Lucene, which stops at a parent's first matching child, instead of reading the
-     * children. Lucene cannot tell a parent whose children are all {@code false} from one with a {@code null} child, so it is only
-     * set where that makes no difference to the result. It is not serialized: each node decides from its own shards.
+     * children. Lucene cannot tell a parent whose children are all {@code false} from one with a {@code null} child, so without
+     * {@link #unknownQueryBuilder} it is only set where that makes no difference to the result. It is not serialized: each node
+     * decides from its own shards.
      */
     @Nullable
     private final QueryBuilder queryBuilder;
+    /**
+     * The nested query that matches exactly the parents with an unknown child, where {@link #queryBuilder} does not match, or
+     * {@code null}. With both queries Lucene gives the {@code null} results too, so the predicate can be evaluated by Lucene where
+     * {@code false} and {@code null} differ. Not serialized, like {@link #queryBuilder}.
+     */
+    @Nullable
+    private final QueryBuilder unknownQueryBuilder;
 
     public NestedPredicate(
         Source source,
@@ -82,12 +91,26 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
         @Nullable QueryBuilder queryBuilder,
         Configuration configuration
     ) {
+        this(source, path, body, inputs, relativePaths, queryBuilder, null, configuration);
+    }
+
+    public NestedPredicate(
+        Source source,
+        String path,
+        Expression body,
+        List<Attribute> inputs,
+        List<String> relativePaths,
+        @Nullable QueryBuilder queryBuilder,
+        @Nullable QueryBuilder unknownQueryBuilder,
+        Configuration configuration
+    ) {
         super(source, List.of(body), configuration);
         this.path = path;
         this.body = body;
         this.inputs = List.copyOf(inputs);
         this.relativePaths = List.copyOf(relativePaths);
         this.queryBuilder = queryBuilder;
+        this.unknownQueryBuilder = unknownQueryBuilder;
     }
 
     private NestedPredicate(StreamInput in) throws IOException {
@@ -151,8 +174,17 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
         return queryBuilder;
     }
 
+    @Nullable
+    public QueryBuilder unknownQueryBuilder() {
+        return unknownQueryBuilder;
+    }
+
     public NestedPredicate withQueryBuilder(QueryBuilder queryBuilder) {
-        return new NestedPredicate(source(), path, body, inputs, relativePaths, queryBuilder, configuration());
+        return withQueryBuilders(queryBuilder, null);
+    }
+
+    public NestedPredicate withQueryBuilders(QueryBuilder queryBuilder, @Nullable QueryBuilder unknownQueryBuilder) {
+        return new NestedPredicate(source(), path, body, inputs, relativePaths, queryBuilder, unknownQueryBuilder, configuration());
     }
 
     /** The full names of the child fields this predicate reads. */
@@ -212,12 +244,31 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
 
     @Override
     protected NodeInfo<NestedPredicate> info() {
-        return NodeInfo.create(this, NestedPredicate::new, path, body, inputs, relativePaths, queryBuilder, configuration());
+        return NodeInfo.create(
+            this,
+            NestedPredicate::new,
+            path,
+            body,
+            inputs,
+            relativePaths,
+            queryBuilder,
+            unknownQueryBuilder,
+            configuration()
+        );
     }
 
     @Override
     public NestedPredicate replaceChildren(List<Expression> newChildren) {
-        return new NestedPredicate(source(), path, newChildren.getFirst(), inputs, relativePaths, queryBuilder, configuration());
+        return new NestedPredicate(
+            source(),
+            path,
+            newChildren.getFirst(),
+            inputs,
+            relativePaths,
+            queryBuilder,
+            unknownQueryBuilder,
+            configuration()
+        );
     }
 
     /** The inputs are loaded from the child documents by {@link NestedChildren}, so they are not columns of the parent row. */
@@ -234,20 +285,43 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
             && body.equals(other.body)
             && inputs.equals(other.inputs)
             && relativePaths.equals(other.relativePaths)
-            && Objects.equals(queryBuilder, other.queryBuilder);
+            && Objects.equals(queryBuilder, other.queryBuilder)
+            && Objects.equals(unknownQueryBuilder, other.unknownQueryBuilder);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), path, body, inputs, relativePaths, queryBuilder);
+        return Objects.hash(super.hashCode(), path, body, inputs, relativePaths, queryBuilder, unknownQueryBuilder);
     }
 
     @Override
     public ExpressionEvaluator.Factory toEvaluator(EvaluatorMapper.ToEvaluator toEvaluator) {
         if (queryBuilder != null) {
-            return new LuceneQueryExpressionEvaluator.Factory(
-                toEvaluator.shardContexts().map(shard -> new ShardConfig(shard.toQuery(queryBuilder), shard.searcher()))
-            );
+            ExpressionEvaluator.Factory matching = luceneEvaluator(toEvaluator, queryBuilder);
+            if (unknownQueryBuilder == null) {
+                return matching;
+            }
+            ExpressionEvaluator.Factory unknown = luceneEvaluator(toEvaluator, unknownQueryBuilder);
+            return new ExpressionEvaluator.Factory() {
+                @Override
+                public ExpressionEvaluator get(DriverContext context) {
+                    ExpressionEvaluator matches = matching.get(context);
+                    boolean success = false;
+                    try {
+                        ExpressionEvaluator evaluator = new NestedPredicateLuceneEvaluator(
+                            context.blockFactory(),
+                            matches,
+                            unknown.get(context)
+                        );
+                        success = true;
+                        return evaluator;
+                    } finally {
+                        if (success == false) {
+                            Releasables.closeExpectNoException(matches);
+                        }
+                    }
+                }
+            };
         }
         Layout layout = new Layout.Builder().append(inputs).build();
         ExpressionEvaluator.Factory predicate = EvalMapper.toEvaluatorContext(layout, toEvaluator).apply(body);
@@ -273,5 +347,11 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
                 return new NestedPredicateEvaluator(context, read, eval, fieldChannels);
             }
         };
+    }
+
+    private static ExpressionEvaluator.Factory luceneEvaluator(EvaluatorMapper.ToEvaluator toEvaluator, QueryBuilder query) {
+        return new LuceneQueryExpressionEvaluator.Factory(
+            toEvaluator.shardContexts().map(shard -> new ShardConfig(shard.toQuery(query), shard.searcher()))
+        );
     }
 }

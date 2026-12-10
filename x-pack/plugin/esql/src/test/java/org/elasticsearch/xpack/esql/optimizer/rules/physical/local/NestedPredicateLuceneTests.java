@@ -20,6 +20,9 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.querydsl.query.ExistsQuery;
+import org.elasticsearch.xpack.esql.core.querydsl.query.NestedQuery;
+import org.elasticsearch.xpack.esql.core.querydsl.query.NotQuery;
 import org.elasticsearch.xpack.esql.core.querydsl.query.Query;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -44,6 +47,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicateSerializationTests.analyzedPredicate;
 import static org.hamcrest.Matchers.empty;
@@ -60,6 +64,13 @@ public class NestedPredicateLuceneTests extends ESTestCase {
     private static final LucenePushdownPredicates CHILDREN = PushNestedPredicateToSource.childFields(new EsqlFlags(true));
     private static final String EQUALS_A = "items.sku == \"a\"";
     private static final String NEVER_NULL = "items.sku IS NOT NULL";
+    private static final String EQUALS_A_OR_B = "items.sku == \"a\" OR items.sku == \"b\"";
+    private static final QueryBuilder SKU_MISSING = new NestedQuery(
+        Source.EMPTY,
+        "items",
+        new NotQuery(Source.EMPTY, new ExistsQuery(Source.EMPTY, "items.sku")),
+        ScoreMode.None
+    ).toQueryBuilder();
 
     public void testAQueryableChildTranslatesToAnExactNestedQuery() {
         NestedPredicate predicate = predicate(EQUALS_A);
@@ -137,6 +148,75 @@ public class NestedPredicateLuceneTests extends ESTestCase {
         PhysicalPlan planned = new PushNestedPredicateToSource().apply(filter, context(queryableAsRead(predicate)));
 
         assertThat(planned, instanceOf(EsQueryExec.class));
+    }
+
+    public void testANegatedComparisonOnSingleValuedChildrenIsPushedExactlyWithoutTheParentsOfUnknownChildren() {
+        NestedPredicate predicate = predicate(EQUALS_A);
+
+        PushNestedPredicateToSource.Pushed pushed = PushNestedPredicateToSource.push(predicate, true, CHILDREN, singleValued(predicate));
+
+        assertThat(pushed.exact(), is(true));
+        assertThat(pushed.query(), instanceOf(BoolQueryBuilder.class));
+        BoolQueryBuilder negated = (BoolQueryBuilder) pushed.query();
+        assertThat(negated.mustNot(), hasSize(2));
+        assertIsTheNestedQueryForSkuA(negated.mustNot().get(0));
+        assertThat(negated.mustNot().get(1), equalTo(SKU_MISSING));
+        assertThat(negated.must(), is(empty()));
+        assertThat(negated.filter(), is(empty()));
+    }
+
+    public void testANegatedConjunctOfAComparisonOnSingleValuedChildrenLeavesTheFilter() {
+        NestedPredicate predicate = predicate(EQUALS_A);
+        FilterExec filter = new FilterExec(Source.EMPTY, scan(), new Not(Source.EMPTY, predicate));
+
+        PhysicalPlan planned = new PushNestedPredicateToSource().apply(filter, context(singleValued(predicate)));
+
+        assertThat(planned, instanceOf(EsQueryExec.class));
+    }
+
+    public void testANegatedDisjunctionOnSingleValuedChildrenIsPushedAsMustNotAndRechecked() {
+        NestedPredicate predicate = predicate(EQUALS_A_OR_B);
+
+        PushNestedPredicateToSource.Pushed pushed = PushNestedPredicateToSource.push(predicate, true, CHILDREN, singleValued(predicate));
+
+        assertThat(pushed.exact(), is(false));
+    }
+
+    public void testAComparisonOnSingleValuedChildrenTranslatesWithAQueryForItsUnknownChildren() {
+        NestedPredicate predicate = predicate(EQUALS_A);
+
+        PushNestedPredicateToSource.Translation translation = PushNestedPredicateToSource.translate(
+            predicate,
+            CHILDREN,
+            singleValued(predicate)
+        );
+
+        assertThat(translation.unknown(), equalTo(SKU_MISSING));
+    }
+
+    public void testAComparisonOnChildrenThatCanBeMultivaluedHasNoQueryForItsUnknownChildren() {
+        NestedPredicate predicate = predicate(EQUALS_A);
+
+        PushNestedPredicateToSource.Translation translation = PushNestedPredicateToSource.translate(
+            predicate,
+            CHILDREN,
+            stats(queryableAsRead(predicate))
+        );
+
+        assertThat(translation.unknown(), is(nullValue()));
+    }
+
+    public void testADisjunctionOnSingleValuedChildrenHasNoQueryForItsUnknownChildren() {
+        NestedPredicate predicate = predicate(EQUALS_A_OR_B);
+
+        PushNestedPredicateToSource.Translation translation = PushNestedPredicateToSource.translate(
+            predicate,
+            CHILDREN,
+            singleValued(predicate)
+        );
+
+        assertThat(translation.exact(), is(true));
+        assertThat(translation.unknown(), is(nullValue()));
     }
 
     public void testAnUnnegatedExactTranslationIsPushedAsTheNestedQuery() {
@@ -235,6 +315,42 @@ public class NestedPredicateLuceneTests extends ESTestCase {
         assertThat(new EvaluateNestedPredicateInLucene().apply(filter, context(queryableAsRead(predicate))), equalTo(filter));
     }
 
+    public void testEvalOfAComparisonOnSingleValuedChildrenIsEvaluatedByLuceneWithItsUnknownChildren() {
+        NestedPredicate predicate = predicate(EQUALS_A);
+
+        NestedPredicate lucene = only(new EvaluateNestedPredicateInLucene().apply(eval(predicate), context(singleValued(predicate))));
+
+        assertIsTheNestedQueryForSkuA(lucene.queryBuilder());
+        assertThat(lucene.unknownQueryBuilder(), equalTo(SKU_MISSING));
+    }
+
+    public void testPredicateUnderIsNullInAFilterOnSingleValuedChildrenIsEvaluatedByLuceneWithItsUnknownChildren() {
+        NestedPredicate predicate = predicate(EQUALS_A);
+        FilterExec filter = new FilterExec(Source.EMPTY, source(), new IsNull(Source.EMPTY, predicate));
+
+        NestedPredicate lucene = only(new EvaluateNestedPredicateInLucene().apply(filter, context(singleValued(predicate))));
+
+        assertIsTheNestedQueryForSkuA(lucene.queryBuilder());
+        assertThat(lucene.unknownQueryBuilder(), equalTo(SKU_MISSING));
+    }
+
+    public void testFilterOfAComparisonOnSingleValuedChildrenNeedsNoQueryForItsUnknownChildren() {
+        NestedPredicate predicate = predicate(EQUALS_A);
+        FilterExec filter = new FilterExec(Source.EMPTY, source(), predicate);
+
+        NestedPredicate lucene = only(new EvaluateNestedPredicateInLucene().apply(filter, context(singleValued(predicate))));
+
+        assertIsTheNestedQueryForSkuA(lucene.queryBuilder());
+        assertThat(lucene.unknownQueryBuilder(), is(nullValue()));
+    }
+
+    public void testEvalOfADisjunctionOnSingleValuedChildrenIsEvaluatedByReadingTheChildren() {
+        NestedPredicate predicate = predicate(EQUALS_A_OR_B);
+        EvalExec eval = eval(predicate);
+
+        assertThat(new EvaluateNestedPredicateInLucene().apply(eval, context(singleValued(predicate))), equalTo(eval));
+    }
+
     public void testAPredicateTheShardsCannotQueryIsLeftToTheChildren() {
         EvalExec eval = eval(predicate(EQUALS_A));
         assertThat(new EvaluateNestedPredicateInLucene().apply(eval, context(Map.of())), equalTo(eval));
@@ -318,10 +434,19 @@ public class NestedPredicateLuceneTests extends ESTestCase {
      * child field is queryable as a given type.
      */
     private static SearchStats stats(Map<String, DataType> queryable) {
-        return stats(queryable, true);
+        return stats(queryable, true, Set.of());
     }
 
     private static SearchStats stats(Map<String, DataType> queryable, boolean nestedQueriesAllowed) {
+        return stats(queryable, nestedQueriesAllowed, Set.of());
+    }
+
+    /** Stats of shards where every child field of {@code predicate} is queryable as read and has at most one value per child. */
+    private static SearchStats singleValued(NestedPredicate predicate) {
+        return stats(queryableAsRead(predicate), true, Set.copyOf(predicate.fieldNames()));
+    }
+
+    private static SearchStats stats(Map<String, DataType> queryable, boolean nestedQueriesAllowed, Set<String> singleValued) {
         return new SearchStats.UnsupportedSearchStats() {
             @Override
             public boolean nestedQueriesAllowed() {
@@ -331,6 +456,11 @@ public class NestedPredicateLuceneTests extends ESTestCase {
             @Override
             public boolean nestedFieldIsQueryable(FieldAttribute.FieldName field, DataType type) {
                 return queryable.get(field.string()) == type;
+            }
+
+            @Override
+            public boolean nestedFieldIsSingleValued(FieldAttribute.FieldName field) {
+                return singleValued.contains(field.string());
             }
         };
     }

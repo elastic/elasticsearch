@@ -31,14 +31,17 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.VirtualAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.datasources.cache.StatsCapturingIterator;
+import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorAware;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorProducer;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnarRowDropHelper;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThresholdAware;
@@ -158,7 +161,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     // stripped). Built once at construction; used to shape pages handed to SchemaAdaptingIterator
     // and to scope filter adaptation in mapFilters. Partition columns are excluded so this width
     // matches the file-backed ColumnMapping even when a partition key shadows a same-named physical
-    // column (see ExternalSchema#dataAttributesOf(List, Set)).
+    // column (see PushdownPredicates#dataAttributesOf(List, Set)).
     private final ExternalSchema queryDataSchema;
     /**
      * {@link #attributes} minus the synthetic {@link ColumnExtractor#ROW_POSITION_COLUMN}, used when
@@ -335,8 +338,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     private volatile String thresholdColumnName;
     /**
      * Pre-formatted dataset label set by the planner after factory construction, e.g.
-     * {@code "in dataset [tmax] from data source [noaa] (s3)"}. {@code null} for inline
-     * {@code EXTERNAL} and tests that do not wire it. Passed to each operator in
+     * {@code "in dataset [tmax] from data source [noaa] (s3)"}. {@code null} for a relation
+     * not read through a dataset and for tests that do not wire it. Passed to each operator in
      * {@link #get(DriverContext)} so classified failures carry the dataset context.
      */
     @Nullable
@@ -491,8 +494,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         // metadata names unioned above) is final: the data-only schema must exclude
         // partition and virtual/metadata columns so its width matches the file-backed ColumnMapping
         // (a partition key may shadow a same-named physical column). See
-        // ExternalSchema#dataAttributesOf(List, Set).
-        this.queryDataSchema = ExternalSchema.dataAttributesOf(attributes, this.partitionColumnNames);
+        // PushdownPredicates#dataAttributesOf(List, Set).
+        this.queryDataSchema = PushdownPredicates.dataAttributesOf(attributes, this.partitionColumnNames);
         this.partitionValues = partitionValues != null ? partitionValues : Map.of();
         this.renames = renames == null ? Map.of() : renames;
         this.readConfigFingerprinter = readConfigFingerprinter == null ? schema -> "" : readConfigFingerprinter;
@@ -1002,7 +1005,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 Releasables.close(producerMemory, this::releaseOperator);
             });
             driverContext.addAsyncAction();
-            // Implements async STOP semantics for coordinator-only EXTERNAL plans: when the user fires
+            // Implements async STOP semantics for coordinator-only dataset plans: when the user fires
             // {@code POST /_query/async/{id}/stop}, the task's stop-hook list fans out to each driver's
             // {@link DriverContext}, which calls this hook. {@code buffer.stop()} is {@code finish(false)}
             // that also records the cut in the same transition, so the operator status reports it as partial
@@ -1504,6 +1507,26 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             }
         }
         return result;
+    }
+
+    /**
+     * At planner level, the fields a dataset reader is asked to read for the plan's {@code attributes}, one per attribute
+     * with its name, type and nullability, for building the read operator, the file source and a relation read off the
+     * wire, as {@code EsPhysicalOperationProviders} turns attributes into the fields an index read extracts. A field is
+     * nullable unless its attribute says {@link Nullability#FALSE}, so a reader is never told a column cannot be null
+     * when the plan does not say so.
+     */
+    public static List<DatasetField> readFields(List<? extends Attribute> attributes) {
+        List<DatasetField> fields = new ArrayList<>(attributes.size());
+        for (Attribute attribute : attributes) {
+            fields.add(readField(attribute));
+        }
+        return fields;
+    }
+
+    /** {@link #readFields} of one attribute. */
+    static DatasetField readField(Attribute attribute) {
+        return DatasetField.value(attribute.name(), attribute.dataType(), attribute.nullable() != Nullability.FALSE);
     }
 
     /**

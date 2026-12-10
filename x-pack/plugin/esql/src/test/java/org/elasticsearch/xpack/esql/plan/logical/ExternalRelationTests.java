@@ -10,10 +10,12 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
@@ -31,6 +33,7 @@ import org.elasticsearch.xpack.esql.session.Versioned;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Tests for ExternalRelation and ExternalSourceExec FileList threading.
@@ -359,6 +362,25 @@ public class ExternalRelationTests extends ESTestCase {
             relation.metadata().schema().stream().map(a -> a.name()).toList(),
             exec.unifiedSchema().attributes().stream().map(a -> a.name()).toList()
         );
+    }
+
+    /** The data-only unified schema drops a virtual column as it drops a partition column: a reader never produces one. */
+    public void testToPhysicalExecStripsVirtualAttributesFromUnified() {
+        Attribute id = attr("id", DataType.LONG);
+        Attribute filePath = new ExternalMetadataAttribute(Source.EMPTY, FileMetadataColumns.PATH, DataType.KEYWORD);
+        SourceMetadata metadata = new SimpleSourceMetadata(List.of(id, filePath), "parquet", "s3://bucket/data.parquet");
+        ExternalRelation relation = new ExternalRelation(
+            Source.EMPTY,
+            "s3://bucket/data.parquet",
+            metadata,
+            List.of(id, filePath),
+            createFileList(),
+            Map.of()
+        );
+
+        ExternalSourceExec exec = relation.toPhysicalExec();
+
+        assertEquals(Set.of("id"), exec.unifiedSchema().names());
     }
 
     public void testToPhysicalExecStripsPartitionAttributesFromUnified() {

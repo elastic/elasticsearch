@@ -14,6 +14,10 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStatsCapture;
@@ -228,11 +232,7 @@ public class CsvStatsCaptureTests extends ESTestCase {
         // File a: untyped header, 3 valid integer col values. Reconciled/anchor schema col:INTEGER pushed as readSchema.
         ErrorPolicy nullField = new ErrorPolicy(ErrorPolicy.Mode.NULL_FIELD, 100, 1.0, false);
         StorageObject fileA = obj("id,col,note\n1,123,alpha\n2,456,gamma\n3,789,delta\n");
-        List<org.elasticsearch.xpack.esql.core.expression.Attribute> readSchema = List.of(
-            attr("id", org.elasticsearch.xpack.esql.core.type.DataType.INTEGER),
-            attr("col", org.elasticsearch.xpack.esql.core.type.DataType.INTEGER),
-            attr("note", org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD)
-        );
+        List<Attribute> readSchema = List.of(attr("id", DataType.INTEGER), attr("col", DataType.INTEGER), attr("note", DataType.KEYWORD));
         FormatReadContext ctx = FormatReadContext.builder()
             .batchSize(10)
             .projectedColumns(List.of("id", "col", "note"))
@@ -284,15 +284,8 @@ public class CsvStatsCaptureTests extends ESTestCase {
         assertEquals("and the counts survive", 2L, SplitStats.of(narrowed).rowCount());
     }
 
-    private static org.elasticsearch.xpack.esql.core.expression.Attribute attr(
-        String name,
-        org.elasticsearch.xpack.esql.core.type.DataType type
-    ) {
-        return new org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute(
-            org.elasticsearch.xpack.esql.core.tree.Source.EMPTY,
-            name,
-            type
-        );
+    private static Attribute attr(String name, DataType type) {
+        return new ReferenceAttribute(Source.EMPTY, name, type);
     }
 
     /** Binds a capture sink, drains the reader to EOF, returns the single contribution for the path (or null). */

@@ -26,9 +26,6 @@ import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.action.ExternalPlanningReservation;
 import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.cache.DatasetAggregateKey;
 import org.elasticsearch.xpack.esql.datasources.cache.DatasetIdentity;
@@ -50,6 +47,7 @@ import org.elasticsearch.xpack.esql.datasources.glob.ListingExtents;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.ConnectorFactory;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
@@ -1535,7 +1533,7 @@ public class ExternalSourceResolver {
                 // the partition (path-derived) value wins (Spark/DuckDB semantics). Mapping width must agree
                 // with the data-only coordinator schema; enriching and keeping an identity map would disagree
                 // on a shadowed key. FileSchemaInfo still holds the physical ExternalSchema.
-                dataOnlySchema = ExternalSchema.dataAttributesOf(physicalSchema, partitionMetadata.partitionColumns().keySet())
+                dataOnlySchema = ExternalSchema.withoutPartitionColumns(physicalSchema, partitionMetadata.partitionColumns().keySet())
                     .attributes();
                 extMetadata = enrichSchemaWithPartitionColumns(extMetadata, partitionMetadata, pendingSchemaWarnings::add);
             }
@@ -1991,7 +1989,8 @@ public class ExternalSourceResolver {
             // positional), but the per-file mapping drops it from the output so the mapping width agrees with the
             // data-only unified schema at ColumnMapping#pruneToPerFileQuery and with queryDataSchema at the
             // SchemaAdaptingIterator guard. enrichSchemaWithPartitionColumns appends the partition column and warns.
-            dataOnlySchema = ExternalSchema.dataAttributesOf(physicalSchema, partitionMetadata.partitionColumns().keySet()).attributes();
+            dataOnlySchema = ExternalSchema.withoutPartitionColumns(physicalSchema, partitionMetadata.partitionColumns().keySet())
+                .attributes();
             extMetadata = enrichSchemaWithPartitionColumns(extMetadata, partitionMetadata, pendingSchemaWarnings::add);
         }
 
@@ -4899,11 +4898,7 @@ public class ExternalSourceResolver {
         for (Map.Entry<String, DataType> entry : partitionColumns.entrySet()) {
             String name = entry.getKey();
             DataType type = entry.getValue();
-            Nullability nullability = nullableColumns.contains(name) ? Nullability.TRUE : Nullability.FALSE;
-            // synthetic=false: partition columns are user-addressable (referenceable in WHERE, STATS BY, EVAL, ...).
-            // Marking them synthetic causes AnalyzerRules.maybeResolveAgainstList to skip them during name resolution
-            // and produces "Unknown column [X], did you mean [X]?" errors.
-            enrichedSchema.add(new ReferenceAttribute(Source.EMPTY, null, name, type, nullability, null, false));
+            enrichedSchema.add(SchemaAttributeBridge.attribute(DatasetField.value(name, type, nullableColumns.contains(name))));
         }
 
         ExternalSourceMetadata schemaEnriched = withSchema(metadata, List.copyOf(enrichedSchema));
@@ -4999,24 +4994,6 @@ public class ExternalSourceResolver {
         );
         for (String name : shadowedColumns) {
             warnings.add("column [" + name + "]: also a partition key");
-        }
-    }
-
-    /**
-     * Validates that data source plugins export ReferenceAttribute only.
-     * Called when receiving schema from any plugin (FormatReader, TableCatalog, Connector).
-     */
-    private static void validateSchemaUsesOnlyReferenceAttributes(List<Attribute> schema) {
-        for (Attribute attr : schema) {
-            if (attr instanceof ReferenceAttribute == false) {
-                throw new IllegalArgumentException(
-                    "Data source schema must contain only ReferenceAttribute, but found "
-                        + attr.getClass().getSimpleName()
-                        + " for column ["
-                        + attr.name()
-                        + "]"
-                );
-            }
         }
     }
 
@@ -5268,9 +5245,6 @@ public class ExternalSourceResolver {
                 )
             );
             // Schema stays the declaration; serve ONLY the (declaration-independent) row-count, never per-column stats.
-            // Mirror the cold branch's wrapAsExternalSourceMetadata schema guard here — buildMetadataFromCache does not
-            // validate — so warm and cold enforce the same invariant.
-            validateSchemaUsesOnlyReferenceAttributes(logicalSchema);
             // Same as the inferred rail: the measurements live at their own address. rowCountOnlyStats below
             // then keeps this rail serving only the declaration-independent row count, never per-column stats.
             ExternalSourceMetadata full = buildMetadataFromCache(
@@ -5997,7 +5971,7 @@ public class ExternalSourceResolver {
         boolean hasDeclaredColumns = declaredMapping.mappings() != null && declaredMapping.mappings().properties().isEmpty() == false;
         List<Attribute> dataOnlyUnifiedOverlaid = unified.output();
         if (partitionMetadata != null && partitionMetadata.isEmpty() == false) {
-            dataOnlyUnifiedOverlaid = ExternalSchema.dataAttributesOf(
+            dataOnlyUnifiedOverlaid = ExternalSchema.withoutPartitionColumns(
                 dataOnlyUnifiedOverlaid,
                 partitionMetadata.partitionColumns().keySet()
             ).attributes();
@@ -6235,8 +6209,6 @@ public class ExternalSourceResolver {
         Map<String, Object> queryConfig,
         DeclaredReadSpec declaredReadSpec
     ) {
-        validateSchemaUsesOnlyReferenceAttributes(metadata.schema());
-
         if (metadata instanceof ExternalSourceMetadata extMetadata) {
             if (extMetadata.config() != null && extMetadata.config().isEmpty() == false) {
                 // Stats are embedded into sourceMetadata() below for the general path; for

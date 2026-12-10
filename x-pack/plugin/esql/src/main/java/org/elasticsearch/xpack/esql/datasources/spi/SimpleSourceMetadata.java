@@ -8,9 +8,11 @@
 package org.elasticsearch.xpack.esql.datasources.spi;
 
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.datasources.SchemaAttributeBridge;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -21,6 +23,12 @@ import java.util.Optional;
 public final class SimpleSourceMetadata implements SourceMetadata {
 
     private final List<Attribute> schema;
+    /**
+     * {@link #schema} as fields, built on the first {@link #columns()} call and kept: the analyzer and the resolver read
+     * one source's columns several times, while a per-file description that nobody asks for its columns holds none.
+     * Racy but safe: the list is immutable, so a thread that builds its own copy sees the same columns.
+     */
+    private List<DatasetField> columns;
     private final String sourceType;
     private final String location;
     private final SourceStatistics statistics;
@@ -137,6 +145,16 @@ public final class SimpleSourceMetadata implements SourceMetadata {
     }
 
     @Override
+    public List<DatasetField> columns() {
+        List<DatasetField> built = columns;
+        if (built == null) {
+            built = List.copyOf(SchemaAttributeBridge.fields(schema));
+            columns = built;
+        }
+        return built;
+    }
+
+    @Override
     public String sourceType() {
         return sourceType;
     }
@@ -176,6 +194,10 @@ public final class SimpleSourceMetadata implements SourceMetadata {
         return widenedColumns;
     }
 
+    /**
+     * By each column's name, type and nullability, not by attribute id, so two descriptions of one source are equal
+     * whatever their attribute ids.
+     */
     @Override
     public boolean equals(Object o) {
         if (this == o) {
@@ -185,18 +207,14 @@ public final class SimpleSourceMetadata implements SourceMetadata {
             return false;
         }
         SimpleSourceMetadata that = (SimpleSourceMetadata) o;
-        boolean schemaEquals = schema == null ? that.schema == null : schema.equals(that.schema);
-        boolean sourceTypeEquals = sourceType == null ? that.sourceType == null : sourceType.equals(that.sourceType);
-        boolean locationEquals = location == null ? that.location == null : location.equals(that.location);
-        return schemaEquals && sourceTypeEquals && locationEquals;
+        return SchemaAttributeBridge.sameColumns(schema, that.schema)
+            && sourceType.equals(that.sourceType)
+            && location.equals(that.location);
     }
 
     @Override
     public int hashCode() {
-        int result = schema != null ? schema.hashCode() : 0;
-        result = 31 * result + (sourceType != null ? sourceType.hashCode() : 0);
-        result = 31 * result + (location != null ? location.hashCode() : 0);
-        return result;
+        return Objects.hash(SchemaAttributeBridge.columnsHashCode(schema), sourceType, location);
     }
 
     @Override

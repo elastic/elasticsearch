@@ -10,9 +10,8 @@ package org.elasticsearch.xpack.esql.datasource.iceberg;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.types.Types;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.util.List;
 
@@ -26,100 +25,100 @@ public class IcebergTableMetadataTests extends ESTestCase {
         Schema schema = new Schema(Types.NestedField.required(1, "active", Types.BooleanType.get()));
         IcebergTableMetadata metadata = new IcebergTableMetadata("s3://bucket/table", schema, null, "iceberg");
 
-        List<Attribute> attributes = metadata.attributes();
-        assertEquals(1, attributes.size());
-        assertEquals("active", attributes.get(0).name());
-        assertEquals(DataType.BOOLEAN, attributes.get(0).dataType());
+        List<DatasetField> columns = metadata.columns();
+        assertEquals(1, columns.size());
+        assertEquals("active", columns.get(0).name());
+        assertEquals(DataType.BOOLEAN, columns.get(0).type());
     }
 
     public void testIntegerTypeMapping() {
         Schema schema = new Schema(Types.NestedField.required(1, "count", Types.IntegerType.get()));
         IcebergTableMetadata metadata = new IcebergTableMetadata("s3://bucket/table", schema, null, "iceberg");
 
-        List<Attribute> attributes = metadata.attributes();
-        assertEquals(1, attributes.size());
-        assertEquals("count", attributes.get(0).name());
-        assertEquals(DataType.INTEGER, attributes.get(0).dataType());
+        List<DatasetField> columns = metadata.columns();
+        assertEquals(1, columns.size());
+        assertEquals("count", columns.get(0).name());
+        assertEquals(DataType.INTEGER, columns.get(0).type());
     }
 
     public void testLongTypeMapping() {
         Schema schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
         IcebergTableMetadata metadata = new IcebergTableMetadata("s3://bucket/table", schema, null, "iceberg");
 
-        List<Attribute> attributes = metadata.attributes();
-        assertEquals(1, attributes.size());
-        assertEquals("id", attributes.get(0).name());
-        assertEquals(DataType.LONG, attributes.get(0).dataType());
+        List<DatasetField> columns = metadata.columns();
+        assertEquals(1, columns.size());
+        assertEquals("id", columns.get(0).name());
+        assertEquals(DataType.LONG, columns.get(0).type());
     }
 
     public void testFloatTypeMapping() {
         Schema schema = new Schema(Types.NestedField.required(1, "temperature", Types.FloatType.get()));
         IcebergTableMetadata metadata = new IcebergTableMetadata("s3://bucket/table", schema, null, "iceberg");
 
-        List<Attribute> attributes = metadata.attributes();
-        assertEquals(1, attributes.size());
-        assertEquals("temperature", attributes.get(0).name());
-        assertEquals(DataType.DOUBLE, attributes.get(0).dataType()); // Float maps to DOUBLE
+        List<DatasetField> columns = metadata.columns();
+        assertEquals(1, columns.size());
+        assertEquals("temperature", columns.get(0).name());
+        assertEquals(DataType.DOUBLE, columns.get(0).type()); // Float maps to DOUBLE
     }
 
     public void testDoubleTypeMapping() {
         Schema schema = new Schema(Types.NestedField.required(1, "score", Types.DoubleType.get()));
         IcebergTableMetadata metadata = new IcebergTableMetadata("s3://bucket/table", schema, null, "iceberg");
 
-        List<Attribute> attributes = metadata.attributes();
-        assertEquals(1, attributes.size());
-        assertEquals("score", attributes.get(0).name());
-        assertEquals(DataType.DOUBLE, attributes.get(0).dataType());
+        List<DatasetField> columns = metadata.columns();
+        assertEquals(1, columns.size());
+        assertEquals("score", columns.get(0).name());
+        assertEquals(DataType.DOUBLE, columns.get(0).type());
     }
 
     public void testStringTypeMapping() {
         Schema schema = new Schema(Types.NestedField.required(1, "name", Types.StringType.get()));
         IcebergTableMetadata metadata = new IcebergTableMetadata("s3://bucket/table", schema, null, "iceberg");
 
-        List<Attribute> attributes = metadata.attributes();
-        assertEquals(1, attributes.size());
-        assertEquals("name", attributes.get(0).name());
-        assertEquals(DataType.KEYWORD, attributes.get(0).dataType());
+        List<DatasetField> columns = metadata.columns();
+        assertEquals(1, columns.size());
+        assertEquals("name", columns.get(0).name());
+        assertEquals(DataType.KEYWORD, columns.get(0).type());
     }
 
     public void testTimestampTypeMapping() {
         Schema schema = new Schema(Types.NestedField.required(1, "created_at", Types.TimestampType.withoutZone()));
         IcebergTableMetadata metadata = new IcebergTableMetadata("s3://bucket/table", schema, null, "iceberg");
 
-        List<Attribute> attributes = metadata.attributes();
-        assertEquals(1, attributes.size());
-        assertEquals("created_at", attributes.get(0).name());
-        assertEquals(DataType.DATETIME, attributes.get(0).dataType());
+        List<DatasetField> columns = metadata.columns();
+        assertEquals(1, columns.size());
+        assertEquals("created_at", columns.get(0).name());
+        assertEquals(DataType.DATETIME, columns.get(0).type());
     }
 
     public void testDateTypeMapping() {
         Schema schema = new Schema(Types.NestedField.required(1, "birth_date", Types.DateType.get()));
         IcebergTableMetadata metadata = new IcebergTableMetadata("s3://bucket/table", schema, null, "iceberg");
 
-        List<Attribute> attributes = metadata.attributes();
-        assertEquals(1, attributes.size());
-        assertEquals("birth_date", attributes.get(0).name());
-        assertEquals(DataType.DATETIME, attributes.get(0).dataType());
+        List<DatasetField> columns = metadata.columns();
+        assertEquals(1, columns.size());
+        assertEquals("birth_date", columns.get(0).name());
+        assertEquals(DataType.DATETIME, columns.get(0).type());
     }
 
     public void testBinaryTypeMapping() {
         Schema schema = new Schema(Types.NestedField.required(1, "data", Types.BinaryType.get()));
         IcebergTableMetadata metadata = new IcebergTableMetadata("s3://bucket/table", schema, null, "iceberg");
 
-        List<Attribute> attributes = metadata.attributes();
-        assertEquals(1, attributes.size());
-        assertEquals("data", attributes.get(0).name());
-        assertEquals(DataType.KEYWORD, attributes.get(0).dataType());
+        List<DatasetField> columns = metadata.columns();
+        assertEquals(1, columns.size());
+        assertEquals("data", columns.get(0).name());
+        assertEquals(DataType.KEYWORD, columns.get(0).type());
     }
 
     public void testDecimalTypeMapping() {
         Schema schema = new Schema(Types.NestedField.required(1, "price", Types.DecimalType.of(10, 2)));
         IcebergTableMetadata metadata = new IcebergTableMetadata("s3://bucket/table", schema, null, "iceberg");
 
-        List<Attribute> attributes = metadata.attributes();
-        assertEquals(1, attributes.size());
-        assertEquals("price", attributes.get(0).name());
-        assertEquals(DataType.DOUBLE, attributes.get(0).dataType()); // Decimal maps to DOUBLE
+        List<DatasetField> columns = metadata.columns();
+        assertEquals(1, columns.size());
+        assertEquals("price", columns.get(0).name());
+        assertEquals(DataType.DOUBLE, columns.get(0).type()); // Decimal maps to DOUBLE
     }
 
     public void testListTypeMapping() {
@@ -127,20 +126,20 @@ public class IcebergTableMetadataTests extends ESTestCase {
         Schema schema = new Schema(Types.NestedField.required(1, "scores", Types.ListType.ofRequired(2, Types.IntegerType.get())));
         IcebergTableMetadata metadata = new IcebergTableMetadata("s3://bucket/table", schema, null, "iceberg");
 
-        List<Attribute> attributes = metadata.attributes();
-        assertEquals(1, attributes.size());
-        assertEquals("scores", attributes.get(0).name());
-        assertEquals(DataType.INTEGER, attributes.get(0).dataType()); // Element type
+        List<DatasetField> columns = metadata.columns();
+        assertEquals(1, columns.size());
+        assertEquals("scores", columns.get(0).name());
+        assertEquals(DataType.INTEGER, columns.get(0).type()); // Element type
     }
 
     public void testListOfStringsTypeMapping() {
         Schema schema = new Schema(Types.NestedField.required(1, "tags", Types.ListType.ofRequired(2, Types.StringType.get())));
         IcebergTableMetadata metadata = new IcebergTableMetadata("s3://bucket/table", schema, null, "iceberg");
 
-        List<Attribute> attributes = metadata.attributes();
-        assertEquals(1, attributes.size());
-        assertEquals("tags", attributes.get(0).name());
-        assertEquals(DataType.KEYWORD, attributes.get(0).dataType());
+        List<DatasetField> columns = metadata.columns();
+        assertEquals(1, columns.size());
+        assertEquals("tags", columns.get(0).name());
+        assertEquals(DataType.KEYWORD, columns.get(0).type());
     }
 
     public void testMapTypeReturnsUnsupported() {
@@ -149,9 +148,9 @@ public class IcebergTableMetadataTests extends ESTestCase {
         );
         IcebergTableMetadata metadata = new IcebergTableMetadata("s3://bucket/table", schema, null, "iceberg");
 
-        // Maps return UNSUPPORTED, so no attributes are added
-        List<Attribute> attributes = metadata.attributes();
-        assertEquals(0, attributes.size());
+        // Maps return UNSUPPORTED, so no columns are added
+        List<DatasetField> columns = metadata.columns();
+        assertEquals(0, columns.size());
     }
 
     public void testStructTypeReturnsUnsupported() {
@@ -167,9 +166,9 @@ public class IcebergTableMetadataTests extends ESTestCase {
         );
         IcebergTableMetadata metadata = new IcebergTableMetadata("s3://bucket/table", schema, null, "iceberg");
 
-        // Structs return UNSUPPORTED, so no attributes are added
-        List<Attribute> attributes = metadata.attributes();
-        assertEquals(0, attributes.size());
+        // Structs return UNSUPPORTED, so no columns are added
+        List<DatasetField> columns = metadata.columns();
+        assertEquals(0, columns.size());
     }
 
     public void testMultipleColumns() {
@@ -181,20 +180,20 @@ public class IcebergTableMetadataTests extends ESTestCase {
         );
         IcebergTableMetadata metadata = new IcebergTableMetadata("s3://bucket/table", schema, null, "iceberg");
 
-        List<Attribute> attributes = metadata.attributes();
-        assertEquals(4, attributes.size());
+        List<DatasetField> columns = metadata.columns();
+        assertEquals(4, columns.size());
 
-        assertEquals("id", attributes.get(0).name());
-        assertEquals(DataType.LONG, attributes.get(0).dataType());
+        assertEquals("id", columns.get(0).name());
+        assertEquals(DataType.LONG, columns.get(0).type());
 
-        assertEquals("name", attributes.get(1).name());
-        assertEquals(DataType.KEYWORD, attributes.get(1).dataType());
+        assertEquals("name", columns.get(1).name());
+        assertEquals(DataType.KEYWORD, columns.get(1).type());
 
-        assertEquals("active", attributes.get(2).name());
-        assertEquals(DataType.BOOLEAN, attributes.get(2).dataType());
+        assertEquals("active", columns.get(2).name());
+        assertEquals(DataType.BOOLEAN, columns.get(2).type());
 
-        assertEquals("score", attributes.get(3).name());
-        assertEquals(DataType.DOUBLE, attributes.get(3).dataType());
+        assertEquals("score", columns.get(3).name());
+        assertEquals(DataType.DOUBLE, columns.get(3).type());
     }
 
     public void testTablePathAccessor() {
@@ -227,7 +226,7 @@ public class IcebergTableMetadataTests extends ESTestCase {
         Schema schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
         IcebergTableMetadata metadata = new IcebergTableMetadata("s3://bucket/table", schema, null, "iceberg");
 
-        assertSame(metadata.attributes(), metadata.schema());
+        assertSame("built once, not per call", metadata.schema(), metadata.schema());
     }
 
     public void testS3ConfigAccessor() {
@@ -283,7 +282,7 @@ public class IcebergTableMetadataTests extends ESTestCase {
     }
 
     /**
-     * Regression: attribute nullability must reflect Iceberg's {@link Types.NestedField#isOptional()} marker.
+     * Regression: column nullability must reflect Iceberg's {@link Types.NestedField#isOptional()} marker.
      * {@code required} columns are non-nullable, {@code optional} columns are nullable. A wrong default would let
      * downstream planner rules (e.g. {@code COALESCE} simplification, {@code IS NULL}/{@code IS NOT NULL} rewriting,
      * {@code FoldNull}) drop legitimate null rows for optional Iceberg columns. Top-level nullability also applies
@@ -295,32 +294,32 @@ public class IcebergTableMetadataTests extends ESTestCase {
             Types.NestedField.optional(2, "opt_name", Types.StringType.get()),
             Types.NestedField.required(3, "req_score", Types.DoubleType.get()),
             Types.NestedField.optional(4, "opt_active", Types.BooleanType.get()),
-            // List columns: top-level required/optional drives attribute nullability regardless of element nullability.
+            // List columns: top-level required/optional drives column nullability regardless of element nullability.
             Types.NestedField.required(5, "req_tags", Types.ListType.ofOptional(6, Types.IntegerType.get())),
             Types.NestedField.optional(7, "opt_tags", Types.ListType.ofRequired(8, Types.IntegerType.get()))
         );
         IcebergTableMetadata metadata = new IcebergTableMetadata("s3://bucket/table", schema, null, "iceberg");
 
-        List<Attribute> attributes = metadata.attributes();
-        assertEquals(6, attributes.size());
+        List<DatasetField> columns = metadata.columns();
+        assertEquals(6, columns.size());
 
-        assertEquals("req_id", attributes.get(0).name());
-        assertEquals(Nullability.FALSE, attributes.get(0).nullable());
+        assertEquals("req_id", columns.get(0).name());
+        assertFalse(columns.get(0).nullable());
 
-        assertEquals("opt_name", attributes.get(1).name());
-        assertEquals(Nullability.TRUE, attributes.get(1).nullable());
+        assertEquals("opt_name", columns.get(1).name());
+        assertTrue(columns.get(1).nullable());
 
-        assertEquals("req_score", attributes.get(2).name());
-        assertEquals(Nullability.FALSE, attributes.get(2).nullable());
+        assertEquals("req_score", columns.get(2).name());
+        assertFalse(columns.get(2).nullable());
 
-        assertEquals("opt_active", attributes.get(3).name());
-        assertEquals(Nullability.TRUE, attributes.get(3).nullable());
+        assertEquals("opt_active", columns.get(3).name());
+        assertTrue(columns.get(3).nullable());
 
-        assertEquals("req_tags", attributes.get(4).name());
-        assertEquals(Nullability.FALSE, attributes.get(4).nullable());
+        assertEquals("req_tags", columns.get(4).name());
+        assertFalse(columns.get(4).nullable());
 
-        assertEquals("opt_tags", attributes.get(5).name());
-        assertEquals(Nullability.TRUE, attributes.get(5).nullable());
+        assertEquals("opt_tags", columns.get(5).name());
+        assertTrue(columns.get(5).nullable());
     }
 
     public void testToString() {

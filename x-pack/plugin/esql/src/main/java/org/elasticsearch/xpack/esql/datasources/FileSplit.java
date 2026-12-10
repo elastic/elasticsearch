@@ -13,10 +13,8 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
@@ -331,8 +329,8 @@ public class FileSplit implements ExternalSplit {
                     String name = in.readString();
                     // DataType.readFrom throws IOException on unknown; DataType.fromTypeName returns null.
                     DataType type = DataType.readFrom(in.readString());
-                    Nullability nullability = in.readBoolean() ? Nullability.TRUE : Nullability.FALSE;
-                    attrs.add(new ReferenceAttribute(Source.EMPTY, null, name, type, nullability, null, false));
+                    boolean nullable = in.readBoolean();
+                    attrs.add(SchemaAttributeBridge.attribute(DatasetField.value(name, type, nullable)));
                 }
                 // Local list never escapes; wrap rather than copy.
                 this.readSchema = Collections.unmodifiableList(attrs);
@@ -388,15 +386,15 @@ public class FileSplit implements ExternalSplit {
         if (out.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_READ_SCHEMA)) {
             if (readSchema != null) {
                 out.writeBoolean(true);
-                // Primitive (name, typeName, nullable). writeNamedWriteableCollection(Attribute) can't
-                // be used: FileSplit travels on RecyclerBytesStreamOutput, not PlanStreamOutput.
-                // Anything not provably non-null is written as nullable: UNKNOWN (planner-internal) maps to TRUE
-                // on the wire so it can't be reconstituted as a stronger non-null guarantee than the source carried.
+                // Primitive (name, typeName, nullable): FileSplit travels on RecyclerBytesStreamOutput, not
+                // PlanStreamOutput, so it cannot carry named writeables. Children are not written. A column is
+                // nullable unless known non-null, so the wire never carries a stronger non-null guarantee than the
+                // source did.
                 out.writeVInt(readSchema.size());
-                for (Attribute attr : readSchema) {
-                    out.writeString(attr.name());
-                    out.writeString(attr.dataType().typeName());
-                    out.writeBoolean(attr.nullable() != Nullability.FALSE);
+                for (DatasetField field : SchemaAttributeBridge.fields(readSchema)) {
+                    out.writeString(field.name());
+                    out.writeString(field.type().typeName());
+                    out.writeBoolean(field.nullable());
                 }
             } else {
                 out.writeBoolean(false);
@@ -529,7 +527,8 @@ public class FileSplit implements ExternalSplit {
             && Objects.equals(columnMapping, that.columnMapping)
             && Objects.equals(statistics, that.statistics)
             && Objects.equals(splitStats, that.splitStats)
-            && Objects.equals(readSchema, that.readSchema);
+            // The read schema by each column's name, type and nullability, not by attribute id.
+            && SchemaAttributeBridge.sameColumns(readSchema, that.readSchema);
     }
 
     @Override
@@ -545,7 +544,7 @@ public class FileSplit implements ExternalSplit {
             columnMapping,
             statistics,
             splitStats,
-            readSchema
+            SchemaAttributeBridge.columnsHashCode(readSchema)
         );
     }
 

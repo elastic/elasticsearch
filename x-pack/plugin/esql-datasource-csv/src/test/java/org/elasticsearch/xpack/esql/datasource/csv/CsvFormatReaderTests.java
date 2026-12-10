@@ -12639,27 +12639,11 @@ public class CsvFormatReaderTests extends ESTestCase {
         // Non-first splits do not have a header to discover from; pre-bind the schema so the iterator
         // can skip schema inference. Production callers do this via the planner's withSchema(...)
         // call for both record-aligned and macro-split non-first reads.
-        List<org.elasticsearch.xpack.esql.core.expression.Attribute> schema = null;
+        List<Attribute> schema = null;
         if (firstSplit == false) {
             schema = List.of(
-                new org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute(
-                    org.elasticsearch.xpack.esql.core.tree.Source.EMPTY,
-                    null,
-                    "id",
-                    org.elasticsearch.xpack.esql.core.type.DataType.LONG,
-                    org.elasticsearch.xpack.esql.core.expression.Nullability.TRUE,
-                    null,
-                    false
-                ),
-                new org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute(
-                    org.elasticsearch.xpack.esql.core.tree.Source.EMPTY,
-                    null,
-                    "name",
-                    org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD,
-                    org.elasticsearch.xpack.esql.core.expression.Nullability.TRUE,
-                    null,
-                    false
-                )
+                new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG, Nullability.TRUE, null, false),
+                new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD, Nullability.TRUE, null, false)
             );
             reader = reader.withSchema(schema);
         }

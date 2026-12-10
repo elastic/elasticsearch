@@ -11,6 +11,7 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
@@ -22,6 +23,7 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
+import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
@@ -80,7 +82,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
     private final FileList fileList;
     // Coordinator-only — not serialized. Drives FileSplit.readSchema + UBN SchemaAdaptingIterator.
     private final Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap;
-    // Registered dataset identifier (from FROM <dataset>), or null for inline EXTERNAL. Threaded
+    // Registered dataset identifier (from FROM <dataset>), or null for a relation not read through a dataset. Threaded
     // to the operator factory so the per-file _index synthesizer can emit the user-facing name.
     @Nullable
     private final String datasetName;
@@ -264,9 +266,11 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         out.writeNamedWriteableCollection(output);
         out.writeGenericValue(metadata.config());
         out.writeGenericValue(metadata.sourceMetadata());
-        // See {@link #readFrom} for why the schema is serialized separately from {@code output}.
+        // See {@link #readFrom} for why the schema is serialized separately from {@code output}. Written as attributes
+        // made from the source's fields, so they carry ids of their own: a receiver reads this slot by name, type and
+        // nullability only.
         if (out.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_READ_SCHEMA)) {
-            out.writeNamedWriteableCollection(metadata.schema());
+            out.writeNamedWriteableCollection(Analyzer.datasetFieldsAsAttributes(Source.EMPTY, metadata.columns()));
         }
         if (out.getTransportVersion().supports(ESQL_EXTERNAL_DATASET_NAME)) {
             out.writeOptionalString(datasetName);
@@ -336,8 +340,8 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
     }
 
     /**
-     * Registered dataset identifier, or {@code null} when this relation was produced by the inline
-     * {@code EXTERNAL} command path. Carried to {@link ExternalSourceExec} via {@link #toPhysicalExec}.
+     * Registered dataset identifier, or {@code null} when this relation was not read through a registered
+     * dataset. Carried to {@link ExternalSourceExec} via {@link #toPhysicalExec}.
      */
     @Nullable
     public String datasetName() {
@@ -430,14 +434,15 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
      * this produces the same narrow schema on a data node (where the fileList is {@code UNRESOLVED}) as on the
      * coordinator — previously the data-node build silently kept the wider, partition-inclusive view.
      * <p>
-     * Delegates to {@link ExternalSchema#dataAttributesOf(List, Set)}. {@code metadata.schema()} is
-     * constrained to {@code ReferenceAttribute}, so the virtual-column arm is a no-op: the metadata
-     * bind appends to the relation's {@code output}, not to {@code metadata.schema()}. A bound
-     * metadata name can therefore leave this unified view wider than the query schema;
+     * Delegates to {@link PushdownPredicates#dataAttributesOf(List, Set)}, which drops virtual columns as well as the
+     * partition columns. {@code metadata.schema()} is made from the source's fields, by the resolver on the coordinator and
+     * from the wire on a data node, and the metadata bind appends to the relation's {@code output}, not to the schema, so
+     * only the partition columns are ever dropped here. A bound metadata name can therefore leave this unified view wider
+     * than the query schema;
      * {@code ColumnMapping.pruneToPerFileQuery} drops the extra output slot.
      */
     private ExternalSchema dataOnlyUnifiedSchema() {
-        return ExternalSchema.dataAttributesOf(metadata.schema(), partitionColumnNames());
+        return PushdownPredicates.dataAttributesOf(metadata.schema(), partitionColumnNames());
     }
 
     @Override
@@ -470,8 +475,8 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
 
     @Override
     public List<Object> nodeProperties() {
-        // metadata.config() may carry SecureString (dataset path) or plaintext String (inline
-        // EXTERNAL path) secrets. Keep them out of EXPLAIN / debug-log
+        // metadata.config() may carry SecureString (dataset path) or plaintext String (a relation
+        // not read through a dataset) secrets. Keep them out of EXPLAIN / debug-log
         // output. fileList and schemaMap are coordinator-only state, also omitted here.
         return List.of(sourcePath, output);
     }

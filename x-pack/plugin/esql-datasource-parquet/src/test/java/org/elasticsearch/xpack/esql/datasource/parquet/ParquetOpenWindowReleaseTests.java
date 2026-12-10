@@ -201,7 +201,11 @@ public class ParquetOpenWindowReleaseTests extends ESTestCase {
         ).withIoWatermark(watermark);
         return reader.read(
             storage,
-            FormatReadContext.builder().projectedColumns(CATEGORY_ONLY).readSchema(List.of(category)).batchSize(64).build()
+            FormatReadContext.builder()
+                .projectedColumns(CATEGORY_ONLY)
+                .readSchema(List.of(new ReferenceAttribute(Source.EMPTY, "category", DataType.KEYWORD)))
+                .batchSize(64)
+                .build()
         );
     }
 

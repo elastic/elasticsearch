@@ -96,6 +96,7 @@ import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.datasources.ExternalMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSpec;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.eql.EqlPageConverter;
 import org.elasticsearch.xpack.esql.expression.NamedExpressions;
 import org.elasticsearch.xpack.esql.expression.Order;
@@ -791,6 +792,21 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         return list;
     }
 
+    /**
+     * The attributes a query plans with for a dataset's columns, one per field, in order: the dataset counterpart of
+     * {@link #mappingAsAttributes}. Each call makes new attributes with ids of their own, so two relations over one dataset
+     * do not share ids, as two relations over one index do not. Children are not read: no source describes any yet, so a
+     * field with children becomes one attribute of its own type and its children make none.
+     */
+    public static List<Attribute> datasetFieldsAsAttributes(Source source, List<DatasetField> fields) {
+        List<Attribute> attributes = new ArrayList<>(fields.size());
+        for (DatasetField field : fields) {
+            Nullability nullability = field.nullable() ? Nullability.TRUE : Nullability.FALSE;
+            attributes.add(new ReferenceAttribute(source, null, field.name(), field.type(), nullability, null, false));
+        }
+        return attributes;
+    }
+
     private static FieldAttribute fieldAttribute(Source source, String parentName, String name, EsField field, boolean synthetic) {
         if (field instanceof UnsupportedEsField uef) {
             return new UnsupportedAttribute(source, name, uef);
@@ -1127,7 +1143,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
 
             var metadata = resolvedSource.metadata();
-            MetadataBindResult bindResult = bindMetadataFields(plan, metadata.schema(), context);
+            List<Attribute> schema = datasetFieldsAsAttributes(plan.source(), metadata.columns());
+            MetadataBindResult bindResult = bindMetadataFields(plan, schema, context);
             ExternalRelation relation = new ExternalRelation(
                 plan.source(),
                 tablePath,
@@ -1183,7 +1200,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             List<NamedExpression> unresolved = null;
             for (NamedExpression requested : plan.metadataFields()) {
                 // FROM's parser threads non-standard names through UnresolvedMetadataAttributeExpression
-                // (whose name() throws); EXTERNAL's parser threads plain UnresolvedAttribute. Resolve
+                // (whose name() throws); other requests carry plain UnresolvedAttribute. Resolve
                 // the textual name from either shape without invoking the throwing accessor.
                 String name = MetadataAttribute.metadataName(requested);
                 if (emitted.contains(name)) {
@@ -5503,21 +5520,21 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 LogicalPlan newChild = planWithoutSyntheticAttributes(into.child());
                 return newChild == into.child() ? into : into.replaceChild(newChild);
             }
-            // Virtual columns on the EXTERNAL command path stay out of default output unless a Keep
+            // Virtual columns of a relation read without a dataset stay out of default output unless a Keep
             // projection lists them. A DROP also resolves to a Project that carries surviving virtual
             // columns forward via childOutput, but that is not the user keeping them, so we scan only
             // Keep nodes (resolveKeep emits a Keep; resolveDrop emits a plain Project). KEEP * keeps
             // ExternalMetadataAttribute, so a Keep from that expansion lists those columns and they
             // count as kept.
             Set<String> explicitlyKept = explicitlyKeptVirtualNames(plan);
-            // External metadata is hidden from default output (and surfaced via KEEP) ONLY for the
-            // EXTERNAL command. Its shim auto-injects the whole _file.* family because EXTERNAL has
-            // no METADATA grammar to be selective, so KEEP is how the user picks what surfaces. On
+            // External metadata is hidden from default output (and surfaced via KEEP) ONLY for a
+            // relation read without a dataset. Such a relation carries the whole _file.* family, with
+            // no METADATA clause to be selective, so KEEP is how the user picks what surfaces. On
             // the FROM <dataset> path the user names metadata explicitly in a METADATA clause, so it
             // must surface unconditionally — KEEP there is ordinary projection, not a metadata gate.
             // The two are distinguishable on the relation: a FROM <dataset> leaf carries a
-            // datasetName; the EXTERNAL shim's leaf does not.
-            boolean hasExternalCommandRelation = plan.anyMatch(p -> p instanceof ExternalRelation er && er.datasetName() == null);
+            // datasetName; the other does not.
+            boolean hasRelationWithoutDataset = plan.anyMatch(p -> p instanceof ExternalRelation er && er.datasetName() == null);
             List<Attribute> output = plan.output();
             List<Attribute> newOutput = new ArrayList<>(output.size());
             for (Attribute attr : output) {
@@ -5525,13 +5542,13 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 if (attr.synthetic() && attr != NO_FIELDS.getFirst()) {
                     continue;
                 }
-                // EXTERNAL command only: hide its shim-injected metadata from default output unless
+                // Relations read without a dataset only: hide their injected metadata from default output unless
                 // KEEP'd. Strip by VirtualAttribute type OR by well-known _file.* name (a defense
                 // layer: downstream rules — notably FORK's output re-derivation through
                 // toReferenceAttributesPreservingIds — can drop the VirtualAttribute marker). On the
                 // FROM path nothing is stripped: every metadata column there was explicitly named in
                 // METADATA and must reach the output.
-                if (hasExternalCommandRelation) {
+                if (hasRelationWithoutDataset) {
                     boolean isVirtual = attr instanceof VirtualAttribute || FileMetadataColumns.NAMES.contains(attr.name());
                     if (isVirtual && explicitlyKept.contains(attr.name()) == false) {
                         continue;

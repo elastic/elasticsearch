@@ -44,14 +44,12 @@ import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
 import org.elasticsearch.xpack.esql.capabilities.ConfigurationAware;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
-import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvFormatReader;
 import org.elasticsearch.xpack.esql.datasource.ndjson.NdJsonFormatReader;
 import org.elasticsearch.xpack.esql.datasources.cache.DatasetAggregateKey;
@@ -5159,8 +5157,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
         // Partition columns appended at tail in path declaration order
         assertEquals("year", resolvedSchema.get(1).name());
         assertEquals("month", resolvedSchema.get(2).name());
-        assertThat(resolvedSchema.get(1), instanceOf(ReferenceAttribute.class));
-        assertThat(resolvedSchema.get(2), instanceOf(ReferenceAttribute.class));
+        assertEquals(DataType.INTEGER, resolvedSchema.get(1).dataType());
+        assertEquals(DataType.INTEGER, resolvedSchema.get(2).dataType());
         // End-to-end check: HivePartitionDetector produced non-null values for every file, so the
         // resolver emits Nullability.FALSE for both partition columns.
         assertEquals(Nullability.FALSE, resolvedSchema.get(1).nullable());
@@ -5184,13 +5182,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
         // Partition columns appended at tail in declaration order
         assertEquals("year", schema.get(2).name());
         assertEquals("region", schema.get(3).name());
-        // Partition columns are ReferenceAttributes, not FieldAttributes
-        assertThat(schema.get(2), instanceOf(ReferenceAttribute.class));
-        assertThat(schema.get(3), instanceOf(ReferenceAttribute.class));
-        // Partition columns are user-addressable, so they must NOT be synthetic; otherwise
-        // AnalyzerRules.maybeResolveAgainstList skips them during name resolution.
-        assertFalse(schema.get(2).synthetic());
-        assertFalse(schema.get(3).synthetic());
+        assertEquals(DataType.INTEGER, schema.get(2).dataType());
+        assertEquals(DataType.KEYWORD, schema.get(3).dataType());
         // No per-file evidence is supplied here: every partition column must stay Nullability.TRUE.
         assertEquals(Nullability.TRUE, schema.get(2).nullable());
         assertEquals(Nullability.TRUE, schema.get(3).nullable());
@@ -5254,7 +5247,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
 
     public void testEnrichSchemaWithPartitionColumnsShadowsCollidingPhysicalColumn() {
         // Collision: a physical column 'year' coexists with a same-named Hive partition key. The
-        // resolver drops the physical column and appends the partition ReferenceAttribute at the
+        // resolver drops the physical column and appends the partition column at the
         // tail (Spark/DuckDB shadowing: path-derived value wins), keeping the schema width stable.
         List<Attribute> originalSchema = List.of(
             attr("id", DataType.INTEGER),
@@ -5275,7 +5268,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
         assertEquals("id", schema.get(0).name());
         assertEquals("value", schema.get(1).name());
         assertEquals("year", schema.get(2).name());
-        assertThat("the surviving 'year' is the partition ReferenceAttribute", schema.get(2), instanceOf(ReferenceAttribute.class));
+        // The partition column is non-nullable only on per-file evidence, which this call does not supply.
+        assertEquals(Nullability.TRUE, schema.get(2).nullable());
 
         // A one-time summary plus one detail per shadowed column is recorded on the response headers.
         List<String> warnings = drainWarnings();
@@ -5308,25 +5302,6 @@ public class ExternalSourceResolverTests extends ESTestCase {
         // ESTestCase.ensureNoWarnings() teardown does not flag them and subsequent resolves start clean.
         threadContext.stashContext();
         return messages;
-    }
-
-    public void testSchemaWithFieldAttributeFailsValidation() throws Exception {
-        List<Attribute> schemaWithFieldAttr = List.of(
-            new FieldAttribute(Source.EMPTY, "a", new EsField("a", DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE))
-        );
-        Map<String, List<Attribute>> schemasByPath = new HashMap<>();
-        schemasByPath.put("s3://bucket/data/file.parquet", schemaWithFieldAttr);
-
-        Map<String, List<StorageEntry>> listingsByPrefix = new HashMap<>();
-        listingsByPrefix.put("s3://bucket/data/", List.of(entry("s3://bucket/data/file.parquet", 100)));
-
-        Exception ex = expectThrows(
-            Exception.class,
-            () -> resolveMultiplePaths(List.of("s3://bucket/data/file.parquet"), schemasByPath, listingsByPrefix)
-        );
-        Exception e = ex;
-        assertThat(e.getMessage(), containsString("ReferenceAttribute"));
-        assertThat(e.getMessage(), containsString("FieldAttribute"));
     }
 
     private ExternalSourceMetadata createStubMetadata(String location, List<Attribute> schema) {

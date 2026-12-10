@@ -21,7 +21,6 @@ import java.util.List;
  * New implementations should prefer using {@link SourceMetadata} methods directly:
  * <ul>
  *   <li>{@link #location()} instead of {@link #tablePath()}</li>
- *   <li>{@link #schema()} instead of {@link #attributes()}</li>
  * </ul>
  * <p>
  * For table-based sources (Iceberg, Delta Lake), implementations should store
@@ -42,17 +41,6 @@ public interface ExternalSourceMetadata extends SourceMetadata {
     }
 
     /**
-     * Returns the list of attributes representing the schema of the external source.
-     *
-     * @return list of attributes
-     * @deprecated Use {@link #schema()} instead
-     */
-    @Deprecated
-    default List<Attribute> attributes() {
-        return schema();
-    }
-
-    /**
      * Default implementation of {@link SourceMetadata#location()} that delegates
      * to {@link #tablePath()} for backward compatibility.
      * <p>
@@ -65,14 +53,10 @@ public interface ExternalSourceMetadata extends SourceMetadata {
     }
 
     /**
-     * Default implementation of {@link SourceMetadata#schema()} that delegates
-     * to {@link #attributes()} for backward compatibility.
-     * <p>
-     * Implementations should override either this method or {@link #attributes()}.
+     * Default implementation of {@link SourceMetadata#schema()} that throws; implementations must override it.
      */
     @Override
     default List<Attribute> schema() {
-        // This will be overridden by implementations
-        throw new UnsupportedOperationException("Implementation must override either schema() or attributes()");
+        throw new UnsupportedOperationException("Implementation must override schema()");
     }
 }

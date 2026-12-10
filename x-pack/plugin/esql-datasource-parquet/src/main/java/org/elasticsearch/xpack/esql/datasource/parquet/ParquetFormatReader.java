@@ -66,11 +66,10 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.FormatNameResolver;
+import org.elasticsearch.xpack.esql.datasources.SchemaAttributeBridge;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
@@ -84,6 +83,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorAware;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorProducer;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnarRowDropHelper;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
@@ -4173,8 +4173,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 // (non-nullable); an absent file column is always null at runtime (nullable).
                 boolean isRowPosition = ColumnExtractor.ROW_POSITION_COLUMN.equals(columnName);
                 DataType type = isRowPosition ? DataType.LONG : DataType.NULL;
-                Nullability nullability = isRowPosition ? Nullability.FALSE : Nullability.TRUE;
-                attr = new ReferenceAttribute(Source.EMPTY, null, columnName, type, nullability, null, false);
+                attr = SchemaAttributeBridge.attribute(DatasetField.value(columnName, type, isRowPosition == false));
             }
             result.add(attr);
         }
@@ -4472,8 +4471,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * every field on the path is {@link Type.Repetition#REQUIRED}. Anything else
      * ({@link Type.Repetition#OPTIONAL} or {@link Type.Repetition#REPEATED} anywhere on the path)
      * is nullable from the planner's perspective. Element-level nullability inside a {@code LIST}
-     * group is independent and not modelled here. Defaulting everything to non-nullable — as the
-     * 3-arg {@link ReferenceAttribute} constructor does — would cause planner rules
+     * group is independent and not modelled here. Defaulting everything to non-nullable would cause
+     * planner rules
      * (e.g. {@code COALESCE} simplification, {@code IS NULL}/{@code IS NOT NULL} rewriting) to
      * drop legitimate null rows for {@code OPTIONAL} columns.
      */
@@ -4547,12 +4546,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 dottedPath,
                 MAX_STRUCT_FLATTENING_DEPTH
             );
-            out.add(new ReferenceAttribute(Source.EMPTY, null, dottedPath, DataType.UNSUPPORTED, Nullability.TRUE, null, false));
+            out.add(SchemaAttributeBridge.attribute(DatasetField.value(dottedPath, DataType.UNSUPPORTED, true)));
             return;
         }
-        Nullability leafNullability = pathAllRequired ? Nullability.FALSE : Nullability.TRUE;
+        boolean leafNullable = pathAllRequired == false;
         if (field.isPrimitive()) {
-            out.add(new ReferenceAttribute(Source.EMPTY, null, dottedPath, convertParquetTypeToEsql(field), leafNullability, null, false));
+            out.add(SchemaAttributeBridge.attribute(DatasetField.value(dottedPath, convertParquetTypeToEsql(field), leafNullable)));
             return;
         }
         GroupType group = field.asGroupType();
@@ -4560,7 +4559,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         if (logical instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation
             || logical instanceof LogicalTypeAnnotation.MapLogicalTypeAnnotation
             || logical instanceof LogicalTypeAnnotation.VariantLogicalTypeAnnotation) {
-            out.add(new ReferenceAttribute(Source.EMPTY, null, dottedPath, convertGroupTypeToEsql(group), leafNullability, null, false));
+            out.add(SchemaAttributeBridge.attribute(DatasetField.value(dottedPath, convertGroupTypeToEsql(group), leafNullable)));
             return;
         }
         for (Type child : group.getFields()) {

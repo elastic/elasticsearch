@@ -14,10 +14,10 @@ import org.apache.arrow.vector.types.pojo.Schema;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.datasources.SchemaAttributeBridge;
 import org.elasticsearch.xpack.esql.datasources.arrow.ArrowToEsql;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -44,8 +44,7 @@ final class FlightTypeMapping {
             if (mapping == null) {
                 throw new IllegalArgumentException("Unsupported Arrow vector type: " + field.getType());
             }
-            Nullability nullability = field.isNullable() ? Nullability.TRUE : Nullability.FALSE;
-            attributes.add(new ReferenceAttribute(Source.EMPTY, null, field.getName(), mapping.dataType(), nullability, null, false));
+            attributes.add(SchemaAttributeBridge.attribute(DatasetField.value(field.getName(), mapping.dataType(), field.isNullable())));
         }
         return attributes;
     }

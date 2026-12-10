@@ -24,15 +24,16 @@ public final class HeapEstimates {
     private static final long MAP_ENTRY_BYTES = 100L;
 
     /**
-     * Allowance for a {@code ReferenceAttribute} plus its {@code NameId}, excluding the column name. Not a measured
-     * deep size.
+     * Allowance for the objects that hold one schema column, excluding its name: an attribute with its {@code NameId},
+     * and the {@link DatasetField} a source's metadata may hold beside it. One flat figure for either shape, not a
+     * measured deep size.
      */
     private static final long COLUMN_SHELL_BYTES = 128L;
 
     private HeapEstimates() {}
 
     /**
-     * Heap one schema column keeps reachable: the attribute shell plus its name. The name is charged because a
+     * Heap one schema column keeps reachable: its object shell plus its name. The name is charged because a
      * flattened nested field is named by its whole dotted path, so a column's name can dwarf the rest of it and a
      * schema's size is then the sum of its names, not its column count.
      *

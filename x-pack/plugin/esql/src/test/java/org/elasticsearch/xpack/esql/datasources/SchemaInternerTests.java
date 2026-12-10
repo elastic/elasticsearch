@@ -34,8 +34,8 @@ public class SchemaInternerTests extends ESTestCase {
 
     public void testSameColumnKeyReusesTheFirstAttribute() {
         SchemaInterner interner = new SchemaInterner(null, 0);
-        Attribute first = attribute("id", DataType.LONG, Nullability.TRUE, false);
-        Attribute second = attribute("id", DataType.LONG, Nullability.TRUE, false);
+        Attribute first = attribute("id", DataType.LONG, true);
+        Attribute second = attribute("id", DataType.LONG, true);
         assertNotSame(first, second);
 
         List<Attribute> canonical = interner.canonicalize(List.of(first));
@@ -43,33 +43,43 @@ public class SchemaInternerTests extends ESTestCase {
         assertSame(first, interner.canonicalize(List.of(second)).get(0));
     }
 
-    public void testDifferentTypeNullabilityOrSyntheticIsADifferentColumn() {
+    public void testDifferentTypeOrNullabilityIsADifferentColumn() {
         SchemaInterner interner = new SchemaInterner(null, 0);
-        Attribute amountLong = attribute("amount", DataType.LONG, Nullability.FALSE, false);
-        Attribute amountDouble = attribute("amount", DataType.DOUBLE, Nullability.FALSE, false);
-        Attribute nullable = attribute("amount", DataType.LONG, Nullability.TRUE, false);
-        Attribute synthetic = attribute("amount", DataType.LONG, Nullability.FALSE, true);
+        Attribute amountLong = attribute("amount", DataType.LONG, false);
+        Attribute amountDouble = attribute("amount", DataType.DOUBLE, false);
+        Attribute nullable = attribute("amount", DataType.LONG, true);
 
         assertNotSame(interner.canonicalize(List.of(amountLong)).get(0), interner.canonicalize(List.of(amountDouble)).get(0));
         assertNotSame(interner.canonicalize(List.of(amountLong)).get(0), interner.canonicalize(List.of(nullable)).get(0));
-        assertNotSame(interner.canonicalize(List.of(amountLong)).get(0), interner.canonicalize(List.of(synthetic)).get(0));
+    }
+
+    /** A column whose attribute carries no nullability is a nullable column, so it shares the nullable instance. */
+    public void testMissingNullabilityKeysAsNullable() {
+        SchemaInterner interner = new SchemaInterner(null, 0);
+        Attribute nullable = attribute("a", DataType.LONG, true);
+        Attribute unstated = new ReferenceAttribute(Source.EMPTY, null, "a", DataType.LONG, null, null, false);
+
+        List<Attribute> first = interner.canonicalize(List.of(nullable));
+        List<Attribute> second = interner.canonicalize(List.of(unstated));
+
+        assertSame(first.get(0), second.get(0));
     }
 
     public void testSameSequenceReusesTheListAndALongerSequenceSharesPrefixAttributes() {
         SchemaInterner interner = new SchemaInterner(null, 0);
-        Attribute id = attribute("id", DataType.LONG, Nullability.FALSE, false);
-        Attribute name = attribute("name", DataType.KEYWORD, Nullability.FALSE, false);
+        Attribute id = attribute("id", DataType.LONG, false);
+        Attribute name = attribute("name", DataType.KEYWORD, false);
         List<Attribute> first = interner.canonicalize(List.of(id, name));
         List<Attribute> second = interner.canonicalize(
-            List.of(attribute("id", DataType.LONG, Nullability.FALSE, false), attribute("name", DataType.KEYWORD, Nullability.FALSE, false))
+            List.of(attribute("id", DataType.LONG, false), attribute("name", DataType.KEYWORD, false))
         );
         assertSame(first, second);
 
         List<Attribute> longer = interner.canonicalize(
             List.of(
-                attribute("id", DataType.LONG, Nullability.FALSE, false),
-                attribute("name", DataType.KEYWORD, Nullability.FALSE, false),
-                attribute("extra", DataType.INTEGER, Nullability.FALSE, false)
+                attribute("id", DataType.LONG, false),
+                attribute("name", DataType.KEYWORD, false),
+                attribute("extra", DataType.INTEGER, false)
             )
         );
         assertNotSame(first, longer);
@@ -85,10 +95,10 @@ public class SchemaInternerTests extends ESTestCase {
         long column = HeapEstimates.columnBytes(1);
         long allowance = column + 40L + 40L;
         SchemaInterner interner = new SchemaInterner(reservation, allowance);
-        interner.canonicalize(List.of(attribute("a", DataType.KEYWORD, Nullability.FALSE, false)));
+        interner.canonicalize(List.of(attribute("a", DataType.KEYWORD, false)));
         assertThat(reservation.queryHeld(), equalTo(0L));
 
-        interner.canonicalize(List.of(attribute("b", DataType.LONG, Nullability.FALSE, false)));
+        interner.canonicalize(List.of(attribute("b", DataType.LONG, false)));
         // retained after both shapes: 2 * (column + 40). Overflow above the allowance is less than the second
         // canonicalize's full cost (column + 40) and is not another 760 credit.
         long overflow = 2 * (column + 40L) - allowance;
@@ -102,22 +112,19 @@ public class SchemaInternerTests extends ESTestCase {
         ExternalPlanningReservation reservation = new ExternalPlanningReservation(breaker);
         // Covers the first column and its shape with room to spare, so only the next column's charge can trip.
         SchemaInterner interner = new SchemaInterner(reservation, HeapEstimates.columnBytes(1) + 40L + 40L);
-        List<Attribute> kept = interner.canonicalize(List.of(attribute("a", DataType.KEYWORD, Nullability.FALSE, false)));
+        List<Attribute> kept = interner.canonicalize(List.of(attribute("a", DataType.KEYWORD, false)));
         assertThat(reservation.queryHeld(), equalTo(0L));
 
-        Attribute rejected = attribute("b", DataType.LONG, Nullability.FALSE, false);
+        Attribute rejected = attribute("b", DataType.LONG, false);
         expectThrows(CircuitBreakingException.class, () -> interner.canonicalize(List.of(rejected)));
         assertThat(reservation.queryHeld(), equalTo(0L));
 
         // A published "b" would make this a shape-only charge, which the 40-byte limit admits. The throw means the
         // rejected instance was not put.
-        expectThrows(
-            CircuitBreakingException.class,
-            () -> interner.canonicalize(List.of(attribute("b", DataType.LONG, Nullability.FALSE, false)))
-        );
+        expectThrows(CircuitBreakingException.class, () -> interner.canonicalize(List.of(attribute("b", DataType.LONG, false))));
         assertThat(reservation.queryHeld(), equalTo(0L));
 
-        List<Attribute> followUp = interner.canonicalize(List.of(attribute("a", DataType.KEYWORD, Nullability.FALSE, false)));
+        List<Attribute> followUp = interner.canonicalize(List.of(attribute("a", DataType.KEYWORD, false)));
         assertSame(kept, followUp);
         assertNotSame(rejected, followUp.get(0));
     }
@@ -128,8 +135,8 @@ public class SchemaInternerTests extends ESTestCase {
      */
     public void testColumnNameLengthIsCharged() {
         String longName = "a.".repeat(1_000);
-        List<Attribute> shortNamed = List.of(attribute("a", DataType.KEYWORD, Nullability.FALSE, false));
-        List<Attribute> longNamed = List.of(attribute(longName, DataType.KEYWORD, Nullability.FALSE, false));
+        List<Attribute> shortNamed = List.of(attribute("a", DataType.KEYWORD, false));
+        List<Attribute> longNamed = List.of(attribute(longName, DataType.KEYWORD, false));
         assertThat(
             SchemaInterner.privateListBytes(longNamed) - SchemaInterner.privateListBytes(shortNamed),
             equalTo(2L * (longName.length() - 1))
@@ -159,7 +166,7 @@ public class SchemaInternerTests extends ESTestCase {
         long column = HeapEstimates.columnBytes(1);
         long oneColumnShape = 40L;
         SchemaInterner interner = new SchemaInterner(reservation, column + oneColumnShape);
-        List<Attribute> canonical = interner.canonicalize(List.of(attribute("a", DataType.KEYWORD, Nullability.FALSE, false)));
+        List<Attribute> canonical = interner.canonicalize(List.of(attribute("a", DataType.KEYWORD, false)));
         assertThat(reservation.queryHeld(), equalTo(0L));
 
         PlainActionFuture<Void> done = new PlainActionFuture<>();
@@ -180,12 +187,12 @@ public class SchemaInternerTests extends ESTestCase {
         SchemaInterner interner = new SchemaInterner(reservation, 0);
         interner.ensureAllowance(Long.MAX_VALUE);
         List<Attribute> wide = List.of(
-            attribute("c0", DataType.INTEGER, Nullability.FALSE, false),
-            attribute("c1", DataType.INTEGER, Nullability.FALSE, false),
-            attribute("c2", DataType.INTEGER, Nullability.FALSE, false),
-            attribute("c3", DataType.INTEGER, Nullability.FALSE, false),
-            attribute("c4", DataType.INTEGER, Nullability.FALSE, false),
-            attribute("c5", DataType.INTEGER, Nullability.FALSE, false)
+            attribute("c0", DataType.INTEGER, false),
+            attribute("c1", DataType.INTEGER, false),
+            attribute("c2", DataType.INTEGER, false),
+            attribute("c3", DataType.INTEGER, false),
+            attribute("c4", DataType.INTEGER, false),
+            attribute("c5", DataType.INTEGER, false)
         );
         interner.canonicalize(wide);
         interner.intern(new ColumnMapping(new int[] { 0, 1, 2, 3, 4, 5 }, null));
@@ -193,8 +200,9 @@ public class SchemaInternerTests extends ESTestCase {
         assertThat(reservation.queryHeld(), equalTo(0L));
     }
 
-    private static Attribute attribute(String name, DataType type, Nullability nullability, boolean synthetic) {
-        return new ReferenceAttribute(Source.EMPTY, null, name, type, nullability, new NameId(), synthetic);
+    private static Attribute attribute(String name, DataType type, boolean nullable) {
+        Nullability nullability = nullable ? Nullability.TRUE : Nullability.FALSE;
+        return new ReferenceAttribute(Source.EMPTY, null, name, type, nullability, new NameId(), false);
     }
 
     private static CircuitBreaker requestBreaker(String limit) {

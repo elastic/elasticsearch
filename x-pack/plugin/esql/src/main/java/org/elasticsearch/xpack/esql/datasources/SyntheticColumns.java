@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.util.HashMap;
 import java.util.List;
@@ -53,7 +54,7 @@ public final class SyntheticColumns {
         /**
          * Per-record token, surfaced as the virtual {@code _file.record_ref} column. Format-defined
          * opaque value (file-global row index on columnar formats, file-global byte offset on
-         * text formats). Nullability is UNKNOWN, not FALSE: readers without a row-position
+         * text formats). Nullable, not never-null: readers without a row-position
          * channel null-splice this slot, so a never-null declaration would license
          * null-aware optimizer rules to mis-fold against those sources.
          */
@@ -139,7 +140,9 @@ public final class SyntheticColumns {
      * {@link Kind}).
      */
     public static Attribute newAttribute(Kind kind) {
-        return new ReferenceAttribute(Source.EMPTY, null, kind.columnName(), kind.dataType(), kind.nullability(), null, false);
+        return SchemaAttributeBridge.attribute(
+            DatasetField.value(kind.columnName(), kind.dataType(), kind.nullability() != Nullability.FALSE)
+        );
     }
 
     /** Shorthand for {@code newAttribute(Kind.ROW_POSITION)}; kept for the kind-specific call sites. */

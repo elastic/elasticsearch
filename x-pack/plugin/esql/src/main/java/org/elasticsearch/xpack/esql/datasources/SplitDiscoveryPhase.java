@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
+import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceFactory;
@@ -883,7 +884,7 @@ public final class SplitDiscoveryPhase {
         PartitionMetadata partitionInfo = fileList != null ? fileList.partitionMetadata() : null;
 
         // Partition columns must survive: FileSplitProvider.buildSurvivors strips them via stripPartitionColumns.
-        ExternalSchema querySchema = ExternalSchema.dataAttributesOf(exec.output());
+        ExternalSchema querySchema = PushdownPredicates.dataAttributesOf(exec.output());
 
         // Bind filter hints to the relation's output by NameId, not by name. A downstream EVAL/DISSECT/GROK/ENRICH can
         // introduce an attribute that SHARES A NAME with a partition column (e.g. `EVAL year = ...`) whose filter
@@ -947,7 +948,7 @@ public final class SplitDiscoveryPhase {
         PartitionMetadata partitionInfo = fileList != null ? fileList.partitionMetadata() : null;
 
         // Partition columns must survive: FileSplitProvider.buildSurvivors strips them via stripPartitionColumns.
-        ExternalSchema querySchema = ExternalSchema.dataAttributesOf(exec.output());
+        ExternalSchema querySchema = PushdownPredicates.dataAttributesOf(exec.output());
         List<Expression> boundFilters = filtersBoundToOutput(ancestorFilters, exec.output());
         Set<String> metadataColumnNames = ExternalMetadataColumns.metadataNames(exec.output());
 

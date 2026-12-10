@@ -327,7 +327,10 @@ public class ParquetLateMaterializationBreakerTests extends ESTestCase {
         ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withDeclaredTypeColumns(
             Set.of("num")
         ).withPushedFilter(new ParquetPushedExpressions(List.of(like)));
-        List<Attribute> plannerTypes = List.of(url, new ReferenceAttribute(Source.EMPTY, "num", DataType.LONG));
+        List<Attribute> plannerTypes = List.of(
+            new ReferenceAttribute(Source.EMPTY, "url", DataType.KEYWORD),
+            new ReferenceAttribute(Source.EMPTY, "num", DataType.LONG)
+        );
         try (
             CloseableIterator<Page> pages = reader.readRange(
                 storageObject(parquetData),

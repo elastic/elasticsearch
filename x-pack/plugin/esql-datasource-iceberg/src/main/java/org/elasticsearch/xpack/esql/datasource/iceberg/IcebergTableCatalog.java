@@ -17,6 +17,7 @@ import org.apache.iceberg.io.CloseableIterable;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.datasources.spi.ConfigKeyValidator;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.TableCatalog;
@@ -118,7 +119,7 @@ public class IcebergTableCatalog implements TableCatalog {
     /**
      * Extract S3 configuration from the config map. Secret values may arrive as
      * {@link org.elasticsearch.common.settings.SecureString} (dataset path) or {@link String}
-     * (inline {@code EXTERNAL}); {@link Object#toString()} via {@link #stringOrNull} handles both.
+     * (a relation not read through a dataset); {@link Object#toString()} via {@link #stringOrNull} handles both.
      * The plaintext {@link String} the SDK consumes lives on the heap until GC — bounding that
      * lifetime is out of scope here.
      */
@@ -187,8 +188,8 @@ public class IcebergTableCatalog implements TableCatalog {
         }
 
         @Override
-        public List<org.elasticsearch.xpack.esql.core.expression.Attribute> schema() {
-            return metadata.attributes();
+        public List<Attribute> schema() {
+            return metadata.schema();
         }
 
         @Override

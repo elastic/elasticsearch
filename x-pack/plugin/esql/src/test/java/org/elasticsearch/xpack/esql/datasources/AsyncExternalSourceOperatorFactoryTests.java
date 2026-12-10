@@ -41,6 +41,7 @@ import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -52,6 +53,7 @@ import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractMeteredStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
@@ -153,6 +155,30 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             AsyncExternalSourceOperatorFactory.ParallelDispatchMode.SEGMENTABLE_UNCOMPRESSED,
             AsyncExternalSourceOperatorFactory.resolveDispatchMode(plain)
         );
+    }
+
+    /**
+     * The fields a reader is asked for keep each attribute's name, type and nullability, in order; an attribute without a
+     * nullability is read as nullable, never as non-null.
+     */
+    public void testReadFields() {
+        List<Attribute> attributes = List.of(
+            new ReferenceAttribute(Source.EMPTY, null, "a", DataType.KEYWORD, Nullability.TRUE, null, false),
+            new ReferenceAttribute(Source.EMPTY, null, "b", DataType.LONG, Nullability.FALSE, null, false),
+            new ReferenceAttribute(Source.EMPTY, null, "c", DataType.DOUBLE, null, null, false)
+        );
+
+        assertThat(
+            AsyncExternalSourceOperatorFactory.readFields(attributes),
+            equalTo(
+                List.of(
+                    DatasetField.value("a", DataType.KEYWORD, true),
+                    DatasetField.value("b", DataType.LONG, false),
+                    DatasetField.value("c", DataType.DOUBLE, true)
+                )
+            )
+        );
+        assertThat(AsyncExternalSourceOperatorFactory.readFields(List.of()), equalTo(List.of()));
     }
 
     public void testConstructorValidation() {

@@ -55,10 +55,9 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.QlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Check;
+import org.elasticsearch.xpack.esql.datasources.SchemaAttributeBridge;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SyntheticColumns;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
@@ -67,6 +66,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnBlockConversions;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnarRowDropHelper;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThresholdAware;
@@ -933,9 +933,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
                 continue;
             }
             Attribute attr = attributeMap.get(columnName);
-            projected.add(
-                attr != null ? attr : new ReferenceAttribute(Source.EMPTY, null, columnName, DataType.NULL, Nullability.TRUE, null, false)
-            );
+            projected.add(attr != null ? attr : SchemaAttributeBridge.attribute(DatasetField.value(columnName, DataType.NULL, true)));
         }
         return projected;
     }
@@ -1165,11 +1163,9 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
                     dottedPath,
                     MAX_STRUCT_FLATTENING_DEPTH
                 );
-                attributes.add(new ReferenceAttribute(Source.EMPTY, null, dottedPath, DataType.UNSUPPORTED, Nullability.TRUE, null, false));
+                attributes.add(SchemaAttributeBridge.attribute(DatasetField.value(dottedPath, DataType.UNSUPPORTED, true)));
             } else {
-                attributes.add(
-                    new ReferenceAttribute(Source.EMPTY, null, dottedPath, convertOrcTypeToEsql(type), Nullability.TRUE, null, false)
-                );
+                attributes.add(SchemaAttributeBridge.attribute(DatasetField.value(dottedPath, convertOrcTypeToEsql(type), true)));
             }
         });
         return attributes;

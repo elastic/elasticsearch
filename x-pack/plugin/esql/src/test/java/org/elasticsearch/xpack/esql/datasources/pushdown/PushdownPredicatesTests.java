@@ -9,14 +9,21 @@ package org.elasticsearch.xpack.esql.datasources.pushdown;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
+import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
+import org.elasticsearch.xpack.esql.datasources.SchemaAttributeBridge;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvGreater;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
@@ -35,6 +42,7 @@ import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Predicate;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
@@ -293,5 +301,64 @@ public class PushdownPredicatesTests extends ESTestCase {
             new Literal(SRC, lower, DataType.DATETIME),
             new Literal(SRC, upper, DataType.DATETIME)
         );
+    }
+
+    public void testDataAttributesOfFiltersMetadata() {
+        Attribute name = dataAttr("name");
+        Attribute age = dataAttr("age");
+        Attribute index = new MetadataAttribute(Source.EMPTY, "_index", DataType.KEYWORD, false);
+        Attribute id = new MetadataAttribute(Source.EMPTY, "_id", DataType.KEYWORD, false);
+
+        ExternalSchema filtered = PushdownPredicates.dataAttributesOf(List.of(name, age, index, id));
+
+        assertEquals("relative order preserved", List.of("name", "age"), filtered.attributes().stream().map(Attribute::name).toList());
+    }
+
+    public void testDataAttributesOfEmptyInput() {
+        assertTrue(PushdownPredicates.dataAttributesOf(List.of()).isEmpty());
+    }
+
+    public void testDataAttributesOfPureMetadata() {
+        ExternalSchema filtered = PushdownPredicates.dataAttributesOf(
+            List.of(
+                new MetadataAttribute(Source.EMPTY, "_index", DataType.KEYWORD, false),
+                new MetadataAttribute(Source.EMPTY, "_id", DataType.KEYWORD, false)
+            )
+        );
+        assertTrue("all metadata, nothing survives", filtered.isEmpty());
+    }
+
+    /**
+     * Bound external metadata is a {@link ExternalMetadataAttribute}, not a {@link MetadataAttribute}. The data-only view
+     * must drop it the same way, or split discovery counts the name as a projected physical column.
+     */
+    public void testDataAttributesOfStripsExternalMetadata() {
+        Attribute id = dataAttr("id");
+        Attribute filePath = new ExternalMetadataAttribute(Source.EMPTY, FileMetadataColumns.PATH, DataType.KEYWORD);
+        Attribute index = new ExternalMetadataAttribute(Source.EMPTY, "_index", DataType.KEYWORD);
+
+        ExternalSchema filtered = PushdownPredicates.dataAttributesOf(List.of(id, filePath, index));
+
+        assertEquals(List.of(DatasetField.value("id", DataType.KEYWORD, true)), SchemaAttributeBridge.fields(filtered.attributes()));
+    }
+
+    public void testDataAttributesOfExcludesVirtualAndPartitionColumns() {
+        Attribute id = dataAttr("id");
+        Attribute index = new MetadataAttribute(Source.EMPTY, "_index", DataType.KEYWORD, false);
+        Attribute region = dataAttr("region");
+        Attribute value = dataAttr("value");
+
+        ExternalSchema filtered = PushdownPredicates.dataAttributesOf(List.of(id, index, region, value), Set.of("region"));
+
+        assertEquals("relative order preserved", List.of("id", "value"), filtered.attributes().stream().map(Attribute::name).toList());
+    }
+
+    public void testDataAttributesOfSingleArgEqualsEmptyPartitionSet() {
+        List<Attribute> attributes = List.of(dataAttr("a"), dataAttr("b"));
+        assertEquals(PushdownPredicates.dataAttributesOf(attributes), PushdownPredicates.dataAttributesOf(attributes, Set.of()));
+    }
+
+    private static Attribute dataAttr(String name) {
+        return new ReferenceAttribute(Source.EMPTY, null, name, DataType.KEYWORD, Nullability.TRUE, null, false);
     }
 }

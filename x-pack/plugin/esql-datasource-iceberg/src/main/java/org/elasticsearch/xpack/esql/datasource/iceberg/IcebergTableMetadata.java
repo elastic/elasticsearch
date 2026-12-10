@@ -10,12 +10,12 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.SchemaAttributeBridge;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -65,8 +65,7 @@ public class IcebergTableMetadata implements ExternalSourceMetadata {
             DataType esqlType = mapIcebergTypeToEsql(field.type());
             // Skip unsupported types (MAP, STRUCT, etc.)
             if (esqlType != null && esqlType != DataType.UNSUPPORTED) {
-                Nullability nullability = field.isOptional() ? Nullability.TRUE : Nullability.FALSE;
-                attrs.add(new ReferenceAttribute(Source.EMPTY, null, field.name(), esqlType, nullability, null, false));
+                attrs.add(SchemaAttributeBridge.attribute(DatasetField.value(field.name(), esqlType, field.isOptional())));
             }
         }
         return attrs;
@@ -131,11 +130,6 @@ public class IcebergTableMetadata implements ExternalSourceMetadata {
     @Override
     public String tablePath() {
         return tablePath;
-    }
-
-    @Override
-    public List<Attribute> attributes() {
-        return attributes;
     }
 
     @Override

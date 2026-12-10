@@ -10,8 +10,7 @@ package org.elasticsearch.xpack.esql.datasources;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.action.ExternalPlanningReservation;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 
 import java.util.ArrayList;
@@ -52,7 +51,7 @@ public final class SchemaInterner {
     private long retained;
     private long extraCharged;
 
-    private final Map<ColumnKey, Attribute> columns = new HashMap<>();
+    private final Map<DatasetField, Attribute> columns = new HashMap<>();
     private final Map<List<Attribute>, List<Attribute>> shapes = new HashMap<>();
     private final Map<ColumnMapping, ColumnMapping> mappings = new HashMap<>();
     private final Map<List<Attribute>, ExternalSchema> schemas = new HashMap<>();
@@ -101,7 +100,7 @@ public final class SchemaInterner {
 
     /**
      * Returns the canonical attribute list for {@code raw}: each column is the first instance kept for its key
-     * (name, type, nullability, synthetic — not {@code NameId}), and the sequence itself is the first list kept
+     * (name, type and whether it is nullable — not {@code NameId}), and the sequence itself is the first list kept
      * for that series of instances.
      */
     public synchronized List<Attribute> canonicalize(List<Attribute> raw) {
@@ -152,7 +151,7 @@ public final class SchemaInterner {
     }
 
     private Attribute internColumn(Attribute raw) {
-        ColumnKey key = new ColumnKey(raw.name(), raw.dataType(), raw.nullable(), raw.synthetic());
+        DatasetField key = SchemaAttributeBridge.field(raw);
         Attribute existing = columns.get(key);
         if (existing != null) {
             return existing;
@@ -189,6 +188,4 @@ public final class SchemaInterner {
         extraCharged += charge;
         retained += cost;
     }
-
-    private record ColumnKey(String name, DataType type, Nullability nullability, boolean synthetic) {}
 }

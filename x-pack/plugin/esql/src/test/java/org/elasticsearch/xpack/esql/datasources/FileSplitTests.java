@@ -9,6 +9,8 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.NamedWriteableAwareStreamInput;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
@@ -26,6 +28,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -263,6 +266,8 @@ public class FileSplitTests extends ESTestCase {
         StreamInput in = new NamedWriteableAwareStreamInput(out.bytes().streamInput(), registry);
         FileSplit deserialized = (FileSplit) in.readNamedWriteable(ExternalSplit.class);
 
+        assertEquals("equal although the receiver's attributes carry ids of their own", original, deserialized);
+        assertEquals(original.hashCode(), deserialized.hashCode());
         assertEquals(schema.size(), deserialized.readSchema().size());
         for (int i = 0; i < schema.size(); i++) {
             assertEquals(schema.get(i).name(), deserialized.readSchema().get(i).name());
@@ -273,6 +278,70 @@ public class FileSplitTests extends ESTestCase {
                 deserialized.readSchema().get(i).nullable()
             );
         }
+    }
+
+    /**
+     * The exact bytes a split with a read schema writes: (count, name, type name, nullable) per column after the fields
+     * every split writes. A literal, so a change to the read schema's representation that alters the wire fails here.
+     */
+    public void testReadSchemaWireBytes() throws IOException {
+        List<Attribute> schema = List.of(
+            readColumn("id", DataType.LONG, Nullability.FALSE),
+            readColumn("name", DataType.KEYWORD, Nullability.TRUE),
+            readColumn("score", DataType.DOUBLE, Nullability.TRUE)
+        );
+        FileSplit split = FileSplit.withReadSchema(
+            "file",
+            StoragePath.of("s3://bucket/a.csv"),
+            0,
+            100,
+            ".csv",
+            Map.of(),
+            Map.of(),
+            null,
+            schema
+        );
+        BytesStreamOutput out = new BytesStreamOutput();
+        out.setTransportVersion(TransportVersion.current());
+        split.writeTo(out);
+        String expected = String.join(
+            "",
+            "0466696c65", // source type "file"
+            "1173333a2f2f6275636b65742f612e637376", // path
+            "0064", // offset 0, length 100
+            "01042e637376", // format ".csv"
+            "0a000a00", // empty config and partition values
+            "0000", // no column mapping, no split stats
+            "0103", // read schema present, three columns
+            "026964046c6f6e6700", // id, long, not nullable
+            "046e616d65076b6579776f726401", // name, keyword, nullable
+            "0573636f726506646f75626c6501" // score, double, nullable
+        );
+        assertEquals(expected, HexFormat.of().formatHex(BytesReference.toBytes(out.bytes())));
+
+        StreamInput in = new NamedWriteableAwareStreamInput(new BytesArray(HexFormat.of().parseHex(expected)).streamInput(), registry);
+        in.setTransportVersion(TransportVersion.current());
+        assertEquals(split, new FileSplit(in));
+    }
+
+    /** The read schema compares by each column's name, type and nullability, not by attribute id. */
+    public void testReadSchemaEqualityIgnoresAttributeIds() {
+        StoragePath path = StoragePath.of("s3://bucket/data.csv");
+        FileSplit split = splitReading(path, readColumn("a", DataType.KEYWORD, Nullability.TRUE));
+        FileSplit sameColumn = splitReading(path, readColumn("a", DataType.KEYWORD, Nullability.TRUE));
+        assertEquals(split, sameColumn);
+        assertEquals(split.hashCode(), sameColumn.hashCode());
+        assertNotEquals(split, splitReading(path, readColumn("a", DataType.KEYWORD, Nullability.FALSE)));
+        assertNotEquals(split, splitReading(path, readColumn("a", DataType.LONG, Nullability.TRUE)));
+        assertNotEquals(split, splitReading(path, readColumn("b", DataType.KEYWORD, Nullability.TRUE)));
+    }
+
+    private static FileSplit splitReading(StoragePath path, Attribute column) {
+        return FileSplit.withReadSchema("file", path, 0, 2048, ".csv", Map.of(), Map.of(), null, List.of(column));
+    }
+
+    private static Attribute readColumn(String name, DataType type, Nullability nullability) {
+        return new ReferenceAttribute(Source.EMPTY, null, name, type, nullability, null, false);
     }
 
     public void testFrozenPartitionMapIsReusedAndNullsRoundTrip() throws IOException {

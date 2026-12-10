@@ -10,9 +10,8 @@ import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
@@ -219,7 +218,8 @@ public final class SchemaReconciliation {
 
     private static boolean sameContract(FileSchemaInfo a, FileSchemaInfo b) {
         // The rails that build one contract put the same two instances in every entry, so identity answers first
-        // and the equality walk over attribute lists is the fallback rather than the cost of each comparison.
+        // and the equality walk is the fallback rather than the cost of each comparison. ExternalSchema compares its
+        // columns by name, type and nullability, so two entries whose schemas were built separately still agree.
         return (a.fileSchema() == b.fileSchema() || a.fileSchema().equals(b.fileSchema()))
             && (a.mapping() == b.mapping() || Objects.equals(a.mapping(), b.mapping()));
     }
@@ -590,8 +590,7 @@ public final class SchemaReconciliation {
         for (Map.Entry<String, MergeEntry> e : unified.entrySet()) {
             String name = e.getKey();
             MergeEntry me = e.getValue();
-            Nullability nullability = me.nullable ? Nullability.TRUE : Nullability.FALSE;
-            unifiedSchema.add(new ReferenceAttribute(Source.EMPTY, null, name, me.type, nullability, null, false));
+            unifiedSchema.add(SchemaAttributeBridge.attribute(DatasetField.value(name, me.type, me.nullable)));
         }
 
         Map<StoragePath, FileSchemaInfo> perFileInfo = new LinkedHashMap<>();
@@ -700,7 +699,12 @@ public final class SchemaReconciliation {
                 if (pinned == null) {
                     pinned = new ArrayList<>(fileSchema);
                 }
-                pinned.set(i, new ReferenceAttribute(Source.EMPTY, null, attr.name(), unifiedEntry.type, attr.nullable(), null, false));
+                pinned.set(
+                    i,
+                    SchemaAttributeBridge.attribute(
+                        DatasetField.value(attr.name(), unifiedEntry.type, SchemaAttributeBridge.field(attr).nullable())
+                    )
+                );
             }
         }
         return pinned != null ? pinned : fileSchema;

@@ -324,7 +324,10 @@ public class ParquetRowGroupFilterPreWarmGateTests extends ESTestCase {
         if (pushed != null) {
             reader = reader.withPushedFilter(new ParquetPushedExpressions(List.of(pushed)));
         }
-        List<Attribute> schema = List.of(valueAttribute(), new ReferenceAttribute(Source.EMPTY, "id", DataType.INTEGER));
+        List<Attribute> schema = List.of(
+            new ReferenceAttribute(Source.EMPTY, "value", DataType.DOUBLE),
+            new ReferenceAttribute(Source.EMPTY, "id", DataType.INTEGER)
+        );
         FormatReadContext context = FormatReadContext.builder()
             .projectedColumns(PROJECTION)
             .readSchema(schema)

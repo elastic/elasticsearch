@@ -37,6 +37,7 @@ import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.WarningSinks;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
@@ -1304,16 +1305,15 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         }
     }
 
-    public void testSchemaCacheEntryNameIdSafety() {
+    public void testSchemaCacheEntryRebuildsTheSameColumns() {
         SchemaCacheEntry entry = testSchemaEntry();
-        List<Attribute> attrs1 = entry.toAttributes();
-        List<Attribute> attrs2 = entry.toAttributes();
-        assertEquals(attrs1.size(), attrs2.size());
-        for (int i = 0; i < attrs1.size(); i++) {
-            assertEquals(attrs1.get(i).name(), attrs2.get(i).name());
-            assertEquals(attrs1.get(i).dataType(), attrs2.get(i).dataType());
-            assertNotEquals("NameId must differ between calls to toAttributes()", attrs1.get(i).id(), attrs2.get(i).id());
+        List<DatasetField> columns = entry.columns();
+        assertEquals(entry.columnNames().length, columns.size());
+        for (int i = 0; i < columns.size(); i++) {
+            assertEquals(entry.columnNames()[i], columns.get(i).name());
+            assertEquals(entry.columnTypes()[i], columns.get(i).type());
         }
+        assertEquals("every call rebuilds the same columns", columns, entry.columns());
     }
 
     public void testListingCacheStoresHiveFileList() throws Exception {

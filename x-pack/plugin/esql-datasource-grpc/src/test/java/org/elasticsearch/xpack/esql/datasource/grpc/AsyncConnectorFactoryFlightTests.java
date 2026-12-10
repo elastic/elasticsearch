@@ -17,10 +17,13 @@ import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceBuffer;
 import org.elasticsearch.xpack.esql.datasources.ExternalSliceQueue;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceDrainUtils;
+import org.elasticsearch.xpack.esql.datasources.SchemaAttributeBridge;
 import org.elasticsearch.xpack.esql.datasources.spi.Connector;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.QueryRequest;
@@ -53,7 +56,10 @@ public class AsyncConnectorFactoryFlightTests extends ESTestCase {
             String endpoint = "flight://localhost:" + server.port();
             FlightConnectorFactory factory = new FlightConnectorFactory();
 
-            List<Attribute> attributes = FlightTypeMapping.toAttributes(EmployeeFlightServer.SCHEMA);
+            List<Attribute> attributes = Analyzer.datasetFieldsAsAttributes(
+                Source.EMPTY,
+                SchemaAttributeBridge.fields(FlightTypeMapping.toAttributes(EmployeeFlightServer.SCHEMA))
+            );
             List<String> projectedColumns = new ArrayList<>();
             for (Attribute attr : attributes) {
                 projectedColumns.add(attr.name());
@@ -101,7 +107,10 @@ public class AsyncConnectorFactoryFlightTests extends ESTestCase {
             String endpoint = "flight://localhost:" + server.port();
             FlightConnectorFactory factory = new FlightConnectorFactory();
 
-            List<Attribute> attributes = FlightTypeMapping.toAttributes(EmployeeFlightServer.SCHEMA);
+            List<Attribute> attributes = Analyzer.datasetFieldsAsAttributes(
+                Source.EMPTY,
+                SchemaAttributeBridge.fields(FlightTypeMapping.toAttributes(EmployeeFlightServer.SCHEMA))
+            );
             List<String> projectedColumns = new ArrayList<>();
             for (Attribute attr : attributes) {
                 projectedColumns.add(attr.name());
@@ -166,7 +175,10 @@ public class AsyncConnectorFactoryFlightTests extends ESTestCase {
             String endpoint = "flight://localhost:" + server.port();
             FlightConnectorFactory factory = new FlightConnectorFactory();
 
-            List<Attribute> attributes = FlightTypeMapping.toAttributes(EmployeeFlightServer.SCHEMA);
+            List<Attribute> attributes = Analyzer.datasetFieldsAsAttributes(
+                Source.EMPTY,
+                SchemaAttributeBridge.fields(FlightTypeMapping.toAttributes(EmployeeFlightServer.SCHEMA))
+            );
             List<String> projectedColumns = new ArrayList<>();
             for (Attribute attr : attributes) {
                 projectedColumns.add(attr.name());
@@ -210,7 +222,10 @@ public class AsyncConnectorFactoryFlightTests extends ESTestCase {
             String endpoint = "flight://localhost:" + server.port();
             FlightConnectorFactory factory = new FlightConnectorFactory();
 
-            List<Attribute> attributes = FlightTypeMapping.toAttributes(EmployeeFlightServer.SCHEMA);
+            List<Attribute> attributes = Analyzer.datasetFieldsAsAttributes(
+                Source.EMPTY,
+                SchemaAttributeBridge.fields(FlightTypeMapping.toAttributes(EmployeeFlightServer.SCHEMA))
+            );
             List<String> projectedColumns = new ArrayList<>();
             for (Attribute attr : attributes) {
                 projectedColumns.add(attr.name());
@@ -311,7 +326,10 @@ public class AsyncConnectorFactoryFlightTests extends ESTestCase {
             String endpoint = "flight://localhost:" + server.port();
             FlightConnectorFactory factory = new FlightConnectorFactory();
 
-            List<Attribute> attributes = FlightTypeMapping.toAttributes(EmployeeFlightServer.SCHEMA);
+            List<Attribute> attributes = Analyzer.datasetFieldsAsAttributes(
+                Source.EMPTY,
+                SchemaAttributeBridge.fields(FlightTypeMapping.toAttributes(EmployeeFlightServer.SCHEMA))
+            );
             List<String> projectedColumns = new ArrayList<>();
             for (Attribute attr : attributes) {
                 projectedColumns.add(attr.name());
@@ -346,7 +364,10 @@ public class AsyncConnectorFactoryFlightTests extends ESTestCase {
             String endpoint = "flight://localhost:" + server1.port();
             FlightConnectorFactory factory = new FlightConnectorFactory();
 
-            List<Attribute> attributes = FlightTypeMapping.toAttributes(EmployeeFlightServer.SCHEMA);
+            List<Attribute> attributes = Analyzer.datasetFieldsAsAttributes(
+                Source.EMPTY,
+                SchemaAttributeBridge.fields(FlightTypeMapping.toAttributes(EmployeeFlightServer.SCHEMA))
+            );
             List<String> projectedColumns = new ArrayList<>();
             for (Attribute attr : attributes) {
                 projectedColumns.add(attr.name());

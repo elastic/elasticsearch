@@ -8,13 +8,14 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 
@@ -45,23 +46,23 @@ public class ExternalSchemaTests extends ESTestCase {
         assertEquals("a,b,c,", sb.toString());
     }
 
-    public void testEqualityIsContentBased() {
-        // Attribute equality includes the per-instance id, so reuse the same Attribute objects
-        // on both sides of the equality — schema equality delegates to the list's equals.
-        Attribute name = attr("name");
-        Attribute age = attr("age");
-        Attribute city = attr("city");
-        ExternalSchema s1 = new ExternalSchema(List.of(name, age));
-        ExternalSchema s2 = new ExternalSchema(List.of(name, age));
-        ExternalSchema s3 = new ExternalSchema(List.of(name, city));
-        assertEquals("same content equal", s1, s2);
-        assertEquals("same content hash equal", s1.hashCode(), s2.hashCode());
-        assertNotEquals("different content not equal", s1, s3);
+    public void testEqualityIsByNameTypeAndNullability() {
+        // Each attr(...) call makes a new id: schemas of the same columns are equal whatever their attributes' ids.
+        ExternalSchema s1 = new ExternalSchema(List.of(attr("name"), attr("age")));
+        ExternalSchema s2 = new ExternalSchema(List.of(attr("name"), attr("age")));
+        assertEquals("same columns equal", s1, s2);
+        assertEquals("same columns hash equal", s1.hashCode(), s2.hashCode());
+        assertNotEquals("different name", s1, new ExternalSchema(List.of(attr("name"), attr("city"))));
+        assertNotEquals("different order", s1, new ExternalSchema(List.of(attr("age"), attr("name"))));
+        Attribute ageLong = new ReferenceAttribute(Source.EMPTY, null, "age", DataType.LONG, Nullability.TRUE, null, false);
+        assertNotEquals("different type", s1, new ExternalSchema(List.of(attr("name"), ageLong)));
+        Attribute ageNonNull = new ReferenceAttribute(Source.EMPTY, null, "age", DataType.KEYWORD, Nullability.FALSE, null, false);
+        assertNotEquals("different nullability", s1, new ExternalSchema(List.of(attr("name"), ageNonNull)));
     }
 
     public void testConstructorDefensiveCopy() {
         // Mutating the input list after construction must not affect the schema.
-        java.util.List<Attribute> mutable = new java.util.ArrayList<>();
+        List<Attribute> mutable = new ArrayList<>();
         mutable.add(attr("name"));
         mutable.add(attr("age"));
         ExternalSchema s = new ExternalSchema(mutable);
@@ -70,89 +71,25 @@ public class ExternalSchemaTests extends ESTestCase {
         assertFalse(s.names().contains("evil"));
     }
 
-    public void testDataAttributesOfFiltersMetadata() {
-        Attribute name = attr("name");
-        Attribute age = attr("age");
-        Attribute index = new MetadataAttribute(Source.EMPTY, "_index", DataType.KEYWORD, false);
-        Attribute id = new MetadataAttribute(Source.EMPTY, "_id", DataType.KEYWORD, false);
-
-        ExternalSchema filtered = ExternalSchema.dataAttributesOf(List.of(name, age, index, id));
-
-        assertEquals("metadata attributes stripped", 2, filtered.size());
-        assertEquals("relative order preserved", List.of("name", "age"), filtered.attributes().stream().map(Attribute::name).toList());
-        assertFalse(filtered.names().contains("_index"));
-        assertFalse(filtered.names().contains("_id"));
+    public void testWithoutPartitionColumnsEmptyInput() {
+        assertTrue(ExternalSchema.withoutPartitionColumns(List.of(), Set.of("year")).isEmpty());
     }
 
-    public void testDataAttributesOfEmptyInput() {
-        ExternalSchema filtered = ExternalSchema.dataAttributesOf(List.of());
-        assertTrue(filtered.isEmpty());
-    }
-
-    public void testDataAttributesOfPureData() {
-        ExternalSchema filtered = ExternalSchema.dataAttributesOf(List.of(attr("a"), attr("b")));
-        assertEquals(2, filtered.size());
-        assertEquals(Set.of("a", "b"), filtered.names());
-    }
-
-    public void testDataAttributesOfPureMetadata() {
-        ExternalSchema filtered = ExternalSchema.dataAttributesOf(
-            List.of(
-                new MetadataAttribute(Source.EMPTY, "_index", DataType.KEYWORD, false),
-                new MetadataAttribute(Source.EMPTY, "_id", DataType.KEYWORD, false)
-            )
-        );
-        assertTrue("all metadata, nothing survives", filtered.isEmpty());
-    }
-
-    /**
-     * Bound external metadata is a {@link ExternalMetadataAttribute}, not a {@link MetadataAttribute}.
-     * The data-only view must drop it the same way, or split discovery counts the name as a
-     * projected physical column.
-     */
-    public void testDataAttributesOfStripsExternalMetadata() {
-        Attribute id = attr("id");
-        Attribute filePath = new ExternalMetadataAttribute(Source.EMPTY, FileMetadataColumns.PATH, DataType.KEYWORD);
-        Attribute index = new ExternalMetadataAttribute(Source.EMPTY, "_index", DataType.KEYWORD);
-
-        ExternalSchema filtered = ExternalSchema.dataAttributesOf(List.of(id, filePath, index));
-
-        assertEquals(1, filtered.size());
-        assertEquals("id", filtered.get(0).name());
-        assertFalse(filtered.names().contains(FileMetadataColumns.PATH));
-        assertFalse(filtered.names().contains("_index"));
-    }
-
-    public void testDataAttributesOfExcludesPartitionColumns() {
+    public void testWithoutPartitionColumnsExcludesPartitionColumns() {
         // Hive partition columns are appended after the data columns by the resolver. The data-only
         // view must drop them so its width matches the file-backed ColumnMapping.
         Attribute id = attr("id");
         Attribute value = attr("value");
         Attribute year = attr("year");
 
-        ExternalSchema filtered = ExternalSchema.dataAttributesOf(List.of(id, value, year), Set.of("year"));
+        ExternalSchema filtered = ExternalSchema.withoutPartitionColumns(List.of(id, value, year), Set.of("year"));
 
         assertEquals("partition column dropped", 2, filtered.size());
         assertEquals(List.of("id", "value"), filtered.attributes().stream().map(Attribute::name).toList());
         assertFalse(filtered.names().contains("year"));
     }
 
-    public void testDataAttributesOfExcludesVirtualAndPartitionColumns() {
-        // Both classes of non-data column must be stripped together: virtual (metadata) and partition.
-        Attribute id = attr("id");
-        Attribute index = new MetadataAttribute(Source.EMPTY, "_index", DataType.KEYWORD, false);
-        Attribute region = attr("region");
-        Attribute value = attr("value");
-
-        ExternalSchema filtered = ExternalSchema.dataAttributesOf(List.of(id, index, region, value), Set.of("region"));
-
-        assertEquals("virtual and partition columns dropped", 2, filtered.size());
-        assertEquals("relative order preserved", List.of("id", "value"), filtered.attributes().stream().map(Attribute::name).toList());
-        assertFalse(filtered.names().contains("_index"));
-        assertFalse(filtered.names().contains("region"));
-    }
-
-    public void testDataAttributesOfShadowedCollisionExcludesPartition() {
+    public void testWithoutPartitionColumnsShadowedCollision() {
         // Collision shape: a partition key 'year' shadows a same-named physical column. On the data
         // node the resolver already dropped the physical 'year' and appended the partition 'year' at
         // the tail, so the data-only view must exclude it to agree with the file-backed mapping width.
@@ -160,31 +97,29 @@ public class ExternalSchemaTests extends ESTestCase {
         Attribute value = attr("value");
         Attribute yearPartition = attr("year");
 
-        ExternalSchema filtered = ExternalSchema.dataAttributesOf(List.of(id, value, yearPartition), Set.of("year"));
+        ExternalSchema filtered = ExternalSchema.withoutPartitionColumns(List.of(id, value, yearPartition), Set.of("year"));
 
         assertEquals("colliding partition column excluded", 2, filtered.size());
         assertEquals(List.of("id", "value"), filtered.attributes().stream().map(Attribute::name).toList());
     }
 
-    public void testDataAttributesOfSingleArgEqualsEmptyPartitionSet() {
-        List<Attribute> attributes = List.of(attr("a"), attr("b"));
-        assertEquals(
-            "single-arg overload is the empty-partition-set case",
-            ExternalSchema.dataAttributesOf(attributes),
-            ExternalSchema.dataAttributesOf(attributes, Set.of())
-        );
-    }
-
-    public void testDataAttributesOfEmptyPartitionSetKeepsAllData() {
+    public void testWithoutPartitionColumnsUnmatchedSetKeepsAllData() {
         // A partition-column set that does not match any attribute name leaves the data columns intact.
         List<Attribute> attributes = List.of(attr("a"), attr("b"));
-        ExternalSchema filtered = ExternalSchema.dataAttributesOf(attributes, Set.of("does_not_exist"));
+        ExternalSchema filtered = ExternalSchema.withoutPartitionColumns(attributes, Set.of("does_not_exist"));
         assertEquals(2, filtered.size());
         assertEquals(Set.of("a", "b"), filtered.names());
     }
 
+    /** By name only: a virtual column is the planner's to drop, before it ever reaches a schema. */
+    public void testWithoutPartitionColumnsKeepsVirtualColumns() {
+        Attribute index = new MetadataAttribute(Source.EMPTY, "_index", DataType.KEYWORD, false);
+        ExternalSchema filtered = ExternalSchema.withoutPartitionColumns(List.of(attr("a"), index), Set.of());
+        assertEquals(Set.of("a", "_index"), filtered.names());
+    }
+
     private static ExternalSchema schema(String... names) {
-        return new ExternalSchema(java.util.Arrays.stream(names).<Attribute>map(ExternalSchemaTests::attr).toList());
+        return new ExternalSchema(Arrays.stream(names).<Attribute>map(ExternalSchemaTests::attr).toList());
     }
 
     private static Attribute attr(String name) {

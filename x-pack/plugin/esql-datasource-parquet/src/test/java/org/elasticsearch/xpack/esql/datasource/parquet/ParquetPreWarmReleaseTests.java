@@ -251,7 +251,7 @@ public class ParquetPreWarmReleaseTests extends ESTestCase {
         byte[] file = parquetFile(57_344, 512 * 1024);
         ParquetIoWatermark watermark = new ParquetIoWatermark(1024L * 1024 * 1024);
         CountingAsyncStorage storage = new CountingAsyncStorage(file, asyncIo);
-        ReferenceAttribute category = keyword("category");
+        ReferenceAttribute category = new ReferenceAttribute(Source.EMPTY, "category", DataType.KEYWORD);
         long rangeEnd = ParquetFormatReader.DEFAULT_ROW_GROUP_MACRO_SPLIT_TARGET_BYTES;
         long used;
         try (
@@ -790,7 +790,7 @@ public class ParquetPreWarmReleaseTests extends ESTestCase {
     }
 
     private ParquetFormatReader reader(ParquetIoWatermark watermark, boolean extraPredicate) {
-        ReferenceAttribute category = keyword("category");
+        ReferenceAttribute category = new ReferenceAttribute(Source.EMPTY, "category", DataType.KEYWORD);
         Literal categoryValue = new Literal(Source.EMPTY, new BytesRef(FILTER_VALUE), DataType.KEYWORD);
         List<Expression> pushed = new ArrayList<>();
         pushed.add(new Equals(Source.EMPTY, category, categoryValue, null));
@@ -812,7 +812,7 @@ public class ParquetPreWarmReleaseTests extends ESTestCase {
         ParquetReaderCounters counters,
         boolean extraPredicate
     ) throws IOException {
-        ReferenceAttribute category = keyword("category");
+        ReferenceAttribute category = new ReferenceAttribute(Source.EMPTY, "category", DataType.KEYWORD);
         List<Attribute> schema = new ArrayList<>();
         for (String name : projection) {
             schema.add(name.equals("id") ? new ReferenceAttribute(Source.EMPTY, "id", DataType.INTEGER) : category);

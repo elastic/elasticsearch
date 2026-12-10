@@ -237,6 +237,9 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | RENAME items.sku AS s | WHERE MATCH(TO_TEXT(s), \"a\") | KEEP id");
         nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | EVAL s = items.sku | WHERE MATCH(TO_TEXT(s), \"a\") | KEEP id");
         nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | EVAL s = TO_TEXT(items.sku) | WHERE MATCH(s, \"a\") | KEEP id");
+        nestedAnalyzer().query(
+            "FROM ne_types | NESTED_EXPAND items | EVAL u = TO_STRING(items.v) | WHERE MATCH(TO_STRING(u), \"a\") | KEEP id"
+        );
     }
 
     public void testMatchOnParentFieldAroundExpansionIsAccepted() {

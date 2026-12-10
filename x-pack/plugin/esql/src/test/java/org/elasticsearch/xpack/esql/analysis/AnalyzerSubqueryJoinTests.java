@@ -397,6 +397,17 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
             | FILLNULL "none" ON language_name
             | EVAL l = language_name
             | WHERE MATCH(l, "French")
+            """, """
+            FROM test
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM test | EVAL language_code = languages | KEEP language_code, gender) ON language_code
+            | WHERE MATCH(TO_TEXT(gender, {"analyzer": "whitespace"}), "F")
+            """, """
+            FROM test
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM test | EVAL language_code = languages | KEEP language_code, gender) ON language_code
+            | EVAL l = TO_TEXT(gender, {"analyzer": "whitespace"})
+            | WHERE MATCH(l, "F")
             """)) {
             findJoin(analyzer().query(query));
         }

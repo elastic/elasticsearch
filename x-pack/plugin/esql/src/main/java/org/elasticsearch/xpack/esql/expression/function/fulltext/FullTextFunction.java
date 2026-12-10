@@ -29,6 +29,7 @@ import org.elasticsearch.xpack.esql.capabilities.RewriteableAware;
 import org.elasticsearch.xpack.esql.capabilities.TranslationAware;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
+import org.elasticsearch.xpack.esql.core.expression.AnalyzedTextExpression;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeMap;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -844,19 +845,42 @@ public abstract class FullTextFunction extends Function
      * computed values row by row.
      */
     private void collectSearchedOrigins(LogicalPlan plan, Expression field, List<FieldAttribute> fields, List<Join> subqueryJoins) {
-        Expression unwrapped = unwrapSafeConversion(field);
-        if (unwrapped instanceof FieldAttribute fa) {
-            fields.add(fa);
+        collectSearchedOrigins(plan, field, null, fields, subqueryJoins);
+    }
+
+    private void collectSearchedOrigins(
+        LogicalPlan plan,
+        Expression field,
+        @Nullable DataType conversionTarget,
+        List<FieldAttribute> fields,
+        List<Join> subqueryJoins
+    ) {
+        UnwrappedExpression unwrapped = unwrapSafeConversion(field, conversionTarget);
+        if (unwrapped == null) {
             return;
         }
-        if (unwrapped instanceof Attribute attr) {
-            collectAttributeOrigins(plan, attr, fields, subqueryJoins);
+        if (unwrapped.expression() instanceof FieldAttribute fa) {
+            if (unwrapped.conversionTarget() == null || isUnsafeAnalysisConversion(unwrapped.conversionTarget(), fa) == false) {
+                fields.add(fa);
+            }
+            return;
+        }
+        if (unwrapped.expression() instanceof Attribute attr) {
+            collectAttributeOrigins(plan, attr, unwrapped.conversionTarget(), fields, subqueryJoins);
         }
     }
 
-    private void collectAttributeOrigins(LogicalPlan plan, Attribute current, List<FieldAttribute> fields, List<Join> subqueryJoins) {
+    private void collectAttributeOrigins(
+        LogicalPlan plan,
+        Attribute current,
+        @Nullable DataType conversionTarget,
+        List<FieldAttribute> fields,
+        List<Join> subqueryJoins
+    ) {
         if (current instanceof FieldAttribute fa) {
-            fields.add(fa);
+            if (conversionTarget == null || isUnsafeAnalysisConversion(conversionTarget, fa) == false) {
+                fields.add(fa);
+            }
             return;
         }
         Join suppliedBy = subqueryJoinSupplying(plan, current);
@@ -871,7 +895,7 @@ public abstract class FullTextFunction extends Function
         if (plan instanceof Project project) {
             for (NamedExpression ne : project.projections()) {
                 if (ne instanceof Alias alias && alias.toAttribute().id().equals(current.id())) {
-                    collectSearchedOrigins(project.child(), alias.child(), fields, subqueryJoins);
+                    collectSearchedOrigins(project.child(), alias.child(), conversionTarget, fields, subqueryJoins);
                     return;
                 }
             }
@@ -879,12 +903,18 @@ public abstract class FullTextFunction extends Function
             for (int i = eval.fields().size() - 1; i >= 0; i--) {
                 Alias alias = eval.fields().get(i);
                 if (alias.toAttribute().id().equals(current.id())) {
-                    Expression unwrapped = unwrapSafeConversion(alias.child());
-                    if (unwrapped instanceof FieldAttribute fa) {
-                        fields.add(fa);
+                    UnwrappedExpression unwrapped = unwrapSafeConversion(alias.child(), conversionTarget);
+                    if (unwrapped == null) {
                         return;
                     }
-                    if (unwrapped instanceof Attribute next) {
+                    conversionTarget = unwrapped.conversionTarget();
+                    if (unwrapped.expression() instanceof FieldAttribute fa) {
+                        if (conversionTarget == null || isUnsafeAnalysisConversion(conversionTarget, fa) == false) {
+                            fields.add(fa);
+                        }
+                        return;
+                    }
+                    if (unwrapped.expression() instanceof Attribute next) {
                         current = next;
                     } else {
                         return;
@@ -894,12 +924,12 @@ public abstract class FullTextFunction extends Function
         } else if (plan instanceof Aggregate aggregate) {
             for (Expression grouping : aggregate.groupings()) {
                 if (grouping instanceof Alias alias && alias.toAttribute().id().equals(current.id())) {
-                    collectSearchedOrigins(aggregate.child(), alias.child(), fields, subqueryJoins);
+                    collectSearchedOrigins(aggregate.child(), alias.child(), conversionTarget, fields, subqueryJoins);
                     return;
                 }
             }
         } else if (plan instanceof MvExpand mvExpand && mvExpand.expanded().id().equals(current.id())) {
-            collectSearchedOrigins(mvExpand.child(), mvExpand.target(), fields, subqueryJoins);
+            collectSearchedOrigins(mvExpand.child(), mvExpand.target(), conversionTarget, fields, subqueryJoins);
             return;
         } else if (plan instanceof MergePlan mergePlan) {
             var currentId = current.id();
@@ -911,31 +941,41 @@ public abstract class FullTextFunction extends Function
             for (LogicalPlan branch : mergePlan.children()) {
                 Attribute match = branch.output().stream().filter(a -> a.name().equals(currentName)).findFirst().orElse(null);
                 if (match != null) {
-                    collectAttributeOrigins(branch, match, fields, subqueryJoins);
+                    collectAttributeOrigins(branch, match, conversionTarget, fields, subqueryJoins);
                 }
             }
             return;
         }
         for (LogicalPlan child : mainScopeChildren(plan)) {
-            collectAttributeOrigins(child, current, fields, subqueryJoins);
+            collectAttributeOrigins(child, current, conversionTarget, fields, subqueryJoins);
         }
     }
 
+    private record UnwrappedExpression(Expression expression, @Nullable DataType conversionTarget) {}
+
     /**
-     * Unwraps any outer conversions that do not change matching semantics (e.g., {@code TO_STRING} on a {@code keyword} column).
-     * Returns {@code null} if a conversion changes matching semantics (e.g., {@code TO_TEXT} on a {@code keyword} column), since
-     * the search runs over the converted values of each row rather than the underlying column.
+     * Unwraps any outer conversions that do not change matching semantics (e.g., {@code TO_STRING} on a {@code keyword} column),
+     * recording an analysis-relevant target type ({@code TEXT}, {@code KEYWORD}, or {@code DENSE_VECTOR}) so it can still be checked
+     * if the inner attribute resolves to a {@link UnionTypeEsField}. Returns {@code null} if a conversion changes matching semantics
+     * (e.g., {@code TO_TEXT} on a {@code keyword} column, or {@code TO_TEXT} with an explicit {@code analyzer} option), since the
+     * search runs over the converted values of each row rather than the underlying column.
      */
     @Nullable
-    private static Expression unwrapSafeConversion(Expression expr) {
+    private static UnwrappedExpression unwrapSafeConversion(Expression expr, @Nullable DataType conversionTarget) {
         Expression current = expr;
+        DataType target = conversionTarget;
         while (current instanceof AbstractConvertFunction convertFunction) {
-            if (isUnsafeAnalysisConversion(convertFunction.dataType(), convertFunction.field())) {
+            if (AnalyzedTextExpression.valuesAnalyzerOf(convertFunction) != null
+                || isUnsafeAnalysisConversion(convertFunction.dataType(), convertFunction.field())) {
                 return null;
+            }
+            DataType dt = convertFunction.dataType();
+            if (target == null && (dt == TEXT || dt == KEYWORD || dt == DENSE_VECTOR)) {
+                target = dt;
             }
             current = convertFunction.field();
         }
-        return current;
+        return new UnwrappedExpression(current, target);
     }
 
     @Override

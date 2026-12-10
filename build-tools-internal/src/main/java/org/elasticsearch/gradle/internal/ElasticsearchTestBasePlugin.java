@@ -127,7 +127,7 @@ public abstract class ElasticsearchTestBasePlugin implements Plugin<Project> {
 
             // Integration branch only (do not merge): a task input that no cached result has, so that every test task
             // misses the build cache and runs. Change the value to force another full run.
-            test.systemProperty("tests.ci.integration.run", "2026-12-04-1");
+            test.systemProperty("tests.ci.integration.run", "2026-12-10-2");
 
             test.jvmArgs(
                 "-Xmx" + System.getProperty("tests.heap.size", "512m"),

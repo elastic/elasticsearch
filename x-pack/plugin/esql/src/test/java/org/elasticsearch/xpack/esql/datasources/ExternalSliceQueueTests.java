@@ -12,6 +12,7 @@ import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.operator.topn.SharedNumericThreshold;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
@@ -912,6 +913,46 @@ public class ExternalSliceQueueTests extends ESTestCase {
         queue.releaseClaims(1);
         assertTrue(wait.isDone());
         assertEquals(0, queue.claimed());
+    }
+
+    public void testFanOutHandleClosedOnExhaustionDropAndFailure() {
+        AtomicInteger closedOnExhaustion = new AtomicInteger();
+        ExternalSliceQueue exhausted = new ExternalSliceQueue(List.of(), fanOutContinuation(1, closedOnExhaustion::incrementAndGet), 1, 1);
+        exhausted.setRefill((cont, cancelled, listener) -> listener.onResponse(pageOf("s3://bucket/b.csv", null)));
+        assertTrue(exhausted.refill(() -> false).isDone());
+        assertEquals(1, closedOnExhaustion.get());
+        exhausted.close();
+        assertEquals(1, closedOnExhaustion.get());
+
+        AtomicInteger closedOnClose = new AtomicInteger();
+        ExternalSliceQueue dropped = new ExternalSliceQueue(
+            List.of(fileSplit("s3://bucket/a.csv")),
+            fanOutContinuation(1, closedOnClose::incrementAndGet),
+            1,
+            1
+        );
+        assertEquals(0, closedOnClose.get());
+        dropped.close();
+        assertEquals(1, closedOnClose.get());
+        dropped.close();
+        assertEquals(1, closedOnClose.get());
+
+        AtomicInteger closedOnFailure = new AtomicInteger();
+        ExternalSliceQueue failed = new ExternalSliceQueue(List.of(), fanOutContinuation(1, closedOnFailure::incrementAndGet), 1, 1);
+        failed.setRefill((cont, cancelled, listener) -> listener.onFailure(new RuntimeException("slot failed")));
+        assertNotNull(failureOf(failed.refill(() -> false)));
+        assertEquals(1, closedOnFailure.get());
+    }
+
+    private static ListingContinuation fanOutContinuation(int slotIndex, Releasable fanOut) {
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "csv", "s3://bucket/*/*.csv"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        return new ListingContinuation(seed, new ListingResume(null, 0, 0, slotIndex, fanOut));
     }
 
     private static Exception failureOf(SubscribableListener<Void> listener) {

@@ -165,4 +165,41 @@ public class CrossClusterSubqueryJoinIT extends AbstractCrossClusterSubqueryJoin
             }
         }
     }
+
+    /**
+     * When both the local left side and a remote subquery join the same lookup index, the lookup index's scope includes the remote
+     * cluster. The left side still reads only local data, so the subquery join stays on the data nodes and a later
+     * {@code LOOKUP JOIN} is allowed even when the subquery has a {@code STATS}.
+     */
+    public void testLocalLeftLookupJoinWithRemoteSubqueryLookupJoin() {
+        String join = randomFrom("LEFT OUTER", "INNER");
+        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(Strings.format("""
+            FROM events
+            | LOOKUP JOIN color_lookup ON color
+            | RENAME label AS first_label
+            | %s JOIN (FROM cluster-a:events | LOOKUP JOIN color_lookup ON color | STATS sub = COUNT(*) BY id) ON id
+            | LOOKUP JOIN color_lookup ON color
+            | KEEP id, first_label, sub, label
+            | SORT id
+            """, join));
+        request.pragmas(AbstractEsqlIntegTestCase.randomPragmas());
+        request.profile(true);
+        try (EsqlQueryResponse resp = runQuery(request)) {
+            List<List<Object>> expected = new ArrayList<>();
+            for (int id = 1; id <= 6; id++) {
+                String label = id % 2 == 1 ? "local-red" : "local-blue";
+                expected.add(List.of(id, label, 1L, label));
+            }
+            assertThat(join, getValuesList(resp), equalTo(expected));
+            Set<String> hashJoinDrivers = new HashSet<>();
+            for (DriverProfile driver : resp.profile().drivers()) {
+                for (OperatorStatus operator : driver.operators()) {
+                    if (operator.operator().startsWith("RowInTableLookup")) {
+                        hashJoinDrivers.add(driver.description());
+                    }
+                }
+            }
+            assertThat(join, hashJoinDrivers, equalTo(Set.of("data")));
+        }
+    }
 }

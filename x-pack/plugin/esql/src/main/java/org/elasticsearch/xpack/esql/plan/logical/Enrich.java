@@ -292,8 +292,7 @@ public class Enrich extends UnaryPlan
         }
         // Once optimized, a JOIN on a subquery is a hash join whose right side is still the subquery, which runs on its own. The
         // join itself blocks this ENRICH when it runs on the coordinator, as it does when its left side reads a remote cluster.
-        List<LogicalPlan> children = HashJoin.isEsqlJoin(plan) ? List.of(((HashJoin) plan).left()) : plan.children();
-        for (LogicalPlan child : children) {
+        for (LogicalPlan child : HashJoin.mainScopeChildren(plan)) {
             checkForRemoteEnrichBlockers(child, failures);
         }
     }
@@ -322,6 +321,8 @@ public class Enrich extends UnaryPlan
             reason = "; federated data sources execute entirely on the coordinating node and are incompatible with remote ENRICH";
         } else if (blocker instanceof EqlRelation) {
             reason = "; the EQL source command returns its events to the coordinating node and is incompatible with remote ENRICH";
+        } else if (HashJoin.isEsqlJoin(blocker)) {
+            reason = "; this JOIN on a subquery runs on the coordinating cluster; move ENRICH before the join or use [_coordinator:]";
         }
         return "ENRICH with remote policy can't be executed after [" + blocker.source().text() + "]" + blocker.source().source() + reason;
     }

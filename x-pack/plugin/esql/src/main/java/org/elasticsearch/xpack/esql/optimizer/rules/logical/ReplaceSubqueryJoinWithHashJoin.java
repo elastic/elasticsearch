@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.optimizer.rules.logical;
 
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
@@ -38,7 +39,6 @@ import java.util.List;
 import java.util.Set;
 
 import static org.elasticsearch.transport.RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
-import static org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin.mainScopeChildren;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.commonType;
 
 /**
@@ -83,14 +83,15 @@ public final class ReplaceSubqueryJoinWithHashJoin extends ParameterizedRule<Log
     /**
      * Whether {@code plan}'s own query reads an index of a remote cluster or a linked project. The subquery of a join on the left
      * runs on its own, so its indices don't count: once lowered, that join is a {@link HashJoin}, whose build side is its subquery.
+     * Lookup relations are skipped too, as they do not determine where the left fragment runs.
      */
     private static boolean readsRemoteIndices(LogicalPlan plan) {
         if (plan instanceof EsRelation relation
+            && relation.indexMode() != IndexMode.LOOKUP
             && relation.concreteIndices().keySet().stream().anyMatch(cluster -> cluster.equals(LOCAL_CLUSTER_GROUP_KEY) == false)) {
             return true;
         }
-        List<LogicalPlan> children = HashJoin.isEsqlJoin(plan) ? List.of(((HashJoin) plan).left()) : mainScopeChildren(plan);
-        for (LogicalPlan child : children) {
+        for (LogicalPlan child : HashJoin.mainScopeChildren(plan)) {
             if (readsRemoteIndices(child)) {
                 return true;
             }

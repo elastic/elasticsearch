@@ -260,6 +260,18 @@ public class HashJoin extends Join implements SortPreserving {
         return plan instanceof HashJoin hashJoin && hashJoin.esqlCommand() != null;
     }
 
+    /**
+     * Returns the children of {@code plan} that belong to the same query as {@code plan} after {@link SubqueryJoin} has been
+     * replaced with a {@link HashJoin}: only the left side of an ES|QL hash join or an {@link IndependentSubqueryJoin}, all
+     * children otherwise.
+     */
+    public static List<LogicalPlan> mainScopeChildren(LogicalPlan plan) {
+        if (plan instanceof HashJoin hashJoin && hashJoin.esqlCommand() != null) {
+            return List.of(hashJoin.left());
+        }
+        return IndependentSubqueryJoin.mainScopeChildren(plan);
+    }
+
     @Override
     public List<Attribute> output() {
         if (lazyOutput == null) {

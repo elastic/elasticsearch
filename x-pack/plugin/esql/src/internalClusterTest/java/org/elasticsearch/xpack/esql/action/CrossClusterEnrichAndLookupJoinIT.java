@@ -143,7 +143,7 @@ public class CrossClusterEnrichAndLookupJoinIT extends AbstractEnrichBasedCrossC
                 | STATS c = COUNT(*) BY os, location
                 | SORT os
                 """, test[0], test[1]), null)) {
-                // An INNER JOIN drops the rows without an ip, which are the last row of the LEFT OUTER JOIN.
+                // An INNER JOIN drops the rows whose ip isn't in ip_lookup, which are the last row of the LEFT OUTER JOIN.
                 List<List<Object>> expected = join.startsWith("INNER") ? EXPECTED_ROWS.subList(0, EXPECTED_ROWS.size() - 1) : EXPECTED_ROWS;
                 assertThat(join, getValuesList(resp), equalTo(expected));
                 assertTrue(resp.getExecutionInfo().isCrossClusterSearch());

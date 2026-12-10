@@ -283,7 +283,10 @@ public abstract class AbstractMultiClusterSpecIT extends EsqlSpecTestCase {
             NO_REMOTE_LOOKUP_JOIN_TESTS.stream().anyMatch(testName::contains)
         );
         // Tests that do SORT before LOOKUP JOIN - not supported in CCS
-        assumeFalse("LOOKUP JOIN after SORT not yet supported in CCS", testName.contains("OnTheCoordinator"));
+        assumeFalse(
+            "LOOKUP JOIN after SORT not yet supported in CCS",
+            testName.contains("OnTheCoordinator") && testCase.requiredCapabilities.contains(JOIN_LOOKUP_V12.capabilityName())
+        );
         if (testCase.requiredCapabilities.contains(JOIN_ON_SUBQUERY.capabilityName())) {
             // The join runs on the coordinating cluster, so only the local cluster needs to support remote indices.
             assumeTrue(

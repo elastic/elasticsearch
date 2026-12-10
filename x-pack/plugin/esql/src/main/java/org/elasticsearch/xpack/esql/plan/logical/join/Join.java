@@ -387,6 +387,9 @@ public class Join extends BinaryPlan implements PostAnalysisVerificationAware, S
                     // We check LIMITs in LookupJoin pre-optimization so they are still not allowed there
                     if (plan instanceof PipelineBreaker
                         || (plan instanceof ExecutesOn ex && ex.executesOn() == ExecuteLocation.COORDINATOR)) {
+                        String reason = HashJoin.isEsqlJoin(plan)
+                            ? "; this JOIN on a subquery runs on the coordinating cluster; move LOOKUP JOIN before the join or use [_coordinator:]"
+                            : "";
                         failures.add(
                             fail(
                                 this,
@@ -394,6 +397,7 @@ public class Join extends BinaryPlan implements PostAnalysisVerificationAware, S
                                     + plan.source().text()
                                     + "]"
                                     + plan.source().source()
+                                    + reason
                             )
                         );
                     }
@@ -401,8 +405,7 @@ public class Join extends BinaryPlan implements PostAnalysisVerificationAware, S
             }
             // Once optimized, a JOIN on a subquery is a hash join whose right side is still the subquery, which runs on its own. The
             // join itself blocks this one when it runs on the coordinator, as it does when its left side reads a remote cluster.
-            List<LogicalPlan> children = HashJoin.isEsqlJoin(plan) ? List.of(((HashJoin) plan).left()) : plan.children();
-            for (LogicalPlan child : children) {
+            for (LogicalPlan child : HashJoin.mainScopeChildren(plan)) {
                 checkForRemoteJoinBlockers(child, failures);
             }
         }

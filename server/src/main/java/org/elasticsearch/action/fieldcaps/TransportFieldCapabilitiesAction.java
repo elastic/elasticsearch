@@ -1055,7 +1055,8 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
                 final FieldCapabilitiesFetcher fetcher = new FieldCapabilitiesFetcher(
                     indicesService,
                     request.includeEmptyFields(),
-                    request.includeTimeSeriesStats()
+                    request.includeTimeSeriesStats(),
+                    clusterService.state().getMinTransportVersion().supports(FieldCapabilities.FIELD_CAPS_RUNTIME_FIELD)
                 );
                 Predicate<String> fieldNameFilter;
                 try {

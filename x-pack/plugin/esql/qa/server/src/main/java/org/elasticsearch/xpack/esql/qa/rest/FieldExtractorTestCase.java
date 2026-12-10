@@ -50,6 +50,7 @@ import java.util.Objects;
 import java.util.TreeMap;
 import java.util.function.Function;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static org.elasticsearch.test.ListMatcher.matchesList;
 import static org.elasticsearch.test.MapMatcher.assertMap;
@@ -1528,6 +1529,43 @@ public abstract class FieldExtractorTestCase extends ESRestTestCase {
             ),
             List.of(matchesList().item(null).item(pidMatcher()).item("run1.bat").item("run1.bat"))
         );
+    }
+
+    /**
+     * A node without {@link EsqlCapabilities.Cap#RUNTIME_FIELD_UNDER_NESTED_PATH} reads a runtime field named under a nested object
+     * as null, so the column exists only when every node reads it. The shards spread the documents over the nodes of a mixed
+     * cluster.
+     */
+    public void testRuntimeFieldUnderANestedObjectIsAColumnOnlyWhenEveryNodeReadsIt() throws IOException {
+        ESRestTestCase.createIndex("test", Settings.builder().put("index.number_of_shards", 3).build(), """
+            "runtime": {
+              "items.calc": { "type": "long" }
+            },
+            "properties": {
+              "id": { "type": "keyword" },
+              "items": {
+                "type": "nested",
+                "dynamic": false,
+                "properties": {
+                  "qty": { "type": "long" }
+                }
+              }
+            }
+            """);
+        index("test", IntStream.range(0, 6).mapToObj(i -> String.format(Locale.ROOT, """
+            {"id": "d%d", "items": [{"qty": 1, "calc": %d}]}""", i, i)).toArray(String[]::new));
+
+        if (clusterHasCapability(EsqlCapabilities.Cap.RUNTIME_FIELD_UNDER_NESTED_PATH)) {
+            Map<String, Object> result = runEsql("FROM test | KEEP id, items.calc | SORT id");
+            assertResultMap(
+                result,
+                List.of(columnInfo("id", "keyword"), columnInfo("items.calc", "long")),
+                IntStream.range(0, 6).mapToObj(i -> matchesList().item("d" + i).item(i)).toList()
+            );
+        } else {
+            ResponseException e = expectThrows(ResponseException.class, () -> runEsql("FROM test | KEEP id, items.calc"));
+            assertThat(e.getMessage(), containsString("Unknown column [items.calc]"));
+        }
     }
 
     public void testTsIndexConflictingTypes() throws IOException {

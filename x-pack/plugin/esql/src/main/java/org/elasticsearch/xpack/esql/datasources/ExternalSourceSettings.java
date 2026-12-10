@@ -338,9 +338,9 @@ public final class ExternalSourceSettings {
     );
 
     /**
-     * How long a node waits for the cluster state before failing the query with a retryable 503: a worker behind the
-     * state the coordinator planned from, or a coordinator waiting for a joining worker ({@code ExternalWorkerReadiness});
-     * each wait bounded on its own. Not documented: a healthy node applies a state in well under a second, so this is an
+     * How long a node waits for the cluster state before failing the query with a retryable 503: a worker that has not
+     * applied its first state, or a coordinator waiting for a joining worker ({@code ExternalWorkerReadiness}); each wait
+     * bounded on its own. Not documented: a healthy node applies a state in well under a second, so this is an
      * escape hatch, not a knob to tune. {@code 0} fails at once.
      */
     public static final Setting<TimeValue> WORKER_READY_TIMEOUT = Setting.timeSetting(

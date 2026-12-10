@@ -989,7 +989,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             driverContext.addAsyncAction();
             // Implements async STOP semantics for coordinator-only EXTERNAL plans: when the user fires
             // {@code POST /_query/async/{id}/stop}, the task's stop-hook list fans out to each driver's
-            // {@link DriverContext}, which calls this hook. {@code buffer.finish(false)} flips
+            // {@link DriverContext}, which calls this hook. {@code buffer.stop()} is {@code finish(false)}
+            // that also records the cut in the same transition, so the operator status reports it as partial
+            // even if the query stores its async response before STOP gets to mark it. It flips
             // {@code noMoreInputs} on the buffer — the {@code false} here (not draining) is what keeps
             // pages already accepted into the queue reachable to the driver loop so they flow through
             // the pipeline, while producer threads observe the flag and exit instead of accepting more
@@ -1005,7 +1007,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             // {@code buffer.noMoreInputs()} and {@code buffer.finish(false)}: STOP marking the response
             // {@code is_partial=true} now requires a genuine live cut, not merely observing "already
             // finished".
-            driverContext.addStopHook(() -> buffer.finish(false));
+            driverContext.addStopHook(buffer::stop);
 
             // Mint per-operator counters so each parallel driver's reads accumulate independently.
             // The operator reader is the factory's shared reader — node-shared caches (footer

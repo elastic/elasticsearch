@@ -41,6 +41,7 @@ import org.elasticsearch.common.settings.Setting.Property;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.search.stats.SearchStats;
 import org.elasticsearch.index.shard.IndexingStats;
@@ -263,6 +264,15 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
             }
         }
 
+        /**
+         * Runs a metric fetch holding one {@code fetchRefs} ref until its listener completes (inline, async, or by exception).
+         * An exception thrown before the listener is notified is routed to {@code delegate.onFailure}, which releases the ref.
+         * {@code notifyOnce} ensures the ref is released at most once even if the fetch completes the listener and then throws.
+         */
+        private <T> void runFetch(ActionListener<T> delegate, CheckedConsumer<ActionListener<T>, Exception> fetch) {
+            ActionListener.run(ActionListener.notifyOnce(ActionListener.releaseAfter(delegate, fetchRefs.acquire())), fetch);
+        }
+
         private void maybeFetchIndicesStats(boolean shouldFetch) {
             if (shouldFetch) {
                 try (var ignored = threadPool.getThreadContext().clearTraceContext()) {
@@ -277,26 +287,28 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
         private void maybeFetchNodesUsageStatsForThreadPools(boolean shouldFetch) {
             if (shouldFetch) {
                 try (var ignored = threadPool.getThreadContext().clearTraceContext()) {
-                    nodeUsageStatsForThreadPoolsCollector.collectUsageStats(
-                        client,
-                        clusterStateSupplier.get(),
-                        // Per-shard write loads from this action are only needed when the write loads are not fetched via the indices
-                        // stats.
-                        writeLoadDeciderShardWriteLoadType == WriteLoadDeciderShardWriteLoadType.AVERAGE,
-                        ActionListener.releaseAfter(new ActionListener<>() {
-                            @Override
-                            public void onResponse(NodeUsageStatsForThreadPoolsCollector.CollectedUsageStats stats) {
-                                nodeThreadPoolUsageStatsPerNode = stats.nodeUsageStats();
-                                averageShardWriteLoads = stats.shardWriteLoads();
-                            }
+                    runFetch(new ActionListener<NodeUsageStatsForThreadPoolsCollector.CollectedUsageStats>() {
+                        @Override
+                        public void onResponse(NodeUsageStatsForThreadPoolsCollector.CollectedUsageStats stats) {
+                            nodeThreadPoolUsageStatsPerNode = stats.nodeUsageStats();
+                            averageShardWriteLoads = stats.shardWriteLoads();
+                        }
 
-                            @Override
-                            public void onFailure(Exception e) {
-                                logger.warn("failed to fetch thread pool usage estimates for nodes", e);
-                                nodeThreadPoolUsageStatsPerNode = Map.of();
-                                averageShardWriteLoads = Map.of();
-                            }
-                        }, fetchRefs.acquire())
+                        @Override
+                        public void onFailure(Exception e) {
+                            logger.warn("failed to fetch thread pool usage estimates for nodes", e);
+                            nodeThreadPoolUsageStatsPerNode = Map.of();
+                            averageShardWriteLoads = Map.of();
+                        }
+                    },
+                        l -> nodeUsageStatsForThreadPoolsCollector.collectUsageStats(
+                            client,
+                            clusterStateSupplier.get(),
+                            // Per-shard write loads from this action are only needed when the write loads are not fetched via the indices
+                            // stats.
+                            writeLoadDeciderShardWriteLoadType == WriteLoadDeciderShardWriteLoadType.AVERAGE,
+                            l
+                        )
                     );
                 }
             } else {
@@ -307,71 +319,61 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
 
         private void fetchCacheUsageAndCommitments() {
             try (var ignored = threadPool.getThreadContext().clearTraceContext()) {
-                final ClusterState clusterState = clusterStateSupplier.get();
-                cacheSizesAndCommitmentCollector.collectCacheSizesAndCommitmentStats(
-                    clusterState,
-                    ActionListener.releaseAfter(new ActionListener<>() {
-                        @Override
-                        public void onResponse(CacheSizesAndCommitmentStats cacheSizesAndCommitmentStats) {
-                            final CacheSizesAndCommitmentStats adjusted = adjustCacheSizesAndCommitmentStats(cacheSizesAndCommitmentStats);
-                            shardCacheRequirements = adjusted.shardCacheRequirements();
-                            nodeCacheSizeAndCommitments = adjusted.nodeCacheSizeAndCommitments();
-                        }
+                runFetch(new ActionListener<CacheSizesAndCommitmentStats>() {
+                    @Override
+                    public void onResponse(CacheSizesAndCommitmentStats cacheSizesAndCommitmentStats) {
+                        final CacheSizesAndCommitmentStats adjusted = adjustCacheSizesAndCommitmentStats(cacheSizesAndCommitmentStats);
+                        shardCacheRequirements = adjusted.shardCacheRequirements();
+                        nodeCacheSizeAndCommitments = adjusted.nodeCacheSizeAndCommitments();
+                    }
 
-                        @Override
-                        public void onFailure(Exception e) {
-                            logger.warn("failed to fetch cache sizes and commitment stats", e);
-                            shardCacheRequirements = Map.of();
-                            nodeCacheSizeAndCommitments = Map.of();
-                        }
-                    }, fetchRefs.acquire())
-                );
+                    @Override
+                    public void onFailure(Exception e) {
+                        logger.warn("failed to fetch cache sizes and commitment stats", e);
+                        shardCacheRequirements = Map.of();
+                        nodeCacheSizeAndCommitments = Map.of();
+                    }
+                }, l -> cacheSizesAndCommitmentCollector.collectCacheSizesAndCommitmentStats(clusterStateSupplier.get(), l));
             }
         }
 
         private void fetchPartitionSizes() {
             try (var ignored = threadPool.getThreadContext().clearTraceContext()) {
-                partitionSizeCollector.collectHostedShardsPartitionSizes(
-                    clusterStateSupplier.get(),
-                    ActionListener.releaseAfter(new ActionListener<>() {
-                        @Override
-                        public void onResponse(Map<String, Long> partitionSizes) {
-                            hostedShardsPartitionSizeByNodeId = partitionSizes;
-                        }
+                runFetch(new ActionListener<Map<String, Long>>() {
+                    @Override
+                    public void onResponse(Map<String, Long> partitionSizes) {
+                        hostedShardsPartitionSizeByNodeId = partitionSizes;
+                    }
 
-                        @Override
-                        public void onFailure(Exception e) {
-                            logger.warn("failed to fetch partition sizes", e);
-                            hostedShardsPartitionSizeByNodeId = Map.of();
-                        }
-                    }, fetchRefs.acquire())
-                );
+                    @Override
+                    public void onFailure(Exception e) {
+                        logger.warn("failed to fetch partition sizes", e);
+                        hostedShardsPartitionSizeByNodeId = Map.of();
+                    }
+                }, l -> partitionSizeCollector.collectHostedShardsPartitionSizes(clusterStateSupplier.get(), l));
             }
         }
 
         private void fetchSearchLaneRequirements() {
             try (var ignored = threadPool.getThreadContext().clearTraceContext()) {
-                searchLaneRequirementsCollector.collectSearchLaneRequirements(
-                    clusterStateSupplier.get(),
-                    ActionListener.releaseAfter(new ActionListener<>() {
-                        @Override
-                        public void onResponse(Map<ShardId, Double> laneRequirements) {
-                            shardSearchLaneRequirements = laneRequirements;
-                        }
+                runFetch(new ActionListener<Map<ShardId, Double>>() {
+                    @Override
+                    public void onResponse(Map<ShardId, Double> laneRequirements) {
+                        shardSearchLaneRequirements = laneRequirements;
+                    }
 
-                        @Override
-                        public void onFailure(Exception e) {
-                            logger.warn("failed to fetch search lane requirements", e);
-                            shardSearchLaneRequirements = Map.of();
-                        }
-                    }, fetchRefs.acquire())
-                );
+                    @Override
+                    public void onFailure(Exception e) {
+                        logger.warn("failed to fetch search lane requirements", e);
+                        shardSearchLaneRequirements = Map.of();
+                    }
+                }, l -> searchLaneRequirementsCollector.collectSearchLaneRequirements(clusterStateSupplier.get(), l));
             }
         }
 
         private void fetchSearchLoadMetrics() {
             try (var ignored = threadPool.getThreadContext().clearTraceContext()) {
-                final ActionListener<SearchLoadMetrics> listener = ActionListener.releaseAfter(new ActionListener<>() {
+                runFetch(new ActionListener<SearchLoadMetrics>() {
                     @Override
                     public void onResponse(SearchLoadMetrics searchLoadMetrics) {
                         searchCopyDemands = searchLoadMetrics.searchCopyDemands();
@@ -384,16 +386,13 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
                         searchCopyDemands = Map.of();
                         nodeSearchCapacities = Map.of();
                     }
-                }, fetchRefs.acquire());
-                // An Exception before the collector notifies its listener is forwarded to onFailure, which releases the refresh ref.
-                // A normal return keeps that ref until the listener runs, including when the collector completes it later.
-                ActionListener.run(listener, l -> searchLoadMetricsCollector.collectSearchLoadMetrics(clusterStateSupplier.get(), l));
+                }, l -> searchLoadMetricsCollector.collectSearchLoadMetrics(clusterStateSupplier.get(), l));
             }
         }
 
         private void fetchEstimatedHeapUsage() {
             try (var ignored = threadPool.getThreadContext().clearTraceContext()) {
-                estimatedHeapUsageCollector.collectEstimatedHeapUsage(ActionListener.releaseAfter(new ActionListener<>() {
+                runFetch(new ActionListener<EstimatedHeapUsageStats>() {
                     @Override
                     public void onResponse(EstimatedHeapUsageStats estimatedHeapUsageStats) {
                         nodeHeapEstimates = estimatedHeapUsageStats.nodeHeapEstimates();
@@ -406,7 +405,7 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
                         nodeHeapEstimates = Map.of();
                         estimatedShardHeapUsageEstimates = ShardHeapUsageEstimates.empty();
                     }
-                }, fetchRefs.acquire()));
+                }, estimatedHeapUsageCollector::collectEstimatedHeapUsage);
             }
         }
 
@@ -425,95 +424,87 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
             indicesStatsRequest.search(true);
             indicesStatsRequest.indicesOptions(IndicesOptions.STRICT_EXPAND_OPEN_CLOSED_HIDDEN);
             indicesStatsRequest.timeout(fetchTimeout);
-            client.admin()
-                .indices()
-                .stats(
-                    indicesStatsRequest,
-                    new ThreadedActionListener<>(
-                        threadPool.executor(ThreadPool.Names.MANAGEMENT),
-                        ActionListener.releaseAfter(new ActionListener<>() {
-                            @Override
-                            public void onResponse(IndicesStatsResponse indicesStatsResponse) {
-                                logger.trace("received indices stats response");
+            runFetch(new ActionListener<IndicesStatsResponse>() {
+                @Override
+                public void onResponse(IndicesStatsResponse indicesStatsResponse) {
+                    logger.trace("received indices stats response");
 
-                                if (indicesStatsResponse.getShardFailures().isEmpty() == false) {
-                                    final Set<String> failedNodeIds = new HashSet<>();
-                                    for (final var shardFailure : indicesStatsResponse.getShardFailures()) {
-                                        if (shardFailure.getCause() instanceof final FailedNodeException failedNodeException) {
-                                            if (failedNodeIds.add(failedNodeException.nodeId())) {
-                                                logger.warn(
-                                                    () -> format(
-                                                        "failed to retrieve shard stats from node [%s]",
-                                                        failedNodeException.nodeId()
-                                                    ),
-                                                    failedNodeException.getCause()
-                                                );
-                                            }
-                                            logger.trace(
-                                                () -> format(
-                                                    "failed to retrieve stats for shard [%s][%s]",
-                                                    shardFailure.index(),
-                                                    shardFailure.shardId()
-                                                ),
-                                                shardFailure.getCause()
-                                            );
-                                        } else {
-                                            logger.warn(
-                                                () -> format(
-                                                    "failed to retrieve stats for shard [%s][%s]",
-                                                    shardFailure.index(),
-                                                    shardFailure.shardId()
-                                                ),
-                                                shardFailure.getCause()
-                                            );
-                                        }
-                                    }
+                    if (indicesStatsResponse.getShardFailures().isEmpty() == false) {
+                        final Set<String> failedNodeIds = new HashSet<>();
+                        for (final var shardFailure : indicesStatsResponse.getShardFailures()) {
+                            if (shardFailure.getCause() instanceof final FailedNodeException failedNodeException) {
+                                if (failedNodeIds.add(failedNodeException.nodeId())) {
+                                    logger.warn(
+                                        () -> format("failed to retrieve shard stats from node [%s]", failedNodeException.nodeId()),
+                                        failedNodeException.getCause()
+                                    );
                                 }
-
-                                final ShardStats[] stats = indicesStatsResponse.getShards();
-                                final Map<ShardId, Double> shardWriteLoadByIdentifierBuilder = new HashMap<>();
-                                final Map<ShardId, Double> shardSearchLoadBuilder = new HashMap<>();
-                                final Map<String, Long> shardSizeByIdentifierBuilder = new HashMap<>();
-                                final Map<ShardId, Long> shardDataSetSizeBuilder = new HashMap<>();
-                                final Map<ClusterInfo.NodeAndShard, String> dataPath = new HashMap<>();
-                                final Map<ClusterInfo.NodeAndPath, ClusterInfo.ReservedSpace.Builder> reservedSpaceBuilders =
-                                    new HashMap<>();
-                                buildShardLevelInfo(
-                                    adjustShardStats(stats),
-                                    shardWriteLoadByIdentifierBuilder,
-                                    shardSearchLoadBuilder,
-                                    shardSizeByIdentifierBuilder,
-                                    shardDataSetSizeBuilder,
-                                    dataPath,
-                                    reservedSpaceBuilders,
-                                    writeLoadDeciderShardWriteLoadType
+                                logger.trace(
+                                    () -> format(
+                                        "failed to retrieve stats for shard [%s][%s]",
+                                        shardFailure.index(),
+                                        shardFailure.shardId()
+                                    ),
+                                    shardFailure.getCause()
                                 );
-
-                                final Map<ClusterInfo.NodeAndPath, ClusterInfo.ReservedSpace> reservedSpace = new HashMap<>();
-                                reservedSpaceBuilders.forEach((nodeAndPath, builder) -> reservedSpace.put(nodeAndPath, builder.build()));
-
-                                indicesStatsSummary = new IndicesStatsSummary(
-                                    Map.copyOf(shardSizeByIdentifierBuilder),
-                                    Map.copyOf(shardDataSetSizeBuilder),
-                                    Map.copyOf(dataPath),
-                                    Map.copyOf(reservedSpace),
-                                    Map.copyOf(shardWriteLoadByIdentifierBuilder),
-                                    Map.copyOf(shardSearchLoadBuilder)
+                            } else {
+                                logger.warn(
+                                    () -> format(
+                                        "failed to retrieve stats for shard [%s][%s]",
+                                        shardFailure.index(),
+                                        shardFailure.shardId()
+                                    ),
+                                    shardFailure.getCause()
                                 );
                             }
+                        }
+                    }
 
-                            @Override
-                            public void onFailure(Exception e) {
-                                if (e instanceof ClusterBlockException) {
-                                    logger.trace("failed to retrieve indices stats", e);
-                                } else {
-                                    logger.warn("failed to retrieve indices stats", e);
-                                }
-                                indicesStatsSummary = IndicesStatsSummary.EMPTY;
-                            }
-                        }, fetchRefs.acquire())
-                    )
-                );
+                    final ShardStats[] stats = indicesStatsResponse.getShards();
+                    final Map<ShardId, Double> shardWriteLoadByIdentifierBuilder = new HashMap<>();
+                    final Map<ShardId, Double> shardSearchLoadBuilder = new HashMap<>();
+                    final Map<String, Long> shardSizeByIdentifierBuilder = new HashMap<>();
+                    final Map<ShardId, Long> shardDataSetSizeBuilder = new HashMap<>();
+                    final Map<ClusterInfo.NodeAndShard, String> dataPath = new HashMap<>();
+                    final Map<ClusterInfo.NodeAndPath, ClusterInfo.ReservedSpace.Builder> reservedSpaceBuilders = new HashMap<>();
+                    buildShardLevelInfo(
+                        adjustShardStats(stats),
+                        shardWriteLoadByIdentifierBuilder,
+                        shardSearchLoadBuilder,
+                        shardSizeByIdentifierBuilder,
+                        shardDataSetSizeBuilder,
+                        dataPath,
+                        reservedSpaceBuilders,
+                        writeLoadDeciderShardWriteLoadType
+                    );
+
+                    final Map<ClusterInfo.NodeAndPath, ClusterInfo.ReservedSpace> reservedSpace = new HashMap<>();
+                    reservedSpaceBuilders.forEach((nodeAndPath, builder) -> reservedSpace.put(nodeAndPath, builder.build()));
+
+                    indicesStatsSummary = new IndicesStatsSummary(
+                        Map.copyOf(shardSizeByIdentifierBuilder),
+                        Map.copyOf(shardDataSetSizeBuilder),
+                        Map.copyOf(dataPath),
+                        Map.copyOf(reservedSpace),
+                        Map.copyOf(shardWriteLoadByIdentifierBuilder),
+                        Map.copyOf(shardSearchLoadBuilder)
+                    );
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    if (e instanceof ClusterBlockException) {
+                        logger.trace("failed to retrieve indices stats", e);
+                    } else {
+                        logger.warn("failed to retrieve indices stats", e);
+                    }
+                    indicesStatsSummary = IndicesStatsSummary.EMPTY;
+                }
+            },
+                l -> client.admin()
+                    .indices()
+                    .stats(indicesStatsRequest, new ThreadedActionListener<>(threadPool.executor(ThreadPool.Names.MANAGEMENT), l))
+            );
         }
 
         private void fetchNodeStats(boolean fetchFsStats) {
@@ -526,7 +517,7 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
                 }
                 nodesStatsRequest.addMetric(NodesStatsRequestParameters.Metric.JVM);
                 nodesStatsRequest.setTimeout(fetchTimeout);
-                client.admin().cluster().nodesStats(nodesStatsRequest, ActionListener.releaseAfter(new ActionListener<>() {
+                runFetch(new ActionListener<NodesStatsResponse>() {
                     @Override
                     public void onResponse(NodesStatsResponse nodesStatsResponse) {
                         logger.trace("received node stats response");
@@ -561,7 +552,7 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
                         mostAvailableSpaceUsages = Map.of();
                         maxHeapPerNode = Map.of();
                     }
-                }, fetchRefs.acquire()));
+                }, l -> client.admin().cluster().nodesStats(nodesStatsRequest, l));
             }
         }
 

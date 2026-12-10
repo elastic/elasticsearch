@@ -14,9 +14,11 @@ import org.elasticsearch.cluster.metadata.DatasetMapping.Mappings;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 
 import java.util.LinkedHashMap;
@@ -150,26 +152,31 @@ public class DeclaredSchemaResolverTests extends ESTestCase {
         assertSame(inferred, o.fileSchema());
     }
 
-    public void testDeclaredAttributesTypesNamesAndOrder() {
+    public void testDeclaredColumnsTypesNamesOrderAndNullability() {
         Map<String, DatasetFieldMapping> props = new LinkedHashMap<>();
         props.put("when", new DatasetFieldMapping("date", "ts"));
         props.put("status", new DatasetFieldMapping("integer", null));
         props.put("name", new DatasetFieldMapping("string", null)); // alias -> KEYWORD
 
-        List<Attribute> attrs = DeclaredSchemaResolver.declaredAttributes(mapping(props));
+        List<DatasetField> columns = DeclaredSchemaResolver.declaredColumns(mapping(props));
 
-        assertEquals(List.of("when", "status", "name"), attrs.stream().map(Attribute::name).toList());
-        assertEquals(DataType.DATETIME, attrs.get(0).dataType());
-        assertEquals(DataType.INTEGER, attrs.get(1).dataType());
-        assertEquals(DataType.KEYWORD, attrs.get(2).dataType()); // "string" alias
+        assertEquals(List.of("when", "status", "name"), columns.stream().map(DatasetField::name).toList());
+        assertEquals(DataType.DATETIME, columns.get(0).type());
+        assertEquals(DataType.INTEGER, columns.get(1).type());
+        assertEquals(DataType.KEYWORD, columns.get(2).type()); // "string" alias
+        // Not nullable, as the declared attributes were: changing it would change what the optimizer assumes.
+        assertEquals(
+            List.of(Nullability.FALSE, Nullability.FALSE, Nullability.FALSE),
+            columns.stream().map(DatasetField::nullability).toList()
+        );
     }
 
-    public void testDeclaredAttributesUseLogicalNamesNotSource() {
+    public void testDeclaredColumnsUseLogicalNamesNotSource() {
         // The physical source name must never appear as an attribute name.
         Map<String, DatasetFieldMapping> props = new LinkedHashMap<>();
         props.put("customer_id", new DatasetFieldMapping("keyword", "custID"));
-        List<Attribute> attrs = DeclaredSchemaResolver.declaredAttributes(mapping(props));
-        assertEquals(List.of("customer_id"), attrs.stream().map(Attribute::name).toList());
+        List<DatasetField> columns = DeclaredSchemaResolver.declaredColumns(mapping(props));
+        assertEquals(List.of("customer_id"), columns.stream().map(DatasetField::name).toList());
     }
 
     public void testRenameMapOnlyRenamedColumns() {
@@ -184,9 +191,9 @@ public class DeclaredSchemaResolverTests extends ESTestCase {
 
     public void testNoMappingsYieldsEmpty() {
         DatasetMapping noProperties = new DatasetMapping(new Mappings(Dynamic.TRUE, Map.of()));
-        assertTrue(DeclaredSchemaResolver.declaredAttributes(noProperties).isEmpty());
+        assertTrue(DeclaredSchemaResolver.declaredColumns(noProperties).isEmpty());
         assertTrue(DeclaredSchemaResolver.renameMap(noProperties).isEmpty());
-        assertTrue(DeclaredSchemaResolver.declaredAttributes(null).isEmpty());
+        assertTrue(DeclaredSchemaResolver.declaredColumns(null).isEmpty());
         assertTrue(DeclaredSchemaResolver.renameMap(null).isEmpty());
     }
 
@@ -198,7 +205,7 @@ public class DeclaredSchemaResolverTests extends ESTestCase {
             props.put("c", new DatasetFieldMapping(bad, null));
             IllegalArgumentException e = expectThrows(
                 IllegalArgumentException.class,
-                () -> DeclaredSchemaResolver.declaredAttributes(mapping(props))
+                () -> DeclaredSchemaResolver.declaredColumns(mapping(props))
             );
             assertThat(e.getMessage(), containsString(bad));
         }
@@ -213,12 +220,12 @@ public class DeclaredSchemaResolverTests extends ESTestCase {
         props.put("msg", new DatasetFieldMapping("text", null));
         props.put("id", new DatasetFieldMapping("integer", null));
 
-        List<Attribute> declared = DeclaredSchemaResolver.declaredAttributes(mapping(props));
+        List<DatasetField> declared = DeclaredSchemaResolver.declaredColumns(mapping(props));
 
         assertThat(declared, hasSize(2));
         assertThat(declared.get(0).name(), equalTo("msg"));
-        assertThat(declared.get(0).dataType(), equalTo(DataType.KEYWORD));
-        assertThat(declared.get(1).dataType(), equalTo(DataType.INTEGER));
+        assertThat(declared.get(0).type(), equalTo(DataType.KEYWORD));
+        assertThat(declared.get(1).type(), equalTo(DataType.INTEGER));
 
         // The same substitution on the non-strict rail, which retypes an inferred column rather than minting one.
         DeclaredSchemaResolver.Overlaid o = DeclaredSchemaResolver.overlayNonStrict(

@@ -15,11 +15,13 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 import org.elasticsearch.xpack.esql.datasources.spi.WidenedColumn;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -148,19 +150,16 @@ public class SchemaCacheEntryTests extends ESTestCase {
         List<Attribute> second = entry.toAttributes();
 
         // Fresh ReferenceAttribute instances every call (avoids NameId sharing across queries —
-        // the load-bearing reason SchemaCacheEntry stores raw arrays, not List<Attribute>).
+        // the load-bearing reason SchemaCacheEntry stores columns, not List<Attribute>).
         assertNotSame(first.get(0), second.get(0));
         NameId firstId = first.get(0).id();
         NameId secondId = second.get(0).id();
         assertNotEquals(firstId, secondId);
     }
 
-    public void testToAttributesPreservesNullabilityAndSyntheticFlags() {
+    public void testToAttributesPreservesNullability() {
         SchemaCacheEntry entry = SchemaCacheEntry.from(
-            List.of(
-                new ReferenceAttribute(Source.EMPTY, null, "n", DataType.LONG, Nullability.TRUE, null, false),
-                new ReferenceAttribute(Source.EMPTY, null, "s", DataType.KEYWORD, Nullability.FALSE, null, true)
-            ),
+            List.of(DatasetField.value("n", DataType.LONG, Nullability.TRUE), DatasetField.value("s", DataType.KEYWORD, Nullability.FALSE)),
             "parquet",
             "p",
             Map.of(),
@@ -169,29 +168,74 @@ public class SchemaCacheEntryTests extends ESTestCase {
 
         List<Attribute> rebuilt = entry.toAttributes();
         assertEquals(Nullability.TRUE, rebuilt.get(0).nullable());
-        assertFalse(rebuilt.get(0).synthetic());
         assertEquals(Nullability.FALSE, rebuilt.get(1).nullable());
-        assertTrue(rebuilt.get(1).synthetic());
+        // A column of a source is never hidden from name resolution; synthetic belongs to a query's attribute.
+        assertFalse(rebuilt.get(0).synthetic());
+        assertFalse(rebuilt.get(1).synthetic());
     }
 
-    public void testFromPrimitivesRejectsMismatchedColumnArrays() {
-        // Direct primitive factory: this validation lives in the constructor.
-        IllegalArgumentException ex = expectThrows(
-            IllegalArgumentException.class,
-            () -> new SchemaCacheEntry(
-                new String[] { "a", "b" },
-                new DataType[] { DataType.INTEGER },
-                new Nullability[] { Nullability.TRUE },
-                new boolean[] { false },
-                "parquet",
-                "p",
-                Map.of(),
-                Map.of(),
-                List.of(),
-                List.of()
+    /** The entry takes the columns the source describes, not the attributes it hands the plan. */
+    public void testFromMetadataReadsColumns() {
+        List<DatasetField> described = List.of(
+            new DatasetField(
+                "items",
+                DataType.UNSUPPORTED,
+                Nullability.TRUE,
+                true,
+                Map.of("sku", DatasetField.value("sku", DataType.KEYWORD, Nullability.TRUE)),
+                null
             )
         );
-        assertTrue(ex.getMessage().contains("same length"));
+        SourceMetadata plain = meta(List.of(attr("items", DataType.UNSUPPORTED)), "parquet", "p", Map.of(), Map.of(), null);
+        SourceMetadata meta = new SourceMetadata() {
+            @Override
+            public List<Attribute> schema() {
+                return plain.schema();
+            }
+
+            @Override
+            public List<DatasetField> columns() {
+                return described;
+            }
+
+            @Override
+            public String sourceType() {
+                return plain.sourceType();
+            }
+
+            @Override
+            public String location() {
+                return plain.location();
+            }
+        };
+
+        assertEquals(described, SchemaCacheEntry.from(meta).columns());
+    }
+
+    /** Minting the cached columns gives back the schema the source reported, column for column. */
+    public void testToAttributesRoundTripsTheSchema() {
+        int width = between(20, 200);
+        List<Attribute> schema = new ArrayList<>(width);
+        for (int i = 0; i < width; i++) {
+            schema.add(
+                new ReferenceAttribute(
+                    Source.EMPTY,
+                    null,
+                    "c" + i,
+                    randomFrom(DataType.LONG, DataType.KEYWORD, DataType.DOUBLE, DataType.DATETIME, DataType.BOOLEAN),
+                    randomFrom(Nullability.values()),
+                    null,
+                    false
+                )
+            );
+        }
+
+        List<Attribute> rebuilt = SchemaCacheEntry.from(new SimpleSourceMetadata(schema, "parquet", "p")).toAttributes();
+
+        assertEquals(width, rebuilt.size());
+        for (int i = 0; i < width; i++) {
+            assertTrue(schema.get(i) + " vs " + rebuilt.get(i), schema.get(i).equals(rebuilt.get(i), true));
+        }
     }
 
     public void testConstructorDefensivelyCopiesMaps() {
@@ -202,7 +246,13 @@ public class SchemaCacheEntryTests extends ESTestCase {
         Map<String, Object> mutableConfig = new HashMap<>();
         mutableConfig.put("c", 1);
 
-        SchemaCacheEntry entry = SchemaCacheEntry.from(List.of(attr("x", DataType.INTEGER)), "p", "l", mutableMeta, mutableConfig);
+        SchemaCacheEntry entry = SchemaCacheEntry.from(
+            DatasetField.valuesOf(List.of(attr("x", DataType.INTEGER))),
+            "p",
+            "l",
+            mutableMeta,
+            mutableConfig
+        );
 
         mutableMeta.put("leaked", "v");
         mutableConfig.put("leaked", 1);
@@ -212,16 +262,22 @@ public class SchemaCacheEntryTests extends ESTestCase {
     }
 
     public void testConstructorTreatsNullMapsAsEmpty() {
-        SchemaCacheEntry entry = SchemaCacheEntry.from(List.of(attr("x", DataType.INTEGER)), "p", "l", null, null);
+        SchemaCacheEntry entry = SchemaCacheEntry.from(DatasetField.valuesOf(List.of(attr("x", DataType.INTEGER))), "p", "l", null, null);
 
         assertEquals(Map.of(), entry.safeMetadata());
         assertEquals(Map.of(), entry.connectorConfig());
     }
 
     public void testEstimatedBytesScalesWithColumnCount() {
-        SchemaCacheEntry small = SchemaCacheEntry.from(List.of(attr("a", DataType.INTEGER)), "p", "l", Map.of(), Map.of());
+        SchemaCacheEntry small = SchemaCacheEntry.from(
+            DatasetField.valuesOf(List.of(attr("a", DataType.INTEGER))),
+            "p",
+            "l",
+            Map.of(),
+            Map.of()
+        );
         SchemaCacheEntry large = SchemaCacheEntry.from(
-            List.of(attr("a", DataType.INTEGER), attr("b", DataType.LONG), attr("c", DataType.KEYWORD)),
+            DatasetField.valuesOf(List.of(attr("a", DataType.INTEGER), attr("b", DataType.LONG), attr("c", DataType.KEYWORD))),
             "p",
             "l",
             Map.of(),
@@ -232,7 +288,7 @@ public class SchemaCacheEntryTests extends ESTestCase {
     }
 
     private static Attribute attr(String name, DataType type) {
-        return new ReferenceAttribute(Source.EMPTY, null, name, type, null, null, false);
+        return new ReferenceAttribute(Source.EMPTY, null, name, type, Nullability.TRUE, null, false);
     }
 
     private static SourceMetadata meta(

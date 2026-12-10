@@ -25,6 +25,7 @@ import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ColumnStatTypeSupport;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
@@ -1436,12 +1437,7 @@ public class ExternalSourceCacheService implements Closeable {
                 // precisely because the gate above established that this delta's read IS that record's read.
                 // dropUnrepresentable=false: an unrepresentable value is left for that fold's POISON to
                 // safe-miss the whole column (a per-stripe drop would fold a subset).
-                Map<String, Object> stripeStats = coerceColumnStatsToResolvedTypes(
-                    stripe.getValue(),
-                    schemaRecord.columnNames(),
-                    schemaRecord.columnTypes(),
-                    false
-                );
+                Map<String, Object> stripeStats = coerceColumnStatsToResolvedTypes(stripe.getValue(), schemaRecord.columns(), false);
                 enriched.put(ExternalStats.STRIPE_ENTRY_PREFIX + stripe.getKey(), stripeStats);
             }
             if (delta.lastStripeOrdinal() >= 0) {
@@ -1463,7 +1459,7 @@ public class ExternalSourceCacheService implements Closeable {
     /**
      * Normalizes a contribution's per-column {@code min}/{@code max} to the cache entry's RESOLVED column
      * type before it is merged in. This pushes the aggregate's type down to the stats layer: a column's
-     * resolved {@link DataType} (the entry's {@code columnTypes}) is exactly the type the query's MIN/MAX
+     * resolved {@link DataType} (the type of the entry's column) is exactly the type the query's MIN/MAX
      * aggregate reads the column as ({@code af.dataType()}), so once every contribution's min/max is in that
      * type, the merge only ever folds same-typed values and the served value is bit-identical to a full scan.
      *
@@ -1487,27 +1483,22 @@ public class ExternalSourceCacheService implements Closeable {
      */
     static Map<String, Object> coerceColumnStatsToResolvedTypes(
         Map<String, Object> statsMap,
-        String[] columnNames,
-        DataType[] columnTypes,
+        List<DatasetField> columns,
         boolean dropUnrepresentable
     ) {
-        if (statsMap == null || statsMap.isEmpty() || columnNames == null || columnTypes == null) {
+        if (statsMap == null || statsMap.isEmpty() || columns == null) {
             return statsMap;
         }
         Map<String, Object> out = null; // copied lazily, only if some column actually needs a change
-        int n = Math.min(columnNames.length, columnTypes.length);
-        for (int i = 0; i < n; i++) {
-            DataType type = columnTypes[i];
+        for (DatasetField column : columns) {
+            DataType type = column.type();
+            String name = column.name();
             if (isNumericStatType(type) == false) {
                 continue; // BYTESREF / BOOLEAN min/max carry no Long-vs-Double ambiguity
             }
             for (String[] pair : List.of(
-                new String[] {
-                    SourceStatisticsSerializer.columnMinKey(columnNames[i]),
-                    SourceStatisticsSerializer.columnMinUnservableKey(columnNames[i]) },
-                new String[] {
-                    SourceStatisticsSerializer.columnMaxKey(columnNames[i]),
-                    SourceStatisticsSerializer.columnMaxUnservableKey(columnNames[i]) }
+                new String[] { SourceStatisticsSerializer.columnMinKey(name), SourceStatisticsSerializer.columnMinUnservableKey(name) },
+                new String[] { SourceStatisticsSerializer.columnMaxKey(name), SourceStatisticsSerializer.columnMaxUnservableKey(name) }
             )) {
                 String key = pair[0];
                 Object value = statsMap.get(key);
@@ -1840,12 +1831,7 @@ public class ExternalSourceCacheService implements Closeable {
                     // types precisely because this address IS this record's read. A strict licence admits the
                     // physical row count alone, so that is all this address takes.
                     if (applicable != null) {
-                        Map<String, Object> coerced = coerceColumnStatsToResolvedTypes(
-                            applicable,
-                            existing.columnNames(),
-                            existing.columnTypes(),
-                            true
-                        );
+                        Map<String, Object> coerced = coerceColumnStatsToResolvedTypes(applicable, existing.columns(), true);
                         pending.put(StatisticsKey.of(key, ownRead), new PendingStatistics(statisticsIdentity(existing), coerced));
                     }
 

@@ -36,6 +36,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.StatisticsKey;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.CountingMtimeStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
@@ -805,7 +806,13 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
             SchemaCacheKey key = SchemaCacheKey.build(path, mtime, testIdentity(), false);
             service.getOrComputeSchema(
                 key,
-                k -> SchemaCacheEntry.from(schema, "csv", path, Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, fingerprint), Map.of())
+                k -> SchemaCacheEntry.from(
+                    DatasetField.valuesOf(schema),
+                    "csv",
+                    path,
+                    Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, fingerprint),
+                    Map.of()
+                )
             );
             service.reconcileSourceStatsFromContributions(Map.of(path, fragments));
             Map<String, Object> enriched = harvested(service, key);
@@ -1651,7 +1658,13 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
             );
             service.getOrComputeSchema(
                 key,
-                k -> SchemaCacheEntry.from(schema, "csv", path, Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, fingerprint), Map.of())
+                k -> SchemaCacheEntry.from(
+                    DatasetField.valuesOf(schema),
+                    "csv",
+                    path,
+                    Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, fingerprint),
+                    Map.of()
+                )
             );
 
             service.reconcileSourceStatsFromContributions(Map.of(path, fragments));

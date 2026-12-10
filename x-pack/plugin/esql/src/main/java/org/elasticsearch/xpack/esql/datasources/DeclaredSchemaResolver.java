@@ -10,9 +10,9 @@ package org.elasticsearch.xpack.esql.datasources;
 import org.elasticsearch.cluster.metadata.DatasetFieldMapping;
 import org.elasticsearch.cluster.metadata.DatasetMapping;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 
 import java.util.ArrayList;
@@ -24,12 +24,12 @@ import java.util.Set;
 
 /**
  * Bridges a {@link DatasetMapping} (the String-typed, server-side declaration) into the ES|QL currency the
- * external-source resolver speaks: {@link Attribute}s typed with {@link DataType}, plus the logical&rarr;physical
+ * external-source resolver speaks: columns typed with {@link DataType}, plus the logical&rarr;physical
  * rename map. This is the one place the declared {@code type} String becomes a {@code DataType}; everything
  * downstream (planner, reader, output) sees logical names only.
  *
- * <p>Used by the resolver for both supply modes: in strict mode ({@code dynamic: false}) {@link #declaredAttributes}
- * is the entire resolved schema (no file is read); in non-strict mode the declared attributes overlay (and beat) the
+ * <p>Used by the resolver for both supply modes: in strict mode ({@code dynamic: false}) {@link #declaredColumns}
+ * is the entire resolved schema (no file is read); in non-strict mode the declared columns overlay (and beat) the
  * inferred ones of the same column. The {@link #renameMap} rides the typed {@link DeclaredReadSpec} to the data node
  * and is consumed at the reader-facing boundaries via {@link PhysicalNames}; {@code ColumnMapping}/reconciliation stay
  * in logical space. It carries only renamed columns.
@@ -78,20 +78,25 @@ public final class DeclaredSchemaResolver {
     }
 
     /**
-     * The declared columns as ES|QL attributes, keyed by <b>logical</b> name and in declaration order. Returns an empty
-     * list when there is no {@code mappings} block, or when the block declares no {@code properties}.
+     * The declared columns, by <b>logical</b> name and in declaration order. Returns an empty list when there is no
+     * {@code mappings} block, or when the block declares no {@code properties}. A declared column is not nullable, even
+     * though it reads null where a file lacks it.
      */
-    public static List<Attribute> declaredAttributes(DatasetMapping mapping) {
+    public static List<DatasetField> declaredColumns(DatasetMapping mapping) {
         DatasetMapping.Mappings mappings = mapping == null ? null : mapping.mappings();
         if (mappings == null) {
             return List.of();
         }
         LinkedHashMap<String, ColSpec> cols = declaredLogicalColumns(mappings);
-        List<Attribute> attributes = new ArrayList<>(cols.size());
+        List<DatasetField> columns = new ArrayList<>(cols.size());
         for (Map.Entry<String, ColSpec> e : cols.entrySet()) {
-            attributes.add(new ReferenceAttribute(Source.EMPTY, null, e.getKey(), e.getValue().type()));
+            columns.add(DatasetField.value(e.getKey(), e.getValue().type(), Nullability.FALSE));
         }
-        return attributes;
+        return columns;
+    }
+
+    private static Attribute declaredColumn(String logical, DataType type) {
+        return DatasetAttributes.mint(DatasetField.value(logical, type, Nullability.FALSE));
     }
 
     /**
@@ -183,7 +188,7 @@ public final class DeclaredSchemaResolver {
         // than by schema position.
         List<Attribute> absent = new ArrayList<>(missing.size());
         for (String physical : missing) {
-            absent.add(new ReferenceAttribute(Source.EMPTY, null, logicalByPhysical.get(physical), typeByPhysical.get(physical)));
+            absent.add(declaredColumn(logicalByPhysical.get(physical), typeByPhysical.get(physical)));
         }
         // Walk inferred: a declared column overrides the inferred column of its physical name (renamed to its logical
         // name, retyped) at that column's position; undeclared inferred columns pass through unchanged.
@@ -191,7 +196,7 @@ public final class DeclaredSchemaResolver {
         for (Attribute a : inferred) {
             DataType declaredType = typeByPhysical.get(a.name());
             if (declaredType != null) {
-                output.add(new ReferenceAttribute(Source.EMPTY, null, logicalByPhysical.get(a.name()), declaredType));
+                output.add(declaredColumn(logicalByPhysical.get(a.name()), declaredType));
             } else {
                 output.add(a);
             }

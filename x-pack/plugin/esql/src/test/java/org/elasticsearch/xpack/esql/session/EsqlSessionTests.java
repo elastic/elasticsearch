@@ -63,6 +63,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.StatisticsKey;
 import org.elasticsearch.xpack.esql.datasources.cache.TestDatasetIdentities;
 import org.elasticsearch.xpack.esql.datasources.glob.FolderRangePredicate;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.dsltranslate.ViewRequestFilterRewriter;
@@ -255,7 +256,9 @@ public class EsqlSessionTests extends ESTestCase {
             cache.putSchema(
                 key,
                 SchemaCacheEntry.from(
-                    List.of(new ReferenceAttribute(EMPTY, "x", DataType.LONG), new ReferenceAttribute(EMPTY, "z", DataType.INTEGER)),
+                    DatasetField.valuesOf(
+                        List.of(new ReferenceAttribute(EMPTY, "x", DataType.LONG), new ReferenceAttribute(EMPTY, "z", DataType.INTEGER))
+                    ),
                     "parquet",
                     drift,
                     nativeStats,
@@ -330,7 +333,13 @@ public class EsqlSessionTests extends ESTestCase {
             );
             cache.putSchema(
                 key,
-                SchemaCacheEntry.from(List.of(new ReferenceAttribute(EMPTY, "val", DataType.LONG)), "parquet", path, nativeStats, config)
+                SchemaCacheEntry.from(
+                    DatasetField.valuesOf(List.of(new ReferenceAttribute(EMPTY, "val", DataType.LONG))),
+                    "parquet",
+                    path,
+                    nativeStats,
+                    config
+                )
             );
             cache.reconcileSourceStatsFromContributions(stripped);
 

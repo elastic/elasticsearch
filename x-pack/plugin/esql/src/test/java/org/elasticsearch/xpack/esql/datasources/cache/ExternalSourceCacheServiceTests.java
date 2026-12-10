@@ -37,6 +37,7 @@ import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.WarningSinks;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
@@ -1383,11 +1384,23 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             );
             service.getOrComputeSchema(
                 keyHeader,
-                k -> SchemaCacheEntry.from(schema, "csv", path, Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, "fp-header"), Map.of())
+                k -> SchemaCacheEntry.from(
+                    DatasetField.valuesOf(schema),
+                    "csv",
+                    path,
+                    Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, "fp-header"),
+                    Map.of()
+                )
             );
             service.getOrComputeSchema(
                 keyNoHeader,
-                k -> SchemaCacheEntry.from(schema, "csv", path, Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, "fp-noheader"), Map.of())
+                k -> SchemaCacheEntry.from(
+                    DatasetField.valuesOf(schema),
+                    "csv",
+                    path,
+                    Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, "fp-noheader"),
+                    Map.of()
+                )
             );
 
             Map<String, Object> stats = new LinkedHashMap<>();
@@ -1422,7 +1435,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             service.getOrComputeSchema(
                 key,
                 k -> SchemaCacheEntry.from(
-                    schema,
+                    DatasetField.valuesOf(schema),
                     "ndjson",
                     path,
                     Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, "fp", ExternalStats.READ_CONFIG_FINGERPRINT_KEY, "config-own"),
@@ -1478,7 +1491,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 service.getOrComputeSchema(
                     key,
                     k -> SchemaCacheEntry.from(
-                        schema,
+                        DatasetField.valuesOf(schema),
                         "ndjson",
                         path,
                         Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, "fp", ExternalStats.READ_CONFIG_FINGERPRINT_KEY, "config-own"),
@@ -1546,7 +1559,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 service.getOrComputeSchema(
                     key,
                     k -> SchemaCacheEntry.from(
-                        schema,
+                        DatasetField.valuesOf(schema),
                         "ndjson",
                         path,
                         Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, "fp", ExternalStats.READ_CONFIG_FINGERPRINT_KEY, "config-own"),
@@ -1644,7 +1657,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             service.getOrComputeSchema(
                 key,
                 k -> SchemaCacheEntry.from(
-                    schema,
+                    DatasetField.valuesOf(schema),
                     "csv",
                     path,
                     Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, "fp", ExternalStats.READ_CONFIG_FINGERPRINT_KEY, "config-a"),
@@ -1730,7 +1743,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             service.getOrComputeSchema(
                 key,
                 k -> SchemaCacheEntry.from(
-                    schema,
+                    DatasetField.valuesOf(schema),
                     "csv",
                     path,
                     Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, "fp", ExternalStats.READ_CONFIG_FINGERPRINT_KEY, "config-inferred"),
@@ -1791,7 +1804,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 service.getOrComputeSchema(
                     key,
                     k -> SchemaCacheEntry.from(
-                        schema,
+                        DatasetField.valuesOf(schema),
                         "csv",
                         path,
                         Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, "fp", ExternalStats.READ_CONFIG_FINGERPRINT_KEY, "config-own"),
@@ -1846,7 +1859,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         service.getOrComputeSchema(
             key,
             k -> SchemaCacheEntry.from(
-                schema,
+                DatasetField.valuesOf(schema),
                 "ndjson",
                 path,
                 Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, "fp", ExternalStats.READ_CONFIG_FINGERPRINT_KEY, readConfig),
@@ -1874,7 +1887,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             service.getOrComputeSchema(
                 key,
                 k -> SchemaCacheEntry.from(
-                    schema,
+                    DatasetField.valuesOf(schema),
                     "csv",
                     path,
                     Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, "fp", ExternalStats.READ_CONFIG_FINGERPRINT_KEY, "config-inferred"),
@@ -1929,7 +1942,13 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             );
             service.getOrComputeSchema(
                 key,
-                k -> SchemaCacheEntry.from(schema, "csv", path, Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, "fp"), Map.of())
+                k -> SchemaCacheEntry.from(
+                    DatasetField.valuesOf(schema),
+                    "csv",
+                    path,
+                    Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, "fp"),
+                    Map.of()
+                )
             );
 
             Map<String, Object> wholeFileA = new LinkedHashMap<>();
@@ -1970,7 +1989,13 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             );
             service.getOrComputeSchema(
                 key,
-                k -> SchemaCacheEntry.from(schema, "csv", path, Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, "fp"), Map.of())
+                k -> SchemaCacheEntry.from(
+                    DatasetField.valuesOf(schema),
+                    "csv",
+                    path,
+                    Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, "fp"),
+                    Map.of()
+                )
             );
 
             Map<String, Object> probe = new LinkedHashMap<>();
@@ -2371,7 +2396,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         // KEYWORD column: BytesRef-style value is left untouched.
         in.put(SourceStatisticsSerializer.columnMinKey("kw"), "alpha");
 
-        Map<String, Object> out = ExternalSourceCacheService.coerceColumnStatsToResolvedTypes(in, names, types, false);
+        Map<String, Object> out = ExternalSourceCacheService.coerceColumnStatsToResolvedTypes(in, columns(names, types), false);
         assertEquals(Double.valueOf(7.0), out.get(SourceStatisticsSerializer.columnMinKey("d")));
         assertEquals(Double.valueOf(7.0), out.get(SourceStatisticsSerializer.columnMaxKey("d")));
         assertEquals(Long.valueOf(3L), out.get(SourceStatisticsSerializer.columnMinKey("l")));
@@ -2386,12 +2411,12 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         assertEquals(
             "left for POISON on the stripe path",
             Double.valueOf(1.0e19),
-            ExternalSourceCacheService.coerceColumnStatsToResolvedTypes(big, names, types, false)
+            ExternalSourceCacheService.coerceColumnStatsToResolvedTypes(big, columns(names, types), false)
                 .get(SourceStatisticsSerializer.columnMaxKey("l"))
         );
         assertFalse(
             "dropped on the whole-file path",
-            ExternalSourceCacheService.coerceColumnStatsToResolvedTypes(big, names, types, true)
+            ExternalSourceCacheService.coerceColumnStatsToResolvedTypes(big, columns(names, types), true)
                 .containsKey(SourceStatisticsSerializer.columnMaxKey("l"))
         );
     }
@@ -2410,7 +2435,11 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             Map<String, Object> in = new LinkedHashMap<>();
             in.put(SourceStatisticsSerializer.columnMinKey("v"), "alpha"); // keyword min landed on a DOUBLE column
             in.put(SourceStatisticsSerializer.columnMaxKey("v"), 42.0);    // a valid Double max — must survive untouched
-            Map<String, Object> out = ExternalSourceCacheService.coerceColumnStatsToResolvedTypes(in, names, types, dropUnrepresentable);
+            Map<String, Object> out = ExternalSourceCacheService.coerceColumnStatsToResolvedTypes(
+                in,
+                columns(names, types),
+                dropUnrepresentable
+            );
             assertFalse(
                 "non-Number min must be dropped (dropUnrepresentable=" + dropUnrepresentable + ")",
                 out.containsKey(SourceStatisticsSerializer.columnMinKey("v"))
@@ -2439,7 +2468,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         in.put(SourceStatisticsSerializer.columnMinKey("l"), Double.POSITIVE_INFINITY);
         in.put(SourceStatisticsSerializer.columnMaxKey("l"), Double.NaN);
 
-        Map<String, Object> out = ExternalSourceCacheService.coerceColumnStatsToResolvedTypes(in, names, types, true);
+        Map<String, Object> out = ExternalSourceCacheService.coerceColumnStatsToResolvedTypes(in, columns(names, types), true);
         assertFalse(
             "an out-of-int-range Long must be dropped for an INTEGER column, never truncated",
             out.containsKey(SourceStatisticsSerializer.columnMinKey("i"))
@@ -2509,7 +2538,13 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             );
             service.getOrComputeSchema(
                 key,
-                k -> SchemaCacheEntry.from(schema, "ndjson", path, Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, "fp"), Map.of())
+                k -> SchemaCacheEntry.from(
+                    DatasetField.valuesOf(schema),
+                    "ndjson",
+                    path,
+                    Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, "fp"),
+                    Map.of()
+                )
             );
 
             // stripe 0 harvested only column a; stripe 1 (EOF) harvested only column b.
@@ -2655,7 +2690,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 service.getOrComputeSchema(
                     key,
                     k -> SchemaCacheEntry.from(
-                        schema,
+                        DatasetField.valuesOf(schema),
                         "csv",
                         path,
                         Map.of(
@@ -2702,7 +2737,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         service.getOrComputeSchema(
             key,
             k -> SchemaCacheEntry.from(
-                schema,
+                DatasetField.valuesOf(schema),
                 "csv",
                 path,
                 Map.of(
@@ -4211,7 +4246,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             service.getOrComputeSchema(
                 key,
                 k -> SchemaCacheEntry.from(
-                    schema,
+                    DatasetField.valuesOf(schema),
                     "csv",
                     path,
                     Map.of(
@@ -4268,7 +4303,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             service.getOrComputeSchema(
                 key,
                 k -> SchemaCacheEntry.from(
-                    schema,
+                    DatasetField.valuesOf(schema),
                     "csv",
                     path,
                     Map.of(
@@ -4328,7 +4363,9 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             service.getOrComputeSchema(
                 key,
                 k -> SchemaCacheEntry.from(
-                    List.of(new ReferenceAttribute(Source.EMPTY, null, "a", DataType.LONG, Nullability.TRUE, null, false)),
+                    DatasetField.valuesOf(
+                        List.of(new ReferenceAttribute(Source.EMPTY, null, "a", DataType.LONG, Nullability.TRUE, null, false))
+                    ),
                     "csv",
                     path,
                     Map.of(
@@ -4374,7 +4411,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             service.getOrComputeSchema(
                 key,
                 k -> SchemaCacheEntry.from(
-                    schema,
+                    DatasetField.valuesOf(schema),
                     "csv",
                     path,
                     Map.of(
@@ -4436,7 +4473,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             service.getOrComputeSchema(
                 key,
                 k -> SchemaCacheEntry.from(
-                    schema,
+                    DatasetField.valuesOf(schema),
                     "csv",
                     path,
                     Map.of(
@@ -4492,7 +4529,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         service.getOrComputeSchema(
             key,
             k -> SchemaCacheEntry.from(
-                schema,
+                DatasetField.valuesOf(schema),
                 "csv",
                 path,
                 Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, fingerprint, ExternalStats.READ_CONFIG_FINGERPRINT_KEY, readConfig),
@@ -4506,7 +4543,13 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG, Nullability.FALSE, null, false));
         service.getOrComputeSchema(
             key,
-            k -> SchemaCacheEntry.from(schema, "csv", path, Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, fingerprint), Map.of())
+            k -> SchemaCacheEntry.from(
+                DatasetField.valuesOf(schema),
+                "csv",
+                path,
+                Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, fingerprint),
+                Map.of()
+            )
         );
     }
 
@@ -4522,7 +4565,13 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, columnName, columnType, Nullability.TRUE, null, false));
         service.getOrComputeSchema(
             key,
-            k -> SchemaCacheEntry.from(schema, "ndjson", path, Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, fingerprint), Map.of())
+            k -> SchemaCacheEntry.from(
+                DatasetField.valuesOf(schema),
+                "ndjson",
+                path,
+                Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, fingerprint),
+                Map.of()
+            )
         );
     }
 
@@ -4640,7 +4689,11 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
 
             SchemaCacheEntry schemaRecord = service.getSchemaIfPresent(key);
             assertNotNull(schemaRecord);
-            assertArrayEquals("the schema record keeps the file's shape", new String[] { "v" }, schemaRecord.columnNames());
+            assertEquals(
+                "the schema record keeps the file's shape",
+                List.of("v"),
+                schemaRecord.columns().stream().map(DatasetField::name).toList()
+            );
             for (String measurement : schemaRecord.safeMetadata().keySet()) {
                 assertFalse(
                     "a schema record must hold no measurement, found [" + measurement + "]",
@@ -4805,7 +4858,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD, Nullability.TRUE, null, false),
             new ReferenceAttribute(Source.EMPTY, null, "value", DataType.DOUBLE, Nullability.TRUE, null, false)
         );
-        return SchemaCacheEntry.from(schema, "parquet", "s3://bucket/data/file.parquet", Map.of(), Map.of());
+        return SchemaCacheEntry.from(DatasetField.valuesOf(schema), "parquet", "s3://bucket/data/file.parquet", Map.of(), Map.of());
     }
 
     private static FileList testGenericFileList() {
@@ -4850,5 +4903,13 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         // percent-decoding rather than the on-disk spelling a hand-built PartitionMetadata would carry.
         PartitionMetadata pm = HivePartitionDetector.INSTANCE.detect(entries, WarningSinks.FAILING);
         return GlobExpander.fileListOf(entries, "s3://bucket/data/*" + "*/*.parquet", pm);
+    }
+
+    private static List<DatasetField> columns(String[] names, DataType[] types) {
+        List<DatasetField> columns = new ArrayList<>(names.length);
+        for (int i = 0; i < names.length; i++) {
+            columns.add(DatasetField.value(names[i], types[i], Nullability.TRUE));
+        }
+        return columns;
     }
 }

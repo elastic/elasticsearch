@@ -10,8 +10,7 @@ package org.elasticsearch.xpack.esql.datasources;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.action.ExternalPlanningReservation;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 
 import java.util.ArrayList;
@@ -22,8 +21,8 @@ import java.util.Map;
 /**
  * Shares file-schema objects inside one path resolve.
  * <p>
- * {@code toAttributes()} mints a fresh {@link Attribute} per column per file; this interner keeps one instance
- * of each distinct column, shape, mapping, and file schema, and charges the breaker only for the overflow above
+ * Every file reports its columns afresh; this interner keeps one {@link DatasetField} and one {@link Attribute}
+ * for each distinct column, and one instance of each shape, mapping, and file schema, and charges the breaker only for the overflow above
  * the listing credit ({@code SCHEMA_MAP_BYTES_PER_FILE} per file), which is already held until query close.
  * A later pin, shadowed mapping, or overlay does not refund what it replaced. Nothing here is written
  * back into the schema cache, and nothing is shared across queries.
@@ -52,10 +51,19 @@ public final class SchemaInterner {
     private long retained;
     private long extraCharged;
 
-    private final Map<ColumnKey, Attribute> columns = new HashMap<>();
-    private final Map<List<Attribute>, List<Attribute>> shapes = new HashMap<>();
+    private final Map<DatasetField, Column> columns = new HashMap<>();
+    private final Map<List<DatasetField>, Shape> shapes = new HashMap<>();
     private final Map<ColumnMapping, ColumnMapping> mappings = new HashMap<>();
-    private final Map<List<Attribute>, ExternalSchema> schemas = new HashMap<>();
+    private final Map<Shape, ExternalSchema> schemas = new HashMap<>();
+
+    /**
+     * One file's columns as kept by this interner: the fields, and the attributes minted for them, position for position.
+     * Two files with equal columns get the same shape, and two shapes holding an equal column hold the same instances of it.
+     */
+    public record Shape(List<DatasetField> columns, List<Attribute> attributes) {}
+
+    /** A distinct column and the one attribute minted for it in this resolve. */
+    private record Column(DatasetField field, Attribute attribute) {}
 
     /**
      * @param reservation query reservation, or {@code null} to share without charging (unit tests, and resolvers
@@ -100,26 +108,24 @@ public final class SchemaInterner {
     }
 
     /**
-     * Returns the canonical attribute list for {@code raw}: each column is the first instance kept for its key
-     * (name, type, nullability, synthetic — not {@code NameId}), and the sequence itself is the first list kept
-     * for that series of instances.
+     * Returns the shape kept for {@code raw}: each column is the first instance kept for an equal field, with the one
+     * attribute minted for it, and the shape is the first kept for that sequence of columns.
      */
-    public synchronized List<Attribute> canonicalize(List<Attribute> raw) {
-        List<Attribute> existing = shapes.get(raw);
+    public synchronized Shape canonicalize(List<DatasetField> raw) {
+        Shape existing = shapes.get(raw);
         if (existing != null) {
             return existing;
         }
-        List<Attribute> interned = new ArrayList<>(raw.size());
-        for (int i = 0; i < raw.size(); i++) {
-            interned.add(internColumn(raw.get(i)));
+        List<DatasetField> fields = new ArrayList<>(raw.size());
+        List<Attribute> attributes = new ArrayList<>(raw.size());
+        for (DatasetField field : raw) {
+            Column column = internColumn(field);
+            fields.add(column.field());
+            attributes.add(column.attribute());
         }
-        List<Attribute> candidate = List.copyOf(interned);
-        existing = shapes.get(candidate);
-        if (existing != null) {
-            return existing;
-        }
-        retain(SHAPE_BASE_BYTES + SHAPE_PER_COLUMN_BYTES * candidate.size());
-        shapes.put(candidate, candidate);
+        Shape candidate = new Shape(List.copyOf(fields), List.copyOf(attributes));
+        retain(SHAPE_BASE_BYTES + SHAPE_PER_COLUMN_BYTES * fields.size());
+        shapes.put(candidate.columns(), candidate);
         return candidate;
     }
 
@@ -137,29 +143,29 @@ public final class SchemaInterner {
     }
 
     /**
-     * Returns the one {@link ExternalSchema} for {@code canonicalList}. {@code canonicalList} must be a list
-     * already returned by {@link #canonicalize}.
+     * Returns the one {@link ExternalSchema} for {@code shape}, which must be a shape already returned by
+     * {@link #canonicalize}.
      */
-    public synchronized ExternalSchema intern(List<Attribute> canonicalList) {
-        ExternalSchema existing = schemas.get(canonicalList);
+    public synchronized ExternalSchema intern(Shape shape) {
+        ExternalSchema existing = schemas.get(shape);
         if (existing != null) {
             return existing;
         }
-        ExternalSchema candidate = new ExternalSchema(canonicalList);
+        ExternalSchema candidate = new ExternalSchema(shape.attributes());
         retain(SCHEMA_BYTES);
-        schemas.put(canonicalList, candidate);
+        schemas.put(shape, candidate);
         return candidate;
     }
 
-    private Attribute internColumn(Attribute raw) {
-        ColumnKey key = new ColumnKey(raw.name(), raw.dataType(), raw.nullable(), raw.synthetic());
-        Attribute existing = columns.get(key);
+    private Column internColumn(DatasetField raw) {
+        Column existing = columns.get(raw);
         if (existing != null) {
             return existing;
         }
         retain(HeapEstimates.columnBytes(raw.name().length()));
-        columns.put(key, raw);
-        return raw;
+        Column column = new Column(raw, DatasetAttributes.mint(raw));
+        columns.put(raw, column);
+        return column;
     }
 
     private static long mappingBytes(ColumnMapping mapping) {
@@ -189,6 +195,4 @@ public final class SchemaInterner {
         extraCharged += charge;
         retained += cost;
     }
-
-    private record ColumnKey(String name, DataType type, Nullability nullability, boolean synthetic) {}
 }

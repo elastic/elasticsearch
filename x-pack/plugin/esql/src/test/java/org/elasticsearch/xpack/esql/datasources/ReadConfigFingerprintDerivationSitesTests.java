@@ -15,6 +15,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.cache.ReadConfigFingerprint;
 import org.elasticsearch.xpack.esql.datasources.cache.SchemaCacheEntry;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.io.IOException;
 import java.nio.file.FileVisitResult;
@@ -230,7 +231,7 @@ public class ReadConfigFingerprintDerivationSitesTests extends ESTestCase {
             attr("ts", DataType.DATETIME),
             attr("ratio", DataType.DOUBLE)
         );
-        SchemaCacheEntry entry = SchemaCacheEntry.from(minted, "csv", "s3://bucket/data.csv", Map.of(), Map.of());
+        SchemaCacheEntry entry = SchemaCacheEntry.from(DatasetField.valuesOf(minted), "csv", "s3://bucket/data.csv", Map.of(), Map.of());
 
         String harvestSide = ReadConfigFingerprint.of(minted, DeclaredReadSpec.NONE);
         String stampSide = ReadConfigFingerprint.of(entry.toAttributes(), DeclaredReadSpec.NONE);

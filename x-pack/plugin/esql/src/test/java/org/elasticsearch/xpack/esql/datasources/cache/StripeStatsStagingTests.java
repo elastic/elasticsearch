@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeStatsSink;
@@ -398,7 +399,7 @@ public class StripeStatsStagingTests extends ESTestCase {
             service.getOrComputeSchema(
                 key,
                 k -> SchemaCacheEntry.from(
-                    SCHEMA,
+                    DatasetField.valuesOf(SCHEMA),
                     "ndjson",
                     PATH,
                     Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, FINGERPRINT, ExternalStats.READ_CONFIG_FINGERPRINT_KEY, READ_CONFIG),

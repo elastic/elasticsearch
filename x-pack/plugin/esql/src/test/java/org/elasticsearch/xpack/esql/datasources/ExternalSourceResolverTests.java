@@ -72,6 +72,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourcePlugin;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.DecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
@@ -5090,8 +5091,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
             for (Map.Entry<StoragePath, SchemaReconciliation.FileSchemaInfo> e : schemaMap.entrySet()) {
                 assertEquals(
                     "[" + strategy + "] " + e.getKey() + ": file schema keeps the physical 'year' column",
-                    schema,
-                    e.getValue().fileSchema().attributes()
+                    DatasetField.valuesOf(schema),
+                    DatasetField.valuesOf(e.getValue().fileSchema().attributes())
                 );
                 ColumnMapping mapping = e.getValue().mapping();
                 assertNotNull("[" + strategy + "] " + e.getKey() + ": mapping must be set", mapping);
@@ -5725,7 +5726,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
     public void testTheServeComposesFileFactsWithTheReadsMeasurements() {
         List<Attribute> schema = List.of(attr("id", DataType.LONG));
         SchemaCacheEntry record = SchemaCacheEntry.from(
-            schema,
+            DatasetField.valuesOf(schema),
             "csv",
             "s3://bucket/data/a.csv",
             Map.of(ExternalStats.MTIME_MILLIS_KEY, 1000L, ExternalStats.CONFIG_FINGERPRINT_KEY, "fp"),
@@ -5863,7 +5864,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
         if (readConfig != null) {
             metadata.put(ExternalStats.READ_CONFIG_FINGERPRINT_KEY, readConfig);
         }
-        return SchemaCacheEntry.from(schema, sourceType, "s3://bucket/data/f." + sourceType, metadata, Map.of());
+        return SchemaCacheEntry.from(DatasetField.valuesOf(schema), sourceType, "s3://bucket/data/f." + sourceType, metadata, Map.of());
     }
 
     /**

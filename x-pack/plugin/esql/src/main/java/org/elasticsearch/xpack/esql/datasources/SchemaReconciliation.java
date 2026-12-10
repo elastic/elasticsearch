@@ -10,9 +10,8 @@ import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
@@ -309,12 +308,12 @@ public final class SchemaReconciliation {
                 validateStrictMatch(referenceFile, refSchema, filePath, fileSchema, compareByName, label);
             }
 
-            List<Attribute> canonical = interner.canonicalize(fileSchema);
+            SchemaInterner.Shape canonical = interner.canonicalize(meta.columns());
             ColumnMapping mapping;
             if (compareByName) {
-                mapping = interner.intern(computeMapping(refSchema, canonical));
+                mapping = interner.intern(computeMapping(refSchema, canonical.attributes()));
             } else {
-                int[] identity = new int[canonical.size()];
+                int[] identity = new int[canonical.columns().size()];
                 for (int i = 0; i < identity.length; i++) {
                     identity[i] = i;
                 }
@@ -591,14 +590,14 @@ public final class SchemaReconciliation {
             String name = e.getKey();
             MergeEntry me = e.getValue();
             Nullability nullability = me.nullable ? Nullability.TRUE : Nullability.FALSE;
-            unifiedSchema.add(new ReferenceAttribute(Source.EMPTY, null, name, me.type, nullability, null, false));
+            unifiedSchema.add(DatasetAttributes.mint(DatasetField.value(name, me.type, nullability)));
         }
 
         Map<StoragePath, FileSchemaInfo> perFileInfo = new LinkedHashMap<>();
         for (Map.Entry<StoragePath, SourceMetadata> entry : fileMetadata.entrySet()) {
             StoragePath filePath = entry.getKey();
             SourceMetadata meta = entry.getValue();
-            List<Attribute> fileSchema = meta.schema();
+            List<DatasetField> fileColumns = meta.columns();
             Map<String, DataType> inferredTypes = null;
             if (readsColumnsAtReconciledType(meta.sourceType())) {
                 // Text readers parse each token at the pinned read type, so pin every widened column
@@ -607,9 +606,9 @@ public final class SchemaReconciliation {
                 // the sample never saw, which would otherwise null-fill or abort the read before the
                 // ColumnMapping cast could run. See readsColumnsAtReconciledType for why this is
                 // scoped to sample-inferring text formats.
-                List<Attribute> prePin = fileSchema;
-                fileSchema = pinToReconciledTypes(fileSchema, unified);
-                if (fileSchema != prePin) {
+                List<DatasetField> prePin = fileColumns;
+                fileColumns = pinToReconciledTypes(fileColumns, unified);
+                if (fileColumns != prePin) {
                     // At least one column was pinned above its inferred type. Carry the pre-pin (inferred) types
                     // so the resolve-side stats boundary can identify the pinned columns: their per-file stats were
                     // harvested at the narrower read type but the cache identity is read-schema-blind, so they must
@@ -621,8 +620,8 @@ public final class SchemaReconciliation {
             }
             SourceStatistics stats = SourceStatisticsSerializer.fromSource(meta);
 
-            List<Attribute> canonical = interner.canonicalize(fileSchema);
-            ColumnMapping mapping = interner.intern(computeMapping(unifiedSchema, canonical));
+            SchemaInterner.Shape canonical = interner.canonicalize(fileColumns);
+            ColumnMapping mapping = interner.intern(computeMapping(unifiedSchema, canonical.attributes()));
             perFileInfo.put(filePath, new FileSchemaInfo(interner.intern(canonical), mapping, stats, inferredTypes));
         }
 
@@ -687,34 +686,34 @@ public final class SchemaReconciliation {
     private static final Set<String> READS_AT_RECONCILED_TYPE_FORMATS = Set.of("csv", "tsv", "ndjson");
 
     /**
-     * Returns {@code fileSchema} with each column that {@link #shouldPinAtReconciledType safely reads
-     * at its reconciled type} replaced by an attribute of that reconciled type, preserving the column
+     * Returns {@code fileColumns} with each column that {@link #shouldPinAtReconciledType safely reads
+     * at its reconciled type} replaced by a column of that reconciled type, preserving the column
      * name and nullability. Returns the input list unchanged when no column needs pinning.
      */
-    private static List<Attribute> pinToReconciledTypes(List<Attribute> fileSchema, Map<String, MergeEntry> unified) {
-        List<Attribute> pinned = null;
-        for (int i = 0; i < fileSchema.size(); i++) {
-            Attribute attr = fileSchema.get(i);
-            MergeEntry unifiedEntry = unified.get(attr.name());
-            if (unifiedEntry != null && shouldPinAtReconciledType(attr.dataType(), unifiedEntry.type)) {
+    private static List<DatasetField> pinToReconciledTypes(List<DatasetField> fileColumns, Map<String, MergeEntry> unified) {
+        List<DatasetField> pinned = null;
+        for (int i = 0; i < fileColumns.size(); i++) {
+            DatasetField column = fileColumns.get(i);
+            MergeEntry unifiedEntry = unified.get(column.name());
+            if (unifiedEntry != null && shouldPinAtReconciledType(column.type(), unifiedEntry.type)) {
                 if (pinned == null) {
-                    pinned = new ArrayList<>(fileSchema);
+                    pinned = new ArrayList<>(fileColumns);
                 }
-                pinned.set(i, new ReferenceAttribute(Source.EMPTY, null, attr.name(), unifiedEntry.type, attr.nullable(), null, false));
+                pinned.set(i, DatasetField.value(column.name(), unifiedEntry.type, column.nullability()));
             }
         }
-        return pinned != null ? pinned : fileSchema;
+        return pinned != null ? pinned : fileColumns;
     }
 
     /**
-     * Physical-name-keyed type map of the given schema attributes. Used to snapshot a file's pre-pin
+     * Physical-name-keyed type map of the given columns. Used to snapshot a file's pre-pin
      * (inferred) column types before {@link #pinToReconciledTypes} retypes them, so downstream code can
      * recover which columns were pinned.
      */
-    private static Map<String, DataType> typeMap(List<Attribute> schema) {
-        Map<String, DataType> types = new HashMap<>(schema.size());
-        for (Attribute attr : schema) {
-            types.put(attr.name(), attr.dataType());
+    private static Map<String, DataType> typeMap(List<DatasetField> columns) {
+        Map<String, DataType> types = new HashMap<>(columns.size());
+        for (DatasetField column : columns) {
+            types.put(column.name(), column.type());
         }
         return types;
     }

@@ -9,7 +9,9 @@ package org.elasticsearch.xpack.security;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.license.MockLicenseState;
 import org.elasticsearch.test.ESTestCase;
@@ -40,6 +42,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
 
 import static org.elasticsearch.test.ActionListenerUtils.anyActionListener;
 import static org.hamcrest.CoreMatchers.equalTo;
@@ -389,17 +392,53 @@ public class SecurityInfoTransportActionTests extends ESTestCase {
         }).when(roleMappingStore).usageStats(anyActionListener());
     }
 
+    /**
+     * Audit can be enabled at runtime through the cluster settings API, so usage must report the current value rather than the
+     * value the node started with.
+     */
+    public void testAuditUsageReflectsDynamicallyEnabledAudit() throws Exception {
+        Settings nodeSettings = Settings.builder().put(this.settings).put(XPackSettings.AUDIT_ENABLED.getKey(), false).build();
+        ClusterSettings clusterSettings = new ClusterSettings(nodeSettings, Set.of(XPackSettings.AUDIT_ENABLED));
+        // no services, so the usage response completes without stubbing their asynchronous usage stats
+        SecurityUsageServices noServices = new SecurityUsageServices(null, null, null, null, null, null);
+        var usageAction = newUsageAction(nodeSettings, clusterSettings, noServices);
+
+        assertThat(getXContentSource(getUsage(usageAction)).getValue("audit.enabled"), is(false));
+
+        clusterSettings.applySettings(Settings.builder().put(XPackSettings.AUDIT_ENABLED.getKey(), true).build());
+        XContentSource source = getXContentSource(getUsage(usageAction));
+        assertThat(source.getValue("audit.enabled"), is(true));
+        assertThat(source.getValue("audit.outputs"), contains(LoggingAuditTrail.NAME));
+    }
+
+    private static XPackFeatureUsage getUsage(SecurityUsageTransportAction usageAction) throws Exception {
+        PlainActionFuture<XPackUsageFeatureResponse> future = new PlainActionFuture<>();
+        usageAction.localClusterStateOperation(null, null, null, future);
+        return future.get().getUsage();
+    }
+
     private SecurityUsageTransportAction newUsageAction(Settings settings) {
+        return newUsageAction(settings, new ClusterSettings(settings, Set.of(XPackSettings.AUDIT_ENABLED)), securityServices);
+    }
+
+    private SecurityUsageTransportAction newUsageAction(
+        Settings settings,
+        ClusterSettings clusterSettings,
+        SecurityUsageServices services
+    ) {
         ThreadPool threadPool = mock(ThreadPool.class);
         TransportService transportService = MockUtils.setupTransportServiceWithThreadpoolExecutor();
+        // the action only reads cluster settings from the cluster service, and a real ClusterService needs a running thread pool
+        ClusterService clusterService = mock(ClusterService.class);
+        when(clusterService.getClusterSettings()).thenReturn(clusterSettings);
         return new SecurityUsageTransportAction(
             transportService,
-            null,
+            clusterService,
             threadPool,
             mock(ActionFilters.class),
             settings,
             licenseState,
-            securityServices
+            services
         );
     }
 }

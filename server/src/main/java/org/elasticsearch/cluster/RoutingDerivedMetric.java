@@ -13,7 +13,7 @@ import org.elasticsearch.cluster.routing.ShardRouting;
 
 /**
  * A part of the {@link ClusterInfo} that is a pure function of other {@link ClusterInfo} fields and the routing table, as opposed to one
- * (like node write load) whose starting value is arbitrary so it can only be moved by deltas.
+ * (like {@link ClusterInfo#nodeUsageStatsForThreadPools}) whose starting value is arbitrary so it can only be moved by deltas.
  * <p>
  * Implementations are seeded from the routing table when the {@link ClusterInfoSimulator} is created, so every shard that is already
  * active then is already accounted for. After that they are only told about shard starts that the simulation performs, which is why

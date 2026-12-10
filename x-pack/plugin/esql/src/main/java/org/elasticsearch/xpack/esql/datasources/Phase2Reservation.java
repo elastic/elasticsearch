@@ -53,7 +53,7 @@ public final class Phase2Reservation {
             return 0L;
         }
         return bytesForFileSet(
-            ExternalSchema.dataAttributesOf(output),
+            ExternalPlanColumns.dataAttributesOf(output),
             ExternalMetadataColumns.metadataNames(output),
             list,
             list.fileCount()

@@ -11,6 +11,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -21,6 +22,11 @@ import java.util.Optional;
 public final class SimpleSourceMetadata implements SourceMetadata {
 
     private final List<Attribute> schema;
+    /**
+     * {@link #schema} as fields, built once: the resolver reads the schema of one file several times, and each read through the
+     * {@link SourceMetadata#columns()} default would build a new list.
+     */
+    private final List<DatasetField> columns;
     private final String sourceType;
     private final String location;
     private final SourceStatistics statistics;
@@ -91,6 +97,7 @@ public final class SimpleSourceMetadata implements SourceMetadata {
             throw new IllegalArgumentException("location must not be null");
         }
         this.schema = schema;
+        this.columns = SourceMetadata.super.columns();
         this.sourceType = sourceType;
         this.location = location;
         this.statistics = statistics;
@@ -137,6 +144,11 @@ public final class SimpleSourceMetadata implements SourceMetadata {
     }
 
     @Override
+    public List<DatasetField> columns() {
+        return columns;
+    }
+
+    @Override
     public String sourceType() {
         return sourceType;
     }
@@ -176,6 +188,10 @@ public final class SimpleSourceMetadata implements SourceMetadata {
         return widenedColumns;
     }
 
+    /**
+     * Over the {@link #columns()}, not the attributes, so two descriptions of one source are equal whatever their attribute
+     * ids.
+     */
     @Override
     public boolean equals(Object o) {
         if (this == o) {
@@ -185,18 +201,12 @@ public final class SimpleSourceMetadata implements SourceMetadata {
             return false;
         }
         SimpleSourceMetadata that = (SimpleSourceMetadata) o;
-        boolean schemaEquals = schema == null ? that.schema == null : schema.equals(that.schema);
-        boolean sourceTypeEquals = sourceType == null ? that.sourceType == null : sourceType.equals(that.sourceType);
-        boolean locationEquals = location == null ? that.location == null : location.equals(that.location);
-        return schemaEquals && sourceTypeEquals && locationEquals;
+        return columns.equals(that.columns) && sourceType.equals(that.sourceType) && location.equals(that.location);
     }
 
     @Override
     public int hashCode() {
-        int result = schema != null ? schema.hashCode() : 0;
-        result = 31 * result + (sourceType != null ? sourceType.hashCode() : 0);
-        result = 31 * result + (location != null ? location.hashCode() : 0);
-        return result;
+        return Objects.hash(columns, sourceType, location);
     }
 
     @Override

@@ -107,7 +107,7 @@ public class AsyncExternalSourceOperatorFactoryMetadataMergeTests extends ESTest
                     new EsField("_index", DataType.KEYWORD, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
                 );
             List<Attribute> output = List.of(value, index);
-            ExternalSchema querySchema = ExternalSchema.dataAttributesOf(output);
+            ExternalSchema querySchema = ExternalPlanColumns.dataAttributesOf(output);
             Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemas = Map.of(
                 path,
                 new SchemaReconciliation.FileSchemaInfo(

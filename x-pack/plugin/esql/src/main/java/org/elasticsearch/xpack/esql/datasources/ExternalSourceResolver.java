@@ -1535,7 +1535,7 @@ public class ExternalSourceResolver {
                 // the partition (path-derived) value wins (Spark/DuckDB semantics). Mapping width must agree
                 // with the data-only coordinator schema; enriching and keeping an identity map would disagree
                 // on a shadowed key. FileSchemaInfo still holds the physical ExternalSchema.
-                dataOnlySchema = ExternalSchema.dataAttributesOf(physicalSchema, partitionMetadata.partitionColumns().keySet())
+                dataOnlySchema = ExternalSchema.withoutPartitionColumns(physicalSchema, partitionMetadata.partitionColumns().keySet())
                     .attributes();
                 extMetadata = enrichSchemaWithPartitionColumns(extMetadata, partitionMetadata, pendingSchemaWarnings::add);
             }
@@ -1991,7 +1991,8 @@ public class ExternalSourceResolver {
             // positional), but the per-file mapping drops it from the output so the mapping width agrees with the
             // data-only unified schema at ColumnMapping#pruneToPerFileQuery and with queryDataSchema at the
             // SchemaAdaptingIterator guard. enrichSchemaWithPartitionColumns appends the partition column and warns.
-            dataOnlySchema = ExternalSchema.dataAttributesOf(physicalSchema, partitionMetadata.partitionColumns().keySet()).attributes();
+            dataOnlySchema = ExternalSchema.withoutPartitionColumns(physicalSchema, partitionMetadata.partitionColumns().keySet())
+                .attributes();
             extMetadata = enrichSchemaWithPartitionColumns(extMetadata, partitionMetadata, pendingSchemaWarnings::add);
         }
 
@@ -5997,7 +5998,7 @@ public class ExternalSourceResolver {
         boolean hasDeclaredColumns = declaredMapping.mappings() != null && declaredMapping.mappings().properties().isEmpty() == false;
         List<Attribute> dataOnlyUnifiedOverlaid = unified.output();
         if (partitionMetadata != null && partitionMetadata.isEmpty() == false) {
-            dataOnlyUnifiedOverlaid = ExternalSchema.dataAttributesOf(
+            dataOnlyUnifiedOverlaid = ExternalSchema.withoutPartitionColumns(
                 dataOnlyUnifiedOverlaid,
                 partitionMetadata.partitionColumns().keySet()
             ).attributes();

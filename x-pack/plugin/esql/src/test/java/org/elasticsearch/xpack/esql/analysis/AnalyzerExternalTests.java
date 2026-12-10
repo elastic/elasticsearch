@@ -20,6 +20,9 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceMetadata;
@@ -32,6 +35,7 @@ import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
@@ -52,6 +56,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.analyzer;
@@ -790,6 +795,61 @@ public class AnalyzerExternalTests extends ESTestCase {
         assertThat("both relations must resolve", columnsByDataset.keySet(), equalTo(Set.of("sales_csv", "sales_tsv")));
         assertThat("the csv read must carry the csv schema", columnsByDataset.get("sales_csv"), equalTo(List.of("from_csv")));
         assertThat("the tsv read must carry the tsv schema", columnsByDataset.get("sales_tsv"), equalTo(List.of("from_tsv")));
+    }
+
+    /**
+     * One dataset read twice in one query: both relations bind the same resolution, and each makes its own attributes from
+     * its fields, so the two outputs share names but no id, as two relations over one index do.
+     */
+    public void testSameDatasetTwiceGetsDistinctIds() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+        Map<String, Object> config = Map.of("format", "csv", ExternalSourceResolver.DATASET_CONTEXT_KEY, Map.of("dataset", "sales"));
+        ExternalSourceResolution resolution = new ExternalSourceResolution(
+            Map.of(
+                new ExternalSourceSpec(S3_PATH, config),
+                resolvedSourceWith(List.of(referenceAttribute("id", LONG), referenceAttribute("name", KEYWORD)))
+            )
+        );
+        LogicalPlan plan = TEST_PARSER.parseQuery("FROM sales")
+            .transformUp(
+                UnresolvedRelation.class,
+                r -> new UnionAll(
+                    r.source(),
+                    List.of(externalRelation(r.source(), config, "sales"), externalRelation(r.source(), config, "sales")),
+                    List.of()
+                )
+            );
+
+        LogicalPlan analyzed = analyzer().externalSourceResolution(resolution).buildAnalyzer().analyze(plan);
+
+        List<ExternalRelation> relations = new ArrayList<>();
+        analyzed.forEachDown(ExternalRelation.class, relations::add);
+        assertThat(relations, hasSize(2));
+        List<Attribute> first = relations.get(0).output();
+        List<Attribute> second = relations.get(1).output();
+        assertThat(first.stream().map(Attribute::name).toList(), equalTo(List.of("id", "name")));
+        assertThat(second.stream().map(Attribute::name).toList(), equalTo(List.of("id", "name")));
+        Set<NameId> firstIds = first.stream().map(Attribute::id).collect(Collectors.toSet());
+        for (Attribute attribute : second) {
+            assertFalse("relations over one dataset must not share attribute ids", firstIds.contains(attribute.id()));
+        }
+    }
+
+    public void testDatasetFieldsAsAttributes() {
+        List<DatasetField> fields = List.of(DatasetField.value("id", LONG, false), DatasetField.value("name", KEYWORD, true));
+
+        List<Attribute> first = Analyzer.datasetFieldsAsAttributes(fields);
+        List<Attribute> second = Analyzer.datasetFieldsAsAttributes(fields);
+
+        assertThat(first.stream().map(Attribute::name).toList(), equalTo(List.of("id", "name")));
+        assertThat(first.stream().map(Attribute::dataType).toList(), equalTo(List.of(LONG, KEYWORD)));
+        assertThat(first.get(0).nullable(), equalTo(Nullability.FALSE));
+        assertThat(first.get(1).nullable(), equalTo(Nullability.TRUE));
+        for (int i = 0; i < first.size(); i++) {
+            assertThat(first.get(i), instanceOf(ReferenceAttribute.class));
+            assertFalse(first.get(i).synthetic());
+            assertNotEquals("each call makes attributes with ids of their own", first.get(i).id(), second.get(i).id());
+        }
     }
 
     /** An {@link UnresolvedExternalRelation} on {@link #S3_PATH} under {@code config}, as DatasetRewriter builds one. */

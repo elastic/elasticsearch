@@ -47,6 +47,7 @@ import org.elasticsearch.xpack.esql.datasources.DataSourceCredentials;
 import org.elasticsearch.xpack.esql.datasources.DataSourceModule;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalMetadataColumns;
+import org.elasticsearch.xpack.esql.datasources.ExternalPlanColumns;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
@@ -477,7 +478,7 @@ public class ExternalPlanningBreakerTests extends ESTestCase {
             output.add(referenceAttribute(column.getKey(), column.getValue()));
         }
         output.add(new ExternalMetadataAttribute(Source.EMPTY, FileMetadataColumns.NAME, DataType.KEYWORD));
-        ExternalSchema schema = ExternalSchema.dataAttributesOf(output);
+        ExternalSchema schema = ExternalPlanColumns.dataAttributesOf(output);
         Set<String> metadataNames = ExternalMetadataColumns.metadataNames(output);
         Set<String> retained = PartitionValueLayout.retainedKeys(schema, metadata, metadataNames);
         SplitDiscoveryContext context = new SplitDiscoveryContext(

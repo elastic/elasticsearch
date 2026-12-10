@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.datasources;
 import org.elasticsearch.cluster.metadata.DatasetFieldMapping;
 import org.elasticsearch.cluster.metadata.DatasetMapping;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -89,7 +90,7 @@ public final class DeclaredSchemaResolver {
         LinkedHashMap<String, ColSpec> cols = declaredLogicalColumns(mappings);
         List<Attribute> attributes = new ArrayList<>(cols.size());
         for (Map.Entry<String, ColSpec> e : cols.entrySet()) {
-            attributes.add(new ReferenceAttribute(Source.EMPTY, null, e.getKey(), e.getValue().type()));
+            attributes.add(new ReferenceAttribute(Source.EMPTY, null, e.getKey(), e.getValue().type(), Nullability.FALSE, null, false));
         }
         return attributes;
     }
@@ -183,7 +184,8 @@ public final class DeclaredSchemaResolver {
         // than by schema position.
         List<Attribute> absent = new ArrayList<>(missing.size());
         for (String physical : missing) {
-            absent.add(new ReferenceAttribute(Source.EMPTY, null, logicalByPhysical.get(physical), typeByPhysical.get(physical)));
+            String logical = logicalByPhysical.get(physical);
+            absent.add(new ReferenceAttribute(Source.EMPTY, null, logical, typeByPhysical.get(physical), Nullability.FALSE, null, false));
         }
         // Walk inferred: a declared column overrides the inferred column of its physical name (renamed to its logical
         // name, retyped) at that column's position; undeclared inferred columns pass through unchanged.
@@ -191,7 +193,8 @@ public final class DeclaredSchemaResolver {
         for (Attribute a : inferred) {
             DataType declaredType = typeByPhysical.get(a.name());
             if (declaredType != null) {
-                output.add(new ReferenceAttribute(Source.EMPTY, null, logicalByPhysical.get(a.name()), declaredType));
+                String logical = logicalByPhysical.get(a.name());
+                output.add(new ReferenceAttribute(Source.EMPTY, null, logical, declaredType, Nullability.FALSE, null, false));
             } else {
                 output.add(a);
             }

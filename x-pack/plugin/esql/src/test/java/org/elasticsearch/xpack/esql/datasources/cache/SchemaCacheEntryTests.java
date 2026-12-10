@@ -15,6 +15,7 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
@@ -155,11 +156,11 @@ public class SchemaCacheEntryTests extends ESTestCase {
         assertNotEquals(firstId, secondId);
     }
 
-    public void testToAttributesPreservesNullabilityAndSyntheticFlags() {
+    public void testToAttributesPreservesNullability() {
         SchemaCacheEntry entry = SchemaCacheEntry.from(
             List.of(
                 new ReferenceAttribute(Source.EMPTY, null, "n", DataType.LONG, Nullability.TRUE, null, false),
-                new ReferenceAttribute(Source.EMPTY, null, "s", DataType.KEYWORD, Nullability.FALSE, null, true)
+                new ReferenceAttribute(Source.EMPTY, null, "s", DataType.KEYWORD, Nullability.FALSE, null, false)
             ),
             "parquet",
             "p",
@@ -169,9 +170,54 @@ public class SchemaCacheEntryTests extends ESTestCase {
 
         List<Attribute> rebuilt = entry.toAttributes();
         assertEquals(Nullability.TRUE, rebuilt.get(0).nullable());
-        assertFalse(rebuilt.get(0).synthetic());
         assertEquals(Nullability.FALSE, rebuilt.get(1).nullable());
-        assertTrue(rebuilt.get(1).synthetic());
+        assertFalse(rebuilt.get(0).synthetic());
+        assertFalse(rebuilt.get(1).synthetic());
+    }
+
+    public void testColumns() {
+        SchemaCacheEntry entry = SchemaCacheEntry.from(
+            List.of(
+                new ReferenceAttribute(Source.EMPTY, null, "n", DataType.LONG, Nullability.TRUE, null, false),
+                new ReferenceAttribute(Source.EMPTY, null, "s", DataType.KEYWORD, Nullability.FALSE, null, false)
+            ),
+            "parquet",
+            "p",
+            Map.of(),
+            Map.of()
+        );
+
+        assertEquals(
+            List.of(DatasetField.value("n", DataType.LONG, true), DatasetField.value("s", DataType.KEYWORD, false)),
+            entry.columns()
+        );
+    }
+
+    /** A column costs its name, a type reference and one byte of nullability. */
+    public void testEstimatedBytesPerColumn() {
+        SchemaCacheEntry one = new SchemaCacheEntry(
+            new String[] { "a" },
+            new DataType[] { DataType.LONG },
+            new boolean[] { true },
+            "parquet",
+            "p",
+            Map.of(),
+            Map.of(),
+            List.of(),
+            List.of()
+        );
+        SchemaCacheEntry two = new SchemaCacheEntry(
+            new String[] { "a", "b" },
+            new DataType[] { DataType.LONG, DataType.KEYWORD },
+            new boolean[] { true, false },
+            "parquet",
+            "p",
+            Map.of(),
+            Map.of(),
+            List.of(),
+            List.of()
+        );
+        assertEquals(SchemaCacheEntry.estimatedStringBytes("b") + Long.BYTES + 1, two.estimatedBytes() - one.estimatedBytes());
     }
 
     public void testFromPrimitivesRejectsMismatchedColumnArrays() {
@@ -181,8 +227,7 @@ public class SchemaCacheEntryTests extends ESTestCase {
             () -> new SchemaCacheEntry(
                 new String[] { "a", "b" },
                 new DataType[] { DataType.INTEGER },
-                new Nullability[] { Nullability.TRUE },
-                new boolean[] { false },
+                new boolean[] { true },
                 "parquet",
                 "p",
                 Map.of(),

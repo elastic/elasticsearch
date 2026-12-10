@@ -35,6 +35,7 @@ import org.elasticsearch.xpack.esql.parser.ParsingException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.hamcrest.Matchers.containsString;
@@ -365,7 +366,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
      * Collision regression: a Hive partition key ({@code year}) shadows a same-named physical
      * column. On the data node the unified attributes are [id, value, year] with {@code year} the
      * appended partition column; the file-backed mapping is data-only (width 2). The factory must
-     * pass the data-only view ({@code dataAttributesOf(attrs, {"year"})}, width 2) — not the full
+     * pass the data-only view ({@code ExternalPlanColumns.dataAttributesOf(attrs, {"year"})}, width 2) — not the full
      * width-3 attribute list — so the size-vs-width guard does not misfire. Pairs with
      * {@link #testConstructorRejectsMismatchedSchemaSize}, the negative case.
      */
@@ -376,7 +377,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
             attr("year", DataType.INTEGER) // partition column appended at tail; shadows a physical 'year'
         );
         // Mirrors AsyncExternalSourceOperatorFactory#queryDataSchema: data-only, partition excluded.
-        List<Attribute> dataOnly = ExternalSchema.dataAttributesOf(fullAttributes, java.util.Set.of("year")).attributes();
+        List<Attribute> dataOnly = ExternalPlanColumns.dataAttributesOf(fullAttributes, Set.of("year")).attributes();
         assertThat(dataOnly.size(), equalTo(2));
 
         // Non-identity mapping (reorder) so adaptSchema does not short-circuit; width matches data-only.

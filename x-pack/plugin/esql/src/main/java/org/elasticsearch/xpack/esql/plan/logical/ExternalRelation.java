@@ -11,6 +11,7 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
@@ -264,9 +265,11 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         out.writeNamedWriteableCollection(output);
         out.writeGenericValue(metadata.config());
         out.writeGenericValue(metadata.sourceMetadata());
-        // See {@link #readFrom} for why the schema is serialized separately from {@code output}.
+        // See {@link #readFrom} for why the schema is serialized separately from {@code output}. Written as attributes
+        // made from the source's fields, so they carry ids of their own: a receiver reads this slot by name, type and
+        // nullability only.
         if (out.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_READ_SCHEMA)) {
-            out.writeNamedWriteableCollection(metadata.schema());
+            out.writeNamedWriteableCollection(Analyzer.datasetFieldsAsAttributes(metadata.columns()));
         }
         if (out.getTransportVersion().supports(ESQL_EXTERNAL_DATASET_NAME)) {
             out.writeOptionalString(datasetName);
@@ -430,14 +433,13 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
      * this produces the same narrow schema on a data node (where the fileList is {@code UNRESOLVED}) as on the
      * coordinator — previously the data-node build silently kept the wider, partition-inclusive view.
      * <p>
-     * Delegates to {@link ExternalSchema#dataAttributesOf(List, Set)}. {@code metadata.schema()} is
-     * constrained to {@code ReferenceAttribute}, so the virtual-column arm is a no-op: the metadata
-     * bind appends to the relation's {@code output}, not to {@code metadata.schema()}. A bound
-     * metadata name can therefore leave this unified view wider than the query schema;
+     * Delegates to {@link ExternalSchema#withoutPartitionColumns(List, Set)}, by name only: {@code metadata.schema()}
+     * holds no virtual column, because the metadata bind appends to the relation's {@code output}, not to the schema.
+     * A bound metadata name can therefore leave this unified view wider than the query schema;
      * {@code ColumnMapping.pruneToPerFileQuery} drops the extra output slot.
      */
     private ExternalSchema dataOnlyUnifiedSchema() {
-        return ExternalSchema.dataAttributesOf(metadata.schema(), partitionColumnNames());
+        return ExternalSchema.withoutPartitionColumns(metadata.schema(), partitionColumnNames());
     }
 
     @Override

@@ -10,7 +10,13 @@ package org.elasticsearch.xpack.esql.plan.logical;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 
@@ -18,9 +24,12 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
 
 public class ExternalRelationSerializationTests extends AbstractLogicalPlanSerializationTests<ExternalRelation> {
 
@@ -114,10 +123,79 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
 
         assertEquals(narrowedOutput, roundTripped.output());
         assertEquals(
-            "metadata.schema() must preserve the source's full column layout across the wire, " + "not the (potentially narrower) output",
-            fullSchema,
-            roundTripped.metadata().schema()
+            "the source's full column layout must cross the wire, not the (potentially narrower) output",
+            metadata.columns(),
+            roundTripped.metadata().columns()
         );
+    }
+
+    /**
+     * The schema slot is written from the source's fields, so it carries each column's name, type and nullability and
+     * attributes with ids of their own, not the output's. A receiver, current or older, reads the slot by name only.
+     */
+    public void testSchemaSlotCarriesColumns() throws IOException {
+        List<Attribute> schema = List.of(
+            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG, Nullability.FALSE, null, false),
+            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD, Nullability.TRUE, null, false),
+            new ReferenceAttribute(Source.EMPTY, null, "ts", DataType.DATETIME, Nullability.TRUE, null, false)
+        );
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(
+            schema,
+            "parquet",
+            "s3://bucket/a.parquet",
+            null,
+            null,
+            Map.of(),
+            Map.of()
+        );
+        ExternalRelation original = new ExternalRelation(
+            randomSource(),
+            metadata.location(),
+            metadata,
+            schema,
+            FileList.UNRESOLVED,
+            Map.of()
+        );
+
+        ExternalRelation roundTripped = copyInstance(original, TransportVersion.current());
+
+        assertEquals(
+            List.of(
+                DatasetField.value("id", DataType.LONG, false),
+                DatasetField.value("name", DataType.KEYWORD, true),
+                DatasetField.value("ts", DataType.DATETIME, true)
+            ),
+            roundTripped.metadata().columns()
+        );
+        for (Attribute attribute : roundTripped.metadata().schema()) {
+            assertThat(attribute, instanceOf(ReferenceAttribute.class));
+            assertFalse(attribute.synthetic());
+        }
+        Set<NameId> outputIds = roundTripped.output().stream().map(Attribute::id).collect(Collectors.toSet());
+        for (Attribute attribute : roundTripped.metadata().schema()) {
+            assertFalse("the schema slot shares no id with the output", outputIds.contains(attribute.id()));
+        }
+    }
+
+    /** Toward a node predating the schema slot nothing is written, and the receiver takes the output as the schema. */
+    public void testSchemaSlotAbsentBeforeReadSchemaVersion() throws IOException {
+        TransportVersion before = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("esql_external_source_read_schema"));
+        List<Attribute> fullSchema = randomFieldAttributes(3, 6, false);
+        List<Attribute> narrowedOutput = List.of(fullSchema.get(0));
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(fullSchema, "csv", "s3://bucket/a.csv", null, null, Map.of(), Map.of());
+        ExternalRelation original = new ExternalRelation(
+            randomSource(),
+            metadata.location(),
+            metadata,
+            narrowedOutput,
+            FileList.UNRESOLVED,
+            Map.of()
+        );
+
+        ExternalRelation roundTripped = copyInstance(original, before);
+
+        assertEquals(narrowedOutput, roundTripped.output());
+        assertEquals(narrowedOutput, roundTripped.metadata().schema());
     }
 
     /** The declared read-instructions ride the wire on a node supporting {@code dataset_declared_schema}. */

@@ -883,7 +883,7 @@ public final class SplitDiscoveryPhase {
         PartitionMetadata partitionInfo = fileList != null ? fileList.partitionMetadata() : null;
 
         // Partition columns must survive: FileSplitProvider.buildSurvivors strips them via stripPartitionColumns.
-        ExternalSchema querySchema = ExternalSchema.dataAttributesOf(exec.output());
+        ExternalSchema querySchema = ExternalPlanColumns.dataAttributesOf(exec.output());
 
         // Bind filter hints to the relation's output by NameId, not by name. A downstream EVAL/DISSECT/GROK/ENRICH can
         // introduce an attribute that SHARES A NAME with a partition column (e.g. `EVAL year = ...`) whose filter
@@ -947,7 +947,7 @@ public final class SplitDiscoveryPhase {
         PartitionMetadata partitionInfo = fileList != null ? fileList.partitionMetadata() : null;
 
         // Partition columns must survive: FileSplitProvider.buildSurvivors strips them via stripPartitionColumns.
-        ExternalSchema querySchema = ExternalSchema.dataAttributesOf(exec.output());
+        ExternalSchema querySchema = ExternalPlanColumns.dataAttributesOf(exec.output());
         List<Expression> boundFilters = filtersBoundToOutput(ancestorFilters, exec.output());
         Set<String> metadataColumnNames = ExternalMetadataColumns.metadataNames(exec.output());
 

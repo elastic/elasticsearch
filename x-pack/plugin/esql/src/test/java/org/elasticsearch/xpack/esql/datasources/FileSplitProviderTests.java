@@ -10991,7 +10991,7 @@ public class FileSplitProviderTests extends ESTestCase {
                     Map.of(),
                     PartitionMetadata.EMPTY,
                     List.of(filter),
-                    ExternalSchema.dataAttributesOf(output),
+                    ExternalPlanColumns.dataAttributesOf(output),
                     ExternalMetadataColumns.metadataNames(output)
                 );
                 assertEquals(name, 1, provider.discoverSplits(context).filesScanned());

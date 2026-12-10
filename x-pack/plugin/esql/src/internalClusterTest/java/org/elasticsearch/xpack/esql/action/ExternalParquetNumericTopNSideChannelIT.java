@@ -572,6 +572,7 @@ public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDat
             assertAscStatsTop10(getValuesList(response), grpSuffix);
             assertNotNull("profile must be present", response.profile());
             ProfileStats stats = extractProfileStats(response.profile().drivers());
+            assertThat("expected multiple external-source drivers on the same node", stats.maxExternalDriversPerNode(), greaterThan(1));
             assertThat("expected multi-row-group splits across files", stats.splitsTotal(), greaterThan(fileCount));
             assertThat("expected uncoalesced leaf splits (< 32)", stats.splitsTotal(), lessThan(32));
         }
@@ -764,12 +765,15 @@ public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDat
         // On the slice-queue path every parallel AsyncExternalSourceOperator on a node shares
         // the same sliceQueue.totalSlices(), so deduplicate splitsTotal per node.
         Map<String, Integer> splitsTotalPerNode = new HashMap<>();
+        Map<String, Integer> externalDriversPerNode = new HashMap<>();
         long sourceRowsEmitted = 0L;
         long readerRowsEmitted = 0L;
         long rowGroupsInFile = 0L;
         for (var driver : drivers) {
+            boolean hasExternalSource = false;
             for (var op : driver.operators()) {
                 if (op.status() instanceof AsyncExternalSourceOperator.Status extStatus) {
+                    hasExternalSource = true;
                     externalStatusCount++;
                     splitsProcessed += extStatus.splitsProcessed();
                     splitsTotalPerNode.merge(driver.nodeName(), extStatus.splitsTotal(), Math::max);
@@ -781,16 +785,28 @@ public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDat
                     }
                 }
             }
+            if (hasExternalSource) {
+                externalDriversPerNode.merge(driver.nodeName(), 1, Integer::sum);
+            }
         }
         int splitsTotal = splitsTotalPerNode.values().stream().mapToInt(Integer::intValue).sum();
+        int maxExternalDriversPerNode = externalDriversPerNode.values().stream().mapToInt(Integer::intValue).max().orElse(0);
         assertThat("expected AsyncExternalSourceOperator.Status in driver profiles", externalStatusCount, greaterThan(0));
         assertThat("expected ParquetReaderStatus in driver profiles", parquetStatusCount, greaterThan(0));
-        return new ProfileStats(splitsProcessed, splitsTotal, sourceRowsEmitted, readerRowsEmitted, rowGroupsInFile);
+        return new ProfileStats(
+            splitsProcessed,
+            splitsTotal,
+            maxExternalDriversPerNode,
+            sourceRowsEmitted,
+            readerRowsEmitted,
+            rowGroupsInFile
+        );
     }
 
     private record ProfileStats(
         int splitsProcessed,
         int splitsTotal,
+        int maxExternalDriversPerNode,
         long sourceRowsEmitted,
         long readerRowsEmitted,
         long rowGroupsInFile

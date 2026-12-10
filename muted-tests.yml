@@ -677,3 +677,7 @@ tests:
   tasks:
   - :x-pack:plugin:esql-usage-reporting:test
   issue: https://github.com/elastic/elasticsearch/issues/169512
+- class: org.elasticsearch.xpack.esql.usage.testfixture.FakeUsageApiTests
+  tasks:
+  - :x-pack:plugin:esql-usage-reporting:test
+  issue: https://github.com/elastic/elasticsearch/issues/169514

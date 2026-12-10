@@ -149,7 +149,7 @@ Before the upgrade, a node without a password logs `cannot wrap PEK for disk` er
 
 ### Encryption password configuration error [cluster-state-encryption-password-error]
 
-Every node in the cluster needs `cluster.state.encryption.active_password_id` and the matching `cluster.state.encryption.password.<id>` in its keystore. If a node is missing either setting, it can't write cluster state to disk:
+Every master-eligible and data node needs `cluster.state.encryption.active_password_id` and the matching `cluster.state.encryption.password.<id>` in its keystore. If a node is missing either setting, it can't write cluster state to disk:
 
 * A master-eligible node repeatedly [drops out of the cluster](docs-content://troubleshoot/elasticsearch/discovery-troubleshooting.md) and rejoins. The elected master logs a `publication unexpectedly failed for node` warning that names the affected node and includes the cause.
 * A data-only node stays in the cluster and logs an `Exception occurred when storing new meta data` error that includes the cause.
@@ -166,11 +166,9 @@ If `cluster.state.encryption.active_password_id` is set but the keystore doesn't
 cannot wrap PEK for disk: secure setting [cluster.state.encryption.password.<id>] is not configured
 ```
 
-To fix this, add the missing settings to the affected node's keystore, then reload secure settings:
+Starting with {{es}} 9.5.8 and 9.6.1, a node in this state can't rejoin the cluster. It logs a message containing `cannot join the cluster: the cluster uses a cluster state encryption key` and keeps retrying.
 
-```console
-POST /_nodes/reload_secure_settings
-```
+To fix this, follow [Recover a node that's missing the password](#cluster-state-encryption-recover-missing-password).
 
 ### Rotate the encryption password [cluster-state-encryption-password-rotation]
 

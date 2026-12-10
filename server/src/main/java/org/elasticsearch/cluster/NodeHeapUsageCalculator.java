@@ -320,13 +320,17 @@ public final class NodeHeapUsageCalculator {
         }
 
         private void remove(ShardId shardId, ShardAndIndexHeapUsage usage) {
+            final IndexOnNode indexOnNode = indices.get(shardId.getIndex());
+            if (indexOnNode == null) {
+                assert false : "no active shard of " + shardId.getIndex() + " on the node";
+                // the shard was never added, so there is nothing to subtract
+                return;
+            }
             shardHeapUsageExcludingPostings = Math.subtractExact(
                 shardHeapUsageExcludingPostings,
                 usage.shardHeapUsageBytesExcludingPostings()
             );
             postingsHeapUsage = Math.subtractExact(postingsHeapUsage, usage.postingsHeapUsageBytes());
-            final IndexOnNode indexOnNode = indices.get(shardId.getIndex());
-            assert indexOnNode != null : "no active shard of " + shardId.getIndex() + " on the node";
             if (--indexOnNode.activeShards == 0) {
                 indices.remove(shardId.getIndex());
                 indexHeapUsage = Math.subtractExact(indexHeapUsage, indexOnNode.indexHeapUsage);

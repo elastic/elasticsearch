@@ -84,6 +84,7 @@ import org.elasticsearch.index.mapper.BatchMappingContext;
 import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.BlockSourceReader;
+import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.index.mapper.CustomDocValuesField;
 import org.elasticsearch.index.mapper.DocumentParserContext;
 import org.elasticsearch.index.mapper.DynamicFieldType;
@@ -102,6 +103,7 @@ import org.elasticsearch.index.mapper.PassThroughFieldSource;
 import org.elasticsearch.index.mapper.SourceLoader;
 import org.elasticsearch.index.mapper.SourceValueFetcher;
 import org.elasticsearch.index.mapper.StringFieldType;
+import org.elasticsearch.index.mapper.SubFieldPath;
 import org.elasticsearch.index.mapper.TextParams;
 import org.elasticsearch.index.mapper.TextSearchInfo;
 import org.elasticsearch.index.mapper.ValueFetcher;
@@ -2073,7 +2075,7 @@ public final class FlattenedFieldMapper extends FieldMapper implements PassThrou
      * multi-fields — falls back to the row path.
      */
     @Override
-    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<String> relativeKeys) {
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
         // hasTerms()/hasRootDocValues assert the index=false, root-doc-values-free shape that strict columnar defaults to; the terms
         // and root channels have no columnar writer. mappedSubFields must be empty because those keys are indexed by their own
         // mappers, which the driver resolves as ordinary leaves rather than as part of this group.
@@ -2108,7 +2110,8 @@ public final class FlattenedFieldMapper extends FieldMapper implements PassThrou
     }
 
     /**
-     * Maps a batch of documents for this flattened field. {@code relativeKeys[k]} is the flattened key of {@code columns[k]}.
+     * Maps a batch of documents for this flattened field. {@code relativePaths[k]}, {@link SubFieldPath#joined() joined}, is the
+     * flattened key of {@code columns[k]}.
      *
      * <p>Emits two output columns:
      * <ol>
@@ -2138,8 +2141,8 @@ public final class FlattenedFieldMapper extends FieldMapper implements PassThrou
      *         which writes the {@code <root>._keyed._ignored} channel this path does not yet produce
      */
     @Override
-    public void mapColumnGroupBatch(BatchMappingContext ctx, EscfColumn[] columns, String[] relativeKeys) {
-        assert columns.length == relativeKeys.length : columns.length + " columns vs " + relativeKeys.length + " keys";
+    public void mapColumnGroupBatch(BatchMappingContext ctx, EscfColumn[] columns, SubFieldPath[] relativePaths) {
+        assert columns.length == relativePaths.length : columns.length + " columns vs " + relativePaths.length + " paths";
         final int docCount = ctx.docCount();
         final int columnCount = columns.length;
 
@@ -2148,15 +2151,17 @@ public final class FlattenedFieldMapper extends FieldMapper implements PassThrou
         final BytesRef[] keyPrefixes = new BytesRef[columnCount];
         final BytesRefBuilder prefixScratch = new BytesRefBuilder();
         for (int k = 0; k < columnCount; k++) {
-            final String key = relativeKeys[k];
+            final String key = relativePaths[k].joined();
             if (key.indexOf(FlattenedFieldParser.SEPARATOR_BYTE) >= 0) {
                 throw new IllegalArgumentException(
                     "Keys in [flattened] fields cannot contain the reserved character \\0. Offending key: [" + key + "]."
                 );
             }
-            // depth_limit mirrors FlattenedFieldParser.validateDepthLimit: path.length() + 1 > depthLimit,
-            // where path.length() equals the number of dots in the relative key (nesting depth).
-            if (dotCountInKey(key) + 1 > depthLimit()) {
+            // depth_limit mirrors FlattenedFieldParser.validateDepthLimit: path.length() + 1 > depthLimit, checked on entering each
+            // object, where path.length() counts the objects entered. Those are the source objects, so a dotted field name like
+            // {"flat":{"a.b":1}} counts once and a value outside any object is never checked.
+            final int pathNameCount = relativePaths[k].pathNames().size();
+            if (pathNameCount > 1 && pathNameCount > depthLimit()) {
                 throw new IllegalArgumentException(
                     "The provided [flattened] field [" + fullPath() + "] exceeds the maximum depth limit of [" + depthLimit() + "]."
                 );
@@ -2179,6 +2184,8 @@ public final class FlattenedFieldMapper extends FieldMapper implements PassThrou
         }
 
         final BytesRef nullValueBytes = nullValue != null ? new BytesRef(nullValue) : null;
+        // The null that remains after null_value is dropped, as FlattenedFieldParser#addNull does on the row path.
+        final boolean dropsNulls = ColumnarNullPolicy.dropsNulls(ctx.indexSettings());
 
         try (EscfColumnBuilder keyed = mergeStringColumn(ctx.recycler()); EscfColumnBuilder counts = mergeLongColumn(ctx.recycler())) {
             final BytesRefBuilder docBlob = new BytesRefBuilder();
@@ -2213,7 +2220,7 @@ public final class FlattenedFieldMapper extends FieldMapper implements PassThrou
                             if (checkIgnoreAbove && fieldType().ignoreAbove().isIgnored(value)) {
                                 throw new UnsupportedOperationException(
                                     "mapColumnGroupBatch: value for key ["
-                                        + relativeKeys[k]
+                                        + relativePaths[k].joined()
                                         + "] of flattened field ["
                                         + fullPath()
                                         + "] in doc ["
@@ -2224,15 +2231,17 @@ public final class FlattenedFieldMapper extends FieldMapper implements PassThrou
                             if (keyPrefix.length + value.length > maxKeyedValueLength) {
                                 throw FlattenedFieldParser.overLimitSizeKeyedValueException(
                                     fieldType().name(),
-                                    relativeKeys[k],
+                                    relativePaths[k].joined(),
                                     value.length,
                                     maxKeyedValueLength
                                 );
                             }
                         }
 
-                        pos = MultiValuedBinaryDocValuesField.KeyedArrayOrderInlineNull.appendSlot(docBlob, pos, keyPrefix, value);
-                        slotCount++;
+                        if (value != null || dropsNulls == false) {
+                            pos = MultiValuedBinaryDocValuesField.KeyedArrayOrderInlineNull.appendSlot(docBlob, pos, keyPrefix, value);
+                            slotCount++;
+                        }
 
                         // The value's bytes are already in docBlob, so advancing past it is safe.
                         cursorDocs[k] = cursor.nextDoc();
@@ -2269,17 +2278,6 @@ public final class FlattenedFieldMapper extends FieldMapper implements PassThrou
         EscfColumnBuilder b = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.MERGE, recycler);
         b.lockScalar(EscfColumnKind.LONG);
         return b;
-    }
-
-    /** Counts the number of {@code '.'} characters in {@code key}. Used to compute nesting depth for {@code depth_limit} checks. */
-    private static int dotCountInKey(String key) {
-        int count = 0;
-        for (int i = 0; i < key.length(); i++) {
-            if (key.charAt(i) == '.') {
-                count++;
-            }
-        }
-        return count;
     }
 
     /**

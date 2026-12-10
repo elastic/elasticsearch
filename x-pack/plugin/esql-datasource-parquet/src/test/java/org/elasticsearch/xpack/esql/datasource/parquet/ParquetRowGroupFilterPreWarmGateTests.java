@@ -160,18 +160,22 @@ public class ParquetRowGroupFilterPreWarmGateTests extends ESTestCase {
     }
 
     /**
-     * Same range predicate on the unmodified file: min/max already exist and are AMBIGUOUS, so
-     * dictionary cannot uniquely drop after STATISTICS. Preload is skipped and the DICTIONARY
-     * level is dropped; the per-row predicate still yields the exact rows and no sync GET is
-     * added.
+     * Same range predicate on the unmodified file. The column is a double, so min/max are stored
+     * values, and the maximum is above the literal. That group cannot be dropped, so the dictionary
+     * is not pre-warmed or probed, and the open adds no synchronous GET.
      */
-    public void testModernFileRangePredicateIssuesNoSyncDictionaryReads() throws Exception {
+    public void testModernFileRangePredicateSkipsDictionaryWhenExtremeMatches() throws Exception {
         byte[] file = parquetFile();
         long baselineSync = readAll(file, null).syncGets();
         ReadResult filtered = readAll(file, valueGreaterThan(codeToValue(5)));
         assertEquals(expectedRows(c -> c > 5), filtered.rows());
         assertEquals(
-            "range + existing min/max cannot uniquely drop via dictionary, so the level is skipped",
+            "every group contains a value above the literal",
+            filtered.status().rowGroupsTotal(),
+            filtered.status().rowGroupsKept()
+        );
+        assertEquals(
+            "an exact maximum above the literal is not probed",
             filtered.status().rowGroupsTotal(),
             filtered.status().rowGroupsDictionaryFilterSkipped()
         );

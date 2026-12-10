@@ -24,6 +24,7 @@ import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.tests.store.MockDirectoryWrapper;
 import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
@@ -113,6 +114,7 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
 
 public class FetchSearchPhaseTests extends ESTestCase {
     private static final long FETCH_PROFILE_TIME = 555;
@@ -189,6 +191,159 @@ public class FetchSearchPhaseTests extends ESTestCase {
             if (resp != null) {
                 resp.decRef();
             }
+        }
+    }
+
+    public void testShortcutQueryAndFetchHitsAreChargedUntilTheResponseIsReleased() throws Exception {
+        CircuitBreaker breaker = requestBreaker("1gb");
+        MockSearchPhaseContext mockSearchPhaseContext = new MockSearchPhaseContext(1, breaker);
+        SearchPhaseController controller = new SearchPhaseController((t, s) -> InternalAggregationTestCase.emptyReduceContextBuilder());
+        AtomicLong chargeBeforeTheResponse = new AtomicLong(-1L);
+        long hitBytes;
+        try (
+            SearchPhaseResults<SearchPhaseResult> results = controller.newSearchPhaseResults(
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                NoopCircuitBreaker.INSTANCE,
+                () -> false,
+                SearchProgressListener.NOOP,
+                mockSearchPhaseContext.getRequest(),
+                1,
+                exc -> {}
+            )
+        ) {
+            hitBytes = consumeQueryFetchResult(results, 4096);
+            SearchPhaseController.ReducedQueryPhase reducedQueryPhase = results.reduce();
+            new FetchSearchPhase(results, null, mockSearchPhaseContext, reducedQueryPhase) {
+                @Override
+                protected SearchPhase nextPhase(
+                    SearchResponseSections searchResponseSections,
+                    AtomicArray<SearchPhaseResult> queryPhaseResults
+                ) {
+                    // The hits came back with the query result, and the response has not gone out yet.
+                    chargeBeforeTheResponse.set(breaker.getUsed());
+                    return searchPhaseFactory(mockSearchPhaseContext).apply(searchResponseSections, queryPhaseResults);
+                }
+            }.run();
+
+            mockSearchPhaseContext.assertNoFailure();
+            assertNotNull(mockSearchPhaseContext.searchResponse.get());
+            assertThat(hitBytes, greaterThan(0L));
+            assertThat(chargeBeforeTheResponse.get(), equalTo(hitBytes));
+            // The response owns the charge now, held until it is released.
+            assertThat(breaker.getUsed(), equalTo(hitBytes));
+        } finally {
+            mockSearchPhaseContext.results.close();
+            var resp = mockSearchPhaseContext.searchResponse.get();
+            if (resp != null) {
+                resp.decRef();
+            }
+        }
+        // Released with the response.
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    public void testShortcutQueryAndFetchHitsTheCoordinatorCannotHoldFailTheSearch() throws Exception {
+        CircuitBreaker breaker = requestBreaker("2kb");
+        MockSearchPhaseContext mockSearchPhaseContext = new MockSearchPhaseContext(1, breaker);
+        SearchPhaseController controller = new SearchPhaseController((t, s) -> InternalAggregationTestCase.emptyReduceContextBuilder());
+        try (
+            SearchPhaseResults<SearchPhaseResult> results = controller.newSearchPhaseResults(
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                NoopCircuitBreaker.INSTANCE,
+                () -> false,
+                SearchProgressListener.NOOP,
+                mockSearchPhaseContext.getRequest(),
+                1,
+                exc -> {}
+            )
+        ) {
+            consumeQueryFetchResult(results, 4096);
+            SearchPhaseController.ReducedQueryPhase reducedQueryPhase = results.reduce();
+            getFetchSearchPhase(results, mockSearchPhaseContext, reducedQueryPhase).run();
+
+            assertTrue(mockSearchPhaseContext.failedOnCoordinatorTrip());
+            assertThat(mockSearchPhaseContext.phaseFailureCount.get(), equalTo(1));
+            assertNull(mockSearchPhaseContext.searchResponse.get());
+            Throwable cause = mockSearchPhaseContext.phaseFailure.get();
+            assertThat(cause, instanceOf(CircuitBreakingException.class));
+            assertThat(cause.getMessage(), containsString("fetch[coordinator]"));
+            assertThat(breaker.getUsed(), equalTo(0L));
+        } finally {
+            mockSearchPhaseContext.results.close();
+            var resp = mockSearchPhaseContext.searchResponse.get();
+            if (resp != null) {
+                resp.decRef();
+            }
+        }
+    }
+
+    public void testShortcutQueryAndFetchChargeIsGivenBackWhenThePhaseFailsBeforeTheResponse() throws Exception {
+        CircuitBreaker breaker = requestBreaker("1gb");
+        ElasticsearchException failure = new ElasticsearchException("failed before the next phase");
+        // Fails the search before the next phase is built, so the charge never reaches a response.
+        MockSearchPhaseContext mockSearchPhaseContext = new MockSearchPhaseContext(1, breaker) {
+            @Override
+            public void executeNextPhase(String currentPhase, Supplier<SearchPhase> nextPhaseSupplier) {
+                onPhaseFailure(currentPhase, "", failure);
+            }
+        };
+        SearchPhaseController controller = new SearchPhaseController((t, s) -> InternalAggregationTestCase.emptyReduceContextBuilder());
+        try (
+            SearchPhaseResults<SearchPhaseResult> results = controller.newSearchPhaseResults(
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                NoopCircuitBreaker.INSTANCE,
+                () -> false,
+                SearchProgressListener.NOOP,
+                mockSearchPhaseContext.getRequest(),
+                1,
+                exc -> {}
+            )
+        ) {
+            consumeQueryFetchResult(results, 4096);
+            SearchPhaseController.ReducedQueryPhase reducedQueryPhase = results.reduce();
+            getFetchSearchPhase(results, mockSearchPhaseContext, reducedQueryPhase).run();
+
+            assertThat(mockSearchPhaseContext.phaseFailure.get(), sameInstance(failure));
+            assertNull(mockSearchPhaseContext.searchResponse.get());
+            assertThat(breaker.getUsed(), equalTo(0L));
+        } finally {
+            mockSearchPhaseContext.results.close();
+        }
+    }
+
+    /**
+     * Consumes the result of a single shard that ran the query and the fetch together, with one hit whose source is
+     * {@code sourceLength} bytes.
+     *
+     * @return the heap size of that hit
+     */
+    private static long consumeQueryFetchResult(SearchPhaseResults<SearchPhaseResult> results, int sourceLength) {
+        QuerySearchResult queryResult = new QuerySearchResult();
+        queryResult.setSearchShardTarget(new SearchShardTarget("node0", new ShardId("index", "index", 0), null));
+        queryResult.topDocs(
+            new TopDocsAndMaxScore(
+                new TopDocs(new TotalHits(1, TotalHits.Relation.EQUAL_TO), new ScoreDoc[] { new ScoreDoc(42, 1.0F) }),
+                1.0F
+            ),
+            new DocValueFormat[0]
+        );
+        queryResult.size(1);
+        FetchSearchResult fetchResult = new FetchSearchResult();
+        try {
+            fetchResult.setSearchShardTarget(queryResult.getSearchShardTarget());
+            SearchHit hit = new SearchHit(42).sourceRef(new BytesArray(randomAlphaOfLength(sourceLength)));
+            long hitBytes = hit.ramBytesUsed();
+            fetchResult.shardResult(new SearchHits(new SearchHit[] { hit }, new TotalHits(1, TotalHits.Relation.EQUAL_TO), 1.0F), null);
+            QueryFetchSearchResult queryFetchResult = QueryFetchSearchResult.of(queryResult, fetchResult);
+            try {
+                queryFetchResult.setShardIndex(0);
+                results.consumeResult(queryFetchResult, () -> {});
+            } finally {
+                queryFetchResult.decRef();
+            }
+            return hitBytes;
+        } finally {
+            fetchResult.decRef();
         }
     }
 

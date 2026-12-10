@@ -12,7 +12,7 @@ package org.elasticsearch.index.mapper;
 import java.io.IOException;
 import java.util.List;
 
-public class ColumnarNullSourceComparisonTests extends AbstractColumnarNullContractTestCase {
+public class ColumnarNullSourceComparisonTests extends AbstractColumnarContractTestCase {
 
     private static final Scenario KEYWORD = scenario("keyword", () -> "unused");
 

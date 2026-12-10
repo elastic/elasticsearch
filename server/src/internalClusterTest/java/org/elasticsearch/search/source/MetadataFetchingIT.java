@@ -137,7 +137,7 @@ public class MetadataFetchingIT extends ESIntegTestCase {
         {
             GetResponse getResponse = client().prepareGet("test", "1").get();
             assertTrue(getResponse.isExists());
-            assertThat(getResponse.getField("_ignored"), nullValue());
+            assertEquals("ip", getResponse.getField("_ignored").getValue());
         }
         {
             GetResponse getResponse = client().prepareGet("test", "1").setStoredFields("_ignored").get();
@@ -208,6 +208,7 @@ public class MetadataFetchingIT extends ESIntegTestCase {
         refresh();
 
         var searchRequestBuilder = prepareSearch("test").addFetchField("_slice");
+        searchRequestBuilder.request().searchSlice("s1");
         assertResponse(searchRequestBuilder, response -> {
             assertEquals(1, response.getHits().getHits().length);
             assertThat(response.getHits().getAt(0).field("_slice"), notNullValue());

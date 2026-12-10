@@ -38,7 +38,11 @@ final class FailedComputeUsageHeader {
     static final String NAME = "X-Elasticsearch-Esql-Failed-Compute-Usage";
     static final String SEARCH_LOAD_NAME = "X-Elasticsearch-Esql-Failed-Compute-Search-Load";
     private static final String FORMAT = "1:";
-    /** The counters of {@link DriverCompletionInfo} that add up, other than the search load: see {@link #write} and {@link #take}. */
+    /**
+     * The counters of {@link DriverCompletionInfo} that add up, other than the search load: see {@link #write} and {@link #take}.
+     * {@code externalBytesRead} is not one of them: it is a part of {@code bytesRead} and only feeds the profile, which a query
+     * that failed does not render.
+     */
     static final int FIELDS = 8;
     /** The search load counters of {@link DriverCompletionInfo}: see {@link #write} and {@link #take}. */
     static final int SEARCH_LOAD_FIELDS = 3;
@@ -96,6 +100,7 @@ final class FailedComputeUsageHeader {
             sum[1],
             sum[2],
             sum[3],
+            0, // externalBytesRead, see FIELDS
             sum[4],
             sum[5],
             sum[6],

@@ -148,7 +148,7 @@ public final class IgnoredFieldMapper extends MetadataFieldMapper {
     }
 
     @Override
-    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<String> relativeKeys) {
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
         // Field mappers that support columnar parsing call BatchMappingContext#addIgnoredFieldColumnar
         // (the columnar equivalent of DocumentParserContext#addIgnoredField) when a value is dropped
         // (e.g. ignore_above on keyword). postColumnarParse drains that accumulator and writes the

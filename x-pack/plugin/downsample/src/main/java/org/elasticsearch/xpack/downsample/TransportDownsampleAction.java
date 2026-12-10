@@ -65,6 +65,7 @@ import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.TimeSeriesParams;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.IndicesService;
+import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.persistent.PersistentTaskParams;
 import org.elasticsearch.persistent.PersistentTasksCustomMetadata;
@@ -95,6 +96,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
@@ -123,6 +125,7 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
     private final PersistentTasksService persistentTasksService;
     private final DownsampleMetrics downsampleMetrics;
     private final ProjectResolver projectResolver;
+    private final SystemIndices systemIndices;
     private final Supplier<Long> nowSupplier;
 
     private static final Set<String> FORBIDDEN_SETTINGS = Set.of(
@@ -163,7 +166,8 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
         ProjectResolver projectResolver,
         IndexScopedSettings indexScopedSettings,
         PersistentTasksService persistentTasksService,
-        DownsampleMetrics downsampleMetrics
+        DownsampleMetrics downsampleMetrics,
+        SystemIndices systemIndices
     ) {
         this(
             new OriginSettingClient(client, ClientHelper.ROLLUP_ORIGIN),
@@ -178,6 +182,7 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
             indexScopedSettings,
             persistentTasksService,
             downsampleMetrics,
+            systemIndices,
             clusterService.createTaskQueue("downsample", Priority.URGENT, STATE_UPDATE_TASK_EXECUTOR),
             () -> client.threadPool().relativeTimeInMillis()
         );
@@ -197,6 +202,7 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
         IndexScopedSettings indexScopedSettings,
         PersistentTasksService persistentTasksService,
         DownsampleMetrics downsampleMetrics,
+        SystemIndices systemIndices,
         MasterServiceTaskQueue<DownsampleClusterStateUpdateTask> taskQueue,
         Supplier<Long> nowSupplier
     ) {
@@ -218,6 +224,7 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
         this.taskQueue = taskQueue;
         this.persistentTasksService = persistentTasksService;
         this.downsampleMetrics = downsampleMetrics;
+        this.systemIndices = systemIndices;
         this.nowSupplier = nowSupplier;
     }
 
@@ -253,6 +260,20 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
         String sourceIndexName = request.getSourceIndex();
         IndexNameExpressionResolver.assertExpressionHasNullOrDataSelector(sourceIndexName);
         IndexNameExpressionResolver.assertExpressionHasNullOrDataSelector(request.getTargetIndex());
+        // The target index is created without going through the create index API, which is what protects the names of system indices
+        // and system data streams. So we validate it here.
+        if (systemIndices.isSystemName(request.getTargetIndex())) {
+            recordInvalidConfigurationMetrics(startTime);
+            listener.onFailure(
+                new IllegalArgumentException(
+                    "Downsampling into ["
+                        + request.getTargetIndex()
+                        + "] is not allowed, because the name is reserved for system indices and system data streams."
+                        + " Choose a different target name."
+                )
+            );
+            return;
+        }
         final IndicesAccessControl indicesAccessControl = AuthorizationServiceField.INDICES_PERMISSIONS_VALUE.get(
             threadPool.getThreadContext()
         );
@@ -314,6 +335,7 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
         final String downsampleIndexName = request.getTargetIndex();
         if (canShortCircuit(
             sourceIndexMetadata.getIndex(),
+            request.getDownsampleConfig(),
             downsampleIndexName,
             parentTask,
             request.getWaitTimeout(),
@@ -437,6 +459,7 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
                     if (e instanceof ResourceAlreadyExistsException) {
                         if (canShortCircuit(
                             sourceIndexMetadata.getIndex(),
+                            request.getDownsampleConfig(),
                             request.getTargetIndex(),
                             parentTask,
                             request.getWaitTimeout(),
@@ -477,6 +500,7 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
      */
     private boolean canShortCircuit(
         Index sourceIndex,
+        DownsampleConfig config,
         String targetIndexName,
         TaskId parentTask,
         TimeValue waitTimeout,
@@ -508,6 +532,25 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
                     targetIndexName,
                     recordedSourceIndex,
                     sourceIndex
+                )
+            );
+            return true;
+        }
+        // A target can only be reused by a request that has the same configuration it was created with.
+        final String recordedInterval = targetIndexMetadata.getSettings().get(IndexMetadata.INDEX_DOWNSAMPLE_INTERVAL_KEY);
+        final DownsampleConfig.SamplingMethod recordedMethod = DownsampleConfig.SamplingMethod.fromIndexMetadata(targetIndexMetadata);
+        if ((recordedInterval != null && recordedInterval.equals(config.getInterval().toString()) == false)
+            || (recordedMethod != null && recordedMethod != config.getSamplingMethodOrDefault())) {
+            listener.onFailure(
+                new ResourceAlreadyExistsException(
+                    "The target index [{}] was created with interval and sampling method [{}, {}], which differs from the current request"
+                        + " [{}, {}]. Retry with the original configuration, or delete the existing target"
+                        + " index before retrying downsampling.",
+                    targetIndexName,
+                    recordedInterval,
+                    recordedMethod,
+                    config.getInterval(),
+                    config.getSamplingMethodOrDefault()
                 )
             );
             return true;
@@ -564,8 +607,35 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
         // only dealing with primary shards.
         final AtomicInteger countDown = new AtomicInteger(numberOfShards);
         final AtomicBoolean errorReported = new AtomicBoolean(false);
+        final Consumer<ShardId> onShardCompleted = shardId -> {
+            logger.info("Downsampling completed for shard [{}]", shardId);
+            if (countDown.decrementAndGet() == 0) {
+                logger.info("All downsampling tasks completed [{}]", numberOfShards);
+                updateTargetIndexSettingStep(
+                    projectId,
+                    request,
+                    listener,
+                    minNumReplicas,
+                    sourceIndexMetadata,
+                    downsampleIndexName,
+                    parentTask,
+                    startTime
+                );
+            }
+        };
+        final IndexMetadata targetIndexMetadata = clusterService.state().metadata().getProject(projectId).index(downsampleIndexName);
+        // The persistent task of a shard is removed when it completes, so the shards that completed during a previous request are only
+        // known from the record in the target index metadata. They must not be downsampled again.
+        final Set<Integer> completedShards = targetIndexMetadata == null
+            ? Set.of()
+            : DownsampleCompletedShards.completedShards(targetIndexMetadata);
         for (int shardNum = 0; shardNum < numberOfShards; shardNum++) {
             final ShardId shardId = new ShardId(sourceIndex, shardNum);
+            if (completedShards.contains(shardNum)) {
+                logger.info("Skipping shard [{}], it already completed downsampling into [{}]", shardId, downsampleIndexName);
+                onShardCompleted.accept(shardId);
+                continue;
+            }
             final String persistentTaskId = createPersistentTaskId(
                 downsampleIndexName,
                 shardId,
@@ -606,20 +676,7 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
                         }
                     }
 
-                    logger.info("Downsampling task [" + persistentTaskId + " completed for shard " + params.shardId());
-                    if (countDown.decrementAndGet() == 0) {
-                        logger.info("All downsampling tasks completed [" + numberOfShards + "]");
-                        updateTargetIndexSettingStep(
-                            projectId,
-                            request,
-                            listener,
-                            minNumReplicas,
-                            sourceIndexMetadata,
-                            downsampleIndexName,
-                            parentTask,
-                            startTime
-                        );
-                    }
+                    onShardCompleted.accept(params.shardId());
                 }
 
                 @Override

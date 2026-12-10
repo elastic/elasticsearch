@@ -52,16 +52,20 @@ public class IntoOperatorTests extends ComputeTestCase {
     @SuppressWarnings("this-escape")
     private final BlockFactory factory = blockFactory();
     private final DriverContext driverContext = new DriverContext(mockBigArrays(), factory, null);
-    private final IntoPageWriter.Factory sink = IntoPageWriter.Factory.createFactory(
-        bulks(),
-        client,
-        factory.breaker(),
-        IntoTestUtils.DEST,
-        COLUMNS,
-        INDEX,
-        IntoOptions.DEFAULT,
-        false
-    );
+    private final IntoPageWriter.Factory sink = sinkFactory(INDEX, IntoOptions.DEFAULT);
+
+    private IntoPageWriter.Factory sinkFactory(IntoPageWriter.Factory.Indexing indexing, IntoOptions options) {
+        return IntoPageWriter.Factory.createFactory(
+            bulks(),
+            client,
+            factory.breaker(),
+            IntoTestUtils.DEST,
+            COLUMNS,
+            indexing,
+            options,
+            false
+        );
+    }
 
     @After
     public void tearDownOperator() throws Exception {
@@ -102,16 +106,7 @@ public class IntoOperatorTests extends ComputeTestCase {
 
     public void testKeepGoingEmitsFailureColumns() {
         IntoOptions opts = IntoOptions.builder().keepGoing(true).build();
-        var ipwFactory = IntoPageWriter.Factory.createFactory(
-            bulks(),
-            client,
-            factory.breaker(),
-            IntoTestUtils.DEST,
-            COLUMNS,
-            INDEX,
-            opts,
-            false
-        );
+        var ipwFactory = sinkFactory(INDEX, opts);
         Operator op = new IntoOperator.Factory(ipwFactory, Function.identity()).get(driverContext);
         op.addInput(page("ok", "bad"));
         op.finish();
@@ -156,16 +151,7 @@ public class IntoOperatorTests extends ComputeTestCase {
     }
 
     public void testDiscardModeDiscardsPages() {
-        IntoPageWriter.Factory discardSink = IntoPageWriter.Factory.createFactory(
-            bulks(),
-            client,
-            factory.breaker(),
-            IntoTestUtils.DEST,
-            COLUMNS,
-            DISCARD,
-            IntoOptions.DEFAULT,
-            false
-        );
+        IntoPageWriter.Factory discardSink = sinkFactory(DISCARD, IntoOptions.DEFAULT);
         Operator op = new IntoOperator.Factory(discardSink, Function.identity()).get(driverContext);
         op.addInput(page("discarded"));
         op.finish();

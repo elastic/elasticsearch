@@ -25,7 +25,6 @@ import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xpack.core.ml.datafeed.DatafeedConfig;
-import org.elasticsearch.xpack.core.ml.datafeed.DelayedDataCheckConfig;
 import org.elasticsearch.xpack.core.ml.job.config.AnalysisConfig;
 import org.elasticsearch.xpack.core.ml.job.config.DataDescription;
 import org.elasticsearch.xpack.core.ml.job.config.Detector;
@@ -216,20 +215,6 @@ public class JobConfigProviderTests extends ESTestCase {
         validateUpdateExpectingSuccess(newProvider(false), current, updated);
 
         verifyNoInteractions(queryValidator);
-    }
-
-    public void testValidateDatafeedUpdateWhenOnlySummaryCountRequirementChangesShouldProbe() {
-        stubProbe(null);
-        stubWrapClientWithoutCredential(client);
-        DatafeedConfig current = newEsqlDatafeed().setDelayedDataCheckConfig(DelayedDataCheckConfig.disabledDelayedDataCheckConfig())
-            .build();
-        DatafeedConfig updated = new DatafeedConfig.Builder(current).setDelayedDataCheckConfig(
-            DelayedDataCheckConfig.enabledDelayedDataCheckConfig(TimeValue.timeValueHours(1))
-        ).build();
-
-        validateUpdateExpectingSuccess(newProvider(false), current, updated);
-
-        verifyProbe(client, null);
     }
 
     public void testValidateDatafeedUpdateWhenCredentialIsClearedShouldProbe() {

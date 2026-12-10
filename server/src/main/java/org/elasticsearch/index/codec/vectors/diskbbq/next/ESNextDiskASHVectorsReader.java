@@ -9,8 +9,12 @@
 
 package org.elasticsearch.index.codec.vectors.diskbbq.next;
 
+import org.apache.lucene.codecs.KnnVectorsReader;
+import org.apache.lucene.codecs.perfield.PerFieldKnnVectorsFormat;
+import org.apache.lucene.index.CodecReader;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.KnnVectorValues;
+import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.SegmentReadState;
 import org.apache.lucene.index.VectorEncoding;
 import org.apache.lucene.index.VectorSimilarityFunction;
@@ -41,6 +45,8 @@ import org.elasticsearch.search.vectors.QueryTransformCache;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -258,6 +264,25 @@ public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVe
     }
 
     /**
+     * Returns the id of the ASH projection matrix the given segment uses for {@code field}, if the field is ASH-encoded in
+     * that segment. For diagnostics, such as counting how many distinct projection matrices a shard's
+     * segments use, which is how many projections a search of the shard computes for its query.
+     */
+    public static Optional<UUID> projectionMatrixId(LeafReader leafReader, String field) throws IOException {
+        if (leafReader instanceof CodecReader codecReader) {
+            KnnVectorsReader vectorsReader = codecReader.getVectorReader();
+            if (vectorsReader instanceof PerFieldKnnVectorsFormat.FieldsReader fieldsReader) {
+                vectorsReader = fieldsReader.getFieldReader(field);
+            }
+            FieldInfo fieldInfo = leafReader.getFieldInfos().fieldInfo(field);
+            if (vectorsReader instanceof ESNextDiskASHVectorsReader ashReader && fieldInfo != null) {
+                return Optional.ofNullable(ashReader.getProjectionMatrixHeader(fieldInfo)).map(AshProjectionMatrix.Header::id);
+            }
+        }
+        return Optional.empty();
+    }
+
+    /**
      * Returns the {@link AshProjectionMatrix.Header} of the ASH projection matrix W for the given field, or {@code null} if
      * this segment does not have one. Reads only the header, so a merge can choose which input segment's matrix to read.
      */
@@ -395,7 +420,8 @@ public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVe
             long[] postingOffsets = readPostingListOffsets(centroidSlice, numVectors, numCentroids, dimension, Float.BYTES);
 
             for (int c = 0; c < numCentroids; c++) {
-                postingSlice.seek(postingOffsets[c] + Integer.BYTES);
+                // ASH's posting list header starts with the size (see AshPostingsListWriter), unlike DiskBBQ's
+                postingSlice.seek(postingOffsets[c]);
                 clusterSizes[c] = postingSlice.readVInt();
             }
 

@@ -9,7 +9,6 @@
 
 import org.elasticsearch.gradle.internal.conventions.filters.ReplaceTokens
 import org.elasticsearch.gradle.internal.test.InternalClusterTestPlugin
-import org.elasticsearch.gradle.internal.test.RestIntegTestTask
 
 apply plugin: 'elasticsearch.internal-yaml-rest-test'
 apply plugin: 'elasticsearch.internal-cluster-test'
@@ -329,7 +328,7 @@ tasks.named("yamlRestTest") {
   systemProperty 'test.azure.sas_token', azureSasToken
 }
 
-tasks.register("managedIdentityYamlRestTest", RestIntegTestTask) {
+restTests.register("managedIdentityYamlRestTest") {
   testClassesDirs = sourceSets.yamlRestTest.output.classesDirs
   classpath = sourceSets.yamlRestTest.runtimeClasspath
   systemProperty 'test.azure.fixture', Boolean.toString(useFixture)
@@ -338,7 +337,7 @@ tasks.register("managedIdentityYamlRestTest", RestIntegTestTask) {
   // omitting key and sas_token so that we use a bearer token from the metadata service
 }
 
-tasks.register("workloadIdentityYamlRestTest", RestIntegTestTask) {
+restTests.register("workloadIdentityYamlRestTest") {
   testClassesDirs = sourceSets.yamlRestTest.output.classesDirs
   classpath = sourceSets.yamlRestTest.runtimeClasspath
   systemProperty 'test.azure.fixture', Boolean.toString(useFixture)

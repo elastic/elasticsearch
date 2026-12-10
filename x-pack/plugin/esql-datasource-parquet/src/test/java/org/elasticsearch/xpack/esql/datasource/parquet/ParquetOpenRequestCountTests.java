@@ -84,7 +84,9 @@ import java.nio.ByteOrder;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -257,6 +259,67 @@ public class ParquetOpenRequestCountTests extends ESTestCase {
         assertEquals(0L, result.status().rowGroupsDictionaryFilterSkipped());
         assertEquals(0L, result.syncGets());
         assertEquals(0, parquetMrKept(file, FilterApi.eq(FilterApi.intColumn("value"), 1)));
+    }
+
+    /**
+     * {@code bytes >= N AND action == ACCEPT AND interface_id IN (...)}. The bytes max is a stored
+     * value above {@code N}, so that dictionary cannot drop the group and is not fetched. The
+     * equality and {@code IN} dictionaries still are.
+     */
+    public void testAndOfRangeAndEqSkipsTheRangeDictionary() throws Exception {
+        byte[] file = flowLogFile();
+        Map<String, long[]> dicts = dictionaryRanges(file);
+        long[] bytesDict = dicts.get("bytes");
+        long[] actionDict = dicts.get("action");
+        long[] interfaceDict = dicts.get("interface_id");
+        assertNotNull(bytesDict);
+        assertNotNull(actionDict);
+        assertNotNull(interfaceDict);
+        assertThat(
+            "bytes must sit outside a coalesced pre-warm of the equality columns",
+            bytesDict[0],
+            greaterThan(actionDict[0] + CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP)
+        );
+
+        ReferenceAttribute bytes = new ReferenceAttribute(Source.EMPTY, "bytes", DataType.LONG);
+        ReferenceAttribute action = new ReferenceAttribute(Source.EMPTY, "action", DataType.KEYWORD);
+        ReferenceAttribute iface = new ReferenceAttribute(Source.EMPTY, "interface_id", DataType.INTEGER);
+        List<Expression> pushed = List.of(
+            new GreaterThanOrEqual(Source.EMPTY, bytes, new Literal(Source.EMPTY, 10_485_760L, DataType.LONG), null),
+            new Equals(Source.EMPTY, action, new Literal(Source.EMPTY, new BytesRef("ACCEPT"), DataType.KEYWORD), null),
+            new In(Source.EMPTY, iface, List.of(new Literal(Source.EMPTY, 1, DataType.INTEGER)))
+        );
+        Map<String, Integer> decoded = new HashMap<>();
+        DictionaryPruning.decodedPagesForTests.set(decoded);
+        OpenResult result;
+        try {
+            // interface_id is column 0: drain() reads that block as ints.
+            result = open(
+                file,
+                new ParquetPushedExpressions(pushed),
+                List.of("interface_id", "action", "bytes"),
+                List.of(iface, action, bytes),
+                true
+            );
+        } finally {
+            DictionaryPruning.decodedPagesForTests.remove();
+        }
+        assertThat(result.ids().size(), greaterThan(0));
+        assertEquals("exact bytes bound is not decoded", 0, decoded.getOrDefault("bytes", 0).intValue());
+        assertThat(decoded.getOrDefault("action", 0), greaterThan(0));
+        assertThat(decoded.getOrDefault("interface_id", 0), greaterThan(0));
+        boolean sawInterface = false;
+        for (long[] get : result.asyncRanges()) {
+            // The bytes column is still decoded per row, so a data GET may start at its dictionary.
+            // A page-sized GET is the pruning preload.
+            if (get[0] == bytesDict[0] && get[1] <= bytesDict[1] + 64) {
+                fail("bytes dictionary page was prefetched: " + get[0] + "+" + get[1]);
+            }
+            if (overlaps(get, interfaceDict)) {
+                sawInterface = true;
+            }
+        }
+        assertTrue("interface_id dictionary page is fetched", sawInterface);
     }
 
     public void testBloomEqAbsentValuePreloadsAndDropsWithoutSyncBloomRead() throws Exception {
@@ -665,6 +728,68 @@ public class ParquetOpenRequestCountTests extends ESTestCase {
 
     private static int valueFor(int row, int[] values) {
         return values[row % values.length];
+    }
+
+    private static boolean overlaps(long[] get, long[] page) {
+        return get[0] < page[0] + page[1] && page[0] < get[0] + get[1];
+    }
+
+    /**
+     * Low-cardinality {@code bytes} so the column stays dictionary-encoded, with a pad large
+     * enough that the bytes dictionary cannot fall inside a coalesced equality-column GET.
+     */
+    private static byte[] flowLogFile() throws IOException {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("action")
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("interface_id")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .named("pad")
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("bytes")
+            .named("flow");
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory groups = new SimpleGroupFactory(schema);
+        byte[] pad = new byte[8 * 1024];
+        random().nextBytes(pad);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(outputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withWriterVersion(ParquetProperties.WriterVersion.PARQUET_2_0)
+                .withRowGroupSize(64L * 1024 * 1024)
+                .withDictionaryEncoding(true)
+                .withDictionaryEncoding("pad", false)
+                .build()
+        ) {
+            for (int i = 0; i < 400; i++) {
+                Group group = groups.newGroup();
+                group.append("action", i % 2 == 0 ? "ACCEPT" : "DENY");
+                group.append("interface_id", i % 2 == 0 ? 1 : 2);
+                group.append("pad", uniquePad(pad, i));
+                // ACCEPT rows are the large ones, so the conjunction keeps rows and stats stay ambiguous.
+                group.append("bytes", i % 2 == 0 ? 20_000_000L : 0L);
+                writer.write(group);
+            }
+        }
+        return out.toByteArray();
+    }
+
+    private Map<String, long[]> dictionaryRanges(byte[] file) throws IOException {
+        Map<String, long[]> ranges = new HashMap<>();
+        try (ParquetFileReader reader = openMeta(file)) {
+            for (ColumnChunkMetaData col : reader.getRowGroups().get(0).getColumns()) {
+                CoalescedRangeReader.ByteRange dict = ColumnChunkPrefetcher.dictionaryPageRange(col, col.getFirstDataPageOffset());
+                if (dict != null) {
+                    ranges.put(col.getPath().toDotString(), new long[] { dict.offset(), dict.length() });
+                }
+            }
+        }
+        return ranges;
     }
 
     private static byte[] vpcFile() throws IOException {

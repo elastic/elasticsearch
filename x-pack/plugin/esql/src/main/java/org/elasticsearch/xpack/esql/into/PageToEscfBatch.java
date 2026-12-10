@@ -9,7 +9,10 @@ package org.elasticsearch.xpack.esql.into;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.io.stream.ByteArrayStreamInput;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.compute.data.AggregateMetricDoubleBlock;
+import org.elasticsearch.compute.data.AggregateMetricDoubleBlockBuilder.Metric;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -45,6 +48,7 @@ import java.math.BigInteger;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * Appends an ES|QL {@link Page} into an {@link EscfBatchBuilder}, one row at a time.
@@ -148,7 +152,29 @@ final class PageToEscfBatch {
                 row.doubleField("lon", point.getX());
                 row.endObject();
             }
-            case OBJECT -> writeObjectValue(row, name, type, block, index, scratch);
+            case DATE_RANGE -> {
+                LongRangeBlock range = (LongRangeBlock) block;
+                row.startObject(name);
+                dateBound(row, "gte", range.getFromBlock().getLong(index), Long.MIN_VALUE);
+                dateBound(row, "lt", range.getToBlock().getLong(index), Long.MAX_VALUE);
+                row.endObject();
+            }
+            case DOUBLE_RANGE -> {
+                DoubleRangeBlock range = (DoubleRangeBlock) block;
+                row.startObject(name);
+                doubleBound(row, "gte", range.getDoubleFromBlock().getDouble(index), Double.NEGATIVE_INFINITY);
+                doubleBound(row, "lt", range.getDoubleToBlock().getDouble(index), Double.POSITIVE_INFINITY);
+                row.endObject();
+            }
+            case AGGREGATE_METRIC_DOUBLE -> writeAggregateMetricDouble(row, name, (AggregateMetricDoubleBlock) block, index);
+            case HISTOGRAM -> writeHistogram(row, name, ((BytesRefBlock) block).getBytesRef(index, scratch));
+            case JSON_OBJECT -> {
+                // A flattened value is JSON already, and any other value of this kind is rendered as JSON by ES|QL.
+                BytesRef json = block instanceof BytesRefBlock refs
+                    ? refs.getBytesRef(index, scratch)
+                    : new BytesRef(ResponseValueUtils.valueExtractorFor(type, ZoneOffset.UTC).extract(block, index, scratch).toString());
+                writeJsonObject(row, name, type, json);
+            }
         }
     }
 
@@ -221,10 +247,21 @@ final class PageToEscfBatch {
                 yield SourceValueType.STRING;
             }
             case SOURCE -> throw new EsqlIllegalArgumentException("INTO cannot write a multi-value SOURCE column");
-            // A multi-value position of an object-valued type, or of a geo_point, has no sub-column form: its values go as the array of
-            // the strings that ES|QL shows, as they did before these types were written as objects. A dynamic destination therefore sees
-            // a geo_point as a lat and lon object when it is single-valued, and as an array of WKT strings when it is multi-valued.
-            case STRINGIFIED, OBJECT, GEO_POINT -> {
+            case GEO_POINT -> {
+                // An array of lat and lon objects, so that a dynamic destination sees the same shape as for a single-valued point.
+                byte[] types = new byte[count];
+                for (int i = 0; i < count; i++) {
+                    Point point = SpatialCoordinateTypes.GEO.wkbAsPoint(((BytesRefBlock) block).getBytesRef(start + i, scratch));
+                    types[i] = SourceValueType.KEY_VALUE;
+                    vars[i] = keyValue(new BytesRef("{\"lat\":" + point.getY() + ",\"lon\":" + point.getX() + "}"));
+                }
+                var packed = SourceBatchEncodeHelper.packAccumulatedElements(types, numeric, vars, count, true);
+                row.arrayField(name, packed.arrayType(), packed.packed());
+                yield null;
+            }
+            // A multi-value position of an object-valued type has no sub-column form: its values go as the array of the strings that
+            // ES|QL shows, as they did before these types were written as objects.
+            case STRINGIFIED, DATE_RANGE, DOUBLE_RANGE, AGGREGATE_METRIC_DOUBLE, HISTOGRAM, JSON_OBJECT -> {
                 ResponseValueUtils.BlockValueExtractor extractor = ResponseValueUtils.valueExtractorFor(type, ZoneOffset.UTC);
                 for (int i = 0; i < count; i++) {
                     vars[i] = new Text(extractor.extract(block, start + i, scratch).toString()).bytes();
@@ -248,7 +285,11 @@ final class PageToEscfBatch {
         SOURCE,
         STRINGIFIED,
         GEO_POINT,
-        OBJECT
+        DATE_RANGE,
+        DOUBLE_RANGE,
+        AGGREGATE_METRIC_DOUBLE,
+        HISTOGRAM,
+        JSON_OBJECT
     }
 
     private static Kind toKind(DataType type) {
@@ -264,73 +305,125 @@ final class PageToEscfBatch {
             case IP, VERSION, DATETIME, DATE_NANOS, GEO_SHAPE, CARTESIAN_POINT, CARTESIAN_SHAPE, GEOHASH, GEOTILE, GEOHEX, TSID_DATA_TYPE ->
                 Kind.STRINGIFIED;
             case GEO_POINT -> Kind.GEO_POINT;
-            case AGGREGATE_METRIC_DOUBLE, EXPONENTIAL_HISTOGRAM, DATE_RANGE, DOUBLE_RANGE, HISTOGRAM, FLATTENED -> Kind.OBJECT;
+            case DATE_RANGE -> Kind.DATE_RANGE;
+            case DOUBLE_RANGE -> Kind.DOUBLE_RANGE;
+            case AGGREGATE_METRIC_DOUBLE -> Kind.AGGREGATE_METRIC_DOUBLE;
+            case HISTOGRAM -> Kind.HISTOGRAM;
+            case EXPONENTIAL_HISTOGRAM, FLATTENED -> Kind.JSON_OBJECT;
             default -> throw EsqlIllegalArgumentException.illegalDataType(type);
         };
     }
 
-    /**
-     * Writes a value of a {@link Kind#OBJECT} type as the sub-columns of {@code name}. A range is half-open, so its upper bound goes as
-     * {@code lt}, and an open bound as {@code null}. A value with no sub-column form goes as one key-value leaf.
-     */
-    private static void writeObjectValue(EscfRowBuffer row, String name, DataType type, Block block, int index, BytesRef scratch) {
-        switch (type) {
-            case DATE_RANGE -> {
-                long from = ((LongRangeBlock) block).getFromBlock().getLong(index);
-                long to = ((LongRangeBlock) block).getToBlock().getLong(index);
-                writeRange(
-                    row,
-                    name,
-                    from == Long.MIN_VALUE ? null : new Text(EsqlDataTypeConverter.dateTimeToString(from)).bytes(),
-                    to == Long.MAX_VALUE ? null : new Text(EsqlDataTypeConverter.dateTimeToString(to)).bytes()
-                );
-            }
-            case DOUBLE_RANGE -> {
-                double from = ((DoubleRangeBlock) block).getDoubleFromBlock().getDouble(index);
-                double to = ((DoubleRangeBlock) block).getDoubleToBlock().getDouble(index);
-                writeRange(row, name, from == Double.NEGATIVE_INFINITY ? null : from, to == Double.POSITIVE_INFINITY ? null : to);
-            }
-            case AGGREGATE_METRIC_DOUBLE, EXPONENTIAL_HISTOGRAM, HISTOGRAM, FLATTENED -> {
-                String json = ResponseValueUtils.valueExtractorFor(type, ZoneOffset.UTC).extract(block, index, scratch).toString();
-                Map<String, Object> object = parseObject(json);
-                if (hasSubColumns(object)) {
-                    writeSubColumns(row, name, object);
-                    return;
-                }
-                byte[] packed = keyValue(new BytesRef(json));
-                if (packed == null) {
-                    throw new EsqlIllegalArgumentException(
-                        "INTO cannot write a [{}] value that contains a big integer or big decimal",
-                        type
-                    );
-                }
-                row.keyValueField(name, packed);
-            }
-            default -> throw EsqlIllegalArgumentException.illegalDataType(type);
+    /** A range is half-open, so its upper bound goes as {@code lt}; an open bound, which is {@code open}, goes as {@code null}. */
+    private static void dateBound(EscfRowBuffer row, String field, long millis, long open) {
+        if (millis == open) {
+            row.nullField(field);
+        } else {
+            row.stringField(field, new Text(EsqlDataTypeConverter.dateTimeToString(millis)).bytes());
         }
     }
 
-    /** Writes a range as an object; a bound is a {@code Double} or {@link XContentString.UTF8Bytes}, or {@code null} when it is open. */
-    private static void writeRange(EscfRowBuffer row, String name, @Nullable Object from, @Nullable Object to) {
+    private static void doubleBound(EscfRowBuffer row, String field, double value, double open) {
+        if (value == open) {
+            row.nullField(field);
+        } else {
+            row.doubleField(field, value);
+        }
+    }
+
+    /** Writes the metrics that the value has, as {@link EsqlDataTypeConverter#aggregateMetricDoubleBlockToString} shows them. */
+    private static void writeAggregateMetricDouble(EscfRowBuffer row, String name, AggregateMetricDoubleBlock block, int index) {
+        boolean empty = true;
+        for (Metric metric : List.of(Metric.MIN, Metric.MAX, Metric.SUM, Metric.COUNT)) {
+            Block metricBlock = block.getMetricBlock(metric.getIndex());
+            if (metricBlock.isNull(index)) {
+                continue;
+            }
+            if (empty) {
+                row.startObject(name);
+                empty = false;
+            }
+            if (metric == Metric.COUNT) {
+                row.longField(metric.getLabel(), ((IntBlock) metricBlock).getInt(index));
+            } else {
+                row.doubleField(metric.getLabel(), ((DoubleBlock) metricBlock).getDouble(index));
+            }
+        }
+        if (empty) {
+            row.emptyObject(name);
+        } else {
+            row.endObject();
+        }
+    }
+
+    /**
+     * Writes a histogram as the {@code values} and {@code counts} arrays that {@link EsqlDataTypeConverter#histogramToString} shows,
+     * decoded from the same bytes. A histogram with no buckets has no array form, so it goes as one key-value leaf.
+     */
+    private static void writeHistogram(EscfRowBuffer row, String name, BytesRef histogram) {
+        // A bucket takes at least a byte for its count and eight for its value
+        int capacity = histogram.length / (1 + Long.BYTES);
+        long[] valueBits = new long[capacity];
+        long[] counts = new long[capacity];
+        int buckets = 0;
+        ByteArrayStreamInput in = new ByteArrayStreamInput();
+        in.reset(histogram.bytes, histogram.offset, histogram.length);
+        try {
+            while (in.available() > 0) {
+                counts[buckets] = in.readVLong();
+                valueBits[buckets] = in.readLong();
+                buckets++;
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        if (buckets == 0) {
+            writeJsonObject(row, name, DataType.HISTOGRAM, new BytesRef(EsqlDataTypeConverter.histogramToString(histogram)));
+            return;
+        }
+        Object[] noVars = new Object[buckets];
         row.startObject(name);
-        writeBound(row, "gte", from);
-        writeBound(row, "lt", to);
+        row.arrayField(
+            "values",
+            SourceValueType.FIXED_ARRAY,
+            SourceBatchEncodeHelper.packFixedArray(SourceValueType.DOUBLE, valueBits, noVars, buckets)
+        );
+        row.arrayField(
+            "counts",
+            SourceValueType.FIXED_ARRAY,
+            SourceBatchEncodeHelper.packFixedArray(SourceValueType.LONG, counts, noVars, buckets)
+        );
         row.endObject();
     }
 
-    private static void writeBound(EscfRowBuffer row, String field, @Nullable Object bound) {
-        switch (bound) {
-            case null -> row.nullField(field);
-            case Double number -> row.doubleField(field, number);
-            case XContentString.UTF8Bytes text -> row.stringField(field, text);
-            default -> throw new IllegalStateException("unexpected bound [" + bound + "] of [" + field + "]");
+    /** Writes JSON as the sub-columns of {@code name}, or, when it has no sub-column form, as one key-value leaf. */
+    private static void writeJsonObject(EscfRowBuffer row, String name, DataType type, BytesRef json) {
+        Map<String, Object> object = parseObject(json);
+        if (hasSubColumns(object)) {
+            writeSubColumns(row, name, object);
+            return;
+        }
+        byte[] packed = keyValue(json);
+        if (packed == null) {
+            throw new EsqlIllegalArgumentException("INTO cannot write a [{}] value that contains a big integer or big decimal", type);
+        }
+        row.keyValueField(name, packed);
+    }
+
+    private static XContentParser createParser(BytesRef json) {
+        try {
+            return XContentHelper.createParser(
+                XContentParserConfiguration.EMPTY,
+                new BytesArray(json.bytes, json.offset, json.length),
+                XContentType.JSON
+            );
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
         }
     }
 
-    private static Map<String, Object> parseObject(String json) {
-        try (
-            XContentParser parser = XContentHelper.createParser(XContentParserConfiguration.EMPTY, new BytesArray(json), XContentType.JSON)
-        ) {
+    private static Map<String, Object> parseObject(BytesRef json) {
+        try (XContentParser parser = createParser(json)) {
             parser.nextToken();
             return parser.mapOrdered();
         } catch (IOException e) {
@@ -372,16 +465,26 @@ final class PageToEscfBatch {
      */
     @Nullable
     private static Byte arrayElementType(List<?> list) {
-        if (list.isEmpty()) {
-            return null;
+        Byte shared = null;
+        for (Object value : list) {
+            Byte type = elementType(value);
+            if (type == null || (shared != null && shared.equals(type) == false)) {
+                return null;
+            }
+            shared = type;
         }
-        if (list.stream().allMatch(value -> value instanceof String)) {
+        return shared;
+    }
+
+    @Nullable
+    private static Byte elementType(Object value) {
+        if (value instanceof String) {
             return SourceValueType.STRING;
         }
-        if (list.stream().allMatch(value -> value instanceof Double)) {
+        if (value instanceof Double) {
             return SourceValueType.DOUBLE;
         }
-        if (list.stream().allMatch(value -> value instanceof Integer || value instanceof Long)) {
+        if (value instanceof Integer || value instanceof Long) {
             return SourceValueType.LONG;
         }
         return null;
@@ -414,7 +517,8 @@ final class PageToEscfBatch {
         int count = list.size();
         long[] numeric = new long[count];
         Object[] vars = new Object[count];
-        byte elemType = arrayElementType(list);
+        // hasSubColumns has accepted this array, so it has an element type
+        byte elemType = Objects.requireNonNull(arrayElementType(list), () -> "no element type of the array [" + name + "]");
         switch (elemType) {
             case SourceValueType.STRING -> {
                 for (int i = 0; i < count; i++) {
@@ -458,13 +562,7 @@ final class PageToEscfBatch {
 
     @Nullable
     private static byte[] keyValue(BytesRef json) {
-        try (
-            XContentParser parser = XContentHelper.createParser(
-                XContentParserConfiguration.EMPTY,
-                new BytesArray(json.bytes, json.offset, json.length),
-                XContentType.JSON
-            )
-        ) {
+        try (XContentParser parser = createParser(json)) {
             if (parser.nextToken() != XContentParser.Token.START_OBJECT) {
                 throw new IllegalArgumentException("SOURCE value must be a JSON object");
             }

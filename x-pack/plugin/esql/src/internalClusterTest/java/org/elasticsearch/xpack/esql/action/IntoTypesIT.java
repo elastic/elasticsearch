@@ -20,6 +20,7 @@ import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.aggregatemetric.AggregateMetricMapperPlugin;
 import org.elasticsearch.xpack.analytics.AnalyticsPlugin;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.into.IntoTestTypes.TypeCase;
 import org.elasticsearch.xpack.spatial.SpatialPlugin;
 import org.elasticsearch.xpack.unsignedlong.UnsignedLongMapperPlugin;
 import org.elasticsearch.xpack.versionfield.VersionFieldPlugin;
@@ -29,96 +30,22 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Arrays;
 import java.util.Collection;
-import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
+import static org.elasticsearch.xpack.esql.into.IntoTestTypes.TYPES;
+import static org.elasticsearch.xpack.esql.into.IntoTestTypes.WITHOUT_BATCH_SUPPORT;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.lessThan;
 
 public class IntoTypesIT extends AbstractEsqlIntegTestCase {
 
     private static final String SOURCE = "types-source";
-
-    /** A field of the source index and of a strict destination, named after its type, and the value of the only document of the source. */
-    private record TypeCase(DataType type, Map<String, Object> mapping, String value) {
-        TypeCase(DataType type, String value) {
-            this(type, type.esType(), value);
-        }
-
-        /** A type whose mapping type is not its ES|QL type. */
-        TypeCase(DataType type, String mappingType, String value) {
-            this(type, Map.of("type", mappingType), value);
-        }
-
-        static TypeCase withParameters(DataType type, Map<String, Object> parameters, String value) {
-            Map<String, Object> mapping = new LinkedHashMap<>();
-            mapping.put("type", type.esType());
-            mapping.putAll(parameters);
-            return new TypeCase(type, mapping, value);
-        }
-
-        String name() {
-            return type.esType();
-        }
-
-        String mappingJson() {
-            try (XContentBuilder builder = XContentFactory.jsonBuilder()) {
-                return Strings.toString(builder.map(mapping));
-            } catch (IOException e) {
-                throw new UncheckedIOException(e);
-            }
-        }
-    }
-
-    private static final List<TypeCase> TYPES = List.of(
-        new TypeCase(DataType.BOOLEAN, "true"),
-        new TypeCase(DataType.BYTE, "1"),
-        new TypeCase(DataType.SHORT, "2"),
-        new TypeCase(DataType.INTEGER, "3"),
-        new TypeCase(DataType.LONG, "4"),
-        new TypeCase(DataType.UNSIGNED_LONG, "5"),
-        new TypeCase(DataType.HALF_FLOAT, "1.5"),
-        new TypeCase(DataType.FLOAT, "1.5"),
-        new TypeCase(DataType.DOUBLE, "1.5"),
-        TypeCase.withParameters(DataType.SCALED_FLOAT, Map.of("scaling_factor", 100), "1.5"),
-        new TypeCase(DataType.KEYWORD, "\"hello\""),
-        new TypeCase(DataType.TEXT, "\"hello world\""),
-        new TypeCase(DataType.DATETIME, "\"2026-01-15T12:34:56.789Z\""),
-        new TypeCase(DataType.DATE_NANOS, "\"2026-01-15T12:34:56.789123456Z\""),
-        new TypeCase(DataType.DATE_RANGE, "{\"gte\": \"2026-01-15\", \"lte\": \"2026-01-16\"}"),
-        new TypeCase(DataType.DOUBLE_RANGE, "{\"gte\": 1.5, \"lte\": 2.5}"),
-        new TypeCase(DataType.IP, "\"192.168.1.1\""),
-        new TypeCase(DataType.VERSION, "\"1.2.3\""),
-        new TypeCase(DataType.GEO_POINT, "\"POINT(1 2)\""),
-        new TypeCase(DataType.CARTESIAN_POINT, "point", "\"POINT(1 2)\""),
-        new TypeCase(DataType.GEO_SHAPE, "\"POLYGON((0 0, 1 0, 1 1, 0 0))\""),
-        new TypeCase(DataType.CARTESIAN_SHAPE, "shape", "\"POLYGON((0 0, 1 0, 1 1, 0 0))\""),
-        TypeCase.withParameters(
-            DataType.AGGREGATE_METRIC_DOUBLE,
-            Map.of("metrics", List.of("min", "max", "sum", "value_count"), "default_metric", "max"),
-            "{\"min\": 1.5, \"max\": 2.5, \"sum\": 4.0, \"value_count\": 2}"
-        ),
-        new TypeCase(DataType.HISTOGRAM, "{\"values\": [0.1, 0.5], \"counts\": [3, 7]}"),
-        // The columnar index modes leave a dense_vector unindexed by default, which the batch path does not take
-        TypeCase.withParameters(DataType.DENSE_VECTOR, Map.of("dims", 3, "index", true, "similarity", "cosine"), "[0.5, 1.5, 2.5]"),
-        new TypeCase(DataType.FLATTENED, "{\"a\": \"b\"}")
-    );
-
-    /** The types whose mappers have no batch support yet, so that a columnar index indexes them through the row path. */
-    private static final Set<DataType> WITHOUT_BATCH_SUPPORT = EnumSet.of(
-        DataType.DATE_RANGE,
-        DataType.DOUBLE_RANGE,
-        DataType.AGGREGATE_METRIC_DOUBLE,
-        DataType.CARTESIAN_POINT,
-        DataType.GEO_SHAPE,
-        DataType.CARTESIAN_SHAPE
-    );
 
     /** What ES|QL reads from each field of the only document of the source, by the name of the field. */
     private final Map<String, Object> sourceValues = new LinkedHashMap<>();
@@ -178,8 +105,7 @@ public class IntoTypesIT extends AbstractEsqlIntegTestCase {
         assertEveryTypeIsWritten("columnar");
     }
 
-    // The first write adds the fields to the mapping, and a batch with fields that the mapping lacks takes the row path, so the second
-    // write is the one that runs with the fields mapped.
+    // The first write adds the fields to the mapping, so the second write finds them mapped already; both must write the same values.
     public void testColumnarIndexWithDynamicTrueWritesTheSameColumnsTwice() {
         String destination = "types-columnar-dynamic-true";
         assertAcked(
@@ -189,10 +115,48 @@ public class IntoTypesIT extends AbstractEsqlIntegTestCase {
         );
         writeColumns(destination, "flattened", "keyword");
         writeColumns(destination, "flattened", "keyword");
+        try (EsqlQueryResponse readBack = run("FROM " + destination + " | KEEP flattened.a, keyword")) {
+            assertThat(getValuesList(readBack), equalTo(List.of(List.of("b", "hello"), List.of("b", "hello"))));
+        }
+    }
+
+    // A dynamic destination takes its mapping from the first point it sees, so both orders must be accepted.
+    public void testGeoPointsOfBothCardinalitiesInDynamicDestinations() {
+        String source = "geo-mixed";
+        assertAcked(indicesAdmin().prepareCreate(source).setMapping("{\"properties\": {\"p\": {\"type\": \"geo_point\"}}}"));
+        client().prepareIndex(source).setId("1").setSource("{\"p\": \"POINT(1 2)\"}", XContentType.JSON).get();
+        client().prepareIndex(source).setId("2").setSource("{\"p\": [\"POINT(3 4)\", \"POINT(5 6)\"]}", XContentType.JSON).get();
+        refresh(source);
+        for (String indexMode : List.of("standard", "columnar")) {
+            for (String order : List.of("ASC", "DESC")) {
+                String destination = "geo-" + indexMode + "-" + order.toLowerCase(Locale.ROOT);
+                assertAcked(
+                    indicesAdmin().prepareCreate(destination)
+                        .setSettings(Settings.builder().put("index.mode", indexMode).put("index.number_of_shards", 1))
+                        .setMapping("{\"dynamic\": \"true\"}")
+                );
+                try (
+                    EsqlQueryResponse written = run(
+                        "FROM " + source + " METADATA _id | SORT _id " + order + " | LIMIT 10 | KEEP p | INTO " + destination
+                    )
+                ) {
+                    // total, created, updated, version_conflicts, failures, failure_details
+                    assertThat(getValuesList(written), equalTo(List.of(Arrays.asList(2L, 2L, 0L, 0L, 0L, null))));
+                }
+            }
+        }
+    }
+
+    private static String mappingJson(TypeCase type) {
+        try (XContentBuilder builder = XContentFactory.jsonBuilder()) {
+            return Strings.toString(builder.map(type.mapping()));
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     private static String mapping(String dynamic, List<TypeCase> fields) {
-        String properties = fields.stream().map(type -> "\"" + type.name() + "\": " + type.mappingJson()).collect(Collectors.joining(", "));
+        String properties = fields.stream().map(type -> "\"" + type.name() + "\": " + mappingJson(type)).collect(Collectors.joining(", "));
         return Strings.format("{\"dynamic\": \"%s\", \"properties\": {%s}}", dynamic, properties);
     }
 
@@ -202,8 +166,6 @@ public class IntoTypesIT extends AbstractEsqlIntegTestCase {
         Map<String, String> problems = new LinkedHashMap<>();
         for (TypeCase type : TYPES) {
             if (indexMode.equals("columnar") && WITHOUT_BATCH_SUPPORT.contains(type.type())) {
-                // TODO: remove once the mappers of these types support batch indexing,
-                // https://github.com/elastic/elasticsearch/issues/169363
                 continue;
             }
             try {

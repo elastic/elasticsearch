@@ -10,12 +10,15 @@ package org.elasticsearch.xpack.esql.into;
 import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.action.index.IndexSource;
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.network.InetAddresses;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.compute.data.AggregateMetricDoubleBlockBuilder;
+import org.elasticsearch.compute.data.AggregateMetricDoubleBlockBuilder.AggregateMetricDoubleLiteral;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -343,8 +346,8 @@ public class PageToEscfBatchTests extends ComputeTestCase {
         }
     }
 
-    // A dynamic destination sees two shapes for the same column: lat and lon when a point is single-valued, WKT strings when it is not
-    public void testMultiValuedGeoPointIsAnArrayOfWktStrings() throws IOException {
+    // The same shape as a single-valued point, so that a dynamic destination accepts both
+    public void testMultiValuedGeoPointIsAnArrayOfLatAndLonObjects() throws IOException {
         try (BytesRefBlock.Builder b = blockFactory().newBytesRefBlockBuilder(1)) {
             b.beginPositionEntry()
                 .appendBytesRef(SpatialCoordinateTypes.GEO.wktToWkb("POINT(1 2)"))
@@ -352,29 +355,95 @@ public class PageToEscfBatchTests extends ComputeTestCase {
                 .endPositionEntry();
             assertThat(
                 rows(List.of(DataType.GEO_POINT), b.build()),
-                equalTo(List.of(Map.of("c0", List.of("POINT (1.0 2.0)", "POINT (3.0 4.0)"))))
+                equalTo(List.of(Map.of("c0", List.of(Map.of("lat", 2.0, "lon", 1.0), Map.of("lat", 4.0, "lon", 3.0)))))
             );
         }
     }
 
-    public void testFlattenedValuesWithoutAColumnFormAreOneLeaf() throws IOException {
+    public void testSingleValuedGeoPointIsALatAndLonObject() throws IOException {
+        try (BytesRefBlock.Builder b = blockFactory().newBytesRefBlockBuilder(1)) {
+            b.appendBytesRef(SpatialCoordinateTypes.GEO.wktToWkb("POINT(1 2)"));
+            assertThat(rows(List.of(DataType.GEO_POINT), b.build()), equalTo(List.of(Map.of("c0", Map.of("lat", 2.0, "lon", 1.0)))));
+        }
+    }
+
+    public void testAggregateMetricDoubleIsAnObjectOfItsMetrics() throws IOException {
+        List<AggregateMetricDoubleLiteral> values = List.of(
+            new AggregateMetricDoubleLiteral(1.5, 2.5, 4.0, 2),
+            new AggregateMetricDoubleLiteral(null, null, 3.0, 1)
+        );
+        List<List<String>> leafs = List.of(List.of("c0.min", "c0.max", "c0.sum", "c0.value_count"), List.of("c0.sum", "c0.value_count"));
+        List<Map<String, Object>> sources = List.of(
+            Map.of("min", 1.5, "max", 2.5, "sum", 4.0, "value_count", 2),
+            Map.of("sum", 3.0, "value_count", 1)
+        );
+        for (int i = 0; i < values.size(); i++) {
+            assertThat(leafs(List.of(DataType.AGGREGATE_METRIC_DOUBLE), aggregateMetricDouble(values.get(i))), equalTo(leafs.get(i)));
+            assertThat(
+                rows(List.of(DataType.AGGREGATE_METRIC_DOUBLE), aggregateMetricDouble(values.get(i))),
+                equalTo(List.of(Map.of("c0", sources.get(i))))
+            );
+        }
+    }
+
+    public void testHistogramIsAnObjectOfItsValuesAndCounts() throws IOException {
+        assertThat(leafs(List.of(DataType.HISTOGRAM), histogram()), equalTo(List.of("c0.values", "c0.counts")));
+        assertThat(
+            rows(List.of(DataType.HISTOGRAM), histogram()),
+            equalTo(List.of(Map.of("c0", Map.of("values", List.of(0.1, 0.5), "counts", List.of(3, 7)))))
+        );
+    }
+
+    public void testFlattenedShapes() throws IOException {
         record Shape(String json, List<String> leafs, Map<String, Object> source) {}
         List<Shape> shapes = List.of(
-            new Shape("{\"a.b\":1}", List.of("c0"), Map.of("a.b", 1)),
-            new Shape("{\"\":1}", List.of("c0"), Map.of("", 1)),
+            // A value that has a column form is written as sub-columns
+            new Shape(
+                "{\"a\":\"b\",\"n\":[1,2],\"s\":[\"x\",\"y\"],\"o\":{\"x\":true}}",
+                List.of("c0.a", "c0.n", "c0.s", "c0.o.x"),
+                Map.of("a", "b", "n", List.of(1, 2), "s", List.of("x", "y"), "o", Map.of("x", true))
+            ),
             new Shape("{\"a\":null,\"b\":1}", List.of("c0.a", "c0.b"), nullableMap("a", null, "b", 1)),
-            new Shape("{}", List.of("c0"), Map.of()),
             new Shape("{\"a\":{},\"b\":1}", List.of("c0.a", "c0.b"), Map.of("a", Map.of(), "b", 1)),
-            new Shape("{\"a\":[1,2.5]}", List.of("c0"), Map.of("a", List.of(1, 2.5))),
-            new Shape("{\"a\":[{\"b\":1}]}", List.of("c0"), Map.of("a", List.of(Map.of("b", 1))))
+            // A value that has not is written as one leaf
+            new Shape("{\"a.b\":1}", List.of("c0"), Map.of("a.b", 1)),
+            new Shape("{}", List.of("c0"), Map.of()),
+            new Shape("{\"a\":[1,2.5]}", List.of("c0"), Map.of("a", List.of(1, 2.5)))
         );
         for (Shape shape : shapes) {
-            try (BytesRefBlock.Builder b = blockFactory().newBytesRefBlockBuilder(1)) {
-                b.appendBytesRef(new BytesRef(shape.json()));
-                Block block = b.build();
-                assertThat(shape.json(), leafs(List.of(DataType.FLATTENED), block), equalTo(shape.leafs()));
-                assertThat(shape.json(), rows(List.of(DataType.FLATTENED), block), equalTo(List.of(Map.of("c0", shape.source()))));
+            assertThat(shape.json(), leafs(List.of(DataType.FLATTENED), flattened(shape.json())), equalTo(shape.leafs()));
+            assertThat(
+                shape.json(),
+                rows(List.of(DataType.FLATTENED), flattened(shape.json())),
+                equalTo(List.of(Map.of("c0", shape.source())))
+            );
+        }
+    }
+
+    private Block flattened(String json) {
+        try (BytesRefBlock.Builder b = blockFactory().newBytesRefBlockBuilder(1)) {
+            b.appendBytesRef(new BytesRef(json));
+            return b.build();
+        }
+    }
+
+    private Block aggregateMetricDouble(AggregateMetricDoubleLiteral value) {
+        try (AggregateMetricDoubleBlockBuilder b = blockFactory().newAggregateMetricDoubleBlockBuilder(1)) {
+            return b.appendLiteral(value).build();
+        }
+    }
+
+    /** An ES|QL histogram has a count and a value for each bucket. */
+    private Block histogram() throws IOException {
+        try (BytesStreamOutput out = new BytesStreamOutput(); BytesRefBlock.Builder b = blockFactory().newBytesRefBlockBuilder(1)) {
+            double[] values = { 0.1, 0.5 };
+            long[] counts = { 3, 7 };
+            for (int i = 0; i < values.length; i++) {
+                out.writeVLong(counts[i]);
+                out.writeLong(Double.doubleToRawLongBits(values[i]));
             }
+            b.appendBytesRef(out.bytes().toBytesRef());
+            return b.build();
         }
     }
 
@@ -437,6 +506,8 @@ public class PageToEscfBatchTests extends ComputeTestCase {
             try (EscfBatch batch = builder.buildPartition(0)) {
                 return IntStream.range(0, batch.columnCount()).mapToObj(i -> batch.schema().getFullPath(i)).toList();
             }
+        } finally {
+            page.releaseBlocks();
         }
     }
 

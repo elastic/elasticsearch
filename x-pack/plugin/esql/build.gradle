@@ -110,6 +110,7 @@ dependencies {
   testImplementation(testArtifact(project(xpackModule('diskbbq'))))
   testImplementation project(path: xpackModule('enrich'))
   testImplementation project(path: xpackModule('spatial'))
+  // IntoColumnarBatchPathTests maps a histogram field
   testImplementation project(path: xpackModule('analytics'))
   testImplementation project(path: xpackModule('inference'))
   testImplementation project(path: xpackModule('kql'))

@@ -405,7 +405,7 @@ public class Join extends BinaryPlan implements PostAnalysisVerificationAware, S
             }
             // Once optimized, a JOIN on a subquery is a hash join whose right side is still the subquery, which runs on its own. The
             // join itself blocks this one when it runs on the coordinator, as it does when its left side reads a remote cluster.
-            for (LogicalPlan child : HashJoin.mainScopeChildren(plan)) {
+            for (LogicalPlan child : IndependentSubqueryJoin.mainScopeChildren(plan)) {
                 checkForRemoteJoinBlockers(child, failures);
             }
         }

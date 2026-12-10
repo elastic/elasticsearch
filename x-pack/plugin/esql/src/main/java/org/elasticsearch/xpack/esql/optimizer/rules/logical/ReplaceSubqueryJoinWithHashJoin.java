@@ -91,7 +91,7 @@ public final class ReplaceSubqueryJoinWithHashJoin extends ParameterizedRule<Log
             && relation.concreteIndices().keySet().stream().anyMatch(cluster -> cluster.equals(LOCAL_CLUSTER_GROUP_KEY) == false)) {
             return true;
         }
-        for (LogicalPlan child : HashJoin.mainScopeChildren(plan)) {
+        for (LogicalPlan child : IndependentSubqueryJoin.mainScopeChildren(plan)) {
             if (readsRemoteIndices(child)) {
                 return true;
             }

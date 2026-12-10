@@ -133,21 +133,81 @@ public class CrossClusterEnrichAndLookupJoinIT extends AbstractEnrichBasedCrossC
      */
     public void testEnrichAroundJoinOnSubquery() {
         assumeTrue("requires JOIN on a subquery with remote indices", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY_REMOTE.isEnabled());
-        String join = randomFrom("LEFT OUTER", "INNER") + " JOIN (FROM ip_lookup)";
-        for (var test : List.of(new String[] { "ENRICH _remote:hosts", join }, new String[] { join, "ENRICH _coordinator:hosts" })) {
-            try (EsqlQueryResponse resp = runQuery(Strings.format("""
+        // An INNER JOIN drops the rows whose ip isn't in ip_lookup, which are the last row of the LEFT OUTER JOIN.
+        List<List<Object>> expectedInner = EXPECTED_ROWS.subList(0, EXPECTED_ROWS.size() - 1);
+
+        try (EsqlQueryResponse resp = runQuery("""
+            FROM *:events
+            | EVAL ip = TO_STR(host)
+            | ENRICH _remote:hosts ON ip
+            | LEFT OUTER JOIN (FROM ip_lookup) ON ip
+            | STATS c = COUNT(*) BY os, location
+            | SORT os
+            """, null)) {
+            assertThat(getValuesList(resp), equalTo(EXPECTED_ROWS));
+            assertTrue(resp.getExecutionInfo().isCrossClusterSearch());
+        }
+
+        try (EsqlQueryResponse resp = runQuery("""
+            FROM *:events
+            | EVAL ip = TO_STR(host)
+            | ENRICH _remote:hosts ON ip
+            | INNER JOIN (FROM ip_lookup) ON ip
+            | STATS c = COUNT(*) BY os, location
+            | SORT os
+            """, null)) {
+            assertThat(getValuesList(resp), equalTo(expectedInner));
+            assertTrue(resp.getExecutionInfo().isCrossClusterSearch());
+        }
+
+        try (EsqlQueryResponse resp = runQuery("""
+            FROM *:events
+            | EVAL ip = TO_STR(host)
+            | LEFT OUTER JOIN (FROM ip_lookup) ON ip
+            | ENRICH _coordinator:hosts ON ip
+            | STATS c = COUNT(*) BY os, location
+            | SORT os
+            """, null)) {
+            assertThat(getValuesList(resp), equalTo(EXPECTED_ROWS));
+            assertTrue(resp.getExecutionInfo().isCrossClusterSearch());
+        }
+
+        try (EsqlQueryResponse resp = runQuery("""
+            FROM *:events
+            | EVAL ip = TO_STR(host)
+            | INNER JOIN (FROM ip_lookup) ON ip
+            | ENRICH _coordinator:hosts ON ip
+            | STATS c = COUNT(*) BY os, location
+            | SORT os
+            """, null)) {
+            assertThat(getValuesList(resp), equalTo(expectedInner));
+            assertTrue(resp.getExecutionInfo().isCrossClusterSearch());
+        }
+
+        expectThrows(
+            VerificationException.class,
+            containsString("ENRICH with remote policy can't be executed after [LEFT OUTER JOIN (FROM ip_lookup) ON ip]"),
+            () -> runQuery("""
                 FROM *:events
                 | EVAL ip = TO_STR(host)
-                | %s ON ip
-                | %s ON ip
+                | LEFT OUTER JOIN (FROM ip_lookup) ON ip
+                | ENRICH _remote:hosts ON ip
                 | STATS c = COUNT(*) BY os, location
                 | SORT os
-                """, test[0], test[1]), null)) {
-                // An INNER JOIN drops the rows whose ip isn't in ip_lookup, which are the last row of the LEFT OUTER JOIN.
-                List<List<Object>> expected = join.startsWith("INNER") ? EXPECTED_ROWS.subList(0, EXPECTED_ROWS.size() - 1) : EXPECTED_ROWS;
-                assertThat(join, getValuesList(resp), equalTo(expected));
-                assertTrue(resp.getExecutionInfo().isCrossClusterSearch());
-            }
-        }
+                """, null).close()
+        );
+
+        expectThrows(
+            VerificationException.class,
+            containsString("ENRICH with remote policy can't be executed after [INNER JOIN (FROM ip_lookup) ON ip]"),
+            () -> runQuery("""
+                FROM *:events
+                | EVAL ip = TO_STR(host)
+                | INNER JOIN (FROM ip_lookup) ON ip
+                | ENRICH _remote:hosts ON ip
+                | STATS c = COUNT(*) BY os, location
+                | SORT os
+                """, null).close()
+        );
     }
 }

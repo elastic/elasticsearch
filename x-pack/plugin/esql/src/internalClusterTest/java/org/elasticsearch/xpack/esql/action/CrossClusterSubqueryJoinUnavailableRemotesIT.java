@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ExceptionsHelper;
-import org.elasticsearch.core.Strings;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo.Cluster.Status;
 
 import java.io.IOException;
@@ -46,14 +45,22 @@ public class CrossClusterSubqueryJoinUnavailableRemotesIT extends AbstractCrossC
         setSkipUnavailable(REMOTE_CLUSTER_2, true);
         try {
             cluster(REMOTE_CLUSTER_1).close();
-            String join = randomFrom("LEFT OUTER", "INNER");
-            try (EsqlQueryResponse resp = runQuery(Strings.format("""
+            try (EsqlQueryResponse resp = runQuery("""
                 FROM *:events
-                | %s JOIN (FROM colors | WHERE color == "red") ON color
+                | LEFT OUTER JOIN (FROM colors | WHERE color == "red") ON color
                 | STATS c = COUNT(*), labels = COUNT(label) BY tag
-                """, join), randomBoolean())) {
-                long rows = join.equals("INNER") ? 3L : 6L;
-                assertThat(join, getValuesList(resp), equalTo(List.of(List.of(rows, 3L, REMOTE_CLUSTER_2))));
+                """, randomBoolean())) {
+                assertTrue(resp.isPartial());
+                assertThat(getValuesList(resp), equalTo(List.of(List.of(6L, 3L, REMOTE_CLUSTER_2))));
+                assertRemoteCluster1Skipped(resp.getExecutionInfo());
+            }
+            try (EsqlQueryResponse resp = runQuery("""
+                FROM *:events
+                | INNER JOIN (FROM colors | WHERE color == "red") ON color
+                | STATS c = COUNT(*), labels = COUNT(label) BY tag
+                """, randomBoolean())) {
+                assertTrue(resp.isPartial());
+                assertThat(getValuesList(resp), equalTo(List.of(List.of(3L, 3L, REMOTE_CLUSTER_2))));
                 assertRemoteCluster1Skipped(resp.getExecutionInfo());
             }
             try (EsqlQueryResponse resp = runQuery("""
@@ -62,6 +69,7 @@ public class CrossClusterSubqueryJoinUnavailableRemotesIT extends AbstractCrossC
                 | STATS c = COUNT(*) BY label
                 | SORT label
                 """, randomBoolean())) {
+                assertTrue(resp.isPartial());
                 assertThat(getValuesList(resp), equalTo(List.of(List.of(3L, "remote-b-red"), Arrays.asList(3L, null))));
                 assertRemoteCluster1Skipped(resp.getExecutionInfo());
             }

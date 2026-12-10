@@ -29,6 +29,12 @@ public class Clusters {
             cluster.jvmArg("-da:org.elasticsearch.index.mapper.DocumentMapper");
             cluster.jvmArg("-da:org.elasticsearch.index.mapper.MapperService");
         }
+        if (oldVersion.before(Version.fromString("8.16.0"))) {
+            // A current master can install the current APM component templates, which set index.mapping.source.mode,
+            // and then lose mastership. An old master that follows installs its own APM index templates on top of them,
+            // trips an assertion on the setting it does not know, and exits. These tests do not need APM templates.
+            cluster.setting("xpack.apm_data.registry.enabled", "false");
+        }
         return cluster.build();
     }
 

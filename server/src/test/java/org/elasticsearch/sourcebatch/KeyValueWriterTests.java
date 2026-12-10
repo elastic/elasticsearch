@@ -12,6 +12,7 @@ package org.elasticsearch.sourcebatch;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.simdjson.Utf8Value;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.DeprecationHandler;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
@@ -462,6 +463,49 @@ public class KeyValueWriterTests extends ESTestCase {
         assertTrue(reader.next());
         assertEquals(key, reader.key());
         assertEquals(7, reader.intValue());
+        assertFalse(reader.next());
+    }
+
+    public void testResetDiscardsFieldsAndUnclosedObjects() {
+        KeyValueWriter writer = KeyValueWriter.forObjectPayload();
+        writer.writeIntField("first", 1);
+        writer.beginObjectField("unclosed");
+        writer.reset();
+        writer.writeIntField("second", 2);
+
+        KeyValueReader reader = new KeyValueReader(writer.toBytes());
+        assertTrue(reader.next());
+        assertEquals("second", reader.key());
+        assertEquals(2, reader.intValue());
+        assertFalse(reader.next());
+    }
+
+    public void testLongKeysAndValuesInNestedObjectRoundTrip() {
+        String key = "k".repeat(300);
+        String value = "v\u00e9".repeat(300);
+        byte[] valueBytes = value.getBytes(UTF_8);
+        byte[] surroundedValueBytes = ("xx" + value + "xx").getBytes(UTF_8);
+        KeyValueWriter writer = KeyValueWriter.forObjectPayload();
+        writer.beginObjectField("outer");
+        writer.writeStringField(key, valueBytes, 0, valueBytes.length);
+        writer.writeStringField(key + "\u00e9", Utf8Value.of(surroundedValueBytes, 2, valueBytes.length));
+        writer.endObjectField();
+        writer.writeIntField("after", 1);
+
+        KeyValueReader reader = new KeyValueReader(writer.toBytes());
+        assertTrue(reader.next());
+        assertEquals("outer", reader.key());
+        KeyValueReader nested = reader.nestedKeyValue();
+        assertTrue(nested.next());
+        assertEquals(key, nested.key());
+        assertEquals(value, nested.stringValue());
+        assertTrue(nested.next());
+        assertEquals(key + "\u00e9", nested.key());
+        assertEquals(value, nested.stringValue());
+        assertFalse(nested.next());
+        assertTrue(reader.next());
+        assertEquals("after", reader.key());
+        assertEquals(1, reader.intValue());
         assertFalse(reader.next());
     }
 }

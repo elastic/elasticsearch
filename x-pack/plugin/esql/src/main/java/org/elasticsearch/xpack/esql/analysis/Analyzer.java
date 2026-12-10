@@ -2123,7 +2123,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 );
                 paths.add(relative);
                 FieldAttribute parentField = runtimeParents.get(childName);
-                if (parentField != null && parentField.dataType() != expandedChild.dataType()) {
+                boolean dates = parentField != null && parentField.dataType().isDate() && expandedChild.dataType().isDate();
+                if (parentField != null && parentField.dataType() != expandedChild.dataType() && dates == false) {
                     // The name has two types, so it is unsupported: the expansion does not stop, and using the name is an error
                     String message = Strings.format(
                         "NESTED_EXPAND cannot read [%s]: it is a runtime field of type [%s] in some indices and a field of "
@@ -2141,13 +2142,14 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 if (parentField != null) {
                     Alias parentValue = new Alias(expand.source(), parentValueName(takenNames, childName), parentField, null, true);
                     parentValues.add(parentValue);
-                    merged.add(
-                        new Alias(
-                            expand.source(),
-                            childName,
-                            new Coalesce(expand.source(), parentValue.toAttribute(), List.of(expandedChild))
-                        )
-                    );
+                    Expression parentSide = parentValue.toAttribute();
+                    Expression childSide = expandedChild;
+                    if (parentField.dataType() != expandedChild.dataType()) {
+                        // A date and a date_nanos are read as date_nanos, as they are for a field mapped with both types
+                        parentSide = asDateNanos(parentSide, context);
+                        childSide = asDateNanos(childSide, context);
+                    }
+                    merged.add(new Alias(expand.source(), childName, new Coalesce(expand.source(), parentSide, List.of(childSide))));
                 }
             }
             if (parentValues.isEmpty()) {
@@ -2158,6 +2160,10 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             // name until it is merged back: each shard has only one of the two values.
             LogicalPlan parentWithValues = new Eval(expand.source(), expand.child(), parentValues);
             return new Eval(expand.source(), new NestedExpand(expand.source(), parentWithValues, null, path, expanded, paths), merged);
+        }
+
+        private static Expression asDateNanos(Expression value, AnalyzerContext context) {
+            return value.dataType() == DATE_NANOS ? value : new ToDateNanos(value.source(), value, context.configuration());
         }
 
         /**

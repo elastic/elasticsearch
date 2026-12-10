@@ -72,6 +72,8 @@ import static org.hamcrest.Matchers.startsWith;
  *     <li>{@code ne_rt_mix}: two indices, one defines {@code items.calc} as a runtime field and the other maps it as a child of
  *     nested {@code items}.</li>
  *     <li>{@code ne_rt_types}: as {@code ne_rt_mix}, but the child is a {@code keyword} and the runtime field a {@code long}.</li>
+ *     <li>{@code ne_rt_dates}: two indices, one defines {@code items.ts} as a runtime {@code date} and the other maps it as a
+ *     {@code date_nanos} child of nested {@code items}.</li>
  *     <li>{@code ne_rt_cross}: two indices, one defines {@code items.a} as a runtime field and maps {@code items.b} as a child of
  *     nested {@code items}, and the other the other way around.</li>
  *     <li>{@code ne_rt_names}: as {@code ne_rt_mix}, for two names, {@code items.v} and {@code items.v$1}.</li>
@@ -496,6 +498,12 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         assertThat(evals, is(empty()));
     }
 
+    public void testRuntimeDateAndChildDateNanosAreReadAsDateNanos() {
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne_rt_dates | NESTED_EXPAND items | KEEP id, items.ts");
+        assertThat(names(plan.output()), contains("id", "items.ts"));
+        assertThat(types(plan.output()), contains(DataType.KEYWORD, DataType.DATE_NANOS));
+    }
+
     public void testRuntimeFieldInOneIndexAndChildOfAnotherTypeInAnotherDoesNotStopAnExpansionThatDoesNotUseIt() {
         LogicalPlan plan = nestedAnalyzer().query("FROM ne_rt_types | NESTED_EXPAND items | KEEP id");
         assertThat(names(plan.output()), contains("id"));
@@ -732,6 +740,7 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
                     )
                 )
             )
+            .addIndex("ne_rt_dates", resolution("ne_rt_dates", datesIndex("ne_rt_dates_a", "date", "date_nanos")))
             .addIndex("ne_ts", resolution("ne_ts", timeSeriesIndex()))
             .addLookupIndex(
                 "ne_lookup",
@@ -758,6 +767,25 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
             )
             .stripErrorPrefix(true)
             .minimumTransportVersion(minimumVersion);
+    }
+
+    /** A runtime {@code items.ts} of {@code runtimeType} in one index and a nested child of {@code childType} in another. */
+    private static FieldCapabilitiesIndexResponse[] datesIndex(String runtimeIndex, String runtimeType, String childType) {
+        return new FieldCapabilitiesIndexResponse[] {
+            index(
+                runtimeIndex,
+                IndexMode.STANDARD,
+                field("id", "keyword"),
+                field("items", "nested"),
+                new IndexFieldCapabilitiesBuilder("items.ts", runtimeType).isRuntimeField(true).build()
+            ),
+            index(
+                runtimeIndex + "_child",
+                IndexMode.STANDARD,
+                field("id", "keyword"),
+                field("items", "nested"),
+                field("items.ts", childType)
+            ) };
     }
 
     private static FieldCapabilitiesIndexResponse nestedIndex() {

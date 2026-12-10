@@ -710,6 +710,61 @@ setup:
   - match: { values: [[1, "red"], [2, "blue"]] }
 
 ---
+"A runtime date in one index and a nested date_nanos child in another are read as date_nanos":
+  - do:
+      indices.create:
+        index: ne_dates_runtime
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            runtime:
+              items.ts:
+                type: date
+                script:
+                  source: "emit(doc['parent_ts'].value.toInstant().toEpochMilli())"
+            properties:
+              id:
+                type: keyword
+              parent_ts:
+                type: date
+              items:
+                type: nested
+                properties:
+                  qty:
+                    type: long
+  - do:
+      indices.create:
+        index: ne_dates_nanos
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              id:
+                type: keyword
+              items:
+                type: nested
+                properties:
+                  ts:
+                    type: date_nanos
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "ne_dates_runtime", "_id": "1" } }
+          - { "id": "r", "parent_ts": "2024-01-02T00:00:00Z", "items": [ { "qty": 1 }, { "qty": 2 } ] }
+          - { "index": { "_index": "ne_dates_nanos", "_id": "1" } }
+          - { "id": "n", "items": [ { "ts": "2024-01-03T00:00:00.000000001Z" }, { "ts": "2024-01-01T00:00:00.000000001Z" } ] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_dates_runtime, ne_dates_nanos | NESTED_EXPAND items | KEEP id, items.ts | SORT items.ts | LIMIT 10'
+  - match: { columns.1.name: items.ts }
+  - match: { columns.1.type: date_nanos }
+  - match: { values: [["n", "2024-01-01T00:00:00.000000001Z"], ["r", "2024-01-02T00:00:00.000Z"], ["r", "2024-01-02T00:00:00.000Z"], ["n", "2024-01-03T00:00:00.000000001Z"]] }
+
+---
 "A runtime field hides a key of a nested flattened field of the same name in its own index":
   - requires:
       test_runner_features: [capabilities]

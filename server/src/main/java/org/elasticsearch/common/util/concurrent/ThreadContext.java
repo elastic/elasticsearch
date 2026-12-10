@@ -207,6 +207,10 @@ public final class ThreadContext implements Writeable {
         if (parentTask != null) {
             threadContextStruct = threadContextStruct.putTransient(Task.PARENT_TASK_CONTEXT, parentTask);
         }
+        final Object restOrigin = context.transientHeaders.get(Task.REST_ORIGIN);
+        if (restOrigin != null) {
+            threadContextStruct = threadContextStruct.putTransient(Task.REST_ORIGIN, restOrigin);
+        }
         setThreadContextStruct(threadContextStruct);
 
         // If the node and thus the threadLocal get closed while this task is still executing, we don't want this runnable to fail with an

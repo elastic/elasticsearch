@@ -378,17 +378,18 @@ public class TaskManagerTests extends ESTestCase {
     }
 
     /**
-     * A registered task becomes the task the thread works on behalf of, and keeps the REST route of the owning request.
+     * A registered task becomes the task the thread works on behalf of, and keeps the REST origin of the owning request.
      */
     public void testRegisterTaskSetsTaskContext() {
         final TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Task.HEADERS_TO_COPY);
         final ThreadContext threadContext = threadPool.getThreadContext();
+        final TaskContext.RestOrigin restOrigin = new TaskContext.RestOrigin("POST /_query", "abc-42");
         try (var ignored = threadContext.stashContext()) {
-            threadContext.putHeader(Task.REST_ROUTE, "POST /_query");
+            threadContext.putTransient(Task.REST_ORIGIN, restOrigin);
             try (var ignored2 = threadContext.newTraceContext()) {
                 final Task parent = taskManager.register("testType", "parentAction", new TestTaskAwareRequest(TaskId.EMPTY_TASK_ID));
                 assertThat(threadContext.getTransient(Task.TASK_CONTEXT), sameInstance(parent.getTaskContext()));
-                assertThat(parent.getHeader(Task.REST_ROUTE), equalTo("POST /_query"));
+                assertThat(parent.getTaskContext().getRestOrigin(), sameInstance(restOrigin));
 
                 try (var ignored3 = threadContext.newTraceContext()) {
                     final Task child = taskManager.register(
@@ -398,7 +399,7 @@ public class TaskManagerTests extends ESTestCase {
                     );
                     assertThat(threadContext.getTransient(Task.TASK_CONTEXT), sameInstance(child.getTaskContext()));
                     assertThat(threadContext.getTransient(Task.PARENT_TASK_CONTEXT), sameInstance(parent.getTaskContext()));
-                    assertThat(child.getHeader(Task.REST_ROUTE), equalTo("POST /_query"));
+                    assertThat(child.getTaskContext().getRestOrigin(), sameInstance(restOrigin));
                     taskManager.unregister(child);
                 }
                 assertThat(threadContext.getTransient(Task.TASK_CONTEXT), sameInstance(parent.getTaskContext()));

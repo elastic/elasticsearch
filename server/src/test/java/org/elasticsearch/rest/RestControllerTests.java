@@ -58,6 +58,7 @@ import org.elasticsearch.rest.RestHandler.Route;
 import org.elasticsearch.rest.action.RestToXContentListener;
 import org.elasticsearch.rest.action.search.RestMultiSearchAction;
 import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskContext;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.telemetry.instrumentation.HttpServerInstrumentation;
 import org.elasticsearch.telemetry.metric.LongCounter;
@@ -398,12 +399,10 @@ public class RestControllerTests extends ESTestCase {
         assertThat(observed.get(), equalTo("test_handler_action"));
     }
 
-    public void testDispatchPutsRouteAndRequestIdIntoThreadContext() {
-        final AtomicReference<String> observedRoute = new AtomicReference<>();
-        final AtomicReference<String> observedRequestId = new AtomicReference<>();
+    public void testDispatchPutsRestOriginIntoThreadContext() {
+        final AtomicReference<TaskContext.RestOrigin> observedOrigin = new AtomicReference<>();
         restController.registerHandler(new Route(GET, "/{index}/_route_test"), (request, channel, client) -> {
-            observedRoute.set(threadContext.getHeader(Task.REST_ROUTE));
-            observedRequestId.set(threadContext.getHeader(Task.REST_REQUEST_ID));
+            observedOrigin.set(threadContext.getTransient(Task.REST_ORIGIN));
             channel.sendResponse(new RestResponse(RestStatus.OK, RestResponse.TEXT_CONTENT_TYPE, BytesArray.EMPTY));
         });
         final RestRequest fakeRequest = new FakeRestRequest.Builder(xContentRegistry()).withPath("/my-index/_route_test").build();
@@ -411,8 +410,8 @@ public class RestControllerTests extends ESTestCase {
 
         restController.dispatchRequest(fakeRequest, channel, threadContext);
 
-        assertThat(observedRoute.get(), equalTo("GET /{index}/_route_test"));
-        assertThat(observedRequestId.get(), endsWith("-" + fakeRequest.getRequestId()));
+        assertThat(observedOrigin.get().route(), equalTo("GET /{index}/_route_test"));
+        assertThat(observedOrigin.get().requestId(), endsWith("-" + fakeRequest.getRequestId()));
     }
 
     public void testDispatchedFailureRecordsHandlerName() throws Exception {

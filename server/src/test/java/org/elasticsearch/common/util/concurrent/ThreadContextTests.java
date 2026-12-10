@@ -1309,6 +1309,18 @@ public class ThreadContextTests extends ESTestCase {
         assertThat(notifications, contains(parent, child, null, child, parent, null));
     }
 
+    public void testStashContextPreservesRestOrigin() {
+        final var threadContext = new ThreadContext(Settings.EMPTY);
+        final TaskContext.RestOrigin restOrigin = new TaskContext.RestOrigin("POST /_query", "abc-42");
+        threadContext.putTransient(Task.REST_ORIGIN, restOrigin);
+        try (var ignored = threadContext.stashContext()) {
+            assertThat(threadContext.getTransient(Task.REST_ORIGIN), sameInstance(restOrigin));
+        }
+        try (var ignored = threadContext.newEmptyContext()) {
+            assertThat(threadContext.getTransient(Task.REST_ORIGIN), nullValue());
+        }
+    }
+
     public void testNewTraceContext() {
         final var threadContext = new ThreadContext(Settings.EMPTY);
 

@@ -31,8 +31,10 @@ import java.util.function.LongFunction;
  * {@code %}, {@code ;} and {@code =} are percent-encoded ({@code %25}, {@code %3B}, {@code %3D}). Parsers must ignore unknown keys,
  * so that keys can be added later:
  * <ul>
- *     <li>{@code rest}: method and route pattern of the REST request owning the task, if any, e.g. {@code POST /_query}</li>
- *     <li>{@code req}: id of the REST request owning the task, if any, shared by all its tasks, including those without parent</li>
+ *     <li>{@code rest}: method and route pattern of the REST request owning the task, e.g. {@code POST /_query}. Only for tasks
+ *     registered on the node that received the request, tasks on other nodes are tied to it by their parent.</li>
+ *     <li>{@code req}: id of the REST request owning the task, along with {@code rest}. Shared by all its tasks on the node that
+ *     received the request, including those without parent</li>
  *     <li>{@code action}: the task's action, e.g. {@code indices:data/read/esql}</li>
  *     <li>{@code task}: the task id, {@code nodeId:id}</li>
  *     <li>{@code parent}: the parent task id, if any, possibly of a task on another node</li>
@@ -44,8 +46,10 @@ import java.util.function.LongFunction;
  * attributed to the outer task. The registration span makes sure that such tasks still show up in the recording with their action
  * and parent if they have subtasks, so that the task tree can be reconstructed. Since that is only known once the task completes,
  * the registration span is emitted when the task is unregistered, back-dated to its registration, or to its unregistration if it
- * was registered before the recording started. It is left out for tasks that neither were the task of a thread context nor had
- * subtasks registered on this node, which are most tasks and would mostly contribute their tag to the size of the recording.
+ * was registered before the recording started. It is left out for tasks without subtasks registered on this node, which are most
+ * tasks and would mostly contribute their tag to the size of the recording, as most of them never get a span of work recorded.
+ * Whether they do is unknown here, async-profiler does not tell whether a span contained a sample. Tasks without subtasks thus only
+ * show up through their spans of work, starting with the first of them rather than with their registration.
  * Subtasks on other nodes go unnoticed, so their parent may be missing from the recording of its node.
  */
 class TaskSpanRecorder implements ThreadContext.TaskContextListener, AddedTaskListener, RemovedTaskListener {
@@ -71,12 +75,7 @@ class TaskSpanRecorder implements ThreadContext.TaskContextListener, AddedTaskLi
          * Profiler timestamp of the registration of the task, {@code 0} if registered before the recording started.
          */
         long registeredAt;
-        volatile boolean active;
         volatile boolean hasSubtasks;
-
-        boolean recordsRegistration() {
-            return active || hasSubtasks;
-        }
     }
 
     private final ThreadLocal<ThreadState> threadStates = ThreadLocal.withInitial(ThreadState::new);
@@ -100,12 +99,6 @@ class TaskSpanRecorder implements ThreadContext.TaskContextListener, AddedTaskLi
         state.task = task;
         // 0 if async-profiler is not recording
         state.start = task == null ? 0 : Span.start();
-        if (state.start != 0) {
-            final TaskState taskState = taskState(task);
-            if (taskState.active == false) {
-                taskState.active = true;
-            }
-        }
     }
 
     @Override
@@ -123,6 +116,7 @@ class TaskSpanRecorder implements ThreadContext.TaskContextListener, AddedTaskLi
             final Task parentTask = localTasks.apply(parent.getId());
             if (parentTask != null) {
                 final TaskState parentState = taskState(parentTask.getTaskContext());
+                // if check to avoid frequent volatile writes (memory fence)
                 if (parentState.hasSubtasks == false) {
                     parentState.hasSubtasks = true;
                 }
@@ -133,11 +127,13 @@ class TaskSpanRecorder implements ThreadContext.TaskContextListener, AddedTaskLi
     @Override
     public void onRemoved(Task task) {
         final TaskContext context = task.getTaskContext();
-        if (context.getProfilerState() instanceof TaskState taskState && taskState.recordsRegistration()) {
+        if (context.getProfilerState() instanceof TaskState taskState && taskState.hasSubtasks) {
+            // Emit a zero-length registration span for this task if it has sub-tasks
+            // This ensures that the tree of tasks in the JFR isn't missing any nodes for reconstruction
+            // We don't emit registrations spans for every task as that bloats the size of the JFR too much
             final long now = Span.start();
             if (now != 0) {
                 final long registeredAt = taskState.registeredAt != 0 ? taskState.registeredAt : now;
-                // unlike spans of work, recorded regardless of whether it contains profiling samples
                 Span.emit(registeredAt, registeredAt, cachedTag(context));
             }
         }
@@ -168,13 +164,10 @@ class TaskSpanRecorder implements ThreadContext.TaskContextListener, AddedTaskLi
 
     String tag(TaskContext task) {
         final StringBuilder tag = new StringBuilder(128);
-        final String restRoute = task.getHeader(Task.REST_ROUTE);
-        if (restRoute != null) {
-            appendValue(tag.append("rest="), restRoute).append(';');
-        }
-        final String restRequestId = task.getHeader(Task.REST_REQUEST_ID);
-        if (restRequestId != null) {
-            appendValue(tag.append("req="), restRequestId).append(';');
+        final TaskContext.RestOrigin restOrigin = task.getRestOrigin();
+        if (restOrigin != null) {
+            appendValue(tag.append("rest="), restOrigin.route()).append(';');
+            appendValue(tag.append("req="), restOrigin.requestId()).append(';');
         }
         appendValue(tag.append("action="), task.getAction());
         appendValue(tag.append(";task="), localNodeId + ':' + task.getId());

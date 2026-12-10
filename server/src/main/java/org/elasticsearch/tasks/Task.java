@@ -81,18 +81,11 @@ public class Task implements Traceable {
     public static final String PARENT_APM_TRACE_CONTEXT = "parent_" + Task.APM_TRACE_CONTEXT;
 
     /**
-     * Request header holding the REST route (method and path pattern, e.g. {@code POST /{index}/_search}) of the REST request that
-     * caused the current work. It is set by the {@link org.elasticsearch.rest.RestController} and propagated along with the
-     * thread context, including to other nodes, so tasks can be attributed to the REST endpoint that owns them.
+     * Transient header holding the {@link TaskContext.RestOrigin} of the REST request that caused the current work. It is set by the
+     * {@link org.elasticsearch.rest.RestController} and, being transient, stays on the node that received the request. Tasks registered
+     * in its context keep it, see {@link TaskContext#getRestOrigin()}.
      */
-    public static final String REST_ROUTE = "rest.route";
-
-    /**
-     * Request header holding an id of the REST request that caused the current work, unique across nodes. Like {@link #REST_ROUTE},
-     * it is set by the {@link org.elasticsearch.rest.RestController} and propagated along with the thread context. It ties together
-     * all tasks of a REST request, including tasks that are registered without a parent task.
-     */
-    public static final String REST_REQUEST_ID = "rest.request_id";
+    public static final String REST_ORIGIN = "rest.origin";
 
     /**
      * Transient header holding the {@link TaskContext} of the task the current thread is working on behalf of. Set when a task is
@@ -108,9 +101,7 @@ public class Task implements Traceable {
         TRACE_PARENT_HTTP_HEADER,
         TRACE_ID,
         X_ELASTIC_PRODUCT_ORIGIN_HTTP_HEADER,
-        X_ELASTIC_PROJECT_ID_HTTP_HEADER,
-        REST_ROUTE,
-        REST_REQUEST_ID
+        X_ELASTIC_PROJECT_ID_HTTP_HEADER
     );
 
     /**

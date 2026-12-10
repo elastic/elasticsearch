@@ -18,7 +18,6 @@ import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.common.Strings;
-import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.bytes.BytesArray;
@@ -44,6 +43,7 @@ import org.elasticsearch.http.HttpServerTransport;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.rest.RestHandler.Route;
 import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskContext;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.telemetry.instrumentation.HttpServerInstrumentation;
 import org.elasticsearch.telemetry.metric.LongCounter;
@@ -100,8 +100,6 @@ public class RestController implements HttpServerTransport.Dispatcher {
     public static final String REQUEST_METHOD_KEY = "es_rest_request_method";
     public static final String ERROR_TRACE_PARAM = "error_trace";
     public static final boolean ERROR_TRACE_DEFAULT = false;
-    // RestRequest ids are only unique within a JVM, the prefix makes Task.REST_REQUEST_ID unique across nodes
-    private static final String REST_REQUEST_ID_PREFIX = UUIDs.randomBase64UUID() + "-";
 
     static {
         try (InputStream stream = RestController.class.getResourceAsStream("/config/favicon.ico")) {
@@ -746,12 +744,7 @@ public class RestController implements HttpServerTransport.Dispatcher {
                 } else {
                     startInstrumentation(channel, handlers.getPath());
                     // record the route and request ID for annotating profiling data with it
-                    if (threadContext.getHeader(Task.REST_ROUTE) == null) {
-                        threadContext.putHeader(Task.REST_ROUTE, requestMethod.name() + " " + handlers.getPath());
-                    }
-                    if (threadContext.getHeader(Task.REST_REQUEST_ID) == null) {
-                        threadContext.putHeader(Task.REST_REQUEST_ID, REST_REQUEST_ID_PREFIX + request.getRequestId());
-                    }
+                    TaskContext.storeRestOrigin(threadContext, requestMethod.name(), handlers.getPath(), request.getRequestId());
                     var decoratedChannel = new MeteringRestChannelDecorator(channel, requestsCounter, handler.getConcreteRestHandler());
                     maybeAggregateAndDispatchRequest(request, decoratedChannel, handler, handlers, threadContext);
                     return;

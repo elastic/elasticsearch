@@ -33,8 +33,9 @@ public class TaskSpanRecorderTests extends ESTestCase {
             "indices:data/read/esql",
             "",
             TaskId.EMPTY_TASK_ID,
-            Map.of(Task.REST_ROUTE, "POST /_query", Task.REST_REQUEST_ID, "abc-42", Task.TRACE_ID, "0af7651916cd43dd8448eb211c80319c")
+            Map.of(Task.TRACE_ID, "0af7651916cd43dd8448eb211c80319c")
         );
+        task.getTaskContext().setRestOrigin(new TaskContext.RestOrigin("POST /_query", "abc-42"));
         assertThat(
             recorder.tag(task.getTaskContext()),
             equalTo("rest=POST /_query;req=abc-42;action=indices:data/read/esql;task=node-1:7;trace=0af7651916cd43dd8448eb211c80319c")
@@ -47,14 +48,8 @@ public class TaskSpanRecorderTests extends ESTestCase {
     }
 
     public void testTagValuesArePercentEncoded() {
-        Task task = new Task(
-            9,
-            "transport",
-            "indices:data/read/search",
-            "",
-            TaskId.EMPTY_TASK_ID,
-            Map.of(Task.REST_ROUTE, "GET /a;b", Task.REST_REQUEST_ID, "x=1%")
-        );
+        Task task = new Task(9, "transport", "indices:data/read/search", "", TaskId.EMPTY_TASK_ID, Map.of());
+        task.getTaskContext().setRestOrigin(new TaskContext.RestOrigin("GET /a;b", "x=1%"));
         assertThat(
             recorder.tag(task.getTaskContext()),
             equalTo("rest=GET /a%3Bb;req=x%3D1%25;action=indices:data/read/search;task=node-1:9")
@@ -83,8 +78,7 @@ public class TaskSpanRecorderTests extends ESTestCase {
     }
 
     /**
-     * Only tasks with subtasks on this node record their registration without having been the task of a thread context, and their
-     * tag is not built before it is needed.
+     * Only tasks with subtasks on this node record their registration, and the tag is not built before it is needed.
      */
     public void testRegistrationIsRecordedForTasksWithLocalSubtasks() {
         Task parent = new Task(11, "transport", "esql_compute_group", "", TaskId.EMPTY_TASK_ID, Map.of());
@@ -96,10 +90,10 @@ public class TaskSpanRecorderTests extends ESTestCase {
 
         TaskSpanRecorder.TaskState parentState = TaskSpanRecorder.taskState(parent.getTaskContext());
         assertThat(parentState.registeredAt, equalTo(100L));
-        assertTrue(parentState.recordsRegistration());
+        assertTrue(parentState.hasSubtasks);
         TaskSpanRecorder.TaskState childState = TaskSpanRecorder.taskState(child.getTaskContext());
         assertThat(childState.registeredAt, equalTo(200L));
-        assertFalse(childState.recordsRegistration());
+        assertFalse(childState.hasSubtasks);
         assertNull(childState.tag);
     }
 
@@ -109,6 +103,6 @@ public class TaskSpanRecorderTests extends ESTestCase {
         recorder.onAdded(parent.getTaskContext(), 100);
         Task child = new Task(14, "transport", "indices:data/read/esql/data", "", new TaskId("node-2", 13), Map.of());
         recorder.onAdded(child.getTaskContext(), 200);
-        assertFalse(TaskSpanRecorder.taskState(parent.getTaskContext()).recordsRegistration());
+        assertFalse(TaskSpanRecorder.taskState(parent.getTaskContext()).hasSubtasks);
     }
 }

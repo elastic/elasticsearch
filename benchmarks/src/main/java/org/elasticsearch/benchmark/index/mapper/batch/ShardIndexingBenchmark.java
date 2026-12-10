@@ -192,7 +192,8 @@ public class ShardIndexingBenchmark {
                 "scaled_float.dense",
                 "date.str",
                 "pattern_text.str",
-                "pattern_text.preparsed" }
+                "pattern_text.preparsed",
+                "typed_pattern_text.typed" }
         )
         public String shape;
 
@@ -270,7 +271,8 @@ public class ShardIndexingBenchmark {
                 "date.str",
                 "pattern_text.str",
                 "pattern_text.preparsed",
-                "pattern_text.mixed" }
+                "pattern_text.mixed",
+                "typed_pattern_text.typed" }
         )
         public String shape;
 

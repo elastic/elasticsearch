@@ -127,6 +127,7 @@ public final class Shapes {
         add(shapes, patternTextStrings());
         add(shapes, patternTextPreParsed());
         add(shapes, patternTextMixed());
+        add(shapes, typedPatternText());
         return Collections.unmodifiableMap(shapes);
     }
 
@@ -201,6 +202,23 @@ public final class Shapes {
             new PatternTextDocs(PatternTextDocs.Form.MIXED),
             EnumSet.of(Feature.DENSE),
             Expect.FALLBACK_MAP,
+            List.of(new LogsDBPlugin(Settings.EMPTY))
+        );
+    }
+
+    /**
+     * The log lines of {@code pattern_text.preparsed}, with the same spans, sent to a {@code typed_pattern_text} field as carriers
+     * whose spans have the argument types and whose {@code values} hold the typed values, so that numbers, addresses and hex ids
+     * go to typed sub-fields.
+     */
+    private static BenchShape typedPatternText() {
+        return new BenchShape(
+            "typed_pattern_text.typed",
+            IndexMode.COLUMNAR,
+            mapping(new String[] { PatternTextDocs.FIELD }, "typed_pattern_text", Map.of()),
+            new PatternTextDocs(PatternTextDocs.Form.TYPED),
+            EnumSet.of(Feature.DENSE),
+            Expect.COLUMN,
             List.of(new LogsDBPlugin(Settings.EMPTY))
         );
     }
@@ -502,7 +520,9 @@ public final class Shapes {
             STRING,
             PRE_PARSED,
             /** Even documents carry a string, odd ones a pre-parsed object. */
-            MIXED
+            MIXED,
+            /** Carriers with typed spans and values, for {@code typed_pattern_text}. */
+            TYPED
         }
 
         private static final LogTemplate[] TEMPLATES = {
@@ -526,10 +546,12 @@ public final class Shapes {
             int template = r.nextInt(TEMPLATES.length);
             boolean preParsed = switch (form) {
                 case STRING -> false;
-                case PRE_PARSED -> true;
+                case PRE_PARSED, TYPED -> true;
                 case MIXED -> doc % 2 == 1;
             };
-            if (preParsed) {
+            if (form == Form.TYPED) {
+                TEMPLATES[template].writeTyped(b, FIELD, TEMPLATE_IDS[template], r);
+            } else if (preParsed) {
                 TEMPLATES[template].writePreParsed(b, FIELD, TEMPLATE_IDS[template], r);
             } else {
                 b.field(FIELD, TEMPLATES[template].message(r));
@@ -581,41 +603,95 @@ public final class Shapes {
             String encodedSpans = Base64.getEncoder().encodeToString(Arrays.copyOf(spans, out.getPosition()));
             b.startObject(field).field("message", message.toString()).field("id", id).field("spans", encodedSpans).endObject();
         }
+
+        /**
+         * Writes a {@code typed_pattern_text} carrier: the spans of {@link #writePreParsed}, from the same random draws, with each
+         * argument's type, and the {@code values} records of the typed ones, as a producer that parsed the line would send them.
+         */
+        void writeTyped(XContentBuilder b, String field, String id, Random r) throws IOException {
+            StringBuilder message = new StringBuilder(literals.get(0));
+            byte[] spans = new byte[args.size() * 11];
+            byte[] values = new byte[args.size() * 10];
+            ByteArrayDataOutput spansOut = new ByteArrayDataOutput(spans);
+            ByteArrayDataOutput valuesOut = new ByteArrayDataOutput(values);
+            int previousEnd = 0;
+            for (int i = 0; i < args.size(); i++) {
+                int start = message.length();
+                LogArg arg = args.get(i);
+                String text = arg.next(r);
+                message.append(text);
+                spansOut.writeVInt(start - previousEnd);
+                spansOut.writeVInt(text.length());
+                spansOut.writeByte(arg.type);
+                arg.writeValue(valuesOut, text);
+                previousEnd = message.length();
+                message.append(literals.get(i + 1));
+            }
+            b.startObject(field)
+                .field("message", message.toString())
+                .field("id", id)
+                .field("spans", Base64.getEncoder().encodeToString(Arrays.copyOf(spans, spansOut.getPosition())))
+                .field("values", Base64.getEncoder().encodeToString(Arrays.copyOf(values, valuesOut.getPosition())))
+                .endObject();
+        }
     }
 
+    /** An argument of a {@link LogTemplate}, with the type byte and the {@code values} record a typed producer sends for it. */
     private enum LogArg {
-        INT {
+        INT('I') {
             @Override
             String next(Random r) {
                 return Integer.toString(r.nextInt(100_000));
             }
+
+            @Override
+            void writeValue(ByteArrayDataOutput out, String text) throws IOException {
+                // zigzag of a non-negative value
+                out.writeVLong(Long.parseLong(text) << 1);
+            }
         },
-        BLOCK {
+        BLOCK('A') {
             @Override
             String next(Random r) {
                 return "blk_" + (r.nextLong() & Long.MAX_VALUE);
             }
         },
-        IP {
+        IP('4') {
             @Override
             String next(Random r) {
                 return "10." + r.nextInt(256) + "." + r.nextInt(256) + "." + r.nextInt(256);
             }
+
+            @Override
+            void writeValue(ByteArrayDataOutput out, String text) throws IOException {
+                for (String octet : text.split("\\.")) {
+                    out.writeByte((byte) Integer.parseInt(octet));
+                }
+            }
         },
-        MILLIS {
+        MILLIS('A') {
             @Override
             String next(Random r) {
                 return r.nextInt(10_000) + "ms";
             }
         },
-        HEX {
+        HEX('H') {
             @Override
             String next(Random r) {
                 return "0x" + Integer.toHexString(r.nextInt());
             }
         };
 
+        final byte type;
+
+        LogArg(char type) {
+            this.type = (byte) type;
+        }
+
         abstract String next(Random r);
+
+        /** Writes the {@code values} record of an argument with text {@code text}; text arguments have none. */
+        void writeValue(ByteArrayDataOutput out, String text) throws IOException {}
     }
 
     public static final class NumericShapeBuilder {

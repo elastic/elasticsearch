@@ -388,7 +388,8 @@ public class Join extends BinaryPlan implements PostAnalysisVerificationAware, S
                     if (plan instanceof PipelineBreaker
                         || (plan instanceof ExecutesOn ex && ex.executesOn() == ExecuteLocation.COORDINATOR)) {
                         String reason = plan instanceof HashJoin hashJoin && hashJoin.buildSideIsSeparateQuery()
-                            ? "; this JOIN on a subquery runs on the coordinating cluster; move LOOKUP JOIN before the join or use [_coordinator:]"
+                            ? "; this JOIN on a subquery runs on the coordinating cluster; "
+                                + "move LOOKUP JOIN before the join or use [_coordinator:]"
                             : "";
                         failures.add(
                             fail(

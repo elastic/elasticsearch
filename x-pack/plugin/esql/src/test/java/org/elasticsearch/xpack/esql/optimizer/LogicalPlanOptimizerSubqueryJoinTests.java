@@ -145,11 +145,13 @@ public class LogicalPlanOptimizerSubqueryJoinTests extends AbstractLogicalPlanOp
                 "LOOKUP JOIN languages_lookup ON language_code",
                 "LOOKUP JOIN with remote indices can't be executed after ["
                     + join
-                    + "]@3:3; this JOIN on a subquery runs on the coordinating cluster; move LOOKUP JOIN before the join or use [_coordinator:]",
+                    + "]@3:3; this JOIN on a subquery runs on the coordinating cluster; "
+                    + "move LOOKUP JOIN before the join or use [_coordinator:]",
                 "ENRICH _remote:languages_remote ON language_code",
                 "ENRICH with remote policy can't be executed after ["
                     + join
-                    + "]@3:3; this JOIN on a subquery runs on the coordinating cluster; move ENRICH before the join or use [_coordinator:]"
+                    + "]@3:3; this JOIN on a subquery runs on the coordinating cluster; "
+                    + "move ENRICH before the join or use [_coordinator:]"
             ).entrySet()) {
                 VerificationException e = expectThrows(VerificationException.class, () -> optimize(analyzer.query(Strings.format("""
                     FROM test,remote:test

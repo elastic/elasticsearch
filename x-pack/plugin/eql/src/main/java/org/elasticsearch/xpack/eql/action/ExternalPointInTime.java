@@ -8,11 +8,16 @@
 package org.elasticsearch.xpack.eql.action;
 
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.core.Nullable;
 
-import java.util.List;
+import java.util.Set;
 import java.util.function.Consumer;
 
-public record ExternalPointInTime(BytesReference id, int totalShards, int skippedShards, Consumer<BytesReference> idConsumer) {
+/**
+ * A point in time EQL searches but never opens or closes. Its owner opens it unsliced, with an index filter EQL's filter implies;
+ * EQL reports no shard counts for it, and searches only the {@code indices} its own pattern resolves to.
+ */
+public record ExternalPointInTime(BytesReference id, Consumer<BytesReference> idConsumer, @Nullable Set<String> indices) {
 
     public ExternalPointInTime {
         if (id == null) {
@@ -23,7 +28,11 @@ public record ExternalPointInTime(BytesReference id, int totalShards, int skippe
         }
     }
 
-    public List<EqlClusterShards> clusterShards() {
-        return EqlClusterShards.from(totalShards, totalShards, skippedShards, 0, null);
+    public ExternalPointInTime(BytesReference id, Consumer<BytesReference> idConsumer) {
+        this(id, idConsumer, null);
+    }
+
+    public ExternalPointInTime withIndices(Set<String> resolvedIndices) {
+        return new ExternalPointInTime(id, idConsumer, Set.copyOf(resolvedIndices));
     }
 }

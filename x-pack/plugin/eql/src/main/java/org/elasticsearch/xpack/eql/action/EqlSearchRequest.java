@@ -11,8 +11,10 @@ import org.elasticsearch.action.IndicesRequest;
 import org.elasticsearch.action.ResolvedIndexExpressions;
 import org.elasticsearch.action.UntypedActionRequest;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
+import org.elasticsearch.action.search.SearchContextId;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
@@ -243,8 +245,31 @@ public class EqlSearchRequest extends UntypedActionRequest implements IndicesReq
                     }
                 }
             }
+            validationException = validateLocalPointInTime(externalPointInTime.id(), validationException);
         }
 
+        return validationException;
+    }
+
+    // searches are routed by the point in time id, so a remote context in it is searched even when every requested index is local
+    private static ActionRequestValidationException validateLocalPointInTime(
+        BytesReference pointInTimeId,
+        ActionRequestValidationException validationException
+    ) {
+        String[] pitIndices;
+        try {
+            pitIndices = SearchContextId.decodeIndices(pointInTimeId);
+        } catch (IllegalArgumentException e) {
+            return addValidationError("invalid external point in time id: " + e.getMessage(), validationException);
+        }
+        for (String index : pitIndices) {
+            if (RemoteClusterAware.isRemoteIndexName(index)) {
+                return addValidationError(
+                    "the external point in time holds remote index [" + index + "], which is not supported",
+                    validationException
+                );
+            }
+        }
         return validationException;
     }
 

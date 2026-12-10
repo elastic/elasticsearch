@@ -28,8 +28,7 @@ class SamplePayload extends AbstractPayload {
         boolean timedOut,
         TimeValue timeTook,
         List<ShardSearchFailure> shardFailures,
-        List<EqlClusterShards> clusterShards,
-        boolean withDocReferences
+        List<EqlClusterShards> clusterShards
     ) {
         super(timedOut, timeTook, shardFailures, clusterShards);
         values = new ArrayList<>(samples.size());
@@ -38,19 +37,31 @@ class SamplePayload extends AbstractPayload {
             Sample s = samples.get(i);
             List<SearchHit> hits = docs.get(i);
             List<Event> events = new ArrayList<>(hits.size());
-            for (int j = 0; j < hits.size(); j++) {
-                SearchHit hit = hits.get(j);
+            for (SearchHit hit : hits) {
                 try {
                     // Event(SearchHit) owns _source and fetch fields; then release the hit.
-                    events.add(new Event(hit, withDocReferences));
-                } catch (RuntimeException e) {
-                    FetchedHits.releaseRowsFrom(docs, i, j + 1);
-                    throw e;
+                    events.add(new Event(hit));
                 } finally {
                     hit.decRef();
                 }
             }
             values.add(new org.elasticsearch.xpack.eql.action.EqlSearchResponse.Sequence(s.key().asList(), events));
+        }
+    }
+
+    SamplePayload(
+        List<Sample> samples,
+        boolean timedOut,
+        TimeValue timeTook,
+        List<ShardSearchFailure> shardFailures,
+        List<EqlClusterShards> clusterShards
+    ) {
+        super(timedOut, timeTook, shardFailures, clusterShards);
+        values = new ArrayList<>(samples.size());
+        for (Sample s : samples) {
+            values.add(
+                new org.elasticsearch.xpack.eql.action.EqlSearchResponse.Sequence(s.key().asList(), FetchedHits.referencedEvents(s.hits()))
+            );
         }
     }
 

@@ -34,7 +34,7 @@ public record EventDocReference(ShardId shardId, int doc) implements Writeable {
         out.writeVInt(doc);
     }
 
-    static EventDocReference of(SearchHit hit) {
+    public static EventDocReference of(SearchHit hit) {
         if (hit.getShard() == null) {
             throw new IllegalStateException("hit [" + hit.getId() + "] has no shard");
         }

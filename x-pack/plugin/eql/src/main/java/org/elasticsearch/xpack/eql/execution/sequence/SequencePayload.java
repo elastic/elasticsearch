@@ -29,8 +29,7 @@ class SequencePayload extends AbstractPayload {
         boolean timedOut,
         TimeValue timeTook,
         List<ShardSearchFailure> shardFailures,
-        List<EqlClusterShards> clusterShards,
-        boolean withDocReferences
+        List<EqlClusterShards> clusterShards
     ) {
         super(timedOut, timeTook, shardFailures, clusterShards);
         values = new ArrayList<>(sequences.size());
@@ -39,17 +38,13 @@ class SequencePayload extends AbstractPayload {
             Sequence s = sequences.get(i);
             List<SearchHit> hits = docs.get(i);
             List<Event> events = new ArrayList<>(hits.size());
-            for (int j = 0; j < hits.size(); j++) {
-                SearchHit hit = hits.get(j);
+            for (SearchHit hit : hits) {
                 if (hit == null) {
                     events.add(Event.MISSING_EVENT);
                 } else {
                     try {
                         // Event(SearchHit) owns _source and fetch fields; then release the hit.
-                        events.add(new Event(hit, withDocReferences));
-                    } catch (RuntimeException e) {
-                        FetchedHits.releaseRowsFrom(docs, i, j + 1);
-                        throw e;
+                        events.add(new Event(hit));
                     } finally {
                         hit.decRef();
                     }
@@ -57,6 +52,20 @@ class SequencePayload extends AbstractPayload {
 
             }
             values.add(new EqlSearchResponse.Sequence(s.key().asList(), events));
+        }
+    }
+
+    SequencePayload(
+        List<Sequence> sequences,
+        boolean timedOut,
+        TimeValue timeTook,
+        List<ShardSearchFailure> shardFailures,
+        List<EqlClusterShards> clusterShards
+    ) {
+        super(timedOut, timeTook, shardFailures, clusterShards);
+        values = new ArrayList<>(sequences.size());
+        for (Sequence s : sequences) {
+            values.add(new EqlSearchResponse.Sequence(s.key().asList(), FetchedHits.referencedEvents(s.hits())));
         }
     }
 

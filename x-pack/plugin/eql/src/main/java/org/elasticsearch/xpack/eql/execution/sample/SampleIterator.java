@@ -246,7 +246,7 @@ public class SampleIterator implements Executable {
                     List<List<SearchHit>> matches = matchSamples(sample, maxCriteria, maxSamplesPerKey);
                     for (List<SearchHit> match : matches) {
                         if (samples.size() < limit.limit()) {
-                            samples.add(new Sample(sampleKeys.get(responseIndex / maxCriteria), match));
+                            samples.add(new Sample(sampleKeys.get(responseIndex / maxCriteria), match, client.usesExternalPointInTime()));
                         }
                         if (samples.size() == limit.limit()) {
                             payload(delegate);
@@ -308,6 +308,19 @@ public class SampleIterator implements Executable {
             return;
         }
 
+        if (client.usesExternalPointInTime()) {
+            List<ShardSearchFailure> failures = mergeShardFailures(shardFailures, client.fetchedShardFailures());
+            listener.onResponse(
+                new SamplePayload(
+                    samples,
+                    false,
+                    timeTook(),
+                    failures,
+                    EqlClusterShards.withSearchFailures(client.clusterShards(), failures, client.pitUnavailableShards())
+                )
+            );
+            return;
+        }
         // get results through search (to keep using PIT)
         client.fetchHits(hits(samples), ActionListeners.map(listener, listOfHits -> samplesFromFetch(samples, listOfHits)));
     }
@@ -326,8 +339,7 @@ public class SampleIterator implements Executable {
             false,
             timeTook(),
             failures,
-            EqlClusterShards.withSearchFailures(client.clusterShards(), failures, client.pitUnavailableShards()),
-            client.usesExternalPointInTime()
+            EqlClusterShards.withSearchFailures(client.clusterShards(), failures, client.pitUnavailableShards())
         );
     }
 

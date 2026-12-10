@@ -13,6 +13,7 @@ import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.transport.RemoteClusterAware.QualifiedIndexExpression;
+import org.elasticsearch.xpack.eql.action.EqlSearchResponse.Event;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -89,16 +90,23 @@ public final class FetchedHits {
         return fetched;
     }
 
+    public static List<Event> referencedEvents(List<HitReference> references) {
+        List<Event> events = new ArrayList<>(references.size());
+        for (HitReference reference : references) {
+            if (reference == null) {
+                events.add(Event.MISSING_EVENT);
+            } else {
+                assert reference.docReference() != null : "no document reference for " + reference;
+                events.add(new Event(reference.index(), reference.id(), null, null, false, reference.docReference()));
+            }
+        }
+        return events;
+    }
+
     public static void releaseRows(List<List<SearchHit>> rows) {
         for (List<SearchHit> row : rows) {
             release(row);
         }
-    }
-
-    public static void releaseRowsFrom(List<List<SearchHit>> rows, int row, int column) {
-        List<SearchHit> first = rows.get(row);
-        release(first.subList(column, first.size()));
-        releaseRows(rows.subList(row + 1, rows.size()));
     }
 
     private static boolean missingHit(List<SearchHit> row) {

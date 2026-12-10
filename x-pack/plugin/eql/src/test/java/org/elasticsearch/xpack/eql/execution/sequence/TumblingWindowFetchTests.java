@@ -6,17 +6,15 @@
 
 package org.elasticsearch.xpack.eql.execution.sequence;
 
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.ShardId;
-import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.SearchShardTarget;
-import org.elasticsearch.search.SearchSortValues;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
-import org.elasticsearch.search.sort.ShardDocSortField;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.eql.action.EqlClusterShards;
 import org.elasticsearch.xpack.eql.action.EqlSearchResponse;
@@ -36,7 +34,6 @@ import java.util.List;
 import java.util.Set;
 
 import static org.elasticsearch.index.query.QueryBuilders.matchAllQuery;
-import static org.elasticsearch.search.DocValueFormat.RAW;
 
 public class TumblingWindowFetchTests extends ESTestCase {
 
@@ -141,41 +138,54 @@ public class TumblingWindowFetchTests extends ESTestCase {
         assertFalse(kept.hasReferences());
     }
 
-    public void testSequenceEventsOnAnExternalPointInTimeCarryDocReferences() {
-        SearchHit first = hit("e0", 7);
-        SearchHit last = hit("e2", 9);
-        Payload payload = window(externalPointInTimeClient(), new boolean[] { false, true, false }, false, true).sequencesFromFetch(
-            completed(sequence("k", "1", "3")),
-            List.of(List.of(first, last))
+    public void testSequencesOnAnExternalPointInTimeReferenceTheMatchedDocuments() {
+        EventDocReference first = new EventDocReference(SHARD, 7);
+        EventDocReference last = new EventDocReference(new ShardId("logs", IndexMetadata.INDEX_UUID_NA_VALUE, 1), 9);
+        Sequence sequence = new Sequence(
+            new SequenceKey("k"),
+            3,
+            0,
+            new Ordinal(Timestamp.of("1"), null, 1L),
+            new HitReference("logs", "e", first)
+        );
+        sequence.putMatch(2, new Ordinal(Timestamp.of("3"), null, 2L), new HitReference("logs", "e", last));
+
+        Payload payload = window(externalPointInTimeClient(), new boolean[] { false, true, false }, false, true).sequencesFromReferences(
+            completed(sequence)
         );
 
         List<EqlSearchResponse.Event> events = ((EqlSearchResponse.Sequence) payload.values().get(0)).events();
-        assertEquals(new EventDocReference(SHARD, 7), events.get(0).docReference());
-        assertNull(events.get(1).docReference());
-        assertEquals(new EventDocReference(SHARD, 9), events.get(2).docReference());
-        assertFalse(first.hasReferences());
-        assertFalse(last.hasReferences());
+        assertEquals(3, events.size());
+        assertEquals(new EqlSearchResponse.Event("logs", "e", null, null, false, first), events.get(0));
+        assertTrue(events.get(1).missing());
+        assertEquals(new EqlSearchResponse.Event("logs", "e", null, null, false, last), events.get(2));
     }
 
-    public void testAHitWithoutADocReferenceReleasesEveryHit() {
-        SearchHit first = hit("kept", 7);
-        SearchHit unsorted = new SearchHit(2, "kept-2");
-        unsorted.shard(new SearchShardTarget("n1", SHARD, null));
-        SearchHit next = hit("other", 9);
-        SearchHit last = hit("other-2", 10);
-        TumblingWindow window = window(externalPointInTimeClient(), new boolean[] { false, false }, false, true);
+    public void testDescendingSequencesOnAnExternalPointInTimeAreReversedLikeFetchedOnes() {
+        Sequence early = referencedSequence("early", "1", "2");
+        Sequence late = referencedSequence("late", "3", "4");
 
-        expectThrows(
-            IllegalStateException.class,
-            () -> window.sequencesFromFetch(
-                completed(sequence("kept", "1", "2"), sequence("other", "3", "4")),
-                List.of(List.of(first, unsorted), List.of(next, last))
-            )
+        Payload payload = window(externalPointInTimeClient(), new boolean[] { false, false }, true, true).sequencesFromReferences(
+            completed(early, late)
         );
 
-        for (SearchHit hit : List.of(first, unsorted, next, last)) {
-            assertFalse(hit.hasReferences());
+        List<Object> keys = new ArrayList<>();
+        for (Object value : payload.values()) {
+            keys.add(((EqlSearchResponse.Sequence) value).joinKeys().get(0));
         }
+        assertEquals(List.of("late", "early"), keys);
+    }
+
+    public void testReferencesToTheSameIdOnTwoShardsAreTwoDocuments() {
+        HitReference onShard0 = new HitReference("logs", "e", new EventDocReference(SHARD, 7));
+        HitReference onShard1 = new HitReference(
+            "logs",
+            "e",
+            new EventDocReference(new ShardId("logs", IndexMetadata.INDEX_UUID_NA_VALUE, 1), 7)
+        );
+        assertNotEquals(onShard0, onShard1);
+        assertEquals(onShard0, new HitReference("logs", "e", new EventDocReference(SHARD, 7)));
+        assertTrue(onShard0.ramBytesUsed() > new HitReference("logs", "e").ramBytesUsed());
     }
 
     private static QueryClient externalPointInTimeClient() {
@@ -184,15 +194,28 @@ public class TumblingWindowFetchTests extends ESTestCase {
             public boolean usesExternalPointInTime() {
                 return true;
             }
+
+            @Override
+            public void fetchHits(Iterable<List<HitReference>> refs, ActionListener<List<List<SearchHit>>> listener) {
+                fail("an external point in time references the matched documents, so nothing is fetched");
+            }
         };
     }
 
-    private static SearchHit hit(String id, int doc) {
-        SearchHit hit = new SearchHit(doc, id);
-        hit.shard(new SearchShardTarget("n1", SHARD, null));
-        long shardDoc = ShardDocSortField.encodeShardAndDoc(randomIntBetween(0, 10), doc);
-        hit.sortValues(new SearchSortValues(new Object[] { randomLong(), shardDoc }, new DocValueFormat[] { RAW, RAW }));
-        return hit;
+    private static Sequence referencedSequence(String key, String startTimestamp, String endTimestamp) {
+        Sequence sequence = new Sequence(
+            new SequenceKey(key),
+            2,
+            0,
+            new Ordinal(Timestamp.of(startTimestamp), null, 1L),
+            new HitReference("logs", key, new EventDocReference(SHARD, 1))
+        );
+        sequence.putMatch(
+            1,
+            new Ordinal(Timestamp.of(endTimestamp), null, 2L),
+            new HitReference("logs", key + "-2", new EventDocReference(SHARD, 2))
+        );
+        return sequence;
     }
 
     private static List<EqlClusterShards> remoteCounts() {

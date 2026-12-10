@@ -13,6 +13,7 @@ import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.logging.DeprecationLogger;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.datasources.DataSourceInventoryVocabulary;
+import org.elasticsearch.xpack.esql.datasources.DatasetByteCache;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.FileSplitProvider;
 import org.elasticsearch.xpack.esql.datasources.FormatNameResolver;
@@ -167,6 +168,20 @@ public class FileDataSourceValidator implements DataSourceValidator {
      * as it did before the key became format-scoped. Production always wires a resolver (see {@code EsqlPlugin}).
      */
     private static final Set<String> DATASET_FIELDS_WITHOUT_FORMAT;
+
+    /**
+     * Data source setting that asks for the data source's reads to go through the node's disk cache, when the node has one. A
+     * setting of the data source rather than of its storage client, so this validator owns it for every remote type: no query
+     * option can turn it on, and two data sources that differ only in it reach the same objects with the same identity.
+     */
+    public static final String CACHE_SETTING = "cache";
+
+    /** Whether data source settings, stored or as planning passed them on, ask for the cache. */
+    public static boolean cacheRequested(Map<String, ?> datasourceSettings) {
+        Object value = datasourceSettings == null ? null : datasourceSettings.get(CACHE_SETTING);
+        return Boolean.TRUE.equals(value) || (value instanceof String s && Boolean.parseBoolean(s.trim().toLowerCase(Locale.ROOT)));
+    }
+
     static {
         Set<String> fields = new HashSet<>(COORDINATOR_DATASET_KEYS);
         fields.add(SCHEMA_SAMPLE_SIZE);
@@ -486,6 +501,7 @@ public class FileDataSourceValidator implements DataSourceValidator {
                     }
                 }
             }
+            raw.remove(CACHE_SETTING);
             // Same split as PUT-as-update: non-secret stored fields as {@code raw}, secret names as preexisting keys.
             DataSourceConfiguration config = configFactory.apply(raw, existingSecretKeys);
             if (config == null) {
@@ -527,6 +543,15 @@ public class FileDataSourceValidator implements DataSourceValidator {
         if (datasourceSettings == null || datasourceSettings.isEmpty()) {
             return Map.of();
         }
+        Boolean cache = null;
+        if (datasourceSettings.containsKey(CACHE_SETTING)) {
+            cache = parseCacheSetting(datasourceSettings.get(CACHE_SETTING));
+            datasourceSettings = new HashMap<>(datasourceSettings);
+            datasourceSettings.remove(CACHE_SETTING);
+            if (datasourceSettings.isEmpty()) {
+                return Map.of(CACHE_SETTING, new DataSourceSetting(cache, false));
+            }
+        }
         DataSourceConfiguration config = configFactory.apply(datasourceSettings, existingSecretKeys);
         if (config instanceof FileDataSourceConfiguration fc && fc.isManagedIdentity() && managedIdentityEnabled.getAsBoolean() == false) {
             throw new ValidationException().addValidationError(FileDataSourceConfiguration.MANAGED_IDENTITY_DISABLED_MESSAGE);
@@ -540,7 +565,35 @@ public class FileDataSourceValidator implements DataSourceValidator {
             errors.throwIfValidationErrorsExist();
         }
         warnDeprecatedDatasourceKeys(datasourceSettings);
-        return config != null ? config.toStoredSettings() : Map.of();
+        Map<String, DataSourceSetting> stored = config != null ? config.toStoredSettings() : Map.of();
+        if (cache != null) {
+            stored = new HashMap<>(stored);
+            stored.put(CACHE_SETTING, new DataSourceSetting(cache, false));
+        }
+        return stored;
+    }
+
+    private Boolean parseCacheSetting(Object value) {
+        if (DatasetByteCache.FEATURE_FLAG.isEnabled() == false) {
+            throw new ValidationException().addValidationError("unknown setting [" + CACHE_SETTING + "]");
+        }
+        if (supportedSchemes.contains("file")) {
+            throw new ValidationException().addValidationError(
+                "setting [" + CACHE_SETTING + "] is not supported by data sources of type [" + type + "]: their files are on local disk"
+            );
+        }
+        if (value instanceof Boolean b) {
+            return b;
+        }
+        if (value instanceof String s) {
+            String normalized = s.trim().toLowerCase(Locale.ROOT);
+            if (normalized.equals("true") || normalized.equals("false")) {
+                return Boolean.valueOf(normalized);
+            }
+        }
+        throw new ValidationException().addValidationError(
+            "setting [" + CACHE_SETTING + "] must be [true] or [false], but was [" + value + "]"
+        );
     }
 
     private void warnDeprecatedDatasourceKeys(Map<String, Object> settings) {

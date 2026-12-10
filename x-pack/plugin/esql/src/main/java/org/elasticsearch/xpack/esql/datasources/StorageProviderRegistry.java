@@ -17,6 +17,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.AdmissionTracker;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FileDataSourceConfiguration;
+import org.elasticsearch.xpack.esql.datasources.spi.FileDataSourceValidator;
 import org.elasticsearch.xpack.esql.datasources.spi.QueryAdmission;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
@@ -286,11 +287,18 @@ public class StorageProviderRegistry implements Closeable {
         // Flatten the _datasource sub-map and decrypt any encrypted secrets here, so every provider
         // construction path gets plaintext credentials regardless of how it assembled its config.
         config = ExternalSourceResolver.storageConfig(config);
+        // Caching is the data source's choice. No provider claims the key, so planning rejects it as a query option and it
+        // reaches here only from a data source's settings; it is taken out so the storage client never sees it.
+        boolean cacheRequested = FileDataSourceValidator.cacheRequested(config);
+        if (config != null && config.containsKey(FileDataSourceValidator.CACHE_SETTING)) {
+            config = new HashMap<>(config);
+            config.remove(FileDataSourceValidator.CACHE_SETTING);
+        }
         if (credentials != null) {
             config = credentials.decryptInPlace(config);
         }
         Map<String, Object> storageConfig = stripFrameworkKeys(config);
-        if (storageConfig == null || storageConfig.isEmpty()) {
+        if ((storageConfig == null || storageConfig.isEmpty()) && cacheRequested == false) {
             StorageProvider provider = providers.get(normalizedScheme);
             if (provider == null) {
                 provider = createDefaultProvider(normalizedScheme);
@@ -314,12 +322,19 @@ public class StorageProviderRegistry implements Closeable {
         // reuse the same cloud client and connection pool instead of constructing a new one.
         // The cache key uses the stripped config so framework-only keys (e.g. format) don't
         // produce spurious cache misses.
-        StorageProviderCache.CacheKey cacheKey = new StorageProviderCache.CacheKey(normalizedScheme, storageConfig);
+        // The cache choice is part of the key, so a data source that caches never shares a provider with one that does not.
+        Map<String, Object> factoryConfig = storageConfig == null ? Map.of() : storageConfig;
+        Map<String, Object> keyConfig = factoryConfig;
+        if (cacheRequested) {
+            keyConfig = new HashMap<>(factoryConfig);
+            keyConfig.put(FileDataSourceValidator.CACHE_SETTING, true);
+        }
+        StorageProviderCache.CacheKey cacheKey = new StorageProviderCache.CacheKey(normalizedScheme, keyConfig);
         try {
             return configuredProviderCache.getOrCreate(cacheKey, () -> {
-                Configured<StorageProvider> raw = factory.createTrackingConsumedKeys(settings, storageConfig);
+                Configured<StorageProvider> raw = factory.createTrackingConsumedKeys(settings, factoryConfig);
                 return new Configured<>(
-                    wrapProvider(raw.value(), normalizedScheme),
+                    wrapProvider(raw.value(), normalizedScheme, cacheRequested),
                     raw.consumedKeys(),
                     raw.identity(),
                     raw.secretIdentity()
@@ -355,13 +370,13 @@ public class StorageProviderRegistry implements Closeable {
         if (factory == null) {
             throw unsupportedScheme(normalizedScheme);
         }
-        provider = wrapProvider(factory.create(settings), normalizedScheme);
+        provider = wrapProvider(factory.create(settings), normalizedScheme, false);
         providers.put(normalizedScheme, provider);
         createdProviders.add(provider);
         return provider;
     }
 
-    private StorageProvider wrapProvider(StorageProvider provider, String scheme) {
+    private StorageProvider wrapProvider(StorageProvider provider, String scheme, boolean cacheRequested) {
         // Wrap order: caller -> Retryable(per-scope adaptive backoff) -> ConcurrencyLimited(per-scheme permits) -> raw.
         // The permit semaphore bounds in-flight reads per scheme; file:// is exempt (local reads are not rate-limited
         // and raise plain IOExceptions, never the throttling-typed ExternalUnavailableException the retry layer acts
@@ -372,9 +387,10 @@ public class StorageProviderRegistry implements Closeable {
             : new ConcurrencyLimitedStorageProvider(provider, limiterForScheme(scheme));
         StorageProvider retryable = new RetryableStorageProvider(bounded, retryScheduler, this::retryPolicyForScope, threadContext);
         // Above the retry layer, so a cache hit skips retries and permits, and a fill is retried like any read.
-        // Local files are on disk already, and their reads are not conditional on the version the key carries.
+        // Only a data source that asks for it is cached. Local files are on disk already, and their reads are not
+        // conditional on the version the key carries.
         DatasetByteCache cache = byteCache;
-        return cache == null || "file".equals(scheme) ? retryable : cache.wrap(retryable);
+        return cache == null || cacheRequested == false || "file".equals(scheme) ? retryable : cache.wrap(retryable);
     }
 
     /**

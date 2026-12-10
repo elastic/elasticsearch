@@ -19,6 +19,7 @@ import org.elasticsearch.cluster.routing.allocation.RoutingAllocation;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.unit.RatioValue;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.xpack.stateless.EstimatedHeapSettings;
 
 import java.util.Map;
@@ -55,6 +56,18 @@ public class EstimatedHeapUsageAllocationDecider extends AbstractEstimatedHeapAl
     public static final Setting<Boolean> CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_HIGH_WATERMARK_ENABLED = Setting.boolSetting(
         "cluster.routing.allocation.estimated_heap.watermark.high.enabled",
         true,
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
+    /**
+     * Rate-limits how often {@link EstimatedHeapUsageMonitor} retries a reroute for index nodes still above the high
+     * watermark. A node newly crossing the high watermark always reroutes immediately and is never subject to this interval.
+     */
+    public static final Setting<TimeValue> CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_REROUTE_INTERVAL = Setting.timeSetting(
+        "cluster.routing.allocation.estimated_heap.reroute_interval",
+        TimeValue.timeValueSeconds(15),
+        TimeValue.ZERO,
         Setting.Property.Dynamic,
         Setting.Property.NodeScope
     );
@@ -106,6 +119,7 @@ public class EstimatedHeapUsageAllocationDecider extends AbstractEstimatedHeapAl
             CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_LOW_WATERMARK,
             CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_HIGH_WATERMARK_ENABLED,
             CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_HIGH_WATERMARK,
+            CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_REROUTE_INTERVAL,
             EstimatedHeapUsageAllocationDecider::nodeUsagePercentages
         );
     }

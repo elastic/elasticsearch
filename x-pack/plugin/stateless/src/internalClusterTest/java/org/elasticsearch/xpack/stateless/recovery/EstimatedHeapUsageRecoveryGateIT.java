@@ -88,7 +88,8 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
             // Publish memory metrics quickly so the master's view catches up fast.
             .put(ShardsMappingSizeCollector.PUBLISHING_FREQUENCY_SETTING.getKey(), TimeValue.timeValueMillis(10))
             // Tests refresh ClusterInfo explicitly.
-            .put(InternalClusterInfoService.INTERNAL_CLUSTER_INFO_UPDATE_INTERVAL_SETTING.getKey(), TimeValue.timeValueHours(1));
+            .put(InternalClusterInfoService.INTERNAL_CLUSTER_INFO_UPDATE_INTERVAL_SETTING.getKey(), TimeValue.timeValueHours(1))
+            .put(EstimatedHeapUsageAllocationDecider.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_REROUTE_INTERVAL.getKey(), TimeValue.ZERO);
     }
 
     public void testDefersRecoveriesUntilEstimateDropsBelowWatermark() throws Exception {

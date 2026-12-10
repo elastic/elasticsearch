@@ -36,6 +36,7 @@ import java.util.stream.IntStream;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.lessThan;
 
 public class BytesRefArrayTests extends ESTestCase {
 
@@ -844,6 +845,69 @@ public class BytesRefArrayTests extends ESTestCase {
         expectThrows(NullPointerException.class, () -> array.get(id, scratch));
         BytesRef newValue = new BytesRef(randomByteArrayOfLength(fixedLength ? 10 : between(1, 20)));
         expectThrows(NullPointerException.class, () -> array.append(newValue));
+    }
+
+    public void testBytesGrowFirstPageDoesNotPrematurelyAllocateFullPage() {
+        long prevMaxIntOffset = BytesRefArray.MAX_INT_OFFSET;
+        BytesRefArray.MAX_INT_OFFSET = Integer.MAX_VALUE;
+        try (BytesRefArray array = new BytesRefArray(63, mockBigArrays())) {
+            List<BytesRef> expected = new ArrayList<>();
+            for (int i = 0; i < 63; i++) {
+                BytesRef value = new BytesRef(randomAlphaOfLength(15));
+                array.append(value);
+                expected.add(BytesRef.deepCopyOf(value));
+            }
+            assertThat(array.totalBytes(), equalTo(63L * 15));
+            assertThat(array.ramBytesUsed(), lessThan(2 * array.totalBytes() + 512));
+
+            while (array.totalBytes() < PageCacheRecycler.PAGE_SIZE_IN_BYTES / 4) {
+                BytesRef value = new BytesRef(randomAlphaOfLength(15));
+                array.append(value);
+                expected.add(BytesRef.deepCopyOf(value));
+            }
+            assertThat(array.ramBytesUsed(), lessThan((long) PageCacheRecycler.PAGE_SIZE_IN_BYTES));
+
+            while (array.totalBytes() <= PageCacheRecycler.PAGE_SIZE_IN_BYTES + 1024) {
+                BytesRef value = new BytesRef(randomAlphaOfLength(between(10, 30)));
+                array.append(value);
+                expected.add(BytesRef.deepCopyOf(value));
+            }
+            BytesRef scratch = new BytesRef();
+            assertThat(array.size(), equalTo((long) expected.size()));
+            for (int i = 0; i < expected.size(); i++) {
+                assertThat(array.get(i, scratch), equalTo(expected.get(i)));
+            }
+        } finally {
+            BytesRefArray.MAX_INT_OFFSET = prevMaxIntOffset;
+        }
+    }
+
+    public void testIntOffsetsGrowFirstPageDoesNotPrematurelyAllocateFullPage() {
+        long prevMaxIntOffset = BytesRefArray.MAX_INT_OFFSET;
+        BytesRefArray.MAX_INT_OFFSET = Integer.MAX_VALUE;
+        try (BytesRefArray array = new BytesRefArray(10, mockBigArrays())) {
+            List<BytesRef> expected = new ArrayList<>();
+            // Alternating lengths bypass the fixed-length encoding so IntOffsets is allocated while bytes stay tiny.
+            for (int i = 0; i < 1000; i++) {
+                BytesRef value = i % 2 == 0 ? new BytesRef() : new BytesRef("a");
+                array.append(value);
+                expected.add(BytesRef.deepCopyOf(value));
+            }
+            assertThat(array.ramBytesUsed(), lessThan((long) PageCacheRecycler.PAGE_SIZE_IN_BYTES));
+
+            for (int i = 0; i < PageCacheRecycler.INT_PAGE_SIZE; i++) {
+                BytesRef value = i % 2 == 0 ? new BytesRef() : new BytesRef("b");
+                array.append(value);
+                expected.add(BytesRef.deepCopyOf(value));
+            }
+            BytesRef scratch = new BytesRef();
+            assertThat(array.size(), equalTo((long) expected.size()));
+            for (int i = 0; i < expected.size(); i++) {
+                assertThat(array.get(i, scratch), equalTo(expected.get(i)));
+            }
+        } finally {
+            BytesRefArray.MAX_INT_OFFSET = prevMaxIntOffset;
+        }
     }
 
     private static BigArrays mockBigArrays() {

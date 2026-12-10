@@ -9,16 +9,23 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionFuture;
+import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.support.WriteRequest;
+import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.tasks.TaskInfo;
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.junit.After;
 import org.junit.Before;
 
+import java.io.IOException;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
@@ -159,6 +166,65 @@ public class SubPlanResultLimitIT extends AbstractPausableIntegTestCase {
         assumeTrue("requires JOIN on a subquery", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled());
         setLimitBelowOnePage();
         assertFailsWhileCollecting("FROM test | KEEP foo | LEFT OUTER JOIN (FROM test | EVAL bar = foo | KEEP foo, bar) ON foo");
+    }
+
+    public void testJoinSubqueryWithTextColumnsFitsWithinLimit() throws IOException {
+        assumeTrue("requires JOIN on a subquery", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled());
+        XContentBuilder lookupMapping = JsonXContent.contentBuilder().startObject().startObject("properties");
+        lookupMapping.startObject("k").field("type", "keyword").endObject();
+        for (int f = 0; f < 6; f++) {
+            lookupMapping.startObject("t" + f)
+                .field("type", "text")
+                .startObject("fields")
+                .startObject("keyword")
+                .field("type", "keyword")
+                .endObject()
+                .endObject()
+                .endObject();
+        }
+        lookupMapping.endObject().endObject();
+        assertAcked(indicesAdmin().prepareCreate("text_lookup").setSettings(indexSettings(1, 0)).setMapping(lookupMapping));
+        assertAcked(indicesAdmin().prepareCreate("text_left").setSettings(indexSettings(1, 0)).setMapping("k", "type=keyword"));
+
+        int docs = 5_000;
+        BulkRequestBuilder bulk = client().prepareBulk();
+        for (int i = 0; i < docs; i++) {
+            String val = String.format(Locale.ROOT, "val %05d rep 0", i);
+            bulk.add(
+                prepareIndex("text_lookup").setId(Integer.toString(i))
+                    .setSource("k", "key_" + i, "t0", val, "t1", val, "t2", val, "t3", val, "t4", val, "t5", val)
+            );
+            if (bulk.numberOfActions() >= 1_000) {
+                assertNoFailures(bulk.get());
+                bulk = client().prepareBulk();
+            }
+        }
+        if (bulk.numberOfActions() > 0) {
+            assertNoFailures(bulk.get());
+        }
+        client().prepareIndex("text_left").setId("0").setSource("k", "key_0").setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get();
+        indicesAdmin().prepareRefresh("text_lookup").get();
+
+        // Execute on the node holding the lookup shard so LocalExchange passes unserialized pages directly to BoundedPageCollector.
+        ClusterState state = client().admin().cluster().prepareState(DEFAULT_REQUEST_TIMEOUT).get().getState();
+        String shardNodeId = state.routingTable().index("text_lookup").shard(0).primaryShard().currentNodeId();
+        Client localClient = internalCluster().client(state.nodes().get(shardNodeId).getName());
+
+        updateClusterSettings(Settings.builder().put(PlannerSettings.INTERMEDIATE_LOCAL_RELATION_MAX_SIZE.getKey(), "3mb"));
+
+        String[] subqueries = {
+            "FROM text_lookup | KEEP k, t0, t1, t2, t3",
+            "FROM text_lookup | KEEP k, t0, t1, t2, t0.keyword, t1.keyword, t2.keyword",
+            "FROM text_lookup | KEEP k, t0, t1, t2, t3, t4, t5, t0.keyword, t1.keyword, t2.keyword, t3.keyword, t4.keyword, t5.keyword" };
+        for (String subquery : subqueries) {
+            String query = "FROM text_left | LEFT OUTER JOIN (" + subquery + ") ON k";
+            try (
+                EsqlQueryResponse response = localClient.execute(EsqlQueryAction.INSTANCE, syncEsqlQueryRequest(query))
+                    .actionGet(60, TimeUnit.SECONDS)
+            ) {
+                assertThat(subquery, getValuesList(response), hasSize(1));
+            }
+        }
     }
 
     public void testLimitDoesNotApplyToMainPlan() {

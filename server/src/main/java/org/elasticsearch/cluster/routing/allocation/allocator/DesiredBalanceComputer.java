@@ -415,6 +415,7 @@ public class DesiredBalanceComputer {
             }
 
             routingAllocation.setSimulatedClusterInfo(clusterInfoSimulator.getClusterInfo());
+            progressStrategy.startComputerIteration();
             logger.trace("running delegate allocator");
             delegateAllocator.allocate(routingAllocation);
             assert routingNodes.unassigned().isEmpty(); // any unassigned shards should now be ignored
@@ -723,11 +724,20 @@ public class DesiredBalanceComputer {
 
         final RoutingAllocation routingAllocation;
         final ClusterInfoSimulator clusterInfoSimulator;
-        private boolean newlyCreatedShardAssigned = false;
+        protected boolean newlyCreatedShardAssigned = false;
+        protected int shardsMovedThisComputerIteration = 0;
+        protected int shardsMovedThisBalancerIteration = 0;
 
         DesiredBalanceAllocationProgressStrategy(RoutingAllocation routingAllocation, ClusterInfoSimulator clusterInfoSimulator) {
             this.routingAllocation = routingAllocation;
             this.clusterInfoSimulator = clusterInfoSimulator;
+        }
+
+        @Override
+        public ShardRouting shardInitialized(ShardRouting initializingShard) {
+            shardsMovedThisBalancerIteration++;
+            shardsMovedThisComputerIteration++;
+            return doShardInitialized(initializingShard);
         }
 
         /**
@@ -746,6 +756,17 @@ public class DesiredBalanceComputer {
             clusterInfoSimulator.simulateShardStarted(initializingShard);
             return routingAllocation.routingNodes().startShard(initializingShard, routingAllocation.changes(), 0L);
         }
+
+        @Override
+        public void startBalancerIteration() {
+            shardsMovedThisBalancerIteration = 0;
+        }
+
+        void startComputerIteration() {
+            shardsMovedThisComputerIteration = 0;
+        }
+
+        abstract ShardRouting doShardInitialized(ShardRouting initializingShard);
 
         /**
          * Starts any shard the allocator left initializing and tells the caller whether the allocator changed anything since the last
@@ -768,6 +789,7 @@ public class DesiredBalanceComputer {
         private final EarlyTermination earlyTermination;
         private final TimeProvider timeProvider;
         private boolean startedSinceCollected = false;
+        private boolean terminateEarly = false;
 
         StartsShardsInline(
             RoutingAllocation routingAllocation,
@@ -781,19 +803,22 @@ public class DesiredBalanceComputer {
         }
 
         @Override
-        public boolean startsShardsInline() {
-            return true;
-        }
-
-        @Override
         public boolean shouldContinue() {
             // The conditions on which the computation loop ends an iteration early, which it can only check between calls of the
             // allocator, and so would not meet while one call makes many moves.
-            return earlyTermination.check(timeProvider.relativeTimeInMillis(), assignedNewlyCreatedShards()) == null;
+            return shardsMovedThisBalancerIteration > 0 && earlyTerminationCheck() == false;
         }
 
         @Override
-        public ShardRouting shardMoved(ShardRouting initializingShard) {
+        public Flow flow() {
+            if (earlyTerminationCheck()) {
+                return Flow.BREAK;
+            }
+            return shardsMovedThisBalancerIteration > 0 ? Flow.CONTINUE : Flow.STEP;
+        }
+
+        @Override
+        public ShardRouting doShardInitialized(ShardRouting initializingShard) {
             final var started = startShard(initializingShard);
             routingAllocation.setSimulatedClusterInfo(clusterInfoSimulator.getClusterInfo());
             startedSinceCollected = true;
@@ -807,6 +832,14 @@ public class DesiredBalanceComputer {
             startedSinceCollected = false;
             return changesMade;
         }
+
+        private boolean earlyTerminationCheck() {
+            if (terminateEarly == false
+                && earlyTermination.check(timeProvider.relativeTimeInMillis(), assignedNewlyCreatedShards()) != null) {
+                terminateEarly = true;
+            }
+            return terminateEarly;
+        }
     }
 
     /**
@@ -819,18 +852,13 @@ public class DesiredBalanceComputer {
         }
 
         @Override
-        public boolean startsShardsInline() {
-            return false;
-        }
-
-        @Override
-        public boolean shouldContinue() {
-            return false;
-        }
-
-        @Override
-        public ShardRouting shardMoved(ShardRouting initializingShard) {
+        ShardRouting doShardInitialized(ShardRouting initializingShard) {
             return initializingShard;
+        }
+
+        @Override
+        public Flow flow() {
+            return shardsMovedThisComputerIteration > 0 ? Flow.BREAK : Flow.STEP;
         }
 
         @Override

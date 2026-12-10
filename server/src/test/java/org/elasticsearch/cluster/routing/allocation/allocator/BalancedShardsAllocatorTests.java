@@ -834,25 +834,24 @@ public class BalancedShardsAllocatorTests extends ESAllocationTestCase {
 
     /**
      * Leaves shards in flight, and stops the allocator once it has made a change, because a simulation that does not start shards must see
-     * a change before it decides on another. It relies on the allocator asking {@link AllocationProgressStrategy#shouldContinue()} only
-     * after a change.
+     * a change before it decides on another.
      */
-    static final AllocationProgressStrategy STOPS_AFTER_FIRST_CHANGE = new AllocationProgressStrategy() {
-        @Override
-        public ShardRouting shardMoved(ShardRouting initializingShard) {
-            return initializingShard;
-        }
+    static AllocationProgressStrategy stopsAfterFirstChange() {
+        return new AllocationProgressStrategy() {
+            private boolean changed = false;
 
-        @Override
-        public boolean startsShardsInline() {
-            return false;
-        }
+            @Override
+            public ShardRouting shardInitialized(ShardRouting initializingShard) {
+                changed = true;
+                return initializingShard;
+            }
 
-        @Override
-        public boolean shouldContinue() {
-            return false;
-        }
-    };
+            @Override
+            public Flow flow() {
+                return changed ? Flow.BREAK : Flow.STEP;
+            }
+        };
+    }
 
     /**
      * An allocator that stops at its first change, as it does when a simulation does not start the shards it initializes, so that each
@@ -862,7 +861,7 @@ public class BalancedShardsAllocatorTests extends ESAllocationTestCase {
         return new ShardsAllocator() {
             @Override
             public void allocate(RoutingAllocation allocation) {
-                allocation.setAllocationProgressStrategy(STOPS_AFTER_FIRST_CHANGE);
+                allocation.setAllocationProgressStrategy(stopsAfterFirstChange());
                 delegate.allocate(allocation);
             }
 
@@ -1494,20 +1493,28 @@ public class BalancedShardsAllocatorTests extends ESAllocationTestCase {
 
     private static AllocationProgressStrategy startingShardsInline(RoutingAllocation allocation, AtomicInteger movesApplied) {
         return new AllocationProgressStrategy() {
+            private int movesThisIteration = 0;
+
             @Override
-            public boolean startsShardsInline() {
-                return true;
+            public void startBalancerIteration() {
+                movesThisIteration = 0;
             }
 
             @Override
-            public ShardRouting shardMoved(ShardRouting initializingShard) {
+            public ShardRouting shardInitialized(ShardRouting initializingShard) {
                 movesApplied.incrementAndGet();
+                movesThisIteration++;
                 return allocation.routingNodes().startShard(initializingShard, allocation.changes(), 0L);
             }
 
             @Override
             public boolean shouldContinue() {
-                return true;
+                return movesThisIteration > 0;
+            }
+
+            @Override
+            public Flow flow() {
+                return movesThisIteration > 0 ? Flow.CONTINUE : Flow.STEP;
             }
         };
     }

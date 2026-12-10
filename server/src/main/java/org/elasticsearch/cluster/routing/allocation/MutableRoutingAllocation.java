@@ -35,7 +35,7 @@ final class MutableRoutingAllocation extends RoutingAllocation {
     private final boolean isSimulating;
     private boolean isReconciling;
     private boolean ignoreDisable;
-    private AllocationProgressStrategy allocationProgressStrategy = AllocationProgressStrategy.NEVER_STOPS;
+    private AllocationProgressStrategy allocationProgressStrategy = AllocationProgressStrategy.DEFAULT;
 
     /**
      * Creates a new {@link RoutingAllocation}
@@ -120,9 +120,6 @@ final class MutableRoutingAllocation extends RoutingAllocation {
 
     @Override
     public void setAllocationProgressStrategy(AllocationProgressStrategy allocationProgressStrategy) {
-        // A strategy that starts shards inline would start them in the routing nodes of a real allocation, which must leave them in flight
-        assert isSimulating || allocationProgressStrategy.startsShardsInline() == false
-            : "Should start shards inline only while simulating";
         this.allocationProgressStrategy = allocationProgressStrategy;
     }
 

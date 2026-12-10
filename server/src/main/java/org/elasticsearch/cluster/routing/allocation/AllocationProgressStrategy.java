@@ -15,52 +15,60 @@ import org.elasticsearch.cluster.routing.ShardRouting;
  * How an allocator is told that a shard has been assigned or relocated, and asked whether it should go on making changes. Real
  * allocation leaves each shard in flight and never stops the allocator. A simulation can instead start each shard as soon as the
  * allocator initializes it (a new copy or a relocation target), so that the allocator can decide further changes against the simulated
- * result of the earlier ones, and a single {@code allocate()} makes many changes.
+ * result of the earlier ones, and a single {@code allocate()} makes many changes. The allocator treats a shard that comes back started
+ * as a change that is already applied, and so decides what to do next, including whether to make another pass, for itself.
  */
 public interface AllocationProgressStrategy {
 
-    /** Never stops the allocator and leaves shards as they are, as when allocating for real. */
-    AllocationProgressStrategy NEVER_STOPS = new AllocationProgressStrategy() {
-        @Override
-        public ShardRouting shardMoved(ShardRouting initializingShard) {
-            return initializingShard;
-        }
+    /**
+     * The default strategy, for real allocation: shards are left in flight and the allocator makes a single iteration.
+     */
+    AllocationProgressStrategy DEFAULT = new AllocationProgressStrategy() {};
 
-        @Override
-        public boolean startsShardsInline() {
-            return false;
-        }
-
-        @Override
-        public boolean shouldContinue() {
-            return true;
-        }
-    };
+    /** What the allocator does next within its loop of iterations, like the loop statements of the same names. */
+    enum Flow {
+        /**
+         * Proceed with the next step in the current iteration
+         */
+        STEP,
+        /**
+         * Skip the rest of the iteration and start a new one if {@link #shouldContinue()}
+         */
+        CONTINUE,
+        /**
+         * Exit the loop immediately. A strategy that returns this must also return {@code false} from {@link #shouldContinue()}.
+         */
+        BREAK
+    }
 
     /**
-     * Whether {@link #shardMoved} starts every shard it is told of, so that nothing is left in flight and the allocator can decide its next
-     * change against the simulated result of the last. A pass moves the shards that cannot remain, or if there are none one not-preferred
-     * shard, or if there were neither one rebalancing move, and the allocator then ends the pass, so that the next pass starts again with
-     * those changes in place.
+     * Called at the start of each balancing iteration
      */
-    boolean startsShardsInline();
+    default void startBalancerIteration() {}
 
     /**
      * Called for each shard the allocator has just initialized, as a new copy or as the target of a relocation. An implementation may start
-     * it and update the simulated {@link org.elasticsearch.cluster.ClusterInfo} on the {@link RoutingAllocation} to reflect it. The
-     * allocator treats a different routing as one that was started, and so as a change that is already applied. A different routing is
-     * returned if and only if {@link #startsShardsInline()}.
+     * it and update the simulated {@link org.elasticsearch.cluster.ClusterInfo} on the {@link RoutingAllocation} to reflect it.
      *
      * @param initializingShard the new copy or relocation target, in state INITIALIZING
      * @return the started shard routing, or {@code initializingShard} itself if it is left in flight
      */
-    ShardRouting shardMoved(ShardRouting initializingShard);
+    default ShardRouting shardInitialized(ShardRouting initializingShard) {
+        return initializingShard;
+    }
 
     /**
-     * Whether the allocator should carry on making changes within this call. It is asked wherever the allocator may stop early, but only
-     * once it has made a change since it was last asked, so it is never asked before the first change. Once it has said {@code false} the
-     * allocator makes no further changes and returns. This bounds the time between the simulation's own checks, for example that its
-     * result is still wanted.
+     * Whether the allocator should start another iteration of the moveShards, balance loop
      */
-    boolean shouldContinue();
+    default boolean shouldContinue() {
+        return false;
+    }
+
+    /**
+     * What the allocator does next, asked after each step of an iteration (and after assigning unassigned shards, if it assigned any), so
+     * that the strategy can end an iteration, or the loop, once the allocator has made a change.
+     */
+    default Flow flow() {
+        return Flow.STEP;
+    }
 }

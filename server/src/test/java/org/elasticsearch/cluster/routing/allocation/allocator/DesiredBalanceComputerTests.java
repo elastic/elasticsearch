@@ -1530,7 +1530,7 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
 
         // the shard is started when the allocator reports it, so it is a change although nothing is left initializing
         final var initializing = allocation.routingNodes().node("node-0").iterator().next();
-        assertTrue(strategy.shardMoved(initializing).started());
+        assertTrue(strategy.shardInitialized(initializing).started());
         assertTrue(strategy.collectChanges());
 
         // the change has been reported, so it is not reported again

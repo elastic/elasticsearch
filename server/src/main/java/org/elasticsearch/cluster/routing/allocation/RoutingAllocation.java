@@ -420,7 +420,7 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
      *         never stopped and the shards it initializes are left in flight.
      */
     public AllocationProgressStrategy allocationProgressStrategy() {
-        return AllocationProgressStrategy.NEVER_STOPS;
+        return AllocationProgressStrategy.DEFAULT;
     }
 
     public RoutingAllocation immutableClone() {

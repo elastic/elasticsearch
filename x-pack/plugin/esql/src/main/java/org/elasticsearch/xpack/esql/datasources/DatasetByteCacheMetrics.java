@@ -120,7 +120,7 @@ final class DatasetByteCacheMetrics {
         );
         registry.registerLongAsyncCounter(
             STREAMS_FULLY_CACHED,
-            "Streams over the ES|QL external byte cache closed without a storage request",
+            "Streams over the ES|QL external byte cache that read from the cache and closed without a storage request",
             "count",
             c.streamsFullyCached::sum
         );

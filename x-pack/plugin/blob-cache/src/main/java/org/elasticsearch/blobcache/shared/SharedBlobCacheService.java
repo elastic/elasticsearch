@@ -1864,6 +1864,55 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
         }
 
         /**
+         * Reads {@code buf.remaining()} bytes at {@code offset} if every one of them is present in the cache now, wherever they sit in
+         * their region. {@link #tryRead} needs its region present from the region's first byte, so it misses a range in the middle of a
+         * region whose start nobody read, as the start of a split of a file is; a reader that wants every byte that is there, and
+         * nothing that is not, uses this instead.
+         *
+         * <p>Like {@link #tryRead} it never claims a range, never allocates a region and never registers a listener: a range that is
+         * absent, or that another reader is filling, is reported as not there and left alone, so a later {@code populate} still finds
+         * the gap.
+         *
+         * @return true with the bytes in {@code buf} when they were all present in one region; false, with {@code buf}'s position
+         *         unchanged, when the range spans regions, any byte of it is absent or pending, or the region was evicted under the read
+         */
+        public boolean tryReadIfPresent(ByteBuffer buf, long offset) throws IOException {
+            assert assertOffsetsWithinFileLength(offset, buf.remaining(), length);
+            final int startRegion = getRegion(offset);
+            final long end = offset + buf.remaining();
+            final int endRegion = getEndingRegion(end);
+            if (startRegion != endRegion) {
+                return false;
+            }
+            var fileRegion = lastAccessedRegion;
+            if (fileRegion != null && fileRegion.chunk.regionKey.region == startRegion) {
+                fileRegion.touch();
+            } else {
+                fileRegion = cache.getIfPresent(cacheKey, startRegion);
+                if (fileRegion == null) {
+                    return false;
+                }
+            }
+            final var region = fileRegion.chunk;
+            final long regionStart = getRegionStart(startRegion);
+            if (region.tracker.getAbsentBytesWithin(ByteRange.of(offset - regionStart, end - regionStart)) != 0) {
+                return false;
+            }
+            final int start = buf.position();
+            while (buf.hasRemaining()) {
+                final int before = buf.position();
+                // A read that returns no bytes is treated as a miss rather than retried, so a short cache file cannot spin this loop.
+                if (region.tryRead(buf, offset + (before - start)) == false || buf.position() == before) {
+                    buf.position(start);
+                    lastAccessedRegion = null;
+                    return false;
+                }
+            }
+            lastAccessedRegion = fileRegion;
+            return true;
+        }
+
+        /**
          * If a direct memory segment view is available for the given range, passes it
          * to {@code action} and returns {@code true}. Otherwise, returns
          * {@code false} without invoking the action.

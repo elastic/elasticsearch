@@ -453,7 +453,7 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
         int length = (int) Math.min(target.remaining(), key.fileLength() - position);
         ByteRange rangeToRead = ByteRange.of(position, position + length);
         ByteRange rangeToWrite = pageAligned(rangeToRead, key.fileLength());
-        try (FillSource source = new FillSource(rangeToWrite.end(), waits, true)) {
+        try (FillSource source = new FillSource(rangeToWrite.end(), waits)) {
             return readThroughCache(key, rangeToRead, rangeToWrite, target, waits, source);
         } catch (CacheUnavailableException e) {
             cache.counters().fallbacks.increment();
@@ -495,10 +495,11 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
     }
 
     /**
-     * Reads {@code rangeToRead} into {@code target}, filling what is missing of {@code rangeToWrite} on this thread first.
+     * Reads {@code rangeToRead} into {@code target} for a blocking range read, filling what is missing of {@code rangeToWrite} on this
+     * thread first. Streams do not come here: they read the cache without claiming anything, and leave their writes to the fill pool.
      *
      * @throws CacheUnavailableException when the cache could not serve the read and the caller should read from the delegate
-     * @throws IOException when the fetch failed, or the read was abandoned because its stream or object was closed
+     * @throws IOException when the fetch failed, or the read was abandoned because this object was closed
      */
     private int readThroughCache(
         ByteCacheKey key,
@@ -527,10 +528,9 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
                 delegate.path().toString(),
                 ActionListener.wrap(read::complete, read::completeExceptionally)
             );
-            // A read whose bytes were all there has completed by now. A range read that has not is waiting for another reader's fill,
-            // and has no further use for its request, so it does not hold it, or a storage permit, while it waits. A stream keeps its
-            // request: the rest of its span may still need it.
-            if (read.isDone() == false && source.closesWhileWaiting()) {
+            // A read whose bytes were all there has completed by now. One that has not is waiting for another reader's fill, and has
+            // filled its own gaps already, so it does not hold its request, or a storage permit, while it waits.
+            if (read.isDone() == false) {
                 source.release();
             }
             n = await(read, owner);
@@ -598,7 +598,7 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
 
     /**
      * Fills a gap a blocking read claimed from the read's {@link FillSource} on the current thread. The source's stream is registered
-     * with the read's {@link Waits}, so closing the reader's stream or object aborts the fetch.
+     * with the read's {@link Waits}, so closing this object aborts the fetch.
      */
     private SharedBlobCacheService.RangeMissingHandler blockingFill(long writeStart, FillSource source) {
         return (channel, channelPos, streamFactory, relativePos, len, progressUpdater, completion) -> ActionListener.completeWith(
@@ -620,14 +620,13 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
     }
 
     /**
-     * The one storage request a blocking read or a stream fills its gaps from: opened at the first gap and read forward to the end of
-     * the read, so a cold read makes the request it would have made without the cache however many regions it spans. Bytes between
-     * two gaps, which another read had already cached, are read through and dropped, as the uncached read would have read them.
+     * The one storage request a blocking range read fills its gaps from: opened at the first gap and read forward to the end of the
+     * read, so a cold read makes the request it would have made without the cache however many regions it spans. Bytes between two
+     * gaps, which another read had already cached, are read through and dropped, as the uncached read would have read them.
      */
     private final class FillSource implements Closeable {
         private final long end;
         private final Waits owner;
-        private final boolean closesWhileWaiting;
         private InputStream in;
         private long at;
         private boolean opened;
@@ -636,18 +635,10 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
          * The request is opened at most once. When it cannot go on (its stream failed, it was closed, or a gap lies behind it after an
          * eviction), the read goes around the cache with one request of its own, so a read makes at most one more request than it
          * would without the cache, and only after such a failure.
-         *
-         * @param closesWhileWaiting whether the request is closed while its read waits on another reader's fill: a range read's is,
-         *                           having filled its own gaps already; a stream's is kept for the rest of its span
          */
-        FillSource(long end, Waits owner, boolean closesWhileWaiting) {
+        FillSource(long end, Waits owner) {
             this.end = end;
             this.owner = owner;
-            this.closesWhileWaiting = closesWhileWaiting;
-        }
-
-        boolean closesWhileWaiting() {
-            return closesWhileWaiting;
         }
 
         /** The request's stream positioned at {@code position}, opened there if it is not open yet or has gone past it. */
@@ -683,11 +674,6 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
 
         void advanced(long bytes) {
             at += bytes;
-        }
-
-        /** Whether this source's one request is used up and cannot be opened again. */
-        boolean spent() {
-            return opened && in == null;
         }
 
         /** Closes the request, if it is open, so that it holds nothing while its read waits. */
@@ -730,16 +716,20 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
      * reads back what it fetched and never waits for cache work or for another reader's fill; a write that cannot be done is dropped,
      * and the reader carries on with its request.
      *
-     * <p>The stream starts in cache mode and switches to store mode once, at the first chunk the cache cannot serve whole, and never
-     * back: after the switch the cache is not consulted again, so an eviction or a failed fill cannot make it open a second request.
-     * The cache file takes whole pages only, so the request starts at the page holding the first byte it serves and ends at the page
-     * holding the end of the span: the partial page before the reader's first byte is read before it, and the partial page after the
-     * span's last byte is read once the reader has read that byte, at most {@code 2 * (PAGE_SIZE - 1)} bytes more than an uncached
-     * stream reads and never another request. A reader that stops early reads no tail page. Two readers cold on the same bytes at once
-     * each make their request, as they would without the cache.
+     * <p>The stream starts in cache mode and switches to store mode once, when not even the page holding the next byte is cached, and
+     * never back: after the switch the cache is not consulted again, so an eviction or a failed fill cannot make it open a second
+     * request. The cache file takes whole pages only, so the request starts at the page holding the first byte it serves and ends at the
+     * page holding the end of the span: the partial page before the reader's first byte is read before it, and the partial page after
+     * the last byte the reader takes is read when the reader reaches the end of the span or closes the stream on its own thread, at most
+     * {@code 2 * (PAGE_SIZE - 1)} bytes more than an uncached stream reads and never another request. A stream that is aborted, closed
+     * from another thread, or whose request failed reads no page after its last byte. Two readers cold on the same bytes at once each
+     * make their request, as they would without the cache.
      *
-     * <p>{@link #chunk} belongs to the thread that reads; a full chunk passes to its write task, which returns it to the pool. A close
-     * from another thread, a cancellation say, leaves the open chunk alone and drops its bytes.
+     * <p>{@link #chunk} belongs to the thread that reads; a full chunk passes to its write task, which returns it to the pool. The last
+     * chunk is written by whichever of the reader and a closing thread finds the other outside a read: {@link #busy} and
+     * {@link #closed} are written before they read each other's flag, so at least one of them sees the other's, and the
+     * {@link #cleanedUp} flag lets only one of them write it. A close from another thread therefore never touches a chunk the reader is
+     * filling, and still caches what the reader has read.
      */
     private final class CachedStream extends InputStream {
         private final ByteCacheKey key;
@@ -760,10 +750,21 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
         private int teeLength;
         private boolean finished;
         private boolean servedFromCache;
+        /** Whether this stream opened its one request; a stream whose request failed does not open another. */
+        private boolean requestOpened;
+        /**
+         * Set when a read of the request failed: the request is not read again for a page pad, as touching a connection that just
+         * failed can wait out another socket timeout on the reading thread.
+         */
+        private boolean requestFailed;
         /** The storage request, opened at the switch to store mode; null in cache mode. */
         private volatile InputStream in;
         private volatile Thread reader;
+        /** Whether the reading thread is inside a read, where it may write the chunk. */
+        private volatile boolean busy;
         private volatile boolean closed;
+        /** Set by whichever thread writes the last chunk and returns it to the pool. */
+        private final AtomicBoolean cleanedUp = new AtomicBoolean();
 
         CachedStream(ByteCacheKey key, long position, long end) {
             this.key = key;
@@ -784,35 +785,54 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
         @Override
         public int read(byte[] b, int off, int len) throws IOException {
             Objects.checkFromIndexSize(off, len, b.length);
-            if (closed) {
-                throw new IOException("stream closed");
-            }
-            if (len == 0) {
-                return 0;
-            }
-            onReadingThread();
-            if (in != null) {
-                return readFromStore(in, b, off, len);
-            }
-            if (held.hasRemaining() == false) {
-                if (position >= end) {
-                    return -1;
+            enter();
+            try {
+                if (len == 0) {
+                    return 0;
                 }
-                if (readFromCache() == false) {
-                    switchToStore();
+                if (in != null) {
                     return readFromStore(in, b, off, len);
                 }
+                if (held.hasRemaining() == false) {
+                    if (position >= end) {
+                        return -1;
+                    }
+                    if (readFromCache() == false) {
+                        switchToStore();
+                        return readFromStore(in, b, off, len);
+                    }
+                }
+                int n = Math.min(len, held.remaining());
+                held.get(b, off, n);
+                cache.counters().streamBytesFromCache.add(n);
+                return n;
+            } finally {
+                exit();
             }
-            int n = Math.min(len, held.remaining());
-            held.get(b, off, n);
-            cache.counters().streamBytesFromCache.add(n);
-            return n;
         }
 
-        private void onReadingThread() {
+        /**
+         * Marks the reading thread inside a read, then checks for a close: the reader is recorded before the check so a close on the
+         * thread that read last sees whether another thread has started reading, and {@link #busy} is set before it so a closing
+         * thread either sees the reader inside or the reader sees the close.
+         */
+        private void enter() throws IOException {
             Thread current = Thread.currentThread();
             if (reader != current) {
                 reader = current;
+            }
+            busy = true;
+            if (closed) {
+                exit();
+                throw new IOException("stream closed");
+            }
+        }
+
+        /** Leaves a read; if the stream was closed from another thread meanwhile, the reader writes its last chunk itself. */
+        private void exit() {
+            busy = false;
+            if (closed) {
+                cleanUp(false);
             }
         }
 
@@ -856,20 +876,14 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
         }
 
         /**
-         * Reads {@code target} from the cache at {@link #position} with {@link SharedBlobCacheService.CacheFile#tryRead}, which serves a
-         * range only when its region is present from the region's first byte through the range's end. On one node every split of a file
-         * fills the start of the region the next split begins in, so that holds for a span read before; a split whose region start was
-         * read on another node misses here, and its stream reads from storage.
+         * Reads {@code target} from the cache at {@link #position} if every byte of it is there, wherever it sits in its region. A
+         * split of a text file starts inside a region whose start may never have been read on this node, by a query that stopped the
+         * split before early, say; a read that needed its region present from the region's first byte would miss those bytes although
+         * they are cached, and read them from storage on every run.
          */
         private boolean readCache(ByteBuffer target) {
             try {
-                while (target.hasRemaining()) {
-                    int before = target.position();
-                    if (cacheFile.tryRead(target, position + before) == false || target.position() == before) {
-                        return false;
-                    }
-                }
-                return true;
+                return cacheFile.tryReadIfPresent(target, position);
             } catch (Exception e) {
                 // A cache file that cannot be read is a miss: the stream reads on from storage, as it would without the cache.
                 logger.debug(() -> "failed to read [" + delegate.path() + "] from the cache; reading it from storage", e);
@@ -879,12 +893,17 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
 
         /**
          * Opens the stream's one request, from the page holding {@link #position} to {@link #requestEnd}, and reads the partial page
-         * before {@code position} into the chunk, so the first chunk written starts on a page. A failure is the request's, and goes to
-         * the reader as an uncached stream's would; the stream is left in cache mode with no request, as before the call.
+         * before {@code position} into the chunk, so the first chunk written starts on a page. A failure to open goes to the reader as
+         * an uncached stream's would, and leaves the stream as it was; a failure once the request is open leaves the stream with no
+         * request and none to open, so a reader that reads on gets a failure rather than a second request.
          */
         private void switchToStore() throws IOException {
+            if (requestOpened) {
+                throw new IOException("the storage request of a stream over [" + delegate.path() + "] failed");
+            }
             long requestStart = BlobCacheUtils.roundDownToAlignedSize(position, SharedBytes.PAGE_SIZE);
             InputStream opened = delegate.newStream(requestStart, requestEnd - requestStart);
+            requestOpened = true;
             cache.counters().streamRequests.increment();
             if (servedFromCache) {
                 cache.counters().streamSwitchesToStore.increment();
@@ -902,6 +921,7 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
                     throw new EOFException("the request of [" + delegate.path() + "] ended before [" + position + "]");
                 }
             } catch (Exception e) {
+                requestFailed = true;
                 in = null;
                 abortQuietly(opened);
                 throw e;
@@ -917,7 +937,13 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
                 finish();
                 return -1;
             }
-            int n = source.read(b, off, (int) Math.min(len, end - position));
+            int n;
+            try {
+                n = source.read(b, off, (int) Math.min(len, end - position));
+            } catch (IOException | RuntimeException e) {
+                requestFailed = true;
+                throw e;
+            }
             if (n <= 0) {
                 return n;
             }
@@ -930,17 +956,21 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
             return n;
         }
 
-        /** Copies bytes the request delivered into the chunk, handing the chunk to the fill pool each time it fills. */
+        /**
+         * Copies bytes the request delivered into the chunk, handing the chunk to the fill pool each time it fills. A chunk ends at the
+         * end of its region or {@link #STREAM_BUFFER_SIZE} bytes after its start, whichever comes first; both are page boundaries, as
+         * the chunk starts on one, so a full chunk is written whole.
+         */
         private void tee(byte[] b, int off, int n) {
             while (n > 0) {
                 int capacity = (int) Math.min(STREAM_BUFFER_SIZE, (teeStart / regionSize + 1) * regionSize - teeStart);
                 int copied = Math.min(n, capacity - teeLength);
-                System.arraycopy(b, off, chunk, teeLength, copied);
+                System.arraycopy(b, off, chunk(), teeLength, copied);
                 teeLength += copied;
                 off += copied;
                 n -= copied;
                 if (teeLength == capacity) {
-                    seal(false);
+                    seal();
                 }
             }
         }
@@ -952,16 +982,18 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
             }
             finished = true;
             padToPage();
-            seal(true);
-            releaseChunk();
+            cleanUp(false);
         }
 
         /**
          * Reads the rest of the page the reader stopped in, at most {@code PAGE_SIZE - 1} bytes and never past {@link #requestEnd}, so
          * that page is cached whole. The read goes around the retry layer, so a fault there costs no backoff and no new request; it only
-         * leaves that page uncached.
+         * leaves that page uncached. A request whose read failed is not read again.
          */
         private void padToPage() {
+            if (requestFailed || in == null) {
+                return;
+            }
             long at = teeStart + teeLength;
             int pad = Math.toIntExact(Math.min(BlobCacheUtils.roundUpToAlignedSize(at, SharedBytes.PAGE_SIZE), requestEnd) - at);
             if (pad <= 0) {
@@ -979,35 +1011,47 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
         }
 
         /**
-         * Hands the whole pages of the chunk to the fill pool, keeping a trailing partial page for the next chunk, or dropping it when
-         * {@code last}. A chunk at the end of the object is written whole, its last page included.
+         * Hands the whole pages of the chunk to the fill pool and drops a trailing partial page, which only the last chunk of a stream
+         * can hold. A chunk at the end of the object is written whole, its last page included.
          */
-        private void seal(boolean last) {
+        private void seal() {
+            if (teeLength == 0) {
+                return;
+            }
             long sealEnd = teeStart + teeLength;
             long writeEnd = sealEnd == key.fileLength() ? sealEnd : BlobCacheUtils.roundDownToAlignedSize(sealEnd, SharedBytes.PAGE_SIZE);
             int writeLength = Math.toIntExact(writeEnd - teeStart);
-            int carry = last ? 0 : teeLength - writeLength;
-            if (last) {
-                cache.counters().teeDroppedPartialPage.add(teeLength - writeLength);
-            }
+            cache.counters().teeDroppedPartialPage.add(teeLength - writeLength);
             if (writeLength > 0) {
                 if (cache.tryReserveStreamHeap(STREAM_BUFFER_SIZE)) {
-                    // The partial page is copied out before the chunk is handed over: once written, the chunk goes back to the pool.
-                    byte[] next = last ? null : cache.acquireStreamChunk();
-                    if (carry > 0) {
-                        System.arraycopy(chunk, writeLength, next, 0, carry);
-                    }
-                    writeBehind(chunk, teeStart, writeLength);
-                    chunk = next;
+                    byte[] full = chunk;
+                    chunk = null;
+                    writeBehind(full, teeStart, writeLength);
                 } else {
                     cache.counters().teeDroppedForHeap.add(writeLength);
-                    if (carry > 0) {
-                        System.arraycopy(chunk, writeLength, chunk, 0, carry);
-                    }
                 }
             }
-            teeStart = writeEnd;
-            teeLength = carry;
+            teeStart = sealEnd;
+            teeLength = 0;
+        }
+
+        /**
+         * Writes the last chunk and returns the chunk to the pool, once, on whichever thread gets here first with the reader outside a
+         * read. The rest of the page the reader stopped in is read first only when {@code pad} is set, which a close on the reading
+         * thread does; a close from another thread may be aborting the request.
+         */
+        private void cleanUp(boolean pad) {
+            if (cleanedUp.compareAndSet(false, true) == false) {
+                return;
+            }
+            try {
+                if (pad) {
+                    padToPage();
+                }
+                seal();
+            } finally {
+                releaseChunk();
+            }
         }
 
         /**
@@ -1037,13 +1081,14 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
             try {
                 cache.fillExecutor().execute(() -> {
                     // What this chunk did not write was cached already or being filled by another reader: a stream that read it from
-                    // storage although it was cached says how often the cache read missed what was there.
-                    ActionListener<Boolean> written = ActionListener.runAfter(ActionListener.wrap(fetched -> {
+                    // storage although it was cached says how often the cache read missed what was there. Completed once: the blob
+                    // cache can fail a fetch after its gaps completed, and the bytes are counted under one outcome only.
+                    ActionListener<Boolean> written = ActionListener.notifyOnce(ActionListener.runAfter(ActionListener.wrap(fetched -> {
                         cache.counters().teeBytesAlreadyCached.add(length - copied.get());
                     }, e -> {
                         cache.counters().teeDroppedWriteFailed.add(length);
                         logger.debug(() -> "failed to cache [" + start + ", " + (start + length) + ") of [" + delegate.path() + "]", e);
-                    }), release);
+                    }), release));
                     try {
                         service.fetchRange(
                             key,
@@ -1068,7 +1113,7 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
             }
         }
 
-        /** The chunk back to the pool, from the reading thread only: no task holds it, and nothing reads into it after this. */
+        /** The chunk back to the pool, by the one thread that cleans up: no task holds it, and nothing reads into it after this. */
         private void releaseChunk() {
             byte[] own = chunk;
             chunk = null;
@@ -1082,21 +1127,30 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
         private InputStream held() {
             return new InputStream() {
                 @Override
-                public int read() {
-                    return held.hasRemaining() ? held.get() & 0xFF : -1;
+                public int read() throws IOException {
+                    byte[] one = new byte[1];
+                    int n = read(one, 0, 1);
+                    return n <= 0 ? -1 : one[0] & 0xFF;
                 }
 
                 @Override
-                public int read(byte[] b, int off, int len) {
-                    if (len == 0) {
-                        return 0;
+                public int read(byte[] b, int off, int len) throws IOException {
+                    Objects.checkFromIndexSize(off, len, b.length);
+                    // The held bytes are a view of the chunk, which a close from another thread returns to the pool.
+                    enter();
+                    try {
+                        if (len == 0) {
+                            return 0;
+                        }
+                        if (held.hasRemaining() == false) {
+                            return -1;
+                        }
+                        int n = Math.min(len, held.remaining());
+                        held.get(b, off, n);
+                        return n;
+                    } finally {
+                        exit();
                     }
-                    if (held.hasRemaining() == false) {
-                        return -1;
-                    }
-                    int n = Math.min(len, held.remaining());
-                    held.get(b, off, n);
-                    return n;
                 }
             };
         }
@@ -1123,11 +1177,15 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
                 @Override
                 public int read(byte[] b, int off, int len) throws IOException {
                     Objects.checkFromIndexSize(off, len, b.length);
-                    if (len == 0) {
-                        return 0;
+                    enter();
+                    try {
+                        if (len == 0) {
+                            return 0;
+                        }
+                        return readFromStore(bypass, b, off, len);
+                    } finally {
+                        exit();
                     }
-                    onReadingThread();
-                    return readFromStore(bypass, b, off, len);
                 }
             };
         }
@@ -1144,10 +1202,10 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
         }
 
         /**
-         * Closes the stream from any thread. On the reading thread, the rest of the page the reader stopped in is read, the pages read
-         * so far are written to the cache and the chunk goes back to the pool. From another thread the chunk may be in use, so it is
-         * dropped as it is, and the request is aborted rather than closed, which wakes a reader blocked on it as cancelling an uncached
-         * stream does.
+         * Closes the stream from any thread. With the reader outside a read, the closing thread writes the last chunk; on the reading
+         * thread it first reads the rest of the page the reader stopped in, unless aborting. With the reader inside a read, the reader
+         * writes it as it leaves. The request is closed whatever happens to the chunk; from another thread it is aborted rather than
+         * closed, which wakes a reader blocked on it as cancelling an uncached stream does.
          */
         private void close(boolean abort) throws IOException {
             if (closed) {
@@ -1156,23 +1214,21 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
             closed = true;
             waits.unregister(this);
             boolean onReadingThread = reader == Thread.currentThread();
-            if (onReadingThread) {
-                if (in != null && finished == false) {
-                    // A reader that stops early still gets the page it stopped in cached whole, unless it is aborting.
-                    if (abort == false) {
-                        padToPage();
-                    }
-                    seal(true);
+            try {
+                if (busy == false) {
+                    cleanUp(onReadingThread && abort == false);
                 }
-                releaseChunk();
-            }
-            InputStream request = in;
-            if (request == null) {
-                cache.counters().streamsFullyCached.increment();
-            } else if (abort || onReadingThread == false) {
-                delegate.abortStream(request);
-            } else {
-                request.close();
+            } finally {
+                InputStream request = in;
+                if (request == null) {
+                    if (servedFromCache && requestOpened == false) {
+                        cache.counters().streamsFullyCached.increment();
+                    }
+                } else if (abort || onReadingThread == false) {
+                    delegate.abortStream(request);
+                } else {
+                    request.close();
+                }
             }
         }
 
@@ -1236,7 +1292,7 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
         return total;
     }
 
-    /** Waits for {@code future}, which this read's stream or object fails when it is closed. */
+    /** Waits for {@code future}, which this object fails when it is closed. */
     private static <T> T await(CompletableFuture<T> future, Waits owner) throws IOException {
         try {
             return future.get();
@@ -1330,7 +1386,7 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
         }
     }
 
-    /** The read's stream or object was closed while it waited. */
+    /** The read's storage object was closed while it waited. */
     static final class ReadAbandonedException extends IOException {
         ReadAbandonedException() {
             super("read abandoned: its stream or storage object was closed");
@@ -1338,8 +1394,9 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
     }
 
     /**
-     * The waits of one stream, or of this object: closing it fails every future a reader is parked on and closes the streams registered
-     * with it, which is how a blocked reader is woken from another thread.
+     * The waits of this object's blocking reads, and its open streams: closing it fails every future a blocking read is parked on and
+     * closes every registered stream, a stream's own and a blocking read's fill request alike, which is how a blocked reader is woken
+     * from another thread when the object is closed.
      */
     private static final class Waits implements Closeable {
         private final Set<Object> live = ConcurrentHashMap.newKeySet();

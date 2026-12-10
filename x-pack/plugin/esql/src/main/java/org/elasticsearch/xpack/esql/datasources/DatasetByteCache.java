@@ -445,7 +445,10 @@ public final class DatasetByteCache implements Releasable {
         final LongAdder fillBytes = new LongAdder();
         final LongAdder readBytes = new LongAdder();
         final LongAdder fillsRefusedForHeap = new LongAdder();
-        /** Streams that opened their storage request, and streams closed without one, every byte they read served by the cache. */
+        /**
+         * Streams that opened their storage request, and streams that read from the cache and closed without opening one, so that
+         * every byte they read was served by the cache. A stream that read nothing is in neither.
+         */
         final LongAdder streamRequests = new LongAdder();
         final LongAdder streamsFullyCached = new LongAdder();
         /** Bytes streams handed their readers from the cache, and from their storage request. */

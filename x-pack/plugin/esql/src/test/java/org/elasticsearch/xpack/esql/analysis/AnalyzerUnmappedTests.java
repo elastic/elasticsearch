@@ -647,12 +647,12 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
 
     public void testForkSkipsInSubqueryUnmappedField() {
         for (String mode : List.of("nullify", "load", "LOAD_ALL")) {
-            LogicalPlan plan = partialMappingTest().statement("""
+            LogicalPlan plan = partialMappingTest().statement(Strings.format("""
                 SET unmapped_fields="%s";
                 FROM partial_mapping_sample_data
                 | FORK (WHERE message IN (FROM partial_mapping_sample_data | WHERE foo IS NULL AND message == "42" | KEEP message))
                        (WHERE message == "Connected to 10.1.0.1!")
-                """.formatted(mode));
+                """, mode));
             assertThat(mode, Expressions.names(plan.output()), not(hasItem("foo")));
             IndependentSubqueryJoin.forEachDownInMainScope(
                 plan,

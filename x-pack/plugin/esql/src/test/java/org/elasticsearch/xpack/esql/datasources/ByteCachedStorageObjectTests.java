@@ -44,6 +44,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -346,6 +347,61 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         object.close();
     }
 
+    /**
+     * A blocking read whose region is evicted between its fill and its read reads around the cache on its own thread: the bytes are
+     * not fetched a second time on the fill pool through this reader's delegate.
+     */
+    public void testReadWhoseRegionIsEvictedAfterItsFillGoesAroundTheCache() throws Exception {
+        ThreadLocal<Boolean> onFillPool = ThreadLocal.withInitial(() -> false);
+        startCache(command -> {
+            onFillPool.set(true);
+            try {
+                command.run();
+            } finally {
+                onFillPool.set(false);
+            }
+        });
+        FakeStore store = new FakeStore();
+        byte[] content = store.put("s3://bucket/m.csv", REGION_SIZE, "v1");
+        AtomicInteger streamsOnFillPool = new AtomicInteger();
+        store.onStreamOpened = () -> {
+            if (onFillPool.get()) {
+                streamsOnFillPool.incrementAndGet();
+            }
+        };
+        AtomicBoolean evictOnce = new AtomicBoolean(true);
+        store.onStreamClosed = () -> {
+            if (evictOnce.compareAndSet(true, false)) {
+                assertTrue(service.forceEvict(key -> true) > 0);
+            }
+        };
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/m.csv"));
+
+        assertArrayEquals(slice(content, 100, 3000), readBlocking(object, 100, 3000));
+        assertFalse("the region was evicted", evictOnce.get());
+        assertEquals("no fetch ran on the fill pool", 0, streamsOnFillPool.get());
+        assertEquals(1L, (long) cache.counters().snapshot().get("fallbacks"));
+    }
+
+    /**
+     * The bypass of a cached stream reads only the bytes the stream holds: it reaches no store, where reading on would fill the
+     * stream's remaining regions through the retrying delegate.
+     */
+    public void testWithoutResumeOfACachedStreamReadsOnlyWhatItHolds() throws Exception {
+        startCache(EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        FakeStore store = new FakeStore();
+        int size = 3 * REGION_SIZE;
+        byte[] content = store.put("s3://bucket/n.ndjson", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/n.ndjson"));
+        try (InputStream in = object.newStream(0, size)) {
+            assertArrayEquals(slice(content, 0, 100), in.readNBytes(100));
+            assertEquals("the first refill fetched the first region", 1, store.fetches.get());
+            InputStream bypass = ResumeBypassingStorageObject.withoutResume(object, in);
+            assertArrayEquals(slice(content, 100, REGION_SIZE - 100), bypass.readAllBytes());
+            assertEquals("the bypass reached no store", 1, store.fetches.get());
+        }
+    }
+
     private static byte[] readAsync(StorageObject object, long position, int length) {
         PlainActionFuture<DirectReadBuffer> future = new PlainActionFuture<>();
         object.startReadBytesAsync(position, length, HEAP, EsExecutors.DIRECT_EXECUTOR_SERVICE, future);
@@ -384,6 +440,8 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         final CountDownLatch streamParked = new CountDownLatch(1);
         volatile boolean parkAsync;
         volatile boolean blockStreams;
+        volatile Runnable onStreamOpened = () -> {};
+        volatile Runnable onStreamClosed = () -> {};
 
         byte[] put(String path, int size, String version) {
             byte[] bytes = randomByteArrayOfLength(size);
@@ -475,6 +533,7 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         public InputStream newStream(long position, long length) throws IOException {
             store.fetches.incrementAndGet();
             requests.incrementAndGet();
+            store.onStreamOpened.run();
             int end = length == READ_TO_END ? content.length : (int) Math.min(content.length, position + length);
             if (store.blockStreams) {
                 // Parks until the stream itself or its object is closed, as a provider stream stuck on the network does.
@@ -499,7 +558,13 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
                     }
                 };
             }
-            return new ByteArrayInputStream(content, (int) position, end - (int) position);
+            return new ByteArrayInputStream(content, (int) position, end - (int) position) {
+                @Override
+                public void close() throws IOException {
+                    super.close();
+                    store.onStreamClosed.run();
+                }
+            };
         }
 
         @Override

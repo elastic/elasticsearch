@@ -22,6 +22,7 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.data.BlockFactory;
@@ -621,7 +622,12 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             // The live flag, not the yml value: setEnabled doubles as the cache's clear operation.
             cacheService::isEnabled
         );
-        datasetByteCache = DatasetByteCache.create(settings, services.nodeEnvironment(), services.threadPool());
+        datasetByteCache = DatasetByteCache.create(
+            settings,
+            services.nodeEnvironment(),
+            services.threadPool(),
+            services.telemetryProvider().getMeterRegistry()
+        );
         dataSourceModule.storageProviderRegistry().setByteCache(datasetByteCache);
 
         EsqlFunctionRegistry functionRegistry = new EsqlFunctionRegistry();
@@ -1110,7 +1116,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         int configuredSize = ESQL_WORKER_THREAD_POOL_SIZE.get(settings);
         int poolSize = configuredSize > 0 ? configuredSize : ThreadPool.searchOrGetThreadPoolSize(allocatedProcessors);
         int queueSize = workerQueueSize(JvmInfo.jvmInfo().getMem().getHeapMax().getBytes(), allocatedProcessors);
-        return List.of(
+        List<ExecutorBuilder<?>> pools = List.of(
             new FixedExecutorBuilder(
                 settings,
                 ESQL_WORKER_THREAD_POOL_NAME,
@@ -1130,7 +1136,6 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             // sizes the permit semaphore, so pool capacity tracks the concurrency the reads are permitted.
             // Scales from 0 so idle nodes pay nothing. Tracks execution time so TaskLoadAttribution.charging
             // can attribute I/O wall as busy and CPU as compute, same as shards.
-            DatasetByteCache.fillExecutorBuilder(settings),
             new ScalingExecutorBuilder(
                 EXTERNAL_IO_THREAD_POOL_NAME,
                 0,
@@ -1145,6 +1150,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 EsExecutors.HotThreadsOnLargeQueueConfig.DISABLED
             )
         );
+        // After the pools above, so that their positions do not depend on whether the cache is on.
+        return CollectionUtils.concatLists(pools, DatasetByteCache.fillExecutorBuilders(settings));
     }
 
     @Override

@@ -53,6 +53,9 @@ import java.util.function.IntConsumer;
  * started it. Blocking reads ({@link #readBytes} and streams) fill their own gaps on the reading thread through this object's
  * delegate, so closing the stream or this object ends the fill as it would end an uncached read.
  *
+ * <p>The executor an async read is given runs only reads that go around the cache. A hit completes on the calling thread and a miss
+ * on the fill pool, as a native async read completes on its client's threads rather than on the executor.
+ *
  * <p>A failure that came from the fetch itself is passed to the caller. Any other failure means the cache could not serve the read,
  * and the read is re-issued on the delegate.
  */
@@ -142,6 +145,7 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
                 }
                 try {
                     target.position(0).limit(read);
+                    cache.counters().readBytes.add(read);
                 } catch (Exception e) {
                     result.close();
                     listener.onFailure(e);
@@ -331,11 +335,12 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
                 rangeToWrite,
                 rangeToRead,
                 (channel, channelPos, relativePos, len) -> SharedBytes.readCacheFile(channel, channelPos, relativePos, len, scope),
-                blockingFill(rangeToWrite.start(), owner),
+                NO_FILL_AFTER_FILL,
                 delegate.path().toString(),
                 ActionListener.wrap(read::complete, read::completeExceptionally)
             );
             n = await(read, owner);
+            cache.counters().readBytes.add(n);
             return n;
         } finally {
             owner.untrack(read);
@@ -344,6 +349,20 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
             target.position(target.position() + n);
         }
     }
+
+    /**
+     * The writer of the read that follows {@link #fillOnThisThread}. A gap there means the bytes left the cache in between: their region
+     * was evicted, or the reader that was filling them failed. The blob cache would run the writer on the fill pool, holding one of its
+     * threads on this reader's request; failing it instead sends this reader around the cache on its own thread.
+     */
+    private static final SharedBlobCacheService.RangeMissingHandler NO_FILL_AFTER_FILL = (
+        channel,
+        channelPos,
+        streamFactory,
+        relativePos,
+        len,
+        progressUpdater,
+        completion) -> completion.onFailure(new IllegalStateException("range left the cache between its fill and its read"));
 
     /**
      * Claims and fills the missing parts of {@code rangeToWrite} on this thread, through the blob cache's {@code fetchRange} with a
@@ -474,6 +493,29 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
             return n;
         }
 
+        /** The bytes this stream has read from the cache and not yet returned, as a stream that never reaches storage. */
+        InputStream buffered() {
+            return new InputStream() {
+                @Override
+                public int read() {
+                    return buffer.hasRemaining() ? buffer.get() & 0xFF : -1;
+                }
+
+                @Override
+                public int read(byte[] b, int off, int len) {
+                    if (len == 0) {
+                        return 0;
+                    }
+                    if (buffer.hasRemaining() == false) {
+                        return -1;
+                    }
+                    int n = Math.min(len, buffer.remaining());
+                    buffer.get(b, off, n);
+                    return n;
+                }
+            };
+        }
+
         /** @return false when the cache could not serve the refill and the stream has switched to the delegate */
         private boolean refill() throws IOException {
             long regionSize = cache.service().getRegionSize();
@@ -539,10 +581,15 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
         }
     }
 
+    /**
+     * A cached stream holds no connection to pool, and reading on would fill its gaps through the retrying delegate, so the bypass
+     * reads only what the stream already holds. Once it has switched to the delegate, the bypass is the delegate's.
+     */
     @Override
     public InputStream withoutResume(InputStream stream) {
         if (stream instanceof CachedStream cached) {
-            return cached.fallback == null ? cached : ResumeBypassingStorageObject.withoutResume(delegate, cached.fallback);
+            InputStream fallback = cached.fallback;
+            return fallback == null ? cached.buffered() : ResumeBypassingStorageObject.withoutResume(delegate, fallback);
         }
         return ResumeBypassingStorageObject.withoutResume(delegate, stream);
     }

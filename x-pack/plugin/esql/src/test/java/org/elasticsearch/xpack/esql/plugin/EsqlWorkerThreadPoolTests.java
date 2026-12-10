@@ -19,6 +19,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ExecutorBuilder;
 import org.elasticsearch.threadpool.ScalingExecutorBuilder;
 import org.elasticsearch.threadpool.TestThreadPool;
+import org.elasticsearch.xpack.esql.datasources.DatasetByteCache;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 
 import java.util.List;
@@ -45,6 +46,22 @@ public class EsqlWorkerThreadPoolTests extends ESTestCase {
         // external reads and the streaming parse pipeline. They are kept separate so the parse pipeline cannot
         // starve the compute drivers that consume its output (the heap-attack external stall).
         assertEquals(2, builders.size());
+    }
+
+    /** The byte cache's fill pool is registered only on a node with the cache on, after the two pools every node has. */
+    public void testCacheFillPoolRegisteredOnlyWithTheCacheOn() {
+        assumeTrue("requires the byte cache feature flag", DatasetByteCache.FEATURE_FLAG.isEnabled());
+        EsqlPlugin plugin = new EsqlPlugin();
+        Settings settings = Settings.builder().put(DatasetByteCache.MAX_SIZE.getKey(), "1gb").build();
+        List<ExecutorBuilder<?>> builders = plugin.getExecutorBuilders(settings);
+        assertEquals(3, builders.size());
+        assertTrue(
+            builders.get(2)
+                .getRegisteredSettings()
+                .stream()
+                .anyMatch(s -> s.getKey().equals("thread_pool." + DatasetByteCache.FILL_THREAD_POOL + ".max"))
+        );
+        assertEquals(2, plugin.getExecutorBuilders(Settings.EMPTY).size());
     }
 
     public void testExternalIoPoolRegistered() {

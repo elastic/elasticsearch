@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169537
+summary: "ESQL:DS: Node-local disk cache for dataset reads, sized by `esql.external.cache.max_size` and `esql.external.cache.max_size_ratio_to_total_space`, behind a feature flag"
+type: enhancement

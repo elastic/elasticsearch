@@ -1124,6 +1124,8 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         safeJoin(unblockThread);
     }
 
+    // deleteUnownedDocuments used to wait on a refresh, taking a permit and blocking relocation, now it waits on commit notification. Test
+    // a target relocation succeeds while the notification is blocked, source uses same path.
     public void testPrimaryRelocationDoesNotWaitForSearchShardsToSeeDeleteUnowned() throws Exception {
         // separate from the master node to create interposable TransportUpdateSplitTargetShardStateAction
         startMasterOnlyNode();

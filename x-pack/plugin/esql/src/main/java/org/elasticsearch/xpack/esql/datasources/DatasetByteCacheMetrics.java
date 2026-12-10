@@ -33,6 +33,15 @@ final class DatasetByteCacheMetrics {
     static final String STREAMS_OPENED = "es.esql.external.cache.streams_opened.total";
     static final String EVICTIONS = "es.esql.external.cache.evictions.total";
     static final String SIZE = "es.esql.external.cache.size";
+    static final String STREAM_REQUESTS = "es.esql.external.cache.stream_requests.total";
+    static final String STREAMS_FULLY_CACHED = "es.esql.external.cache.streams_fully_cached.total";
+    static final String STREAM_BYTES_FROM_CACHE = "es.esql.external.cache.stream_bytes_from_cache.total";
+    static final String STREAM_BYTES_FROM_STORE = "es.esql.external.cache.stream_bytes_from_store.total";
+    static final String STREAM_PAD_BYTES = "es.esql.external.cache.stream_pad_bytes.total";
+    static final String STREAM_SWITCHES_TO_STORE = "es.esql.external.cache.stream_switches_to_store.total";
+    static final String TEE_BYTES_DROPPED = "es.esql.external.cache.tee_bytes_dropped.total";
+    static final String TEE_BYTES_ALREADY_CACHED = "es.esql.external.cache.tee_bytes_already_cached.total";
+    static final String STREAM_HEAP = "es.esql.external.cache.stream_heap.size";
 
     /** Which entry point a hit or miss came through: {@code async} or {@code blocking}. */
     static final String READ_PATH = "es_esql_cache_read_path";
@@ -103,6 +112,65 @@ final class DatasetByteCacheMetrics {
             () -> cache.service().getStats().evictCount()
         );
         registry.registerLongAsyncGauge(SIZE, "Size of the ES|QL external byte cache file", "bytes", () -> cache.service().getCacheSize());
+        registry.registerLongAsyncCounter(
+            STREAM_REQUESTS,
+            "Streams over the ES|QL external byte cache that opened their storage request",
+            "count",
+            c.streamRequests::sum
+        );
+        registry.registerLongAsyncCounter(
+            STREAMS_FULLY_CACHED,
+            "Streams over the ES|QL external byte cache closed without a storage request",
+            "count",
+            c.streamsFullyCached::sum
+        );
+        registry.registerLongAsyncCounter(
+            STREAM_BYTES_FROM_CACHE,
+            "Bytes streams over the ES|QL external byte cache served from it",
+            "bytes",
+            c.streamBytesFromCache::sum
+        );
+        registry.registerLongAsyncCounter(
+            STREAM_BYTES_FROM_STORE,
+            "Bytes streams over the ES|QL external byte cache served from their storage request",
+            "bytes",
+            c.streamBytesFromStore::sum
+        );
+        registry.registerLongAsyncCounter(
+            STREAM_PAD_BYTES,
+            "Bytes streams over the ES|QL external byte cache read from storage only to cache whole pages",
+            "bytes",
+            c.streamPadBytes::sum
+        );
+        registry.registerLongAsyncCounter(
+            STREAM_SWITCHES_TO_STORE,
+            "Streams over the ES|QL external byte cache that served a cached prefix and then opened their storage request",
+            "count",
+            c.streamSwitchesToStore::sum
+        );
+        registry.registerLongsAsyncCounter(
+            TEE_BYTES_DROPPED,
+            "Bytes streams over the ES|QL external byte cache read from storage and did not cache",
+            "bytes",
+            () -> List.of(
+                byReason(c.teeDroppedForHeap, "heap"),
+                byReason(c.teeDroppedRejected, "rejected"),
+                byReason(c.teeDroppedWriteFailed, "write_failed"),
+                byReason(c.teeDroppedPartialPage, "partial_page")
+            )
+        );
+        registry.registerLongAsyncCounter(
+            TEE_BYTES_ALREADY_CACHED,
+            "Bytes streams over the ES|QL external byte cache read from storage that were cached already or being filled",
+            "bytes",
+            c.teeBytesAlreadyCached::sum
+        );
+        registry.registerLongAsyncGauge(
+            STREAM_HEAP,
+            "Heap held by stream chunks waiting to be written to the ES|QL external byte cache",
+            "bytes",
+            cache::streamHeapInUse
+        );
     }
 
     private static LongWithAttributes byPath(LongAdder counter, String path) {

@@ -171,6 +171,14 @@ public final class DatasetByteCache implements Releasable {
 
     private static final int MAX_POOLED_COPY_BUFFERS = 64;
 
+    /**
+     * Size of a stream's chunk: the heap buffer a warm stream reads the cache into, and the one a cold stream copies the bytes it
+     * passes on into before they are written to the cache behind it. A multiple of {@link SharedBytes#PAGE_SIZE}.
+     */
+    static final int STREAM_CHUNK_SIZE = 256 * 1024;
+
+    private static final int MAX_POOLED_STREAM_CHUNKS = 64;
+
     /** The cache's settings, or none with {@link #FEATURE_FLAG} off. */
     public static List<Setting<?>> settings() {
         return settings(FEATURE_FLAG.isEnabled());
@@ -228,7 +236,17 @@ public final class DatasetByteCache implements Releasable {
             CACHE_FILE_NAME
         );
         long fillHeap = JvmInfo.jvmInfo().getMem().getHeapMax().getBytes() / 32;
-        DatasetByteCache cache = new DatasetByteCache(service, fillExecutor, fillPoolName, threadPool.getThreadContext(), fillHeap);
+        // A budget of its own for the chunks streams hand to the fill pool, so async fills cannot starve streams of it, nor streams
+        // async fills.
+        long streamHeap = JvmInfo.jvmInfo().getMem().getHeapMax().getBytes() / 32;
+        DatasetByteCache cache = new DatasetByteCache(
+            service,
+            fillExecutor,
+            fillPoolName,
+            threadPool.getThreadContext(),
+            fillHeap,
+            streamHeap
+        );
         DatasetByteCacheMetrics.register(meterRegistry, cache);
         if (cache.enabled()) {
             logger.info("ES|QL external byte cache enabled: size [{}], region size [{}]", size, regionSize);
@@ -246,11 +264,14 @@ public final class DatasetByteCache implements Releasable {
     private final String fillPoolName;
     private final long usableCapacity;
     private final ArrayBlockingQueue<ByteBuffer> copyBuffers = new ArrayBlockingQueue<>(MAX_POOLED_COPY_BUFFERS);
+    private final ArrayBlockingQueue<byte[]> streamChunks = new ArrayBlockingQueue<>(MAX_POOLED_STREAM_CHUNKS);
     private final Counters counters = new Counters();
     @Nullable
     private final ThreadContext threadContext;
     private final long maxFillHeap;
     private final AtomicLong fillHeap = new AtomicLong();
+    private final long maxStreamHeap;
+    private final AtomicLong streamHeap = new AtomicLong();
     @Nullable
     private volatile Scheduler.Cancellable countersLog;
     private Map<String, Long> lastLoggedCounters = Map.of();
@@ -266,11 +287,26 @@ public final class DatasetByteCache implements Releasable {
         @Nullable ThreadContext threadContext,
         long maxFillHeap
     ) {
+        this(service, fillExecutor, fillPoolName, threadContext, maxFillHeap, maxFillHeap);
+    }
+
+    /**
+     * @param maxStreamHeap the heap the chunks streams have handed to the fill pool, and that wait there to be written, may hold
+     */
+    DatasetByteCache(
+        SharedBlobCacheService<ByteCacheKey> service,
+        Executor fillExecutor,
+        String fillPoolName,
+        @Nullable ThreadContext threadContext,
+        long maxFillHeap,
+        long maxStreamHeap
+    ) {
         this.service = service;
         this.fillExecutor = fillExecutor;
         this.fillPoolName = fillPoolName;
         this.threadContext = threadContext;
         this.maxFillHeap = maxFillHeap;
+        this.maxStreamHeap = maxStreamHeap;
         // Regions are allocated whole: the service has cacheSize / regionSize of them, so the space it can use may be less than the size.
         this.usableCapacity = (service.getCacheSize() / service.getRegionSize()) * service.getRegionSize();
     }
@@ -326,6 +362,39 @@ public final class DatasetByteCache implements Releasable {
         return usableCapacity;
     }
 
+    /**
+     * Reserves heap for a stream chunk on its way to the cache file. A refusal is never a failure: the stream passes its bytes on and
+     * does not cache that chunk, so the cache can only ever skip work, never hold a reader back.
+     */
+    boolean tryReserveStreamHeap(long bytes) {
+        long now = streamHeap.addAndGet(bytes);
+        if (now > maxStreamHeap) {
+            streamHeap.addAndGet(-bytes);
+            return false;
+        }
+        return true;
+    }
+
+    void releaseStreamHeap(long bytes) {
+        streamHeap.addAndGet(-bytes);
+    }
+
+    /** The heap the stream chunks waiting to be written hold now. */
+    long streamHeapInUse() {
+        return streamHeap.get();
+    }
+
+    /** A chunk of {@link #STREAM_CHUNK_SIZE} bytes, pooled: a cold stream hands one to the fill pool every chunk it reads. */
+    byte[] acquireStreamChunk() {
+        byte[] chunk = streamChunks.poll();
+        return chunk != null ? chunk : new byte[STREAM_CHUNK_SIZE];
+    }
+
+    /** Returns a chunk to the pool; only its last owner may, since the pool hands it to the next stream as it is. */
+    void releaseStreamChunk(byte[] chunk) {
+        streamChunks.offer(chunk);
+    }
+
     ByteBuffer acquireCopyBuffer() {
         ByteBuffer buffer = copyBuffers.poll();
         return buffer != null ? buffer : ByteBuffer.allocateDirect(COPY_BUFFER_SIZE);
@@ -376,6 +445,23 @@ public final class DatasetByteCache implements Releasable {
         final LongAdder fillBytes = new LongAdder();
         final LongAdder readBytes = new LongAdder();
         final LongAdder fillsRefusedForHeap = new LongAdder();
+        /** Streams that opened their storage request, and streams closed without one, every byte they read served by the cache. */
+        final LongAdder streamRequests = new LongAdder();
+        final LongAdder streamsFullyCached = new LongAdder();
+        /** Bytes streams handed their readers from the cache, and from their storage request. */
+        final LongAdder streamBytesFromCache = new LongAdder();
+        final LongAdder streamBytesFromStore = new LongAdder();
+        /** Bytes streams read from storage only for the cache: the partial pages before and after their span. */
+        final LongAdder streamPadBytes = new LongAdder();
+        /** Streams that served a cached prefix of their span and then opened their request for the rest. */
+        final LongAdder streamSwitchesToStore = new LongAdder();
+        /** Bytes streams read from storage and did not cache, by why. */
+        final LongAdder teeDroppedForHeap = new LongAdder();
+        final LongAdder teeDroppedRejected = new LongAdder();
+        final LongAdder teeDroppedWriteFailed = new LongAdder();
+        final LongAdder teeDroppedPartialPage = new LongAdder();
+        /** Bytes streams read from storage whose write found them cached already, or being filled by another reader. */
+        final LongAdder teeBytesAlreadyCached = new LongAdder();
 
         Map<String, Long> snapshot() {
             return Map.ofEntries(
@@ -391,7 +477,18 @@ public final class DatasetByteCache implements Releasable {
                 Map.entry("fill_requests", fillRequests.sum()),
                 Map.entry("fill_bytes", fillBytes.sum()),
                 Map.entry("read_bytes", readBytes.sum()),
-                Map.entry("fills_refused_for_heap", fillsRefusedForHeap.sum())
+                Map.entry("fills_refused_for_heap", fillsRefusedForHeap.sum()),
+                Map.entry("stream_requests", streamRequests.sum()),
+                Map.entry("streams_fully_cached", streamsFullyCached.sum()),
+                Map.entry("stream_bytes_from_cache", streamBytesFromCache.sum()),
+                Map.entry("stream_bytes_from_store", streamBytesFromStore.sum()),
+                Map.entry("stream_pad_bytes", streamPadBytes.sum()),
+                Map.entry("stream_switches_to_store", streamSwitchesToStore.sum()),
+                Map.entry("tee_bytes_dropped_heap", teeDroppedForHeap.sum()),
+                Map.entry("tee_bytes_dropped_rejected", teeDroppedRejected.sum()),
+                Map.entry("tee_bytes_dropped_write_failed", teeDroppedWriteFailed.sum()),
+                Map.entry("tee_bytes_dropped_partial_page", teeDroppedPartialPage.sum()),
+                Map.entry("tee_bytes_already_cached", teeBytesAlreadyCached.sum())
             );
         }
     }

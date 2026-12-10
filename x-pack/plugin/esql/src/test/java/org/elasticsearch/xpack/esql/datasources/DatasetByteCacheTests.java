@@ -192,6 +192,11 @@ public class DatasetByteCacheTests extends ESTestCase {
                 cache.counters().readBytes.add(4096);
                 cache.counters().fillBytes.add(1024);
                 cache.counters().fillRequests.add(5);
+                cache.counters().streamRequests.add(7);
+                cache.counters().streamBytesFromCache.add(300);
+                cache.counters().teeDroppedForHeap.add(11);
+                cache.counters().teeDroppedRejected.add(13);
+                cache.counters().teeBytesAlreadyCached.add(17);
                 registry.getRecorder().collect();
 
                 assertEquals(4L, sum(registry, InstrumentType.LONG_ASYNC_COUNTER, DatasetByteCacheMetrics.HITS));
@@ -200,6 +205,11 @@ public class DatasetByteCacheTests extends ESTestCase {
                 assertEquals(1024L, sum(registry, InstrumentType.LONG_ASYNC_COUNTER, DatasetByteCacheMetrics.FILL_BYTES));
                 assertEquals(5L, sum(registry, InstrumentType.LONG_ASYNC_COUNTER, DatasetByteCacheMetrics.FILL_REQUESTS));
                 assertEquals(0L, sum(registry, InstrumentType.LONG_ASYNC_COUNTER, DatasetByteCacheMetrics.EVICTIONS));
+                assertEquals(7L, sum(registry, InstrumentType.LONG_ASYNC_COUNTER, DatasetByteCacheMetrics.STREAM_REQUESTS));
+                assertEquals(300L, sum(registry, InstrumentType.LONG_ASYNC_COUNTER, DatasetByteCacheMetrics.STREAM_BYTES_FROM_CACHE));
+                assertEquals(24L, sum(registry, InstrumentType.LONG_ASYNC_COUNTER, DatasetByteCacheMetrics.TEE_BYTES_DROPPED));
+                assertEquals(17L, sum(registry, InstrumentType.LONG_ASYNC_COUNTER, DatasetByteCacheMetrics.TEE_BYTES_ALREADY_CACHED));
+                assertEquals(0L, sum(registry, InstrumentType.LONG_ASYNC_GAUGE, DatasetByteCacheMetrics.STREAM_HEAP));
                 assertEquals(
                     ByteSizeValue.ofMb(2).getBytes(),
                     sum(registry, InstrumentType.LONG_ASYNC_GAUGE, DatasetByteCacheMetrics.SIZE)

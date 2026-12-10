@@ -149,6 +149,14 @@ public class FilteredLimitReaderRampTests extends ESTestCase {
         assertThat(ramp.cap(), equalTo(Integer.MAX_VALUE));
     }
 
+    /** 4,000 rows: four 1,000-row pages, one 4,096-row page, two 2,000-row pages. */
+    public void testProgressPagesFollowTheRowInterval() {
+        assertThat(FilteredLimitReaderRamp.progressPagesForBatch(1_000), equalTo(4));
+        assertThat(FilteredLimitReaderRamp.progressPagesForBatch(4_096), equalTo(1));
+        assertThat(FilteredLimitReaderRamp.progressPagesForBatch(2_000), equalTo(2));
+        expectThrows(IllegalArgumentException.class, () -> FilteredLimitReaderRamp.progressPagesForBatch(0));
+    }
+
     /** A clean EOF and a limiter that never moved is a miss. The second such EOF releases the rest. */
     public void testSecondCleanEofReleasesAll() {
         FilteredLimitReaderRamp<String> ramp = ramp(new Limiter(100));

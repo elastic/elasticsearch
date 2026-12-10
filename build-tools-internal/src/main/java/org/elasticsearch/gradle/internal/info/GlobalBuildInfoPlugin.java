@@ -348,9 +348,7 @@ public class GlobalBuildInfoPlugin implements Plugin<Project> {
 
         String runtimeJavaProperty = System.getProperty("runtime.java");
         if (runtimeJavaProperty != null) {
-            if (runtimeJavaProperty.startsWith("next")) {
-                runtimeJavaProperty = (Integer.parseInt(bundledJdkMajorVersion) + 1) + runtimeJavaProperty.substring("next".length());
-            }
+            runtimeJavaProperty = resolveNextRuntimeJava(runtimeJavaProperty, bundledJdkMajorVersion);
             if (runtimeJavaProperty.toLowerCase().endsWith("-pre")) {
                 // handle pre-release builds differently due to lack of support in Gradle toolchain service
                 // we resolve them using JdkDownloadPlugin for now.
@@ -369,6 +367,13 @@ public class GlobalBuildInfoPlugin implements Plugin<Project> {
             ? providers.provider(() -> new File(env))
             : resolveJavaHomeFromToolChainService(bundledJdkMajorVersion);
         return runtimeJavaHome(javaHome, explicitlySet, bundledJdkMajorVersion);
+    }
+    
+    static String resolveNextRuntimeJava(String runtimeJava, String bundledJdkMajorVersion) {
+        if (runtimeJava.startsWith("next") == false) {
+            return runtimeJava;
+        }
+        return (Integer.parseInt(bundledJdkMajorVersion) + 1) + runtimeJava.substring("next".length());
     }
 
     private RuntimeJava runtimeJavaHome(Provider<File> fileProvider, boolean explicitlySet, String bundledJdkMajorVersion) {

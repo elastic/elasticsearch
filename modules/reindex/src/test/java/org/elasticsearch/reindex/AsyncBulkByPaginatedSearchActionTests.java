@@ -56,6 +56,7 @@ import org.elasticsearch.common.BackoffPolicy;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.common.breaker.TrackingCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.ClusterSettings;
@@ -3153,7 +3154,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
 
     public void testAcceptThrowingOnTheSecondBulkReleasesEverything() {
         useBulkBudget(THREE_DOC_BUDGET);
-        final var breaker = new CountingBreaker(0);
+        final var breaker = new TrackingCircuitBreaker();
         final var page = reservedPage(10, DOC_SOURCE_BYTES);
 
         runPage(new PageAction(breaker, hit -> {
@@ -3171,7 +3172,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
 
     public void testScriptThrowingOnTheSecondBulkReleasesEverything() {
         useBulkBudget(THREE_DOC_BUDGET);
-        final var breaker = new CountingBreaker(0);
+        final var breaker = new TrackingCircuitBreaker();
         final var page = reservedPage(10, DOC_SOURCE_BYTES);
 
         runPage(new PageAction(breaker, hit -> true, (request, hit) -> {
@@ -3193,7 +3194,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
      */
     public void testFinishingWhileAScriptIsBuildingTheBulkSendsNothingAndFreesEverything() throws Exception {
         useBulkBudget(THREE_DOC_BUDGET);
-        final var breaker = new CountingBreaker(0);
+        final var breaker = new TrackingCircuitBreaker();
         final var page = reservedPage(10, DOC_SOURCE_BYTES);
         final var inScript = new CountDownLatch(1);
         final var jobFinished = new CountDownLatch(1);
@@ -3219,7 +3220,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
 
     public void testCancellingDuringABulkFreesTheRestOfThePage() {
         useBulkBudget(THREE_DOC_BUDGET);
-        final var breaker = new CountingBreaker(0);
+        final var breaker = new TrackingCircuitBreaker();
         final var page = reservedPage(10, DOC_SOURCE_BYTES);
         client.bulkObserver = bulk -> taskManager.cancel(testTask, "cancelled during a bulk", () -> {});
 
@@ -3234,7 +3235,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
 
     public void testCancellingBetweenBulksFreesTheRestOfThePage() {
         useBulkBudget(THREE_DOC_BUDGET);
-        final var breaker = new CountingBreaker(0);
+        final var breaker = new TrackingCircuitBreaker();
         final var page = reservedPage(10, DOC_SOURCE_BYTES);
         final var action = new PageAction(breaker) {
             @Override
@@ -3261,7 +3262,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
 
     public void testNon429FailureOfAMiddleBulkFailsTheJobAndFreesEverything() {
         useBulkBudget(THREE_DOC_BUDGET);
-        final var breaker = new CountingBreaker(0);
+        final var breaker = new TrackingCircuitBreaker();
         final var page = reservedPage(10, DOC_SOURCE_BYTES);
         client.bulkFailure = attempt -> attempt == 2 ? new IllegalStateException("bulk failed") : null;
 
@@ -3280,7 +3281,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
      */
     public void testVersionConflictInAMiddleBulkEndsTheJobAndFreesEverything() {
         useBulkBudget(THREE_DOC_BUDGET);
-        final var breaker = new CountingBreaker(0);
+        final var breaker = new TrackingCircuitBreaker();
         final var page = reservedPage(10, DOC_SOURCE_BYTES);
         client.firstItemFailure = attempt -> attempt == 2 ? versionConflict() : null;
 
@@ -3300,7 +3301,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     public void testVersionConflictsInEveryBulkAreCountedAndTheRestOfThePageIsWritten() {
         testRequest.setAbortOnVersionConflict(false);
         useBulkBudget(THREE_DOC_BUDGET);
-        final var breaker = new CountingBreaker(0);
+        final var breaker = new TrackingCircuitBreaker();
         final var page = reservedPage(10, DOC_SOURCE_BYTES);
         client.firstItemFailure = attempt -> versionConflict();
 
@@ -3338,7 +3339,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
 
     public void testRetriesExhaustedOnTheSecondBulkFailTheJobAndFreeEverything() {
         useBulkBudget(THREE_DOC_BUDGET);
-        final var breaker = new CountingBreaker(0);
+        final var breaker = new TrackingCircuitBreaker();
         final var page = reservedPage(10, DOC_SOURCE_BYTES);
         client.bulkFailure = attempt -> attempt >= 2 ? new EsRejectedExecutionException() : null;
 
@@ -3352,7 +3353,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
 
     public void testAllNoopLastBulkReleasesHitsAndChargeOnce() {
         useBulkBudget(THREE_DOC_BUDGET);
-        final var breaker = new CountingBreaker(0);
+        final var breaker = new TrackingCircuitBreaker();
         final var page = reservedPage(9, DOC_SOURCE_BYTES);
 
         runPage(new PageAction(breaker, hit -> true, (request, hit) -> page.ids().indexOf(hit.getId()) >= 6 ? null : request, false), page);
@@ -3367,7 +3368,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
 
     public void testPageOfOnlyNoopsReleasesHitsAndChargeOnce() {
         useBulkBudget(THREE_DOC_BUDGET);
-        final var breaker = new CountingBreaker(0);
+        final var breaker = new TrackingCircuitBreaker();
         final var page = reservedPage(between(1, 10), DOC_SOURCE_BYTES);
 
         runPage(new PageAction(breaker, hit -> true, (request, hit) -> null, false), page);
@@ -3629,38 +3630,6 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     /**
-     * Tracks the bytes held on the breaker and trips on the given reservation (counting from 1), if any.
-     */
-    private static class CountingBreaker extends NoopCircuitBreaker {
-        private final AtomicLong used = new AtomicLong();
-        private final AtomicInteger reservations = new AtomicInteger();
-        private final int tripOnReservation;
-
-        CountingBreaker(int tripOnReservation) {
-            super("test");
-            this.tripOnReservation = tripOnReservation;
-        }
-
-        @Override
-        public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
-            if (reservations.incrementAndGet() == tripOnReservation) {
-                throw new CircuitBreakingException("test trip", bytes, 0, Durability.TRANSIENT);
-            }
-            used.addAndGet(bytes);
-        }
-
-        @Override
-        public void addWithoutBreaking(long bytes) {
-            used.addAndGet(bytes);
-        }
-
-        @Override
-        public long getUsed() {
-            return used.get();
-        }
-    }
-
-    /**
      * An action that writes every hit as an index request, or as a delete request, except the hits {@code accepts} rejects or the
      * {@code script} turns into a noop. Bulk retries don't wait.
      */
@@ -3736,7 +3705,16 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
 
     private void assertBreakerTripOnReservationReleasesEverything(int tripOnReservation) {
         useBulkBudget(THREE_DOC_BUDGET);
-        final var breaker = new CountingBreaker(tripOnReservation);
+        final var reservations = new AtomicInteger();
+        final var breaker = new TrackingCircuitBreaker() {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                if (reservations.incrementAndGet() == tripOnReservation) {
+                    throw new CircuitBreakingException("test trip", bytes, 0, Durability.TRANSIENT);
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
         final var page = reservedPage(10, DOC_SOURCE_BYTES);
 
         runPage(new PageAction(breaker), page);
@@ -3754,7 +3732,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
 
     private void assertRetriedWhileHoldingEverything() {
         useBulkBudget(THREE_DOC_BUDGET);
-        final var breaker = new CountingBreaker(0);
+        final var breaker = new TrackingCircuitBreaker();
         final var page = reservedPage(9, DOC_SOURCE_BYTES);
         final var heldAtRetry = new AtomicReference<List<Object>>();
         client.bulkObserver = bulk -> {

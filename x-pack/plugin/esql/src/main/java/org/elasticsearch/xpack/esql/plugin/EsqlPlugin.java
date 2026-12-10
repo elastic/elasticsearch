@@ -22,7 +22,6 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
-import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.data.BlockFactory;
@@ -1167,10 +1166,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                     .attributeTaskLoad()
                     .build(),
                 EsExecutors.HotThreadsOnLargeQueueConfig.DISABLED
-            )
-        );
-        return CollectionUtils.appendToCopy(
-            pools,
+            ),
             // The disk cache's fill pool, sized and tracked like esql_external_io, whose reads it fills. It rejects after shutdown,
             // as searchable snapshots' fetch pool does, so a reader waiting for a fill is failed instead of waiting for a fill that
             // will never run.
@@ -1188,6 +1184,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 EsExecutors.HotThreadsOnLargeQueueConfig.DISABLED
             )
         );
+        return pools;
     }
 
     @Override

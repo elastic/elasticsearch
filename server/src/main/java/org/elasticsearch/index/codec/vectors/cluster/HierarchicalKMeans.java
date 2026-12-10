@@ -216,10 +216,18 @@ public class HierarchicalKMeans<V> {
             if (retryCentroids == null) {
                 return kMeansIntermediate;
             }
-            Arrays.fill(assignments, -1);
-            kMeansIntermediate = new KMeansIntermediate<>(retryCentroids, assignments, vectors::ordToDoc);
+            int[] retryAssignments = new int[vectors.size()];
+            Arrays.fill(retryAssignments, -1);
+            KMeansIntermediate<V> retry = new KMeansIntermediate<>(retryCentroids, retryAssignments, vectors::ordToDoc);
             int retrySampleSize = Math.min(retryCentroids.length * samplesPerCluster, vectors.size());
-            buildKmeansLocal(vectors.size(), retrySampleSize).cluster(vectors, kMeansIntermediate);
+            buildKmeansLocal(vectors.size(), retrySampleSize).cluster(vectors, retry);
+            // Keep the collapsed cluster if the retry only peels off a few outliers: otherwise mostly duplicate
+            // data could recurse once per outlier, reclustering the large child each time.
+            if (retry.centroids().length < 2 || minClusterCount(retry.clusterCounts()) < minRetryChildSize(targetSize)) {
+                return kMeansIntermediate;
+            }
+            kMeansIntermediate = retry;
+            assignments = retryAssignments;
         }
 
         centroids = kMeansIntermediate.centroids();
@@ -247,6 +255,22 @@ public class HierarchicalKMeans<V> {
         }
 
         return kMeansIntermediate;
+    }
+
+    /**
+     * Smallest child a retried binary split must produce to be kept. Smaller children mean the retry seeded
+     * on outliers rather than on separate groups, so splitting would barely shrink the oversized cluster.
+     */
+    static int minRetryChildSize(int targetSize) {
+        return Math.max(1, targetSize / 4);
+    }
+
+    private static int minClusterCount(int[] clusterCounts) {
+        int min = Integer.MAX_VALUE;
+        for (int count : clusterCounts) {
+            min = Math.min(min, count);
+        }
+        return min;
     }
 
     private static <V> V[] initialCentroidsForClustering(

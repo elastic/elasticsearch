@@ -44,6 +44,7 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.function.Consumer;
 
+import static org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesActionRequestTests.fromSeq;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.createSystemIndexClient;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.pageId;
@@ -283,7 +284,7 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
         systemIndexClient.admin().indices().prepareRefresh(INDEX).get();
         PlainActionFuture<TransportReadStreamPagesAction.Response> future = new PlainActionFuture<>();
         new SystemIndexStreamReader(systemIndexClient).getStreamPages(
-            TransportReadStreamPagesAction.Request.fromSeq(streamId, specs[0].seq()),
+            fromSeq(streamId, specs[0].seq()),
             future.delegateFailure((l, response) -> {
                 response.incRef();
                 l.onResponse(response);

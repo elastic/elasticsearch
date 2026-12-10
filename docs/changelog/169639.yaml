@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 160616
+pr: 169639
+summary: Don't push `_score` filters to Lucene
+type: bug

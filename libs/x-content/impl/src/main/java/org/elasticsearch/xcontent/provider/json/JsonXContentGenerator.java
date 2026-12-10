@@ -14,6 +14,7 @@ import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.core.JsonStreamContext;
 import com.fasterxml.jackson.core.base.GeneratorBase;
 import com.fasterxml.jackson.core.filter.FilteringGeneratorDelegate;
+import com.fasterxml.jackson.core.filter.TokenFilterContext;
 import com.fasterxml.jackson.core.io.SerializedString;
 import com.fasterxml.jackson.core.json.JsonWriteContext;
 import com.fasterxml.jackson.core.util.DefaultIndenter;
@@ -111,6 +112,12 @@ public class JsonXContentGenerator implements XContentGenerator {
     @Override
     public boolean isPrettyPrint() {
         return this.prettyPrint;
+    }
+
+    @Override
+    public boolean isFilteredOut() {
+        // The filter keeps a context for each object or array that it is in, and the context of a part that it excludes has no filter.
+        return filter != null && filter.getFilterContext() instanceof TokenFilterContext context && context.getFilter() == null;
     }
 
     @Override

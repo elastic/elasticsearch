@@ -2697,10 +2697,9 @@ public class ComputeService {
                 hookExecInfo = asyncTask.executionInfo();
                 registeredStopHooks = new ArrayList<>(drivers.size());
                 for (Driver d : drivers) {
-                    BooleanSupplier hook = d::runStopHooks;
-                    hookExecInfo.addStopHook(hook);
-                    registeredStopHooks.add(hook);
+                    registeredStopHooks.add(d::runStopHooks);
                 }
+                hookExecInfo.addStopHooks(registeredStopHooks);
             } else {
                 hookExecInfo = null;
                 registeredStopHooks = null;

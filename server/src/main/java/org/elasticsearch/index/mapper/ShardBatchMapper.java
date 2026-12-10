@@ -721,23 +721,7 @@ public final class ShardBatchMapper {
             // Invoke field mappers
             final SourceBatch sourceBatch = indexBatch.sourceBatch();
             if (sourceBatch instanceof EscfBatch escfChunk) {
-                final FieldMapper[] columnMappers = resolution.columnMappers();
-                for (int c = 0; c < columnMappers.length; c++) {
-                    final FieldMapper mapper = columnMappers[c];
-                    if (mapper != null) {
-                        mapper.mapColumnBatch(context, escfChunk.column(c));
-                    }
-                }
-                // Dispatch group mappers (e.g. flattened fields) after per-leaf mappers.
-                for (ColumnGroupResolution group : resolution.columnGroups()) {
-                    final int[] leafIndexes = group.leafIndexes();
-                    final EscfColumn[] groupColumns = new EscfColumn[leafIndexes.length];
-                    for (int i = 0; i < leafIndexes.length; i++) {
-                        groupColumns[i] = escfChunk.column(leafIndexes[i]);
-                    }
-                    group.mapper().mapColumnGroupBatch(context, groupColumns, group.relativePaths());
-                }
-                enforceRequiredFields(context, mappingLookup, escfChunk.schema(), resolution.leafHasValues(), "", chunkEnd - chunkStart);
+                mapColumns(context, escfChunk, resolution);
             } else {
                 throw new IllegalStateException("unexpected batch mapping - only use escf currently");
             }
@@ -835,5 +819,30 @@ public final class ShardBatchMapper {
         assert chunkSource instanceof EscfBatch : "Only ESCF batches are supported for metering on batch indexing";
         final MeteringModel model = documentParsingProvider.newMeteringModel();
         return model == null ? null : chunkSource.meteredRowSizes(model);
+    }
+
+    /**
+     * Maps every column of {@code escfChunk} through the mapper {@code resolution} bound it to, then enforces {@code nullability=false}
+     * for the required fields the batch schema does not mention at all. This is everything that runs between the metadata mappers'
+     * pre and post hooks, shared with the parity test harness so a test drives exactly the steps production runs.
+     */
+    static void mapColumns(BatchMappingContext context, EscfBatch escfChunk, BatchMapperResolution resolution) {
+        final FieldMapper[] columnMappers = resolution.columnMappers();
+        for (int c = 0; c < columnMappers.length; c++) {
+            final FieldMapper mapper = columnMappers[c];
+            if (mapper != null) {
+                mapper.mapColumnBatch(context, escfChunk.column(c));
+            }
+        }
+        // Dispatch group mappers (e.g. flattened fields) after per-leaf mappers.
+        for (ColumnGroupResolution group : resolution.columnGroups()) {
+            final int[] leafIndexes = group.leafIndexes();
+            final EscfColumn[] groupColumns = new EscfColumn[leafIndexes.length];
+            for (int i = 0; i < leafIndexes.length; i++) {
+                groupColumns[i] = escfChunk.column(leafIndexes[i]);
+            }
+            group.mapper().mapColumnGroupBatch(context, groupColumns, group.relativePaths());
+        }
+        enforceRequiredFields(context, context.mappingLookup(), escfChunk.schema(), resolution.leafHasValues(), "", context.docCount());
     }
 }

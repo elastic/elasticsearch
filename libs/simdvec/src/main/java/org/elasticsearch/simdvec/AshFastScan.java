@@ -71,7 +71,7 @@ package org.elasticsearch.simdvec;
  *     </li>
  * </ol>
  *
- * The group biases are then summed together to produce an overall bias, meaning the final ASH score can be calculated as
+ * The group biases are then negated and summed together to produce an overall bias, meaning the final ASH score can be calculated as
  * <p>
  * {@code int raw = tbl0[bits0-3] + tbl1[bits4-7] + tbl2[bits8-11] + ...}<br/>
  * {@code float score = raw / tableScale + bias}.
@@ -88,7 +88,24 @@ package org.elasticsearch.simdvec;
  *     <li>The pairs for a block of 32 document vectors (or whatever is left in the tail) are striped and concatenated.</li>
  * </ul>
  * The SIMD operations can then load 16 bytes into a single register, split them into 2 sets of nibbles, and do a single table lookup
- * on each set of nibbles at once, as each nibble is part of the same group, with the same lookup table.
+ * on each set of nibbles at once - each nibble is part of the same group, with the same lookup table.
+ *
+ * <h2>Terms</h2>
+ * The terms used in this class and others are:
+ * <ul>
+ *   <li><b>level</b>: the quantized value of one dimension, either 1 or 2 bits.</li>
+ *   <li><b>code</b>: the packed bytes that store a subsection of the levels of a vector.</li>
+ *   <li><b>group</b>: the levels of the {@code dimsPerGroup = 4 / bitsPerDim} consecutive dimensions that fill one nibble
+ *       of a code. Group {@code m} holds dimensions {@code m * dimsPerGroup} to {@code (m + 1) * dimsPerGroup - 1}; the
+ *       level of dimension {@code s} of the group is in bits {@code s * bitsPerDim} of the nibble.</li>
+ *   <li><b>pair</b>: groups {@code 2p} and {@code 2p + 1}, which make byte {@code p} of a code, group {@code 2p} in the low
+ *       nibble. A code is {@link #pairs} bytes.</li>
+ *   <li><b>block</b>: up to {@link #BLOCK_SIZE} vectors whose codes are interleaved pair by pair.</li>
+ *   <li><b>table</b>: the 16 entries the query has for a group. Entry at index {@code e} is the group's contribution to the dot
+ *       product when the group's nibble is {@code e}.</li>
+ *   <li><b>raw score</b>: the integer sum of the table entries a vector's nibbles select, which {@link AshPreparedQuery} then
+ *       maps to the dot product.</li>
+ * </ul>
  */
 public final class AshFastScan {
 
@@ -193,6 +210,8 @@ public final class AshFastScan {
         for (int m = 0; m < groups; m++) {
             float min = Float.POSITIVE_INFINITY;
             float max = Float.NEGATIVE_INFINITY;
+            // pre-calculate the result for each table entry e
+            // =sum{floatN * (level - center)}
             for (int e = 0; e < TABLE_ENTRIES; e++) {
                 float value = 0;
                 for (int s = 0; s < dimsPerGroup; s++) {

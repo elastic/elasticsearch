@@ -187,7 +187,7 @@ public class EstimatedHeapUsageMonitorTests extends ESTestCase {
             monitor.onNewInfo(ClusterInfo.builder().nodeHeapMetrics(updatedUsages).build());
             mockLog.assertAllExpectationsMatched();
 
-            // An additional node exceeds the high watermark — reroute should fire again, naming only the newly exceeding node.
+            // An additional node exceeds the high watermark — reroute should fire again.
             mockLog.addExpectation(
                 new MockLog.SeenEventExpectation(
                     "reroute due to additional node exceeding high watermark",

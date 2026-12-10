@@ -93,6 +93,7 @@ import org.elasticsearch.search.internal.ContextIndexSearcher;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.threadpool.FixedExecutorBuilder;
 import org.elasticsearch.threadpool.TestThreadPool;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerSettings;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
@@ -143,6 +144,7 @@ import org.elasticsearch.xpack.esql.eql.EqlSourceOperator;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedExpandOperator;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
@@ -153,6 +155,7 @@ import org.elasticsearch.xpack.esql.inference.InferenceService;
 import org.elasticsearch.xpack.esql.inference.InferenceSettings;
 import org.elasticsearch.xpack.esql.inference.embedding.EmbeddingOperator;
 import org.elasticsearch.xpack.esql.inference.textembedding.TextEmbeddingOperator;
+import org.elasticsearch.xpack.esql.optimizer.TestPlannerOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.ProjectAwayColumns;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
@@ -180,6 +183,7 @@ import org.elasticsearch.xpack.esql.plan.physical.HashJoinExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.LocalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.MetricsInfoExec;
+import org.elasticsearch.xpack.esql.plan.physical.NestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.plan.physical.StreamingOutputExec;
@@ -216,6 +220,7 @@ import java.util.stream.LongStream;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.greaterThanOf;
+import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.nestedAnalyzer;
 import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
@@ -1988,6 +1993,70 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         var fieldInfo = ((ValuesSourceReaderOperator.Factory) p.intermediateOperatorFactories.get(0)).fields().get(0);
         DriverContext driverContext = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, TestBlockFactory.getNonBreakingInstance(), null);
         return fieldInfo.buildLoader().build(driverContext, 0);
+    }
+
+    /**
+     * NESTED_EXPAND sizes its pages by the rows they end up holding. A parent field read after the expansion is loaded
+     * by a {@link FieldExtractExec} above it into those pages, so it makes them smaller, as it does when loaded below.
+     */
+    public void testNestedExpandPageSizeCountsParentFieldsLoadedAfterIt() throws IOException {
+        assumeTrue("NESTED_EXPAND is snapshot-only", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        NestedExpandExec childOnly = nestedExpandPlan("FROM ne | NESTED_EXPAND items | KEEP items.sku | LIMIT 10");
+        NestedExpandExec parentAfter = nestedExpandPlan("FROM ne | NESTED_EXPAND items | KEEP id, items.sku | LIMIT 10");
+        NestedExpandExec parentBefore = nestedExpandPlan(
+            "FROM ne | EVAL x = CONCAT(id, \"-\") | NESTED_EXPAND items | KEEP id, x, items.sku | LIMIT 10"
+        );
+        assertFalse(extractsBelow(parentAfter, "id"));
+        assertTrue(extractsBelow(parentBefore, "id"));
+        int childOnlyPageSize = nestedExpandPageSize(childOnly);
+        assertThat(nestedExpandPageSize(parentAfter), lessThan(childOnlyPageSize));
+        assertThat(nestedExpandPageSize(parentBefore), lessThan(childOnlyPageSize));
+    }
+
+    public void testNestedExpandPageSizeFollowsThePageSizePragma() throws IOException {
+        assumeTrue("NESTED_EXPAND is snapshot-only", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        NestedExpandExec expand = nestedExpandPlan("FROM ne | NESTED_EXPAND items | KEEP id, items.sku | LIMIT 10");
+        int pageSize = randomValueOtherThan(nestedExpandPageSize(expand), () -> randomIntBetween(1, 10_000));
+        LocalExecutionPlanner planner = planner(
+            null,
+            Settings.EMPTY,
+            new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), pageSize).build())
+        );
+        assertThat(nestedExpandPageSize(expand, planner), equalTo(pageSize));
+    }
+
+    private NestedExpandExec nestedExpandPlan(String query) throws IOException {
+        Configuration config = config();
+        var analyzer = nestedAnalyzer(TransportVersion.current()).configuration(config).buildAnalyzer();
+        return new TestPlannerOptimizer(config, analyzer).plan(query).collect(NestedExpandExec.class).getFirst();
+    }
+
+    private static boolean extractsBelow(NestedExpandExec expand, String field) {
+        return expand.child()
+            .anyMatch(
+                p -> p instanceof FieldExtractExec extract && extract.attributesToExtract().stream().anyMatch(a -> a.name().equals(field))
+            );
+    }
+
+    private int nestedExpandPageSize(NestedExpandExec expand) throws IOException {
+        return nestedExpandPageSize(expand, planner());
+    }
+
+    private int nestedExpandPageSize(NestedExpandExec expand, LocalExecutionPlanner planner) throws IOException {
+        LocalExecutionPlanner.LocalExecutionPlan local = planner.plan(
+            "test",
+            FoldContext.small(),
+            PlannerSettings.DEFAULTS,
+            expand,
+            EmptyIndexedByShardId.instance(),
+            false
+        );
+        return local.driverFactories.stream()
+            .flatMap(d -> d.driverSupplier().physicalOperation().intermediateOperatorFactories.stream())
+            .filter(f -> f instanceof NestedExpandOperator.Factory)
+            .map(f -> ((NestedExpandOperator.Factory) f).pageSize())
+            .findFirst()
+            .orElseThrow();
     }
 
     private int randomEstimatedRowSize(boolean huge) {

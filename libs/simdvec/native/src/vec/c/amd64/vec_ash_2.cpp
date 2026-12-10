@@ -17,7 +17,7 @@
 #include "vec.h"
 
 // FastScan over a block of 32 vectors. A 64-byte load holds two pairs (lanes 0-1: pair p for vectors 0-15 and
-// 16-31; lanes 2-3: pair p + 1), so the tables of the two pairs are broadcast into the matching lanes. The accumulation is the
+// 16-31; lanes 2-3: pair p + 1), so the tables of the two pairs are shuffled into the matching lanes. The accumulation is the
 // tier 1 one, on twice the width; lanes 0 + 2 and 1 + 3 are folded at each flush. Per two pairs a vector's even/odd byte sums
 // grow by at most 2 * 254, so 128 iterations (256 pairs) keep the folded sums below 65536.
 EXPORT void vec_ash_fastscan_bulk_2(const int8_t* codes, const int8_t* tables, const int32_t pairs, const int32_t count, f32_t* results) {
@@ -29,21 +29,19 @@ EXPORT void vec_ash_fastscan_bulk_2(const int8_t* codes, const int8_t* tables, c
     __m256i acc32[4] = {_mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256()};
     constexpr int flush_pairs = 256;
 
-    auto table512 = [&](int p, int offset) {
-        const __m256i a = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)(t8 + p * 32 + offset)));
-        const __m256i b = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)(t8 + (p + 1) * 32 + offset)));
-        return _mm512_inserti64x4(_mm512_castsi256_si512(a), b, 1);
-    };
-
     int p = 0;
     while (p < pairs) {
         const int pend = std::min(pairs, p + flush_pairs);
         __m512i e = _mm512_setzero_si512(), o = e;
         for (; p + 1 < pend; p += 2) {
             const __m512i c = _mm512_loadu_si512((const void*)(c8 + p * 32));
+            // the tables of pairs p and p + 1: low table of p, high table of p, low table of p + 1, high table of p + 1
+            const __m512i t = _mm512_loadu_si512((const void*)(t8 + p * 32));
+            const __m512i tl = _mm512_shuffle_i32x4(t, t, _MM_SHUFFLE(2, 2, 0, 0));
+            const __m512i th = _mm512_shuffle_i32x4(t, t, _MM_SHUFFLE(3, 3, 1, 1));
             const __m512i r = _mm512_add_epi8(
-                _mm512_shuffle_epi8(table512(p, 0), _mm512_and_si512(c, mask)),
-                _mm512_shuffle_epi8(table512(p, 16), _mm512_and_si512(_mm512_srli_epi16(c, 4), mask))
+                _mm512_shuffle_epi8(tl, _mm512_and_si512(c, mask)),
+                _mm512_shuffle_epi8(th, _mm512_and_si512(_mm512_srli_epi16(c, 4), mask))
             );
             e = _mm512_add_epi16(e, r);
             o = _mm512_add_epi16(o, _mm512_srli_epi16(r, 8));
@@ -69,9 +67,9 @@ EXPORT void vec_ash_fastscan_bulk_2(const int8_t* codes, const int8_t* tables, c
         acc32[2] = _mm256_add_epi32(acc32[2], _mm256_cvtepu16_epi32(_mm256_castsi256_si128(o256)));
         acc32[3] = _mm256_add_epi32(acc32[3], _mm256_cvtepu16_epi32(_mm256_extracti128_si256(o256, 1)));
     }
-    alignas(32) int32_t sums[32];
+    int32_t sums[32];
     for (int k = 0; k < 4; k++) {
-        _mm256_store_si256((__m256i*)(sums + 8 * k), acc32[k]);
+        _mm256_storeu_si256((__m256i*)(sums + 8 * k), acc32[k]);
     }
     f32_t all[32];
     for (int k = 0; k < 8; k++) {

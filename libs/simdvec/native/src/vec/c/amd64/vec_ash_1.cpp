@@ -61,9 +61,9 @@ EXPORT void vec_ash_fastscan_bulk(const int8_t* codes, const int8_t* tables, con
         acc32[2] = _mm256_add_epi32(acc32[2], _mm256_cvtepu16_epi32(_mm256_castsi256_si128(o)));
         acc32[3] = _mm256_add_epi32(acc32[3], _mm256_cvtepu16_epi32(_mm256_extracti128_si256(o, 1)));
     }
-    alignas(32) int32_t sums[32];
+    int32_t sums[32];
     for (int k = 0; k < 4; k++) {
-        _mm256_store_si256((__m256i*)(sums + 8 * k), acc32[k]);
+        _mm256_storeu_si256((__m256i*)(sums + 8 * k), acc32[k]);
     }
     f32_t all[32];
     for (int k = 0; k < 8; k++) {

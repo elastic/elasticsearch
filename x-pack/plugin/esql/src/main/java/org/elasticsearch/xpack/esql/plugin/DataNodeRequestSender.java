@@ -1105,7 +1105,12 @@ abstract class DataNodeRequestSender {
             return null;
         }
         try {
-            var project = projectResolver.getProjectState(clusterService.state());
+            ClusterState state = clusterService.state();
+            if (ReplicaSelectionStats.allNodesReportLoad(state) == false) {
+                // The search-shards action then ranks the copies by the statistics of _search, which this class cannot reach.
+                return null;
+            }
+            var project = projectResolver.getProjectState(state);
             for (String name : originalIndices.indices()) {
                 IndexMetadata indexMetadata = project.metadata().index(name);
                 if (indexMetadata == null
@@ -1115,12 +1120,25 @@ abstract class DataNodeRequestSender {
                     || project.metadata().getIndicesLookup().get(name).getType() != IndexAbstraction.Type.CONCRETE_INDEX) {
                     return null;
                 }
+                if (IndexSettings.SLICE_ENABLED.get(indexMetadata.getSettings())) {
+                    // Shard resolution rejects a query that selects no slices of a slice-enabled index.
+                    return null;
+                }
             }
             if (concreteIndices.size() != originalIndices.indices().length) {
                 return null;
             }
             var shardRoutings = clusterService.operationRouting()
-                .searchShards(project, concreteIndices.toArray(String[]::new), null, null, null, null, false);
+                .searchShards(
+                    project,
+                    concreteIndices.toArray(String[]::new),
+                    null,
+                    null,
+                    // rank the copies like EsqlSearchShardsAction does
+                    replicaSelectionStats.collector(),
+                    replicaSelectionStats.pendingRequests(),
+                    false
+                );
             Map<ShardId, TargetShard> shards = newHashMap(shardRoutings.size());
             for (var shardRouting : shardRoutings) {
                 List<DiscoveryNode> allocatedNodes = new ArrayList<>();

@@ -111,9 +111,8 @@ public class BulkResponse extends ActionResponse implements Iterable<BulkItemRes
     public String buildFailureMessage() {
         StringBuilder sb = new StringBuilder();
         sb.append("failure in bulk execution:");
-        int i = -1;
+        int i = 0;
         for (BulkItemResponse response : this) {
-            i++;
             if (response.isFailed()) {
                 sb.append("\n[")
                     .append(i)
@@ -125,6 +124,7 @@ public class BulkResponse extends ActionResponse implements Iterable<BulkItemRes
                     .append(response.getFailureMessage())
                     .append("]");
             }
+            i++;
         }
         return sb.toString();
     }

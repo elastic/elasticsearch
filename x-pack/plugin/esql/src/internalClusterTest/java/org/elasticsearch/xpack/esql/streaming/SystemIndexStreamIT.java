@@ -88,7 +88,7 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
             long rows = 0;
             for (int i = 0; i < pages.length; i++) {
                 int positions = randomIntBetween(1, 5);
-                pages[i] = new TestPage(i + 1, rows, positions);
+                pages[i] = new TestPage(i, rows, positions);
                 rows += positions;
             }
             var complete = new CountDownLatch(1);
@@ -117,13 +117,13 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
 
         String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, columns, headers, warnings);
         awaitCapacity(writer);
-        writer.markComplete(false, 10, 0, 0);
+        writer.markComplete(false, 10, 0);
         awaitCapacity(writer);
 
         writer.markFailed(false, 20, new RuntimeException("test"));
         writer.markCanceled();
         try (Page page = new Page(TestBlockFactory.getNonBreakingInstance().newConstantIntBlockWith(1, 3))) {
-            writer.appendPage(1, 0, page);
+            writer.appendPage(0, page);
         }
         awaitCapacity(writer);
 
@@ -131,7 +131,7 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
             streamId,
             StreamMetadata.started(streamId, taskId, expiration, zoneId, columns, headers, warnings).complete(false, 10, 0, 0)
         );
-        assertFalse(client().prepareGet(INDEX, pageId(streamId, 1)).setRouting(streamId).get().isExists());
+        assertFalse(client().prepareGet(INDEX, pageId(streamId, 0)).setRouting(streamId).get().isExists());
     }
 
     public void testFinalStatusIsWrittenWithoutWaitingForCapacity() throws Exception {
@@ -185,22 +185,22 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
 
     public void testFailedItemFailsTheWriter() {
         PlainActionFuture<Exception> failure = new PlainActionFuture<>();
-        var writer = newWriter(client(), TransportVersion.current(), failure::onResponse);
-        writer.createStarted(
-            StreamId.newStreamId(new TaskId(randomIdentifier(), randomNonNegativeLong())),
-            Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600)),
-            randomZone(),
-            List.of(),
-            Map.of(),
-            List.of()
-        );
+        var streamId = StreamId.newStreamId(new TaskId(randomIdentifier(), randomNonNegativeLong()));
+        var expiration = Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600));
+        var first = newWriter(client(), TransportVersion.current(), failure::onResponse);
+        var second = newWriter(client(), TransportVersion.current(), failure::onResponse);
         try (Page page = new Page(TestBlockFactory.getNonBreakingInstance().newConstantIntBlockWith(1, 3))) {
-            writer.appendPage(1, 0, page);
-            writer.appendPage(1, 0, page); // storing the same page twice is causing a conflict on non-metadata document
+            first.createStarted(streamId, expiration, randomZone(), List.of(), Map.of(), List.of());
+            first.appendPage(0, page);
+            awaitCapacity(first);
+
+            second.createStarted(streamId, expiration, randomZone(), List.of(), Map.of(), List.of());
+            second.appendPage(0, page);
         }
 
         assertThat(safeGet(failure).getMessage(), containsString("failed to store stream results"));
-        awaitCapacity(writer);
+        awaitCapacity(first);
+        awaitCapacity(second);
     }
 
     public void testFailedBulkFailsTheWriter() {
@@ -268,11 +268,11 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
     private static void appendPages(SystemIndexStreamWriter writer, TestPage[] pages, int index, long rows, CountDownLatch complete) {
         writer.onCapacity(() -> {
             var p = pages[index];
-            writer.appendPage(p.seq(), p.offset(), p.page);
+            writer.appendPage(p.offset(), p.page);
             if (index + 1 < pages.length) {
                 appendPages(writer, pages, index + 1, rows, complete);
             } else {
-                writer.markComplete(false, 10, pages.length, rows);
+                writer.markComplete(false, 10, rows);
                 writer.onCapacity(complete::countDown);
             }
         });

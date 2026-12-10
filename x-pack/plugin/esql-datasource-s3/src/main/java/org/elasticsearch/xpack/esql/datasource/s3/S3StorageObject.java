@@ -960,9 +960,12 @@ public final class S3StorageObject extends AbstractMeteredStorageObject {
             long expectedLength = contentLengthOrUnknown(metadata);
             return metered(typingStream(response, expectedLength));
         } catch (Exception e) {
-            if (toEnd && e instanceof S3Exception s3e && s3e.statusCode() == 416) {
-                // Open-ended read at/after the end of an (empty or shorter) object: nothing to read. The SPI
-                // contract for an open-ended read past the end is an empty stream.
+            if ((toEnd || position == 0L) && e instanceof S3Exception s3e && s3e.statusCode() == 416) {
+                // Open-ended read past the end, or a closed range that starts at byte 0 of an empty object.
+                // A closed range that starts later and is refused is still a failure.
+                if (position == 0L) {
+                    recordEmptyObject();
+                }
                 return InputStream.nullInputStream();
             }
             throw throwReadFailure("Range request failed for", e);

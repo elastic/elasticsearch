@@ -361,6 +361,26 @@ public class EscfColumnTransformsTests extends ESTestCase {
         }
     }
 
+    public void testFloat32NextToFloat64_keepsItsText() throws IOException {
+        for (XContentType type : new XContentType[] { XContentType.SMILE, XContentType.CBOR }) {
+            try (XContentBuilder doc = binary(type, b -> {
+                b.startArray("f").value(1.1f).value(2.5d).endArray();
+                b.startArray("nested").startArray().value(1.1f).value(2.5d).endArray().endArray();
+            })) {
+                Recycler<BytesRef> recycler = new BytesRefRecycler(new MockPageCacheRecycler(Settings.EMPTY));
+                try (EscfEncoder encoder = new EscfEncoder(recycler)) {
+                    encoder.addDocument(BytesReference.bytes(doc), type, 0);
+                    try (EscfBatch batch = encoder.buildPartition(0)) {
+                        for (String path : List.of("f", "nested")) {
+                            EscfColumn col = columnByPath(batch, path);
+                            assertTuples(EscfColumnTransforms.utf8Cursor(col, randomBoolean()), tuple(0, "1.1"), tuple(0, "2.5"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     public void testBinaryColumn_throws() {
         int[] offs = { 0, 2 };
         EscfColumnData data = EscfColumnData.ofVarWidth(EscfColumnKind.BINARY, 1, null, offs, new BytesArray(new byte[] { 1, 2 }));

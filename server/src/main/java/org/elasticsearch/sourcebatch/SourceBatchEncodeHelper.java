@@ -109,7 +109,7 @@ public final class SourceBatchEncodeHelper {
 
     /**
      * Packs accumulated inline-array elements, choosing {@link SourceValueType#FIXED_ARRAY} when all
-     * elements share a fixed-width type and {@code forceUnion} is false.
+     * elements share a fixed-width type and {@code forceUnion} is false. Floats and doubles in one array keep their types.
      */
     public static PackedArray packAccumulatedElements(
         byte[] elemTypes,
@@ -117,6 +117,24 @@ public final class SourceBatchEncodeHelper {
         Object[] elemVar,
         int count,
         boolean forceUnion
+    ) {
+        return packAccumulatedElements(elemTypes, elemNumeric, elemVar, count, forceUnion, false);
+    }
+
+    /**
+     * Like {@link #packAccumulatedElements(byte[], long[], Object[], int, boolean)}. With {@code widenFloats}, an array of
+     * floats and doubles is packed as a fixed array of doubles, which keeps its column from becoming a union. Only a caller
+     * whose FLOAT elements are doubles that fit a float may ask for it, as the simdjson walk tags them: widening those changes
+     * neither the value nor its text. A float32 token of a binary format has to keep its type, because as a double it renders
+     * differently (1.1f as 1.100000023841858).
+     */
+    public static PackedArray packAccumulatedElements(
+        byte[] elemTypes,
+        long[] elemNumeric,
+        Object[] elemVar,
+        int count,
+        boolean forceUnion,
+        boolean widenFloats
     ) {
         boolean useFixed = false;
         byte sharedType = 0;
@@ -130,9 +148,7 @@ public final class SourceBatchEncodeHelper {
                 }
                 floatingPointOnly &= isFloatingPoint(elemTypes[i]);
             }
-            if (useFixed == false && floatingPointOnly) {
-                // The column builder would widen floats to doubles later in the process
-                // Doing it here saves this column from being promoted to a union array
+            if (useFixed == false && floatingPointOnly && widenFloats) {
                 widenFloatsToDoubles(elemTypes, elemNumeric, count);
                 sharedType = SourceValueType.DOUBLE;
                 useFixed = true;
@@ -297,7 +313,10 @@ public final class SourceBatchEncodeHelper {
                 }
                 count++;
             }
-            return packAccumulatedElements(scratch.types, scratch.numerics, scratch.vars, count, forceUnion);
+            // widenFloats is false for the binary formats (CBOR, SMILE): a float32 token has to keep its type, because as a double
+            // it renders differently (1.1f as 1.100000023841858). JSON is not hurt by it: the parser reports every JSON decimal
+            // as a double, so a JSON array never has a float next to a double (see packAccumulatedElements).
+            return packAccumulatedElements(scratch.types, scratch.numerics, scratch.vars, count, forceUnion, false);
         } finally {
             scratch.clear(count);
         }

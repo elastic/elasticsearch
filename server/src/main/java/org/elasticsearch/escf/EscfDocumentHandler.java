@@ -584,7 +584,8 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
             return;
         }
         materializeRawElements();
-        PackedArray packed = SourceBatchEncodeHelper.packAccumulatedElements(elemTypes, elemNumeric, elemVar, elemCount, forceUnion);
+        // A FLOAT here is a double that fits a float, so it can be widened next to doubles (see packAccumulatedElements)
+        PackedArray packed = SourceBatchEncodeHelper.packAccumulatedElements(elemTypes, elemNumeric, elemVar, elemCount, forceUnion, true);
         elemLevel.finish(elemCount);
 
         arrayDepth--;
@@ -648,7 +649,8 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
 
     private void writeKvEndArray() {
         materializeRawElements();
-        PackedArray packed = SourceBatchEncodeHelper.packAccumulatedElements(elemTypes, elemNumeric, elemVar, elemCount, forceUnion);
+        // A FLOAT here is a double that fits a float, so it can be widened next to doubles (see packAccumulatedElements)
+        PackedArray packed = SourceBatchEncodeHelper.packAccumulatedElements(elemTypes, elemNumeric, elemVar, elemCount, forceUnion, true);
         elemLevel.finish(elemCount);
 
         arrayDepth--;

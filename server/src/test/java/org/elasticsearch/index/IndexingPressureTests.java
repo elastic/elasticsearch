@@ -11,10 +11,12 @@ package org.elasticsearch.index;
 
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.index.stats.IndexingPressureStats;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.transport.BytesRefRecycler;
 import org.hamcrest.Matchers;
 
 import java.util.ArrayList;
@@ -41,6 +43,13 @@ public class IndexingPressureTests extends ESTestCase {
         assertThat(IndexingPressure.MAX_COORDINATING_BYTES.get(settings), Matchers.equalTo(ByteSizeValue.ofKb(20)));
         assertThat(IndexingPressure.MAX_PRIMARY_BYTES.get(settings), Matchers.equalTo(ByteSizeValue.ofKb(20)));
         assertThat(IndexingPressure.MAX_REPLICA_BYTES.get(settings), Matchers.equalTo(ByteSizeValue.ofKb(30)));
+    }
+
+    public void testRecycler() {
+        BytesRefRecycler recycler = new BytesRefRecycler(new MockPageCacheRecycler(Settings.EMPTY));
+
+        assertSame(recycler, new IndexingPressure(settings, recycler).recycler());
+        assertSame(BytesRefRecycler.NON_RECYCLING_INSTANCE, new IndexingPressure(settings).recycler());
     }
 
     public void testHighAndLowWatermarkSplits() {

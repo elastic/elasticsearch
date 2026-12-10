@@ -183,10 +183,11 @@ public class EscfBulkWriterTests extends ESTestCase {
 
     private EscfBulkService service(Executor executor, long coordinatingLimit) {
         IndexingPressure pressure = new IndexingPressure(
-            Settings.builder().put(IndexingPressure.MAX_COORDINATING_BYTES.getKey(), coordinatingLimit + "b").build()
+            Settings.builder().put(IndexingPressure.MAX_COORDINATING_BYTES.getKey(), coordinatingLimit + "b").build(),
+            recycler
         );
         pressures.add(pressure);
-        return new EscfBulkService(pressure, executor, recycler);
+        return new EscfBulkService(pressure, executor);
     }
 
     private static long coordinatingBytes(EscfBulkService service) {
@@ -306,9 +307,10 @@ public class EscfBulkWriterTests extends ESTestCase {
                 .put(IndexingPressure.SPLIT_BULK_LOW_WATERMARK.getKey(), lowWatermark)
                 .put(IndexingPressure.SPLIT_BULK_LOW_WATERMARK_SIZE.getKey(), lowWatermarkSize)
                 .put(IndexingPressure.MAX_COORDINATING_BYTES.getKey(), coordinatingLimit)
-                .build()
+                .build(),
+            BytesRefRecycler.NON_RECYCLING_INSTANCE
         );
-        return new EscfBulkService(pressure, Runnable::run, BytesRefRecycler.NON_RECYCLING_INSTANCE).defaultPolicy();
+        return new EscfBulkService(pressure, Runnable::run).defaultPolicy();
     }
 
     public void testOpenBatchesCountTowardsTheNodeLimit() {

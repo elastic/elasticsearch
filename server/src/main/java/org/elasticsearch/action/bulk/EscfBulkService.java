@@ -9,10 +9,8 @@
 
 package org.elasticsearch.action.bulk;
 
-import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.breaker.CircuitBreaker;
-import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.index.IndexingPressure;
 
@@ -26,16 +24,14 @@ public final class EscfBulkService {
 
     private final IndexingPressure indexingPressure;
     private final Executor executor;
-    private final Recycler<BytesRef> recycler;
     private final EscfBulkWriter.Policy defaultPolicy;
 
     /**
      * @param executor settles the bulks and calls the writers back, off the threads that complete the bulks
      */
-    public EscfBulkService(IndexingPressure indexingPressure, Executor executor, Recycler<BytesRef> recycler) {
+    public EscfBulkService(IndexingPressure indexingPressure, Executor executor) {
         this.indexingPressure = indexingPressure;
         this.executor = executor;
-        this.recycler = recycler;
         this.defaultPolicy = EscfBulkWriter.Policy.fromIndexingPressure(indexingPressure);
     }
 
@@ -61,7 +57,7 @@ public final class EscfBulkService {
         EscfBulkWriter.ResponseHandler onResponse,
         Runnable onCapacity
     ) {
-        return new EscfBulkWriter(this, client, breaker, recycler, index, policy, onResponse, onCapacity);
+        return new EscfBulkWriter(this, client, breaker, indexingPressure.recycler(), index, policy, onResponse, onCapacity);
     }
 
     IndexingPressure indexingPressure() {

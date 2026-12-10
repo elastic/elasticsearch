@@ -150,7 +150,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
         this.mappingUpdatedAction = mappingUpdatedAction;
         this.shardBatchIndexer = new ShardBatchIndexer(
             new BatchIndexingEnabled(clusterService.getClusterSettings()),
-            bigArrays.bytesRefRecycler(),
+            indexingPressure.recycler(),
             documentParsingProvider
         );
         this.preResolveBulkUpdates = PreResolvedUpdates.PRE_RESOLVE_BULK_UPDATES.get(settings);

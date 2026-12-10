@@ -195,9 +195,10 @@ class IntoTestUtils {
                 .put(IndexingPressure.MAX_COORDINATING_BYTES.getKey(), "2gb")
                 .put(IndexingPressure.SPLIT_BULK_LOW_WATERMARK_SIZE.getKey(), Operator.TARGET_PAGE_SIZE + "b")
                 .put(IndexingPressure.SPLIT_BULK_LOW_WATERMARK.getKey(), "1gb")
-                .build()
+                .build(),
+            mockBigArrays().bytesRefRecycler()
         );
-        return new EscfBulkService(pressure, Runnable::run, mockBigArrays().bytesRefRecycler());
+        return new EscfBulkService(pressure, Runnable::run);
     }
 
     static BigArrays mockBigArrays() {

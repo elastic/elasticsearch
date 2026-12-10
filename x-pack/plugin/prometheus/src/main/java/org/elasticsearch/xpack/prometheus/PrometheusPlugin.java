@@ -88,7 +88,7 @@ public class PrometheusPlugin extends Plugin implements ActionPlugin {
         Settings settings = services.environment().settings();
         ClusterService clusterService = services.clusterService();
         indexingPressure.set(services.indexingPressure());
-        recycler.set(services.bigArrays().bytesRefRecycler());
+        recycler.set(services.indexingPressure().recycler());
         circuitBreakerService.set(services.bigArrays().breakerService());
         queryTimeout = PROMETHEUS_QUERY_TIMEOUT.get(settings);
         clusterService.getClusterSettings().addSettingsUpdateConsumer(PROMETHEUS_QUERY_TIMEOUT, value -> queryTimeout = value);

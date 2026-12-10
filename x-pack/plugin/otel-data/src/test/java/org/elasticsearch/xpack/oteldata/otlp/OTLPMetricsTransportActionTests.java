@@ -44,6 +44,7 @@ import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.ingest.IngestService;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.sourcebatch.SourceBatch;
@@ -117,7 +118,7 @@ public class OTLPMetricsTransportActionTests extends AbstractOTLPTransportAction
             mock(ThreadPool.class),
             client,
             clusterService,
-            BigArrays.NON_RECYCLING_INSTANCE,
+            new IndexingPressure(Settings.EMPTY, BigArrays.NON_RECYCLING_INSTANCE.bytesRefRecycler()),
             settings
         );
     }

@@ -1074,8 +1074,8 @@ class NodeConstruction {
             dataStreamLifecycleSettings
         );
 
-        final IndexingPressure indexingLimits = new IndexingPressure(settings);
-        final EscfBulkService escfBulkService = new EscfBulkService(indexingLimits, threadPool.generic(), bigArrays.bytesRefRecycler());
+        final IndexingPressure indexingLimits = new IndexingPressure(settings, bigArrays.bytesRefRecycler());
+        final EscfBulkService escfBulkService = new EscfBulkService(indexingLimits, threadPool.generic());
 
         final var linkedProjectConfigService = pluginsService.loadSingletonServiceProvider(
             LinkedProjectConfigService.Provider.class,

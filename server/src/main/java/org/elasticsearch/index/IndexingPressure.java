@@ -11,13 +11,16 @@ package org.elasticsearch.index;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.index.stats.IndexingPressureStats;
+import org.elasticsearch.transport.BytesRefRecycler;
 
 import java.util.List;
 import java.util.Optional;
@@ -135,7 +138,14 @@ public class IndexingPressure implements IndexingPressureMonitor {
 
     private final List<IndexingPressureListener> listeners = new CopyOnWriteArrayList<>();
 
+    private final Recycler<BytesRef> recycler;
+
     public IndexingPressure(Settings settings) {
+        this(settings, BytesRefRecycler.NON_RECYCLING_INSTANCE);
+    }
+
+    public IndexingPressure(Settings settings, Recycler<BytesRef> recycler) {
+        this.recycler = recycler;
         this.lowWatermark = SPLIT_BULK_LOW_WATERMARK.get(settings).getBytes();
         this.lowWatermarkSize = SPLIT_BULK_LOW_WATERMARK_SIZE.get(settings).getBytes();
         this.highWatermark = SPLIT_BULK_HIGH_WATERMARK.get(settings).getBytes();
@@ -740,5 +750,10 @@ public class IndexingPressure implements IndexingPressureMonitor {
     @Override
     public void addListener(IndexingPressureListener listener) {
         listeners.add(listener);
+    }
+
+    /** Returns the page recycler that indexing code uses for request buffers. */
+    public Recycler<BytesRef> recycler() {
+        return recycler;
     }
 }

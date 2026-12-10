@@ -25,7 +25,6 @@ import org.elasticsearch.client.internal.FilterClient;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.RestApiVersion;
 import org.elasticsearch.core.TimeValue;
@@ -510,11 +509,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
     }
 
     private EscfBulkService directExecutorBulks() {
-        return new EscfBulkService(
-            internalCluster().getInstance(IndexingPressure.class),
-            Runnable::run,
-            BigArrays.NON_RECYCLING_INSTANCE.bytesRefRecycler()
-        );
+        return new EscfBulkService(internalCluster().getInstance(IndexingPressure.class), Runnable::run);
     }
 
     private static Map<String, Object> parseJson(String header) {

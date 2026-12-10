@@ -62,7 +62,16 @@ public class WeightedAvgAggregationBuilderTests extends AbstractXContentSerializ
 
     @Override
     protected WeightedAvgAggregationBuilder mutateInstance(WeightedAvgAggregationBuilder instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        String valueField = "value_field";
+        String weightField = "weight_field";
+        if (randomBoolean()) {
+            valueField = randomValueOtherThan(valueField, () -> randomAlphaOfLength(10));
+        } else {
+            weightField = randomValueOtherThan(weightField, () -> randomAlphaOfLength(10));
+        }
+        MultiValuesSourceFieldConfig valueConfig = new MultiValuesSourceFieldConfig.Builder().setFieldName(valueField).build();
+        MultiValuesSourceFieldConfig weightConfig = new MultiValuesSourceFieldConfig.Builder().setFieldName(weightField).build();
+        return new WeightedAvgAggregationBuilder(instance.getName()).value(valueConfig).weight(weightConfig);
     }
 
     @Override

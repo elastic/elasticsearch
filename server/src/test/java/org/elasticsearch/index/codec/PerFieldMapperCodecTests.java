@@ -9,15 +9,24 @@
 
 package org.elasticsearch.index.codec;
 
+import org.apache.lucene.codecs.Codec;
 import org.apache.lucene.codecs.DocValuesFormat;
 import org.apache.lucene.codecs.PostingsFormat;
+import org.apache.lucene.codecs.lucene104.Lucene104Codec;
 import org.apache.lucene.codecs.lucene104.Lucene104PostingsFormat;
+import org.apache.lucene.document.Document;
+import org.apache.lucene.document.Field;
+import org.apache.lucene.document.StringField;
+import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.DocValuesSkipIndexType;
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.IndexOptions;
+import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.VectorEncoding;
 import org.apache.lucene.index.VectorSimilarityFunction;
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.columnar.ColumNARDocValuesFormat;
@@ -68,6 +77,7 @@ import java.util.function.Function;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItemInArray;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
@@ -493,6 +503,36 @@ public class PerFieldMapperCodecTests extends ESTestCase {
         PostingsFormat result = idPostingsFormat(createTempDir(), versionBeforeIdFieldOwnPostingsFiles, indexSettings);
         assertThat(result, not(instanceOf(IdPostingsFormat.class)));
         assertThat(result, instanceOf(useLegacyPostingsFormat ? ES812PostingsFormat.class : Lucene104PostingsFormat.class));
+    }
+
+    /// regression test that checks that a field other than `_id` that goes through the bloom filter
+    /// (which does not happen today in any case) does not get the id postings format
+    public void testOtherFieldThroughBloomFilterDoesNotUseIdPostingsFormat() throws IOException {
+        PerFieldFormatSupplier perFieldMapperCodec = createFormatSupplierWithIdBloomFilter(false, true, false, Settings.EMPTY);
+        final PostingsFormat bloomFilter = perFieldMapperCodec.getPostingsFormatForField(IdFieldMapper.NAME);
+        // every field goes through the bloom filter
+        final Codec codec = new Lucene104Codec() {
+            @Override
+            public PostingsFormat getPostingsFormatForField(String field) {
+                return bloomFilter;
+            }
+        };
+
+        try (
+            var dir = newDirectory();
+            var writer = new IndexWriter(dir, new IndexWriterConfig().setCodec(codec).setUseCompoundFile(false))
+        ) {
+            final var doc = new Document();
+            doc.add(new StringField(IdFieldMapper.NAME, new BytesRef("id"), Field.Store.NO));
+            doc.add(new StringField("other", "value", Field.Store.NO));
+            writer.addDocument(doc);
+
+            try (var ignored = DirectoryReader.open(writer)) {
+                // `_id` is in `_0_IdLucene104_0.tim` and `other` is in `_0_1.tim`
+                assertThat(dir.listAll(), hasItemInArray("_0_" + IdLucene104PostingsFormat.NAME + "_0.tim"));
+                assertThat(dir.listAll(), hasItemInArray("_0_1.tim"));
+            }
+        }
     }
 
     public void testUseES87TSDBEncodingForTimestampField() throws IOException {

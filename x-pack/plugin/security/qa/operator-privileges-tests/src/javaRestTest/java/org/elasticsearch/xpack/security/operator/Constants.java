@@ -178,6 +178,7 @@ public class Constants {
         "cluster:admin/xpack/connector/sync_job/update_stats",
         "cluster:admin/xpack/deprecation/info",
         "cluster:admin/xpack/deprecation/nodes/info",
+        "cluster:admin/xpack/downsample/shard_completed",
         "cluster:admin/xpack/enrich/delete",
         "cluster:admin/xpack/enrich/execute",
         "cluster:admin/xpack/enrich/internal_execute",

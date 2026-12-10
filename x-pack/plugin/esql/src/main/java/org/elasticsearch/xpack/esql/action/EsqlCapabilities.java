@@ -5370,6 +5370,17 @@ public class EsqlCapabilities {
          */
         LOOKUP_JOIN_KEYWORD_KEY_WITHOUT_EXACT_TERMS,
 
+        /**
+         * Fix INLINE STATS whose aggregations all fold to null dropping left-hand side columns that only exist as aliases.
+         * https://github.com/elastic/elasticsearch/issues/161123
+         */
+        FIX_INLINE_STATS_NULL_AGGS_KEEP_LEFT_COLUMNS(INLINE_STATS.enabled),
+
+        /**
+         * Query approximation for time-series queries ({@code TS ... | STATS ...}), by sampling whole time series.
+         */
+        APPROXIMATION_TIME_SERIES(Build.current().isSnapshot()),
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

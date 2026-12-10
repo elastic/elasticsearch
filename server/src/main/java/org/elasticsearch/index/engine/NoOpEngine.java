@@ -65,13 +65,16 @@ public final class NoOpEngine extends ReadOnlyEngine {
         super(config, seqNoStats, translogStats, true, Function.identity(), true, true);
         this.segmentsStats = new SegmentsStats();
         boolean success = false;
-        Directory directory = store.directory();
-        try (DirectoryReader reader = openDirectory(directory)) {
-            for (LeafReaderContext ctx : reader.getContext().leaves()) {
-                SegmentReader segmentReader = Lucene.segmentReader(ctx.reader());
-                fillSegmentStats(segmentReader, true, segmentsStats);
+        try {
+            Directory directory = store.directory();
+            try (DirectoryReader reader = openDirectory(directory)) {
+                for (LeafReaderContext ctx : reader.getContext().leaves()) {
+                    SegmentReader segmentReader = Lucene.segmentReader(ctx.reader());
+                    fillSegmentStats(segmentReader, true, segmentsStats);
+                }
+                this.docsStats = docsStats(reader);
             }
-            this.docsStats = docsStats(reader);
+            // only flag success once the reader is closed, since closing it may fail too
             success = true;
         } catch (IOException e) {
             throw new UncheckedIOException(e);

@@ -536,8 +536,13 @@ setup:
   - match: { hits.total.value: 1 }
 
 ---
-"columnar: index created with prefix_properties.enabled in mapping body is preserved on get_mapping":
+"columnar: prefix_properties.enabled false in mapping body is ignored":
+  - requires:
+      test_runner_features: [ warnings ]
+      reason: "strict columnar modes ignore enabled:false instead of storing it"
   - do:
+      warnings:
+        - "[enabled: false] is not supported on prefix [attributes] in [columnar] index mode and is ignored; the setting is removed from the mapping"
       indices.create:
         index: test_columnar_enabled_input
         body:
@@ -551,8 +556,7 @@ setup:
   - do:
       indices.get_mapping:
         index: test_columnar_enabled_input
-  - match: { test_columnar_enabled_input.mappings.prefix_properties.attributes.enabled: false }
-
+  - match: { test_columnar_enabled_input.mappings.prefix_properties: null }
 ---
 "columnar: put_mapping with enabled false is ignored":
   - requires:
@@ -658,8 +662,13 @@ setup:
   - match: { hits.total.value: 1 }
 
 ---
-"logsdb_columnar: index created with prefix_properties.enabled in mapping body is preserved on get_mapping":
+"logsdb_columnar: prefix_properties.enabled false in mapping body is ignored":
+  - requires:
+      test_runner_features: [ warnings ]
+      reason: "strict columnar modes ignore enabled:false instead of storing it"
   - do:
+      warnings:
+        - "[enabled: false] is not supported on prefix [attributes] in [logsdb_columnar] index mode and is ignored; the setting is removed from the mapping"
       indices.create:
         index: test_logsdb_columnar_enabled_input
         body:
@@ -673,8 +682,7 @@ setup:
   - do:
       indices.get_mapping:
         index: test_logsdb_columnar_enabled_input
-  - match: { test_logsdb_columnar_enabled_input.mappings.prefix_properties.attributes.enabled: false }
-
+  - match: { test_logsdb_columnar_enabled_input.mappings.prefix_properties: null }
 ---
 "logsdb_columnar: put_mapping with enabled false is ignored":
   - requires:

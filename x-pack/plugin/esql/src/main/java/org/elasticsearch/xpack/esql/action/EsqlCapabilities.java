@@ -172,6 +172,13 @@ public class EsqlCapabilities {
         ST_BUFFER_OPTIONS,
 
         /**
+         * Spatial functions that convert geometries to JTS, such as {@code ST_SIMPLIFY} and {@code ST_BUFFER}, split a geo
+         * {@code BBOX} that crosses the dateline there into two polygons, instead of treating it as the planar box that
+         * covers the rest of the world.
+         */
+        SPATIAL_DATELINE_BBOX_FIX,
+
+        /**
          * The introduction of the {@code VALUES} agg.
          */
         AGG_VALUES,

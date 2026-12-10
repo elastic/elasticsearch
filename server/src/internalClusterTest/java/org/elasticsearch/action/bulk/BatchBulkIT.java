@@ -4864,7 +4864,9 @@ public class BatchBulkIT extends ESIntegTestCase {
         createMalformedNumbersIndex(index, false);
     }
 
-    /** With {@code recordOffsets}, the fields allow multiple values and so record offsets, which sends a malformed value to the row path. */
+    /**
+     * With {@code recordOffsets}, the fields allow multiple values and so record offsets, which sends a malformed value to the row path.
+     */
     private void createMalformedNumbersIndex(String index, boolean recordOffsets) throws IOException {
         final XContentBuilder mapping = JsonXContent.contentBuilder().startObject().startObject("_doc").field("dynamic", "strict");
         mapping.startObject("properties");

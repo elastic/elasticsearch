@@ -933,6 +933,9 @@ public class TransportService extends AbstractLifecycleComponent
      * when sending the request or receiving the response. Callers must ensure that {@code handler} does not unnecessarily retain excessive
      * resources.
      * <p>
+     * If {@code request} is ref-counted, the caller must hold a reference to it until this method returns. Keep that reference even if
+     * {@code handler} completes first, for instance on a timeout, a disconnect or node shutdown.
+     * <p>
      * The listener is completed even if the network connection is silently dropped: Elasticsearch enables TCP keepalives on all transport
      * connections by default so all such network disruptions are detected within bounded time.
      *

@@ -348,7 +348,13 @@ public class RemoteRecoveryTargetHandler implements RecoveryTargetHandler {
 
             @Override
             public void tryAction(ActionListener<T> listener) {
-                if (request.tryIncRef()) {
+                if (request.tryIncRef() == false) {
+                    listener.onFailure(new AlreadyClosedException("already closed"));
+                    return;
+                }
+                try {
+                    // The response handler releases its own reference, and may complete before sendChildRequest returns.
+                    request.mustIncRef();
                     transportService.sendChildRequest(
                         targetNode,
                         action,
@@ -361,8 +367,8 @@ public class RemoteRecoveryTargetHandler implements RecoveryTargetHandler {
                             threadPool.generic()
                         )
                     );
-                } else {
-                    listener.onFailure(new AlreadyClosedException("already closed"));
+                } finally {
+                    request.decRef();
                 }
             }
 

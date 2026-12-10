@@ -26,6 +26,7 @@ import org.elasticsearch.escf.EscfRowBuffer;
 import org.elasticsearch.geometry.Point;
 import org.elasticsearch.sourcebatch.SourceBatchEncodeHelper;
 import org.elasticsearch.sourcebatch.SourceValueType;
+import org.elasticsearch.xcontent.Text;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentString;
@@ -41,7 +42,6 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
-import java.nio.charset.StandardCharsets;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
@@ -138,7 +138,7 @@ final class PageToEscfBatch {
             }
             case STRINGIFIED -> {
                 String text = ResponseValueUtils.valueExtractorFor(type, ZoneOffset.UTC).extract(block, index, scratch).toString();
-                row.stringField(name, new XContentString.UTF8Bytes(text.getBytes(StandardCharsets.UTF_8)));
+                row.stringField(name, new Text(text).bytes());
             }
             case GEO_POINT -> {
                 // The mapper of a geo_point reads the batch path from lat and lon sub-columns, and not from the WKT text that ES|QL shows.
@@ -227,9 +227,7 @@ final class PageToEscfBatch {
             case STRINGIFIED, OBJECT, GEO_POINT -> {
                 ResponseValueUtils.BlockValueExtractor extractor = ResponseValueUtils.valueExtractorFor(type, ZoneOffset.UTC);
                 for (int i = 0; i < count; i++) {
-                    vars[i] = new XContentString.UTF8Bytes(
-                        extractor.extract(block, start + i, scratch).toString().getBytes(StandardCharsets.UTF_8)
-                    );
+                    vars[i] = new Text(extractor.extract(block, start + i, scratch).toString()).bytes();
                 }
                 yield SourceValueType.STRING;
             }
@@ -249,12 +247,7 @@ final class PageToEscfBatch {
         KEYWORD,
         SOURCE,
         STRINGIFIED,
-        /** A geo_point, which goes as lat and lon sub-columns when it is single-valued, and as the WKT strings that ES|QL shows if not. */
         GEO_POINT,
-        /**
-         * A value that its field only accepts as a JSON object. It goes as the sub-columns of that object, or as one key-value leaf if
-         * the object has no such form, and not as the text that ES|QL shows.
-         */
         OBJECT
     }
 
@@ -277,46 +270,25 @@ final class PageToEscfBatch {
     }
 
     /**
-     * Writes a value of a {@link Kind#OBJECT} type as the sub-columns of {@code name}, which is what the mappers of object-valued fields
-     * read on the batch path; they refuse one leaf that holds the whole object. A range is a half-open interval in ES|QL, so its upper
-     * bound goes as {@code lt}, which the field stores as the same bound that ES|QL reads back; the text that ES|QL shows for it,
-     * {@code from..to}, is not something that a range field parses. An open bound is left as {@code null}, which a range field reads as
-     * its default, since it has no finite value to write. The other types show as JSON already; one that has no sub-column form, like an
-     * array of objects, goes as a single key-value leaf, which the row path parses.
+     * Writes a value of a {@link Kind#OBJECT} type as the sub-columns of {@code name}. A range is half-open, so its upper bound goes as
+     * {@code lt}, and an open bound as {@code null}. A value with no sub-column form goes as one key-value leaf.
      */
     private static void writeObjectValue(EscfRowBuffer row, String name, DataType type, Block block, int index, BytesRef scratch) {
         switch (type) {
             case DATE_RANGE -> {
                 long from = ((LongRangeBlock) block).getFromBlock().getLong(index);
                 long to = ((LongRangeBlock) block).getToBlock().getLong(index);
-                row.startObject(name);
-                if (from == Long.MIN_VALUE) {
-                    row.nullField("gte");
-                } else {
-                    row.stringField("gte", utf8(EsqlDataTypeConverter.dateTimeToString(from)));
-                }
-                if (to == Long.MAX_VALUE) {
-                    row.nullField("lt");
-                } else {
-                    row.stringField("lt", utf8(EsqlDataTypeConverter.dateTimeToString(to)));
-                }
-                row.endObject();
+                writeRange(
+                    row,
+                    name,
+                    from == Long.MIN_VALUE ? null : new Text(EsqlDataTypeConverter.dateTimeToString(from)).bytes(),
+                    to == Long.MAX_VALUE ? null : new Text(EsqlDataTypeConverter.dateTimeToString(to)).bytes()
+                );
             }
             case DOUBLE_RANGE -> {
                 double from = ((DoubleRangeBlock) block).getDoubleFromBlock().getDouble(index);
                 double to = ((DoubleRangeBlock) block).getDoubleToBlock().getDouble(index);
-                row.startObject(name);
-                if (from == Double.NEGATIVE_INFINITY) {
-                    row.nullField("gte");
-                } else {
-                    row.doubleField("gte", from);
-                }
-                if (to == Double.POSITIVE_INFINITY) {
-                    row.nullField("lt");
-                } else {
-                    row.doubleField("lt", to);
-                }
-                row.endObject();
+                writeRange(row, name, from == Double.NEGATIVE_INFINITY ? null : from, to == Double.POSITIVE_INFINITY ? null : to);
             }
             case AGGREGATE_METRIC_DOUBLE, EXPONENTIAL_HISTOGRAM, HISTOGRAM, FLATTENED -> {
                 String json = ResponseValueUtils.valueExtractorFor(type, ZoneOffset.UTC).extract(block, index, scratch).toString();
@@ -338,8 +310,21 @@ final class PageToEscfBatch {
         }
     }
 
-    private static XContentString.UTF8Bytes utf8(String text) {
-        return new XContentString.UTF8Bytes(text.getBytes(StandardCharsets.UTF_8));
+    /** Writes a range as an object; a bound is a {@code Double} or {@link XContentString.UTF8Bytes}, or {@code null} when it is open. */
+    private static void writeRange(EscfRowBuffer row, String name, @Nullable Object from, @Nullable Object to) {
+        row.startObject(name);
+        writeBound(row, "gte", from);
+        writeBound(row, "lt", to);
+        row.endObject();
+    }
+
+    private static void writeBound(EscfRowBuffer row, String field, @Nullable Object bound) {
+        switch (bound) {
+            case null -> row.nullField(field);
+            case Double number -> row.doubleField(field, number);
+            case XContentString.UTF8Bytes text -> row.stringField(field, text);
+            default -> throw new IllegalStateException("unexpected bound [" + bound + "] of [" + field + "]");
+        }
     }
 
     private static Map<String, Object> parseObject(String json) {
@@ -360,7 +345,7 @@ final class PageToEscfBatch {
             if (key.isEmpty() || key.contains(".")) {
                 return false;
             }
-            boolean supported = switch (entry.getValue()) {
+            boolean hasColumnForm = switch (entry.getValue()) {
                 case null -> true;
                 case String ignored -> true;
                 case Boolean ignored -> true;
@@ -371,9 +356,9 @@ final class PageToEscfBatch {
                 case BigDecimal ignored -> false;
                 case Map<?, ?> nested -> hasSubColumns(nested);
                 case List<?> list -> arrayElementType(list) != null;
-                default -> throw new AssertionError("unexpected value [" + entry.getValue() + "] of [" + key + "]");
+                default -> throw new IllegalStateException("unexpected value [" + entry.getValue() + "] of [" + key + "]");
             };
-            if (supported == false) {
+            if (hasColumnForm == false) {
                 return false;
             }
         }
@@ -412,7 +397,7 @@ final class PageToEscfBatch {
             String field = entry.getKey().toString();
             switch (entry.getValue()) {
                 case null -> row.nullField(field);
-                case String text -> row.stringField(field, new XContentString.UTF8Bytes(text.getBytes(StandardCharsets.UTF_8)));
+                case String text -> row.stringField(field, new Text(text).bytes());
                 case Boolean bool -> row.booleanField(field, bool);
                 case Integer number -> row.longField(field, number);
                 case Long number -> row.longField(field, number);
@@ -433,7 +418,7 @@ final class PageToEscfBatch {
         switch (elemType) {
             case SourceValueType.STRING -> {
                 for (int i = 0; i < count; i++) {
-                    vars[i] = utf8(list.get(i).toString());
+                    vars[i] = new Text(list.get(i).toString()).bytes();
                 }
             }
             case SourceValueType.DOUBLE -> {
@@ -446,7 +431,7 @@ final class PageToEscfBatch {
                     numeric[i] = ((Number) list.get(i)).longValue();
                 }
             }
-            default -> throw new AssertionError("unexpected element type [" + elemType + "] of [" + name + "]");
+            default -> throw new IllegalStateException("unexpected element type [" + elemType + "] of [" + name + "]");
         }
         row.arrayField(name, SourceValueType.FIXED_ARRAY, SourceBatchEncodeHelper.packFixedArray(elemType, numeric, vars, count));
     }
@@ -468,8 +453,7 @@ final class PageToEscfBatch {
     // A value above Long.MAX_VALUE has no long, so it goes as its decimal string, which an unsigned_long field parses exactly. A field
     // that is not mapped explicitly takes its type from the first value it sees, so it becomes a text field when that is such a value.
     private static XContentString.UTF8Bytes unsignedLongText(long encodedUnsignedLong) {
-        String text = NumericUtils.unsignedLongAsBigInteger(encodedUnsignedLong).toString();
-        return new XContentString.UTF8Bytes(text.getBytes(StandardCharsets.UTF_8));
+        return new Text(NumericUtils.unsignedLongAsBigInteger(encodedUnsignedLong).toString()).bytes();
     }
 
     @Nullable

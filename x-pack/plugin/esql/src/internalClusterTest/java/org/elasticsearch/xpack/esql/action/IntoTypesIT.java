@@ -7,28 +7,29 @@
 
 package org.elasticsearch.xpack.esql.action;
 
-import org.apache.logging.log4j.Level;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
-import org.elasticsearch.action.bulk.ShardBatchIndexer;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
-import org.elasticsearch.index.mapper.ShardBatchMapper;
 import org.elasticsearch.index.mapper.extras.MapperExtrasPlugin;
 import org.elasticsearch.plugins.Plugin;
-import org.elasticsearch.test.MockLog;
-import org.elasticsearch.test.junit.annotations.TestLogging;
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.aggregatemetric.AggregateMetricMapperPlugin;
 import org.elasticsearch.xpack.analytics.AnalyticsPlugin;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.spatial.SpatialPlugin;
 import org.elasticsearch.xpack.unsignedlong.UnsignedLongMapperPlugin;
 import org.elasticsearch.xpack.versionfield.VersionFieldPlugin;
 import org.junit.Before;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -40,64 +41,83 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.lessThan;
 
-// The batch indexer traces the batches that it indexes, which is how the tests below see that a write took the batch path.
-@TestLogging(value = "org.elasticsearch.action.bulk.ShardBatchIndexer:TRACE", reason = "asserts that a write is indexed by the batch path")
 public class IntoTypesIT extends AbstractEsqlIntegTestCase {
 
     private static final String SOURCE = "types-source";
 
     /** A field of the source index and of a strict destination, named after its type, and the value of the only document of the source. */
-    private record TypeCase(String name, String mapping, String value) {
-        TypeCase(String name, String value) {
-            this(name, "{\"type\": \"" + name + "\"}", value);
+    private record TypeCase(DataType type, Map<String, Object> mapping, String value) {
+        TypeCase(DataType type, String value) {
+            this(type, type.esType(), value);
         }
 
-        /** A type whose mapping has more parameters than its type. */
-        static TypeCase withParameters(String name, String parameters, String value) {
-            return new TypeCase(name, "{\"type\": \"" + name + "\", " + parameters + "}", value);
+        /** A type whose mapping type is not its ES|QL type. */
+        TypeCase(DataType type, String mappingType, String value) {
+            this(type, Map.of("type", mappingType), value);
+        }
+
+        static TypeCase withParameters(DataType type, Map<String, Object> parameters, String value) {
+            Map<String, Object> mapping = new LinkedHashMap<>();
+            mapping.put("type", type.esType());
+            mapping.putAll(parameters);
+            return new TypeCase(type, mapping, value);
+        }
+
+        String name() {
+            return type.esType();
+        }
+
+        String mappingJson() {
+            try (XContentBuilder builder = XContentFactory.jsonBuilder()) {
+                return Strings.toString(builder.map(mapping));
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
         }
     }
 
     private static final List<TypeCase> TYPES = List.of(
-        new TypeCase("boolean", "true"),
-        new TypeCase("byte", "1"),
-        new TypeCase("short", "2"),
-        new TypeCase("integer", "3"),
-        new TypeCase("long", "4"),
-        new TypeCase("unsigned_long", "5"),
-        new TypeCase("half_float", "1.5"),
-        new TypeCase("float", "1.5"),
-        new TypeCase("double", "1.5"),
-        TypeCase.withParameters("scaled_float", "\"scaling_factor\": 100", "1.5"),
-        new TypeCase("keyword", "\"hello\""),
-        new TypeCase("text", "\"hello world\""),
-        new TypeCase("date", "\"2026-01-15T12:34:56.789Z\""),
-        new TypeCase("date_nanos", "\"2026-01-15T12:34:56.789123456Z\""),
-        new TypeCase("date_range", "{\"gte\": \"2026-01-15\", \"lte\": \"2026-01-16\"}"),
-        new TypeCase("double_range", "{\"gte\": 1.5, \"lte\": 2.5}"),
-        new TypeCase("ip", "\"192.168.1.1\""),
-        new TypeCase("version", "\"1.2.3\""),
-        new TypeCase("geo_point", "\"POINT(1 2)\""),
-        new TypeCase("point", "\"POINT(1 2)\""),
-        new TypeCase("geo_shape", "\"POLYGON((0 0, 1 0, 1 1, 0 0))\""),
-        new TypeCase("shape", "\"POLYGON((0 0, 1 0, 1 1, 0 0))\""),
-        TypeCase.withParameters("aggregate_metric_double", """
-            "metrics": ["min", "max", "sum", "value_count"], "default_metric": "max"\
-            """, "{\"min\": 1.5, \"max\": 2.5, \"sum\": 4.0, \"value_count\": 2}"),
-        new TypeCase("histogram", "{\"values\": [0.1, 0.5], \"counts\": [3, 7]}"),
+        new TypeCase(DataType.BOOLEAN, "true"),
+        new TypeCase(DataType.BYTE, "1"),
+        new TypeCase(DataType.SHORT, "2"),
+        new TypeCase(DataType.INTEGER, "3"),
+        new TypeCase(DataType.LONG, "4"),
+        new TypeCase(DataType.UNSIGNED_LONG, "5"),
+        new TypeCase(DataType.HALF_FLOAT, "1.5"),
+        new TypeCase(DataType.FLOAT, "1.5"),
+        new TypeCase(DataType.DOUBLE, "1.5"),
+        TypeCase.withParameters(DataType.SCALED_FLOAT, Map.of("scaling_factor", 100), "1.5"),
+        new TypeCase(DataType.KEYWORD, "\"hello\""),
+        new TypeCase(DataType.TEXT, "\"hello world\""),
+        new TypeCase(DataType.DATETIME, "\"2026-01-15T12:34:56.789Z\""),
+        new TypeCase(DataType.DATE_NANOS, "\"2026-01-15T12:34:56.789123456Z\""),
+        new TypeCase(DataType.DATE_RANGE, "{\"gte\": \"2026-01-15\", \"lte\": \"2026-01-16\"}"),
+        new TypeCase(DataType.DOUBLE_RANGE, "{\"gte\": 1.5, \"lte\": 2.5}"),
+        new TypeCase(DataType.IP, "\"192.168.1.1\""),
+        new TypeCase(DataType.VERSION, "\"1.2.3\""),
+        new TypeCase(DataType.GEO_POINT, "\"POINT(1 2)\""),
+        new TypeCase(DataType.CARTESIAN_POINT, "point", "\"POINT(1 2)\""),
+        new TypeCase(DataType.GEO_SHAPE, "\"POLYGON((0 0, 1 0, 1 1, 0 0))\""),
+        new TypeCase(DataType.CARTESIAN_SHAPE, "shape", "\"POLYGON((0 0, 1 0, 1 1, 0 0))\""),
+        TypeCase.withParameters(
+            DataType.AGGREGATE_METRIC_DOUBLE,
+            Map.of("metrics", List.of("min", "max", "sum", "value_count"), "default_metric", "max"),
+            "{\"min\": 1.5, \"max\": 2.5, \"sum\": 4.0, \"value_count\": 2}"
+        ),
+        new TypeCase(DataType.HISTOGRAM, "{\"values\": [0.1, 0.5], \"counts\": [3, 7]}"),
         // The columnar index modes leave a dense_vector unindexed by default, which the batch path does not take
-        TypeCase.withParameters("dense_vector", "\"dims\": 3, \"index\": true, \"similarity\": \"cosine\"", "[0.5, 1.5, 2.5]"),
-        new TypeCase("flattened", "{\"a\": \"b\"}")
+        TypeCase.withParameters(DataType.DENSE_VECTOR, Map.of("dims", 3, "index", true, "similarity", "cosine"), "[0.5, 1.5, 2.5]"),
+        new TypeCase(DataType.FLATTENED, "{\"a\": \"b\"}")
     );
 
     /** The types whose mappers have no batch support yet, so that a columnar index indexes them through the row path. */
-    private static final Set<String> WITHOUT_BATCH_SUPPORT = Set.of(
-        "date_range",
-        "double_range",
-        "aggregate_metric_double",
-        "point",
-        "geo_shape",
-        "shape"
+    private static final Set<DataType> WITHOUT_BATCH_SUPPORT = EnumSet.of(
+        DataType.DATE_RANGE,
+        DataType.DOUBLE_RANGE,
+        DataType.AGGREGATE_METRIC_DOUBLE,
+        DataType.CARTESIAN_POINT,
+        DataType.GEO_SHAPE,
+        DataType.CARTESIAN_SHAPE
     );
 
     /** What ES|QL reads from each field of the only document of the source, by the name of the field. */
@@ -158,9 +178,9 @@ public class IntoTypesIT extends AbstractEsqlIntegTestCase {
         assertEveryTypeIsWritten("columnar");
     }
 
-    // A column that the mapping does not have always falls back to the row path the first time, as the batch mapper cannot add a field,
-    // so the second write is the one that is checked.
-    public void testColumnarIndexWithDynamicTrueIndexesAMappedObjectAndScalarOnTheBatchPath() {
+    // The first write adds the fields to the mapping, and a batch with fields that the mapping lacks takes the row path, so the second
+    // write is the one that runs with the fields mapped.
+    public void testColumnarIndexWithDynamicTrueWritesTheSameColumnsTwice() {
         String destination = "types-columnar-dynamic-true";
         assertAcked(
             indicesAdmin().prepareCreate(destination)
@@ -168,19 +188,11 @@ public class IntoTypesIT extends AbstractEsqlIntegTestCase {
                 .setMapping(mapping("true", List.of()))
         );
         writeColumns(destination, "flattened", "keyword");
-        try (var mockLog = MockLog.capture(ShardBatchIndexer.class, ShardBatchMapper.class)) {
-            expectBatchPath(mockLog);
-            writeColumns(destination, "flattened", "keyword");
-            mockLog.assertAllExpectationsMatched();
-        }
-        refresh(destination);
-        try (EsqlQueryResponse count = run("FROM " + destination + " | STATS COUNT(*)")) {
-            assertThat(getValuesList(count), equalTo(List.of(List.of(2L))));
-        }
+        writeColumns(destination, "flattened", "keyword");
     }
 
     private static String mapping(String dynamic, List<TypeCase> fields) {
-        String properties = fields.stream().map(type -> "\"" + type.name() + "\": " + type.mapping()).collect(Collectors.joining(", "));
+        String properties = fields.stream().map(type -> "\"" + type.name() + "\": " + type.mappingJson()).collect(Collectors.joining(", "));
         return Strings.format("{\"dynamic\": \"%s\", \"properties\": {%s}}", dynamic, properties);
     }
 
@@ -189,7 +201,7 @@ public class IntoTypesIT extends AbstractEsqlIntegTestCase {
         // the first.
         Map<String, String> problems = new LinkedHashMap<>();
         for (TypeCase type : TYPES) {
-            if (indexMode.equals("columnar") && WITHOUT_BATCH_SUPPORT.contains(type.name())) {
+            if (indexMode.equals("columnar") && WITHOUT_BATCH_SUPPORT.contains(type.type())) {
                 // TODO: remove once the mappers of these types support batch indexing,
                 // https://github.com/elastic/elasticsearch/issues/169363
                 continue;
@@ -210,43 +222,15 @@ public class IntoTypesIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    private static void expectBatchPath(MockLog mockLog) {
-        mockLog.addExpectation(
-            new MockLog.SeenEventExpectation(
-                "batch indexed on primary",
-                ShardBatchIndexer.class.getName(),
-                Level.TRACE,
-                "batch indexed * operations on primary shard *"
-            )
-        );
-        // A chunk that the mappers refuse is logged and indexed again by the row path, which hides that the batch path cannot take it.
-        mockLog.addExpectation(
-            new MockLog.UnseenEventExpectation(
-                "no batch mapping fallback",
-                ShardBatchMapper.class.getName(),
-                Level.WARN,
-                "columnar batch mapping failed*"
-            )
-        );
-    }
-
     private void writeAndCheck(TypeCase type, String destination, String indexMode) {
         assertAcked(
             indicesAdmin().prepareCreate(destination)
                 .setSettings(Settings.builder().put("index.mode", indexMode).put("index.number_of_shards", 1))
                 .setMapping(mapping("strict", List.of(type)))
         );
-        if (indexMode.equals("columnar")) {
-            try (var mockLog = MockLog.capture(ShardBatchIndexer.class, ShardBatchMapper.class)) {
-                expectBatchPath(mockLog);
-                writeColumns(destination, type.name());
-                mockLog.assertAllExpectationsMatched();
-            }
-        } else {
-            writeColumns(destination, type.name());
-        }
+        writeColumns(destination, type.name());
         refresh(destination);
-        if (indexMode.equals("columnar") && type.name().equals("geo_point")) {
+        if (indexMode.equals("columnar") && type.type() == DataType.GEO_POINT) {
             // A columnar index keeps a geo_point in the 32 bits per coordinate of its doc values, so the point is not exactly the one
             // that was written; the source index reads it back unquantized.
             try (

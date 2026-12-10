@@ -92,7 +92,7 @@ public class SecurityUsageTransportAction extends XPackUsageFeatureTransportActi
     ) {
         Map<String, Object> sslUsage = sslUsage(settings);
         Map<String, Object> tokenServiceUsage = tokenServiceUsage(settings);
-        Map<String, Object> auditUsage = auditUsage(settings);
+        Map<String, Object> auditUsage = auditUsage(clusterService.getClusterSettings().get(XPackSettings.AUDIT_ENABLED));
         Map<String, Object> ipFilterUsage = ipFilterUsage(ipFilter);
         Map<String, Object> anonymousUsage = singletonMap("enabled", AnonymousUser.isAnonymousEnabled(settings));
         Map<String, Object> fips140Usage = fips140Usage(settings);
@@ -201,10 +201,10 @@ public class SecurityUsageTransportAction extends XPackUsageFeatureTransportActi
         return Map.of("enabled", API_KEY_SERVICE_ENABLED_SETTING.get(settings), "api_keys", restApiKeyUsage);
     }
 
-    static Map<String, Object> auditUsage(Settings settings) {
+    static Map<String, Object> auditUsage(boolean auditEnabled) {
         Map<String, Object> map = Maps.newMapWithExpectedSize(2);
-        map.put("enabled", XPackSettings.AUDIT_ENABLED.get(settings));
-        if (XPackSettings.AUDIT_ENABLED.get(settings)) {
+        map.put("enabled", auditEnabled);
+        if (auditEnabled) {
             // the only available output type is "logfile", but the optputs=<list> is to keep compatibility with previous reporting format
             map.put("outputs", Arrays.asList(LoggingAuditTrail.NAME));
         }

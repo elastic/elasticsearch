@@ -83,7 +83,9 @@ Datasets registered before this validation was introduced continue to work witho
 
 ### Verify the inferred schema
 
-After creating a dataset, verify the inferred schema by [checking its field mappings](esql-data-federation-quickstart.md#check-field-mappings).
+After creating a dataset, verify the inferred schema, as shown in [check field mappings](esql-data-federation-quickstart.md#check-field-mappings).
+
+{applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` Run `FROM <dataset> | DESCRIBE` to list each column and its type.
 
 ## Get a dataset
 

@@ -127,6 +127,7 @@ import org.elasticsearch.xpack.esql.datasources.DataSourceInventoryCounters;
 import org.elasticsearch.xpack.esql.datasources.DataSourceInventoryMetrics;
 import org.elasticsearch.xpack.esql.datasources.DataSourceModule;
 import org.elasticsearch.xpack.esql.datasources.DatasetListingService;
+import org.elasticsearch.xpack.esql.datasources.DatasetSourceFunction;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.Federation;
 import org.elasticsearch.xpack.esql.datasources.FederationLicense;
@@ -200,6 +201,9 @@ import org.elasticsearch.xpack.esql.querydsl.query.TsidPrefixRangeQueryBuilder;
 import org.elasticsearch.xpack.esql.querylog.EsqlQueryLog;
 import org.elasticsearch.xpack.esql.session.EsqlLicenseChecker;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
+import org.elasticsearch.xpack.esql.sourcefunction.SourceFunction;
+import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionRegistry;
+import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionResolver;
 import org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor;
 import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 import org.elasticsearch.xpack.esql.timeseries.TransportTsidPrefixHistogramAction;
@@ -702,6 +706,22 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 }
             });
         }
+        // Already-constructed functions, so one that needs a collaborator is handed it here rather than the
+        // registry acquiring one on every function's behalf.
+        DatasetService datasetService = new DatasetService(
+            services.clusterService(),
+            crudValidators,
+            dataSourceModule.externalSourceMetrics()
+        );
+        List<SourceFunction> snapshotOnly = new ArrayList<>(snapshotSourceFunctions());
+        if (Federation.isAvailable(settings)) {
+            snapshotOnly.add(new DatasetSourceFunction(datasetService.definitionValidator(), new FederationLicense(this::getLicenseState)));
+        }
+        SourceFunctionResolver sourceFunctionResolver = new SourceFunctionResolver(
+            new SourceFunctionRegistry(sourceFunctions(), snapshotOnly),
+            services.threadPool().executor(ThreadPool.Names.SEARCH),
+            services.threadPool().getThreadContext()
+        );
         Set<String> secretNames = new HashSet<>();
         allDataSourcePlugins.forEach(p -> secretNames.addAll(p.datasourceSecretSettingNames()));
         this.dataSourceSecretSettingNames = Set.copyOf(secretNames);
@@ -742,7 +762,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 maxDiscoveredFiles::get,
                 maxGlobExpansion::get,
                 maxListedObjects::get,
-                maxDirectoryListings::get
+                maxDirectoryListings::get,
+                sourceFunctionResolver
             ),
             new ExchangeService(
                 services.clusterService().getSettings(),
@@ -769,7 +790,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             new MlAnomaliesView(viewService),
             new FederationLicense(this::getLicenseState),
             dataSourceService,
-            new DatasetService(services.clusterService(), crudValidators, dataSourceModule.externalSourceMetrics()),
+            datasetService,
             inventoryCounters,
             inventoryMetrics,
             new PluginComponentBinding<>(QueryMetricsListener.class, collector),
@@ -1149,6 +1170,34 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
 
     protected void loadMetricsCollectors(ExtensionLoader loader) {
         metricsCollectors.addAll(loader.loadExtensions(QueryMetricsListener.class));
+    }
+
+    /**
+     * The source functions this node registers. None by default.
+     * <p>
+     * A seam rather than a constant so that a function can be registered without the facility naming one, and so
+     * that a test can register a set of its own: {@code SourceFunctionFacilityIT} overrides this to drive the
+     * facility through real queries with a function that exists only in that test. An override <b>replaces</b>
+     * this set rather than adding to it, which is why the method is not named for extras. The precedent for a
+     * protected hook on this plugin is {@link #loadMetricsCollectors} and {@code getLicenseState}, both overridden
+     * by test subclasses.
+     * <p>
+     * The registry takes already-constructed functions rather than names, so that the facility itself never
+     * acquires anything a function needs. This hook takes no arguments and never will: a function built from
+     * something {@code createComponents} makes is constructed there, by the code that owns that thing, and added
+     * beside what this returns. Widening the hook would tie every source function to one function's collaborators.
+     */
+    protected List<SourceFunction> sourceFunctions() {
+        return List.of();
+    }
+
+    /**
+     * The source functions only a snapshot build registers, kept apart from the released ones rather than marked
+     * on the function, as {@code EsqlFunctionRegistry} keeps its own two sets apart. A name here is unavailable
+     * on a release build in the way a name nobody registered is unavailable.
+     */
+    protected List<SourceFunction> snapshotSourceFunctions() {
+        return List.of();
     }
 
     @Override

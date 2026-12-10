@@ -198,6 +198,17 @@ public class EsqlStreamCaptureContextBuilderTests extends ESTestCase {
         assertFalse(context.isSystemSearch(system));
     }
 
+    /** A dataset written in the query has no name, and reading one next to system indices still makes the query no system search. */
+    public void testSystemSearchCountsADatasetWithNoName() {
+        Predicate<String> system = name -> name.startsWith(".");
+        EsqlExecutionInfo withInline = makeExecutionInfoWithTook();
+        withInline.initCluster("", "local", ".sys");
+        withInline.addInlineDataSource("s3_main");
+        EsqlCaptureContext context = successContext(withInline);
+        assertThat(context.getDataSources(), arrayContaining("s3_main"));
+        assertFalse(context.isSystemSearch(system));
+    }
+
     private static EsqlCaptureContext successContext(EsqlExecutionInfo executionInfo) {
         Result result = makeResult(executionInfo);
         return new EsqlStreamCaptureContextBuilder(

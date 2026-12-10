@@ -88,11 +88,14 @@ import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedEqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -598,6 +601,18 @@ public class EsqlSessionTests extends ESTestCase {
         {
             // main-query join over a union of a remote index and a ROW: both local and remote cluster are in scope
             var plan = TEST_PARSER.parseQuery("FROM remote:index, (ROW key=1) | LOOKUP JOIN lookup ON key");
+            var resolution = createIndexResolution("remote:index");
+            assertThat(
+                EsqlSession.computeLookupJoinIndexScope(plan, "lookup", resolution),
+                equalTo(Set.of(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY, "remote"))
+            );
+        }
+        {
+            // a source function's rows, built on the coordinator while planning, beside a remote index: both clusters are in
+            // scope, exactly as for the ROW the relation stands in for here
+            var plan = TEST_PARSER.parseQuery("FROM remote:index, (ROW key=1) | LOOKUP JOIN lookup ON key")
+                .transformUp(Row.class, row -> new LocalRelation(row.source(), row.output(), EmptyLocalSupplier.EMPTY));
+            assertFalse(plan.anyMatch(Row.class::isInstance));
             var resolution = createIndexResolution("remote:index");
             assertThat(
                 EsqlSession.computeLookupJoinIndexScope(plan, "lookup", resolution),
@@ -1770,6 +1785,28 @@ public class EsqlSessionTests extends ESTestCase {
         assertThat(failure.get(), sameInstance(refusal));
     }
 
+    /**
+     * A {@code DATASET(...)} call over a closed data source is refused the same way, and has no dataset name to record: the
+     * data source it reads through is recorded instead, without looking it up as a dataset.
+     */
+    public void testClosedDataSourceRefusalRecordsTheDataSource() {
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        ActionListener<String> listener = EsqlSession.recordClosedRefusal(
+            ActionListener.wrap(r -> fail("no response expected"), failure::set),
+            PROJECT,
+            executionInfo
+        );
+
+        Exception refusal = DatasetClosedException.ofDataSource("s3_main");
+        listener.onFailure(refusal);
+
+        assertTrue(executionInfo.externalSource());
+        assertThat(executionInfo.datasets(), empty());
+        assertThat(executionInfo.dataSources(), contains("s3_main"));
+        assertThat(failure.get(), sameInstance(refusal));
+    }
+
     public void testOtherFailuresAreNotFlaggedAsExternalSource() {
         EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
         AtomicReference<Exception> failure = new AtomicReference<>();
@@ -1919,5 +1956,23 @@ public class EsqlSessionTests extends ESTestCase {
 
         assertThat(executionInfo.datasets(), containsInAnyOrder("sales", "returns", "clicks"));
         assertThat(executionInfo.dataSources(), containsInAnyOrder("s3_main", "gcs_web"));
+    }
+
+    /** A dataset written in the query has no name, but the data source behind it is recorded, as a registered dataset's is. */
+    public void testTheDataSourceOfADatasetWithNoNameIsRecorded() {
+        UnresolvedExternalRelation inline = new UnresolvedExternalRelation(
+            Source.EMPTY,
+            Literal.keyword(Source.EMPTY, "s3://bucket/data.parquet"),
+            Map.of(ExternalSourceResolver.DATASET_CONTEXT_KEY, Map.of("datasource", "inline_src", "type", "s3")),
+            List.of(),
+            null
+        );
+        LogicalPlan plan = new UnionAll(Source.EMPTY, List.of(relation("sales"), inline), List.of());
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+
+        EsqlSession.recordDatasetNames(plan, PROJECT, executionInfo);
+
+        assertThat(executionInfo.datasets(), contains("sales"));
+        assertThat(executionInfo.dataSources(), containsInAnyOrder("s3_main", "inline_src"));
     }
 }

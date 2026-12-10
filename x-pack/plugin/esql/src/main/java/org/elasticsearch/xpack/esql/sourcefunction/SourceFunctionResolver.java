@@ -1,0 +1,341 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+package org.elasticsearch.xpack.esql.sourcefunction;
+
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.support.ContextPreservingActionListener;
+import org.elasticsearch.action.support.RefCountingListener;
+import org.elasticsearch.action.support.ThreadedActionListener;
+import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.cluster.metadata.ViewMetadata;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.parser.ParsingException;
+import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
+import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
+import org.elasticsearch.xpack.esql.plan.logical.UnresolvedSourceFunctionRelation;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.Executor;
+
+/**
+ * Turns every {@link UnresolvedSourceFunctionRelation} the parser left in a plan into the leaf that reads.
+ * <p>
+ * The whole of what is common to every source function lives here. Four steps per call — resolve the name, check
+ * the shape, run the function's own validation, bind — and what the facility owns on every query's behalf: the
+ * ceiling on how many calls one query may make, refusing a returned relation that names a view, and refusing an
+ * answer no two places can hold, which is a relation returned twice, a page returned twice or a column id
+ * returned twice. It also refuses a function that bound nothing and one that answered with another call.
+ * Everything else a particular function needs — a privilege, a round-trip, a collaborator — belongs to that
+ * function, not here. Nothing here reads a function's arguments, holds a collaborator, or itself checks a
+ * privilege.
+ * <p>
+ * What it never does is change what a function handed back. A returned leaf is installed as it came. Beyond
+ * refusing a leaf that is itself another call, two checks look at its kind, each only because the thing it checks
+ * exists on one kind alone: a page where a relation carries one, and a view name where a relation names a pattern.
+ * <p>
+ * Resolution of the <i>name</i> happens before any of it, so a misspelled function is answered by its own
+ * diagnostic at its own position rather than by whatever the next stage would have made of it.
+ */
+public class SourceFunctionResolver {
+
+    /**
+     * The most calls one query may make, counted over the whole plan once views have been expanded — and counted
+     * per place a call appears rather than per call written, because a call under a {@code FORK} is asked once per
+     * branch and that is what the cluster is being asked to serve.
+     * <p>
+     * Checked here because nothing later checks it in time: the configurable {@code max_branch_count} is applied
+     * to the <i>optimized</i> plan, long after every call in this query has been made, and the parser's own width
+     * check only covers the {@code Fork} node. Calls go out together rather than in turn, so a wide source list
+     * spends one query string on that many concurrent requests.
+     * <p>
+     * Set to {@link QueryPragmas#MAX_PARSED_BRANCH_COUNT} for its value and not for its reach: it is the number
+     * already chosen for how wide a parsed plan may get, so there is one here rather than a second to drift from it.
+     */
+    static final int MAX_CALLS_PER_QUERY = QueryPragmas.MAX_PARSED_BRANCH_COUNT;
+
+    private final SourceFunctionRegistry registry;
+    private final Executor executor;
+    private final ThreadContext threadContext;
+
+    /**
+     * @param executor the pool planning continues on. A function may complete its listener from anywhere - a
+     *                 transport response arrives on a transport worker, a field-caps handler on
+     *                 {@code search_coordination} - and the caller resumes planning on {@code search} and asserts
+     *                 it. Making that the facility's business rather than each function's is the difference
+     *                 between a contract and a thing every function has to remember.
+     * @param threadContext the request's context, for the same reason: a function completing on a thread that never
+     *                 had it, such as a storage client's I/O thread, would otherwise resume planning without the
+     *                 caller's authentication and headers.
+     */
+    public SourceFunctionResolver(SourceFunctionRegistry registry, Executor executor, ThreadContext threadContext) {
+        this.registry = registry;
+        this.executor = executor;
+        this.threadContext = threadContext;
+    }
+
+    /**
+     * Completes {@code listener} with the plan whose source functions have become reading leaves, or with the plan
+     * untouched when it has none — which costs one walk and nothing else, so an ordinary query pays almost nothing.
+     */
+    public void resolveSourceFunctions(LogicalPlan parsed, ProjectMetadata projectMetadata, ActionListener<LogicalPlan> listener) {
+        List<UnresolvedSourceFunctionRelation> leaves = new ArrayList<>();
+        // Every place a call appears, not every call written: FORK and LET reach one leaf from several parents, and
+        // each place is asked on its own, as SourceFunction#toRelation explains.
+        parsed.forEachDown(node -> {
+            if (node instanceof UnresolvedSourceFunctionRelation leaf) {
+                leaves.add(leaf);
+            }
+        });
+        if (leaves.isEmpty()) {
+            listener.onResponse(parsed);
+            return;
+        }
+        if (leaves.size() > MAX_CALLS_PER_QUERY) {
+            // Before the shape checks below, and before anything is asked: a query this wide has to lose calls
+            // whatever is wrong with the ones it has. The position is one of the calls past the ceiling rather
+            // than a particular one -- leaves are collected in plan order, and a source list is assembled as
+            // [patterns, then the subqueries and calls in written order], so the leaf at this index is not
+            // reliably the one a reader would count as the first too many. It is a place in the query to start
+            // cutting, not the place.
+            listener.onFailure(
+                new ParsingException(
+                    leaves.get(MAX_CALLS_PER_QUERY).call().source(),
+                    "a query may call up to [{}] source functions, found [{}]",
+                    MAX_CALLS_PER_QUERY,
+                    leaves.size()
+                )
+            );
+            return;
+        }
+
+        // Every shape question is settled before any function binds, so a malformed call in a source list is
+        // reported as what it is rather than as a failure of whatever the first well-formed call was doing.
+        List<SourceFunction> functions = new ArrayList<>(leaves.size());
+        try {
+            for (UnresolvedSourceFunctionRelation leaf : leaves) {
+                SourceFunctionInvocation call = leaf.call();
+                SourceFunction function = registry.resolve(call.source(), call.name());
+                function.signature().check(call);
+                function.validate(call);
+                functions.add(function);
+            }
+        } catch (Exception e) {
+            listener.onFailure(e);
+            return;
+        }
+
+        // One slot per leaf, written by that leaf's bind and by nothing else. The binds below run concurrently, so
+        // the alternative is a shared structure and a lock around it; distinct slots of an array need neither,
+        // which is why the collection is positional and the lookup substitute needs is built from it afterwards.
+        LeafPlan[] relations = new LeafPlan[leaves.size()];
+        // What the functions added to the response, read on the thread that completed each one and, in the last
+        // slot, on the caller's thread once every bind has started. Restoring the context below keeps only the
+        // headers of the thread that completed last, so a warning raised anywhere else would be lost; these are
+        // added back once planning resumes, as AllocationActionListener does.
+        List<Map<String, List<String>>> raised = new ArrayList<>(Collections.nCopies(leaves.size() + 1, null));
+        // Forked here and not on the early return above: a query naming no function never leaves the caller's
+        // thread, so it pays nothing for this.
+        //
+        // The rewrite is inside the fork rather than in front of it. The last function to complete releases the
+        // last ref, so anything run before the fork runs on that function's thread - a transport worker, for a
+        // function backed by a client call - and outside the metering this listener installs. Walking the plan is
+        // planning work, so it belongs on the pool planning continues on, which is what the executor names.
+        // The caller's context is restored around the continuation, whichever thread released the last ref.
+        ActionListener<Void> onPlanningPool = new ThreadedActionListener<>(
+            executor,
+            new ContextPreservingActionListener<>(
+                threadContext.newRestorableContext(true),
+                PlanningCpuTracker.inheritMeteredCpu(listener.map(ignored -> {
+                    raised.forEach(this::addResponseHeaders);
+                    return substitute(parsed, leaves, functions, relations, projectMetadata);
+                }))
+            )
+        );
+        try (var refs = new RefCountingListener(onPlanningPool)) {
+            for (int i = 0; i < leaves.size(); i++) {
+                UnresolvedSourceFunctionRelation leaf = leaves.get(i);
+                SourceFunction function = functions.get(i);
+                // Concurrently, not in sequence: a source list naming several functions that each need I/O should
+                // cost one round-trip's latency rather than one per leaf.
+                //
+                // ActionListener.run, not a bare call: acquire() takes the ref before toRelation runs, so a function
+                // that throws instead of completing would leave the count above zero for good and this method would
+                // never answer its own listener. A function is not required to be no-throw, so the facility carries
+                // the cost of one that is not.
+                //
+                // notifyOnce around the ref: a function that completes and THEN throws would otherwise release it
+                // twice, answering this listener before the other leaves are bound.
+                int slot = i;
+                ActionListener<LeafPlan> bind = ActionListener.notifyOnce(refs.acquire(relation -> {
+                    relations[slot] = relation;
+                    raised.set(slot, threadContext.getResponseHeaders());
+                }));
+                ActionListener.run(bind, l -> function.toRelation(leaf.call(), leaf.metadataFields(), projectMetadata, l));
+            }
+            raised.set(leaves.size(), threadContext.getResponseHeaders());
+        }
+    }
+
+    private void addResponseHeaders(Map<String, List<String>> headers) {
+        if (headers != null) {
+            headers.forEach((key, values) -> values.forEach(value -> threadContext.addResponseHeader(key, value)));
+        }
+    }
+
+    private static LogicalPlan substitute(
+        LogicalPlan parsed,
+        List<UnresolvedSourceFunctionRelation> leaves,
+        List<SourceFunction> functions,
+        LeafPlan[] relations,
+        ProjectMetadata projectMetadata
+    ) {
+        for (int i = 0; i < leaves.size(); i++) {
+            // First, because everything after it dereferences the relation. A function that completes with
+            // nothing is an author's mistake, and one worth naming here rather than as a null somewhere later.
+            if (relations[i] == null) {
+                throw new IllegalStateException("[" + functions.get(i).name() + "] bound no relation for a call in this query");
+            }
+            if (relations[i] instanceof UnresolvedSourceFunctionRelation) {
+                throw new IllegalStateException("[" + leaves.get(i).call().name() + "] returned another source function call");
+            }
+            checkNoViewIsNamed(functions.get(i), relations[i], projectMetadata);
+        }
+        // Each place a call appears needs its own relation, for the reasons on SourceFunction#toRelation. Refused
+        // rather than repaired: freshening ids is the function's business. Keyed by identity, because two calls
+        // from one view body carry equal Sources and could compare equal, and collapsing them would install the
+        // same attribute ids twice.
+        Map<LeafPlan, UnresolvedSourceFunctionRelation> installed = new IdentityHashMap<>(leaves.size());
+        for (int i = 0; i < leaves.size(); i++) {
+            if (installed.put(relations[i], leaves.get(i)) != null) {
+                throw sharedBetweenPlaces(functions.get(i).name(), "relation");
+            }
+        }
+        // Distinct relations can still share a page or ids, a fresh LocalRelation around a cached page being the
+        // obvious way. peek() reads without copying, and an empty supplier mints a page per call, so two empty
+        // relations are not mistaken for one.
+        Map<Page, UnresolvedSourceFunctionRelation> pages = new IdentityHashMap<>(leaves.size());
+        Map<NameId, UnresolvedSourceFunctionRelation> ids = new HashMap<>();
+        for (int i = 0; i < leaves.size(); i++) {
+            if (relations[i] instanceof LocalRelation local) {
+                Page page = local.supplier().peek();
+                if (page != null && pages.put(page, leaves.get(i)) != null) {
+                    throw sharedBetweenPlaces(functions.get(i).name(), "page");
+                }
+            }
+            for (Attribute attribute : relations[i].output()) {
+                if (ids.put(attribute.id(), leaves.get(i)) != null) {
+                    throw sharedBetweenPlaces(functions.get(i).name(), "column id");
+                }
+            }
+        }
+        // One queue per leaf OBJECT, because that object stands at every place a FORK reached it and the walk
+        // below is handed it once per place. Which of its relations goes to which place does not matter -- they
+        // are answers to the one call -- so a queue is enough, and nothing depends on the two walks visiting in
+        // the same order.
+        Map<UnresolvedSourceFunctionRelation, Deque<LeafPlan>> bound = new IdentityHashMap<>(leaves.size());
+        for (int i = 0; i < leaves.size(); i++) {
+            bound.computeIfAbsent(leaves.get(i), ignored -> new ArrayDeque<>()).add(relations[i]);
+        }
+        return parsed.transformDown(UnresolvedSourceFunctionRelation.class, leaf -> {
+            Deque<LeafPlan> answers = bound.get(leaf);
+            LeafPlan relation = answers == null ? null : answers.poll();
+            // Thrown rather than asserted: assertions are off in production, where a null would surface later as
+            // an NPE naming no function, or as the user's own syntax being reported unresolved. Worded apart from
+            // the function-completed-with-null case above, which reads the same from a stack trace and is not the
+            // same fault: this one is a leaf the substitution walk reached that the collecting walk did not, so
+            // the two walks disagree about the plan rather than a function having answered badly.
+            if (relation == null) {
+                throw new IllegalStateException("[" + leaf.call().name() + "] reached a call that was never collected");
+            }
+            return relation;
+        });
+    }
+
+    /**
+     * Refuses a relation that names a view, which is the one thing this resolver's placement cannot serve.
+     * <p>
+     * A view body is parsed and spliced into the plan before this runs, and that order is deliberate: it is what
+     * lets a view body name a source function at all. The cost is here. By the time a function hands a pattern
+     * back, the pass that expands views has finished, so a view named in that pattern would never be expanded and
+     * the name would be resolved as an index -- leaving the user an unknown-index error about a view they can list.
+     * Joining the expansion traversal instead would make it work and is declined on cost and on governance: a view
+     * body belongs to a named view, and the settings, identity, privileges and telemetry keyed on that name are
+     * things a function's output cannot supply. So this is refused rather than made to work, and it is refused
+     * where a reader can see which function did it.
+     * <p>
+     * This expires. Views are to become plan nodes rather than spliced text, and a node can carry the identity and
+     * the authorization context a spliced body cannot, at which point the case stops being special.
+     * <p>
+     * Only an exact name is refused. A wildcard matches views only when the query asked it to, and a function's
+     * pattern is not where that was asked -- so a pattern that merely could have matched one is left alone rather
+     * than refused on a setting its author never saw.
+     */
+    private static void checkNoViewIsNamed(SourceFunction function, LeafPlan relation, ProjectMetadata projectMetadata) {
+        // Null where a caller has no cluster state to offer. Every test driving the facility on its own passes
+        // null, and so does EsqlSession wherever its own project metadata is absent -- which it treats as a real
+        // possibility elsewhere -- so this is not a test-only arm. With no metadata there are no views to find,
+        // and that is not the same as having looked and found none: a function naming a view would go on to
+        // index resolution and reach the user as an unknown index, which is the outcome this check exists to
+        // prevent.
+        if (projectMetadata == null) {
+            return;
+        }
+        if (relation instanceof UnresolvedRelation unresolved) {
+            ViewMetadata views = projectMetadata.custom(ViewMetadata.TYPE, ViewMetadata.EMPTY);
+            if (views.views().isEmpty()) {
+                return;
+            }
+            // Split because one pattern can be a comma-separated list, which is how a function returning several
+            // names returns them -- a list with a view in it is as unserveable as a view on its own.
+            for (String named : unresolved.indexPattern().indexPattern().split(",")) {
+                String name = named.trim();
+                if (views.getView(name) != null) {
+                    // A ParsingException rather than an IllegalStateException, because a user reaches this: the
+                    // shape this facility recommends for an ENGINE function is to hand its argument back as the
+                    // pattern, and every test function here does exactly that, so naming a view in the query is
+                    // enough. Raised against the relation's own source, which for such a function is the call.
+                    throw new ParsingException(
+                        relation.source(),
+                        "source function [{}] cannot read view [{}]: nothing after this point expands a view, so a"
+                            + " function returns the relation it wants read rather than a view standing for one",
+                        function.name(),
+                        name
+                    );
+                }
+            }
+        }
+    }
+
+    /**
+     * The refusal for a function that answered two places with something they cannot both have. Worded the same
+     * way whichever thing it was, because what the author has to change is the same: answer each place afresh.
+     */
+    private static IllegalStateException sharedBetweenPlaces(String function, String what) {
+        return new IllegalStateException(
+            "source function ["
+                + function
+                + "] answered more than one place with the same "
+                + what
+                + ", which cannot stand in both. A call under several FORK branches or LET references is asked"
+                + " once per place, and each place needs its own"
+        );
+    }
+}

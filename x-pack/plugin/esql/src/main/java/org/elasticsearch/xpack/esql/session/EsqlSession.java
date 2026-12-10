@@ -172,6 +172,7 @@ import org.elasticsearch.xpack.esql.plan.logical.UnresolvedEqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedIpLocation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
+import org.elasticsearch.xpack.esql.plan.logical.UnresolvedSourceFunctionRelation;
 import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
@@ -196,6 +197,7 @@ import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.plugin.TransportActionServices;
+import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionResolver;
 import org.elasticsearch.xpack.esql.telemetry.FeatureMetric;
 import org.elasticsearch.xpack.esql.telemetry.Metrics;
 import org.elasticsearch.xpack.esql.telemetry.PlanTelemetry;
@@ -310,6 +312,7 @@ public class EsqlSession {
     private final EnrichPolicyResolver enrichPolicyResolver;
     private final ViewResolver viewResolver;
     private final DatasetResolver datasetResolver;
+    private final SourceFunctionResolver sourceFunctionResolver;
     private final ExternalSourceResolver externalSourceResolver;
     /**
      * Thread CPU spent in this query's planning, on every thread that runs it. Sessions are one-shot, so one tracker
@@ -463,6 +466,7 @@ public class EsqlSession {
         EnrichPolicyResolver enrichPolicyResolver,
         ViewResolver viewResolver,
         DatasetResolver datasetResolver,
+        SourceFunctionResolver sourceFunctionResolver,
         ExternalSourceResolver externalSourceResolver,
         EsqlParser parser,
         PreAnalyzer preAnalyzer,
@@ -485,6 +489,7 @@ public class EsqlSession {
         this.enrichPolicyResolver = enrichPolicyResolver;
         this.viewResolver = viewResolver;
         this.datasetResolver = datasetResolver;
+        this.sourceFunctionResolver = sourceFunctionResolver;
         this.externalSourceResolver = externalSourceResolver;
         this.parser = parser;
         this.preAnalyzer = preAnalyzer;
@@ -822,6 +827,7 @@ public class EsqlSession {
         if (explainContext == null && request.analyzeOnly() == false) {
             // stack telemetry
             gatherViewMetrics(viewResolution);
+            gatherSourceFunctionMetrics(viewResolution.plan());
             gatherInSubqueryMetrics(viewResolution);
             gatherLetMetrics(statement);
             gatherSettingsMetrics(request, statement, resolved, viewResolution.viewSettings());
@@ -1515,10 +1521,13 @@ public class EsqlSession {
     static void recordDatasetNames(LogicalPlan plan, ProjectMetadata projectMetadata, EsqlExecutionInfo executionInfo) {
         plan.forEachDown(UnresolvedExternalRelation.class, relation -> {
             String name = relation.datasetName();
-            // null for a relation that was not resolved from a dataset
             if (name != null) {
                 recordDatasetName(name, projectMetadata, executionInfo);
-            }
+            } else if (relation.config().get(ExternalSourceResolver.DATASET_CONTEXT_KEY) instanceof Map<?, ?> context
+                && context.get("datasource") instanceof String dataSource) {
+                    // A dataset written in the query: no name, but a data source stands behind it, as for a registered one.
+                    executionInfo.addInlineDataSource(dataSource);
+                }
         });
     }
 
@@ -2157,6 +2166,26 @@ public class EsqlSession {
         return supplied;
     }
 
+    /**
+     * Counts a query that calls a source function, read off the plan view expansion produced.
+     * <p>
+     * Not a predicate on {@link FeatureMetric}'s own walk, which is the Verifier's and runs on the analyzed plan:
+     * by then every call has become the relation its function returned, so a call would be counted as whatever
+     * came back and a function that builds its own rows would be counted as nothing. Read here instead, where the
+     * calls are still in the plan -- the same place and for the same reason as the view counter below.
+     * <p>
+     * One per query rather than one per call, as every other counter here is: the question it answers is whether
+     * anyone uses the construct, and a query naming two functions is still one query that did.
+     */
+    private void gatherSourceFunctionMetrics(LogicalPlan plan) {
+        if (metrics == null) {
+            return;
+        }
+        if (plan.anyMatch(UnresolvedSourceFunctionRelation.class::isInstance)) {
+            metrics.inc(FeatureMetric.SOURCE_FUNCTION);
+        }
+    }
+
     private void gatherViewMetrics(ViewResolver.ViewResolutionResult viewResolution) {
         if (metrics == null || viewResolution.viewQueries().isEmpty()) {
             return;
@@ -2259,57 +2288,79 @@ public class EsqlSession {
         assert planningCpu.isMeteringCurrentThread() : "analyzedPlan reached on an unmetered thread";
         executionInfo.queryProfile().setUnmappedResolution(unmappedResolution);
 
-        TimeSpanMarker datasetResolutionProfile = executionInfo.queryProfile().datasetResolution();
-        datasetResolutionProfile.start();
-        // Rewrite FROM <dataset> targets into UnresolvedExternalRelation, which external resolution binds during
-        // analysis. The resolver first read-authorizes the names through the security filter — they are stripped
-        // from the plan here and would otherwise never reach authorization. Completes synchronously when no FROM
-        // pattern can match a registered dataset.
-        datasetResolver.replaceDatasets(
+        // First the source functions a source list named, each becoming whatever relation its function returns.
+        // Ahead of the dataset rewrite rather than after it, and the rule behind that is: after the last phase
+        // that can produce a call, and before every phase that can complete one. View expansion is the only
+        // producer — it parses a view body, so it is the only thing that can put a call into the plan the user
+        // did not write there — and it has already run by the time this method is entered. Dataset rewriting,
+        // view scoping and field resolution each complete a relation, and all three are downstream of here.
+        //
+        // Completes synchronously when the query names no source function, which is the ordinary case.
+        sourceFunctionResolver.resolveSourceFunctions(
             parsed,
             projectMetadata,
-            QuerySettings.WILDCARDS_MATCH_DATASETS.get(configuration.resolvedSettings()),
-            viewSettings,
-            indexViewOrigins,
-            configuration.pragmas(),
-            flags,
+            // A source function can refuse a closed data source too, so the refusal is recorded across both phases.
             planningCpu.meteredCpu(
-                recordClosedRefusal(logicalPlanListener, projectMetadata, executionInfo).delegateFailureAndWrap((delegate, rewritten) -> {
-                    datasetResolutionProfile.stop();
-                    recordDatasetNames(rewritten, projectMetadata, executionInfo);
-                    // Once per query: index resolution may be retried without the filter, but the destination does not change.
-                    // Nothing reads the destination before this, since the checks that do read cluster state, which security does not
-                    // filter, and a ROW source needs no index privilege that would stop the caller first.
-                    authorizeIntoDestinations(
-                        intoDestinationAuthorizer,
-                        scopeIndexPatternsInViews(rewritten, unmappedResolution, viewSettings),
-                        projectMetadata,
-                        configuration.explainOnly() == false,
-                        planningCpu.meteredCpu(
-                            delegate.delegateFailureAndWrap(
-                                (authorizedListener, authorized) -> analyzedPlanAfterDatasetResolution(
-                                    authorized,
-                                    unmappedResolution,
-                                    viewSettings,
-                                    configuration,
-                                    executionInfo,
-                                    requestFilter,
-                                    timestampBounds,
-                                    indexViewOrigins,
-                                    authorizedListener
-                                )
-                            )
-                        )
-                    );
-                })
+                recordClosedRefusal(logicalPlanListener, projectMetadata, executionInfo).delegateFailureAndWrap(
+                    (delegate, withFunctionRelations) -> {
+                        // Declared here rather than above the binds so the span still opens where the rewrite begins.
+                        // It measured the rewrite alone before this pass was moved ahead of it and it measures the
+                        // rewrite alone now -- the binds are outside it either way, so no profile a query already
+                        // reported changes meaning.
+                        TimeSpanMarker datasetResolutionProfile = executionInfo.queryProfile().datasetResolution();
+                        datasetResolutionProfile.start();
+                        // Then rewrite FROM <dataset> targets into UnresolvedExternalRelation, which external resolution
+                        // binds during analysis. The resolver first read-authorizes the names through the security filter
+                        // — they are stripped from the plan here and would otherwise never reach authorization.
+                        // Completes synchronously when no FROM pattern can match a registered dataset.
+                        datasetResolver.replaceDatasets(
+                            withFunctionRelations,
+                            projectMetadata,
+                            QuerySettings.WILDCARDS_MATCH_DATASETS.get(configuration.resolvedSettings()),
+                            viewSettings,
+                            indexViewOrigins,
+                            configuration.pragmas(),
+                            flags,
+                            planningCpu.meteredCpu(delegate.delegateFailureAndWrap((datasetDelegate, rewritten) -> {
+                                datasetResolutionProfile.stop();
+                                recordDatasetNames(rewritten, projectMetadata, executionInfo);
+                                // Once per query: index resolution may be retried without the filter, but the destination does not
+                                // change. Nothing reads the destination before this, since the checks that do read cluster state,
+                                // which security does not filter, and a ROW source needs no index privilege that would stop the
+                                // caller first.
+                                authorizeIntoDestinations(
+                                    intoDestinationAuthorizer,
+                                    scopeIndexPatternsInViews(rewritten, unmappedResolution, viewSettings),
+                                    projectMetadata,
+                                    configuration.explainOnly() == false,
+                                    planningCpu.meteredCpu(
+                                        datasetDelegate.delegateFailureAndWrap(
+                                            (authorizedListener, authorized) -> analyzedPlanAfterDatasetResolution(
+                                                authorized,
+                                                unmappedResolution,
+                                                viewSettings,
+                                                configuration,
+                                                executionInfo,
+                                                requestFilter,
+                                                timestampBounds,
+                                                indexViewOrigins,
+                                                authorizedListener
+                                            )
+                                        )
+                                    )
+                                );
+                            }))
+                        );
+                    }
+                )
             )
         );
     }
 
     /**
-     * A query refused because the dataset it names is closed fails in dataset resolution, before the analyzed plan could flag it as
-     * an external-source query. Flag it here, or its failure would be recorded nowhere, not even under the {@code closed} category,
-     * and record the dataset for the query log.
+     * A query refused because the dataset it names, or the data source a {@code DATASET(...)} call reads through, is closed fails
+     * before the analyzed plan could flag it as an external-source query. Flag it here, or its failure would be recorded nowhere,
+     * not even under the {@code closed} category, and record the dataset, or the data source, for the query log.
      */
     static <T> ActionListener<T> recordClosedRefusal(
         ActionListener<T> listener,
@@ -2323,7 +2374,11 @@ public class EsqlSession {
                 executionInfo.markExternalSource();
             }
             if (e instanceof DatasetClosedException closed) {
-                recordDatasetName(closed.dataset(), projectMetadata, executionInfo);
+                if (closed.dataset() != null) {
+                    recordDatasetName(closed.dataset(), projectMetadata, executionInfo);
+                } else {
+                    executionInfo.addInlineDataSource(closed.dataSource());
+                }
             }
             l.onFailure(e);
         });
@@ -2831,8 +2886,9 @@ public class EsqlSession {
      * A {@code FROM a, b} union ({@code Fork}/{@code UnionAll}) instead reads from every branch, so all of its children are followed.
      * The behavior is validated by {@code CrossClusterInSubqueryIT.testMissingLookupIndexAfterWhereInSubquery}
      * <p>
-     * Each index source contributes the clusters its pattern resolved to; a {@link Row} - a coordinator-only source carrying no index
-     * relation - contributes the local cluster. The behavior is validated by
+     * Each index source contributes the clusters its pattern resolved to; a {@link Row} or a source function's
+     * {@link LocalRelation} - a coordinator-only source carrying no index relation - contributes the local
+     * cluster. The behavior is validated by
      * {@code CrossClusterInSubqueryIT.testMissingLookupIndexInsideWhereInSubquery} and
      * {@code CrossClusterSubqueryIT.testSubqueryWithRowAndLookupIndicesMissingOnClustersReferencedBySubquery}.
      */
@@ -2845,6 +2901,8 @@ public class EsqlSession {
                 }
             }
             case Row row -> scope.add(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
+            // Rows a source function built while the query was planned, so they are on the coordinator as a ROW's are.
+            case LocalRelation rows -> scope.add(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
             // The EQL engine returns its matches to the coordinator, so its rows are local even when its pattern targets a remote.
             case UnresolvedEqlRelation eql -> scope.add(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
             case IndependentSubqueryJoin subqueryJoin -> collectSourceClusterScope(subqueryJoin.left(), scope, indexResolution);

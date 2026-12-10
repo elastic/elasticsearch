@@ -55,8 +55,11 @@ import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
+import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 import org.hamcrest.Matcher;
@@ -75,6 +78,7 @@ import java.util.Set;
 import java.util.function.Function;
 
 import static java.util.Collections.emptyMap;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.loadMapping;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.unboundLogicalOptimizerContext;
@@ -3358,5 +3362,20 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
             }
         });
         return unions;
+    }
+
+    /**
+     * Rows a source function built carry no unmapped fields to load, as a {@code ROW}'s do not, so {@code LOAD_ALL} admits them
+     * rather than refusing the query by the name of an internal node.
+     */
+    public void testLoadAllAdmitsASourceFunctionsRows() {
+        assumeTrue("Requires OPTIONAL_FIELDS_LOAD_ALL_V2", EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_V2.isEnabled());
+        LogicalPlan rows = TEST_PARSER.parseQuery("ROW x = 1 | KEEP x")
+            .transformUp(Row.class, row -> new LocalRelation(row.source(), row.output(), EmptyLocalSupplier.EMPTY));
+        assertFalse(rows.anyMatch(Row.class::isInstance));
+
+        LogicalPlan analyzed = analyzer().unmappedResolution(UnmappedResolution.LOAD_ALL).buildAnalyzer().analyze(rows);
+
+        assertTrue(analyzed.anyMatch(LocalRelation.class::isInstance));
     }
 }

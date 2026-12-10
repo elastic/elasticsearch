@@ -61,6 +61,7 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
             Strings.EMPTY_ARRAY,
             FieldPredicate.ACCEPT_ALL,
             getMockIndexShard(),
+            true,
             true
         );
 
@@ -121,6 +122,34 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
 
         assertThat(response.keySet(), containsInAnyOrder("field1", "field2.calc"));
         assertThat(response.get("field2.calc").isRuntimeField(), is(true));
+    }
+
+    public void testExcludeNestedFieldsDropsARuntimeFieldNamedUnderANestedFieldWhileSomeNodesCannotReadIt() throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "_doc" : {
+              "runtime" : { "field2.calc" : { "type" : "long" }, "field4" : { "type" : "long" } },
+              "properties" : {
+                "field1" : { "type" : "keyword" },
+                "field2" : {
+                  "type" : "nested",
+                  "properties" : { "field3" : { "type" : "keyword" } }
+                }
+              }
+            } }
+            """);
+
+        Map<String, IndexFieldCapabilities> response = FieldCapabilitiesFetcher.retrieveFieldCaps(
+            createSearchExecutionContext(mapperService),
+            s -> true,
+            new String[] { "-nested", "-metadata" },
+            Strings.EMPTY_ARRAY,
+            FieldPredicate.ACCEPT_ALL,
+            getMockIndexShard(),
+            true,
+            false
+        );
+
+        assertThat(response.keySet(), containsInAnyOrder("field1", "field4"));
     }
 
     public void testExcludeNestedFieldsKeepsARuntimeFieldNamedUnderANestedFieldBelowAnObject() throws IOException {
@@ -253,6 +282,7 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
             types,
             FieldPredicate.ACCEPT_ALL,
             getMockIndexShard(),
+            true,
             true
         );
     }
@@ -265,6 +295,7 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
             Strings.EMPTY_ARRAY,
             FieldPredicate.ACCEPT_ALL,
             getMockIndexShard(),
+            true,
             true
         );
     }
@@ -288,6 +319,7 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
                 Strings.EMPTY_ARRAY,
                 FieldPredicate.ACCEPT_ALL,
                 getMockIndexShard(),
+                true,
                 true
             );
             assertNotNull(response.get("_index"));
@@ -301,6 +333,7 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
                 Strings.EMPTY_ARRAY,
                 FieldPredicate.ACCEPT_ALL,
                 getMockIndexShard(),
+                true,
                 true
             );
             assertNull(response.get("_index"));
@@ -332,6 +365,7 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
                 Strings.EMPTY_ARRAY,
                 FieldPredicate.ACCEPT_ALL,
                 getMockIndexShard(),
+                true,
                 true
             );
             assertNotNull(response.get("metric"));
@@ -348,6 +382,7 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
                 Strings.EMPTY_ARRAY,
                 FieldPredicate.ACCEPT_ALL,
                 getMockIndexShard(),
+                true,
                 true
             );
             assertNotNull(response.get("dimension_1"));
@@ -382,6 +417,7 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
             Strings.EMPTY_ARRAY,
             FieldPredicate.ACCEPT_ALL,
             getMockIndexShard(),
+            true,
             true
         );
         assertNotNull(response.get("field1"));
@@ -413,6 +449,7 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
             Strings.EMPTY_ARRAY,
             FieldPredicate.ACCEPT_ALL,
             getMockIndexShard(),
+            true,
             true
         );
         assertNotNull(response.get("parent.field1"));
@@ -456,6 +493,7 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
                 Strings.EMPTY_ARRAY,
                 securityFilter,
                 getMockIndexShard(),
+                true,
                 true
             );
 
@@ -472,6 +510,7 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
                 Strings.EMPTY_ARRAY,
                 securityFilter,
                 getMockIndexShard(),
+                true,
                 true
             );
 
@@ -500,6 +539,7 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
             new String[] { "text", "keyword" },
             FieldPredicate.ACCEPT_ALL,
             getMockIndexShard(),
+            true,
             true
         );
         assertNotNull(response.get("field1"));
@@ -535,6 +575,7 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
             Strings.EMPTY_ARRAY,
             FieldPredicate.ACCEPT_ALL,
             getMockIndexShard(),
+            true,
             true
         );
 
@@ -566,6 +607,7 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
             Strings.EMPTY_ARRAY,
             FieldPredicate.ACCEPT_ALL,
             getMockIndexShard(),
+            true,
             true
         );
 
@@ -596,6 +638,7 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
                 Strings.EMPTY_ARRAY,
                 FieldPredicate.ACCEPT_ALL,
                 getMockIndexShard(),
+                true,
                 true
             );
 
@@ -664,6 +707,7 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
             Strings.EMPTY_ARRAY,
             FieldPredicate.ACCEPT_ALL,
             getMockIndexShard(),
+            true,
             true
         );
 
@@ -753,6 +797,7 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
             Strings.EMPTY_ARRAY,
             FieldPredicate.ACCEPT_ALL,
             getMockIndexShard(),
+            true,
             true
         ).get("body");
     }

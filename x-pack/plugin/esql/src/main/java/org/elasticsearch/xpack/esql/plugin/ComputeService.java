@@ -2499,7 +2499,7 @@ public class ComputeService {
             singleValueQueryWarnings
         );
         // the time its sources do not attribute to a shard goes to the shards of the compute, or to its load
-        boolean hasExternalSource = hasExternalSource(plan);
+        boolean readsExternal = hasExternalSource(plan);
         TaskLoadAttribution.Target computeLoad = context.description().equals(DATA_DESCRIPTION)
             ? shardsLoad(shardContexts)
             : context.load();
@@ -2515,7 +2515,8 @@ public class ComputeService {
         QueryLoad queryLoad = context.queryLoad();
         // the tasks of the compute outside its drivers, which report what they charged through the query's load
         TaskLoadAttribution.Target outsideDrivers = computeLoad == null ? null : queryLoad.charging(computeLoad);
-        // a compute that charges no load, such as the coordinator's final or index-free compute, takes none of the query's waiting either
+        // a compute that charges no load, such as the coordinator's final or index-free compute,
+        // takes none of the query's waiting either
         QueryLoad waitingLoad = computeLoad == null ? null : queryLoad;
         Executor parallelWorkers = searchService.queryScheduler().executor(context.queryId(), computeExecutor, List.of(), waitingLoad);
         // the compute allocates through the query's breaker until it completes
@@ -2575,7 +2576,7 @@ public class ComputeService {
             if (localPhysicalOptimization == LocalPhysicalOptimization.ENABLED) {
                 // Planning sees the fields the plan reads as each shard resolves them
                 SearchStats localStats = SearchContextStats.fromShards(shardContexts.iterable());
-                if (hasExternalSource) {
+                if (readsExternal) {
                     localPlan = PlannerUtils.localPlan(
                         plannerSettings,
                         context.flags(),

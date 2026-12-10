@@ -938,28 +938,31 @@ public class ExternalDistributionTests extends ESTestCase {
         assertEquals(Set.of(), load.datasets());
     }
 
-    public void testCoordinatorSingleLoad() {
-        // External physical source -> DatasetLoad with dataset name
+    public void testCoordinatorSingleLoadExternalSource() {
         ExternalSourceExec source = createExternalSourceExec().withDatasetName("csv_load");
         ComputeService.DatasetLoad sourceLoad = ComputeService.coordinatorSingleLoad(ProjectId.DEFAULT, source);
         assertNotNull(sourceLoad);
         assertEquals(ProjectId.DEFAULT, sourceLoad.projectId());
         assertEquals(Set.of("csv_load"), sourceLoad.datasets());
+    }
 
-        // External source with a listing continuation and 0 splits still gets DatasetLoad (later pages read on coordinator)
-        ExternalSourceExec pagedEmpty = source.withListingContinuation(listingContinuation());
+    public void testCoordinatorSingleLoadPagedContinuationZeroSplits() {
+        ExternalSourceExec pagedEmpty = createExternalSourceExec().withDatasetName("csv_load")
+            .withListingContinuation(listingContinuation());
         assertTrue(pagedEmpty.splits().isEmpty());
         ComputeService.DatasetLoad pagedLoad = ComputeService.coordinatorSingleLoad(ProjectId.DEFAULT, pagedEmpty);
         assertNotNull(pagedLoad);
         assertEquals(Set.of("csv_load"), pagedLoad.datasets());
+    }
 
-        // Fragment wrapping an ExternalRelation -> DatasetLoad
+    public void testCoordinatorSingleLoadFragmentRelation() {
         ExternalRelation relation = createExternalRelationWithDatasetName("logs");
         ComputeService.DatasetLoad fragmentLoad = ComputeService.coordinatorSingleLoad(ProjectId.DEFAULT, new FragmentExec(relation));
         assertNotNull(fragmentLoad);
         assertEquals(Set.of("logs"), fragmentLoad.datasets());
+    }
 
-        // Index-free ROW / LocalSourceExec plan -> null
+    public void testCoordinatorSingleLoadIndexFreeIsNull() {
         LocalSourceExec localSource = new LocalSourceExec(SRC, List.of(), EmptyLocalSupplier.EMPTY);
         assertNull(ComputeService.coordinatorSingleLoad(ProjectId.DEFAULT, localSource));
         EvalExec rowPlan = new EvalExec(SRC, localSource, List.of());

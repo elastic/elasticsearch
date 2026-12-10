@@ -731,9 +731,9 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             if (writer != null) {
                 long tookMillis = (nanoTime.getAsLong() - startNanos) / 1_000_000L;
                 if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null) {
-                    writer.markCanceled(tookMillis, rowsSeen.get());
+                    writer.markCanceled(tookMillis);
                 } else {
-                    writer.markFailed(tookMillis, rowsSeen.get(), e);
+                    writer.markFailed(tookMillis, e);
                 }
             }
             if (terminalEmitted.compareAndSet(false, true)) {
@@ -760,7 +760,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         public void onComplete() {
             if (writer != null) {
                 PageStreamPublisher.StreamFooter completed = publisher.footer();
-                writer.markComplete(completed.isPartial(), completed.tookMillis(), rowsSeen.get());
+                writer.markComplete(completed.isPartial(), completed.tookMillis());
             }
             if (terminalEmitted.compareAndSet(false, true)) {
                 PageStreamPublisher.StreamFooter footer = publisher.footer();

@@ -780,19 +780,19 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         }
 
         Writer complete() {
-            writer.markComplete(false, 5, rows);
+            writer.markComplete(false, 5);
             status = StreamMetadata.Status.COMPLETE;
             return this;
         }
 
         Writer cancel() {
-            writer.markCanceled(5, rows);
+            writer.markCanceled(5);
             status = StreamMetadata.Status.CANCELED;
             return this;
         }
 
         Writer fail(Exception e) {
-            writer.markFailed(5, rows, e);
+            writer.markFailed(5, e);
             status = StreamMetadata.Status.FAILED;
             return this;
         }

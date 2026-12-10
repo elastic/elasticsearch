@@ -684,17 +684,17 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
         }
 
         Writer complete() {
-            writer.markComplete(false, 10, rows);
+            writer.markComplete(false, 10);
             return awaitStatus(StreamMetadata.Status.COMPLETE);
         }
 
         Writer fail(Exception e) {
-            writer.markFailed(10, rows, e);
+            writer.markFailed(10, e);
             return awaitStatus(StreamMetadata.Status.FAILED);
         }
 
         Writer cancel() {
-            writer.markCanceled(10, rows);
+            writer.markCanceled(10);
             return awaitStatus(StreamMetadata.Status.CANCELED);
         }
 

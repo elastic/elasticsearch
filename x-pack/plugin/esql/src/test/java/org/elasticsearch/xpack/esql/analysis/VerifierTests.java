@@ -6033,6 +6033,9 @@ public class VerifierTests extends AnalyzerTestCase {
             | FILLNULL "none" ON language_name
             | EVAL l = language_name
             | WHERE MATCH(l, "English")
+            """, lookup + """
+            | EVAL n = TO_INTEGER(language_name)
+            | WHERE MATCH(n, 1)
             """)) {
             analyzerWithLanguagesLookup().query(query);
         }

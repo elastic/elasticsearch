@@ -50,6 +50,7 @@ import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.FilteredExpression;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.AbstractConvertFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ConvertFunction;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.BinaryLogic;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
@@ -845,6 +846,13 @@ public abstract class FullTextFunction extends Function
      * computed values row by row.
      */
     private void collectSearchedOrigins(LogicalPlan plan, Expression field, List<FieldAttribute> fields, List<Join> subqueryJoins) {
+        FieldAttribute direct = fieldAsFieldAttribute(field);
+        if (direct != null) {
+            if (AnalyzedTextExpression.valuesAnalyzerOf(field) == null) {
+                fields.add(direct);
+            }
+            return;
+        }
         collectSearchedOrigins(plan, field, null, fields, subqueryJoins);
     }
 
@@ -860,7 +868,7 @@ public abstract class FullTextFunction extends Function
             return;
         }
         if (unwrapped.expression() instanceof FieldAttribute fa) {
-            if (unwrapped.conversionTarget() == null || isUnsafeAnalysisConversion(unwrapped.conversionTarget(), fa) == false) {
+            if (isSearchedFieldAttribute(fa, unwrapped.conversionTarget())) {
                 fields.add(fa);
             }
             return;
@@ -878,7 +886,7 @@ public abstract class FullTextFunction extends Function
         List<Join> subqueryJoins
     ) {
         if (current instanceof FieldAttribute fa) {
-            if (conversionTarget == null || isUnsafeAnalysisConversion(conversionTarget, fa) == false) {
+            if (isSearchedFieldAttribute(fa, conversionTarget)) {
                 fields.add(fa);
             }
             return;
@@ -909,7 +917,7 @@ public abstract class FullTextFunction extends Function
                     }
                     conversionTarget = unwrapped.conversionTarget();
                     if (unwrapped.expression() instanceof FieldAttribute fa) {
-                        if (conversionTarget == null || isUnsafeAnalysisConversion(conversionTarget, fa) == false) {
+                        if (isSearchedFieldAttribute(fa, conversionTarget)) {
                             fields.add(fa);
                         }
                         return;
@@ -951,21 +959,27 @@ public abstract class FullTextFunction extends Function
         }
     }
 
+    private static boolean isSearchedFieldAttribute(FieldAttribute fa, @Nullable DataType conversionTarget) {
+        return isUnsafeAnalysisConversion(conversionTarget != null ? conversionTarget : fa.dataType(), fa) == false;
+    }
+
     private record UnwrappedExpression(Expression expression, @Nullable DataType conversionTarget) {}
 
     /**
-     * Unwraps any outer conversions that do not change matching semantics (e.g., {@code TO_STRING} on a {@code keyword} column),
-     * recording an analysis-relevant target type ({@code TEXT}, {@code KEYWORD}, or {@code DENSE_VECTOR}) so it can still be checked
-     * if the inner attribute resolves to a {@link UnionTypeEsField}. Returns {@code null} if a conversion changes matching semantics
-     * (e.g., {@code TO_TEXT} on a {@code keyword} column, or {@code TO_TEXT} with an explicit {@code analyzer} option), since the
-     * search runs over the converted values of each row rather than the underlying column.
+     * Unwraps any outer conversions that are no-ops and do not change matching semantics (e.g., {@code TO_STRING} on a {@code keyword}
+     * column, or {@code TO_INTEGER} on an {@code integer} column), recording an analysis-relevant target type ({@code TEXT},
+     * {@code KEYWORD}, or {@code DENSE_VECTOR}) so it can still be checked if the inner attribute resolves to a
+     * {@link UnionTypeEsField}. Returns {@code null} if a conversion changes values or matching semantics (e.g., {@code TO_INTEGER} on a
+     * {@code keyword} column, {@code TO_TEXT} on a {@code keyword} column, or {@code TO_TEXT} with an explicit {@code analyzer} option),
+     * since the search runs over the converted values of each row rather than the underlying column.
      */
     @Nullable
     private static UnwrappedExpression unwrapSafeConversion(Expression expr, @Nullable DataType conversionTarget) {
         Expression current = expr;
         DataType target = conversionTarget;
-        while (current instanceof AbstractConvertFunction convertFunction) {
-            if (AnalyzedTextExpression.valuesAnalyzerOf(convertFunction) != null
+        while (current instanceof ConvertFunction convertFunction) {
+            if (convertFunction.isNoop() == false
+                || AnalyzedTextExpression.valuesAnalyzerOf(current) != null
                 || isUnsafeAnalysisConversion(convertFunction.dataType(), convertFunction.field())) {
                 return null;
             }

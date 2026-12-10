@@ -225,7 +225,8 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         for (String query : List.of(
             "FROM ne | NESTED_EXPAND items | EVAL s = items.sku | WHERE MATCH(s, \"a\") | KEEP id",
             "FROM ne | NESTED_EXPAND items | EVAL s = items.sku | SORT s | LIMIT 5 | WHERE MATCH(s, \"a\") | KEEP id",
-            "FROM ne | NESTED_EXPAND items | FORK (RENAME items.sku AS s | LIMIT 5) (RENAME items.sku AS s | LIMIT 5) | WHERE MATCH(s, \"a\")",
+            "FROM ne | NESTED_EXPAND items"
+                + " | FORK (RENAME items.sku AS s | LIMIT 5) (RENAME items.sku AS s | LIMIT 5) | WHERE MATCH(s, \"a\")",
             "FROM (FROM ne | NESTED_EXPAND items | RENAME items.sku AS s), (ROW s = \"a\") | SORT s | LIMIT 5 | WHERE MATCH(s, \"a\")"
         )) {
             nestedAnalyzer().error(
@@ -237,6 +238,9 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | RENAME items.sku AS s | WHERE MATCH(TO_TEXT(s), \"a\") | KEEP id");
         nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | EVAL s = items.sku | WHERE MATCH(TO_TEXT(s), \"a\") | KEEP id");
         nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | EVAL s = TO_TEXT(items.sku) | WHERE MATCH(s, \"a\") | KEEP id");
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | EVAL n = TO_INTEGER(items.sku) | WHERE MATCH(n, 1) | KEEP id");
+        nestedAnalyzer().query("FROM ne_types | NESTED_EXPAND items | WHERE MATCH(TO_STRING(items.v), \"1\") | KEEP id");
+        nestedAnalyzer().query("FROM ne_types | NESTED_EXPAND items | EVAL u = TO_STRING(items.v) | WHERE MATCH(u, \"1\") | KEEP id");
         nestedAnalyzer().query(
             "FROM ne_types | NESTED_EXPAND items | EVAL u = TO_STRING(items.v) | WHERE MATCH(TO_STRING(u), \"a\") | KEEP id"
         );

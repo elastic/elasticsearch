@@ -368,7 +368,7 @@ public class GlobalBuildInfoPlugin implements Plugin<Project> {
             : resolveJavaHomeFromToolChainService(bundledJdkMajorVersion);
         return runtimeJavaHome(javaHome, explicitlySet, bundledJdkMajorVersion);
     }
-    
+
     static String resolveNextRuntimeJava(String runtimeJava, String bundledJdkMajorVersion) {
         if (runtimeJava.startsWith("next") == false) {
             return runtimeJava;

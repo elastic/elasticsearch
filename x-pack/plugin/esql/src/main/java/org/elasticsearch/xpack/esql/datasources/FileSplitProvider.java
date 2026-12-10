@@ -1526,6 +1526,7 @@ public class FileSplitProvider implements SplitProvider {
             int slotIndex,
             @Nullable String expectedToken,
             ActionListener<ListedPage> listener,
+            int fileBatchStart,
             int fileBatchEnd,
             @Nullable PlanningMemory fileBatchMemory,
             @Nullable BooleanSupplier fileBatchCancelled
@@ -1545,8 +1546,9 @@ public class FileSplitProvider implements SplitProvider {
         private final List<PartitionFilterHintExtractor.PartitionFilterHint> hints;
         private final PartitionConfig partitionConfig;
         private final ExclusionConfig.NameFilter nameFilter;
-        private final List<GlobExpander.Slot> slots;
+        private final GlobExpander.Slot[] slots;
         private final SlotState[] slotStates;
+        private final Releasable slotTableReservation;
         private final int maxListedObjects;
         private final int maxDiscoveredFiles;
         private final AtomicInteger sharedListedCount;
@@ -1583,6 +1585,7 @@ public class FileSplitProvider implements SplitProvider {
             PartitionConfig partitionConfig,
             ExclusionConfig.NameFilter nameFilter,
             List<GlobExpander.Slot> slots,
+            Releasable slotTableReservation,
             int maxListedObjects,
             int maxDiscoveredFiles,
             AtomicInteger sharedListedCount,
@@ -1598,12 +1601,13 @@ public class FileSplitProvider implements SplitProvider {
             this.hints = hints;
             this.partitionConfig = partitionConfig;
             this.nameFilter = nameFilter;
-            this.slots = slots;
-            this.slotStates = new SlotState[slots.size()];
+            this.slots = slots.toArray(GlobExpander.Slot[]::new);
+            this.slotStates = new SlotState[this.slots.length];
+            this.slotTableReservation = slotTableReservation;
             int foundFirstFolder = -1;
             for (int i = 0; i < slotStates.length; i++) {
                 this.slotStates[i] = new SlotState();
-                if (foundFirstFolder < 0 && slots.get(i) instanceof GlobExpander.Slot.Folder) {
+                if (foundFirstFolder < 0 && this.slots[i] instanceof GlobExpander.Slot.Folder) {
                     foundFirstFolder = i;
                 }
             }
@@ -1627,6 +1631,7 @@ public class FileSplitProvider implements SplitProvider {
             Exception failImmediate = null;
             List<DispatchTask> dispatches = new ArrayList<>();
             int fileEnd = -1;
+            List<StorageEntry> fileBatchEntries = null;
             PlanningMemory memory = FileSplitProvider.scanMemory(ctx);
             BooleanSupplier cancelled = ctx.isCancelled();
             synchronized (lock) {
@@ -1639,13 +1644,13 @@ public class FileSplitProvider implements SplitProvider {
                     failImmediate = new TaskCancelledException("listing cancelled");
                 } else if (fatalFailure != null) {
                     failImmediate = fatalFailure;
-                } else if (slotIndex < 0 || slotIndex >= slots.size()) {
+                } else if (slotIndex < 0 || slotIndex >= slots.length) {
                     failImmediate = new IllegalStateException("slotIndex out of range [" + slotIndex + "] for [" + pattern + "]");
-                } else if (slots.get(slotIndex) instanceof GlobExpander.Slot.File) {
+                } else if (slots[slotIndex] == null) {
+                    failImmediate = new IllegalStateException("slot [" + slotIndex + "] already consumed for [" + pattern + "]");
+                } else if (slots[slotIndex] instanceof GlobExpander.Slot.File) {
                     int end = slotIndex;
-                    while (end < slots.size()
-                        && end - slotIndex < FILE_SLOT_BATCH_SIZE
-                        && slots.get(end) instanceof GlobExpander.Slot.File) {
+                    while (end < slots.length && end - slotIndex < FILE_SLOT_BATCH_SIZE && slots[end] instanceof GlobExpander.Slot.File) {
                         end++;
                     }
                     // Probe the first folder's listObjectsPage before emitting page 1's root file batch so
@@ -1658,7 +1663,7 @@ public class FileSplitProvider implements SplitProvider {
                             if (activeWaiter != null) {
                                 failImmediate = new IllegalStateException("concurrent nextPage waiter on slot [" + slotIndex + "]");
                             } else {
-                                activeWaiter = new Waiter(firstFolderSlot, null, listener, end, memory, cancelled);
+                                activeWaiter = new Waiter(firstFolderSlot, null, listener, slotIndex, end, memory, cancelled);
                                 nextEmitSlot = Math.max(nextEmitSlot, end);
                                 nextDispatchSlot = Math.max(nextDispatchSlot, end);
                                 if (probe.inFlight == false && inFlightCount < concurrency) {
@@ -1671,6 +1676,7 @@ public class FileSplitProvider implements SplitProvider {
                             }
                         } else {
                             fileEnd = end;
+                            fileBatchEntries = extractFileSlotEntriesLocked(slotIndex, end);
                             pageOneEmitted = true;
                             nextEmitSlot = Math.max(nextEmitSlot, end);
                             nextDispatchSlot = Math.max(nextDispatchSlot, end);
@@ -1678,6 +1684,7 @@ public class FileSplitProvider implements SplitProvider {
                         }
                     } else {
                         fileEnd = end;
+                        fileBatchEntries = extractFileSlotEntriesLocked(slotIndex, end);
                         pageOneEmitted = true;
                         nextEmitSlot = Math.max(nextEmitSlot, end);
                         nextDispatchSlot = Math.max(nextDispatchSlot, end);
@@ -1709,7 +1716,7 @@ public class FileSplitProvider implements SplitProvider {
                         if (activeWaiter != null) {
                             failImmediate = new IllegalStateException("concurrent nextPage waiter on slot [" + slotIndex + "]");
                         } else {
-                            activeWaiter = new Waiter(slotIndex, expectedToken, listener, -1, null, null);
+                            activeWaiter = new Waiter(slotIndex, expectedToken, listener, -1, -1, null, null);
                             if (state.inFlight == false) {
                                 state.inFlight = true;
                                 inFlightCount++;
@@ -1728,7 +1735,7 @@ public class FileSplitProvider implements SplitProvider {
             submitDispatches(dispatches);
             if (fileEnd >= 0) {
                 try {
-                    immediate = buildFileSlotBatch(slotIndex, fileEnd, memory, cancelled);
+                    immediate = buildFileSlotBatch(fileBatchEntries, fileEnd, memory, cancelled);
                 } catch (Exception e) {
                     recordFatalFailure(e);
                     listener.onFailure(e);
@@ -1740,11 +1747,16 @@ public class FileSplitProvider implements SplitProvider {
             }
         }
 
-        private ListedPage buildFileSlotBatch(int start, int end, PlanningMemory memory, BooleanSupplier cancelled) {
+        private List<StorageEntry> extractFileSlotEntriesLocked(int start, int end) {
             List<StorageEntry> entries = new ArrayList<>(end - start);
             for (int i = start; i < end; i++) {
-                entries.add(((GlobExpander.Slot.File) slots.get(i)).entry());
+                entries.add(((GlobExpander.Slot.File) slots[i]).entry());
+                slots[i] = null;
             }
+            return entries;
+        }
+
+        private ListedPage buildFileSlotBatch(List<StorageEntry> entries, int end, PlanningMemory memory, BooleanSupplier cancelled) {
             PageScopedListingMemory pageListing = new PageScopedListingMemory(memory);
             boolean handedOff = false;
             try {
@@ -1765,7 +1777,7 @@ public class FileSplitProvider implements SplitProvider {
                     0,
                     null
                 );
-                boolean hasMore = end < slots.size();
+                boolean hasMore = end < slots.length;
                 FileList pageFiles = GlobExpander.pageFileListOf(filtered.kept(), pattern, partitionInfo, partitionConfig, hasMore);
                 List<String> warnings = new ArrayList<>(filtered.warnings());
                 warnings.addAll(pageFiles.listingWarnings());
@@ -1786,7 +1798,7 @@ public class FileSplitProvider implements SplitProvider {
             if (closed || fatalFailure != null) {
                 return;
             }
-            if (nextEmitSlot < slots.size() && slots.get(nextEmitSlot) instanceof GlobExpander.Slot.Folder) {
+            if (nextEmitSlot < slots.length && slots[nextEmitSlot] instanceof GlobExpander.Slot.Folder) {
                 SlotState active = slotStates[nextEmitSlot];
                 if (active.inFlight == false && active.readyPage == null && active.exhausted == false && active.failure == null) {
                     if (inFlightCount < concurrency) {
@@ -1797,10 +1809,10 @@ public class FileSplitProvider implements SplitProvider {
                     }
                 }
             }
-            int limit = Math.min(slots.size(), nextEmitSlot + concurrency);
+            int limit = Math.min(slots.length, nextEmitSlot + concurrency);
             while (inFlightCount < concurrency && nextDispatchSlot < limit) {
                 int idx = nextDispatchSlot++;
-                if (slots.get(idx) instanceof GlobExpander.Slot.File) {
+                if (slots[idx] instanceof GlobExpander.Slot.Folder == false) {
                     continue;
                 }
                 SlotState s = slotStates[idx];
@@ -1878,7 +1890,7 @@ public class FileSplitProvider implements SplitProvider {
                 }
                 throw new IllegalStateException("cannot page-list [" + pattern + "]: no storage provider");
             }
-            GlobExpander.Slot.Folder folder = (GlobExpander.Slot.Folder) slots.get(slotIndex);
+            GlobExpander.Slot.Folder folder = (GlobExpander.Slot.Folder) slots[slotIndex];
             PageScopedListingMemory pageListing = new PageScopedListingMemory(memory);
             boolean handedOff = false;
             try {
@@ -1907,13 +1919,13 @@ public class FileSplitProvider implements SplitProvider {
                     sharedListedCount
                 );
                 boolean hasMoreInSlot = filtered.nextToken() != null;
-                boolean hasMoreAfter = hasMoreInSlot || slotIndex + 1 < slots.size();
+                boolean hasMoreAfter = hasMoreInSlot || slotIndex + 1 < slots.length;
                 FileList pageFiles = GlobExpander.pageFileListOf(filtered.kept(), pattern, partitionInfo, partitionConfig, hasMoreAfter);
                 List<String> warnings = new ArrayList<>(filtered.warnings());
                 warnings.addAll(pageFiles.listingWarnings());
                 ListingResume nextResume = hasMoreInSlot
                     ? new ListingResume(filtered.nextToken(), filtered.listed(), filtered.keptCount(), slotIndex, this)
-                    : (slotIndex + 1 < slots.size()
+                    : (slotIndex + 1 < slots.length
                         ? new ListingResume(null, filtered.listed(), filtered.keptCount(), slotIndex + 1, this)
                         : null);
                 ListedPage listed = new ListedPage(pageFiles, nextResume, warnings, pageListing.take());
@@ -1930,6 +1942,7 @@ public class FileSplitProvider implements SplitProvider {
         private void onSlotSuccess(int slotIndex, @Nullable String requestToken, ListedPage page) {
             Waiter waiterToComplete = null;
             Waiter waiterToFail = null;
+            List<StorageEntry> fileBatchEntries = null;
             Exception tokenMismatch = null;
             ListedPage dropped = null;
             List<Releasable> toClose = new ArrayList<>();
@@ -1949,6 +1962,7 @@ public class FileSplitProvider implements SplitProvider {
                         if (activeWaiter.fileBatchEnd() >= 0) {
                             s.readyPage = page;
                             s.readyToken = requestToken;
+                            fileBatchEntries = extractFileSlotEntriesLocked(activeWaiter.fileBatchStart(), activeWaiter.fileBatchEnd());
                             waiterToComplete = activeWaiter;
                             activeWaiter = null;
                             pageOneEmitted = true;
@@ -1993,7 +2007,7 @@ public class FileSplitProvider implements SplitProvider {
                     ListedPage fileBatch;
                     try {
                         fileBatch = buildFileSlotBatch(
-                            0,
+                            fileBatchEntries,
                             waiterToComplete.fileBatchEnd(),
                             waiterToComplete.fileBatchMemory(),
                             waiterToComplete.fileBatchCancelled()
@@ -2071,6 +2085,7 @@ public class FileSplitProvider implements SplitProvider {
                 waiterToFail = activeWaiter;
                 activeWaiter = null;
                 drainBufferedReservationsLocked(toClose);
+                toClose.add(slotTableReservation);
             }
             Releasables.close(toClose);
             if (waiterToFail != null) {
@@ -2426,8 +2441,9 @@ public class FileSplitProvider implements SplitProvider {
     }
 
     static boolean isReducingPagedScan(SplitDiscoveryContext context) {
-        // Excludes LIMIT and WHERE | LIMIT (filteredLimit == true) while keeping WHERE | STATS and SORT eligible.
-        return context.rowLimit() == FormatReader.NO_LIMIT && context.filteredLimit() == false;
+        // Uses the explicit reducingScan signal from ExternalDistributionStrategy so unpushed
+        // LIMIT plans (e.g. MV_EXPAND | LIMIT) stay serial and keep cumulative max_discovered_files.
+        return context.reducingScan() && context.rowLimit() == FormatReader.NO_LIMIT && context.filteredLimit() == false;
     }
 
     @Nullable
@@ -2495,24 +2511,36 @@ public class FileSplitProvider implements SplitProvider {
             PartitionSpec.fromConfig(config)
         );
         ExclusionConfig.NameFilter nameFilter = ExclusionConfig.fromConfig(config).compile();
-        SlotListingCoordinator coordinator = new SlotListingCoordinator(
-            this,
-            pattern,
-            storagePath.patternPrefix(),
-            glob,
-            config,
-            handedContext.partitionInfo(),
-            hints.isEmpty() ? null : hints,
-            partitionConfig,
-            nameFilter,
-            slots,
-            ExternalSourceSettings.MAX_LISTED_OBJECTS.get(settings),
-            ExternalSourceSettings.MAX_DISCOVERED_FILES.get(settings),
-            sharedListedCount,
-            splitDiscoveryConcurrency()
-        );
+        Releasable slotTableReservation = scanMemory(handedContext).reservePage((long) slots.size() * FileList.LISTING_BYTES_PER_ENTRY);
+        SlotListingCoordinator coordinator;
+        try {
+            coordinator = new SlotListingCoordinator(
+                this,
+                pattern,
+                storagePath.patternPrefix(),
+                glob,
+                config,
+                handedContext.partitionInfo(),
+                hints.isEmpty() ? null : hints,
+                partitionConfig,
+                nameFilter,
+                slots,
+                slotTableReservation,
+                ExternalSourceSettings.MAX_LISTED_OBJECTS.get(settings),
+                ExternalSourceSettings.MAX_DISCOVERED_FILES.get(settings),
+                sharedListedCount,
+                splitDiscoveryConcurrency()
+            );
+        } catch (Exception e) {
+            Releasables.close(slotTableReservation);
+            listener.onFailure(e);
+            return;
+        }
         coordinator.nextPage(0, null, handedContext, requestedExecutor, restorable, planningIo, ActionListener.wrap(listed -> {
             try {
+                if (listed.nextResume() == null) {
+                    Releasables.close(coordinator);
+                }
                 listener.onResponse(planListedPage(handedContext, listed));
             } catch (Exception e) {
                 Releasables.close(coordinator);

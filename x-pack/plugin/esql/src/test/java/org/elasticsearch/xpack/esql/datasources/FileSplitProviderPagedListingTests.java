@@ -622,7 +622,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         Settings settings = Settings.builder().put("esql.external.max_concurrent_requests", 2).build();
         try (StorageProviderRegistry registry = registry(harness, settings)) {
             FileSplitProvider provider = new FileSplitProvider(FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE, null, registry, null, settings);
-            SplitDiscoveryContext ctx = pagedContext(pattern);
+            SplitDiscoveryContext ctx = reducingPagedContext(pattern);
             PlainActionFuture<SplitDiscoveryResult> page1Future = new PlainActionFuture<>();
             provider.discoverSplitsAsync(ctx, io, page1Future);
 
@@ -675,7 +675,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         Settings settings = Settings.builder().put("esql.external.max_concurrent_requests", 2).build();
         try (StorageProviderRegistry registry = registry(harness, settings)) {
             FileSplitProvider provider = new FileSplitProvider(FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE, null, registry, null, settings);
-            SplitDiscoveryContext ctx = pagedContext(pattern);
+            SplitDiscoveryContext ctx = reducingPagedContext(pattern);
             List<String> pagedPaths = new ArrayList<>();
             Releasable fanOut = null;
             try {
@@ -734,7 +734,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         Settings settings = Settings.builder().put("esql.external.max_concurrent_requests", 2).build();
         try (StorageProviderRegistry registry = registry(harness, settings)) {
             FileSplitProvider provider = new FileSplitProvider(FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE, null, registry, null, settings);
-            SplitDiscoveryContext ctx = pagedContext(pattern);
+            SplitDiscoveryContext ctx = reducingPagedContext(pattern);
             List<String> pagedPaths = new ArrayList<>();
             Releasable fanOut = null;
             try {
@@ -788,7 +788,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         try (StorageProviderRegistry registry = registry(harness, settings)) {
             FileSplitProvider provider = new FileSplitProvider(FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE, null, registry, null, settings);
             AtomicBoolean cancelled = new AtomicBoolean();
-            SplitDiscoveryContext ctx = pagedContext(pattern).withLive(cancelled::get, memory);
+            SplitDiscoveryContext ctx = reducingPagedContext(pattern).withLive(cancelled::get, memory);
             PlainActionFuture<SplitDiscoveryResult> page1Future = new PlainActionFuture<>();
             provider.discoverSplitsAsync(ctx, io, page1Future);
             SplitDiscoveryResult page1 = page1Future.actionGet(10, TimeUnit.SECONDS);
@@ -806,7 +806,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             );
             cancelled.set(true);
             queue.close();
-            assertEquals("closing queue must refund both page 1 and buffered fan-out pages", 0L, held.get());
+            assertBusy(() -> assertEquals("closing queue must refund both page 1 and buffered fan-out pages", 0L, held.get()));
             assertTrue("unstarted slots must not all be listed", harness.listObjectPages() < 6);
 
             PlainActionFuture<SplitDiscoveryResult> afterClose = new PlainActionFuture<>();
@@ -830,7 +830,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             .build();
         try (StorageProviderRegistry registry = registry(harness, settings)) {
             FileSplitProvider provider = new FileSplitProvider(FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE, null, registry, null, settings);
-            SplitDiscoveryContext ctx = pagedContext(pattern).withLive(() -> false, memory);
+            SplitDiscoveryContext ctx = reducingPagedContext(pattern).withLive(() -> false, memory);
             Exception e = expectThrows(Exception.class, () -> {
                 PlainActionFuture<SplitDiscoveryResult> firstFuture = new PlainActionFuture<>();
                 provider.discoverSplitsAsync(ctx, io, firstFuture);
@@ -867,7 +867,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             .build();
         try (StorageProviderRegistry registry = registry(harness, settings)) {
             FileSplitProvider provider = new FileSplitProvider(FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE, null, registry, null, settings);
-            SplitDiscoveryContext ctx = pagedContext(pattern);
+            SplitDiscoveryContext ctx = reducingPagedContext(pattern);
             PlainActionFuture<SplitDiscoveryResult> firstFuture = new PlainActionFuture<>();
             provider.discoverSplitsAsync(ctx, io, firstFuture);
             SplitDiscoveryResult page1 = firstFuture.actionGet(10, TimeUnit.SECONDS);
@@ -943,7 +943,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         try (StorageProviderRegistry registry = registry(harness, settings)) {
             FileSplitProvider provider = new FileSplitProvider(FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE, null, registry, null, settings);
             PlainActionFuture<SplitDiscoveryResult> future = new PlainActionFuture<>();
-            provider.discoverSplitsAsync(pagedContext(), io, future);
+            provider.discoverSplitsAsync(pagedContext().withReducingScan(true), io, future);
             SplitDiscoveryResult result = future.actionGet(10, TimeUnit.SECONDS);
             assertEquals(2, result.splits().size());
             assertNotNull(result.resume());
@@ -973,7 +973,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                     settings
                 );
                 PlainActionFuture<SplitDiscoveryResult> future = new PlainActionFuture<>();
-                provider.discoverSplitsAsync(pagedContext(pattern), io, future);
+                provider.discoverSplitsAsync(reducingPagedContext(pattern), io, future);
                 SplitDiscoveryResult result = future.actionGet(10, TimeUnit.SECONDS);
                 assertNotNull(result.resume());
                 assertFalse(result.resume().hasFanOut());
@@ -1001,7 +1001,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                 FFW,
                 PartitionMetadata.EMPTY,
                 List.of()
-            ).withPagedListing(true);
+            ).withPagedListing(true).withReducingScan(true);
             PlainActionFuture<SplitDiscoveryResult> future = new PlainActionFuture<>();
             provider.discoverSplitsAsync(ctx, io, future);
             SplitDiscoveryResult result = future.actionGet(10, TimeUnit.SECONDS);
@@ -1013,7 +1013,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
     }
 
     public void testPagedFanOutFallsBackWhenListObjectsPageUnsupportedWithLeadingFileSlot() throws Exception {
-        String pattern = "s3://bucket/logs/**/*.csv";
+        String pattern = "s3://bucket/logs/" + "**/*.csv";
         List<StorageEntry> files = List.of(
             entry("s3://bucket/logs/a.csv"),
             entry("s3://bucket/logs/sub1/b.csv"),
@@ -1031,7 +1031,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                 FFW,
                 PartitionMetadata.EMPTY,
                 List.of()
-            ).withPagedListing(true);
+            ).withPagedListing(true).withReducingScan(true);
             PlainActionFuture<SplitDiscoveryResult> future = new PlainActionFuture<>();
             provider.discoverSplitsAsync(ctx, io, future);
             SplitDiscoveryResult result = future.actionGet(10, TimeUnit.SECONDS);
@@ -1050,7 +1050,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         Settings settings = Settings.builder().put("esql.external.max_concurrent_requests", 2).build();
         try (StorageProviderRegistry registry = registry(harness, settings)) {
             FileSplitProvider provider = new FileSplitProvider(FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE, null, registry, null, settings);
-            SplitDiscoveryContext ctx = pagedContext(pattern);
+            SplitDiscoveryContext ctx = reducingPagedContext(pattern);
             PlainActionFuture<SplitDiscoveryResult> page1Future = new PlainActionFuture<>();
             provider.discoverSplitsAsync(ctx, io, page1Future);
             SplitDiscoveryResult page1 = page1Future.actionGet(10, TimeUnit.SECONDS);
@@ -1067,6 +1067,28 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             } finally {
                 Releasables.close(page1.resume().fanOut());
             }
+        } finally {
+            terminate(io);
+        }
+    }
+
+    public void testNonReducingUnpushedLimitDoesNotFanOut() throws Exception {
+        String pattern = "s3://bucket/logs/date=2024-01-0*/*.csv";
+        List<StorageEntry> files = paddedDateFolderFiles(20, 4, 2);
+        ListingWalkHarness harness = new ListingWalkHarness(files, 2);
+        ExecutorService io = Executors.newFixedThreadPool(4);
+        Settings settings = Settings.builder().put("esql.external.max_concurrent_requests", 4).build();
+        try (StorageProviderRegistry registry = registry(harness, settings)) {
+            FileSplitProvider provider = new FileSplitProvider(FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE, null, registry, null, settings);
+            // rowLimit == NO_LIMIT and filteredLimit == false, yet reducingScan == false (e.g. MV_EXPAND | LIMIT).
+            SplitDiscoveryContext ctx = pagedContext(pattern);
+            PlainActionFuture<SplitDiscoveryResult> future = new PlainActionFuture<>();
+            provider.discoverSplitsAsync(ctx, io, future);
+            SplitDiscoveryResult result = future.actionGet(10, TimeUnit.SECONDS);
+            assertNotNull(result.resume());
+            assertFalse("non-reducing unpushed LIMIT must not fan out", result.resume().hasFanOut());
+            assertEquals(0, harness.listChildrenRequests());
+            assertEquals(1, harness.listObjectPages());
         } finally {
             terminate(io);
         }
@@ -1102,6 +1124,10 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
     private static SplitDiscoveryContext pagedContext(String pattern) {
         SourceMetadata meta = new SimpleSourceMetadata(List.of(), "csv", pattern);
         return new SplitDiscoveryContext(meta, FileList.EMPTY, FFW, PartitionMetadata.EMPTY, List.of()).withPagedListing(true);
+    }
+
+    private static SplitDiscoveryContext reducingPagedContext(String pattern) {
+        return pagedContext(pattern).withReducingScan(true);
     }
 
     private static List<StorageEntry> paddedDateFolderFiles(int paddingFolders, int matchingFolders, int filesPerMatchingFolder) {

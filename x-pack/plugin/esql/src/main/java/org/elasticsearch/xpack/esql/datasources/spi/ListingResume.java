@@ -42,8 +42,13 @@ public record ListingResume(@Nullable String token, long listedSoFar, long keptS
             if (token == null || token.isEmpty()) {
                 throw new IllegalArgumentException("token cannot be null or empty");
             }
-        } else if (token != null && token.isEmpty()) {
-            throw new IllegalArgumentException("token cannot be empty");
+        } else {
+            if (fanOut == null) {
+                throw new IllegalArgumentException("fanOut cannot be null when slotIndex >= 0");
+            }
+            if (token != null && token.isEmpty()) {
+                throw new IllegalArgumentException("token cannot be empty");
+            }
         }
         if (listedSoFar < 0) {
             throw new IllegalArgumentException("listedSoFar cannot be negative");

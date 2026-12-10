@@ -7,18 +7,24 @@
 
 package org.elasticsearch.xpack.versionfield;
 
+import org.apache.lucene.index.Term;
 import org.apache.lucene.search.FuzzyQuery;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.automaton.RegExp;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.lucene.search.AutomatonQueries;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.unit.Fuzziness;
 import org.elasticsearch.index.mapper.FieldTypeTestCase;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MapperBuilderContext;
 import org.elasticsearch.index.query.SearchExecutionContext;
+import org.elasticsearch.index.query.SearchExecutionContextHelper;
+import org.elasticsearch.test.IndexSettingsModule;
 
 import java.io.IOException;
 import java.util.List;
@@ -57,6 +63,42 @@ public class VersionStringFieldTypeTests extends FieldTypeTestCase {
         assertEquals(0L, breaker.getUsed());
         Query query = ft.regexpQuery("2\\.1.*", RegExp.ALL, 0, 10_000, null, context);
         assertEquals("/2\\.1.*/", query.toString("field"));
+        assertEquals(0L, breaker.getUsed());
+    }
+
+    /**
+     * Constructing the query compiles the automaton into the form it runs, which takes far more memory than the automaton.
+     * That step is reserved too: this pattern's automaton builds under the limit, and its compiled form is what is refused.
+     */
+    public void testRegexpQueryReservesItsCompiledForm() {
+        MappedFieldType ft = new VersionStringFieldMapper.Builder("field").build(MapperBuilderContext.root(false, false)).fieldType();
+        SearchExecutionContext context = mock(SearchExecutionContext.class);
+        when(context.allowExpensiveQueries()).thenReturn(true);
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
+        when(context.getCircuitBreaker()).thenReturn(breaker);
+        String pattern = "[0-9]{500}";
+        AutomatonQueries.toRegexpAutomaton(new Term("field", pattern), RegExp.ALL, 0, 10_000, breaker);
+        assertEquals(0L, breaker.getUsed());
+        expectThrows(CircuitBreakingException.class, () -> ft.regexpQuery(pattern, RegExp.ALL, 0, 10_000, null, context));
+        assertEquals(0L, breaker.getUsed());
+    }
+
+    /** What the finished query keeps goes on the breaker as it is built, and the walk over the query tree does not count it again. */
+    public void testRegexpQueryChargesWhatItKeeps() {
+        MappedFieldType ft = new VersionStringFieldMapper.Builder("field").build(MapperBuilderContext.root(false, false)).fieldType();
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(10));
+        SearchExecutionContext context = new SearchExecutionContext(
+            SearchExecutionContextHelper.createSimple(
+                IndexSettingsModule.newIndexSettings("index", Settings.EMPTY),
+                parserConfig(),
+                writableRegistry()
+            ),
+            breaker
+        );
+        Query query = ft.regexpQuery("2\\.1.*", RegExp.ALL, 0, 10_000, null, context);
+        assertEquals(((Accountable) query).ramBytesUsed(), breaker.getUsed());
+        assertTrue(context.isQueryMemoryPreCharged(query));
+        context.releaseQueryConstructionMemory();
         assertEquals(0L, breaker.getUsed());
     }
 

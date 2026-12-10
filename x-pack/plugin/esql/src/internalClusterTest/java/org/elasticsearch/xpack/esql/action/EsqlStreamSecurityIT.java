@@ -81,6 +81,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_HEADERS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_ID_FIELD;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasKey;
@@ -381,9 +382,12 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
     }
 
     public void testStoredStreamsCannotBeReadDirectly() throws Exception {
-        indexDocs();
+        int docCount = indexDocs();
         String streamId = storeStream(Map.of("Authorization", basicAuthHeaderValue(USER_1, PASSWORD)));
         storedHeaders(streamId);
+        // The metadata is read with a realtime get, but the pages only show in a search after the refresh made with the final status.
+        // The wildcard assertions below find nothing from this index when it is blocked, so they must not run before the pages are there.
+        assertBusy(() -> assertReadsEveryRow(getStream(USER_1, streamId), streamId, docCount));
 
         Map<String, String> kibana = Map.of(Task.X_ELASTIC_PRODUCT_ORIGIN_HTTP_HEADER, "kibana");
         for (Map<String, String> headers : List.of(Map.<String, String>of(), kibana)) {

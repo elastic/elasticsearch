@@ -5341,6 +5341,14 @@ public class EsqlCapabilities {
         USAGE_SOURCE_COMMANDS,
 
         /**
+         * The usage information for ESQL breaks {@code FILLNULL} down into {@code fillnull.*} counters: the target form
+         * ({@code target.all_columns}, {@code target.pattern}, {@code target.names}), the fill value
+         * ({@code value.default}, {@code value.null}, {@code value.literal}), and {@code rejected} for queries the
+         * {@code esql.query.max_fillnull_fields} cap turns away.
+         */
+        USAGE_CONTAINS_FILLNULL_DETAIL,
+
+        /**
          * The usage information for ESQL reports the size of the files found by external-source listing as
          * {@code datasources.discovery.bytes_listed.*}. It was {@code datasources.discovery.bytes_scanned.*}, a name that
          * suggested bytes read: nothing is read to list files, and what a query reads is

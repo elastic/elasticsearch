@@ -519,6 +519,73 @@ setup:
   - gt: { esql.features.fillnull: $fillnull_counter }
 
 ---
+"FILLNULL usage detail":
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ usage_contains_fillnull_detail ]
+      reason: "FILLNULL target/value/rejected breakdown is reported under esql.fillnull.* in /_xpack/usage"
+
+  - do: { xpack.usage: { } }
+  - set: { esql.fillnull.target.all_columns: fillnull_all_columns_counter }
+  - set: { esql.fillnull.target.pattern: fillnull_pattern_counter }
+  - set: { esql.fillnull.target.names: fillnull_names_counter }
+  - set: { esql.fillnull.value.default: fillnull_default_counter }
+  - set: { esql.fillnull.value.null: fillnull_null_counter }
+  - set: { esql.fillnull.value.literal: fillnull_literal_counter }
+  - set: { esql.fillnull.rejected: fillnull_rejected_counter }
+
+  # ON * with DEFAULT (type-appropriate, so no incompatible-value warning): target.all_columns + value.default
+  - do:
+      esql.query:
+        body:
+          query: 'from test | fillnull DEFAULT ON * | limit 100'
+
+  # A named keyword column with a string literal: target.names + value.literal
+  - do:
+      esql.query:
+        body:
+          query: 'from test | fillnull "n/a" ON message | limit 100'
+
+  # A pattern target with an explicit NULL (leaves nulls unchanged, so no incompatible-value warning): target.pattern + value.null
+  - do:
+      esql.query:
+        body:
+          query: 'from test | fillnull null ON co* | limit 100'
+
+  - do: { xpack.usage: { } }
+  - gt: { esql.fillnull.target.all_columns: $fillnull_all_columns_counter }
+  - gt: { esql.fillnull.target.pattern: $fillnull_pattern_counter }
+  - gt: { esql.fillnull.target.names: $fillnull_names_counter }
+  - gt: { esql.fillnull.value.default: $fillnull_default_counter }
+  - gt: { esql.fillnull.value.null: $fillnull_null_counter }
+  - gt: { esql.fillnull.value.literal: $fillnull_literal_counter }
+
+  # A query the esql.query.max_fillnull_fields cap turns away is counted under fillnull.rejected. The cap is
+  # reset before asserting so a failure here cannot leak the lowered cap into later tests.
+  - do:
+      cluster.put_settings:
+        body:
+          persistent:
+            esql.query.max_fillnull_fields: 1
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'from test | fillnull DEFAULT ON *'
+  - do:
+      cluster.put_settings:
+        body:
+          persistent:
+            esql.query.max_fillnull_fields: null
+
+  - do: { xpack.usage: { } }
+  - gt: { esql.fillnull.rejected: $fillnull_rejected_counter }
+
+---
 took:
   - requires:
       test_runner_features: [ capabilities ]

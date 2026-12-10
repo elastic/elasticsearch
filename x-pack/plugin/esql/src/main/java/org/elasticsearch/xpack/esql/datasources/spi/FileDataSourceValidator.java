@@ -175,9 +175,16 @@ public class FileDataSourceValidator implements DataSourceValidator {
      */
     public static final String CACHE_SETTING = "cache";
 
-    /** Whether the storage configuration planning passed on for a dataset asks for the cache. */
-    public static boolean cacheRequested(Map<String, ?> storageConfig) {
-        Object value = storageConfig == null ? null : storageConfig.get(CACHE_SETTING);
+    /**
+     * The key under which planning carries a dataset's {@link #CACHE_SETTING} to the storage layer. A framework key: the parser strips
+     * keys starting with {@code _} from a query's options, so a query cannot turn the cache on, and flattening the storage
+     * configuration keeps it.
+     */
+    public static final String CACHE_CONFIG_KEY = "_byte_cache";
+
+    /** Whether the configuration planning passed on for a dataset asks for the cache. */
+    public static boolean cacheRequested(Map<String, ?> config) {
+        Object value = config == null ? null : config.get(CACHE_CONFIG_KEY);
         return Boolean.TRUE.equals(value) || (value instanceof String s && "true".equals(s.trim().toLowerCase(Locale.ROOT)));
     }
 

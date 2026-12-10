@@ -752,8 +752,8 @@ public final class DatasetRewriter {
      * planned, so the hardcoded strip is intentional.
      * <p>
      * {@code cache} is stripped from the sub-map too: whether to read through the node's disk cache is the
-     * dataset's choice, so the dataset's own value, when it has one, is moved into the sub-map, where the
-     * storage registry reads it.
+     * dataset's choice, so the dataset's own value, when it has one, is carried under a framework key the
+     * storage registry reads.
      */
     private static Map<String, Object> mergeSettings(DataSource parent, Dataset dataset) {
         Map<String, Object> merged = new HashMap<>();
@@ -775,16 +775,12 @@ public final class DatasetRewriter {
             dsSettings.remove(FileDataSourceValidator.CACHE_SETTING);
             merged.put(ExternalSourceResolver.DATASOURCE_CONFIG_KEY, dsSettings);
         }
-        // Whether to read through the node's disk cache is the dataset's choice, but the storage registry is what acts on it, and
-        // it reads the storage configuration. Moving the choice there also keeps it out of the format and query options, where it
-        // would be refused as unknown.
+        // Whether to read through the node's disk cache is the dataset's choice, but the storage registry is what acts on it. The
+        // choice travels under a framework key: the parser strips those from a query's options, so no query can supply it, and the
+        // format and query option checks skip them.
         Object cache = merged.remove(FileDataSourceValidator.CACHE_SETTING);
         if (cache != null) {
-            @SuppressWarnings("unchecked")
-            Map<String, Object> storage = (Map<String, Object>) merged.get(ExternalSourceResolver.DATASOURCE_CONFIG_KEY);
-            storage = storage == null ? new HashMap<>() : storage;
-            storage.put(FileDataSourceValidator.CACHE_SETTING, cache);
-            merged.put(ExternalSourceResolver.DATASOURCE_CONFIG_KEY, storage);
+            merged.put(FileDataSourceValidator.CACHE_CONFIG_KEY, cache);
         }
         // Attach dataset context so operators can annotate classified failures without the full path.
         // Stripped from storageConfig() before reaching any provider; never sent to the object store.

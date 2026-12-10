@@ -49,6 +49,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
@@ -415,17 +416,17 @@ public class StorageProviderRegistryTests extends ESTestCase {
                 StorageProvider declined = registry.createProvider(
                     "stub",
                     Settings.EMPTY,
-                    datasource(Map.of("endpoint", "e", FileDataSourceValidator.CACHE_SETTING, false))
+                    dataset(Map.of("endpoint", "e"), false)
                 );
                 StorageProvider cached = registry.createProvider(
                     "stub",
                     Settings.EMPTY,
-                    datasource(Map.of("endpoint", "e", FileDataSourceValidator.CACHE_SETTING, true))
+                    dataset(Map.of("endpoint", "e"), true)
                 );
                 StorageProvider cachedWithNothingElse = registry.createProvider(
                     "stub",
                     Settings.EMPTY,
-                    datasource(Map.of(FileDataSourceValidator.CACHE_SETTING, "true"))
+                    dataset(Map.of(), "true")
                 );
 
                 assertThat(unwrap(plain), not(instanceOf(ByteCachedStorageProvider.class)));
@@ -478,6 +479,12 @@ public class StorageProviderRegistryTests extends ESTestCase {
 
                 assertThat(unwrap(topLevel), not(instanceOf(ByteCachedStorageProvider.class)));
                 assertThat(unwrap(overridden), not(instanceOf(ByteCachedStorageProvider.class)));
+                StorageProvider dataSourceSpelling = registry.createProvider(
+                    "stub",
+                    Settings.EMPTY,
+                    datasource(Map.of("endpoint", "e", FileDataSourceValidator.CACHE_SETTING, true))
+                );
+                assertThat(unwrap(dataSourceSpelling), not(instanceOf(ByteCachedStorageProvider.class)));
                 for (Map<String, Object> config : seen) {
                     assertFalse("the storage client must not see " + config, config.containsKey(FileDataSourceValidator.CACHE_SETTING));
                 }
@@ -494,7 +501,7 @@ public class StorageProviderRegistryTests extends ESTestCase {
             StorageProvider provider = registry.createProvider(
                 "stub",
                 Settings.EMPTY,
-                datasource(Map.of("endpoint", "e", FileDataSourceValidator.CACHE_SETTING, true))
+                dataset(Map.of("endpoint", "e"), true)
             );
             assertThat(unwrap(provider), instanceOf(RetryableStorageProvider.class));
         }
@@ -513,6 +520,17 @@ public class StorageProviderRegistryTests extends ESTestCase {
     /** The storage configuration planning passes on for a dataset: its data source's settings, and its own cache choice. */
     private static Map<String, Object> datasource(Map<String, Object> settings) {
         return Map.of(ExternalSourceResolver.DATASOURCE_CONFIG_KEY, settings);
+    }
+
+    /**
+     * The configuration planning passes on for a dataset over a data source with {@code dataSourceSettings} and the dataset's own
+     * {@code cache} choice, flattened as the callers of the registry flatten it.
+     */
+    private static Map<String, Object> dataset(Map<String, Object> dataSourceSettings, Object cache) {
+        Map<String, Object> config = new HashMap<>();
+        config.put(ExternalSourceResolver.DATASOURCE_CONFIG_KEY, dataSourceSettings);
+        config.put(FileDataSourceValidator.CACHE_CONFIG_KEY, cache);
+        return ExternalSourceResolver.storageConfig(config);
     }
 
     /** A factory that records the configuration each provider is built from. */

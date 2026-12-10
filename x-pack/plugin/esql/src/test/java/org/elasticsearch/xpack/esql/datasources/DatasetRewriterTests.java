@@ -109,7 +109,7 @@ public class DatasetRewriterTests extends ESTestCase {
         );
     }
 
-    /** The dataset's cache choice reaches the storage configuration, which the storage registry reads, and not the query options. */
+    /** The dataset's cache choice travels under its framework key, which the storage registry reads, and not as a query option. */
     public void testDatasetCacheChoiceGoesToTheStorageConfiguration() {
         for (Map<String, DataSourceSetting> parentSettings : List.of(
             Map.of("region", new DataSourceSetting("us-east-1", false)),
@@ -127,7 +127,8 @@ public class DatasetRewriterTests extends ESTestCase {
 
             UnresolvedExternalRelation out = (UnresolvedExternalRelation) rewrite(relationOf("logs"), project);
 
-            assertThat(datasourceParamValue(out, FileDataSourceValidator.CACHE_SETTING), equalTo(true));
+            assertThat(datasourceParamValue(out, FileDataSourceValidator.CACHE_SETTING), nullValue());
+            assertThat(out.config().get(FileDataSourceValidator.CACHE_CONFIG_KEY), equalTo(true));
             assertFalse(out.config().containsKey(FileDataSourceValidator.CACHE_SETTING));
             assertTrue(FileDataSourceValidator.cacheRequested(ExternalSourceResolver.storageConfig(out.config())));
         }

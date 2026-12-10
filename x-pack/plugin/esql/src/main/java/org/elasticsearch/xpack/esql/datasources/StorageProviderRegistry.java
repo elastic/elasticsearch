@@ -284,15 +284,16 @@ public class StorageProviderRegistry implements Closeable {
             throw new IllegalArgumentException(LocalFileAccess.LOCAL_DISK_DISABLED_MESSAGE);
         }
 
-        // Caching is the dataset's choice, which planning puts in the _datasource sub-map and nowhere else; a query cannot write
-        // that sub-map, so the choice is read from it alone, before flattening lets a top-level key of the same name stand in.
-        boolean cached = FileDataSourceValidator.cacheRequested(storageSubMap(config)) && readsThroughCache(normalizedScheme);
-        // Flatten the _datasource sub-map and decrypt any encrypted secrets here, so every provider
-        // construction path gets plaintext credentials regardless of how it assembled its config.
+        // Caching is the dataset's choice, which planning carries under a framework key a query cannot supply. Callers may flatten
+        // the configuration before it reaches here, and flattening keeps that key, so it is read after flattening.
         config = ExternalSourceResolver.storageConfig(config);
-        // The cache key is taken out wherever it came from, so the storage client never sees it.
-        if (config != null && config.containsKey(FileDataSourceValidator.CACHE_SETTING)) {
+        boolean cached = FileDataSourceValidator.cacheRequested(config) && readsThroughCache(normalizedScheme);
+        // Both spellings are taken out, so the storage client never sees either.
+        if (config != null
+            && (config.containsKey(FileDataSourceValidator.CACHE_CONFIG_KEY)
+                || config.containsKey(FileDataSourceValidator.CACHE_SETTING))) {
             config = new HashMap<>(config);
+            config.remove(FileDataSourceValidator.CACHE_CONFIG_KEY);
             config.remove(FileDataSourceValidator.CACHE_SETTING);
         }
         if (credentials != null) {
@@ -390,13 +391,6 @@ public class StorageProviderRegistry implements Closeable {
         StorageProvider retryable = new RetryableStorageProvider(bounded, retryScheduler, this::retryPolicyForScope, threadContext);
         // Above the retry layer, so a cache hit skips retries and permits, and a fill is retried like any read.
         return cached ? byteCache.wrap(retryable) : retryable;
-    }
-
-    /** The {@code _datasource} sub-map planning builds for a dataset, or {@code null} for a configuration that has none. */
-    @SuppressWarnings("unchecked")
-    private static Map<String, ?> storageSubMap(@Nullable Map<String, Object> config) {
-        Object sub = config == null ? null : config.get(ExternalSourceResolver.DATASOURCE_CONFIG_KEY);
-        return sub instanceof Map<?, ?> map ? (Map<String, ?>) map : null;
     }
 
     /**

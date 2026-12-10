@@ -75,9 +75,10 @@ public class FileDataSourceValidatorCacheSettingTests extends ESTestCase {
     }
 
     public void testRequested() {
-        assertTrue(FileDataSourceValidator.cacheRequested(Map.of(FileDataSourceValidator.CACHE_SETTING, true)));
-        assertTrue(FileDataSourceValidator.cacheRequested(Map.of(FileDataSourceValidator.CACHE_SETTING, "true")));
-        assertFalse(FileDataSourceValidator.cacheRequested(Map.of(FileDataSourceValidator.CACHE_SETTING, false)));
+        assertTrue(FileDataSourceValidator.cacheRequested(Map.of(FileDataSourceValidator.CACHE_CONFIG_KEY, true)));
+        assertTrue(FileDataSourceValidator.cacheRequested(Map.of(FileDataSourceValidator.CACHE_CONFIG_KEY, "true")));
+        assertFalse(FileDataSourceValidator.cacheRequested(Map.of(FileDataSourceValidator.CACHE_CONFIG_KEY, false)));
+        assertFalse("the setting's own name, which a query could supply, is not read", FileDataSourceValidator.cacheRequested(Map.of(FileDataSourceValidator.CACHE_SETTING, true)));
         assertFalse(FileDataSourceValidator.cacheRequested(Map.of()));
         assertFalse(FileDataSourceValidator.cacheRequested(null));
     }

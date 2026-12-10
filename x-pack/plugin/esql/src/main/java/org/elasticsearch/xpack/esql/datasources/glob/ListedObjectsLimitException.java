@@ -17,20 +17,27 @@ import org.elasticsearch.core.Nullable;
  */
 public final class ListedObjectsLimitException extends IllegalArgumentException {
     public ListedObjectsLimitException(int listedCount, int maxListedObjects) {
-        this(listedCount, maxListedObjects, null);
+        this(listedCount, maxListedObjects, null, false);
     }
 
     ListedObjectsLimitException(int listedCount, int maxListedObjects, @Nullable WalkDiagnostics walk) {
-        super(limitMessage(listedCount, maxListedObjects, walk));
+        this(listedCount, maxListedObjects, walk, false);
     }
 
-    private static String limitMessage(int listedCount, int maxListedObjects, @Nullable WalkDiagnostics walk) {
+    ListedObjectsLimitException(int listedCount, int maxListedObjects, @Nullable WalkDiagnostics walk, boolean midStream) {
+        super(limitMessage(listedCount, maxListedObjects, walk, midStream));
+    }
+
+    private static String limitMessage(int listedCount, int maxListedObjects, @Nullable WalkDiagnostics walk, boolean midStream) {
         String message = LoggerMessageFormat.format(
             "Glob pattern listed too many objects ({}, limit {}). Narrow your glob pattern, add partition "
                 + "filters, or increase the [esql.external.max_listed_objects] cluster setting.",
             listedCount,
             maxListedObjects
         );
+        if (midStream) {
+            message += " Listing had already started when [esql.external.max_listed_objects] tripped.";
+        }
         return walk == null ? message : walk.appendTo(message);
     }
 }

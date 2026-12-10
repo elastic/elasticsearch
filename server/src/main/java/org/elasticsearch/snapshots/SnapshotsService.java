@@ -2055,17 +2055,20 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
                 if (taskContext.getTask() instanceof CreateSnapshotTask task) {
                     try {
                         final var projectMetadata = state.metadata().getProject(task.snapshot.getProjectId());
-                        final var repoMeta = RepositoriesMetadata.get(projectMetadata).repository(task.snapshot.getRepository());
+                        final var repoMeta = SnapshotsServiceUtils.getRepositoryMetadataSafe(
+                            task.snapshot.getRepository(),
+                            projectMetadata
+                        );
                         if (RepositoriesService.isReadOnly(repoMeta.settings())) {
                             taskContext.onFailure(new IllegalArgumentException("[" + repoMeta.name() + "] repository is readonly"));
                             continue;
                         }
 
-                        registeredPolicySnapshotsBuilders.computeIfAbsent(
-                            projectMetadata.id(),
-                            ignored -> projectMetadata.custom(RegisteredPolicySnapshots.TYPE, RegisteredPolicySnapshots.EMPTY).builder()
-                        ).addIfSnapshotIsSLMInitiated(task.createSnapshotRequest.userMetadata(), task.snapshot.getSnapshotId());
                         if (task.repositoryMetadata.equals(repoMeta)) {
+                            registeredPolicySnapshotsBuilders.computeIfAbsent(
+                                projectMetadata.id(),
+                                ignored -> projectMetadata.custom(RegisteredPolicySnapshots.TYPE, RegisteredPolicySnapshots.EMPTY).builder()
+                            ).addIfSnapshotIsSLMInitiated(task.createSnapshotRequest.userMetadata(), task.snapshot.getSnapshotId());
                             snapshotsInProgress = createSnapshot(task, taskContext, state, snapshotsInProgress);
                             if (task.createSnapshotRequest.encryptedData() != null && snapshotsInProgress.snapshot(task.snapshot) != null) {
                                 encryptedData.put(task.snapshot, task.createSnapshotRequest.encryptedData());
@@ -2123,7 +2126,7 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
             final var projectState = currentState.projectState(snapshot.getProjectId());
             SnapshotsServiceUtils.ensureSnapshotNameAvailableInRepo(repositoryData, snapshotName, repositoryName);
             SnapshotsServiceUtils.ensureSnapshotNameNotRunning(snapshotsInProgress, snapshot.getProjectId(), repositoryName, snapshotName);
-            SnapshotsServiceUtils.validate(repositoryName, snapshotName, projectState.metadata());
+            SnapshotsServiceUtils.validate(repositoryName, snapshotName);
             final SnapshotDeletionsInProgress deletionsInProgress = SnapshotDeletionsInProgress.get(currentState);
             SnapshotsServiceUtils.ensureNoCleanupInProgress(currentState, repositoryName, snapshotName, "create snapshot");
             ensureBelowConcurrencyLimit(repositoryName, snapshotName, snapshotsInProgress, deletionsInProgress);

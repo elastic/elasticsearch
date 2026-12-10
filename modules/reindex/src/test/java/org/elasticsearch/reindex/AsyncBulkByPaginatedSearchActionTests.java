@@ -2812,6 +2812,8 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
                 } else {
                     toReject = randomIntBetween(0, bulk.requests().size() - 1);
                 }
+                // Asked once per bulk, because the function is keyed on the count of bulks received so far
+                Exception firstItemError = firstItemFailure.apply(bulks.size());
                 BulkItemResponse[] responses = new BulkItemResponse[bulk.requests().size()];
                 for (int i = 0; i < bulk.requests().size(); i++) {
                     DocWriteRequest<?> item = bulk.requests().get(i);
@@ -2853,11 +2855,12 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
                             item.opType(),
                             new Failure(response.getIndex(), response.getId(), new EsRejectedExecutionException())
                         );
-                    } else if (i == 0 && firstItemFailure.apply(bulks.size()) != null) {
+                    } else if (i == 0 && firstItemError != null) {
+                        // Fail only the first item of the bulk, so the rest of it is written normally
                         responses[i] = BulkItemResponse.failure(
                             i,
                             item.opType(),
-                            new Failure(response.getIndex(), response.getId(), firstItemFailure.apply(bulks.size()))
+                            new Failure(response.getIndex(), response.getId(), firstItemError)
                         );
                     } else {
                         responses[i] = BulkItemResponse.success(i, item.opType(), response);
@@ -2900,6 +2903,600 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
             this.request = request;
             this.listener = listener;
         }
+    }
+
+    /**
+     * Assert a page that fits the fixed budget of the no-arg settings is sent as a single bulk and counts as one batch.
+     */
+    public void testPageWithinTheFixedBudgetIsSentAsOneBulk() {
+        final int hitCount = between(1, 30);
+        final var page = page(hitCount, between(1, 1000));
+
+        runPage(new PageAction(), page);
+
+        final var status = safeGet(listener).getStatus();
+        assertThat(bulkEntryCounts(), equalTo(List.of(hitCount)));
+        assertThat(status.getBatches(), equalTo(1));
+        assertThat(status.getCreated(), equalTo((long) hitCount));
+        page.assertEveryHitReleasedOnce();
+    }
+
+    /**
+     * Assert the default leaves a page whole, so it goes as one bulk even when it is bigger than half of the coordinating limit.
+     */
+    public void testDefaultDisablesSplittingAndSendsOneBulkPerPage() {
+        useBulkSettings(Settings.EMPTY, ByteSizeValue.ofKb(6), TestProjectResolvers.DEFAULT_PROJECT_ONLY);
+        final int hitCount = between(5, 20);
+        final var page = page(hitCount, DOC_SOURCE_BYTES);
+
+        runPage(new PageAction(), page);
+
+        final var status = safeGet(listener).getStatus();
+        assertThat(bulkEntryCounts(), equalTo(List.of(hitCount)));
+        assertThat(status.getBatches(), equalTo(1));
+        page.assertEveryHitReleasedOnce();
+    }
+
+    /**
+     * Assert a project's value splits its pages when the cluster value leaves splitting off.
+     */
+    public void testPageSplitsAtProjectBudget() {
+        final ProjectId projectId = randomUniqueProjectId();
+        useBulkSettings(Settings.EMPTY, ByteSizeValue.ofGb(1), TestProjectResolvers.singleProject(projectId));
+        final int docsPerBulk = between(2, 5);
+        putProjectBulkSize(projectId, ByteSizeValue.ofBytes(budgetForDocs(docsPerBulk)));
+        final int docs = between(2 * docsPerBulk + 1, 8 * docsPerBulk);
+        final var page = page(docs, DOC_SOURCE_BYTES);
+
+        runPage(new PageAction(), page);
+
+        safeGet(listener);
+        assertThat(bulkEntryCounts(), equalTo(bulkSizes(docs, docsPerBulk)));
+        assertThat(writtenIds(), equalTo(page.ids()));
+    }
+
+    public void testProjectMinusOneSendsOneBulkDespiteClusterBudget() {
+        final ProjectId projectId = randomUniqueProjectId();
+        useBulkSettings(bulkSizeSettings(THREE_DOC_BUDGET), ByteSizeValue.ofGb(1), TestProjectResolvers.singleProject(projectId));
+        putProjectBulkSize(projectId, ByteSizeValue.MINUS_ONE);
+        final int hitCount = between(5, 20);
+        final var page = page(hitCount, DOC_SOURCE_BYTES);
+
+        runPage(new PageAction(), page);
+
+        safeGet(listener);
+        assertThat(bulkEntryCounts(), equalTo(List.of(hitCount)));
+    }
+
+    /**
+     * Assert a page is cut into bulks of as many docs as fit the budget, and that together they carry each doc once, in order.
+     */
+    public void testPageIsSplitIntoBulksThatCarryEachDocOnceInOrder() {
+        final int docsPerBulk = between(2, 5);
+        useBulkBudget(budgetForDocs(docsPerBulk));
+        final int docs = between(2 * docsPerBulk + 1, 8 * docsPerBulk);
+        final var page = page(docs, DOC_SOURCE_BYTES);
+
+        runPage(new PageAction(), page);
+
+        safeGet(listener);
+        assertThat(bulkEntryCounts(), equalTo(bulkSizes(docs, docsPerBulk)));
+        assertThat(writtenIds(), equalTo(page.ids()));
+        page.assertEveryHitReleasedOnce();
+    }
+
+    public void testFirstDocOverTheBudgetGoesAlone() {
+        final int budget = between(1000, 5000);
+        useBulkBudget(budget);
+        final int small = between(1, 100);
+        final var page = page(false, null, budget + between(1, 1000), small, small);
+
+        runPage(new PageAction(), page);
+
+        safeGet(listener);
+        assertThat(bulkEntryCounts(), equalTo(List.of(1, 2)));
+        assertThat(writtenIds(), equalTo(page.ids()));
+    }
+
+    public void testSmallDocFollowedByDocOverTheBudgetGivesTwoBulks() {
+        final int budget = between(1000, 5000);
+        useBulkBudget(budget);
+        final var page = page(false, null, between(1, 100), budget + between(1, 1000));
+
+        runPage(new PageAction(), page);
+
+        safeGet(listener);
+        assertThat(bulkEntryCounts(), equalTo(List.of(1, 1)));
+        assertThat(writtenIds(), equalTo(page.ids()));
+    }
+
+    public void testBudgetBelowEveryDocSendsOneDocPerBulkAndTheJobEnds() {
+        final int hitCount = between(2, 10);
+        useBulkBudget(between(1, 100));
+        final var page = page(hitCount, between(200, 500));
+
+        runPage(new PageAction(), page);
+
+        final var status = safeGet(listener).getStatus();
+        assertThat(bulkEntryCounts(), equalTo(Collections.nCopies(hitCount, 1)));
+        assertThat(status.getCreated(), equalTo((long) hitCount));
+        page.assertEveryHitReleasedOnce();
+    }
+
+    /**
+     * Assert delete-by-query sends one bulk per page at the fixed budget of the no-arg settings, because a delete carries no source.
+     */
+    public void testDeletesOfAPageAreSentAsOneBulkAtTheFixedBudget() {
+        final int hitCount = between(1, 200);
+        final var page = page(hitCount, between(1, 1000));
+
+        runPage(PageAction.deleting(this), page);
+
+        final var status = safeGet(listener).getStatus();
+        assertThat(bulkEntryCounts(), equalTo(List.of(hitCount)));
+        assertThat(status.getDeleted(), equalTo((long) hitCount));
+    }
+
+    /**
+     * Assert a small budget splits deletes, which cost the entry overhead and no source, while keeping every id once and in order.
+     */
+    public void testSmallBudgetSplitsDeletesWithoutLosingAny() {
+        final int deletesPerBulk = between(1, 5);
+        useBulkBudget((long) deletesPerBulk * BULK_ENTRY_OVERHEAD_BYTES);
+        final int docs = between(2 * deletesPerBulk + 1, 8 * deletesPerBulk);
+        final var page = page(docs, between(1, 1000));
+
+        runPage(PageAction.deleting(this), page);
+
+        final var status = safeGet(listener).getStatus();
+        assertThat(bulkEntryCounts(), equalTo(bulkSizes(docs, deletesPerBulk)));
+        assertThat(writtenIds(), equalTo(page.ids()));
+        assertThat(status.getDeleted(), equalTo((long) docs));
+    }
+
+    /**
+     * Assert a script that noops alternate docs runs once per hit when the page is split, and noops plus created account for every hit.
+     */
+    public void testScriptRunsOncePerHitWhenAPageWithNoopsIsSplit() {
+        final int docsPerBulk = between(2, 5);
+        useBulkBudget(budgetForDocs(docsPerBulk));
+        final int docs = between(2 * docsPerBulk + 1, 8 * docsPerBulk);
+        final var page = page(docs, DOC_SOURCE_BYTES);
+        final Map<String, AtomicInteger> scriptRuns = new ConcurrentHashMap<>();
+        final AtomicInteger noops = new AtomicInteger();
+        final var action = new PageAction(NoopCircuitBreaker.INSTANCE, hit -> true, (request, hit) -> {
+            scriptRuns.computeIfAbsent(hit.getId(), id -> new AtomicInteger()).incrementAndGet();
+            if (page.ids().indexOf(hit.getId()) % 2 == 1) {
+                noops.incrementAndGet();
+                return null;
+            }
+            return request;
+        }, false);
+
+        runPage(action, page);
+
+        final var status = safeGet(listener).getStatus();
+        assertThat(scriptRuns.keySet(), equalTo(Set.copyOf(page.ids())));
+        scriptRuns.forEach((id, runs) -> assertThat("script runs for " + id, runs.get(), equalTo(1)));
+        assertThat(status.getCreated() + noops.get(), equalTo((long) docs));
+        assertThat("more created docs than fit in one bulk", bulkEntryCounts().size(), greaterThan(1));
+        page.assertEveryHitReleasedOnce();
+    }
+
+    public void testPageSplitIntoSeveralBulksCountsAsOneBatch() {
+        final int docsPerBulk = between(1, 5);
+        final int bulks = between(2, 6);
+        useBulkBudget(budgetForDocs(docsPerBulk));
+        final var page = page(docsPerBulk * bulks, DOC_SOURCE_BYTES);
+
+        runPage(new PageAction(), page);
+
+        final var status = safeGet(listener).getStatus();
+        assertThat(bulkEntryCounts(), equalTo(Collections.nCopies(bulks, docsPerBulk)));
+        assertThat(status.getBatches(), equalTo(1));
+    }
+
+    /**
+     * Assert each bulk takes the smaller of the budget and the docs left under max_docs, so the job writes exactly max_docs docs.
+     */
+    public void testMaxDocsAndBudgetBoundEachBulkByTheSmallerLimit() {
+        final int docsPerBulk = between(2, 5);
+        useBulkBudget(budgetForDocs(docsPerBulk));
+        final int maxDocs = between(1, 3 * docsPerBulk);
+        testRequest.setMaxDocs(maxDocs);
+        final var page = page(4 * docsPerBulk, DOC_SOURCE_BYTES);
+
+        runPage(new PageAction(), page);
+
+        final var status = safeGet(listener).getStatus();
+        assertThat(bulkEntryCounts(), equalTo(bulkSizes(maxDocs, docsPerBulk)));
+        assertThat(status.getCreated(), equalTo((long) maxDocs));
+        page.assertEveryHitReleasedOnce();
+    }
+
+    /**
+     * Assert a bulk size above half of the coordinating limit is capped, so bulks are no bigger than that half allows.
+     */
+    public void testBulkSizeAboveTheCeilingIsCapped() {
+        useBulkBudget(ByteSizeValue.ofKb(between(100, 1000)).getBytes(), ByteSizeValue.ofKb(6));
+        final var page = page(10, DOC_SOURCE_BYTES);
+
+        runPage(new PageAction(), page);
+
+        safeGet(listener);
+        assertThat(bulkEntryCounts(), equalTo(List.of(3, 3, 3, 1)));
+    }
+
+    public void testBudgetLoweredBetweenBulksAppliesToTheNextBulk() {
+        useBulkBudget(THREE_DOC_BUDGET);
+        final var page = page(10, DOC_SOURCE_BYTES);
+        client.bulkObserver = bulk -> {
+            if (client.bulks.size() == 1) {
+                bulkClusterSettings.applySettings(bulkSizeSettings(1));
+            }
+        };
+
+        runPage(new PageAction(), page);
+
+        safeGet(listener);
+        assertThat(bulkEntryCounts(), equalTo(List.of(3, 1, 1, 1, 1, 1, 1, 1)));
+        assertThat(writtenIds(), equalTo(page.ids()));
+    }
+
+    public void testBreakerTripBuildingTheFirstBulkReleasesEverything() {
+        assertBreakerTripOnReservationReleasesEverything(1);
+    }
+
+    public void testBreakerTripBuildingTheSecondBulkReleasesEverything() {
+        assertBreakerTripOnReservationReleasesEverything(2);
+    }
+
+    public void testAcceptThrowingOnTheSecondBulkReleasesEverything() {
+        useBulkBudget(THREE_DOC_BUDGET);
+        final var breaker = new CountingBreaker(0);
+        final var page = reservedPage(10, DOC_SOURCE_BYTES);
+
+        runPage(new PageAction(breaker, hit -> {
+            if (hit.getId().equals("id-4")) {
+                throw new IllegalArgumentException("cannot accept " + hit.getId());
+            }
+            return true;
+        }, (request, hit) -> request, false), page);
+
+        assertThat(awaitFailure().getCause().getMessage(), equalTo("cannot accept id-4"));
+        page.assertEveryHitReleasedOnce();
+        assertThat(page.chargeReleases().get(), equalTo(1));
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    public void testScriptThrowingOnTheSecondBulkReleasesEverything() {
+        useBulkBudget(THREE_DOC_BUDGET);
+        final var breaker = new CountingBreaker(0);
+        final var page = reservedPage(10, DOC_SOURCE_BYTES);
+
+        runPage(new PageAction(breaker, hit -> true, (request, hit) -> {
+            if (hit.getId().equals("id-4")) {
+                throw new IllegalStateException("script failed on " + hit.getId());
+            }
+            return request;
+        }, false), page);
+
+        assertThat(awaitFailure().getCause().getMessage(), equalTo("script failed on id-4"));
+        page.assertEveryHitReleasedOnce();
+        assertThat(page.chargeReleases().get(), equalTo(1));
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
+     * Assert the job sends no bulk and frees the slice, the rest of the page and the reserved bytes when it finishes while a script is
+     * still building the first bulk.
+     */
+    public void testFinishingWhileAScriptIsBuildingTheBulkSendsNothingAndFreesEverything() throws Exception {
+        useBulkBudget(THREE_DOC_BUDGET);
+        final var breaker = new CountingBreaker(0);
+        final var page = reservedPage(10, DOC_SOURCE_BYTES);
+        final var inScript = new CountDownLatch(1);
+        final var jobFinished = new CountDownLatch(1);
+        final var action = new PageAction(breaker, hit -> true, (request, hit) -> {
+            inScript.countDown();
+            safeAwait(jobFinished);
+            return request;
+        }, false);
+        action.setCurrentPaginatedSearchResponseForTests(page.consumable());
+
+        final Future<?> prepare = threadPool.generic().submit(() -> action.prepareBulkRequest(System.nanoTime(), page.consumable()));
+        safeAwait(inScript);
+        action.finishHim(null);
+        jobFinished.countDown();
+        prepare.get(30, TimeUnit.SECONDS);
+
+        assertThat(client.bulks, empty());
+        page.assertEveryHitReleasedOnce();
+        assertThat(page.chargeReleases().get(), equalTo(1));
+        assertThat(breaker.getUsed(), equalTo(0L));
+        assertThat(listener.isDone(), equalTo(true));
+    }
+
+    public void testCancellingDuringABulkFreesTheRestOfThePage() {
+        useBulkBudget(THREE_DOC_BUDGET);
+        final var breaker = new CountingBreaker(0);
+        final var page = reservedPage(10, DOC_SOURCE_BYTES);
+        client.bulkObserver = bulk -> taskManager.cancel(testTask, "cancelled during a bulk", () -> {});
+
+        runPage(new PageAction(breaker), page);
+
+        safeGet(listener);
+        assertThat(client.bulks.size(), equalTo(1));
+        page.assertEveryHitReleasedOnce();
+        assertThat(page.chargeReleases().get(), equalTo(1));
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    public void testCancellingBetweenBulksFreesTheRestOfThePage() {
+        useBulkBudget(THREE_DOC_BUDGET);
+        final var breaker = new CountingBreaker(0);
+        final var page = reservedPage(10, DOC_SOURCE_BYTES);
+        final var action = new PageAction(breaker) {
+            @Override
+            void onPaginatedSearchResponse(
+                long lastBatchStartTimeNS,
+                int lastBatchSizeToUse,
+                AbstractAsyncBulkByPaginatedSearchAction.PaginatedSearchConsumableHitsResponse asyncResponse
+            ) {
+                if (client.bulks.isEmpty() == false) {
+                    taskManager.cancel(testTask, "cancelled between bulks", () -> {});
+                }
+                super.onPaginatedSearchResponse(lastBatchStartTimeNS, lastBatchSizeToUse, asyncResponse);
+            }
+        };
+
+        runPage(action, page);
+
+        safeGet(listener);
+        assertThat(client.bulks.size(), equalTo(1));
+        page.assertEveryHitReleasedOnce();
+        assertThat(page.chargeReleases().get(), equalTo(1));
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    public void testNon429FailureOfAMiddleBulkFailsTheJobAndFreesEverything() {
+        useBulkBudget(THREE_DOC_BUDGET);
+        final var breaker = new CountingBreaker(0);
+        final var page = reservedPage(10, DOC_SOURCE_BYTES);
+        client.bulkFailure = attempt -> attempt == 2 ? new IllegalStateException("bulk failed") : null;
+
+        runPage(new PageAction(breaker), page);
+
+        assertThat(awaitFailure().getCause().getMessage(), equalTo("bulk failed"));
+        assertThat(client.bulks.size(), equalTo(2));
+        page.assertEveryHitReleasedOnce();
+        assertThat(page.chargeReleases().get(), equalTo(1));
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
+     * Assert a version conflict in the second bulk ends the job when conflicts abort it, with no later bulk sent and the rest of the page,
+     * its reserved bytes and its charge all freed.
+     */
+    public void testVersionConflictInAMiddleBulkEndsTheJobAndFreesEverything() {
+        useBulkBudget(THREE_DOC_BUDGET);
+        final var breaker = new CountingBreaker(0);
+        final var page = reservedPage(10, DOC_SOURCE_BYTES);
+        client.firstItemFailure = attempt -> attempt == 2 ? versionConflict() : null;
+
+        runPage(new PageAction(breaker), page);
+
+        assertThat(safeGet(listener).getBulkFailures(), hasSize(1));
+        assertThat(client.bulks.size(), equalTo(2));
+        page.assertEveryHitReleasedOnce();
+        assertThat(page.chargeReleases().get(), equalTo(1));
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
+     * Assert that when conflicts don't abort the job, a version conflict in every bulk of a page is counted and the rest of the page is
+     * still written.
+     */
+    public void testVersionConflictsInEveryBulkAreCountedAndTheRestOfThePageIsWritten() {
+        testRequest.setAbortOnVersionConflict(false);
+        useBulkBudget(THREE_DOC_BUDGET);
+        final var breaker = new CountingBreaker(0);
+        final var page = reservedPage(10, DOC_SOURCE_BYTES);
+        client.firstItemFailure = attempt -> versionConflict();
+
+        runPage(new PageAction(breaker), page);
+
+        final var status = safeGet(listener).getStatus();
+        assertThat(bulkEntryCounts(), equalTo(bulkSizes(10, 3)));
+        assertThat(status.getVersionConflicts(), equalTo(4L));
+        assertThat(status.getCreated(), equalTo(6L));
+        assertThat(status.getBatches(), equalTo(1));
+        page.assertEveryHitReleasedOnce();
+        assertThat(page.chargeReleases().get(), equalTo(1));
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
+     * Assert a 429 for the whole first of three bulks is retried with its hits, reserved bytes and the page charge still held, and every
+     * doc is written.
+     */
+    public void testWholeRequest429OnTheFirstBulkIsRetriedWhileHoldingEverything() {
+        client.bulkFailure = attempt -> attempt == 1 ? new EsRejectedExecutionException() : null;
+        assertRetriedWhileHoldingEverything();
+        assertThat(bulkEntryCounts(), equalTo(List.of(3, 3, 3, 3)));
+    }
+
+    /**
+     * Assert a 429 for one item of the first of three bulks is retried with its hits, reserved bytes and the page charge still held, and
+     * every doc is written.
+     */
+    public void testItemLevel429OnTheFirstBulkIsRetriedWhileHoldingEverything() {
+        client.bulksToReject = 1;
+        assertRetriedWhileHoldingEverything();
+        assertThat(bulkEntryCounts(), equalTo(List.of(3, 1, 3, 3)));
+    }
+
+    public void testRetriesExhaustedOnTheSecondBulkFailTheJobAndFreeEverything() {
+        useBulkBudget(THREE_DOC_BUDGET);
+        final var breaker = new CountingBreaker(0);
+        final var page = reservedPage(10, DOC_SOURCE_BYTES);
+        client.bulkFailure = attempt -> attempt >= 2 ? new EsRejectedExecutionException() : null;
+
+        runPage(new PageAction(breaker), page);
+
+        assertThat(ExceptionsHelper.unwrap(awaitFailure(), EsRejectedExecutionException.class), notNullValue());
+        page.assertEveryHitReleasedOnce();
+        assertThat(page.chargeReleases().get(), equalTo(1));
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    public void testAllNoopLastBulkReleasesHitsAndChargeOnce() {
+        useBulkBudget(THREE_DOC_BUDGET);
+        final var breaker = new CountingBreaker(0);
+        final var page = reservedPage(9, DOC_SOURCE_BYTES);
+
+        runPage(new PageAction(breaker, hit -> true, (request, hit) -> page.ids().indexOf(hit.getId()) >= 6 ? null : request, false), page);
+
+        final var status = safeGet(listener).getStatus();
+        assertThat(bulkEntryCounts(), equalTo(List.of(3, 3)));
+        assertThat(status.getCreated(), equalTo(6L));
+        page.assertEveryHitReleasedOnce();
+        assertThat(page.chargeReleases().get(), equalTo(1));
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    public void testPageOfOnlyNoopsReleasesHitsAndChargeOnce() {
+        useBulkBudget(THREE_DOC_BUDGET);
+        final var breaker = new CountingBreaker(0);
+        final var page = reservedPage(between(1, 10), DOC_SOURCE_BYTES);
+
+        runPage(new PageAction(breaker, hit -> true, (request, hit) -> null, false), page);
+
+        safeGet(listener);
+        assertThat(client.bulks, empty());
+        page.assertEveryHitReleasedOnce();
+        assertThat(page.chargeReleases().get(), equalTo(1));
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
+     * Assert that without a scroll and with a budget below every doc, every doc up to max_docs is written by index requests.
+     */
+    public void testNoScrollTinyBudgetWritesEveryIndexedDocUpToMaxDocs() {
+        useBulkBudget(1);
+        final int maxDocs = between(2, 9);
+        testRequest.setMaxDocs(maxDocs);
+        final var page = page(12, between(1, 1000));
+
+        runPage(new PageAction(), page);
+
+        final var status = safeGet(listener).getStatus();
+        assertThat(status.getCreated(), equalTo((long) maxDocs));
+        assertThat(writtenIds(), equalTo(page.ids().subList(0, maxDocs)));
+    }
+
+    /**
+     * Assert that without a scroll and with a budget below every doc, every doc up to max_docs is written by delete requests.
+     */
+    public void testNoScrollTinyBudgetDeletesEveryDocUpToMaxDocs() {
+        useBulkBudget(1);
+        final int maxDocs = between(2, 9);
+        testRequest.setMaxDocs(maxDocs);
+        final var page = page(12, between(1, 1000));
+
+        runPage(PageAction.deleting(this), page);
+
+        final var status = safeGet(listener).getStatus();
+        assertThat(status.getDeleted(), equalTo((long) maxDocs));
+        assertThat(writtenIds(), equalTo(page.ids().subList(0, maxDocs)));
+    }
+
+    /**
+     * Assert relocation waits until the last bulk of the page is done, and the resume info holds the page's scroll id.
+     */
+    public void testRelocationWaitsForTheLastBulkOfAPage() {
+        useBulkBudget(THREE_DOC_BUDGET);
+        testTask.requestRelocation();
+        worker.setHasNodeToRelocateToSupplier(() -> true);
+        final String pageScrollId = scrollId();
+        final var action = new PageAction();
+        action.setScroll(pageScrollId);
+        final int[] sizes = new int[9];
+        Arrays.fill(sizes, DOC_SOURCE_BYTES);
+        final var page = page(false, pageScrollId, sizes);
+
+        runPage(action, page);
+
+        final var resumeInfo = safeGet(listener).getTaskResumeInfo().orElseThrow();
+        assertThat(bulkEntryCounts(), equalTo(List.of(3, 3, 3)));
+        assertThat(((ResumeInfo.ScrollWorkerResumeInfo) resumeInfo.worker()).scrollId(), equalTo(pageScrollId));
+        page.assertEveryHitReleasedOnce();
+    }
+
+    public void testPageTrimmedByMaxDocsAndSplitIntoSeveralBulksCountsAsOneBatch() {
+        useBulkBudget(THREE_DOC_BUDGET);
+        final int maxDocs = between(4, 9);
+        testRequest.setMaxDocs(maxDocs);
+        final var page = page(10, DOC_SOURCE_BYTES);
+
+        runPage(new PageAction(), page);
+
+        final var status = safeGet(listener).getStatus();
+        assertThat(client.bulks.size(), greaterThan(1));
+        assertThat(status.getCreated(), equalTo((long) maxDocs));
+        assertThat(status.getBatches(), equalTo(1));
+    }
+
+    public void testPageRelocatedAfterItsFirstBulkCountsAsOneBatch() {
+        useBulkBudget(THREE_DOC_BUDGET);
+        worker.setHasNodeToRelocateToSupplier(() -> true);
+        client.bulkObserver = bulk -> {
+            if (client.bulks.size() == 1) {
+                testTask.requestRelocation();
+            }
+        };
+        final String pageScrollId = scrollId();
+        final var action = new PageAction();
+        action.setScroll(pageScrollId);
+        final int[] sizes = new int[9];
+        Arrays.fill(sizes, DOC_SOURCE_BYTES);
+        final var page = page(false, pageScrollId, sizes);
+
+        runPage(action, page);
+
+        safeGet(listener).getTaskResumeInfo().orElseThrow();
+        assertThat(bulkEntryCounts(), equalTo(List.of(3, 3, 3)));
+        assertThat(testTask.getStatus().getBatches(), equalTo(1));
+    }
+
+    public void testRestOfAPageWhoseFirstBulkWasAlreadySentIsNotCountedAgain() {
+        useBulkBudget(THREE_DOC_BUDGET);
+        final var page = page(9, DOC_SOURCE_BYTES);
+        page.consumable().consumeHits(3);
+
+        runPage(new PageAction(), page);
+
+        final var status = safeGet(listener).getStatus();
+        assertThat(bulkEntryCounts(), equalTo(List.of(3, 3)));
+        assertThat(status.getBatches(), equalTo(0));
+    }
+
+    public void testThrottleDelaysTheNextPageByTheWholePageAndNotTheBulksOfASplitPage() throws Exception {
+        useBulkBudget(THREE_DOC_BUDGET);
+        assertNextPageDelayIsPageSizeOverRate(between(4, 12));
+    }
+
+    public void testThrottleDelaysTheNextPageByTheWholePageForAnUnsplitPage() throws Exception {
+        assertNextPageDelayIsPageSizeOverRate(between(4, 12));
+    }
+
+    /**
+     * Assert a rethrottle that arrives while the second bulk of a split page is being sent sets the delay of the next page, which is the
+     * whole page over the new rate. The rates are far enough apart that a delay worked out from the old rate would fail.
+     */
+    public void testRethrottleBetweenTheBulksOfASplitPageSetsTheNextPageDelay() throws Exception {
+        useBulkBudget(THREE_DOC_BUDGET);
+        assertNextPageDelayIsPageSizeOverRate(between(4, 12), 1, between(4, 10));
     }
 
     private static final int DOC_SOURCE_BYTES = 990;
@@ -3137,252 +3734,6 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         return expectThrows(ExecutionException.class, () -> listener.get(30, TimeUnit.SECONDS));
     }
 
-    /**
-     * Assert a page that fits the fixed 16mb budget of the no-arg settings is sent as a single bulk and counts as one batch.
-     */
-    public void testPageWithinTheFixedBudgetIsSentAsOneBulk() {
-        final int hitCount = between(1, 30);
-        final var page = page(hitCount, between(1, 1000));
-
-        runPage(new PageAction(), page);
-
-        final var status = safeGet(listener).getStatus();
-        assertThat(bulkEntryCounts(), equalTo(List.of(hitCount)));
-        assertThat(status.getBatches(), equalTo(1));
-        assertThat(status.getCreated(), equalTo((long) hitCount));
-        page.assertEveryHitReleasedOnce();
-    }
-
-    /**
-     * Assert the default leaves a page whole, so it goes as one bulk even when it is bigger than half of the coordinating limit.
-     */
-    public void testDefaultDisablesSplittingAndSendsOneBulkPerPage() {
-        useBulkSettings(Settings.EMPTY, ByteSizeValue.ofKb(6), TestProjectResolvers.DEFAULT_PROJECT_ONLY);
-        final int hitCount = between(5, 20);
-        final var page = page(hitCount, DOC_SOURCE_BYTES);
-
-        runPage(new PageAction(), page);
-
-        final var status = safeGet(listener).getStatus();
-        assertThat(bulkEntryCounts(), equalTo(List.of(hitCount)));
-        assertThat(status.getBatches(), equalTo(1));
-        page.assertEveryHitReleasedOnce();
-    }
-
-    /**
-     * Assert a project's value splits its pages when the cluster value leaves splitting off.
-     */
-    public void testPageSplitsAtProjectBudget() {
-        final ProjectId projectId = randomUniqueProjectId();
-        useBulkSettings(Settings.EMPTY, ByteSizeValue.ofGb(1), TestProjectResolvers.singleProject(projectId));
-        final int docsPerBulk = between(2, 5);
-        putProjectBulkSize(projectId, ByteSizeValue.ofBytes(budgetForDocs(docsPerBulk)));
-        final int docs = between(2 * docsPerBulk + 1, 8 * docsPerBulk);
-        final var page = page(docs, DOC_SOURCE_BYTES);
-
-        runPage(new PageAction(), page);
-
-        safeGet(listener);
-        assertThat(bulkEntryCounts(), equalTo(bulkSizes(docs, docsPerBulk)));
-        assertThat(writtenIds(), equalTo(page.ids()));
-    }
-
-    public void testProjectMinusOneSendsOneBulkDespiteClusterBudget() {
-        final ProjectId projectId = randomUniqueProjectId();
-        useBulkSettings(bulkSizeSettings(THREE_DOC_BUDGET), ByteSizeValue.ofGb(1), TestProjectResolvers.singleProject(projectId));
-        putProjectBulkSize(projectId, ByteSizeValue.MINUS_ONE);
-        final int hitCount = between(5, 20);
-        final var page = page(hitCount, DOC_SOURCE_BYTES);
-
-        runPage(new PageAction(), page);
-
-        safeGet(listener);
-        assertThat(bulkEntryCounts(), equalTo(List.of(hitCount)));
-    }
-
-    /**
-     * Assert a page is cut into bulks of as many docs as fit the budget, and that together they carry each doc once, in order.
-     */
-    public void testPageIsSplitIntoBulksThatCarryEachDocOnceInOrder() {
-        final int docsPerBulk = between(2, 5);
-        useBulkBudget(budgetForDocs(docsPerBulk));
-        final int docs = between(2 * docsPerBulk + 1, 8 * docsPerBulk);
-        final var page = page(docs, DOC_SOURCE_BYTES);
-
-        runPage(new PageAction(), page);
-
-        safeGet(listener);
-        assertThat(bulkEntryCounts(), equalTo(bulkSizes(docs, docsPerBulk)));
-        assertThat(writtenIds(), equalTo(page.ids()));
-        page.assertEveryHitReleasedOnce();
-    }
-
-    public void testFirstDocOverTheBudgetGoesAlone() {
-        final int budget = between(1000, 5000);
-        useBulkBudget(budget);
-        final int small = between(1, 100);
-        final var page = page(false, null, budget + between(1, 1000), small, small);
-
-        runPage(new PageAction(), page);
-
-        safeGet(listener);
-        assertThat(bulkEntryCounts(), equalTo(List.of(1, 2)));
-        assertThat(writtenIds(), equalTo(page.ids()));
-    }
-
-    public void testSmallDocFollowedByDocOverTheBudgetGivesTwoBulks() {
-        final int budget = between(1000, 5000);
-        useBulkBudget(budget);
-        final var page = page(false, null, between(1, 100), budget + between(1, 1000));
-
-        runPage(new PageAction(), page);
-
-        safeGet(listener);
-        assertThat(bulkEntryCounts(), equalTo(List.of(1, 1)));
-        assertThat(writtenIds(), equalTo(page.ids()));
-    }
-
-    public void testBudgetBelowEveryDocSendsOneDocPerBulkAndTheJobEnds() {
-        final int hitCount = between(2, 10);
-        useBulkBudget(between(1, 100));
-        final var page = page(hitCount, between(200, 500));
-
-        runPage(new PageAction(), page);
-
-        final var status = safeGet(listener).getStatus();
-        assertThat(bulkEntryCounts(), equalTo(Collections.nCopies(hitCount, 1)));
-        assertThat(status.getCreated(), equalTo((long) hitCount));
-        page.assertEveryHitReleasedOnce();
-    }
-
-    /**
-     * Assert delete-by-query sends one bulk per page at the fixed 16mb budget of the no-arg settings, because a delete carries no source.
-     */
-    public void testDeletesOfAPageAreSentAsOneBulkAtTheFixedBudget() {
-        final int hitCount = between(1, 200);
-        final var page = page(hitCount, between(1, 1000));
-
-        runPage(PageAction.deleting(this), page);
-
-        final var status = safeGet(listener).getStatus();
-        assertThat(bulkEntryCounts(), equalTo(List.of(hitCount)));
-        assertThat(status.getDeleted(), equalTo((long) hitCount));
-    }
-
-    /**
-     * Assert a small budget splits deletes, which cost the entry overhead and no source, while keeping every id once and in order.
-     */
-    public void testSmallBudgetSplitsDeletesWithoutLosingAny() {
-        final int deletesPerBulk = between(1, 5);
-        useBulkBudget((long) deletesPerBulk * BULK_ENTRY_OVERHEAD_BYTES);
-        final int docs = between(2 * deletesPerBulk + 1, 8 * deletesPerBulk);
-        final var page = page(docs, between(1, 1000));
-
-        runPage(PageAction.deleting(this), page);
-
-        final var status = safeGet(listener).getStatus();
-        assertThat(bulkEntryCounts(), equalTo(bulkSizes(docs, deletesPerBulk)));
-        assertThat(writtenIds(), equalTo(page.ids()));
-        assertThat(status.getDeleted(), equalTo((long) docs));
-    }
-
-    /**
-     * Assert a script that noops alternate docs runs once per hit when the page is split, and noops plus created account for every hit.
-     */
-    public void testScriptRunsOncePerHitWhenAPageWithNoopsIsSplit() {
-        final int docsPerBulk = between(2, 5);
-        useBulkBudget(budgetForDocs(docsPerBulk));
-        final int docs = between(2 * docsPerBulk + 1, 8 * docsPerBulk);
-        final var page = page(docs, DOC_SOURCE_BYTES);
-        final Map<String, AtomicInteger> scriptRuns = new ConcurrentHashMap<>();
-        final AtomicInteger noops = new AtomicInteger();
-        final var action = new PageAction(NoopCircuitBreaker.INSTANCE, hit -> true, (request, hit) -> {
-            scriptRuns.computeIfAbsent(hit.getId(), id -> new AtomicInteger()).incrementAndGet();
-            if (page.ids().indexOf(hit.getId()) % 2 == 1) {
-                noops.incrementAndGet();
-                return null;
-            }
-            return request;
-        }, false);
-
-        runPage(action, page);
-
-        final var status = safeGet(listener).getStatus();
-        assertThat(scriptRuns.keySet(), equalTo(Set.copyOf(page.ids())));
-        scriptRuns.forEach((id, runs) -> assertThat("script runs for " + id, runs.get(), equalTo(1)));
-        assertThat(status.getCreated() + noops.get(), equalTo((long) docs));
-        assertThat("more created docs than fit in one bulk", bulkEntryCounts().size(), greaterThan(1));
-        page.assertEveryHitReleasedOnce();
-    }
-
-    public void testPageSplitIntoSeveralBulksCountsAsOneBatch() {
-        final int docsPerBulk = between(1, 5);
-        final int bulks = between(2, 6);
-        useBulkBudget(budgetForDocs(docsPerBulk));
-        final var page = page(docsPerBulk * bulks, DOC_SOURCE_BYTES);
-
-        runPage(new PageAction(), page);
-
-        final var status = safeGet(listener).getStatus();
-        assertThat(bulkEntryCounts(), equalTo(Collections.nCopies(bulks, docsPerBulk)));
-        assertThat(status.getBatches(), equalTo(1));
-    }
-
-    /**
-     * Assert each bulk takes the smaller of the budget and the docs left under max_docs, so the job writes exactly max_docs docs.
-     */
-    public void testMaxDocsAndBudgetBoundEachBulkByTheSmallerLimit() {
-        final int docsPerBulk = between(2, 5);
-        useBulkBudget(budgetForDocs(docsPerBulk));
-        final int maxDocs = between(1, 3 * docsPerBulk);
-        testRequest.setMaxDocs(maxDocs);
-        final var page = page(4 * docsPerBulk, DOC_SOURCE_BYTES);
-
-        runPage(new PageAction(), page);
-
-        final var status = safeGet(listener).getStatus();
-        assertThat(bulkEntryCounts(), equalTo(bulkSizes(maxDocs, docsPerBulk)));
-        assertThat(status.getCreated(), equalTo((long) maxDocs));
-        page.assertEveryHitReleasedOnce();
-    }
-
-    /**
-     * Assert a bulk size above half of the coordinating limit is capped, so bulks are no bigger than that half allows.
-     */
-    public void testBulkSizeAboveTheCeilingIsCapped() {
-        useBulkBudget(ByteSizeValue.ofKb(between(100, 1000)).getBytes(), ByteSizeValue.ofKb(6));
-        final var page = page(10, DOC_SOURCE_BYTES);
-
-        runPage(new PageAction(), page);
-
-        safeGet(listener);
-        assertThat(bulkEntryCounts(), equalTo(List.of(3, 3, 3, 1)));
-    }
-
-    public void testBudgetLoweredBetweenBulksAppliesToTheNextBulk() {
-        useBulkBudget(THREE_DOC_BUDGET);
-        final var page = page(10, DOC_SOURCE_BYTES);
-        client.bulkObserver = bulk -> {
-            if (client.bulks.size() == 1) {
-                bulkClusterSettings.applySettings(bulkSizeSettings(1));
-            }
-        };
-
-        runPage(new PageAction(), page);
-
-        safeGet(listener);
-        assertThat(bulkEntryCounts(), equalTo(List.of(3, 1, 1, 1, 1, 1, 1, 1)));
-        assertThat(writtenIds(), equalTo(page.ids()));
-    }
-
-    public void testBreakerTripBuildingTheFirstBulkReleasesEverything() {
-        assertBreakerTripOnReservationReleasesEverything(1);
-    }
-
-    public void testBreakerTripBuildingTheSecondBulkReleasesEverything() {
-        assertBreakerTripOnReservationReleasesEverything(2);
-    }
-
     private void assertBreakerTripOnReservationReleasesEverything(int tripOnReservation) {
         useBulkBudget(THREE_DOC_BUDGET);
         final var breaker = new CountingBreaker(tripOnReservation);
@@ -3397,193 +3748,8 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         assertThat(client.bulks.size(), equalTo(tripOnReservation - 1));
     }
 
-    public void testAcceptThrowingOnTheSecondBulkReleasesEverything() {
-        useBulkBudget(THREE_DOC_BUDGET);
-        final var breaker = new CountingBreaker(0);
-        final var page = reservedPage(10, DOC_SOURCE_BYTES);
-
-        runPage(new PageAction(breaker, hit -> {
-            if (hit.getId().equals("id-4")) {
-                throw new IllegalArgumentException("cannot accept " + hit.getId());
-            }
-            return true;
-        }, (request, hit) -> request, false), page);
-
-        assertThat(awaitFailure().getCause().getMessage(), equalTo("cannot accept id-4"));
-        page.assertEveryHitReleasedOnce();
-        assertThat(page.chargeReleases().get(), equalTo(1));
-        assertThat(breaker.getUsed(), equalTo(0L));
-    }
-
-    public void testScriptThrowingOnTheSecondBulkReleasesEverything() {
-        useBulkBudget(THREE_DOC_BUDGET);
-        final var breaker = new CountingBreaker(0);
-        final var page = reservedPage(10, DOC_SOURCE_BYTES);
-
-        runPage(new PageAction(breaker, hit -> true, (request, hit) -> {
-            if (hit.getId().equals("id-4")) {
-                throw new IllegalStateException("script failed on " + hit.getId());
-            }
-            return request;
-        }, false), page);
-
-        assertThat(awaitFailure().getCause().getMessage(), equalTo("script failed on id-4"));
-        page.assertEveryHitReleasedOnce();
-        assertThat(page.chargeReleases().get(), equalTo(1));
-        assertThat(breaker.getUsed(), equalTo(0L));
-    }
-
-    /**
-     * Assert the job sends no bulk and frees the slice, the rest of the page and the reserved bytes when it finishes while a script is
-     * still building the first bulk.
-     */
-    public void testFinishingWhileAScriptIsBuildingTheBulkSendsNothingAndFreesEverything() throws Exception {
-        useBulkBudget(THREE_DOC_BUDGET);
-        final var breaker = new CountingBreaker(0);
-        final var page = reservedPage(10, DOC_SOURCE_BYTES);
-        final var inScript = new CountDownLatch(1);
-        final var jobFinished = new CountDownLatch(1);
-        final var action = new PageAction(breaker, hit -> true, (request, hit) -> {
-            inScript.countDown();
-            safeAwait(jobFinished);
-            return request;
-        }, false);
-        action.setCurrentPaginatedSearchResponseForTests(page.consumable());
-
-        final Future<?> prepare = threadPool.generic().submit(() -> action.prepareBulkRequest(System.nanoTime(), page.consumable()));
-        safeAwait(inScript);
-        action.finishHim(null);
-        jobFinished.countDown();
-        prepare.get(30, TimeUnit.SECONDS);
-
-        assertThat(client.bulks, empty());
-        page.assertEveryHitReleasedOnce();
-        assertThat(page.chargeReleases().get(), equalTo(1));
-        assertThat(breaker.getUsed(), equalTo(0L));
-        assertThat(listener.isDone(), equalTo(true));
-    }
-
-    public void testCancellingDuringABulkFreesTheRestOfThePage() {
-        useBulkBudget(THREE_DOC_BUDGET);
-        final var breaker = new CountingBreaker(0);
-        final var page = reservedPage(10, DOC_SOURCE_BYTES);
-        client.bulkObserver = bulk -> taskManager.cancel(testTask, "cancelled during a bulk", () -> {});
-
-        runPage(new PageAction(breaker), page);
-
-        safeGet(listener);
-        assertThat(client.bulks.size(), equalTo(1));
-        page.assertEveryHitReleasedOnce();
-        assertThat(page.chargeReleases().get(), equalTo(1));
-        assertThat(breaker.getUsed(), equalTo(0L));
-    }
-
-    public void testCancellingBetweenBulksFreesTheRestOfThePage() {
-        useBulkBudget(THREE_DOC_BUDGET);
-        final var breaker = new CountingBreaker(0);
-        final var page = reservedPage(10, DOC_SOURCE_BYTES);
-        final var action = new PageAction(breaker) {
-            @Override
-            void onPaginatedSearchResponse(
-                long lastBatchStartTimeNS,
-                int lastBatchSizeToUse,
-                AbstractAsyncBulkByPaginatedSearchAction.PaginatedSearchConsumableHitsResponse asyncResponse
-            ) {
-                if (client.bulks.isEmpty() == false) {
-                    taskManager.cancel(testTask, "cancelled between bulks", () -> {});
-                }
-                super.onPaginatedSearchResponse(lastBatchStartTimeNS, lastBatchSizeToUse, asyncResponse);
-            }
-        };
-
-        runPage(action, page);
-
-        safeGet(listener);
-        assertThat(client.bulks.size(), equalTo(1));
-        page.assertEveryHitReleasedOnce();
-        assertThat(page.chargeReleases().get(), equalTo(1));
-        assertThat(breaker.getUsed(), equalTo(0L));
-    }
-
-    public void testNon429FailureOfAMiddleBulkFailsTheJobAndFreesEverything() {
-        useBulkBudget(THREE_DOC_BUDGET);
-        final var breaker = new CountingBreaker(0);
-        final var page = reservedPage(10, DOC_SOURCE_BYTES);
-        client.bulkFailure = attempt -> attempt == 2 ? new IllegalStateException("bulk failed") : null;
-
-        runPage(new PageAction(breaker), page);
-
-        assertThat(awaitFailure().getCause().getMessage(), equalTo("bulk failed"));
-        assertThat(client.bulks.size(), equalTo(2));
-        page.assertEveryHitReleasedOnce();
-        assertThat(page.chargeReleases().get(), equalTo(1));
-        assertThat(breaker.getUsed(), equalTo(0L));
-    }
-
-    /**
-     * Assert a version conflict in the second bulk ends the job when conflicts abort it, with no later bulk sent and the rest of the page,
-     * its reserved bytes and its charge all freed.
-     */
-    public void testVersionConflictInAMiddleBulkEndsTheJobAndFreesEverything() {
-        useBulkBudget(THREE_DOC_BUDGET);
-        final var breaker = new CountingBreaker(0);
-        final var page = reservedPage(10, DOC_SOURCE_BYTES);
-        client.firstItemFailure = attempt -> attempt == 2 ? versionConflict() : null;
-
-        runPage(new PageAction(breaker), page);
-
-        assertThat(safeGet(listener).getBulkFailures(), hasSize(1));
-        assertThat(client.bulks.size(), equalTo(2));
-        page.assertEveryHitReleasedOnce();
-        assertThat(page.chargeReleases().get(), equalTo(1));
-        assertThat(breaker.getUsed(), equalTo(0L));
-    }
-
-    /**
-     * Assert that when conflicts don't abort the job, a version conflict in every bulk of a page is counted and the rest of the page is
-     * still written.
-     */
-    public void testVersionConflictsInEveryBulkAreCountedAndTheRestOfThePageIsWritten() {
-        testRequest.setAbortOnVersionConflict(false);
-        useBulkBudget(THREE_DOC_BUDGET);
-        final var breaker = new CountingBreaker(0);
-        final var page = reservedPage(10, DOC_SOURCE_BYTES);
-        client.firstItemFailure = attempt -> versionConflict();
-
-        runPage(new PageAction(breaker), page);
-
-        final var status = safeGet(listener).getStatus();
-        assertThat(bulkEntryCounts(), equalTo(bulkSizes(10, 3)));
-        assertThat(status.getVersionConflicts(), equalTo(4L));
-        assertThat(status.getCreated(), equalTo(6L));
-        assertThat(status.getBatches(), equalTo(1));
-        page.assertEveryHitReleasedOnce();
-        assertThat(page.chargeReleases().get(), equalTo(1));
-        assertThat(breaker.getUsed(), equalTo(0L));
-    }
-
     private static VersionConflictEngineException versionConflict() {
         return new VersionConflictEngineException(new ShardId(new Index("test", "uuid"), 0), "id", "test");
-    }
-
-    /**
-     * Assert a 429 for the whole first of three bulks is retried with its hits, reserved bytes and the page charge still held, and every
-     * doc is written.
-     */
-    public void testWholeRequest429OnTheFirstBulkIsRetriedWhileHoldingEverything() {
-        client.bulkFailure = attempt -> attempt == 1 ? new EsRejectedExecutionException() : null;
-        assertRetriedWhileHoldingEverything();
-        assertThat(bulkEntryCounts(), equalTo(List.of(3, 3, 3, 3)));
-    }
-
-    /**
-     * Assert a 429 for one item of the first of three bulks is retried with its hits, reserved bytes and the page charge still held, and
-     * every doc is written.
-     */
-    public void testItemLevel429OnTheFirstBulkIsRetriedWhileHoldingEverything() {
-        client.bulksToReject = 1;
-        assertRetriedWhileHoldingEverything();
-        assertThat(bulkEntryCounts(), equalTo(List.of(3, 1, 3, 3)));
     }
 
     private void assertRetriedWhileHoldingEverything() {
@@ -3605,169 +3771,6 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         page.assertEveryHitReleasedOnce();
         assertThat(page.chargeReleases().get(), equalTo(1));
         assertThat(breaker.getUsed(), equalTo(0L));
-    }
-
-    public void testRetriesExhaustedOnTheSecondBulkFailTheJobAndFreeEverything() {
-        useBulkBudget(THREE_DOC_BUDGET);
-        final var breaker = new CountingBreaker(0);
-        final var page = reservedPage(10, DOC_SOURCE_BYTES);
-        client.bulkFailure = attempt -> attempt >= 2 ? new EsRejectedExecutionException() : null;
-
-        runPage(new PageAction(breaker), page);
-
-        assertThat(ExceptionsHelper.unwrap(awaitFailure(), EsRejectedExecutionException.class), notNullValue());
-        page.assertEveryHitReleasedOnce();
-        assertThat(page.chargeReleases().get(), equalTo(1));
-        assertThat(breaker.getUsed(), equalTo(0L));
-    }
-
-    public void testAllNoopLastBulkReleasesHitsAndChargeOnce() {
-        useBulkBudget(THREE_DOC_BUDGET);
-        final var breaker = new CountingBreaker(0);
-        final var page = reservedPage(9, DOC_SOURCE_BYTES);
-
-        runPage(new PageAction(breaker, hit -> true, (request, hit) -> page.ids().indexOf(hit.getId()) >= 6 ? null : request, false), page);
-
-        final var status = safeGet(listener).getStatus();
-        assertThat(bulkEntryCounts(), equalTo(List.of(3, 3)));
-        assertThat(status.getCreated(), equalTo(6L));
-        page.assertEveryHitReleasedOnce();
-        assertThat(page.chargeReleases().get(), equalTo(1));
-        assertThat(breaker.getUsed(), equalTo(0L));
-    }
-
-    public void testPageOfOnlyNoopsReleasesHitsAndChargeOnce() {
-        useBulkBudget(THREE_DOC_BUDGET);
-        final var breaker = new CountingBreaker(0);
-        final var page = reservedPage(between(1, 10), DOC_SOURCE_BYTES);
-
-        runPage(new PageAction(breaker, hit -> true, (request, hit) -> null, false), page);
-
-        safeGet(listener);
-        assertThat(client.bulks, empty());
-        page.assertEveryHitReleasedOnce();
-        assertThat(page.chargeReleases().get(), equalTo(1));
-        assertThat(breaker.getUsed(), equalTo(0L));
-    }
-
-    /**
-     * Assert that without a scroll and with a budget below every doc, every doc up to max_docs is written by index requests.
-     */
-    public void testNoScrollTinyBudgetWritesEveryIndexedDocUpToMaxDocs() {
-        useBulkBudget(1);
-        final int maxDocs = between(2, 9);
-        testRequest.setMaxDocs(maxDocs);
-        final var page = page(12, between(1, 1000));
-
-        runPage(new PageAction(), page);
-
-        final var status = safeGet(listener).getStatus();
-        assertThat(status.getCreated(), equalTo((long) maxDocs));
-        assertThat(writtenIds(), equalTo(page.ids().subList(0, maxDocs)));
-    }
-
-    /**
-     * Assert that without a scroll and with a budget below every doc, every doc up to max_docs is written by delete requests.
-     */
-    public void testNoScrollTinyBudgetDeletesEveryDocUpToMaxDocs() {
-        useBulkBudget(1);
-        final int maxDocs = between(2, 9);
-        testRequest.setMaxDocs(maxDocs);
-        final var page = page(12, between(1, 1000));
-
-        runPage(PageAction.deleting(this), page);
-
-        final var status = safeGet(listener).getStatus();
-        assertThat(status.getDeleted(), equalTo((long) maxDocs));
-        assertThat(writtenIds(), equalTo(page.ids().subList(0, maxDocs)));
-    }
-
-    /**
-     * Assert relocation waits until the last bulk of the page is done, and the resume info holds the page's scroll id.
-     */
-    public void testRelocationWaitsForTheLastBulkOfAPage() {
-        useBulkBudget(THREE_DOC_BUDGET);
-        testTask.requestRelocation();
-        worker.setHasNodeToRelocateToSupplier(() -> true);
-        final String pageScrollId = scrollId();
-        final var action = new PageAction();
-        action.setScroll(pageScrollId);
-        final int[] sizes = new int[9];
-        Arrays.fill(sizes, DOC_SOURCE_BYTES);
-        final var page = page(false, pageScrollId, sizes);
-
-        runPage(action, page);
-
-        final var resumeInfo = safeGet(listener).getTaskResumeInfo().orElseThrow();
-        assertThat(bulkEntryCounts(), equalTo(List.of(3, 3, 3)));
-        assertThat(((ResumeInfo.ScrollWorkerResumeInfo) resumeInfo.worker()).scrollId(), equalTo(pageScrollId));
-        page.assertEveryHitReleasedOnce();
-    }
-
-    public void testPageTrimmedByMaxDocsAndSplitIntoSeveralBulksCountsAsOneBatch() {
-        useBulkBudget(THREE_DOC_BUDGET);
-        final int maxDocs = between(4, 9);
-        testRequest.setMaxDocs(maxDocs);
-        final var page = page(10, DOC_SOURCE_BYTES);
-
-        runPage(new PageAction(), page);
-
-        final var status = safeGet(listener).getStatus();
-        assertThat(client.bulks.size(), greaterThan(1));
-        assertThat(status.getCreated(), equalTo((long) maxDocs));
-        assertThat(status.getBatches(), equalTo(1));
-    }
-
-    public void testPageRelocatedAfterItsFirstBulkCountsAsOneBatch() {
-        useBulkBudget(THREE_DOC_BUDGET);
-        worker.setHasNodeToRelocateToSupplier(() -> true);
-        client.bulkObserver = bulk -> {
-            if (client.bulks.size() == 1) {
-                testTask.requestRelocation();
-            }
-        };
-        final String pageScrollId = scrollId();
-        final var action = new PageAction();
-        action.setScroll(pageScrollId);
-        final int[] sizes = new int[9];
-        Arrays.fill(sizes, DOC_SOURCE_BYTES);
-        final var page = page(false, pageScrollId, sizes);
-
-        runPage(action, page);
-
-        safeGet(listener).getTaskResumeInfo().orElseThrow();
-        assertThat(bulkEntryCounts(), equalTo(List.of(3, 3, 3)));
-        assertThat(testTask.getStatus().getBatches(), equalTo(1));
-    }
-
-    public void testRestOfAPageWhoseFirstBulkWasAlreadySentIsNotCountedAgain() {
-        useBulkBudget(THREE_DOC_BUDGET);
-        final var page = page(9, DOC_SOURCE_BYTES);
-        page.consumable().consumeHits(3);
-
-        runPage(new PageAction(), page);
-
-        final var status = safeGet(listener).getStatus();
-        assertThat(bulkEntryCounts(), equalTo(List.of(3, 3)));
-        assertThat(status.getBatches(), equalTo(0));
-    }
-
-    public void testThrottleDelaysTheNextPageByTheWholePageAndNotTheBulksOfASplitPage() throws Exception {
-        useBulkBudget(THREE_DOC_BUDGET);
-        assertNextPageDelayIsPageSizeOverRate(between(4, 12));
-    }
-
-    public void testThrottleDelaysTheNextPageByTheWholePageForAnUnsplitPage() throws Exception {
-        assertNextPageDelayIsPageSizeOverRate(between(4, 12));
-    }
-
-    /**
-     * Assert a rethrottle that arrives while the second bulk of a split page is being sent sets the delay of the next page, which is the
-     * whole page over the new rate. The rates are far enough apart that a delay worked out from the old rate would fail.
-     */
-    public void testRethrottleBetweenTheBulksOfASplitPageSetsTheNextPageDelay() throws Exception {
-        useBulkBudget(THREE_DOC_BUDGET);
-        assertNextPageDelayIsPageSizeOverRate(between(4, 12), 1, between(4, 10));
     }
 
     private void assertNextPageDelayIsPageSizeOverRate(int hitCount) throws Exception {

@@ -455,8 +455,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         for (PaginatedHitSource.Hit doc : docs) {
             if (accept(doc)) {
                 RequestWrapper<?> built = copyMetadata(buildRequest(doc), doc);
-                // A doc bigger than the whole budget still goes out, alone in its own bulk. Otherwise it would never fit,
-                // and the job would never move on.
+                // The first doc always goes in, so one bigger than the whole budget goes out alone instead of never.
                 if (bulkRequest.requests().isEmpty() == false && bulkRequest.estimatedSizeInBytes() + sourceBytes(built) > budgetInBytes) {
                     break;
                 }

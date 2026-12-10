@@ -568,7 +568,7 @@ public class ReindexSettingsTests extends ESTestCase {
     }
 
     /**
-     * Assert the constructors without a cluster service give a fixed 16mb with no ceiling, even when the node sets another size.
+     * Assert the constructors without a cluster service give the fixed size with no ceiling, even when the node sets another size.
      */
     public void testNoArgSettingsUseFixedDefaultWithoutCeiling() {
         long fixed = ByteSizeValue.of(16, ByteSizeUnit.MB).getBytes();

@@ -110,8 +110,8 @@ public final class ReindexSettings {
 
     /**
      * {@link ClusterSettings#initializeAndWatch} keeps the value of the settings updated.
-     * The bulk size is a fixed 16mb with no ceiling, no watch and no project, so enrich reindex ({@code TransportEnrichReindexAction})
-     * splits pages at 16mb and ignores {@link #REINDEX_BULK_MAX_SIZE_SETTING}.
+     * The bulk size is the fixed {@link #FIXED_BULK_MAX_SIZE_IN_BYTES} with no ceiling, no watch and no project, so enrich reindex
+     * ({@code TransportEnrichReindexAction}) splits pages at that size and ignores {@link #REINDEX_BULK_MAX_SIZE_SETTING}.
      */
     public ReindexSettings() {
         // For nodes that do not load ReindexPlugin, the TransportEnrichReindexAction constructor, and some tests,
@@ -127,7 +127,7 @@ public final class ReindexSettings {
 
     /**
      * {@link ClusterSettings#initializeAndWatch} keeps the value of the settings updated.
-     * The bulk size is a fixed 16mb with no ceiling and no project, like {@link #ReindexSettings()}.
+     * The bulk size is the fixed {@link #FIXED_BULK_MAX_SIZE_IN_BYTES} with no ceiling and no project, like {@link #ReindexSettings()}.
      */
     public ReindexSettings(ClusterSettings clusterSettings) {
         this.ceilingInBytes = Long.MAX_VALUE;

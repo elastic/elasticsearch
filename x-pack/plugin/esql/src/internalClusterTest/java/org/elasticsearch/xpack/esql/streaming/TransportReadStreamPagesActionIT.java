@@ -232,7 +232,7 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
         refreshPages();
         // replica recovery replays the pages on a node and charges the request breaker while it does
         ensureGreen(EsqlStreamResultsIndexDescriptor.INDEX);
-        Request request = fromSeq(streamId, 1).withMaxBytes(pageBytes + 1);
+        Request request = Request.fromSeq(streamId, 1, DEFAULT_MAX_BATCH_ROWS, pageBytes + 1);
         long baseline = getRequestBreakerUsed();
         try {
             setRequestBreakerLimit(baseline + pageBytes * 2 - 1 + "b");

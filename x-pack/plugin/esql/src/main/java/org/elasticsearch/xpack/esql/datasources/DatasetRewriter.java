@@ -748,8 +748,12 @@ public final class DatasetRewriter {
      * because {@code DatasetRewriter} has no access to plugin validators; making it plugin-driven
      * would require either threading a {@code Function<type, nonInheritedKeys>} through the static
      * call chain or storing the keys on {@code DataSource} in cluster state. {@code region} is
-     * the only such key today, and retiring it from the data-source vocabulary entirely is not
+     * the only such plugin key today, and retiring it from the data-source vocabulary entirely is not
      * planned, so the hardcoded strip is intentional.
+     * <p>
+     * {@code cache} is stripped from the sub-map too: whether to read through the node's disk cache is the
+     * dataset's choice, so the dataset's own value, when it has one, is moved into the sub-map, where the
+     * storage registry reads it.
      */
     private static Map<String, Object> mergeSettings(DataSource parent, Dataset dataset) {
         Map<String, Object> merged = new HashMap<>();

@@ -389,9 +389,9 @@ public class StorageProviderRegistryTests extends ESTestCase {
     }
 
     /**
-     * The node's disk cache serves only the data sources that ask for it with {@code cache: true}. The key is taken out before the
-     * storage client is built, and the choice is part of the pooled provider's key, so a caching and a non-caching data source with
-     * otherwise identical settings never share a provider.
+     * The node's disk cache serves only the datasets that ask for it with {@code cache: true}. The key is taken out before the
+     * storage client is built, and the choice is part of the pooled provider's key, so a caching and a non-caching dataset over a
+     * data source with otherwise identical settings never share a provider.
      */
     public void testOnlyADatasetThatAsksIsCached() throws Exception {
         List<Map<String, Object>> seenByFactory = new ArrayList<>();
@@ -434,6 +434,51 @@ public class StorageProviderRegistryTests extends ESTestCase {
                 assertThat(unwrap(cachedWithNothingElse), instanceOf(ByteCachedStorageProvider.class));
                 assertNotSame(unwrap(plain), unwrap(cached));
                 for (Map<String, Object> config : seenByFactory) {
+                    assertFalse("the storage client must not see " + config, config.containsKey(FileDataSourceValidator.CACHE_SETTING));
+                }
+            } finally {
+                terminate(threadPool);
+            }
+        }
+    }
+
+    /** Only the storage sub-map planning builds for a dataset can ask for the cache; a top-level key of the same name cannot. */
+    public void testTopLevelCacheKeyDoesNotTurnTheCacheOn() throws Exception {
+        try (NodeEnvironment environment = singlePathEnvironment()) {
+            ThreadPool threadPool = new TestThreadPool(getTestName(), byteCachePools());
+            try (
+                DatasetByteCache cache = DatasetByteCache.create(
+                    BYTE_CACHE_ON,
+                    environment,
+                    threadPool,
+                    EsqlPlugin.EXTERNAL_CACHE_FILL_THREAD_POOL_NAME,
+                    MeterRegistry.NOOP
+                );
+                StorageProviderRegistry registry = new StorageProviderRegistry(Settings.EMPTY)
+            ) {
+                registry.setByteCache(cache);
+                List<Map<String, Object>> seen = new ArrayList<>();
+                registry.registerFactory("stub", recordingFactory(seen));
+
+                StorageProvider topLevel = registry.createProvider(
+                    "stub",
+                    Settings.EMPTY,
+                    Map.of("endpoint", "e", FileDataSourceValidator.CACHE_SETTING, true)
+                );
+                StorageProvider overridden = registry.createProvider(
+                    "stub",
+                    Settings.EMPTY,
+                    Map.of(
+                        ExternalSourceResolver.DATASOURCE_CONFIG_KEY,
+                        Map.of("endpoint", "e"),
+                        FileDataSourceValidator.CACHE_SETTING,
+                        true
+                    )
+                );
+
+                assertThat(unwrap(topLevel), not(instanceOf(ByteCachedStorageProvider.class)));
+                assertThat(unwrap(overridden), not(instanceOf(ByteCachedStorageProvider.class)));
+                for (Map<String, Object> config : seen) {
                     assertFalse("the storage client must not see " + config, config.containsKey(FileDataSourceValidator.CACHE_SETTING));
                 }
             } finally {

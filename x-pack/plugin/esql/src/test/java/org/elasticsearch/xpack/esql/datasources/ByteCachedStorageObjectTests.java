@@ -154,6 +154,26 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         assertEquals("a cached stream and range reads inside it reach no store", 3, store.fetches.get());
     }
 
+    /** A split of an object larger than the cache is cached when the split itself fits: the guard is on the span read. */
+    public void testSplitOfAnObjectLargerThanTheCacheIsCached() throws Exception {
+        startCache(EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        FakeStore store = new FakeStore();
+        int size = 2 * CACHE_SIZE;
+        byte[] content = store.put("s3://bucket/big.csv", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/big.csv"));
+
+        long start = 4 * REGION_SIZE;
+        long length = 2 * REGION_SIZE;
+        try (InputStream in = object.newStream(start, length)) {
+            assertArrayEquals(slice(content, start, (int) length), in.readAllBytes());
+        }
+        int afterFirst = store.fetches.get();
+        try (InputStream in = object.newStream(start, length)) {
+            assertArrayEquals(slice(content, start, (int) length), in.readAllBytes());
+        }
+        assertEquals("the second read of the split must not reach the store", afterFirst, store.fetches.get());
+    }
+
     public void testRewrittenObjectIsNotServedStale() throws Exception {
         startCache(EsExecutors.DIRECT_EXECUTOR_SERVICE);
         FakeStore store = new FakeStore();

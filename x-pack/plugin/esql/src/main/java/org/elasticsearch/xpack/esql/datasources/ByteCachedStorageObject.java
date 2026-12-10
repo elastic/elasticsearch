@@ -33,6 +33,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import java.io.ByteArrayInputStream;
 import java.io.Closeable;
 import java.io.EOFException;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
@@ -53,7 +54,7 @@ import java.util.function.IntConsumer;
  * looks at the file type.
  *
  * <p>Async reads are filled by the cache's fill pool through a second delegate object, because a fill may outlive the read that
- * started it. Blocking reads ({@link #readBytes} and streams) fill their own gaps on the reading thread through this object's
+ * started it; closing this object closes that one, which ends the fills it started. Blocking reads ({@link #readBytes} and streams) fill their own gaps on the reading thread through this object's
  * delegate, so closing the stream or this object ends the fill as it would end an uncached read.
  *
  * <p>The executor an async read is given runs only reads that go around the cache. A hit completes on the calling thread and a miss
@@ -205,8 +206,8 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
             return () -> {};
         }
         (absent == 0 ? cache.counters().asyncHits : cache.counters().asyncMisses).increment();
-        // Cancelling does not abort the fill: other reads may be waiting on it, and its bytes are worth keeping. It does cancel a read
-        // that went around the cache.
+        // Cancelling the read does not abort the fill: other reads may be waiting on it, and its bytes are worth keeping. It does
+        // cancel a read that went around the cache. Closing this object ends the fill.
         return () -> {
             if (released.compareAndSet(false, true)) {
                 Releasable handle = fallbackRead.get();
@@ -345,12 +346,13 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
             countPassThrough(key);
             return delegate.newStream(position, length);
         }
-        // An object longer than the cache cannot be resident at once, so a read through it would evict its own regions.
-        if (key.fileLength() > cache.usableCapacity()) {
+        long end = length == READ_TO_END ? key.fileLength() : Math.min(key.fileLength(), Math.addExact(position, length));
+        // A span longer than the cache cannot be resident at once, so a read through it would evict its own regions. A split of a
+        // larger object is compared by its own span.
+        if (Math.max(position, end) - position > cache.usableCapacity()) {
             cache.counters().streamsTooLarge.increment();
             return delegate.newStream(position, length);
         }
-        long end = length == READ_TO_END ? key.fileLength() : Math.min(key.fileLength(), Math.addExact(position, length));
         cache.counters().streamsOpened.increment();
         CachedStream stream = new CachedStream(key, position, Math.max(position, end));
         waits.register(stream);
@@ -464,7 +466,8 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
             completion,
             () -> {
                 cache.counters().fillRequests.increment();
-                // Every failure here is the fetch's, the storage layer's runtime exceptions included, as it is for an async fill.
+                // A failure to open or read the store's stream, the storage layer's runtime exceptions included, is the fetch's and
+                // goes to the reader. A failure to write the cache file is not: the read goes around the cache, as for an async fill.
                 InputStream in;
                 try {
                     in = delegate.newStream(writeStart + relativePos, len);
@@ -473,9 +476,7 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
                 }
                 owner.register(in);
                 try (in) {
-                    copyToCache(channel, in, channelPos, relativePos, len, progressUpdater);
-                } catch (Exception e) {
-                    throw e instanceof FetchException ? e : new FetchException(e, owner);
+                    copyToCache(channel, new FetchingStream(in, owner), channelPos, relativePos, len, progressUpdater);
                 } finally {
                     owner.unregister(in);
                 }
@@ -715,6 +716,43 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
     }
 
     /** A failure of the request that fetched a gap. The reader that started the fetch gets it; readers waiting on the gap read around. */
+    /** The store's stream of a blocking fill, whose read failures are the fetch's rather than the cache file's. */
+    private static final class FetchingStream extends FilterInputStream {
+        private final Waits owner;
+
+        FetchingStream(InputStream in, Waits owner) {
+            super(in);
+            this.owner = owner;
+        }
+
+        @Override
+        public int read() throws IOException {
+            try {
+                return super.read();
+            } catch (Exception e) {
+                throw new FetchException(e, owner);
+            }
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            try {
+                return super.read(b, off, len);
+            } catch (Exception e) {
+                throw new FetchException(e, owner);
+            }
+        }
+
+        @Override
+        public long skip(long n) throws IOException {
+            try {
+                return super.skip(n);
+            } catch (Exception e) {
+                throw new FetchException(e, owner);
+            }
+        }
+    }
+
     static final class FetchException extends IOException {
         /** The {@link Waits} of the reader that started the fetch. */
         final Object origin;

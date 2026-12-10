@@ -548,8 +548,9 @@ $$$event-put-user-managed-service-account$$$
     action":"put_user_managed_service_account", "request.id":"az9a1Db5QrebDMacQ8yGKc",
     "put":{"user_managed_service_account":{"namespace":"my-app","service":"worker",
     "roles":["role1","role2"],"enabled":true,"description":"Deploys my-app",
-    "full_name":"My App Worker","initials":"MW"}}}
-    ```
+    "full_name":"My App Worker","initials":"MW"}}} <1>
+```
+1. {applies_to}`stack: ga 9.7+`
     % NOTCONSOLE
 
     ::::

@@ -323,7 +323,8 @@ public class MultiTermBreakerWeightTests extends ESTestCase {
     /** A clause served from the query cache builds nothing, so only the search that fills the cache is charged. */
     public void testClauseServedFromQueryCacheIsNotCharged() throws IOException {
         TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(-1L);
-        // One partition, so the size is the whole cache (by default LRUQueryCache splits it across 16 partitions)
+        // A single partition so that all 10 entries are usable. With the default of 16 partitions, each partition gets 10 / 16 entries,
+        // which rounds down to 0, so nothing is cached.
         LRUQueryCache queryCache = new LRUQueryCache(10, Long.MAX_VALUE, leaf -> true, Float.POSITIVE_INFINITY, 1, null);
         // Caches the multi-term clause only, not the term clause or the queries that enclose them.
         QueryCachingPolicy policy = new QueryCachingPolicy() {

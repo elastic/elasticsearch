@@ -732,8 +732,8 @@ public class PointRangeBreakerWeightTests extends ESTestCase {
     }
 
     /**
-     * A cache that accepts every leaf and never skips caching for being too costly. It has one partition, so the size is the whole
-     * cache. By default {@link LRUQueryCache} splits it across 16 partitions.
+     * A cache that accepts every leaf and never skips caching for being too costly. It uses a single partition so that all 10 entries
+     * are usable. With the default of 16 partitions, each partition gets 10 / 16 entries, which rounds down to 0, so nothing is cached.
      */
     private static LRUQueryCache newQueryCache() {
         return new LRUQueryCache(10, Long.MAX_VALUE, leaf -> true, Float.POSITIVE_INFINITY, 1, null);

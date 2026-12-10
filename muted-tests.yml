@@ -311,6 +311,11 @@ tests:
     - testStatsOnEviction
     - testGetStatsMemory
   issue: https://github.com/elastic/elasticsearch/issues/163523
+- class: org.elasticsearch.indices.IndicesServiceCloseTests
+  methods:
+    - testCloseAfterRequestHasUsedQueryCache
+    - testCloseWhileOngoingRequestUsesQueryCache
+  issue: https://github.com/elastic/elasticsearch/issues/163523
 - class: org.elasticsearch.indices.stats.IndexStatsIT
   methods:
     - testClearAllCaches

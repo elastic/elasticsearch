@@ -156,6 +156,8 @@ public class IndicesServiceCloseTests extends ESTestCase {
         assertEquals(0, indicesService.indicesRefCount.refCount());
     }
 
+    // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163523): passes only because the IndicesQueryCache close/onClose
+    // asserts are commented out. Closed shards keep their entries until LRUQueryCache#cleanUp() runs, so close leaves shardStats non-empty.
     public void testCloseAfterRequestHasUsedQueryCache() throws Exception {
         Node node = startNode();
         IndicesService indicesService = node.injector().getInstance(IndicesService.class);
@@ -194,6 +196,7 @@ public class IndicesServiceCloseTests extends ESTestCase {
         assertEquals(0L, cache.getStats(shard.shardId(), () -> 0L).getCacheSize());
     }
 
+    // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163523): see testCloseAfterRequestHasUsedQueryCache.
     public void testCloseWhileOngoingRequestUsesQueryCache() throws Exception {
         Node node = startNode();
         IndicesService indicesService = node.injector().getInstance(IndicesService.class);

@@ -144,11 +144,10 @@ public class PreParsedSpansTests extends ESTestCase {
         assertRejected(spans, M2, "span [0] ends inside a UTF-8 sequence at byte [3]");
     }
 
-    public void testTypeBytesAreIgnored() {
-        int[][] expected = { { 6, 1, 'I' }, { 28, 8, 'A' } };
-        assertDecodes("BgFJFQhB", M1, expected);
-        assertDecodes("BgEAFQj/", M1, expected);
-        assertDecodes("BgFWFQhW", M1, expected);
+    public void testAcceptsAnyTypeByte() {
+        assertDecodes("BgFJFQhB", M1, new int[][] { { 6, 1, 'I' }, { 28, 8, 'A' } });
+        assertDecodes("BgEAFQj/", M1, new int[][] { { 6, 1, 0 }, { 28, 8, 255 } });
+        assertDecodes("BgFWFQhW", M1, new int[][] { { 6, 1, 'V' }, { 28, 8, 'V' } });
     }
 
     public void testDecodeRelativeToMessageOffset() {
@@ -180,6 +179,7 @@ public class PreParsedSpansTests extends ESTestCase {
         for (int i = 0; i < expected.length; i++) {
             assertEquals("start of span " + i, expected[i][0], spans.start(i));
             assertEquals("end of span " + i, expected[i][0] + expected[i][1], spans.end(i));
+            assertEquals("type of span " + i, expected[i][2], spans.type(i));
         }
     }
 

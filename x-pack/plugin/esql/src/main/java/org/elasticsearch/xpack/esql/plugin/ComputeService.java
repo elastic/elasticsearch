@@ -169,6 +169,7 @@ import java.util.function.Function;
 import java.util.function.IntSupplier;
 import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
@@ -2831,13 +2832,19 @@ public class ComputeService {
         return Math.max(0L, directoryBytesRead.getAsLong() - bytesBefore);
     }
 
-    // public for testing
+    /**
+     * Public for testing.
+     *
+     * @param isRuntimeField whether a shard of this node reads the field of that name as a runtime field, which late
+     *                       materialization reads on the data node when {@code NESTED_EXPAND} repeats its document
+     */
     public static ReductionPlan reductionPlan(
         PlannerSettings plannerSettings,
         EsqlFlags flags,
         Configuration configuration,
         FoldContext foldCtx,
         ExchangeSinkExec originalPlan,
+        Predicate<String> isRuntimeField,
         boolean runNodeLevelReduction,
         boolean reduceNodeLateMaterialization,
         PlanTimeProfile planTimeProfile
@@ -2867,16 +2874,16 @@ public class ComputeService {
                 // In the case of TopN, the source output type is replaced since we're pulling the FieldExtractExec to the reduction node,
                 // so essentially we are splitting the TopNExec into two parts, similar to other aggregations, but unlike other
                 // aggregations, we also need the original plan, since we add the project in the reduction node.
-                LateMaterializationPlanner.planReduceDriverTopN(contextFactory, originalPlan)
+                LateMaterializationPlanner.planReduceDriverTopN(contextFactory, isRuntimeField, originalPlan)
                     // Fallback to the behavior listed below, i.e., a regular top n reduction without loading new fields.
                     .orElseGet(() -> runNodeLevelReduction ? placePlanBetweenExchanges.apply(topN.plan()) : passThroughReduction);
             case PlannerUtils.TopNReduction topN when runNodeLevelReduction -> placePlanBetweenExchanges.apply(topN.plan());
             case PlannerUtils.TopNByReduction topNBy when reduceNodeLateMaterialization -> LateMaterializationPlanner
-                .planReduceDriverTopNBy(contextFactory, originalPlan)
+                .planReduceDriverTopNBy(contextFactory, isRuntimeField, originalPlan)
                 .orElseGet(() -> runNodeLevelReduction ? placePlanBetweenExchanges.apply(topNBy.plan()) : passThroughReduction);
             case PlannerUtils.TopNByReduction topNBy when runNodeLevelReduction -> placePlanBetweenExchanges.apply(topNBy.plan());
             case PlannerUtils.LimitByReduction limitBy when reduceNodeLateMaterialization -> LateMaterializationPlanner
-                .planReduceDriverLimitBy(contextFactory, originalPlan)
+                .planReduceDriverLimitBy(contextFactory, isRuntimeField, originalPlan)
                 .orElseGet(() -> runNodeLevelReduction ? placePlanBetweenExchanges.apply(limitBy.plan()) : passThroughReduction);
             case PlannerUtils.LimitByReduction limitBy when runNodeLevelReduction -> placePlanBetweenExchanges.apply(limitBy.plan());
             // Not a TopN/TopNBy/LimitBy - must be an agg or a limit

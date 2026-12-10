@@ -323,6 +323,7 @@ public class DataNodeRequestSerializationTests extends AbstractWireSerializingTe
             received.configuration(),
             received.configuration().newFoldContext(),
             (ExchangeSinkExec) received.plan(),
+            name -> false,
             received.runNodeLevelReduction(),
             received.reductionLateMaterialization(),
             new PlanTimeProfile()

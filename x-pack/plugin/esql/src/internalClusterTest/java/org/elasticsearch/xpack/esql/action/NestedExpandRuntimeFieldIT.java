@@ -15,6 +15,9 @@ import org.elasticsearch.compute.operator.OperatorStatus;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.fetch.FetchService;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.junit.Before;
 
 import java.util.Arrays;
@@ -24,6 +27,7 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcke
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
 
 /**
@@ -131,17 +135,88 @@ public class NestedExpandRuntimeFieldIT extends AbstractEsqlIntegTestCase {
         request.profile(true);
         try (EsqlQueryResponse response = run(request)) {
             assertThat(getValuesList(response), hasSize(rows));
-            long rowsRead = 0;
-            for (DriverProfile driver : response.profile().drivers()) {
-                for (OperatorStatus operator : driver.operators()) {
-                    if (operator.operator().contains("items.calc")
-                        && operator.status() instanceof ValuesSourceReaderOperatorStatus status) {
-                        rowsRead += status.rowsReceived();
-                    }
-                }
-            }
-            assertThat(query, rowsRead, equalTo(2L));
+            assertThat(query, rowsRead(response.profile().drivers(), "items.calc"), equalTo(2L));
         }
+    }
+
+    public void testRuntimeFieldIsReadOncePerParentWhenLateMaterializationReadsTheKeptColumns() {
+        assumeTrue("the test sets pragmas", canUseQueryPragmas());
+        createTwoParents();
+        List<DriverProfile> drivers = runSortedAndLimited(false);
+        assertThat(rowsRead(drivers, "items.calc"), equalTo(2L));
+        assertThat(rowsReadBy(drivers, "node_reduce", "id"), greaterThan(0L));
+        assertThat(rowsReadBy(drivers, "data", "id"), equalTo(0L));
+    }
+
+    public void testRuntimeFieldIsReadOncePerParentWhenTheFetchPhaseReadsTheKeptColumns() {
+        assumeTrue("the test sets pragmas", canUseQueryPragmas());
+        assumeTrue("the fetch phase needs its feature flag", EsqlFlags.FETCH_PHASE_FEATURE_FLAG.isEnabled());
+        createTwoParents();
+        List<DriverProfile> drivers = runSortedAndLimited(true);
+        assertThat(rowsRead(drivers, "items.calc"), equalTo(2L));
+        assertThat(rowsReadBy(drivers, FetchService.DESCRIPTION, "items.calc"), equalTo(2L));
+        assertThat(rowsReadBy(drivers, FetchService.DESCRIPTION, "id"), equalTo(2L));
+        assertThat(rowsReadBy(drivers, "data", "id"), equalTo(0L));
+    }
+
+    /**
+     * Runs a query whose {@code SORT ... LIMIT} keeps three of the four child rows, so the columns it returns but does not sort
+     * by are read after the cut, by node-level late materialization or by the fetch phase. Both parents are among the three rows.
+     */
+    private List<DriverProfile> runSortedAndLimited(boolean fetchPhase) {
+        String query = "FROM rt | NESTED_EXPAND items | SORT items.qty | LIMIT 3 | KEEP id, items.qty, items.calc";
+        Settings pragmas = Settings.builder()
+            .put(QueryPragmas.NODE_LEVEL_REDUCTION.getKey(), true)
+            .put(QueryPragmas.FETCH_PHASE.getKey(), fetchPhase)
+            .build();
+        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(query).pragmas(new QueryPragmas(pragmas)).profile(true);
+        request.acceptedPragmaRisks(true);
+        try (EsqlQueryResponse response = run(request)) {
+            List<List<Object>> rows = getValuesList(response);
+            assertThat(rows, hasSize(3));
+            for (List<Object> row : rows) {
+                assertThat(row.get(2), equalTo(List.of(3L, 4L)));
+            }
+            return response.profile().drivers();
+        }
+    }
+
+    private static long rowsRead(List<DriverProfile> drivers, String field) {
+        long rowsRead = 0;
+        for (DriverProfile driver : drivers) {
+            rowsRead += rowsRead(driver, field);
+        }
+        return rowsRead;
+    }
+
+    private static long rowsReadBy(List<DriverProfile> drivers, String description, String field) {
+        long rowsRead = 0;
+        for (DriverProfile driver : drivers) {
+            if (driver.description().equals(description)) {
+                rowsRead += rowsRead(driver, field);
+            }
+        }
+        return rowsRead;
+    }
+
+    private static long rowsRead(DriverProfile driver, String field) {
+        long rowsRead = 0;
+        for (OperatorStatus operator : driver.operators()) {
+            if (readsField(operator.operator(), field) && operator.status() instanceof ValuesSourceReaderOperatorStatus status) {
+                rowsRead += status.rowsReceived();
+            }
+        }
+        return rowsRead;
+    }
+
+    /** Whether a {@code ValuesSourceReaderOperator[fields = [a, b]]} reads {@code field}. */
+    private static boolean readsField(String operator, String field) {
+        int start = operator.indexOf("[fields = [");
+        if (operator.startsWith("ValuesSourceReaderOperator") == false || start < 0) {
+            return false;
+        }
+        String fields = operator.substring(start + "[fields = [".length(), operator.indexOf(']', start + "[fields = [".length()));
+        return Arrays.asList(fields.split(", ")).contains(field);
     }
 
     public void testRuntimeFieldBeforeTheExpansion() {

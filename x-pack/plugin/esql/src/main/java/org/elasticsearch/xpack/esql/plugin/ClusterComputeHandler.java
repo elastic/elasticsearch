@@ -336,6 +336,7 @@ final class ClusterComputeHandler implements TransportRequestHandler<ClusterComp
             configuration,
             configuration.newFoldContext(),
             plan,
+            name -> false,
             true,
             false,
             configuration.profile() ? new PlanTimeProfile() : null

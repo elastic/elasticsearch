@@ -21,6 +21,8 @@ import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.xpack.core.enrich.EnrichPolicy;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerTests;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlightIndexKey;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -283,6 +285,7 @@ public class PlanFetchTests extends ESTestCase {
             configuration,
             configuration.newFoldContext(),
             dataNodePlan,
+            name -> false,
             true,
             true,
             null
@@ -392,6 +395,20 @@ public class PlanFetchTests extends ESTestCase {
         FetchExec fetch = single(plan, FetchExec.class);
         assertThat(names(fetch.fetchedAttributes()), equalTo(List.of("first_name")));
         assertThat(names(fetch.child().output()), equalTo(List.of("_doc", "hire_date", "languages")));
+    }
+
+    /**
+     * {@code NESTED_EXPAND} before the cut repeats the parent document on each child row, and every row keeps the
+     * {@code _doc} of its parent. The fetch loads each document once for all the rows that carry it, so a runtime field
+     * of the parent is fetched like the other columns: its script runs once per parent, and every child row of a parent
+     * gets the same value.
+     */
+    public void testRuntimeFieldOfTheParentAfterNestedExpandIsFetched() {
+        assumeTrue("NESTED_EXPAND is snapshot-only", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        PhysicalPlan plan = plan(nested(), "FROM ne_rt | NESTED_EXPAND items | SORT items.sku | LIMIT 10 | KEEP id, items.sku, items.calc");
+        FetchExec fetch = single(plan, FetchExec.class);
+        assertThat(names(fetch.fetchedAttributes()), containsInAnyOrder("id", "items.calc"));
+        assertThat(names(fetch.child().output()), equalTo(List.of("_doc", "items.sku")));
     }
 
     /**
@@ -592,6 +609,11 @@ public class PlanFetchTests extends ESTestCase {
     private static PhysicalPlan plan(TestAnalyzer analyzer, String query, EsqlFlags flags, Configuration configuration) {
         TestPlannerOptimizer optimizer = new TestPlannerOptimizer(configuration, analyzer.buildAnalyzer(), flags);
         return optimizer.distributedPlan(query);
+    }
+
+    /** The nested indices of {@link AnalyzerNestedExpandTests}. {@code ne_rt} defines a runtime {@code items.calc}. */
+    private static TestAnalyzer nested() {
+        return AnalyzerNestedExpandTests.nestedAnalyzer(TransportVersion.current());
     }
 
     /**

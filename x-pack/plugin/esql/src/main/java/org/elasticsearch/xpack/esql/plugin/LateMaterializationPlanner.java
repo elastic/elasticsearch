@@ -18,10 +18,12 @@ import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.local.ReplaceFieldWithConstantOrNull;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.InsertFieldExtraction;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushTopNToSource;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.ReadParentFieldsBeforeNestedExpand;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.ReplaceSourceAttributes;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
@@ -29,6 +31,7 @@ import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EstimatesRowSize;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSourceExec;
+import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitByExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
@@ -41,6 +44,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 /**
 * Modify a {@link Project} that follows a {@link TopN} such that it tries to minimize field extraction on the data driver.
@@ -84,9 +88,10 @@ import java.util.function.Function;
 class LateMaterializationPlanner {
     public static Optional<ReductionPlan> planReduceDriverTopN(
         Function<SearchStats, LocalPhysicalOptimizerContext> contextFactory,
+        Predicate<String> isRuntimeField,
         ExchangeSinkExec originalPlan
     ) {
-        SetupContext ctx = buildSetupContext(contextFactory, originalPlan);
+        SetupContext ctx = buildSetupContext(contextFactory, isRuntimeField, originalPlan);
         if (ctx == null || !(ctx.pipelineBreaker instanceof TopN topN)) {
             return Optional.empty();
         }
@@ -124,9 +129,10 @@ class LateMaterializationPlanner {
      */
     public static Optional<ReductionPlan> planReduceDriverTopNBy(
         Function<SearchStats, LocalPhysicalOptimizerContext> contextFactory,
+        Predicate<String> isRuntimeField,
         ExchangeSinkExec originalPlan
     ) {
-        SetupContext ctx = buildSetupContext(contextFactory, originalPlan);
+        SetupContext ctx = buildSetupContext(contextFactory, isRuntimeField, originalPlan);
         if (ctx == null || !(ctx.pipelineBreaker instanceof TopNBy topNBy)) {
             return Optional.empty();
         }
@@ -163,9 +169,10 @@ class LateMaterializationPlanner {
      */
     public static Optional<ReductionPlan> planReduceDriverLimitBy(
         Function<SearchStats, LocalPhysicalOptimizerContext> contextFactory,
+        Predicate<String> isRuntimeField,
         ExchangeSinkExec originalPlan
     ) {
-        SetupContext ctx = buildSetupContext(contextFactory, originalPlan);
+        SetupContext ctx = buildSetupContext(contextFactory, isRuntimeField, originalPlan);
         if (ctx == null || !(ctx.pipelineBreaker instanceof LimitBy limitBy)) {
             return Optional.empty();
         }
@@ -195,9 +202,12 @@ class LateMaterializationPlanner {
      * Extracts the common setup shared by all three {@code planReduceDriver*} methods: fragment and project extraction,
      * {@code _doc} attribute discovery, {@link EsRelation} patching, and the defensive doc-survives check.
      * Returns {@code null} if any prerequisite is missing (callers must also check the {@code pipelineBreaker} type).
+     *
+     * @param isRuntimeField whether a shard of this node reads the field of that name as a runtime field
      */
     private static SetupContext buildSetupContext(
         Function<SearchStats, LocalPhysicalOptimizerContext> contextFactory,
+        Predicate<String> isRuntimeField,
         ExchangeSinkExec originalPlan
     ) {
         if (!(originalPlan.child() instanceof FragmentExec fragmentExec)) {
@@ -210,7 +220,12 @@ class LateMaterializationPlanner {
         LogicalPlan pipelineBreaker = topLevelProject.child();
         LocalPhysicalOptimizerContext context = contextFactory.apply(SEARCH_STATS_LATE_MATERIALIZATION_REPLACEMENT);
 
-        List<Attribute> physicalPlanOutput = toNonOptimizedPhysicalDataPlan(pipelineBreaker, context).output();
+        List<Attribute> physicalPlanOutput = new ArrayList<>(toNonOptimizedPhysicalDataPlan(pipelineBreaker, context).output());
+        for (Attribute attribute : runtimeFieldsOfRepeatedParents(pipelineBreaker, topLevelProject, isRuntimeField)) {
+            if (physicalPlanOutput.contains(attribute) == false) {
+                physicalPlanOutput.add(attribute);
+            }
+        }
         Attribute doc = physicalPlanOutput.stream().filter(EsQueryExec::isDocAttribute).findFirst().orElse(null);
         if (doc == null) {
             return null;
@@ -235,6 +250,47 @@ class LateMaterializationPlanner {
     }
 
     /**
+     * The runtime fields among the columns of the fragment that are named under the nested path of a {@code NESTED_EXPAND} before
+     * the cut, which repeats each parent document on its child rows. The node reduction reads a deferred column by the {@code _doc} of each row that survives the cut, and each
+     * child row carries the {@code _doc} of its parent, so a runtime field read there would run its script once per child row, and a
+     * script that is not deterministic would give the children of one parent different values. The data node reads and sends these
+     * instead, once per parent, which {@link ReadParentFieldsBeforeNestedExpand} reads before the expansion.
+     */
+    private static AttributeSet runtimeFieldsOfRepeatedParents(
+        LogicalPlan pipelineBreaker,
+        Project topLevelProject,
+        Predicate<String> isRuntimeField
+    ) {
+        List<NestedExpand> expansions = pipelineBreaker.collect(NestedExpand.class);
+        if (expansions.isEmpty()) {
+            return AttributeSet.EMPTY;
+        }
+        AttributeSet.Builder runtimeFields = AttributeSet.builder();
+        for (Attribute attribute : topLevelProject.output()) {
+            if (attribute instanceof FieldAttribute field && isRuntimeFieldOfARepeatedParent(field, expansions, isRuntimeField)) {
+                runtimeFields.add(field);
+            }
+        }
+        return runtimeFields.build();
+    }
+
+    private static boolean isRuntimeFieldOfARepeatedParent(
+        FieldAttribute field,
+        List<NestedExpand> expansions,
+        Predicate<String> isRuntimeField
+    ) {
+        String name = field.fieldName().string();
+        for (NestedExpand expand : expansions) {
+            if (expand.expanded().contains(field) == false
+                && ReadParentFieldsBeforeNestedExpand.isNamedUnderNestedPath(expand.path(), name)
+                && isRuntimeField.test(name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Builds the final {@link ReductionPlan} from the common context, the filtered {@code expectedDataOutput},
      * and a caller-supplied function that wires the specific exec node (e.g. {@link TopNExec}) to the exchange source.
      */
@@ -250,11 +306,33 @@ class LateMaterializationPlanner {
 
         PhysicalPlan reductionPlan = reductionPlanTransformer.apply(
             toNonOptimizedPhysicalDataPlan(ctx.fragmentExec.fragment(), ctx.context)
-        );
+        ).transformUp(FieldExtractExec.class, LateMaterializationPlanner::readOnlyWhatTheDataNodeDoesNotSend);
         PhysicalPlan sizedReductionPlan = EstimatesRowSize.estimateRowSize(updatedFragmentExec.estimatedRowSize(), reductionPlan);
         return new ReductionPlan(originalPlan.replaceChild(sizedReductionPlan), updatedDataPlan);
     }
 
+    /**
+     * A read in the node reduction of the columns its input does not have yet. The data node sends the columns of
+     * {@link #runtimeFieldsOfRepeatedParents}, which the plan of the fragment reads after the cut.
+     */
+    private static PhysicalPlan readOnlyWhatTheDataNodeDoesNotSend(FieldExtractExec extract) {
+        AttributeSet received = extract.child().outputSet();
+        List<Attribute> missing = new ArrayList<>();
+        for (Attribute attribute : extract.attributesToExtract()) {
+            if (received.contains(attribute) == false) {
+                missing.add(attribute);
+            }
+        }
+        if (missing.size() == extract.attributesToExtract().size()) {
+            return extract;
+        }
+        return missing.isEmpty() ? extract.child() : extract.withAttributesToExtract(missing);
+    }
+
+    /**
+     * @param physicalPlanOutput the columns the data node can send: the output of the plan up to the cut, and the columns of
+     *                           {@link #runtimeFieldsOfRepeatedParents}
+     */
     private record SetupContext(
         FragmentExec fragmentExec,
         Project topLevelProject,

@@ -965,6 +965,7 @@ public abstract class GoldenTestCase extends ESTestCase {
                             configuration,
                             configuration.newFoldContext(),
                             sink,
+                            name -> false,
                             true,
                             true,
                             new PlanTimeProfile()

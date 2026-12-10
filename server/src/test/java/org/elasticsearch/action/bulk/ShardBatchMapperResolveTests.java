@@ -247,9 +247,10 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
             if (rootFalse) {
                 b.field("dynamic", "false");
             }
+            // An enabled:false object is ignored in strict columnar modes, so the disabled prefix is declared directly.
+            b.startObject("prefix_properties").startObject("off").field("enabled", false).endObject().endObject();
             b.startObject("properties");
             b.startObject("known").field("type", "keyword").endObject();
-            b.startObject("off").field("type", "object").field("enabled", false).endObject();
             b.endObject();
         });
         final MapperService ms = rootFalse
@@ -1190,11 +1191,11 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
                 b.field("path_match", "off.*").field("match_mapping_type", "object");
                 b.startObject("mapping").field("type", "flattened").endObject();
                 b.endObject().endObject().endArray();
-                b.startObject("properties");
                 if (disabledObject) {
-                    b.startObject("off").field("type", "object").field("enabled", false).endObject();
+                    // An enabled:false object is ignored in strict columnar modes, so the disabled prefix is declared directly.
+                    b.startObject("prefix_properties").startObject("off").field("enabled", false).endObject().endObject();
                 }
-                b.endObject();
+                b.startObject("properties").endObject();
             });
             final MapperService ms = disabledObject
                 ? columnarMapperService(logsdbColumnar, mapping)

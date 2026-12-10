@@ -358,10 +358,10 @@ public class MappingBuilderNormalizeTests extends MapperServiceTestCase {
     }
 
     /**
-     * A disabled object drops everything below it, so the settings of the objects it held are not recorded by prefix: a longer
+     * A disabled object are not considered, so the settings of the objects it held are forcibly recorded by prefix: a longer
      * prefix inside the disabled one would let a field there be mapped dynamically.
      */
-    public void testPrefixPropertiesBelowADisabledObjectAreNotRecorded() throws IOException {
+    public void testPrefixPropertiesBelowADisabledObjectAreRecorded() throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
         MapperService mapperService = createMapperService(settings, mapping(b -> {}));
         String disabledObject = """
@@ -383,8 +383,13 @@ public class MappingBuilderNormalizeTests extends MapperServiceTestCase {
             .build(MergeReason.MAPPING_UPDATE)
             .getRoot();
 
-        assertThat(root.getPrefixProperties().get("foo").enabled(), equalTo(false));
-        assertNull(root.getPrefixProperties().get("foo.bar"));
+        assertWarnings(
+            "[enabled: false] is not supported on object [foo] in [columnar] index mode and is ignored; the setting is removed"
+                + " from the mapping"
+        );
+        // enabled:false is ignored, so foo is a plain object: it records nothing itself and what is below it is recorded as usual.
+        assertNull(root.getPrefixProperties().get("foo"));
+        assertThat(root.getPrefixProperties().get("foo.bar").dynamic(), equalTo(ObjectMapper.Dynamic.TRUE));
     }
 
     /**

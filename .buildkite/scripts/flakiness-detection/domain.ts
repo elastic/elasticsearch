@@ -247,7 +247,7 @@ export const DEFAULT_AGENT_CONFIG: AgentConfig = {
 // ---------------------------------------------------------------------------
 
 /** Makes proven flakiness fail every PR build; BLOCKING_LABELS is then a no-op. */
-export const BLOCK_ALL_PRS = false;
+export const BLOCK_ALL_PRS = true;
 
 /**
  * PR labels that make flakiness detection blocking. A team opts in by adding its GitHub label here.

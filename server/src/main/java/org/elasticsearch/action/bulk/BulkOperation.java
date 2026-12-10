@@ -504,10 +504,7 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
                     boolean redactSeqNo = indexMetadata.sequenceNumbersDisabled(clusterService.getSettings());
                     Releasable heldBatch = undispatchedBatches.remove(shardId);
                     Releasable ref = bulkItemRequestCompleteRefCount.acquire();
-                    Releasable releaseOnFinish = () -> {
-                        Releasables.closeExpectNoException(heldBatch);
-                        ref.close();
-                    };
+                    Releasable releaseOnFinish = () -> Releasables.closeExpectNoException(heldBatch, ref);
                     executeBulkShardRequest(bulkShardRequest, project.id(), releaseOnFinish, redactSeqNo);
                 }
             }

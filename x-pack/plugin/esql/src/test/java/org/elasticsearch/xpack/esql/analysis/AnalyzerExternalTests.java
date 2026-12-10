@@ -20,6 +20,8 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceMetadata;
@@ -32,6 +34,7 @@ import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
@@ -790,6 +793,88 @@ public class AnalyzerExternalTests extends ESTestCase {
         assertThat("both relations must resolve", columnsByDataset.keySet(), equalTo(Set.of("sales_csv", "sales_tsv")));
         assertThat("the csv read must carry the csv schema", columnsByDataset.get("sales_csv"), equalTo(List.of("from_csv")));
         assertThat("the tsv read must carry the tsv schema", columnsByDataset.get("sales_tsv"), equalTo(List.of("from_tsv")));
+    }
+
+    /**
+     * One dataset read twice in one query: the two relations share their attributes.
+     */
+    public void testSameDatasetTwiceSharesAttributes() {
+        LogicalPlan analyzed = analyzeUnionOf("sales", "sales");
+
+        List<ExternalRelation> relations = new ArrayList<>();
+        analyzed.forEachDown(ExternalRelation.class, relations::add);
+        assertThat(relations, hasSize(2));
+        assertThat(relations.get(0).output().stream().map(Attribute::name).toList(), equalTo(List.of("id", "name")));
+        assertThat(
+            relations.get(1).output().stream().map(Attribute::id).toList(),
+            equalTo(relations.get(0).output().stream().map(Attribute::id).toList())
+        );
+    }
+
+    /**
+     * One read of each of {@code first} and {@code second}, both with columns {@code id} and {@code name}, under one
+     * {@link UnionAll}, analyzed.
+     */
+    private LogicalPlan analyzeUnionOf(String first, String second) {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+        Map<String, Object> firstConfig = datasetConfig(first);
+        Map<String, Object> secondConfig = datasetConfig(second);
+        Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
+        for (Map<String, Object> config : List.of(firstConfig, secondConfig)) {
+            sources.put(
+                new ExternalSourceSpec(S3_PATH, config),
+                resolvedSourceWith(List.of(referenceAttribute("id", LONG), referenceAttribute("name", KEYWORD)))
+            );
+        }
+        ExternalSourceResolution resolution = new ExternalSourceResolution(sources);
+        LogicalPlan plan = TEST_PARSER.parseQuery("FROM sales")
+            .transformUp(
+                UnresolvedRelation.class,
+                r -> new UnionAll(
+                    r.source(),
+                    List.of(externalRelation(r.source(), firstConfig, first), externalRelation(r.source(), secondConfig, second)),
+                    List.of()
+                )
+            );
+
+        return analyzer().externalSourceResolution(resolution).buildAnalyzer().analyze(plan);
+    }
+
+    private static Map<String, Object> datasetConfig(String dataset) {
+        return Map.of("format", "csv", ExternalSourceResolver.DATASET_CONTEXT_KEY, Map.of("dataset", dataset));
+    }
+
+    public void testDatasetFieldsAsAttributes() {
+        List<DatasetField> fields = List.of(DatasetField.value("id", LONG, false), DatasetField.value("name", KEYWORD, true));
+
+        List<Attribute> first = Analyzer.datasetFieldsAsAttributes(Source.EMPTY, fields);
+        List<Attribute> second = Analyzer.datasetFieldsAsAttributes(Source.EMPTY, fields);
+
+        assertThat(first.stream().map(Attribute::name).toList(), equalTo(List.of("id", "name")));
+        assertThat(first.stream().map(Attribute::dataType).toList(), equalTo(List.of(LONG, KEYWORD)));
+        assertThat(first.get(0).nullable(), equalTo(Nullability.FALSE));
+        assertThat(first.get(1).nullable(), equalTo(Nullability.TRUE));
+        for (int i = 0; i < first.size(); i++) {
+            assertThat(first.get(i), instanceOf(ReferenceAttribute.class));
+            assertFalse(first.get(i).synthetic());
+            assertNotEquals("each call makes attributes with ids of their own", first.get(i).id(), second.get(i).id());
+        }
+    }
+
+    /**
+     * The attributes carry the given source.
+     */
+    public void testDatasetFieldsAsAttributesKeepsSource() {
+        Source source = new Source(1, 5, "id");
+
+        List<Attribute> attributes = Analyzer.datasetFieldsAsAttributes(source, List.of(DatasetField.value("id", LONG, false)));
+
+        assertThat(attributes, hasSize(1));
+        assertThat(attributes.get(0).source(), equalTo(source));
+    }
+
+    public void testDatasetFieldsAsAttributesOfNoFields() {
+        assertThat(Analyzer.datasetFieldsAsAttributes(Source.EMPTY, List.of()), equalTo(List.of()));
     }
 
     /** An {@link UnresolvedExternalRelation} on {@link #S3_PATH} under {@code config}, as DatasetRewriter builds one. */

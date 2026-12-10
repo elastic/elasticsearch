@@ -133,6 +133,27 @@ public class DatasetRewriterTests extends ESTestCase {
         }
     }
 
+    /** A data source cannot turn the cache on for its datasets: only the dataset's own choice reaches the storage configuration. */
+    public void testDataSourceCacheSettingIsNotInherited() {
+        DataSource parent = dataSource(
+            "s3_parent",
+            Map.of("region", new DataSourceSetting("us-east-1", false), FileDataSourceValidator.CACHE_SETTING, new DataSourceSetting(true, false))
+        );
+        Dataset dataset = new Dataset(
+            "logs",
+            new DataSourceReference("s3_parent"),
+            "s3://logs/*.parquet",
+            null,
+            Map.of("format", "parquet")
+        );
+        ProjectMetadata project = projectWith(Map.of("s3_parent", parent), Map.of("logs", dataset));
+
+        UnresolvedExternalRelation out = (UnresolvedExternalRelation) rewrite(relationOf("logs"), project);
+
+        assertThat(datasourceParamValue(out, FileDataSourceValidator.CACHE_SETTING), nullValue());
+        assertFalse(FileDataSourceValidator.cacheRequested(ExternalSourceResolver.storageConfig(out.config())));
+    }
+
     /** A dataset that does not ask for the cache adds nothing to the storage configuration. */
     public void testDatasetWithoutCacheChoiceLeavesTheStorageConfigurationAlone() {
         DataSource parent = dataSource("s3_parent", Map.of());

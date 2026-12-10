@@ -765,8 +765,10 @@ public final class DatasetRewriter {
             for (Map.Entry<String, DataSourceSetting> e : parent.settings()) {
                 dsSettings.put(e.getKey(), e.getValue().secret() ? e.getValue().rawValue() : e.getValue().nonSecretValue());
             }
-            // region is a dataset-level key; a data-source-level value is never inherited.
+            // region is a dataset-level key; a data-source-level value is never inherited. Nor is cache: whether to cache is
+            // the dataset's choice, set below.
             dsSettings.remove("region");
+            dsSettings.remove(FileDataSourceValidator.CACHE_SETTING);
             merged.put(ExternalSourceResolver.DATASOURCE_CONFIG_KEY, dsSettings);
         }
         // Whether to read through the node's disk cache is the dataset's choice, but the storage registry is what acts on it, and

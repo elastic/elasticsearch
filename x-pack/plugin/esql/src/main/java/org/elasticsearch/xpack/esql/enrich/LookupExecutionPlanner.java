@@ -46,6 +46,7 @@ import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -538,7 +539,7 @@ public class LookupExecutionPlanner {
             Warnings warnings = lookupDriverContext.createWarnings(planSource);
             QueryBuilder rewrittenQuery = rewriteQuery(query, searchExecutionContext);
 
-            LookupEnrichQueryGenerator queryList = getBulkKeywordQueryGenerator(warnings);
+            LookupEnrichQueryGenerator queryList = getBulkKeywordQueryGenerator(searchExecutionContext, warnings);
             if (queryList == null) {
                 queryList = queryListFromPlanFactory.create(
                     matchFields,
@@ -564,18 +565,13 @@ public class LookupExecutionPlanner {
         }
 
         @Nullable
-        private LookupEnrichQueryGenerator getBulkKeywordQueryGenerator(Warnings warnings) {
-
-            if (bulkLookupLeft != null) {
-                int matchChannelOffset = -1;
+        private LookupEnrichQueryGenerator getBulkKeywordQueryGenerator(SearchExecutionContext context, Warnings warnings) {
+            if (bulkLookupLeft != null && bulkLookupRight instanceof FieldAttribute rightField) {
                 for (int i = 0; i < matchFields.size(); i++) {
                     if (matchFields.get(i).fieldName().equals(bulkLookupLeft.name())) {
-                        matchChannelOffset = i;
-                        break;
+                        MappedFieldType fieldType = context.getFieldType(rightField.fieldName().string());
+                        return fieldType == null ? null : new BulkLookupQueryGenerator(fieldType.name(), i, warnings);
                     }
-                }
-                if (matchChannelOffset != -1) {
-                    return new BulkLookupQueryGenerator(bulkLookupRight.name(), matchChannelOffset, warnings);
                 }
             }
             return null;

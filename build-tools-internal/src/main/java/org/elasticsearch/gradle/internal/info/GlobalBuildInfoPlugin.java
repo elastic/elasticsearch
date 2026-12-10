@@ -348,6 +348,9 @@ public class GlobalBuildInfoPlugin implements Plugin<Project> {
 
         String runtimeJavaProperty = System.getProperty("runtime.java");
         if (runtimeJavaProperty != null) {
+            if (runtimeJavaProperty.startsWith("next")) {
+                runtimeJavaProperty = (Integer.parseInt(bundledJdkMajorVersion) + 1) + runtimeJavaProperty.substring("next".length());
+            }
             if (runtimeJavaProperty.toLowerCase().endsWith("-pre")) {
                 // handle pre-release builds differently due to lack of support in Gradle toolchain service
                 // we resolve them using JdkDownloadPlugin for now.

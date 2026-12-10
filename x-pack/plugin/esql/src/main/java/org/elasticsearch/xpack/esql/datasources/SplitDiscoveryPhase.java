@@ -1055,7 +1055,9 @@ public final class SplitDiscoveryPhase {
         if (result.resume() != null) {
             // Seed must list the next page without the copied fileList (dropCopiedListingState clears it).
             SplitDiscoveryContext seed = context.withScanFileSet(FileList.EMPTY).withPagedListing(true);
-            exec = exec.withListingContinuation(new ListingContinuation(seed, result.resume()));
+            exec = exec.withListingContinuation(
+                new ListingContinuation(seed, result.resume(), ExternalPlanningIo.current(), result.planningReservation())
+            );
         }
         // Before the branches, because what discovery warns about does not depend on whether it produced splits.
         // A partition value the dataset's own type cannot hold reads null in the answer, and that is as true of a

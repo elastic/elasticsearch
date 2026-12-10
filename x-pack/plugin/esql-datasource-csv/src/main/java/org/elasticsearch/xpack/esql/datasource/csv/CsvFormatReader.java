@@ -55,6 +55,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.core.util.DateUtils;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
+import org.elasticsearch.xpack.esql.datasources.SchemaSampleStream;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SyntheticColumns;
 import org.elasticsearch.xpack.esql.datasources.TextAggregatePushdownSupport;
@@ -1839,17 +1840,16 @@ public class CsvFormatReader implements SegmentableFormatReader {
     private InferredSchema readSchema(StorageObject object, Consumer<String> warningSink, Consumer<WidenedColumn> widenedColumnSink)
         throws IOException {
         String sourceLocation = object.path().objectName();
-        InputStream stream = object.newStream();
-        // Abort rather than close: providers like S3 drain remaining bytes on close() to reuse
-        // the connection. We read only the schema prefix of what may be a multi-GB file, so
-        // draining would block for the full object transfer time. Schema results are cached,
-        // so discarding the connection here is acceptable. The abort is wrapped in a Closeable
-        // so try-with-resources attaches any abort-time error as a suppressed exception on the
-        // primary failure rather than replacing it.
-        try (stream) {
+        InputStream stream = SchemaSampleStream.open(object, schemaSampleBytes);
+        // A finished sample drains a short tail so the connection can return to the pool. A leftover
+        // past the pool threshold is dropped. A typed header, and a failed sample, abort.
+        boolean drain = false;
+        try {
             CsvLogicalRecordReader recordReader = openLeadingRecords(stream);
             if (options.headerRow() == false) {
-                return inferSchemaWithSyntheticNames(recordReader, sourceLocation, warningSink, widenedColumnSink);
+                InferredSchema inferred = inferSchemaWithSyntheticNames(recordReader, sourceLocation, warningSink, widenedColumnSink);
+                drain = true;
+                return inferred;
             }
             String headerLine = consumeHeaderLine(recordReader);
             if (headerLine == null) {
@@ -1871,7 +1871,10 @@ public class CsvFormatReader implements SegmentableFormatReader {
             }
             InferredSchema inferred = inferSchemaFromSample(headerLine, recordReader, sourceLocation, warningSink, widenedColumnSink);
             checkUniqueAttributeNames(inferred.schema());
+            drain = true;
             return inferred;
+        } finally {
+            SchemaSampleStream.release(stream, drain);
         }
     }
 

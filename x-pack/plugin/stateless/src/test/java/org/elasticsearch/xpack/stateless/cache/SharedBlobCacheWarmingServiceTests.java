@@ -8,8 +8,6 @@
 package org.elasticsearch.xpack.stateless.cache;
 
 import org.apache.lucene.codecs.CodecUtil;
-import org.apache.lucene.codecs.PostingsFormat;
-import org.apache.lucene.codecs.lucene104.Lucene104Codec;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.StringField;
@@ -32,6 +30,7 @@ import org.elasticsearch.blobcache.shared.DefaultEvictionPolicy;
 import org.elasticsearch.blobcache.shared.EvictionPolicy;
 import org.elasticsearch.blobcache.shared.SharedBlobCacheService;
 import org.elasticsearch.blobcache.shared.SharedBytes;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.project.TestProjectResolvers;
 import org.elasticsearch.cluster.routing.ShardRoutingState;
 import org.elasticsearch.cluster.routing.TestShardRouting;
@@ -42,10 +41,12 @@ import org.elasticsearch.common.blobstore.OperationPurpose;
 import org.elasticsearch.common.blobstore.support.FilterBlobContainer;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
+import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.core.AbstractRefCounted;
@@ -53,9 +54,13 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.env.TestEnvironment;
+import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.index.MapperTestUtils;
+import org.elasticsearch.index.codec.CodecService;
 import org.elasticsearch.index.codec.postings.IdES812PostingsFormat;
 import org.elasticsearch.index.codec.postings.IdLucene104PostingsFormat;
 import org.elasticsearch.index.mapper.IdFieldMapper;
+import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.Uid;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardState;
@@ -70,6 +75,7 @@ import org.elasticsearch.telemetry.instrumentation.HttpServerInstrumentation;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.telemetry.tracing.Tracer;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.StatelessThreadPools;
 import org.elasticsearch.xpack.stateless.TestUtils;
@@ -2706,23 +2712,29 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
     }
 
     public void testIdLookupPreWarmingOfIdTermsDictionary() throws Exception {
-        final boolean separateIdDictionary = randomBoolean();
+        final var indexVersion = randomFrom(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.ID_FIELD_OWN_POSTINGS_FILES),
+            IndexVersions.ID_FIELD_OWN_POSTINGS_FILES
+        );
+        final var indexSettings = Settings.builder().put(IndexMetadata.SETTING_VERSION_CREATED, indexVersion).build();
+        // With the `_id` bloom filter disabled, an older version (before `ID_FIELD_OWN_POSTINGS_FILES`)
+        // shares its `.tim` file between `_id` and `other`. With the filter enabled, it writes a separate `.tim` for `_id`.
+        final boolean bloomFilterEnabled = randomBoolean();
         final boolean alsoPrewarmIdDictionary = randomBoolean();
         final long regionSize = SharedBytes.PAGE_SIZE;
-        final var codec = new Lucene104Codec() {
-            @Override
-            public PostingsFormat getPostingsFormatForField(String field) {
-                if (separateIdDictionary && IdFieldMapper.NAME.equals(field)) {
-                    return new IdLucene104PostingsFormat();
-                }
-                return super.getPostingsFormatForField(field);
-            }
-        };
 
         try (
             var node = createFakeNodeForPreWarming(ByteSizeValue.ofMb(16), regionSize, regionSize, true, alsoPrewarmIdDictionary);
-            var dir = newDirectory()
+            var dir = newDirectory();
+            var mapperService = MapperTestUtils.newMapperService(xContentRegistry(), createTempDir(), indexSettings, "test")
         ) {
+            mapperService.merge(
+                MapperService.SINGLE_MAPPING_NAME,
+                new CompressedXContent(Map.of("_doc", Map.of("_id", Map.of("bloom_filter", bloomFilterEnabled)))),
+                MapperService.MergeReason.MAPPING_UPDATE
+            );
+
+            final var codec = CodecService.createESDefaultCodec(mapperService, BigArrays.NON_RECYCLING_INSTANCE, null);
             try (var writer = new IndexWriter(dir, new IndexWriterConfig().setCodec(codec).setUseCompoundFile(false))) {
 
                 // docs have 2 fields: `_id` and `other`
@@ -2750,11 +2762,23 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
             final var idTermsDictionary = "_0_" + IdLucene104PostingsFormat.NAME + "_0.tim";
             final var otherTermsDictionary = "_0_Lucene104_0.tim";
+            final Set<String> expectedDictionaries;
+            if (indexVersion.onOrAfter(IndexVersions.ID_FIELD_OWN_POSTINGS_FILES)) {
+                // at this version and above, we create a file for the `_id` field
+                expectedDictionaries = Set.of(idTermsDictionary, otherTermsDictionary);
+            } else if (bloomFilterEnabled) {
+                // in an older version with the bloom filter enabled, we still have a different `.tim` file for the `_id` field
+                // but not of the format `_*_Id*_*.tim`
+                expectedDictionaries = Set.of("_0_0.tim", otherTermsDictionary);
+            } else {
+                // in an older version without the bloom filter enabled, we have a single `.tim` file
+                // for both the `_id` and the `other` field
+                expectedDictionaries = Set.of(otherTermsDictionary);
+            }
+
             final var termsDictionaries = commitFiles.keySet().stream().filter(name -> name.endsWith(".tim")).collect(Collectors.toSet());
-            assertEquals(
-                separateIdDictionary ? Set.of(idTermsDictionary, otherTermsDictionary) : Set.of(otherTermsDictionary),
-                termsDictionaries
-            );
+            assertEquals(expectedDictionaries, termsDictionaries);
+            assertEquals(bloomFilterEnabled, commitFiles.keySet().stream().anyMatch(name -> name.endsWith(".bfi")));
 
             final var commit = new StatelessCompoundCommit(
                 node.shardId,

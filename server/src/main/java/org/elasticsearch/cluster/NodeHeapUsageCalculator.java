@@ -17,7 +17,6 @@ import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
 
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
@@ -216,28 +215,6 @@ public final class NodeHeapUsageCalculator {
 
         private NodeHeapUsageComponents result() {
             return new NodeHeapUsageComponents(Math.addExact(shardHeapUsageExcludingPostings, indexHeapUsage), postingsHeapUsage);
-        }
-    }
-
-    /**
-     * The heap each index contributes to a node hosting it. Mapping updates can reach shards at different times, so use the largest
-     * reported estimate to avoid underestimating the index overhead when a shard's metrics are missing or stale. An index with no
-     * reported shard metrics uses the default index overhead.
-     */
-    record IndexHeapUsages(Map<Index, Long> perIndex, long defaultIndexHeapUsage) {
-
-        static IndexHeapUsages of(ShardHeapUsageEstimates shardHeapUsageEstimates) {
-            return of(shardHeapUsageEstimates.perShard(), shardHeapUsageEstimates.defaultForShardsWithoutMetrics());
-        }
-
-        static IndexHeapUsages of(Map<ShardId, ShardAndIndexHeapUsage> perShard, ShardAndIndexHeapUsage defaultForShardsWithoutMetrics) {
-            final Map<Index, Long> perIndex = new HashMap<>();
-            perShard.forEach((shardId, usage) -> perIndex.merge(shardId.getIndex(), usage.indexHeapUsageBytes(), Math::max));
-            return new IndexHeapUsages(perIndex, defaultForShardsWithoutMetrics.indexHeapUsageBytes());
-        }
-
-        long get(Index index) {
-            return perIndex.getOrDefault(index, defaultIndexHeapUsage);
         }
     }
 

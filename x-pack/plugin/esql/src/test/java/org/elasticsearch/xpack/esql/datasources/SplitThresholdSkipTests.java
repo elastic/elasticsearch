@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -243,6 +244,69 @@ public class SplitThresholdSkipTests extends ESTestCase {
             assertTrue(SplitThresholdSkip.dominated(oldYear, threshold));
             assertFalse(SplitThresholdSkip.dominated(newYear, threshold));
         }
+    }
+
+    public void testBestFirstComparatorStringsAndAbsentColumnAsUnknown() {
+        SplitStats.Builder s1 = new SplitStats.Builder().rowCount(10);
+        s1.addColumn("name", 0L, "alpha", "charlie", 8L);
+        SplitStats.Builder s2 = new SplitStats.Builder().rowCount(10);
+        s2.addColumn("name", 0L, "delta", "zulu", 8L);
+        SplitStats.Builder absentCol = new SplitStats.Builder().rowCount(10);
+        absentCol.addColumn("other", 0L, 1L, 2L, 8L);
+
+        ExternalSplit sp1 = FileSplit.withSplitStats(
+            "test",
+            StoragePath.of("s3://b/1"),
+            0,
+            10,
+            "csv",
+            Map.of(),
+            Map.of(),
+            null,
+            s1.build()
+        );
+        ExternalSplit sp2 = FileSplit.withSplitStats(
+            "test",
+            StoragePath.of("s3://b/2"),
+            0,
+            10,
+            "csv",
+            Map.of(),
+            Map.of(),
+            null,
+            s2.build()
+        );
+        ExternalSplit spAbsent = FileSplit.withSplitStats(
+            "test",
+            StoragePath.of("s3://b/absent"),
+            0,
+            10,
+            "csv",
+            Map.of(),
+            Map.of(),
+            null,
+            absentCol.build()
+        );
+
+        // Absent column is treated uniformly as unknown (middle bucket under NULLS LAST), NOT all-null.
+        List<ExternalSplit> list = sortedBy(
+            List.of(spAbsent, sp1, sp2),
+            SplitThresholdSkip.bestFirstOrder("name", ElementType.BYTES_REF, false, false)
+        );
+        assertEquals(List.of(sp2, sp1, spAbsent), list);
+
+        // Under NULLS FIRST, absent column is STILL unknown (placed last), NOT prioritized as nulls.
+        list = sortedBy(List.of(spAbsent, sp1, sp2), SplitThresholdSkip.bestFirstOrder("name", ElementType.BYTES_REF, true, true));
+        assertEquals(List.of(sp1, sp2, spAbsent), list);
+    }
+
+    private static List<ExternalSplit> sortedBy(List<ExternalSplit> splits, SplitThresholdSkip.SplitOrder order) {
+        SplitThresholdSkip.RankedSplit[] ranked = order.rankAndSort(splits);
+        List<ExternalSplit> out = new ArrayList<>(ranked.length);
+        for (SplitThresholdSkip.RankedSplit entry : ranked) {
+            out.add(entry.split());
+        }
+        return out;
     }
 
     private static DynamicThreshold threshold(boolean ascending, long bound, boolean offer, boolean nullsFirst) {

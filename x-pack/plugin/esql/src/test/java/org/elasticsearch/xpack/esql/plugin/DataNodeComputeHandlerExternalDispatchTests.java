@@ -163,6 +163,29 @@ public class DataNodeComputeHandlerExternalDispatchTests extends ESTestCase {
         assertThat(byNode.get("node-1"), contains(all.get(1), all.get(2)));
     }
 
+    public void testEmptyAssignmentWithPagedListingIsNotDropped() {
+        Map<String, List<ExternalSplit>> assignments = new LinkedHashMap<>();
+        assignments.put("node-0", List.of());
+        DiscoveryNode node0 = node("node-0");
+        Transport.Connection connection0 = connection();
+        ExternalDispatchResolution before = DataNodeComputeHandler.resolveExternalAssignments(
+            assignments,
+            id -> node0,
+            node -> connection0
+        );
+        ExternalDispatchResolution after = DataNodeComputeHandler.reassignUnreachableSplits(before);
+        assertThat("without a continuation the empty target is not sent", after.resolved(), empty());
+        ExternalDispatchResolution kept = DataNodeComputeHandler.keepEmptyAssignmentsForPagedListing(before, after, true);
+        assertThat(kept.resolved(), hasSize(1));
+        assertThat(kept.resolved().get(0).node(), equalTo(node0));
+        assertThat(kept.resolved().get(0).splits(), empty());
+        assertThat(
+            "a non-paged empty target stays dropped",
+            DataNodeComputeHandler.keepEmptyAssignmentsForPagedListing(before, after, false).resolved(),
+            empty()
+        );
+    }
+
     public void testEmptyLiveAssignmentAbsorbsOrphansFromUnreachableNode() {
         List<ExternalSplit> all = splits(2);
         Map<String, List<ExternalSplit>> assignments = new LinkedHashMap<>();

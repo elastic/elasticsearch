@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169531
+summary: Add dynamic TopN split pruning and ordering
+type: enhancement

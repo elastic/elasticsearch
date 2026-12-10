@@ -836,22 +836,13 @@ public class BalancedShardsAllocatorTests extends ESAllocationTestCase {
      * Leaves shards in flight, and stops the allocator once it has made a change, because a simulation that does not start shards must see
      * a change before it decides on another.
      */
-    static AllocationProgressStrategy stopsAfterFirstChange() {
-        return new AllocationProgressStrategy() {
-            private boolean changed = false;
-
-            @Override
-            public ShardRouting shardInitialized(ShardRouting initializingShard) {
-                changed = true;
-                return initializingShard;
-            }
-
-            @Override
-            public boolean shouldBreak() {
-                return changed;
-            }
-        };
-    }
+    static final AllocationProgressStrategy STOPS_AFTER_FIRST_CHANGE = new AllocationProgressStrategy() {
+        @Override
+        public boolean shouldBreak() {
+            // only asked once the allocator has made a change
+            return true;
+        }
+    };
 
     /**
      * An allocator that stops at its first change, as it does when a simulation does not start the shards it initializes, so that each
@@ -861,7 +852,7 @@ public class BalancedShardsAllocatorTests extends ESAllocationTestCase {
         return new ShardsAllocator() {
             @Override
             public void allocate(RoutingAllocation allocation) {
-                allocation.setAllocationProgressStrategy(stopsAfterFirstChange());
+                allocation.setAllocationProgressStrategy(STOPS_AFTER_FIRST_CHANGE);
                 delegate.allocate(allocation);
             }
 
@@ -1491,25 +1482,47 @@ public class BalancedShardsAllocatorTests extends ESAllocationTestCase {
         assertThat(allocation.routingNodes().getRelocatingShardCount(), equalTo(0));
     }
 
-    private static AllocationProgressStrategy startingShardsInline(RoutingAllocation allocation, AtomicInteger movesApplied) {
-        return new AllocationProgressStrategy() {
-            private int movesThisIteration = 0;
-
+    /**
+     * A strategy that says to stop, as when newer input has arrived, must not stop the allocator before it has made a change: a call that
+     * changes nothing is taken by the desired balance computation to have converged.
+     */
+    public void testBreakIsNotHonouredBeforeTheFirstChange() {
+        final var indices = new ArrayList<String>();
+        for (int i = between(6, 12); i > 0; i--) {
+            indices.add(randomIdentifier("other-"));
+        }
+        final var clusterState = generateClusterStateForSingleShardIndices(indices, "source", "target", "other-target");
+        final var allocation = TestRoutingAllocationFactory.forClusterState(clusterState)
+            .allocationDeciders(new AllocationDecider() {})
+            .build()
+            .mutableCloneForSimulation();
+        final var movesApplied = new AtomicInteger();
+        final var startingInline = startingShardsInline(allocation, movesApplied);
+        allocation.setAllocationProgressStrategy(new AllocationProgressStrategy() {
             @Override
-            public void startBalancerIteration() {
-                movesThisIteration = 0;
+            public ShardRouting shardInitialized(ShardRouting initializingShard) {
+                return startingInline.shardInitialized(initializingShard);
             }
 
+            @Override
+            public boolean shouldBreak() {
+                // newer input is already waiting
+                return true;
+            }
+        });
+
+        new BalancedShardsAllocator(BalancerSettings.DEFAULT, TEST_WRITE_LOAD_FORECASTER).allocate(allocation);
+
+        // the rebalance that is needed is made, and the break is honoured once it has been
+        assertThat(movesApplied.get(), equalTo(1));
+    }
+
+    private static AllocationProgressStrategy startingShardsInline(RoutingAllocation allocation, AtomicInteger movesApplied) {
+        return new AllocationProgressStrategy() {
             @Override
             public ShardRouting shardInitialized(ShardRouting initializingShard) {
                 movesApplied.incrementAndGet();
-                movesThisIteration++;
                 return allocation.routingNodes().startShard(initializingShard, allocation.changes(), 0L);
-            }
-
-            @Override
-            public boolean hasAppliedChanges() {
-                return movesThisIteration > 0;
             }
         };
     }

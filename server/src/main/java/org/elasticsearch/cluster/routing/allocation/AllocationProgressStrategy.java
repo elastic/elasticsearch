@@ -15,9 +15,9 @@ import org.elasticsearch.cluster.routing.ShardRouting;
  * How an allocator is told that a shard has been assigned or relocated, and asked whether it should go on making changes. Real
  * allocation leaves each shard in flight and never stops the allocator. A simulation can instead start each shard as soon as the
  * allocator initializes it (a new copy or a relocation target), so that the allocator can decide further changes against the simulated
- * result of the earlier ones, and a single {@code allocate()} makes many changes. The strategy also decides when the allocator stops
- * making changes ({@link #shouldBreak()}) and reports whether it has applied changes ({@link #hasAppliedChanges()}), from which the allocator
- * derives when to end an iteration and start another.
+ * result of the earlier ones, and a single {@code allocate()} makes many changes. The allocator treats a shard that comes back started
+ * as a change that is already applied, and so ends the iteration and starts another to decide with its effect in place. The strategy
+ * decides when the allocator stops making changes ({@link #shouldBreak()}).
  */
 public interface AllocationProgressStrategy {
 
@@ -25,11 +25,6 @@ public interface AllocationProgressStrategy {
      * The default strategy, for real allocation: shards are left in flight and the allocator makes a single iteration.
      */
     AllocationProgressStrategy DEFAULT = new AllocationProgressStrategy() {};
-
-    /**
-     * Called at the start of each balancing iteration
-     */
-    default void startBalancerIteration() {}
 
     /**
      * Called for each shard the allocator has just initialized, as a new copy or as the target of a relocation. An implementation may start
@@ -44,22 +39,10 @@ public interface AllocationProgressStrategy {
 
     /**
      * Whether the allocator should stop making changes and leave its loop of iterations now, like {@code break}. It may be asked after any
-     * change, including between the moves of a batch.
+     * change, including between the moves of a batch, but is never asked before the allocator has made a change in the current call, so
+     * that every call makes progress before it honours conditions such as newer input arriving.
      */
     default boolean shouldBreak() {
-        return false;
-    }
-
-    /**
-     * Whether the changes made in the current iteration have been applied, so that decisions made before them are out of date. A strategy
-     * that starts shards inline answers {@code true} once it has started one in this iteration. One that leaves shards in flight answers
-     * {@code false}.
-     * <p>
-     * The allocator ends the iteration when a step completes and this is {@code true}, so that the remaining steps do not decide against
-     * out of date state, and then starts another iteration, unless {@link #shouldBreak()} is {@code true} or a throttled rebalance has left
-     * its model out of step with the routing table. It is not asked between the moves of a batch.
-     */
-    default boolean hasAppliedChanges() {
         return false;
     }
 }

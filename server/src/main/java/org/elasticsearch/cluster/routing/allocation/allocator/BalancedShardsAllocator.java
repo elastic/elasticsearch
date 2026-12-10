@@ -199,7 +199,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         boolean shardAssigned = false, shardMoved = false, shardBalanced = false;
         try {
             shardAssigned = balancer.allocateUnassigned();
-            if (shardAssigned && balancer.shouldBreak()) {
+            if (balancer.shouldBreak()) {
                 return;
             }
 
@@ -208,12 +208,12 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             // pass decides with their effect in place, so it goes on until a pass applies nothing or the balancer stops. Otherwise the
             // moves are in flight, so there is a single pass, which a simulation that leaves them there ends at its first change.
             do {
-                allocation.allocationProgressStrategy().startBalancerIteration();
+                balancer.startIteration();
                 shardMoved |= balancer.moveShards();
                 if (balancer.endsIteration() == false) {
                     shardBalanced |= balancer.balance();
                 }
-            } while (balancer.startsAnotherIteration());
+            } while (balancer.shouldKeepIterating());
         } finally {
             if (logger.isDebugEnabled()) {
                 logger.debug(
@@ -226,7 +226,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                     allocation.routingNodes().getRelocatingShardCount()
                 );
             }
-            assert assertShardAssignmentChanges(allocation, shardAssigned, shardMoved, shardBalanced, balancer.inlineMoveMade);
+            assert assertShardAssignmentChanges(allocation, shardAssigned, shardMoved, shardBalanced, balancer.shardStartedInCall);
             // Node weights are calculated after each internal balancing round and saved to the RoutingNodes copy.
             collectAndRecordNodeWeightStats(balancer, balancingWeights, allocation);
         }
@@ -373,8 +373,12 @@ public class BalancedShardsAllocator implements ShardsAllocator {
 
         /** A throttled move was made in the model, but not reflected in the routing table */
         private boolean modelDiverged = false;
+        /** Whether the simulation has started a shard in the current iteration, so decisions made before it are out of date. */
+        private boolean shardStartedInIteration = false;
         /** Whether the simulation has started a shard at any point in this call. */
-        private boolean inlineMoveMade = false;
+        private boolean shardStartedInCall = false;
+        /** Whether the allocator has made a change, whether or not the simulation started it, at any point in this call. */
+        private boolean changeMadeInCall = false;
         private final FrequencyCappedAction logInvalidWeights;
         private final BalancedShardsAllocatorMetrics balancedShardsAllocatorMetrics;
 
@@ -807,7 +811,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                                     + allocation.isSimulating()
                                     + "]";
 
-                            if (routingNodes.getRelocatingShardCount() > 0 || inlineMoveMade) {
+                            if (routingNodes.getRelocatingShardCount() > 0 || shardStartedInCall) {
                                 shardBalanced = true;
                             }
                             if (shardBalanced && endsIteration()) {
@@ -895,27 +899,35 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             return indices;
         }
 
+        void startIteration() {
+            shardStartedInIteration = false;
+        }
+
         /**
-         * Whether to start another iteration once this one has ended: if the strategy has applied changes that the next iteration should
-         * decide with, unless the allocator should stop, or a throttled rebalance has left the model out of step with the routing table,
-         * which a further decision would be made against.
+         * Whether to start another iteration once this one has ended: if the simulation started a shard in it, so that the next iteration
+         * decides with its effect in place, unless the allocator should stop, or a throttled rebalance has left the model out of step with
+         * the routing table, which a further decision would be made against.
          */
-        boolean startsAnotherIteration() {
-            return shouldBreak() == false && modelDiverged == false && progressStrategy.hasAppliedChanges();
-        }
-
-        /** Whether the strategy says to stop making changes and leave the loop of iterations now. */
-        boolean shouldBreak() {
-            return progressStrategy.shouldBreak();
+        boolean shouldKeepIterating() {
+            return shouldBreak() == false && modelDiverged == false && shardStartedInIteration;
         }
 
         /**
-         * Whether the iteration should end now that a step has made a change: because the allocator should stop, or because the strategy has
-         * applied the changes made so far, so the remaining steps would decide against out of date state. A diverged model does not end the
-         * iteration, only prevents the next one.
+         * Whether the strategy says to stop making changes and leave the loop of iterations now. It is never asked before the allocator has
+         * made a change in this call, so that a call always makes progress before it honours conditions such as newer input arriving, which
+         * the computation would otherwise mistake for having converged.
+         */
+        boolean shouldBreak() {
+            return changeMadeInCall && progressStrategy.shouldBreak();
+        }
+
+        /**
+         * Whether the iteration should end now that a step has made a change: because the allocator should stop, or because the simulation
+         * started a shard in it, so the remaining steps would decide against out of date state. A diverged model does not end the iteration,
+         * only prevents the next one.
          */
         private boolean endsIteration() {
-            return shouldBreak() || progressStrategy.hasAppliedChanges();
+            return shouldBreak() || shardStartedInIteration;
         }
 
         /**
@@ -924,12 +936,14 @@ public class BalancedShardsAllocator implements ShardsAllocator {
          * @return the shard started by the simulation, or {@code initializingShard} if it was left in flight
          */
         private ShardRouting shardMoved(ShardRouting initializingShard) {
+            changeMadeInCall = true;
             final ShardRouting started = progressStrategy.shardInitialized(initializingShard);
             // A strategy that starts shards inline would start them in the routing nodes of a real allocation, which must leave them in
             // flight
             assert allocation.isSimulating() || started == initializingShard : "Should start shards inline only while simulating";
             if (started != initializingShard) {
-                inlineMoveMade = true;
+                shardStartedInIteration = true;
+                shardStartedInCall = true;
             }
             return started;
         }

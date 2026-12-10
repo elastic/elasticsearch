@@ -614,11 +614,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testRefreshFalseLeavesRowsInvisibleUntilRefreshed
   issue: https://github.com/elastic/elasticsearch/issues/169324
-- class: org.elasticsearch.columnar.string.PlainStringColumnSkipperTests
-  tasks:
-  - :libs:columnar:test
-  method: testQueryKindsAgreeWhereTheyDescribeTheSameSet
-  issue: https://github.com/elastic/elasticsearch/issues/169358
 - class: org.elasticsearch.xpack.esql.streaming.SystemIndexStreamDeleterIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest

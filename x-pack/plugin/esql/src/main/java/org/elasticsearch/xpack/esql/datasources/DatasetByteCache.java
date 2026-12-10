@@ -317,6 +317,11 @@ public final class DatasetByteCache implements Releasable {
         fillHeap.addAndGet(-bytes);
     }
 
+    /** The heap the async fills in flight hold now. */
+    long fillHeapInUse() {
+        return fillHeap.get();
+    }
+
     long usableCapacity() {
         return usableCapacity;
     }

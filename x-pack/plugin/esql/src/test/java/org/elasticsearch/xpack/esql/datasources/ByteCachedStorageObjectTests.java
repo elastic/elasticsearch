@@ -184,6 +184,7 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
 
         assertArrayEquals(slice(content, 1000, 9000), readAsync(object, 1000, 9000));
         assertEquals(0L, (long) cache.counters().snapshot().get("fallbacks"));
+        assertEquals("the fill's heap reservation is released once, after its last buffer", 0L, cache.fillHeapInUse());
         assertArrayEquals(slice(content, 1000, 9000), readAsync(object, 1000, 9000));
         assertEquals("the second read is a hit", 1, store.fetches.get());
     }
@@ -462,6 +463,7 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         assertEquals(1L, (long) cache.counters().snapshot().get("fills_refused_for_heap"));
         assertEquals(1L, (long) cache.counters().snapshot().get("fallbacks"));
         assertEquals("a fill refused for heap sends no request: the read around it is the read's only one", 1, store.fetches.get());
+        assertEquals(0L, cache.fillHeapInUse());
     }
 
     /** The storage requests an async fill makes for a read are the read's own, so the query profile shows them. */
@@ -727,7 +729,7 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
             if (store.throwOnAsyncStart != null) {
                 throw store.throwOnAsyncStart;
             }
-            if (store.failedAsyncAttempts.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
+            while (store.failedAsyncAttempts.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
                 // A failed attempt the retry layer would make before this one: it allocates its buffer and releases it.
                 try {
                     factory.allocate((int) length).close();

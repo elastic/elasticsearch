@@ -525,9 +525,10 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
                 delegate.path().toString(),
                 ActionListener.wrap(read::complete, read::completeExceptionally)
             );
-            // A read whose bytes were all there has completed by now. One that has not is waiting for another reader's fill, and it
-            // does not hold its own request while it waits: that request may hold a storage permit the other filler is waiting for.
-            if (read.isDone() == false) {
+            // A read whose bytes were all there has completed by now. A range read that has not is waiting for another reader's fill,
+            // and has no further use for its request, so it does not hold it, or a storage permit, while it waits. A stream keeps its
+            // request: the rest of its span may still need it.
+            if (read.isDone() == false && source.closesWhileWaiting()) {
                 source.release();
             }
             n = await(read, owner);
@@ -624,20 +625,27 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
     private final class FillSource implements Closeable {
         private final long end;
         private final Waits owner;
-        private final boolean reopens;
+        private final boolean closesWhileWaiting;
         private InputStream in;
         private long at;
         private boolean opened;
 
         /**
-         * @param reopens whether the request may be opened again once released or overtaken; a stream's may not, so a stream makes at
-         *                most one more request than it would without the cache: the one it reads the rest of its span with when its
-         *                own request cannot go on, after an eviction behind it or a wait on another reader's fill
+         * The request is opened at most once. When it cannot go on (its stream failed, it was closed, or a gap lies behind it after an
+         * eviction), the read goes around the cache with one request of its own, so a read makes at most one more request than it
+         * would without the cache, and only after such a failure.
+         *
+         * @param closesWhileWaiting whether the request is closed while its read waits on another reader's fill: a range read's is,
+         *                           having filled its own gaps already; a stream's is kept for the rest of its span
          */
-        FillSource(long end, Waits owner, boolean reopens) {
+        FillSource(long end, Waits owner, boolean closesWhileWaiting) {
             this.end = end;
             this.owner = owner;
-            this.reopens = reopens;
+            this.closesWhileWaiting = closesWhileWaiting;
+        }
+
+        boolean closesWhileWaiting() {
+            return closesWhileWaiting;
         }
 
         /** The request's stream positioned at {@code position}, opened there if it is not open yet or has gone past it. */
@@ -646,8 +654,8 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
                 close();
             }
             if (in == null) {
-                if (opened && reopens == false) {
-                    throw new IllegalStateException("the fill request of this stream cannot be opened again");
+                if (opened) {
+                    throw new IllegalStateException("the fill request of this read cannot be opened again");
                 }
                 opened = true;
                 cache.counters().fillRequests.increment();
@@ -677,7 +685,7 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
 
         /** Whether this source's one request is used up and cannot be opened again. */
         boolean spent() {
-            return opened && in == null && reopens == false;
+            return opened && in == null;
         }
 
         /** Closes the request, if it is open, so that it holds nothing while its read waits. */
@@ -805,8 +813,8 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
             );
             buffer.clear();
             if (source.spent()) {
-                // This stream's one request was released while it waited on another reader's fill and cannot be opened again: the rest
-                // of the span is read without the cache, rather than claiming gaps this stream cannot fill.
+                // This stream's one request could not go on and cannot be opened again: the rest of the span is read without the
+                // cache, rather than claiming gaps this stream cannot fill.
                 buffer.limit(0);
                 switchToDelegate();
                 return false;
@@ -838,7 +846,7 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
             }
         }
 
-        /** Reads the rest of the span from the delegate with one request, the most this stream makes beyond its own. */
+        /** Reads the rest of the span from the delegate with one request, the most this stream makes beyond its own fill request. */
         private void switchToDelegate() throws IOException {
             cache.counters().fallbacks.increment();
             source.close();

@@ -498,6 +498,7 @@ public abstract class AbstractEngineTestCase extends ESTestCase {
                 SearchCommitPrefetcher.BACKGROUND_PREFETCH_ENABLED_SETTING,
                 SearchCommitPrefetcher.PREFETCH_REQUEST_SIZE_LIMIT_INDEX_NODE_SETTING,
                 SearchCommitPrefetcher.FORCE_PREFETCH_SETTING,
+                SearchCommitPrefetcherDynamicSettings.FORCE_PREFETCH_MERGE_BLOBS_SETTING,
                 SearchCommitPrefetcherDynamicSettings.STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT,
                 ReshardUnownedBitsetCache.CACHE_TTL_SETTING,
                 ReshardUnownedBitsetCache.CACHE_SIZE_SETTING
@@ -660,6 +661,7 @@ public abstract class AbstractEngineTestCase extends ESTestCase {
                 SearchCommitPrefetcher.BACKGROUND_PREFETCH_ENABLED_SETTING,
                 SearchCommitPrefetcher.PREFETCH_REQUEST_SIZE_LIMIT_INDEX_NODE_SETTING,
                 SearchCommitPrefetcher.FORCE_PREFETCH_SETTING,
+                SearchCommitPrefetcherDynamicSettings.FORCE_PREFETCH_MERGE_BLOBS_SETTING,
                 SearchCommitPrefetcherDynamicSettings.STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT,
                 ReshardUnownedBitsetCache.CACHE_TTL_SETTING,
                 ReshardUnownedBitsetCache.CACHE_SIZE_SETTING

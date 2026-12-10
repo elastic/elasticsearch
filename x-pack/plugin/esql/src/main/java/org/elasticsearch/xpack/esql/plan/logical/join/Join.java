@@ -387,7 +387,7 @@ public class Join extends BinaryPlan implements PostAnalysisVerificationAware, S
                     // We check LIMITs in LookupJoin pre-optimization so they are still not allowed there
                     if (plan instanceof PipelineBreaker
                         || (plan instanceof ExecutesOn ex && ex.executesOn() == ExecuteLocation.COORDINATOR)) {
-                        String reason = HashJoin.isEsqlJoin(plan)
+                        String reason = plan instanceof HashJoin hashJoin && hashJoin.buildSideIsSeparateQuery()
                             ? "; this JOIN on a subquery runs on the coordinating cluster; move LOOKUP JOIN before the join or use [_coordinator:]"
                             : "";
                         failures.add(

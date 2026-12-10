@@ -321,7 +321,7 @@ public class Enrich extends UnaryPlan
             reason = "; federated data sources execute entirely on the coordinating node and are incompatible with remote ENRICH";
         } else if (blocker instanceof EqlRelation) {
             reason = "; the EQL source command returns its events to the coordinating node and is incompatible with remote ENRICH";
-        } else if (HashJoin.isEsqlJoin(blocker)) {
+        } else if (blocker instanceof HashJoin hashJoin && hashJoin.buildSideIsSeparateQuery()) {
             reason = "; this JOIN on a subquery runs on the coordinating cluster; move ENRICH before the join or use [_coordinator:]";
         }
         return "ENRICH with remote policy can't be executed after [" + blocker.source().text() + "]" + blocker.source().source() + reason;

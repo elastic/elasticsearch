@@ -285,6 +285,10 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         RowGroupFilter.FilterLevel.STATISTICS
     );
 
+    private static final List<RowGroupFilter.FilterLevel> ROW_GROUP_FILTER_LEVELS_BLOOM_ONLY = List.of(
+        RowGroupFilter.FilterLevel.BLOOMFILTER
+    );
+
     /** Clears both footer caches held by this reader. Intended for test isolation only. */
     void clearFooterCachesForTests() {
         parsedFooters.invalidateAll();
@@ -3348,6 +3352,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         // ParquetStorageObjectAdapter#refillWholeFileFooter for why nothing else on this path would.
         adapter.refillWholeFileFooter();
         List<BlockMetaData> blocks = reader.getRowGroups();
+        boolean[] statsSurvivors = null;
         boolean[] dictUseful = null;
         boolean[] bloomUseful = null;
         List<Set<String>> dictionaryColumns = null;
@@ -3363,7 +3368,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             && predicateColumnPaths != null
             && filterPredicate != null
             && skipFilterLevelUsefulness == false) {
-            boolean[] statsSurvivors = new boolean[blocks.size()];
+            statsSurvivors = new boolean[blocks.size()];
             markSurvivors(blocks, filterRowGroups(ROW_GROUP_FILTER_LEVELS_STATISTICS_ONLY, recordFilter, blocks, reader), statsSurvivors);
             dictUseful = new boolean[blocks.size()];
             bloomUseful = new boolean[blocks.size()];
@@ -3398,6 +3403,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     recordFilter,
                     filterPredicate,
                     predicateColumnPaths,
+                    statsSurvivors,
                     dictionaryColumns,
                     preloadedMetadata.preWarmedChunks(),
                     fileLocation,
@@ -3668,15 +3674,18 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      *
      * @param predicateColumnPaths dot-string paths of the pushed predicate's columns, or {@code null}
      *                             on the legacy {@code FilterPredicateCompat} path
+     * @param statsSurvivors       groups that survived the footer STATISTICS pass already run at open, or
+     *                             {@code null} to run STATISTICS here
      * @param dictionaryColumns    per-row-group probe columns, or {@code null} to select them here
      * @param preWarmedChunks      {@link PreloadedRowGroupMetadata#preWarmedChunks()} for this file
      */
-    private static boolean[] computeSurvivingRowGroups(
+    static boolean[] computeSurvivingRowGroups(
         ParquetFileReader reader,
         List<BlockMetaData> blocks,
         FilterCompat.Filter recordFilter,
         @Nullable FilterPredicate filterPredicate,
         @Nullable Set<String> predicateColumnPaths,
+        @Nullable boolean[] statsSurvivors,
         @Nullable List<Set<String>> dictionaryColumns,
         NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> preWarmedChunks,
         String fileLocation,
@@ -3700,8 +3709,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         // range column is not fetched or decoded just because another column can prune.
         List<BlockMetaData> withBloom = new ArrayList<>(blocks.size());
         List<BlockMetaData> statsOnly = new ArrayList<>();
-        for (BlockMetaData block : blocks) {
+        boolean[] bloomApplies = new boolean[blocks.size()];
+        for (int i = 0; i < blocks.size(); i++) {
+            BlockMetaData block = blocks.get(i);
             boolean bloom = predicateColumnPaths == null || bloomFilterLevelApplies(block, predicateColumnPaths, preWarmedChunks);
+            bloomApplies[i] = bloom;
             if (bloom) {
                 withBloom.add(block);
             } else {
@@ -3709,8 +3721,22 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             }
         }
         boolean[] flags = new boolean[blocks.size()];
-        markSurvivors(blocks, filterRowGroups(ROW_GROUP_FILTER_LEVELS_WITHOUT_DICTIONARY, recordFilter, withBloom, reader), flags);
-        markSurvivors(blocks, filterRowGroups(ROW_GROUP_FILTER_LEVELS_STATISTICS_ONLY, recordFilter, statsOnly, reader), flags);
+        if (statsSurvivors != null) {
+            List<BlockMetaData> bloomCandidates = new ArrayList<>(withBloom.size());
+            for (int i = 0; i < blocks.size(); i++) {
+                if (statsSurvivors[i]) {
+                    if (bloomApplies[i]) {
+                        bloomCandidates.add(blocks.get(i));
+                    } else {
+                        flags[i] = true;
+                    }
+                }
+            }
+            markSurvivors(blocks, filterRowGroups(ROW_GROUP_FILTER_LEVELS_BLOOM_ONLY, recordFilter, bloomCandidates, reader), flags);
+        } else {
+            markSurvivors(blocks, filterRowGroups(ROW_GROUP_FILTER_LEVELS_WITHOUT_DICTIONARY, recordFilter, withBloom, reader), flags);
+            markSurvivors(blocks, filterRowGroups(ROW_GROUP_FILTER_LEVELS_STATISTICS_ONLY, recordFilter, statsOnly, reader), flags);
+        }
         int bloomSkipped = statsOnly.size();
         // Legacy FilterPredicateCompat has no pre-warm and is allowed the synchronous dictionary read.
         boolean allowSyncDictionaryRead = predicateColumnPaths == null;

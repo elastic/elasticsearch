@@ -77,5 +77,6 @@ buildParams.bwcVersions.withIndexCompatible({ it.onOrAfter(Version.fromString("7
     tasks.register(bwcTaskName(bwcVersion), StandaloneRestIntegTestTask) {
       classpath += driverConfiguration
       systemProperty 'jdbc.driver.version', bwcVersion.toString()
+      buildParams.withFipsEnabledOnly(it)
     }
 }

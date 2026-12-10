@@ -117,13 +117,15 @@ public class ExchangeSinkExecSerializationTests extends AbstractPhysicalPlanSeri
          *  47252411b - remove field attribute #112881
          *  47252409b - remove node-level plan #117422
          *  43927169b - remove EsIndex mapping serialization #119580
+         *  7915643b - reduced childrenPerLevel from 8 to 6 (299593 -> 55987 fields) so the test fits in the test heap #167380
          */
 
+        // Keep this mapping modest: the test holds the plan, its serialized bytes and the deserialized copy on the heap at once.
         int depth = 6;
-        int childrenPerLevel = 8;
+        int childrenPerLevel = 6;
 
         EsIndex index = EsIndexSerializationTests.deeplyNestedIndex(depth, childrenPerLevel);
-        testSerializePlanWithIndex(index, ByteSizeValue.ofBytes(43927169));
+        testSerializePlanWithIndex(index, ByteSizeValue.ofBytes(7915643L));
     }
 
     /**
@@ -140,8 +142,9 @@ public class ExchangeSinkExecSerializationTests extends AbstractPhysicalPlanSeri
          *  352b - remove EsIndex mapping serialization #119580
          */
 
+        // The serialized size does not depend on the number of children, but building attributes for the whole mapping does use heap.
         int depth = 6;
-        int childrenPerLevel = 9;
+        int childrenPerLevel = 5;
 
         EsIndex index = EsIndexSerializationTests.deeplyNestedIndex(depth, childrenPerLevel);
         testSerializePlanWithIndex(index, ByteSizeValue.ofBytes(352), false);

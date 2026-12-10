@@ -876,6 +876,8 @@ public abstract class AbstractAsyncBulkByScrollAction<
                     delete.setVersion(request.getVersion());
                     delete.setVersionType(VersionType.INTERNAL);
                     delete.setRouting(request.getRouting());
+                    delete.self().setIfSeqNo(request.self().ifSeqNo());
+                    delete.self().setIfPrimaryTerm(request.self().ifPrimaryTerm());
                     return delete;
                 }
                 case INDEX -> {

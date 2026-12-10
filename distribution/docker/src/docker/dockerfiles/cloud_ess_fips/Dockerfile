@@ -25,7 +25,7 @@
 # Extract Elasticsearch artifact
 ################################################################################
 
-FROM docker.elastic.co/wolfi/chainguard-base-fips:latest@sha256:6b84c9988740f808f2677f726fc35844a7ab9600dc2af7b8bd061e62e8252948 AS builder
+FROM docker.elastic.co/wolfi/chainguard-base-fips:latest@sha256:01e833caf74834a53aa42c63e6a81f4611fd3b681059a55b319034a9f132dd7d AS builder
 
 # Install required packages to extract the Elasticsearch distribution
 RUN <%= retry.loop(package_manager, "export DEBIAN_FRONTEND=noninteractive && ${package_manager} update && ${package_manager} update && ${package_manager} add --no-cache curl") %>
@@ -79,12 +79,12 @@ RUN set -eux ; \\
         echo "/tmp/\$beat-${version}.tar.gz is empty - cannot uncompress" 2>&1 ; \\
         exit 1 ; \\
       fi ; \\
-      if ! tar tf /tmp/\$beat-${version}.tar.gz >/dev/null; then \\
+      if ! tar tzf /tmp/\$beat-${version}.tar.gz >/dev/null; then \\
         echo "/tmp/\$beat-${version}.tar.gz is corrupt - cannot uncompress" 2>&1 ; \\
         exit 1 ; \\
       fi ; \\
       mkdir -p /opt/\$beat ; \\
-      tar xf /tmp/\$beat-${version}.tar.gz -C /opt/\$beat --strip-components=1 ; \\
+      tar xzf /tmp/\$beat-${version}.tar.gz -C /opt/\$beat --strip-components=1 ; \\
     done
 
 COPY plugins/*.zip /opt/plugins/archive/
@@ -103,7 +103,7 @@ WORKDIR /usr/share/elasticsearch/config
 # Add entrypoint
 ################################################################################
 
-FROM docker.elastic.co/wolfi/chainguard-base-fips:latest@sha256:6b84c9988740f808f2677f726fc35844a7ab9600dc2af7b8bd061e62e8252948
+FROM docker.elastic.co/wolfi/chainguard-base-fips:latest@sha256:01e833caf74834a53aa42c63e6a81f4611fd3b681059a55b319034a9f132dd7d
 
 RUN <%= retry.loop(package_manager,
           "export DEBIAN_FRONTEND=noninteractive && \n" +

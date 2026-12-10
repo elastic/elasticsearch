@@ -314,11 +314,17 @@ public class DocsClientYamlTestSuiteIT extends ESClientYamlSuiteTestCase {
         return true;
     }
 
+    /**
+     * Docs that create SLM policies, including {@code ilm/} and {@code snapshot-restore/} pages. The policies run on real
+     * schedules, so they must be deleted after the test or they can snapshot indices that a later test is trying to delete.
+     */
     protected boolean isSLMTest() {
         String testName = getTestName();
-        return testName != null && (testName.contains("/slm/") || testName.contains("\\slm\\") || (testName.contains("\\slm/")) ||
-        // TODO: Remove after backport of https://github.com/elastic/elasticsearch/pull/48705 which moves SLM docs to correct folder
-            testName.contains("/ilm/") || testName.contains("\\ilm\\") || testName.contains("\\ilm/"));
+        if (testName == null) {
+            return false;
+        }
+        String path = testName.replace('\\', '/');
+        return path.contains("/slm/") || path.contains("/ilm/") || path.contains("/snapshot-restore/");
     }
 
     protected boolean isILMTest() {

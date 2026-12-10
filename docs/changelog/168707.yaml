@@ -1,0 +1,6 @@
+area: Vector Search
+issues:
+ - 168583
+pr: 168707
+summary: Re-enable SIMD vector operations in simdvec on the bundled JDK 26+
+type: bug

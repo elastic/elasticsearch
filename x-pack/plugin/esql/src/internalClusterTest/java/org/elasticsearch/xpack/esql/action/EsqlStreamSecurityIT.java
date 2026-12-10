@@ -312,16 +312,16 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
 
         // The metadata is read with a realtime get and the pages with a search, which sees them only after the refresh that is made with
         // the final status. Until then the owner's read finds the stream but not all of its rows.
-        assertBusy(() -> {
-            Response response = getStream(USER_1, streamId);
-            assertThat(response.getStatusLine().getStatusCode(), equalTo(200));
-            List<String> lines = EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8).lines().toList();
-            Map<String, Object> first = XContentHelper.convertToMap(JsonXContent.jsonXContent, lines.getFirst(), false);
-            Map<String, Object> last = XContentHelper.convertToMap(JsonXContent.jsonXContent, lines.getLast(), false);
-            assertThat(first.get(STREAM_ID_FIELD), equalTo(streamId));
-            assertThat("every line between the first and the last is a row", lines.size() - 2, equalTo(docCount));
-            assertThat(last.get("complete"), equalTo(true));
-        });
+        assertBusy(() -> assertReadsEveryRow(getStream(USER_1, streamId), streamId, docCount));
+
+        // run-as authorizes with the role of the effective user and checks the owner against the stored headers of that user
+        assertBusy(
+            () -> assertReadsEveryRow(
+                getStream(RUN_AS_USER, Map.of(AuthenticationServiceField.RUN_AS_USER_HEADER, USER_1), streamId),
+                streamId,
+                docCount
+            )
+        );
 
         // a user with the same role is not the owner: the stream is not found
         ResponseException notOwner = expectThrows(ResponseException.class, () -> getStream(USER_2, streamId));
@@ -335,6 +335,33 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
         String unknown = StreamId.newStreamId(new TaskId(clusterService().localNode().getId(), randomNonNegativeLong())).encoded();
         ResponseException e = expectThrows(ResponseException.class, () -> getStream(USER_1, unknown));
         assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(404));
+    }
+
+    public void testGetOfAStreamStartedAsRunAs() throws Exception {
+        int docCount = indexDocs();
+        String streamId = storeStream(
+            Map.of("Authorization", basicAuthHeaderValue(RUN_AS_USER, PASSWORD), AuthenticationServiceField.RUN_AS_USER_HEADER, USER_1)
+        );
+        storedHeaders(streamId);
+
+        assertBusy(() -> assertReadsEveryRow(getStream(USER_1, streamId), streamId, docCount));
+
+        ResponseException notOwner = expectThrows(ResponseException.class, () -> getStream(USER_2, streamId));
+        assertThat(notOwner.getResponse().getStatusLine().getStatusCode(), equalTo(404));
+
+        ResponseException unauthorized = expectThrows(ResponseException.class, () -> getStream(RUN_AS_USER, streamId));
+        assertThat(unauthorized.getResponse().getStatusLine().getStatusCode(), equalTo(403));
+    }
+
+    public void testDeleteIsDeniedUntilItHasAnOwnerCheck() throws Exception {
+        // the engine denies before any stream is looked up, so the id does not have to exist
+        String streamId = StreamId.newStreamId(new TaskId(clusterService().localNode().getId(), randomNonNegativeLong())).encoded();
+        for (String user : List.of(USER_1, USER_2)) {
+            Request delete = new Request("DELETE", "/_query/stream/" + streamId);
+            delete.setOptions(RequestOptions.DEFAULT.toBuilder().addHeader("Authorization", basicAuthHeaderValue(user, PASSWORD)));
+            ResponseException denied = expectThrows(ResponseException.class, () -> getRestClient().performRequest(delete));
+            assertThat(denied.getResponse().getStatusLine().getStatusCode(), equalTo(403));
+        }
     }
 
     // helpers
@@ -385,9 +412,26 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
         return docCount;
     }
 
+    private static void assertReadsEveryRow(Response response, String streamId, int docCount) throws IOException {
+        assertThat(response.getStatusLine().getStatusCode(), equalTo(200));
+        List<String> lines = EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8).lines().toList();
+        Map<String, Object> first = XContentHelper.convertToMap(JsonXContent.jsonXContent, lines.getFirst(), false);
+        Map<String, Object> last = XContentHelper.convertToMap(JsonXContent.jsonXContent, lines.getLast(), false);
+        assertThat(first.get(STREAM_ID_FIELD), equalTo(streamId));
+        assertThat("every line between the first and the last is a row", lines.size() - 2, equalTo(docCount));
+        assertThat(last.get("complete"), equalTo(true));
+    }
+
     private static Response getStream(String user, String streamId) throws IOException {
+        return getStream(user, Map.of(), streamId);
+    }
+
+    private static Response getStream(String user, Map<String, String> extraHeaders, String streamId) throws IOException {
         Request request = new Request("GET", "/_query/stream/" + streamId);
-        request.setOptions(RequestOptions.DEFAULT.toBuilder().addHeader("Authorization", basicAuthHeaderValue(user, PASSWORD)));
+        RequestOptions.Builder options = RequestOptions.DEFAULT.toBuilder()
+            .addHeader("Authorization", basicAuthHeaderValue(user, PASSWORD));
+        extraHeaders.forEach(options::addHeader);
+        request.setOptions(options);
         return getRestClient().performRequest(request);
     }
 

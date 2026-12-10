@@ -2152,13 +2152,22 @@ public class RBACEngineTests extends ESTestCase {
         }
     }
 
+    public void testEsqlStreamDeleteIsDenied() {
+        final Role reader = Role.builder(RESTRICTED_INDICES, "test-role").add(IndexPrivilege.ALL, "*").build();
+        for (Role role : List.of(Role.EMPTY, reader)) {
+            final IndexAuthorizationResult denied = authorizeEsqlStreamAction(role, EsqlStreamActionNames.ESQL_STREAM_DELETE_ACTION_NAME);
+            assertFalse(denied.isGranted());
+            assertThat(denied, sameInstance(IndexAuthorizationResult.DENIED));
+        }
+    }
+
     private IndexAuthorizationResult authorizeEsqlStreamGet(Role role) {
+        return authorizeEsqlStreamAction(role, EsqlStreamActionNames.ESQL_STREAM_GET_RESULT_ACTION_NAME);
+    }
+
+    private IndexAuthorizationResult authorizeEsqlStreamAction(Role role, String action) {
         final RBACAuthorizationInfo authzInfo = new RBACAuthorizationInfo(role, null);
-        final RequestInfo requestInfo = createRequestInfo(
-            new EmptyRequest(),
-            EsqlStreamActionNames.ESQL_STREAM_GET_RESULT_ACTION_NAME,
-            null
-        );
+        final RequestInfo requestInfo = createRequestInfo(new EmptyRequest(), action, null);
         final AsyncSupplier<ResolvedIndices> indicesAsyncSupplier = () -> {
             throw new AssertionError("the request has no indices to resolve");
         };

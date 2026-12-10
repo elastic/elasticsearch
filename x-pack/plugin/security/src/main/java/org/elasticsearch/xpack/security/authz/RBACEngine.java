@@ -399,6 +399,9 @@ public class RBACEngine implements AuthorizationEngine {
                     // the same as the user that submitted the original request so no additional checks are needed here.
                     return SubscribableListener.newSucceeded(IndexAuthorizationResult.ALLOW_NO_INDICES);
                 }
+            } else if (EsqlStreamActionNames.ESQL_STREAM_DELETE_ACTION_NAME.equals(action)) {
+                // The stream delete action has no owner check yet, so no caller may use it. Adding the check has to enable it here.
+                return SubscribableListener.newSucceeded(IndexAuthorizationResult.DENIED);
             } else if (isStreamRelatedAction(action)) {
                 // The request carries a stream id and no indices. The caller needs the privilege for the action on some index, as for the
                 // other ES|QL actions; that it owns the stream is checked by the transport action.
@@ -409,11 +412,11 @@ public class RBACEngine implements AuthorizationEngine {
                 return SubscribableListener.newSucceeded(IndexAuthorizationResult.ALLOW_NO_INDICES);
             } else {
                 assert false
-                    : "only scroll and async-search related requests are known indices api that don't "
+                    : "only scroll, async-search and ES|QL stream related requests are known indices api that don't "
                         + "support retrieving the indices they relate to";
                 return SubscribableListener.newFailed(
                     new IllegalStateException(
-                        "only scroll and async-search related requests are known indices "
+                        "only scroll, async-search and ES|QL stream related requests are known indices "
                             + "api that don't support retrieving the indices they relate to"
                     )
                 );

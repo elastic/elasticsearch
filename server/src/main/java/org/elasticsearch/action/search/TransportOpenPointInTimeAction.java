@@ -232,7 +232,14 @@ public class TransportOpenPointInTimeAction extends HandledTransportAction<OpenP
                 if (localResolvedIndexExpressions != null) { // this should never be null in CPS
                     collectedIndices.addAll(localResolvedIndexExpressions.getLocalIndicesList());
                 }
-                request.indices(collectedIndices.toArray(String[]::new));
+                List<String> pitIndices = new ArrayList<>(collectedIndices);
+                // A failed project's expressions keep their order: an exclusion only applies to the expressions before it.
+                for (String remoteAlias : remoteExceptions.keySet()) {
+                    for (String index : indicesPerCluster.get(remoteAlias).indices()) {
+                        pitIndices.add(buildRemoteIndexName(remoteAlias, index));
+                    }
+                }
+                request.indices(pitIndices.toArray(String[]::new));
                 executeOpenPit(task, request, listener);
             });
         ActionListener<Map.Entry<String, SearchPlanningPhaseResolutionResult>> groupedListener = new GroupedActionListener<>(

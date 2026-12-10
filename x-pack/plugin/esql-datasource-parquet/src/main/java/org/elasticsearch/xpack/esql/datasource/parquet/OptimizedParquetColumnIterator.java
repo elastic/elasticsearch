@@ -568,9 +568,13 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         this.fullFooter = fullFooter;
         this.dynamicThreshold = dynamicThreshold;
         this.sortColumnDescriptor = sortColumnDescriptor;
-        this.sortColumnPath = sortColumnDescriptor == null ? null : String.join(".", sortColumnDescriptor.getPath());
-        this.sortColumnPrimitiveType = sortColumnDescriptor == null ? null : sortColumnDescriptor.getPrimitiveType();
-        ColumnInfo sortInfo = findSortColumnInfo(sortColumnPath, columnInfos);
+        String resolvedSortPath = sortColumnDescriptor == null ? null : String.join(".", sortColumnDescriptor.getPath());
+        ColumnInfo sortInfo = findSortColumnInfo(resolvedSortPath, columnInfos);
+        // When the sort column has no ColumnInfo (e.g. unreadable due to a divergent physical type
+        // under first_file_wins, so the iterator emits nulls instead of decoding it), its on-disk
+        // statistics do not reflect the emitted values and must not drive threshold pruning.
+        this.sortColumnPath = sortInfo == null ? null : resolvedSortPath;
+        this.sortColumnPrimitiveType = sortInfo == null ? null : sortColumnDescriptor.getPrimitiveType();
         DataType sortType = sortInfo == null ? null : sortInfo.esqlType();
         this.sortColumnIsTemporal = sortType == DataType.DATETIME || sortType == DataType.DATE_NANOS;
         this.sortColumnAnnotationScales = sortColumnPrimitiveType != null
@@ -1691,7 +1695,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             return null;
         }
         for (ColumnInfo info : columnInfos) {
-            if (info.descriptor() != null && String.join(".", info.descriptor().getPath()).equals(sortColumnPath)) {
+            if (info != null && info.descriptor() != null && String.join(".", info.descriptor().getPath()).equals(sortColumnPath)) {
                 return info;
             }
         }

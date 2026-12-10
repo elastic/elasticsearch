@@ -357,6 +357,9 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         FakeStore store = new FakeStore();
         byte[] content = store.put("s3://bucket/o.csv", 3 * REGION_SIZE, "v1");
         StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/o.csv"));
+        // The first region is cached already, so the stream's first refill makes no request and the one for the second region is
+        // the stream's first.
+        assertArrayEquals(slice(content, 0, REGION_SIZE), readBlocking(object, 0, REGION_SIZE));
         try (InputStream stream = object.newStream(0, content.length)) {
             byte[] first = stream.readNBytes(REGION_SIZE);
             assertArrayEquals(slice(content, 0, REGION_SIZE), first);
@@ -461,7 +464,7 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
             }
         };
         AtomicBoolean evictOnce = new AtomicBoolean(true);
-        store.onStreamClosed = () -> {
+        store.onStreamDrained = () -> {
             if (evictOnce.compareAndSet(true, false)) {
                 assertTrue(service.forceEvict(key -> true) > 0);
             }
@@ -537,6 +540,8 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         volatile RuntimeException throwOnAsyncStart;
         volatile Runnable onStreamOpened = () -> {};
         volatile Runnable onStreamClosed = () -> {};
+        /** Run when a stream has returned its last byte, before the reader goes on. */
+        volatile Runnable onStreamDrained = () -> {};
 
         byte[] put(String path, int size, String version) {
             byte[] bytes = randomByteArrayOfLength(size);
@@ -657,6 +662,15 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
                 };
             }
             return new ByteArrayInputStream(content, (int) position, end - (int) position) {
+                @Override
+                public synchronized int read(byte[] b, int off, int len) {
+                    int n = super.read(b, off, len);
+                    if (n > 0 && available() == 0) {
+                        store.onStreamDrained.run();
+                    }
+                    return n;
+                }
+
                 @Override
                 public void close() throws IOException {
                     super.close();

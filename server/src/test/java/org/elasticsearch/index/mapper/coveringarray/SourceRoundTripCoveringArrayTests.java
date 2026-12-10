@@ -65,7 +65,9 @@ public class SourceRoundTripCoveringArrayTests extends MapperServiceTestCase {
     public void testSourceRoundTrip() throws Exception {
         // the runner seeds a test from its method name alone, so without this every row would draw the same values
         RandomizedContext.current().runWithPrivateRandomness(randomLong() ^ row.toString().hashCode(), () -> {
-            index.write(createMapperService(index.settings(), index.mapping()), documents, this::check);
+            MapperService mapperService = createMapperService(index.settings(), index.mapping());
+            assertWarnings(index.warnings());
+            index.write(mapperService, documents, this::check);
             return null;
         });
     }
@@ -79,6 +81,13 @@ public class SourceRoundTripCoveringArrayTests extends MapperServiceTestCase {
             Map<String, Object> actual = normalizeNumbersMap(provider.getSource(ctx, i).source());
             Map<String, Object> expected = normalizeNumbersMap(expectedSource(input));
             assertThat("shape [" + input.shape() + "] input " + input.source(), actual, equalTo(expected));
+        }
+        // auto_text decides the type of a dynamically mapped string (DynamicFieldsBuilder#newDynamicStringField); text and keyword rebuild
+        // the same source, so only the mapping shows it
+        if (field.siblingDynamic().equals("true") && docs.stream().anyMatch(d -> d.source().containsKey(SIBLING))) {
+            String sibling = field.inObject() ? OBJECT + "." + SIBLING : SIBLING;
+            String expectedType = row.is("auto_text", "true") ? "text" : "keyword";
+            assertThat("type of the dynamically mapped sibling", mapperService.fieldType(sibling).typeName(), equalTo(expectedType));
         }
     }
 
@@ -98,14 +107,13 @@ public class SourceRoundTripCoveringArrayTests extends MapperServiceTestCase {
                     && field.multiValueAllowed() == false
                     && expectedValue instanceof List<?> list) {
                     // under multi_value=false the values after the first go to the failure column as raw tokens. A null element is
-                    // dropped unless null_value makes it a value, and is then rebuilt as the raw null rather than the null_value;
-                    // text keeps the raw null either way
+                    // dropped unless null_value makes it a value, and is then rebuilt as the raw null rather than the null_value
                     List<Object> flatInput = new ArrayList<>();
                     flatten((List<?>) value, flatInput);
                     List<Object> raw = new ArrayList<>();
                     for (int i = 0; i < flatInput.size(); i++) {
                         if (flatInput.get(i) == null) {
-                            if (row.is("null_value", "set") || type.equals("text")) {
+                            if (row.is("null_value", "set")) {
                                 raw.add(null);
                             }
                         } else {
@@ -120,7 +128,9 @@ public class SourceRoundTripCoveringArrayTests extends MapperServiceTestCase {
             }
         }
         // the empty object sibling is never rebuilt: an empty object produces no leaf, so nothing is written for it
-        if (input.source().containsKey(SIBLING) && siblingKept()) {
+        // true maps the unmapped sibling, and flattened absorbs it into the _unmapped sink, which rebuilds it under its own path
+        // (UnmappedSinkSyntheticFieldLoader); strict rejects the document
+        if (input.source().containsKey(SIBLING)) {
             expected.put(SIBLING, input.source().get(SIBLING));
         }
         return asDotted(expected);
@@ -140,19 +150,15 @@ public class SourceRoundTripCoveringArrayTests extends MapperServiceTestCase {
             }
             List<Object> out = new ArrayList<>();
             for (Object o : flat) {
-                out.add(field.canonical(o));
+                Object canonical = field.canonical(o);
+                // strict columnar drops a null element that null_value does not replace (ColumnarNullPolicy)
+                if (canonical != null) {
+                    out.add(canonical);
+                }
             }
             return out;
         }
         return field.canonical(value);
-    }
-
-    /**
-     * Whether the unmapped sibling of the field is kept by the dynamic setting it resolves to. False drops it; true maps it, and flattened
-     * absorbs it into the _unmapped sink, which rebuilds it under its own path (UnmappedSinkSyntheticFieldLoader).
-     */
-    private boolean siblingKept() {
-        return field.siblingDynamic().equals("false") == false;
     }
 
     /** Strict columnar auto-flattens objects, so source rebuilds a field under an object with its dotted path rather than nested. */

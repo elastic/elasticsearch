@@ -668,15 +668,6 @@ tests:
   - :libs:columnar:test
   method: testQueryKindsAgreeWhereTheyDescribeTheSameSet
   issue: https://github.com/elastic/elasticsearch/issues/169358
-- class: org.elasticsearch.index.mapper.coveringarray.BatchPathParityCoveringArrayTests
-  method: "testBatchPathParityUnmappedEmptyObjectSibling {*root_dynamic=strict,*subobject_dynamic=none,*}"
-  issue: https://github.com/elastic/elasticsearch/issues/167379
-- class: org.elasticsearch.index.mapper.coveringarray.BatchPathParityCoveringArrayTests
-  method: "testBatchPathParityUnmappedEmptyObjectSibling {*root_dynamic=strict,*subobject_dynamic=absent,*}"
-  issue: https://github.com/elastic/elasticsearch/issues/167379
-- class: org.elasticsearch.index.mapper.coveringarray.BatchPathParityCoveringArrayTests
-  method: "testBatchPathParityUnmappedEmptyObjectSibling {*subobject_dynamic=strict,*}"
-  issue: https://github.com/elastic/elasticsearch/issues/167379
 # The two ip entries below have no public issue here: the batch path does not yet support ip fields that index points.
 - class: org.elasticsearch.index.mapper.coveringarray.BatchPathParityCoveringArrayTests
   method: "testBatchPathParitySingle {*type=ip,*field.index=true,*}"
@@ -685,5 +676,23 @@ tests:
   method: "testBatchPathParitySingle {*type=ip,*field.index=absent,*index.index_disabled_by_default=false,*}"
   issue: ""
 - class: org.elasticsearch.index.mapper.coveringarray.SourceRoundTripCoveringArrayTests
-  method: "testSourceRoundTrip {*source_mode=synthetic,type=text,*field.on_failure=ignore,*index.on_failure=fail*}"
+  method: "testSourceRoundTrip {*source_mode=synthetic,type=text,*root_dynamic=true,*subobject_dynamic=none,*field.on_failure=ignore,*index.on_failure=fail*}"
+  issue: https://github.com/elastic/elasticsearch/issues/167980
+- class: org.elasticsearch.index.mapper.coveringarray.SourceRoundTripCoveringArrayTests
+  method: "testSourceRoundTrip {*source_mode=synthetic,type=text,*root_dynamic=true,*subobject_dynamic=absent,*field.on_failure=ignore,*index.on_failure=fail*}"
+  issue: https://github.com/elastic/elasticsearch/issues/167980
+- class: org.elasticsearch.index.mapper.coveringarray.SourceRoundTripCoveringArrayTests
+  method: "testSourceRoundTrip {*source_mode=synthetic,type=text,*root_dynamic=true,*subobject_dynamic=false,*field.on_failure=ignore,*index.on_failure=fail*}"
+  issue: https://github.com/elastic/elasticsearch/issues/167980
+- class: org.elasticsearch.index.mapper.coveringarray.SourceRoundTripCoveringArrayTests
+  method: "testSourceRoundTrip {*source_mode=synthetic,type=text,*root_dynamic=false,*subobject_dynamic=none,*field.on_failure=ignore,*index.on_failure=fail*}"
+  issue: https://github.com/elastic/elasticsearch/issues/167980
+- class: org.elasticsearch.index.mapper.coveringarray.SourceRoundTripCoveringArrayTests
+  method: "testSourceRoundTrip {*source_mode=synthetic,type=text,*root_dynamic=false,*subobject_dynamic=absent,*field.on_failure=ignore,*index.on_failure=fail*}"
+  issue: https://github.com/elastic/elasticsearch/issues/167980
+- class: org.elasticsearch.index.mapper.coveringarray.SourceRoundTripCoveringArrayTests
+  method: "testSourceRoundTrip {*source_mode=synthetic,type=text,*root_dynamic=false,*subobject_dynamic=false,*field.on_failure=ignore,*index.on_failure=fail*}"
+  issue: https://github.com/elastic/elasticsearch/issues/167980
+- class: org.elasticsearch.index.mapper.coveringarray.SourceRoundTripCoveringArrayTests
+  method: "testSourceRoundTrip {*source_mode=synthetic,type=text,*subobject_dynamic=true,*field.on_failure=ignore,*index.on_failure=fail*}"
   issue: https://github.com/elastic/elasticsearch/issues/167980

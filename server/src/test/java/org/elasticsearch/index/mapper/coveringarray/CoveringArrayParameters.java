@@ -109,9 +109,15 @@ final class CoveringArrayParameters {
     /**
      * One test case per row of every table, with the row as its only argument. Each table is generated on its own, with its index mode
      * and source mode as the first two parameters, one value each, so every row starts with them and the test name states them. The
-     * strength defaults to 4 and can be changed with {@code -Dtests.covering.strength}.
+     * strength defaults to 4 and can be changed with {@code -Dtests.covering.strength}. Under {@code -Dtests.iters} there are no rows if
+     * the strength is not given.
      */
     static Iterable<Object[]> rows() {
+        // the pull request flakiness job runs a changed class with -Dtests.iters=25, four times: at strength 4 the parity test names alone
+        // fill the test heap and the runs take hours, and a lower strength repeats rows CI never runs. That job reports no tests as a hang.
+        if (System.getProperty("tests.covering.strength") == null && System.getProperty("tests.iters") != null) {
+            return List.of();
+        }
         int strength = Integer.parseInt(System.getProperty("tests.covering.strength", "4"));
         List<Object[]> args = new ArrayList<>();
         for (IndexMode indexMode : INDEX_MODES) {
@@ -135,13 +141,14 @@ final class CoveringArrayParameters {
                 // only strict columnar accepts the doc_values parameters (DocValuesParameter#checkTopLevelParse)
                 List<Parameter> parameters = Stream.concat(COMMON.stream(), STRICT_COLUMNAR.stream()).toList();
 
-                // runtime is rejected (ObjectMapper), false on any object is left out ahead of #162522, flattened is the _unmapped sink
+                // runtime is rejected (ObjectMapper), false is accepted but ignored (CoveringArrayField#siblingDynamic), flattened is the
+                // _unmapped sink
                 List<String> rootDynamic = FlattenedFieldMapper.UNMAPPED_FIELDS_FEATURE_FLAG.isEnabled()
-                    ? List.of("true", "strict", "flattened")
-                    : List.of("true", "strict");
+                    ? List.of("true", "false", "strict", "flattened")
+                    : List.of("true", "false", "strict");
                 parameters = withValues(parameters, "root_dynamic", rootDynamic);
 
-                yield withValues(parameters, "subobject_dynamic", List.of("none", ABSENT, "true", "strict"));
+                yield withValues(parameters, "subobject_dynamic", List.of("none", ABSENT, "true", "false", "strict"));
             }
             default -> throw new IllegalArgumentException("no parameters for index mode [" + indexMode + "] yet");
         };

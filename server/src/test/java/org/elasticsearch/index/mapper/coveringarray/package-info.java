@@ -28,6 +28,7 @@
  * and mapping, and writing its documents to a Lucene index) and {@link org.elasticsearch.index.mapper.coveringarray.CoveringArrayDocuments}
  * (one document per value shape, with random contents and a predicted outcome).
  * <p>
- * The strength defaults to 4 and can be changed with {@code -Dtests.covering.strength}.
+ * The strength defaults to 4 and can be changed with {@code -Dtests.covering.strength}. Under {@code -Dtests.iters} there are no tests
+ * unless the strength is given.
  */
 package org.elasticsearch.index.mapper.coveringarray;

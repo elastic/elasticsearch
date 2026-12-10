@@ -150,6 +150,7 @@ public class EqlConfiguration extends org.elasticsearch.xpack.ql.session.Configu
         this.fetchSource = fetchSource;
     }
 
+    /** Whether the event query and the fetch of sequence and sample hits load {@code _source}, as {@code EqlSearchRequest} sets it. */
     public boolean fetchSource() {
         return fetchSource;
     }

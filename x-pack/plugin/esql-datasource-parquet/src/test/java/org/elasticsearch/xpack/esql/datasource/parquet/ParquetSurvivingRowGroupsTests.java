@@ -40,7 +40,6 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.Serializable;
 import java.time.Instant;
 import java.util.Collections;
 import java.util.List;
@@ -85,8 +84,8 @@ public class ParquetSurvivingRowGroupsTests extends ESTestCase {
      */
     public void testSeededPassDoesNotEvaluateStatisticsAgain() throws IOException {
         byte[] file = writeFile(false);
-        CountingThreshold threshold = new CountingThreshold(2 * RANGE_STRIDE);
-        FilterPredicate predicate = FilterApi.userDefined(FilterApi.longColumn("id"), threshold);
+        CountingThreshold.EVALUATIONS.set(0);
+        FilterPredicate predicate = FilterApi.userDefined(FilterApi.longColumn("id"), CountingThreshold.class);
         FilterCompat.Filter filter = FilterCompat.get(predicate);
 
         try (ParquetFileReader reader = open(file)) {
@@ -94,15 +93,15 @@ public class ParquetSurvivingRowGroupsTests extends ESTestCase {
             assertTrue("fixture must have several row groups", blocks.size() >= 3);
 
             boolean[] statsSurvivors = statisticsSurvivors(reader, blocks, filter);
-            assertEquals("the statistics pass evaluates each row group once", blocks.size(), threshold.evaluations.getAndSet(0));
+            assertEquals("the statistics pass evaluates each row group once", blocks.size(), CountingThreshold.EVALUATIONS.getAndSet(0));
             assertTrue("fixture must drop at least one row group by statistics", countTrue(statsSurvivors) < blocks.size());
             assertTrue("fixture must keep at least one row group by statistics", countTrue(statsSurvivors) > 0);
 
             boolean[] seeded = surviving(reader, blocks, filter, predicate, null, statsSurvivors);
-            assertEquals("seeded pass must not evaluate row-group statistics", 0, threshold.evaluations.getAndSet(0));
+            assertEquals("seeded pass must not evaluate row-group statistics", 0, CountingThreshold.EVALUATIONS.getAndSet(0));
 
             boolean[] unseeded = surviving(reader, blocks, filter, predicate, null, null);
-            assertEquals("unseeded pass evaluates each row group once", blocks.size(), threshold.evaluations.get());
+            assertEquals("unseeded pass evaluates each row group once", blocks.size(), CountingThreshold.EVALUATIONS.get());
 
             assertArrayEquals(unseeded, seeded);
             assertArrayEquals(statsSurvivors, seeded);
@@ -306,29 +305,25 @@ public class ParquetSurvivingRowGroupsTests extends ESTestCase {
         return out.toByteArray();
     }
 
-    /** Drops row groups whose max is below the threshold, and counts how often it is asked. */
-    private static final class CountingThreshold extends UserDefinedPredicate<Long> implements Serializable {
-        private final long threshold;
-        private final AtomicInteger evaluations = new AtomicInteger();
-
-        CountingThreshold(long threshold) {
-            this.threshold = threshold;
-        }
+    /** Drops row groups whose max is below {@code 2 * RANGE_STRIDE}, and counts how often it is asked. */
+    public static final class CountingThreshold extends UserDefinedPredicate<Long> {
+        static final AtomicInteger EVALUATIONS = new AtomicInteger();
+        private static final long THRESHOLD = 2 * RANGE_STRIDE;
 
         @Override
         public boolean keep(Long value) {
-            return value >= threshold;
+            return value >= THRESHOLD;
         }
 
         @Override
         public boolean canDrop(Statistics<Long> statistics) {
-            evaluations.incrementAndGet();
-            return statistics.getMax() < threshold;
+            EVALUATIONS.incrementAndGet();
+            return statistics.getMax() < THRESHOLD;
         }
 
         @Override
         public boolean inverseCanDrop(Statistics<Long> statistics) {
-            return statistics.getMin() >= threshold;
+            return statistics.getMin() >= THRESHOLD;
         }
     }
 

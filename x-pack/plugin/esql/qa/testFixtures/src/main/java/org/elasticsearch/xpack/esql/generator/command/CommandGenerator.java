@@ -130,6 +130,14 @@ public interface CommandGenerator {
     }
 
     /**
+     * The columns without the {@code <no-fields>} placeholder, which a query that selects no field returns. A command that appends
+     * columns drops the placeholder, so it is not one of the previous columns the appended ones follow.
+     */
+    static List<Column> withoutNoFieldsColumn(List<Column> columns) {
+        return columns.stream().filter(c -> "<no-fields>".equals(c.name()) == false).toList();
+    }
+
+    /**
      * Validates the output of a command that appends a fixed set of columns, named {@code prefix.<field>}, to its input columns:
      * the previous columns come first, unchanged and in order, followed by the appended ones. The {@code _unmapped_fields} column
      * that {@code unmapped_fields="load_all"} adds is left out on both sides, see {@link #withoutUnmappedFieldsColumn}.
@@ -145,7 +153,7 @@ public interface CommandGenerator {
         List<Column> previousOutputColumns,
         List<Column> outputColumns
     ) {
-        List<Column> previousColumns = withoutUnmappedFieldsColumn(previousOutputColumns);
+        List<Column> previousColumns = withoutNoFieldsColumn(withoutUnmappedFieldsColumn(previousOutputColumns));
         List<Column> columns = withoutUnmappedFieldsColumn(outputColumns);
 
         int expectedColumns = outputFields.size();

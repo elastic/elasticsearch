@@ -870,23 +870,33 @@ public class NumberFieldMapperColumnarCompatibilityTests extends AbstractColumna
         );
     }
 
-    /** Values out of the half precision range, as a double and as an integer, are skipped. */
+    /**
+     * Values out of the half precision range, as a double and as an integer, are skipped. The malformed double is kept for synthetic
+     * source as the fallback row path keeps it, as a double, which the reference parses from the rows to show.
+     */
     public void testHalfFloatField_ignoreMalformedOutOfRange() throws IOException {
-        assertColumnarMatchesXContent(
+        assertColumnarMatchesRowPath(
             mapping(b -> b.startObject(FIELD).field("type", "half_float").field("ignore_malformed", true).endObject()),
             columnarSettings(),
             batch("half_float double", 1L, doc("d1", 1L, "{\"f\":1.5}"), doc("d2", 2L, "{\"f\":70000.5}")),
-            batch("half_float integer", 2L, doc("d1", 1L, "{\"f\":3}"), doc("d2", 2L, "{\"f\":70000}"))
+            batch("half_float precise double", 2L, doc("d1", 1L, "{\"f\":1.5}"), doc("d2", 2L, "{\"f\":70000.123456789}"))
+        );
+        // The JSON is the reference here: a row holds a malformed integer as a long where the batch, like the JSON, keeps an int that
+        // fits, which synthetic source reads back the same.
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "half_float").field("ignore_malformed", true).endObject()),
+            columnarSettings(),
+            batch("half_float integer", 3L, doc("d1", 1L, "{\"f\":3}"), doc("d2", 2L, "{\"f\":70000}"))
         );
     }
 
     /**
-     * A number that overflows a {@code float} is kept for synthetic source as the row path keeps it, as a float: the row path
-     * reads the value with {@code floatValue()}, after which the parser reports a float.
+     * A number that overflows a {@code float} is kept for synthetic source as the fallback row path keeps it, as a double: the row
+     * carries the type of the value, whatever the mapper reads it as. The JSON path would keep it as a float, which loses the value.
      */
     public void testFloatField_ignoreMalformedOverflowingNumber() throws IOException {
         for (SourceEncoder encoder : SourceEncoder.available()) {
-            assertColumnarMatchesXContent(
+            assertColumnarMatchesRowPath(
                 mapping(b -> b.startObject(FIELD).field("type", "float").field("ignore_malformed", true).endObject()),
                 columnarSettings(),
                 encoder,
@@ -896,28 +906,35 @@ public class NumberFieldMapperColumnarCompatibilityTests extends AbstractColumna
     }
 
     /**
-     * A number too large for a long is a string in the column, as is a quoted one, so the batch cannot tell the two apart and leaves the
-     * decision to the row path, which keeps the malformed number as a number in synthetic source.
+     * A number too large for a long is a string in the column, as is a quoted one, so the batch treats the two alike, as the fallback
+     * row path does. The JSON path would keep the number as a number in synthetic source; the encoder cannot yet tell the two apart.
      */
     public void testLongField_ignoreMalformedBigIntegerToken() throws IOException {
-        assertFallsBackToRowPath(
-            UnsupportedOperationException.class,
+        assertColumnarMatchesRowPath(
             mapping(b -> b.startObject(FIELD).field("type", "long").field("ignore_malformed", true).endObject()),
             columnarSettings(),
-            "{\"f\":\"1\"}",
-            "{\"f\":9223372036854775808}",
-            "{\"f\":\"x\"}"
+            batch(
+                "long big integer token",
+                1L,
+                doc("d1", 1L, "{\"f\":\"1\"}"),
+                doc("d2", 2L, "{\"f\":9223372036854775808}"),
+                doc("d3", 3L, "{\"f\":\"x\"}")
+            )
         );
     }
 
-    /** With {@code coerce=false} the row path accepts a number too large for a long, a string in the column, and rejects "x". */
+    /** With {@code coerce=false} a string is malformed, and so is a number too large for a long, which is a string in the column. */
     public void testDoubleField_ignoreMalformedCoerceFalseBigIntegerToken() throws IOException {
-        assertFallsBackToRowPath(
-            UnsupportedOperationException.class,
+        assertColumnarMatchesRowPath(
             mapping(b -> b.startObject(FIELD).field("type", "double").field("ignore_malformed", true).field("coerce", false).endObject()),
             columnarSettings(),
-            "{\"f\":9223372036854775808}",
-            "{\"f\":\"x\"}"
+            batch(
+                "double big integer token",
+                1L,
+                doc("d1", 1L, "{\"f\":9223372036854775808}"),
+                doc("d2", 2L, "{\"f\":\"x\"}"),
+                doc("d3", 3L, "{\"f\":\"1e30\"}")
+            )
         );
     }
 
@@ -944,15 +961,66 @@ public class NumberFieldMapperColumnarCompatibilityTests extends AbstractColumna
         );
     }
 
-    /** A number and a string in one column make a UNION, which the batch leaves to the row path. */
+    /** A number and a string in one column make a UNION; the strings that do not parse are malformed, and the numbers are indexed. */
     public void testLongField_ignoreMalformedMixedNumberAndString() throws IOException {
+        assertColumnarMatchesRowPath(
+            mapping(b -> b.startObject(FIELD).field("type", "long").field("ignore_malformed", true).endObject()),
+            columnarSettings(),
+            batch(
+                "long union",
+                1L,
+                doc("d1", 1L, "{\"f\":1}"),
+                doc("d2", 2L, "{\"f\":\"x\"}"),
+                doc("d3", 3L, "{\"f\":2.5}"),
+                doc("d4", 4L, "{\"f\":\"7\"}"),
+                doc("d5", 5L, "{\"f\":1e30}")
+            )
+        );
+    }
+
+    /** In a UNION with {@code coerce=false} every string is malformed, not only the first. */
+    public void testLongField_ignoreMalformedMixedNumberAndStringCoerceFalse() throws IOException {
+        assertColumnarMatchesRowPath(
+            mapping(b -> b.startObject(FIELD).field("type", "long").field("ignore_malformed", true).field("coerce", false).endObject()),
+            columnarSettings(),
+            batch(
+                "long union coerce false",
+                1L,
+                doc("d1", 1L, "{\"f\":1}"),
+                doc("d2", 2L, "{\"f\":\"7\"}"),
+                doc("d3", 3L, "{\"f\":\"x\"}"),
+                doc("d4", 4L, "{\"f\":2.5}")
+            )
+        );
+    }
+
+    /** A UNION of floating point numbers and strings, for the types that narrow a double. */
+    public void testFloatTypes_ignoreMalformedMixedNumberAndString() throws IOException {
+        for (String type : List.of("float", "half_float", "double", "integer")) {
+            assertColumnarMatchesRowPath(
+                mapping(b -> b.startObject(FIELD).field("type", type).field("ignore_malformed", true).endObject()),
+                columnarSettings(),
+                batch(
+                    type + " union",
+                    1L,
+                    doc("d1", 1L, "{\"f\":1.5}"),
+                    doc("d2", 2L, "{\"f\":\"N/A\"}"),
+                    doc("d3", 3L, "{\"f\":70000.5}"),
+                    doc("d4", 4L, "{\"f\":3}")
+                )
+            );
+        }
+    }
+
+    /** A boolean next to a number is not something the batch records, so it still leaves the batch to the row path. */
+    public void testLongField_ignoreMalformedMixedNumberAndBoolean() throws IOException {
         assertFallsBackToRowPath(
-            IllegalArgumentException.class,
+            UnsupportedOperationException.class,
             mapping(b -> b.startObject(FIELD).field("type", "long").field("ignore_malformed", true).endObject()),
             columnarSettings(),
             "{\"f\":1}",
-            "{\"f\":\"x\"}",
-            "{\"f\":2.5}"
+            "{\"f\":true}",
+            "{\"f\":\"x\"}"
         );
     }
 
@@ -970,10 +1038,7 @@ public class NumberFieldMapperColumnarCompatibilityTests extends AbstractColumna
         );
     }
 
-    /**
-     * The batch refuses the documents, which sends them to the row path: with {@link UnsupportedOperationException} for an oversized
-     * number token, and with the converter's {@link IllegalArgumentException} where it cannot skip a malformed value.
-     */
+    /** The batch refuses the documents with {@code refusal}, which sends them to the row path. */
     private void assertFallsBackToRowPath(
         Class<? extends RuntimeException> refusal,
         XContentBuilder mapping,
@@ -981,10 +1046,7 @@ public class NumberFieldMapperColumnarCompatibilityTests extends AbstractColumna
         String... sources
     ) throws IOException {
         final MapperService mapperService = createMapperService(settings, mapping);
-        final RuntimeException e = expectThrows(refusal, () -> mapColumnarLeaf(mapperService, FIELD, sources));
-        if (refusal == UnsupportedOperationException.class) {
-            assertThat(e.getMessage(), containsString("oversized number token"));
-        }
+        expectThrows(refusal, () -> mapColumnarLeaf(mapperService, FIELD, sources));
     }
 
     /**
@@ -1586,7 +1648,7 @@ public class NumberFieldMapperColumnarCompatibilityTests extends AbstractColumna
     public void testHalfFloatField_tsdbStoredIgnoreMalformed() throws IOException {
         final String idA = TsidExtractingIdFieldMapper.createId(ST_ROUTING_HASH, ST_TSID, ST_TS_A);
         final String idB = TsidExtractingIdFieldMapper.createId(ST_ROUTING_HASH, ST_TSID, ST_TS_B);
-        assertColumnarMatchesXContent(mapping(b -> {
+        assertColumnarMatchesRowPath(mapping(b -> {
             b.startObject("@timestamp").field("type", "date").endObject();
             b.startObject("dim").field("type", "keyword").field("time_series_dimension", true).endObject();
             b.startObject(FIELD).field("type", "half_float").field("ignore_malformed", true).field("store", true).endObject();

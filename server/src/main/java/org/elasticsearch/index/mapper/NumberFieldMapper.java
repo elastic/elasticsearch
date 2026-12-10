@@ -98,6 +98,7 @@ import org.elasticsearch.search.aggregations.support.ValuesSourceType;
 import org.elasticsearch.search.lookup.FieldValues;
 import org.elasticsearch.search.lookup.SearchLookup;
 import org.elasticsearch.search.lookup.SourceProvider;
+import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParser.Token;
@@ -3043,15 +3044,16 @@ public class NumberFieldMapper extends FieldMapper {
         }
         final boolean recordsOffsets = offsetsFieldName != null && indexSettings.getMode().isStrictColumnar();
         Long nullSortableLong = nullValue != null ? type.toSortableLong(nullValue) : null;
-        final boolean scalar = source.kind() == EscfColumnKind.LONG
+        final boolean perRow = source.kind() == EscfColumnKind.LONG
             || source.kind() == EscfColumnKind.DOUBLE
-            || source.kind() == EscfColumnKind.STRING;
+            || source.kind() == EscfColumnKind.STRING
+            || source.kind() == EscfColumnKind.UNION;
         MalformedSink malformedDocs = null;
         EscfColumnData outData;
         try (BatchMalformedValues malformed = ignoreMalformed() ? ctx.malformedValues(this, isSyntheticSource) : null) {
-            // Without a sink the first malformed value throws, so the batch falls back to the row path: for arrays and unions, with
+            // Without a sink the first malformed value throws, so the batch falls back to the row path: for arrays, with
             // ignore_malformed off, or when the field or index layout cannot record malformed values in a batch.
-            if (malformed != null && malformed.handled() && scalar) {
+            if (malformed != null && malformed.handled() && perRow) {
                 malformedDocs = new MalformedSink();
             }
             outData = NumberColumnTransform.toSortableLongColumn(
@@ -3065,7 +3067,7 @@ public class NumberFieldMapper extends FieldMapper {
                 malformedDocs
             );
             if (malformedDocs != null && malformedDocs.isEmpty() == false) {
-                recordMalformed(malformed, source, malformedDocs.docs(), type);
+                recordMalformed(malformed, source, malformedDocs.docs());
             }
         }
         assert source.kind() != EscfColumnKind.ARRAY || outData.kind() == EscfColumnKind.ARRAY || outData.kind() == EscfColumnKind.LONG
@@ -3127,22 +3129,18 @@ public class NumberFieldMapper extends FieldMapper {
     }
 
     /**
-     * Reports each malformed document in {@code _ignored} and stores its value for synthetic source as the row path does. A floating
-     * point value of a float or half_float field is stored as a float, since the row path reads it with {@code floatValue()}.
+     * Reports each malformed document in {@code _ignored} and stores its value for synthetic source as the fallback row path does,
+     * which keeps the type of the value in the row: a floating point number is a double for every number type, even where the
+     * mapper reads it as a float, so that the value stays exact.
      */
-    private static void recordMalformed(BatchMalformedValues malformed, EscfColumn source, IntArrayList malformedDocs, NumberType type) {
-        final boolean readAsFloat = type == NumberType.FLOAT || type == NumberType.HALF_FLOAT;
+    private static void recordMalformed(BatchMalformedValues malformed, EscfColumn source, IntArrayList malformedDocs) {
         for (int i = 0; i < malformedDocs.size(); i++) {
             final int doc = malformedDocs.get(i);
             final BytesRef encoded = switch (source.kind()) {
                 case EscfColumnKind.LONG -> XContentDataHelper.encodeIntegral(source.getLongValue(doc));
                 case EscfColumnKind.STRING -> XContentDataHelper.encodeString(source.getBinaryValue(doc));
-                case EscfColumnKind.DOUBLE -> {
-                    final double d = source.getDoubleValue(doc);
-                    yield readAsFloat
-                        ? XContentDataHelper.encodeFloat(NumberColumnTransform.doubleAsFloat(source, doc, d))
-                        : XContentDataHelper.encodeDouble(d);
-                }
+                case EscfColumnKind.DOUBLE -> XContentDataHelper.encodeDouble(source.getDoubleValue(doc));
+                case EscfColumnKind.UNION -> encodeMalformedUnionRow(source, doc);
                 default -> throw new UnsupportedOperationException(
                     "mapColumnBatch: malformed value in a column of unsupported kind [" + EscfColumnKind.name(source.kind()) + "]"
                 );
@@ -3150,6 +3148,24 @@ public class NumberFieldMapper extends FieldMapper {
             malformed.record(doc, encoded);
         }
         malformed.emit();
+    }
+
+    private static BytesRef encodeMalformedUnionRow(EscfColumn source, int doc) {
+        final byte rowType = source.getTypeByte(doc);
+        return switch (rowType) {
+            case SourceValueType.STRING -> XContentDataHelper.encodeString(source.getBinaryValue(doc));
+            case SourceValueType.INT -> XContentDataHelper.encodeIntegral(source.getIntValue(doc));
+            case SourceValueType.LONG -> XContentDataHelper.encodeIntegral(source.getLongValue(doc));
+            // A FLOAT is a lossless compaction of a double, so store it as the double, as BatchMalformedValues does.
+            case SourceValueType.FLOAT -> XContentDataHelper.encodeDouble(source.getFloatValue(doc));
+            case SourceValueType.DOUBLE -> XContentDataHelper.encodeDouble(source.getDoubleValue(doc));
+            // The converter only reports the rows above as malformed; any other type falls back to the row path.
+            case SourceValueType.NULL, SourceValueType.TRUE, SourceValueType.FALSE, SourceValueType.BINARY, SourceValueType.KEY_VALUE,
+                SourceValueType.FIXED_ARRAY, SourceValueType.UNION_ARRAY, SourceValueType.ABSENT -> throw new UnsupportedOperationException(
+                    "mapColumnBatch: malformed UNION row of unsupported type [" + SourceValueType.name(rowType) + "]"
+                );
+            default -> throw new IllegalStateException("unexpected union value type [" + SourceValueType.name(rowType) + "]");
+        };
     }
 
     private static IndexableFieldType storedOnlyFieldType(NumberType type) {

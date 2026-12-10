@@ -98,7 +98,7 @@ public final class NumberColumnTransform {
      *     row path records such a slot in the offsets sidecar as a null ordinal, which {@link ColumnarOffsetsBuilder}
      *     does not emit. Callers that record a sidecar pass {@code true} to fall the chunk back to the row path instead.
      * @param malformed where to report the documents whose value the row path would reject, which have no value in the result;
-     *     with {@code null}, or for an ARRAY or UNION column, the first such value throws {@link IllegalArgumentException}
+     *     with {@code null}, or for an ARRAY column, the first such value throws {@link IllegalArgumentException}
      */
     public static EscfColumnData toSortableLongColumn(
         EscfColumn source,
@@ -110,10 +110,11 @@ public final class NumberColumnTransform {
         Consumer<EscfColumnData> ownedSink,
         @Nullable MalformedSink malformed
     ) {
-        final boolean scalar = source.kind() == EscfColumnKind.LONG
+        final boolean perRow = source.kind() == EscfColumnKind.LONG
             || source.kind() == EscfColumnKind.DOUBLE
-            || source.kind() == EscfColumnKind.STRING;
-        if (malformed == null || scalar == false) {
+            || source.kind() == EscfColumnKind.STRING
+            || source.kind() == EscfColumnKind.UNION;
+        if (malformed == null || perRow == false) {
             return convertBulk(source, type, coerce, recycler, nullReplacement, rejectDroppedValues, ownedSink);
         }
         EscfColumnData result;
@@ -168,8 +169,9 @@ public final class NumberColumnTransform {
 
     /**
      * Converts a UNION column row by row on its type byte, e.g. integers mixed with floats. Rows that the row path would
-     * reject or record differently (booleans, objects, arrays, a double that needs its original spelling) throw so that the
-     * batch falls back to the row path.
+     * reject throw {@link IllegalArgumentException}, which a {@link MalformedSink} turns into a malformed document. Rows it would
+     * record differently (booleans, objects, arrays, a double that needs its original spelling) throw
+     * {@link UnsupportedOperationException} so that the batch falls back to the row path.
      */
     private static EscfColumnData fromUnion(
         EscfColumn source,
@@ -182,50 +184,55 @@ public final class NumberColumnTransform {
             final long min = integerMinForType(type);
             final long max = integerMaxForType(type);
             final long[] scratch = new long[1];
-            boolean coerceChecked = false;
             PresentDocIterator present = source.presentDocs();
             for (int doc = present.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = present.nextDoc()) {
-                final byte rowType = source.typeByteForPresent(doc);
-                switch (rowType) {
-                    case SourceValueType.LONG -> builder.setLong(doc, longToSortable(source.getLongValue(doc), type));
-                    case SourceValueType.INT -> builder.setLong(doc, longToSortable(source.getIntValue(doc), type));
-                    case SourceValueType.DOUBLE -> builder.setLong(
-                        doc,
-                        doubleToSortable(source, doc, source.getDoubleValue(doc), type, coerce)
-                    );
-                    // The row path widens a float to a double, as the implicit conversion does here.
-                    case SourceValueType.FLOAT -> builder.setLong(
-                        doc,
-                        doubleToSortable(source, doc, source.getFloatValue(doc), type, coerce)
-                    );
-                    case SourceValueType.STRING -> {
-                        if (coerceChecked == false) {
-                            AbstractXContentParser.checkCoerceString(coerce, classForType(type));
-                            coerceChecked = true;
-                        }
-                        BytesRef value = source.getBinaryValue(doc);
-                        if (coerce && value.length == 0) {
-                            if (nullReplacement != null) {
-                                builder.setLong(doc, nullReplacement);
-                            }
-                        } else {
-                            builder.setLong(doc, stringToSortableLong(value, type, min, max, scratch));
-                        }
-                    }
-                    case SourceValueType.NULL -> {
-                        if (nullReplacement != null) {
-                            builder.setLong(doc, nullReplacement);
-                        }
-                    }
-                    case SourceValueType.TRUE, SourceValueType.FALSE, SourceValueType.BINARY, SourceValueType.KEY_VALUE,
-                        SourceValueType.FIXED_ARRAY, SourceValueType.UNION_ARRAY, SourceValueType.ABSENT ->
-                        throw new UnsupportedOperationException(
-                            "toSortableLongColumn: UNION row type [" + SourceValueType.name(rowType) + "] is not supported for a number"
-                        );
-                    default -> throw new IllegalStateException("unexpected union value type [" + SourceValueType.name(rowType) + "]");
-                }
+                convertUnionRow(builder, source, doc, type, coerce, nullReplacement, min, max, scratch);
             }
             return builder.finish(source.docCount());
+        }
+    }
+
+    /** Converts one row of a UNION column on its type byte; see {@link #fromUnion} for the rows it refuses. */
+    private static void convertUnionRow(
+        EscfColumnBuilder builder,
+        EscfColumn source,
+        int doc,
+        NumberFieldMapper.NumberType type,
+        boolean coerce,
+        Long nullReplacement,
+        long min,
+        long max,
+        long[] scratch
+    ) {
+        final byte rowType = source.typeByteForPresent(doc);
+        switch (rowType) {
+            case SourceValueType.LONG -> builder.setLong(doc, longToSortable(source.getLongValue(doc), type));
+            case SourceValueType.INT -> builder.setLong(doc, longToSortable(source.getIntValue(doc), type));
+            case SourceValueType.DOUBLE -> builder.setLong(doc, doubleToSortable(source, doc, source.getDoubleValue(doc), type, coerce));
+            // The row path widens a float to a double, as the implicit conversion does here.
+            case SourceValueType.FLOAT -> builder.setLong(doc, doubleToSortable(source, doc, source.getFloatValue(doc), type, coerce));
+            case SourceValueType.STRING -> {
+                // Checked for each row, so that with coerce=false every string is malformed rather than only the first.
+                AbstractXContentParser.checkCoerceString(coerce, classForType(type));
+                BytesRef value = source.getBinaryValue(doc);
+                if (coerce && value.length == 0) {
+                    if (nullReplacement != null) {
+                        builder.setLong(doc, nullReplacement);
+                    }
+                } else {
+                    builder.setLong(doc, stringToSortableLong(value, type, min, max, scratch));
+                }
+            }
+            case SourceValueType.NULL -> {
+                if (nullReplacement != null) {
+                    builder.setLong(doc, nullReplacement);
+                }
+            }
+            case SourceValueType.TRUE, SourceValueType.FALSE, SourceValueType.BINARY, SourceValueType.KEY_VALUE,
+                SourceValueType.FIXED_ARRAY, SourceValueType.UNION_ARRAY, SourceValueType.ABSENT -> throw new UnsupportedOperationException(
+                    "toSortableLongColumn: UNION row type [" + SourceValueType.name(rowType) + "] is not supported for a number"
+                );
+            default -> throw new IllegalStateException("unexpected union value type [" + SourceValueType.name(rowType) + "]");
         }
     }
 
@@ -627,7 +634,7 @@ public final class NumberColumnTransform {
      * The float the row path reads from the double {@code d} of {@code doc}: {@code (float) d}, or for a float midpoint the float
      * parsed from the client's spelling (see {@link FloatNarrowing}).
      */
-    public static float doubleAsFloat(EscfColumn source, int doc, double d) {
+    private static float doubleAsFloat(EscfColumn source, int doc, double d) {
         return FloatNarrowing.isFloatMidpoint(d) ? Float.parseFloat(source.getStringValue(doc).string()) : (float) d;
     }
 
@@ -672,7 +679,7 @@ public final class NumberColumnTransform {
     }
 
     /**
-     * Converts a LONG, DOUBLE or STRING column row by row, leaving out each row the row path would reject. A {@code skipping} sink
+     * Converts a LONG, DOUBLE, STRING or UNION column row by row, leaving out each row the row path would reject. A {@code skipping} sink
      * leaves out its known documents instead, and lets any other failure through.
      */
     private static EscfColumnData convertSkippingMalformed(
@@ -706,14 +713,7 @@ public final class NumberColumnTransform {
                     if (skipOnly) {
                         throw e;
                     }
-                    // The encoder stores an oversized number token as a STRING, like a quoted one, but the row path treats the two
-                    // differently, so only it can decide. The message omits the value, as it is user data.
-                    if (source.kind() == EscfColumnKind.STRING && mayBeOversizedNumberToken(source.getBinaryValue(doc))) {
-                        throw new UnsupportedOperationException(
-                            "toSortableLongColumn: a malformed string may be an oversized number token, which only the row path can decide",
-                            e
-                        );
-                    }
+                    // An oversized number token is a STRING here and on the fallback row path, so the two agree.
                     malformed.add(doc);
                 }
             }
@@ -721,7 +721,7 @@ public final class NumberColumnTransform {
         }
     }
 
-    /** Converts one row of a LONG, DOUBLE or STRING column; the bulk converters apply the same rules to the whole column. */
+    /** Converts one row of a LONG, DOUBLE, STRING or UNION column; the bulk converters apply the same rules to the whole column. */
     private static void convertRow(
         EscfColumnBuilder builder,
         EscfColumn source,
@@ -747,61 +747,9 @@ public final class NumberColumnTransform {
                     builder.setLong(doc, stringToSortableLong(value, type, min, max, scratch));
                 }
             }
+            case EscfColumnKind.UNION -> convertUnionRow(builder, source, doc, type, coerce, nullReplacement, min, max, scratch);
             default -> throw new IllegalStateException("unexpected column kind [" + EscfColumnKind.name(source.kind()) + "]");
         }
-    }
-
-    /**
-     * Whether {@code ref} reads as a JSON number other than an integer that fits a long, as an oversized number token does. An integer
-     * that fits a long never reaches a STRING column as a number token.
-     */
-    private static boolean mayBeOversizedNumberToken(BytesRef ref) {
-        final byte[] b = ref.bytes;
-        int i = ref.offset;
-        final int end = ref.offset + ref.length;
-        if (i < end && b[i] == '-') {
-            i++;
-        }
-        int digits = 0;
-        while (i < end && b[i] >= '0' && b[i] <= '9') {
-            i++;
-            digits++;
-        }
-        if (digits == 0) {
-            return false;
-        }
-        boolean integral = true;
-        if (i < end && b[i] == '.') {
-            integral = false;
-            i++;
-            int fraction = 0;
-            while (i < end && b[i] >= '0' && b[i] <= '9') {
-                i++;
-                fraction++;
-            }
-            if (fraction == 0) {
-                return false;
-            }
-        }
-        if (i < end && (b[i] == 'e' || b[i] == 'E')) {
-            integral = false;
-            i++;
-            if (i < end && (b[i] == '+' || b[i] == '-')) {
-                i++;
-            }
-            int exponent = 0;
-            while (i < end && b[i] >= '0' && b[i] <= '9') {
-                i++;
-                exponent++;
-            }
-            if (exponent == 0) {
-                return false;
-            }
-        }
-        if (i != end) {
-            return false;
-        }
-        return integral == false || tryParseAsciiLong(ref, Long.MIN_VALUE, Long.MAX_VALUE, new long[1]) == false;
     }
 
     private static EscfColumnBuilder newLongBuilder(Recycler<BytesRef> recycler) {

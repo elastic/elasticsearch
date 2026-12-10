@@ -1562,14 +1562,56 @@ public class NumberColumnTransformTests extends ESTestCase {
         assertArrayEquals(new long[] { ABSENT, ABSENT, ABSENT }, strict.values());
     }
 
-    /** An oversized number token is a string in the column; only the row path can say whether it is malformed. */
-    public void testSkipping_oversizedNumberTokenFallsBack() throws IOException {
+    /**
+     * An oversized number token is a string in the column, as on the fallback row path, so it is malformed where a quoted string
+     * that does not parse is: for an integer type, and for any type with {@code coerce=false}.
+     */
+    public void testSkipping_oversizedNumberToken() throws IOException {
         for (NumberType type : new NumberType[] { NumberType.BYTE, NumberType.LONG }) {
-            expectThrows(UnsupportedOperationException.class, () -> convert(type, true, docs("9223372036854775808", "\"1\"")));
+            assertArrayEquals(new int[] { 0 }, convert(type, true, docs("9223372036854775808", "\"1\"")).malformed());
         }
-        expectThrows(UnsupportedOperationException.class, () -> convert(NumberType.DOUBLE, false, docs("9223372036854775808", "\"1\"")));
-        // a string that fits a long is not a number token
+        assertArrayEquals(new int[] { 0, 1 }, convert(NumberType.DOUBLE, false, docs("9223372036854775808", "\"1\"")).malformed());
         assertArrayEquals(new int[] { 1 }, convert(NumberType.BYTE, true, docs("\"1\"", "\"300\"")).malformed());
+    }
+
+    /** A UNION column is converted row by row, and each row that the row path rejects is reported and left out. */
+    public void testSkipping_union() throws IOException {
+        Converted longs = convert(NumberType.LONG, true, docs("1", "\"x\"", "2.5", "\"7\"", "1e30", null));
+        assertArrayEquals(new int[] { 1, 4 }, longs.malformed());
+        assertArrayEquals(new long[] { 1, ABSENT, 2, 7, ABSENT, ABSENT }, longs.values());
+
+        Converted bytes = convert(NumberType.BYTE, true, docs("1", "300", "\"300\"", "\"y\"", "1.5"));
+        assertArrayEquals(new int[] { 1, 2, 3 }, bytes.malformed());
+        assertArrayEquals(new long[] { 1, ABSENT, ABSENT, ABSENT, 1 }, bytes.values());
+
+        Converted halfFloats = convert(NumberType.HALF_FLOAT, true, docs("1.5", "70000.5", "\"N/A\"", "3"));
+        assertArrayEquals(new int[] { 1, 2 }, halfFloats.malformed());
+    }
+
+    /** With {@code coerce=false} every string of a UNION is malformed, not only the first one. */
+    public void testSkipping_unionCoerceFalse() throws IOException {
+        Converted converted = convert(NumberType.LONG, false, docs("1", "\"7\"", "\"x\"", "2.5"));
+        assertArrayEquals(new int[] { 1, 2, 3 }, converted.malformed());
+        assertArrayEquals(new long[] { 1, ABSENT, ABSENT, ABSENT }, converted.values());
+    }
+
+    /** A known malformed document of a UNION is left out by a {@code skipping} sink, as for the other kinds. */
+    public void testSkipping_unionKnownDocs() throws IOException {
+        try (EscfBatch batch = encode(docs("1.5", "\"x\"", "70000.5"))) {
+            EscfColumn source = column(batch, "f");
+            assertEquals(EscfColumnKind.UNION, source.kind());
+            Converted half = convert(source, NumberType.HALF_FLOAT, true, new MalformedSink());
+            assertArrayEquals(new int[] { 1, 2 }, half.malformed());
+
+            MalformedSink known = MalformedSink.skipping(IntArrayList.from(1, 2));
+            Converted floats = convert(source, NumberType.FLOAT, true, known);
+            assertArrayEquals(new long[] { NumericUtils.floatToSortableInt(1.5f), ABSENT, ABSENT }, floats.values());
+        }
+    }
+
+    /** A UNION row that the row path records differently is not malformed: it sends the batch to the row path. */
+    public void testSkipping_unionUnsupportedRowFallsBack() throws IOException {
+        expectThrows(UnsupportedOperationException.class, () -> convert(NumberType.LONG, true, docs("1", "true", "\"x\"")));
     }
 
     /** A column left without values converts, even under {@code coerce=false}, which rejects every string it holds. */
@@ -1675,14 +1717,7 @@ public class NumberColumnTransformTests extends ESTestCase {
             }
             values[between(0, values.length - 1)] = randomFrom(pool);
             final String description = type + " coerce=" + coerce + " " + Arrays.toString(values);
-            final Converted converted;
-            try {
-                converted = convert(type, coerce, docs(values));
-            } catch (UnsupportedOperationException e) {
-                // a malformed string that reads as a number may be an oversized number token, which only the row path can decide
-                assertSame(description, strings, pool);
-                continue;
-            }
+            final Converted converted = convert(type, coerce, docs(values));
             final Set<Integer> malformed = new HashSet<>();
             for (int doc : converted.malformed()) {
                 malformed.add(doc);

@@ -14,6 +14,7 @@ import org.apache.lucene.analysis.tokenattributes.TermToBytesRefAttribute;
 import org.apache.lucene.document.FieldType;
 import org.apache.lucene.document.KnnByteVectorField;
 import org.apache.lucene.document.KnnFloatVectorField;
+import org.apache.lucene.document.NumericDocValuesField;
 import org.apache.lucene.document.column.BinaryColumn;
 import org.apache.lucene.document.column.BytesRefValuesCursor;
 import org.apache.lucene.document.column.Column;
@@ -51,6 +52,7 @@ import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.plugins.internal.DocumentParsingProvider;
 import org.elasticsearch.plugins.internal.XContentMeteringParserDecorator;
 import org.elasticsearch.sourcebatch.MappedColumns;
+import org.elasticsearch.sourcebatch.SourceRowXContentParser;
 import org.elasticsearch.sourcebatch.SourceSchema;
 import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -220,6 +222,36 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                 assertScenario(columnarStoredService, scenario, SourceEncoder.SIMD, floatElementsFromMapping, List.of());
             }
         }
+    }
+
+    /** Whether {@link #assertScenario} parses the reference from the batch's rows, as the row path does, rather than from the JSON. */
+    private boolean rowPathReference;
+
+    /**
+     * Like {@link #assertColumnarMatchesXContent(XContentBuilder, Settings, SourceEncoder, Batch...)}, but the reference is parsed as
+     * {@code TransportShardBulkAction} parses a batch that falls back: each document in place from its row of the batch, with
+     * {@code SourceRowXContentParser}, instead of from its JSON bytes. Use it where the two parses differ, so that the batch path is
+     * held to what a fallback of the same documents indexes. The known differences are that a number too large for a long is a string
+     * in a row, and that a floating point number is a double however the mapper reads it.
+     */
+    protected final void assertColumnarMatchesRowPath(
+        XContentBuilder mapping,
+        Settings indexSettings,
+        SourceEncoder encoder,
+        Batch... scenarios
+    ) throws IOException {
+        rowPathReference = true;
+        try {
+            assertColumnarMatchesXContent(mapping, indexSettings, encoder, scenarios);
+        } finally {
+            rowPathReference = false;
+        }
+    }
+
+    /** As {@link #assertColumnarMatchesRowPath(XContentBuilder, Settings, SourceEncoder, Batch...)}, with the default encoder. */
+    protected final void assertColumnarMatchesRowPath(XContentBuilder mapping, Settings indexSettings, Batch... scenarios)
+        throws IOException {
+        assertColumnarMatchesRowPath(mapping, indexSettings, SourceEncoder.SIMD, scenarios);
     }
 
     /**
@@ -426,18 +458,31 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                     // When the doc carries a coordinator-computed tsid (time-series path), pass it to
                     // SourceToParse so the row-path DocumentParser reads the same tsid bytes via
                     // SourceToParse#tsid() rather than re-building it from source dimensions.
-                    final SourceToParse sourceToParse = doc.tsid() != null
+                    final SourceToParse sourceToParse = rowPathReference
                         ? new SourceToParse(
                             doc.id(),
-                            new BytesSource(sourceBytesArray[i], XContentType.JSON, true),
+                            new RowSource(SourceRowXContentParser.buildSchemaTree(escfBatch.schema()), escfBatch.row(i), XContentType.JSON),
                             doc.routing(),
                             Map.of(),
                             Map.of(),
                             XContentMeteringParserDecorator.NOOP,
                             doc.tsid()
                         )
+                        : doc.tsid() != null
+                            ? new SourceToParse(
+                                doc.id(),
+                                new BytesSource(sourceBytesArray[i], XContentType.JSON, true),
+                                doc.routing(),
+                                Map.of(),
+                                Map.of(),
+                                XContentMeteringParserDecorator.NOOP,
+                                doc.tsid()
+                            )
                         : new SourceToParse(doc.id(), sourceBytesArray[i], XContentType.JSON, doc.routing());
                     final ParsedDocument pd = mapperService.documentMapper().parse(sourceToParse);
+                    if (rowPathReference) {
+                        useJsonSourceSize(pd, sourceBytesArray[i].length());
+                    }
                     // Apply the same engine values as the columnar path (mirrors InternalEngine lines 1910-1911).
                     pd.updateSeqID(doc.seqNo(), scenario.primaryTerm());
                     pd.version().setLongValue(doc.version());
@@ -486,6 +531,19 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                 }
 
                 assertFilteredColumnBatchHoldsRemainingDocs(mc, docCount, scenario.name());
+            }
+        }
+    }
+
+    /**
+     * A row reports the size of its encoded values as its source size, a stand-in that differs from the length of the JSON, which the
+     * batch records. The size says nothing about the fields under test, so the row-path reference takes the exact length.
+     */
+    private static void useJsonSourceSize(ParsedDocument parsed, int jsonLength) {
+        final List<IndexableField> fields = parsed.rootDoc().getFields();
+        for (int f = 0; f < fields.size(); f++) {
+            if (fields.get(f).name().equals(SourceFieldMapper.RECOVERY_SOURCE_SIZE_NAME)) {
+                fields.set(f, new NumericDocValuesField(SourceFieldMapper.RECOVERY_SOURCE_SIZE_NAME, jsonLength));
             }
         }
     }

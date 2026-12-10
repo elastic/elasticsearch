@@ -57,6 +57,7 @@ import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 import org.hamcrest.Matcher;
@@ -642,6 +643,30 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
                    (WHERE message == "Connected to 10.1.0.3!" | KEEP message, unmapped_message)
             | KEEP message, unmapped_message
             """);
+    }
+
+    public void testForkSkipsInSubqueryUnmappedField() {
+        for (String mode : List.of("nullify", "load", "LOAD_ALL")) {
+            for (String queryTemplate : List.of("""
+                SET unmapped_fields="%s";
+                FROM partial_mapping_sample_data
+                | FORK (WHERE message IN (FROM partial_mapping_sample_data | WHERE foo IS NULL AND message == "42" | KEEP message))
+                       (WHERE message == "Connected to 10.1.0.1!")
+                """, """
+                SET unmapped_fields="%s";
+                FROM partial_mapping_sample_data
+                | WHERE message IN (FROM partial_mapping_sample_data | WHERE foo IS NULL AND message == "42" | KEEP message)
+                | FORK (WHERE true) (WHERE true)
+                """)) {
+                LogicalPlan plan = partialMappingTest().statement(queryTemplate.formatted(mode));
+                assertThat(mode, Expressions.names(plan.output()), not(hasItem("foo")));
+                IndependentSubqueryJoin.forEachDownInMainScope(
+                    plan,
+                    EsRelation.class,
+                    esr -> assertThat(mode, Expressions.names(esr.output()), not(hasItem("foo")))
+                );
+            }
+        }
     }
 
     // FORK inside the IN subquery is rejected later (post-optimization); this asserts the left-key load itself resolves at analysis.

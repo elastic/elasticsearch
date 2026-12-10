@@ -225,9 +225,10 @@ public class ComputeService {
     static final String LOCAL_CLUSTER = RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
 
     /**
-     * Inner load of an external data compute (on a data node or coordinator), keyed by project
-     * and dataset like shards are keyed by shard. Charge is a no-op until datasets have their own
-     * stats; time still reaches the query report through {@link QueryLoad.Charging}.
+     * Inner load of a data-node external compute, or the producer and file-read I/O of a
+     * coordinator scan, keyed by project and dataset like shards are keyed by shard. Charge is a
+     * no-op until datasets have their own stats; time still reaches the query report through
+     * {@link QueryLoad.Charging}.
      */
     record DatasetLoad(ProjectId projectId, Set<String> datasets) implements TaskLoadAttribution.Target {
         DatasetLoad {
@@ -239,10 +240,11 @@ public class ComputeService {
     }
 
     /**
-     * No-op inner load for coordinator work (drivers and parallel workers) on a coordinator
-     * {@code "single"} compute that reads an external dataset. Wrapped in {@link Driver#loadTarget}
-     * and {@link QueryLoad#charging} so coordinator time still counts in the query total without
-     * charging any {@link DatasetLoad}.
+     * Deliberate no-op target whose job is to be non-null for coordinator drivers and parallel
+     * workers on a coordinator {@code "single"} compute that reads an external dataset. Wrapped in
+     * {@link Driver#loadTarget} and {@link QueryLoad#charging} so {@link Driver#searchLoad()} and
+     * query totals keep counting driver time without charging any {@link DatasetLoad}; do not
+     * replace with {@code null}.
      */
     record CoordinatorLoad() implements TaskLoadAttribution.Target {
         static final CoordinatorLoad INSTANCE = new CoordinatorLoad();
@@ -333,8 +335,8 @@ public class ComputeService {
      * Returns the {@link DatasetLoad} for a coordinator-only ({@code "single"}) compute when
      * {@code coordinatorPlan} holds an external scan, or {@code null} for index-free plans and
      * source-level stats-pushdown plans ({@link #canSkipSplitDiscovery}) where metadata answers
-     * the query without scanning splits. Per-split stats folds after split discovery still
-     * receive a {@code DatasetLoad}, as the coordinator listed and read dataset metadata.
+     * the query without scanning splits. Split discovery and metadata reads run before the compute
+     * and are charged to neither {@link DatasetLoad} nor {@link CoordinatorLoad}.
      */
     static @Nullable DatasetLoad coordinatorSingleLoad(
         ProjectId projectId,
@@ -2622,8 +2624,6 @@ public class ComputeService {
             // query cancels the delegated EQL search instead of orphaning it (and hanging the driver that waits on it).
             var taskClient = new ParentTaskAssigningClient(client, task.taskInfo(transportService.getLocalNode().getId(), false).taskId());
             ProjectMetadata projectMetadata = projectResolver.getProjectMetadata(clusterService.state());
-            // DF producer/I/O reach QueryLoad only through these targets; passing raw computeLoad
-            // would charge the shard/no-shard inner target and omit the time from the query report.
             LocalExecutionPlanner planner = new LocalExecutionPlanner(
                 context.sessionId(),
                 context.clusterAlias(),
@@ -2652,6 +2652,8 @@ public class ComputeService {
                 grokMatcherWatchdog.get(),
                 clusterService.state().getMinTransportVersion(),
                 taskClient,
+                // DF producer/I/O reach QueryLoad only through these targets; passing raw computeLoad
+                // would charge the shard/no-shard inner target and omit the time from the query report.
                 loadTargets.externalCompute(),
                 escfBulkService,
                 () -> ShardBatchIndexer.isBatchIndexingSupported(batchIndexingEnabled, clusterService),
@@ -2748,6 +2750,7 @@ public class ComputeService {
                 throw new IllegalStateException("no drivers created");
             }
             for (Driver driver : drivers) {
+                // CoordinatorLoad is non-null on purpose so Driver.searchLoad() keeps counting driver time.
                 driver.loadTarget(loadTargets.driverTarget());
             }
             LOGGER.debug("using {} drivers", drivers.size());

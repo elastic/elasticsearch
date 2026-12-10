@@ -29,7 +29,7 @@ public interface SortedSetOrdinalReader {
      * Builds the per-doc ordinal doc values of the bound field.
      *
      * @param ctx    read state of the producer instance opening the doc values
-     * @param maxOrd maximum ordinal value for this field
+     * @param maxOrd the number of terms of the field
      * @return per-doc ordinal doc values
      */
     SortedNumericDocValues ordinals(OrdinalReadContext ctx, long maxOrd) throws IOException;

@@ -9,6 +9,7 @@
 
 package org.elasticsearch.index.codec.tsdb.es95;
 
+import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.store.IndexInput;
 import org.elasticsearch.index.codec.tsdb.AbstractTSDBDocValuesProducer.NumericEntry;
 import org.elasticsearch.index.codec.tsdb.BlockOrdinalsFactory;
@@ -17,6 +18,8 @@ import org.elasticsearch.index.codec.tsdb.NumericWriteContext;
 import org.elasticsearch.index.codec.tsdb.OrdinalBlockCodec;
 import org.elasticsearch.index.codec.tsdb.OrdinalFieldReader;
 import org.elasticsearch.index.codec.tsdb.OrdinalFieldWriter;
+import org.elasticsearch.index.codec.tsdb.OrdinalReadContext;
+import org.elasticsearch.index.codec.tsdb.OrdinalsPrefetch;
 import org.elasticsearch.index.codec.tsdb.SortedOrdinalCodec;
 import org.elasticsearch.index.codec.tsdb.SortedOrdinalReader;
 import org.elasticsearch.index.codec.tsdb.SortedOrdinalWriter;
@@ -31,7 +34,7 @@ import java.io.IOException;
  * identical to the ordinal stream this format wrote before the sorted/sorted-set split. On read,
  * {@link #readOrdinalMeta} delegates to the block codec's {@link OrdinalFieldReader}, and the returned
  * {@link SortedOrdinalReader} asks the {@link BlockOrdinalsFactory} of the read context to build the doc
- * values, driving it with the block codec's per-block decoder. This is the fallback that a run-table codec
+ * values and their prefetch, driving each with its own block-codec decoder. This is the fallback that a run-table codec
  * composes for fields it does not encode itself.
  */
 public final class ES95DefaultSortedCodec implements SortedOrdinalCodec {
@@ -64,7 +67,16 @@ public final class ES95DefaultSortedCodec implements SortedOrdinalCodec {
         // The block codec's decoders carry per-block buffers, so each opened doc values gets its own.
         // TODO: assuming OrdinalFieldReader is stateless for every OrdinalBlockCodec can we create it
         // once above and capture it here, so each open only calls decoder()?
-        return (readCtx, maxOrd) -> readCtx.blockOrdinals()
-            .sorted(entry, maxOrd, ordinalBlockCodec.createReader(ctx).decoder(entry.blockSize));
+        return new SortedOrdinalReader() {
+            @Override
+            public NumericDocValues ordinals(OrdinalReadContext readCtx, long maxOrd) throws IOException {
+                return readCtx.blockOrdinals().sorted(entry, maxOrd, ordinalBlockCodec.createReader(ctx).decoder(entry.blockSize));
+            }
+
+            @Override
+            public OrdinalsPrefetch ordinalsPrefetch(OrdinalReadContext readCtx, long maxOrd) throws IOException {
+                return readCtx.blockOrdinals().sortedPrefetch(entry, maxOrd, ordinalBlockCodec.createReader(ctx).decoder(entry.blockSize));
+            }
+        };
     }
 }

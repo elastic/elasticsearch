@@ -30,7 +30,7 @@ public interface SortedSetOrdinalWriter {
      *
      * @param field  field being written
      * @param values source of doc values for this field
-     * @param maxOrd maximum ordinal value for this field
+     * @param maxOrd the number of terms of the field
      * @return the field's doc value count statistics
      */
     DocValueFieldCountStats writeOrdinals(FieldInfo field, TsdbDocValuesProducer values, long maxOrd) throws IOException;

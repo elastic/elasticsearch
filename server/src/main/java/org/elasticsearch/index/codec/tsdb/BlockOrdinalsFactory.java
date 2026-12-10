@@ -11,6 +11,7 @@ package org.elasticsearch.index.codec.tsdb;
 
 import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.index.SortedNumericDocValues;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.codec.tsdb.AbstractTSDBDocValuesProducer.NumericEntry;
 import org.elasticsearch.index.codec.tsdb.AbstractTSDBDocValuesProducer.SortedNumericEntry;
 
@@ -46,4 +47,16 @@ public interface BlockOrdinalsFactory {
      * @param decoder the per-block ordinal decoder for the entry's block size
      */
     SortedNumericDocValues sortedSet(SortedNumericEntry entry, long maxOrd, OrdinalFieldReader.Decoder decoder) throws IOException;
+
+    /**
+     * Builds the prefetch of the single-valued ordinals of a field in the blocked layout.
+     *
+     * @param entry   the field entry populated at segment-open time
+     * @param maxOrd  the number of terms of the field
+     * @param decoder the per-block ordinal decoder for the entry's block size, which the prefetch uses to read
+     *                the ordinals it prefetched
+     * @return the prefetch, or {@code null} for a variant of the layout that cannot be prefetched
+     */
+    @Nullable
+    OrdinalsPrefetch sortedPrefetch(NumericEntry entry, long maxOrd, OrdinalFieldReader.Decoder decoder) throws IOException;
 }

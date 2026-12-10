@@ -102,6 +102,11 @@ public final class PrefetchRecordingDirectory extends FilterDirectory {
         }
     }
 
+    /** Fails if anything was prefetched since the last {@link #reset}. */
+    public synchronized void assertNothingPrefetched() {
+        assertTrue("prefetched " + prefetched, prefetched.isEmpty());
+    }
+
     private synchronized void onPrefetch(String file, long from, long length) {
         prefetched.add(new Range(file, from, from + length));
     }

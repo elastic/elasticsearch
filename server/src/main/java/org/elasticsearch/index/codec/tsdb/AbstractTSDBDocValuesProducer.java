@@ -1420,7 +1420,7 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
 
             @Override
             PrefetchableDocValues newPrefetcher() throws IOException {
-                return sortedPrefetcher(entry, ords);
+                return sortedPrefetcher(entry);
             }
 
             @Override
@@ -1578,7 +1578,7 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
          * Whether this field's ordinal stream was written in the ordinal-range layout: the producer loads the
          * {@code startDocs} table only for that layout, so its presence tells the layouts apart from outside.
          */
-        public boolean isRangeEncodedForTesting() {
+        boolean isRangeEncodedForTesting() {
             return entry.ordsEntry.sortedOrdinals != null;
         }
 
@@ -1659,15 +1659,6 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
         /** This column's prefetch, created on first use. */
         PrefetchableDocValues newPrefetcher() throws IOException {
             return NO_PREFETCH;
-        }
-
-        /**
-         * A prefetch of this column's value blocks that can also read the values it prefetched, or {@code null} when the
-         * column stores no value blocks. A sorted column uses it to find the terms its ordinals point to.
-         */
-        @Nullable
-        NumericPrefetch blockPrefetch() {
-            return null;
         }
 
         @Override
@@ -1767,15 +1758,6 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
         /** This column's prefetch, created on first use. */
         PrefetchableDocValues newPrefetcher() throws IOException {
             return NO_PREFETCH;
-        }
-
-        /**
-         * A prefetch of this column's value blocks that can also read the values it prefetched, or {@code null} when the
-         * column stores no value blocks. A sorted column uses it to find the terms its ordinals point to.
-         */
-        @Nullable
-        NumericPrefetch blockPrefetch() {
-            return null;
         }
 
         @Override
@@ -2704,8 +2686,11 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
         return offset == -1 ? DocRanks.dense() : DocRanks.sparse(in, offset, length, jumpTableEntryCount, denseRankPower, cost);
     }
 
-    /** A numeric column: its presence and block index, then the blocks holding the batch's values. */
-    private final class NumericPrefetch {
+    /**
+     * A numeric column: its presence and block index, then the blocks holding the batch's values. Ordinals in the block
+     * layout are such a column, so it is also their {@link OrdinalsPrefetch}.
+     */
+    private final class NumericPrefetch implements OrdinalsPrefetch {
         private final NumericEntry entry;
         private final long maxOrd;
         @Nullable
@@ -2763,6 +2748,59 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
             }
             return values.advance(rank);
         }
+
+        @Override
+        public boolean prefetchTables() throws IOException {
+            return prefetchPresenceAndIndex();
+        }
+
+        @Override
+        public boolean prefetchOrdinals(int[] docs, int from, int to) throws IOException {
+            return prefetchBlocks(docs, from, to);
+        }
+
+        @Override
+        public int count() {
+            return ranks.count();
+        }
+
+        @Override
+        public long ordinal(int i) throws IOException {
+            return valueAt(ranks.ranks()[i]);
+        }
+    }
+
+    /**
+     * The ordinals of a column of a single term, which stores none: every document with a value has ordinal {@code 0}.
+     * Finding those documents still reads the presence of a sparse column.
+     */
+    private static final class SingleOrdinalPrefetch implements OrdinalsPrefetch {
+        private final DocRanks ranks;
+
+        SingleOrdinalPrefetch(DocRanks ranks) {
+            this.ranks = ranks;
+        }
+
+        @Override
+        public boolean prefetchTables() throws IOException {
+            return ranks.prefetchPresence();
+        }
+
+        @Override
+        public boolean prefetchOrdinals(int[] docs, int from, int to) throws IOException {
+            ranks.resolve(docs, from, to);
+            return false;
+        }
+
+        @Override
+        public int count() {
+            return ranks.count();
+        }
+
+        @Override
+        public long ordinal(int i) {
+            return 0L;
+        }
     }
 
     private PrefetchableDocValues numericPrefetcher(NumericEntry entry, long maxOrd, @Nullable OrdinalFieldReader.Decoder ordinalDecoder) {
@@ -2774,52 +2812,28 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
     }
 
     /**
-     * A single-valued sorted column: its ordinals as a numeric column, and the terms-dictionary addresses, then the blocks of
-     * the terms of the batch's ordinals.
-     *
-     * <p>This only knows the block layout that {@code ES95DefaultSortedCodec} writes: it reads that layout's metadata from
-     * {@code entry.ordsEntry} and recognises its doc values by type. Ordinals that a {@link SortedOrdinalCodec} lays out
-     * any other way are not prefetched at all.
-     * TODO: let the {@link SortedOrdinalReader} supply the prefetch of its ordinals, and the ordinals it prefetched, so
-     * that this only prefetches the terms dictionary, whatever the layout.
+     * A single-valued sorted column: what locates its ordinals and the terms-dictionary addresses, then the ordinals of the
+     * batch, then the blocks of the terms they point to. How ordinals are laid out is up to the {@link SortedOrdinalCodec},
+     * so its reader supplies their prefetch; the column does not prefetch ordinals whose reader supplies none.
      */
-    private PrefetchableDocValues sortedPrefetcher(SortedEntry entry, NumericDocValues ordinals) {
-        if (entry.ordsEntry.sortedOrdinals != null) {
+    private PrefetchableDocValues sortedPrefetcher(SortedEntry entry) throws IOException {
+        final OrdinalsPrefetch ords = entry.ordinalsReader.ordinalsPrefetch(ordinalReadContext, entry.termsDictEntry.termsDictSize);
+        if (ords == null) {
             return NO_PREFETCH;
         }
         final TermsDictEntry terms = entry.termsDictEntry;
-        // The sorted codec decides how ordinals are laid out; only this producer's block layout can be prefetched.
-        // A column of a single term stores no ordinal.
-        final NumericPrefetch ords;
-        if (ordinals instanceof BaseDenseNumericValues dense) {
-            ords = dense.blockPrefetch();
-        } else if (ordinals instanceof BaseSparseNumericValues sparse) {
-            ords = sparse.blockPrefetch();
-        } else {
-            return NO_PREFETCH;
-        }
         final IndexInput in = data.clone();
-        // Without ordinals there is still the presence of a sparse column, which reading it needs.
-        final DocRanks presence = ords != null
-            ? null
-            : ranks(
-                in,
-                entry.ordsEntry.docsWithFieldOffset,
-                entry.ordsEntry.docsWithFieldLength,
-                entry.ordsEntry.jumpTableEntryCount,
-                entry.ordsEntry.denseRankPower,
-                entry.ordsEntry.numValues
-            );
         final int blockShift = formatConfig.termsBlockLz4Shift();
         final long numBlocks = ((terms.termsDictSize - 1) >>> blockShift) + 1;
-        PrefetchSteps.Step prefetchTables = (docs, from, to) -> (ords != null
-            ? ords.prefetchPresenceAndIndex()
-            : presence.prefetchPresence()) | prefetchTable(in, terms.termsAddressesOffset, terms.termsAddressesLength);
-        PrefetchSteps.Step prefetchOrds = (docs, from, to) -> ords != null && ords.prefetchBlocks(docs, from, to);
+        PrefetchSteps.Step prefetchTables = (docs, from, to) -> ords.prefetchTables() | prefetchTable(
+            in,
+            terms.termsAddressesOffset,
+            terms.termsAddressesLength
+        );
         PrefetchSteps.Step prefetchTerms = (docs, from, to) -> {
-            long[] blocks = new long[ords == null ? 1 : ords.ranks.count()];
+            long[] blocks = new long[ords.count()];
             for (int i = 0; i < blocks.length; i++) {
-                blocks[i] = ords == null ? 0 : ords.valueAt(ords.ranks.ranks()[i]) >>> blockShift;
+                blocks[i] = ords.ordinal(i) >>> blockShift;
             }
             Arrays.sort(blocks);
             DirectMonotonicReader addresses = DirectMonotonicReader.getInstance(
@@ -2837,7 +2851,7 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
             }
             return last != -1;
         };
-        return new PrefetchSteps(prefetchTables, prefetchOrds, prefetchTerms);
+        return new PrefetchSteps(prefetchTables, ords::prefetchOrdinals, prefetchTerms);
     }
 
     /** A compressed binary column: its presence and the two tables that locate blocks, then the blocks of the batch. */
@@ -3024,6 +3038,30 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
             throws IOException {
             return getSortedNumeric(entry, maxOrd, null, decoder);
         }
+
+        /**
+         * Mirrors the variants {@link #getNumeric} reads: a column of a single term stores no ordinals, and the
+         * ordinal-range variant is not prefetched.
+         */
+        @Override
+        public OrdinalsPrefetch sortedPrefetch(NumericEntry entry, long maxOrd, OrdinalFieldReader.Decoder decoder) {
+            if (entry.docsWithFieldOffset == -2 || entry.sortedOrdinals != null) {
+                return null;
+            }
+            if (maxOrd == 1) {
+                return new SingleOrdinalPrefetch(
+                    ranks(
+                        data.clone(),
+                        entry.docsWithFieldOffset,
+                        entry.docsWithFieldLength,
+                        entry.jumpTableEntryCount,
+                        entry.denseRankPower,
+                        entry.numValues
+                    )
+                );
+            }
+            return new NumericPrefetch(entry, maxOrd, decoder);
+        }
     }
 
     private NumericDocValues getNumeric(
@@ -3090,11 +3128,6 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
                 @Override
                 PrefetchableDocValues newPrefetcher() throws IOException {
                     return numericPrefetcher(entry, maxOrd, ordinalDecoder);
-                }
-
-                @Override
-                NumericPrefetch blockPrefetch() {
-                    return entry.indexMeta == null ? null : new NumericPrefetch(entry, maxOrd, ordinalDecoder);
                 }
 
                 private long currentBlockIndex = -1;
@@ -3264,11 +3297,6 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
                 @Override
                 PrefetchableDocValues newPrefetcher() throws IOException {
                     return numericPrefetcher(entry, maxOrd, ordinalDecoder);
-                }
-
-                @Override
-                NumericPrefetch blockPrefetch() {
-                    return entry.indexMeta == null ? null : new NumericPrefetch(entry, maxOrd, ordinalDecoder);
                 }
 
                 private IndexedDISI lookAheadDISI;

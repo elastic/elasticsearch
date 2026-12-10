@@ -37,10 +37,16 @@ public interface SortedOrdinalCodec {
     /**
      * Parses one field's ordinal metadata at segment-open time and returns the reader bound to it.
      *
-     * <p>What the producer needs from every layout, the value and document counts and the empty-field
-     * marker, is written into {@code entry}; anything else the layout needs to open the doc values stays
-     * with the returned reader, which the producer keeps next to the entry for the lifetime of the segment
-     * and shares with its merge instances. The reader therefore must hold no mutable state.
+     * <p>Whatever the layout, the producer reads these fields of {@code entry}, so they must be set:
+     * <ul>
+     *   <li>{@code numValues} and {@code numDocsWithField}, the value and document counts;</li>
+     *   <li>{@code docsWithFieldOffset}, set to {@code -2} when the field has no values;</li>
+     *   <li>{@code docsWithFieldLength}, {@code indexLength} and {@code valuesLength}, the bytes the
+     *       ordinals take on disk, which the producer reports as the field's disk usage.</li>
+     * </ul>
+     * Anything else the layout needs to open the doc values stays with the returned reader, which the
+     * producer keeps next to the entry for the lifetime of the segment and shares with its merge instances.
+     * The reader therefore must hold no mutable state.
      *
      * @param ctx               segment-scoped read state shared by every field in this segment
      * @param meta              segment metadata input positioned at this field's header

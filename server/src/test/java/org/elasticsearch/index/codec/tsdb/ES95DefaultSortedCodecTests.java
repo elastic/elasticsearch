@@ -39,6 +39,7 @@ import static org.elasticsearch.index.codec.tsdb.OrdinalCodecTestUtil.writeConte
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
 
@@ -52,16 +53,18 @@ import static org.hamcrest.Matchers.sameInstance;
 public class ES95DefaultSortedCodecTests extends ESTestCase {
 
     /**
-     * {@link ES95DefaultSortedCodec#createWriter} must return a different instance on every call so that
-     * concurrent merges own independent writers with independent encoder state.
+     * {@link ES95DefaultSortedCodec#createWriter} must create a block-codec writer on every call so that
+     * concurrent merges own independent writers with independent encoder state. The returned writers are
+     * always distinct lambdas, so only the calls into the block codec show that nothing is cached.
      */
     public void testCreateWriterReturnsFreshInstances() {
         final NumericWriteContext ctx = writeContext(null, null, 0, randomBlockSize());
-        final ES95DefaultSortedCodec codec = new ES95DefaultSortedCodec(new TSDBOrdinalBlockCodec());
+        final RecordingOrdinalBlockCodec blockCodec = new RecordingOrdinalBlockCodec();
+        final ES95DefaultSortedCodec codec = new ES95DefaultSortedCodec(blockCodec);
 
-        final SortedOrdinalWriter first = codec.createWriter(ctx);
-        final SortedOrdinalWriter second = codec.createWriter(ctx);
-        assertThat(second, not(sameInstance(first)));
+        codec.createWriter(ctx);
+        codec.createWriter(ctx);
+        assertThat(blockCodec.writeContexts, hasSize(2));
     }
 
     /**
@@ -249,6 +252,43 @@ public class ES95DefaultSortedCodecTests extends ESTestCase {
     }
 
     /**
+     * The prefetch of the reader returned by {@link ES95DefaultSortedCodec#readOrdinalMeta} is built by the
+     * {@link BlockOrdinalsFactory} of the read context, like its doc values, with its own decoder of the wrapped
+     * block codec: the prefetch reads the ordinals it prefetched while the doc values decode theirs.
+     */
+    public void testOrdinalsPrefetchDelegatesToBlockOrdinalsFactory() throws IOException {
+        final int blockSize = randomBlockSize();
+        final int maxDoc = randomIntBetween(1, 3 * blockSize);
+        final long maxOrd = randomLongBetween(2, 255);
+        final ES95DefaultSortedCodec codec = new ES95DefaultSortedCodec(new TSDBOrdinalBlockCodec());
+        final Written written = write(
+            blockSize,
+            maxDoc,
+            ctx -> codec.createWriter(ctx)
+                .writeOrdinals(sortedFieldInfo(), sortedValuesSource(randomOrdinals(maxDoc, maxOrd, randomBoolean())), maxOrd, null)
+        );
+
+        final NumericEntry entry = new NumericEntry();
+        final SortedOrdinalReader reader;
+        try (IndexInput meta = new ByteArrayIndexInput("test-meta", written.meta())) {
+            reader = codec.readOrdinalMeta(readContext(blockSize), meta, entry, Integer.numberOfTrailingZeros(blockSize));
+        }
+
+        final RecordingBlockOrdinalsFactory factory = new RecordingBlockOrdinalsFactory(DocValues.emptyNumeric());
+        // the default reader never touches the data input, so an empty one is enough
+        try (IndexInput data = new ByteArrayIndexInput("test-data", new byte[0])) {
+            final OrdinalReadContext readCtx = new OrdinalReadContext(data, maxDoc, factory);
+            reader.ordinals(readCtx, maxOrd);
+            assertThat(reader.ordinalsPrefetch(readCtx, maxOrd), sameInstance(factory.prefetch));
+        }
+
+        assertThat(factory.prefetchEntry, sameInstance(entry));
+        assertThat(factory.prefetchMaxOrd, equalTo(maxOrd));
+        assertThat(factory.prefetchDecoder, not(sameInstance(factory.decoder)));
+        assertDecodesBlockCodecOutput(factory.prefetchDecoder, blockSize, maxOrd);
+    }
+
+    /**
      * Verifies that {@link SortedOrdinalWriter#writeOrdinals} does not throw when maxOrd is 0
      * (a field with no values, hence no ordinals).
      */
@@ -315,8 +355,8 @@ public class ES95DefaultSortedCodecTests extends ESTestCase {
     }
 
     /**
-     * Stands in for the producer's factory: records the arguments of the single-valued call and returns a
-     * fixed result, and rejects the multi-valued call the sorted reader must never make.
+     * Stands in for the producer's factory: records the arguments of the single-valued calls and returns
+     * fixed results, and rejects the multi-valued call the sorted reader must never make.
      */
     private static final class RecordingBlockOrdinalsFactory implements BlockOrdinalsFactory {
 
@@ -324,6 +364,30 @@ public class ES95DefaultSortedCodecTests extends ESTestCase {
         NumericEntry entry;
         long maxOrd;
         OrdinalFieldReader.Decoder decoder;
+        final OrdinalsPrefetch prefetch = new OrdinalsPrefetch() {
+            @Override
+            public boolean prefetchTables() {
+                return false;
+            }
+
+            @Override
+            public boolean prefetchOrdinals(int[] docs, int from, int to) {
+                return false;
+            }
+
+            @Override
+            public int count() {
+                return 0;
+            }
+
+            @Override
+            public long ordinal(int i) {
+                throw new AssertionError("no ordinals");
+            }
+        };
+        NumericEntry prefetchEntry;
+        long prefetchMaxOrd;
+        OrdinalFieldReader.Decoder prefetchDecoder;
 
         RecordingBlockOrdinalsFactory(final NumericDocValues result) {
             this.result = result;
@@ -340,6 +404,14 @@ public class ES95DefaultSortedCodecTests extends ESTestCase {
         @Override
         public SortedNumericDocValues sortedSet(final SortedNumericEntry entry, long maxOrd, final OrdinalFieldReader.Decoder decoder) {
             throw new AssertionError("sorted reader must not build multi-valued ordinals");
+        }
+
+        @Override
+        public OrdinalsPrefetch sortedPrefetch(final NumericEntry entry, long maxOrd, final OrdinalFieldReader.Decoder decoder) {
+            this.prefetchEntry = entry;
+            this.prefetchMaxOrd = maxOrd;
+            this.prefetchDecoder = decoder;
+            return prefetch;
         }
     }
 }

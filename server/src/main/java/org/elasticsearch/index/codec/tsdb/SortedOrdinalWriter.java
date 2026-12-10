@@ -29,7 +29,7 @@ public interface SortedOrdinalWriter {
      *
      * @param field               field being written
      * @param values              source of doc values for this field
-     * @param maxOrd              maximum ordinal value for this field
+     * @param maxOrd              the number of terms of the field
      * @param sortedFieldObserver receives {@code (docId, ord)} pairs during the doc pass
      * @return the field's doc value count statistics
      */

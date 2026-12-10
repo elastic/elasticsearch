@@ -108,16 +108,29 @@ public class NestedExpandRuntimeFieldIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testRuntimeFieldIsReadOncePerParent() {
+        createTwoParents();
+        assertRuntimeFieldReadOncePerParent("FROM rt | NESTED_EXPAND items | KEEP id, items.qty, items.calc", 4);
+    }
+
+    public void testRuntimeFieldIsReadOncePerParentAfterAFilterOnTheChildren() {
+        createTwoParents();
+        assertRuntimeFieldReadOncePerParent("FROM rt | NESTED_EXPAND items | WHERE items.qty > 0 | KEEP id, items.qty, items.calc", 4);
+    }
+
+    private void createTwoParents() {
         createIndex("rt", RUNTIME_FROM_SOURCE, false);
         client().prepareIndex("rt")
             .setId("2")
             .setSource(DOC.replace("\"a\"", "\"b\""), XContentType.JSON)
             .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
             .get();
-        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest("FROM rt | NESTED_EXPAND items | KEEP id, items.qty, items.calc");
+    }
+
+    private void assertRuntimeFieldReadOncePerParent(String query, int rows) {
+        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(query);
         request.profile(true);
         try (EsqlQueryResponse response = run(request)) {
-            assertThat(getValuesList(response), hasSize(4));
+            assertThat(getValuesList(response), hasSize(rows));
             long rowsRead = 0;
             for (DriverProfile driver : response.profile().drivers()) {
                 for (OperatorStatus operator : driver.operators()) {
@@ -127,7 +140,7 @@ public class NestedExpandRuntimeFieldIT extends AbstractEsqlIntegTestCase {
                     }
                 }
             }
-            assertThat(rowsRead, equalTo(2L));
+            assertThat(query, rowsRead, equalTo(2L));
         }
     }
 

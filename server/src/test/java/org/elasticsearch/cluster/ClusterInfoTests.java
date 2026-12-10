@@ -20,6 +20,8 @@ import org.elasticsearch.test.AbstractWireSerializingTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.threadpool.ThreadPool;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -86,13 +88,17 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
         assertThat(clusterInfo.getEstimatedIndexHeapUsage(shardId.getIndex()), equalTo(100L));
     }
 
-    public void testToBuilderCopiesAllFields() {
+    public void testToBuilderCopiesAllFields() throws IllegalAccessException {
         final var clusterInfo = randomClusterInfo();
         final var copy = clusterInfo.toBuilder().build();
         assertThat(copy, equalTo(clusterInfo));
-        assertThat(copy.shardSizes, sameInstance(clusterInfo.shardSizes));
-        for (var nodeAndShard : clusterInfo.dataPath.keySet()) {
-            assertThat(copy.getNodeIdsForShard(nodeAndShard.shardId()), equalTo(clusterInfo.getNodeIdsForShard(nodeAndShard.shardId())));
+        // Compare every field reflectively (including those derived and excluded from equals), so a newly added field that
+        // toBuilder() fails to copy is caught. This relies on randomClusterInfo() populating every field.
+        for (Field field : ClusterInfo.class.getDeclaredFields()) {
+            if (Modifier.isStatic(field.getModifiers()) == false) {
+                field.setAccessible(true);
+                assertThat(field.getName(), field.get(copy), equalTo(field.get(clusterInfo)));
+            }
         }
     }
 

@@ -13,6 +13,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.NoShardAvailableActionException;
 import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.support.ActionFilters;
+import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.node.VersionInformation;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -165,6 +166,8 @@ public class TransportFieldCapabilitiesActionTests extends ESTestCase {
             threadPool,
             null
         );
+        // The node handler reads the cluster state, which a node has before it handles any transport request
+        clusterService.getClusterApplierService().setInitialState(ClusterState.EMPTY_STATE);
         TransportService transportService = MockTransportService.createNewService(
             Settings.EMPTY,
             VersionInformation.CURRENT,

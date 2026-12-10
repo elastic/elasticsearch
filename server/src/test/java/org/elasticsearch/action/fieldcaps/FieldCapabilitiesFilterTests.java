@@ -821,8 +821,18 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
         assertEquals(singleValuedMapping.getSha256(), multiValuedMapping.getSha256());
 
         assertNotEquals(
-            FieldCapabilitiesFetcher.mappingDedupHash(singleValuedMapping, IndexMode.COLUMNAR, createSearchExecutionContext(singleValued)),
-            FieldCapabilitiesFetcher.mappingDedupHash(multiValuedMapping, IndexMode.COLUMNAR, createSearchExecutionContext(multiValued))
+            FieldCapabilitiesFetcher.mappingDedupHash(
+                singleValuedMapping,
+                IndexMode.COLUMNAR,
+                createSearchExecutionContext(singleValued),
+                true
+            ),
+            FieldCapabilitiesFetcher.mappingDedupHash(
+                multiValuedMapping,
+                IndexMode.COLUMNAR,
+                createSearchExecutionContext(multiValued),
+                true
+            )
         );
     }
 
@@ -835,7 +845,26 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
         String withoutRuntimeFieldFormat = mapping.getSha256() + IndexMode.STANDARD + FieldCapabilitiesFetcher.analyzerNamesDigest(Set.of())
             + FieldMapper.DOC_VALUES_MULTI_VALUE_SETTING.get(context.getIndexSettings().getSettings());
 
-        assertThat(FieldCapabilitiesFetcher.mappingDedupHash(mapping, IndexMode.STANDARD, context), is(not(withoutRuntimeFieldFormat)));
+        assertThat(
+            FieldCapabilitiesFetcher.mappingDedupHash(mapping, IndexMode.STANDARD, context, randomBoolean()),
+            is(not(withoutRuntimeFieldFormat))
+        );
+    }
+
+    public void testMappingDedupHashDependsOnWhetherNestedRuntimeFieldsAreKept() throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "_doc" : {
+              "runtime" : { "items.calc" : { "type" : "long" } },
+              "properties" : { "items" : { "type" : "nested" } }
+            } }
+            """);
+        MappingMetadata mapping = new MappingMetadata(mapperService.documentMapper());
+        SearchExecutionContext context = createSearchExecutionContext(mapperService);
+
+        assertThat(
+            FieldCapabilitiesFetcher.mappingDedupHash(mapping, IndexMode.STANDARD, context, true),
+            is(not(FieldCapabilitiesFetcher.mappingDedupHash(mapping, IndexMode.STANDARD, context, false)))
+        );
     }
 
     public void testAnalyzerNamesDigest() {

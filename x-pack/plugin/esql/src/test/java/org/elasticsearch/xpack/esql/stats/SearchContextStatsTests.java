@@ -944,6 +944,41 @@ public class SearchContextStatsTests extends MapperServiceTestCase {
     }
 
     /**
+     * An older node reads a runtime field named under a nested field as null, so while the cluster has one, this node reads it as
+     * null too: every shard gives the same answer.
+     */
+    public void testRuntimeFieldNamedUnderANestedFieldIsNotExtractableWhileSomeNodeReadsItAsNull() throws IOException {
+        final MapperService mapper = createMapperService("""
+            { "doc": {
+                "runtime": { "item.calc": { "type": "long" }, "calc": { "type": "long" } },
+                "properties": {
+                    "id": { "type": "keyword" },
+                    "item": { "type": "nested", "properties": { "value": { "type": "integer" } } }
+                }
+            }}""");
+        final Directory dir = newDirectory();
+        final IndexReader reader;
+        try (RandomIndexWriter writer = new RandomIndexWriter(random(), dir)) {
+            writer.addDocument(List.of(new StringField("id", "a", Field.Store.NO)));
+            reader = writer.getReader();
+        }
+        try {
+            SearchExecutionContext context = new EsqlSearchExecutionContext(
+                createSearchExecutionContext(mapper, newSearcher(reader)),
+                QueryWarnings.EMIT,
+                Set.of(),
+                false,
+                false
+            );
+            assertThat(SearchContextStats.isExtractableMappedField(context, "item.calc"), is(false));
+            assertThat(SearchContextStats.isExtractableMappedField(context, "calc"), is(true));
+            assertThat(SearchContextStats.from(List.of(context)).exists(new FieldAttribute.FieldName("item.calc")), is(false));
+        } finally {
+            IOUtils.close(reader, mapper, dir);
+        }
+    }
+
+    /**
      * A runtime field is defined at the root of the mapping whatever its name, so one named under a nested field is a field of the
      * parent documents that {@code IndexResolver} reports as an ordinary column.
      */

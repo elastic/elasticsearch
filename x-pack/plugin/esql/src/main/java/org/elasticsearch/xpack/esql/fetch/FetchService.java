@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.fetch;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionListenerResponseHandler;
 import org.elasticsearch.action.OriginalIndices;
+import org.elasticsearch.action.fieldcaps.FieldCapabilities;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.support.ChannelActionListener;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
@@ -416,7 +417,8 @@ public final class FetchService {
                     searchContext.getSearchExecutionContext(),
                     QueryWarnings.EMIT,
                     unmappedFieldNames,
-                    request.configuration().flattenedKeys()
+                    request.configuration().flattenedKeys(),
+                    FieldCapabilities.nestedRuntimeFieldsVisible(clusterService.state())
                 );
                 searchContext.addReleasable(executionContext::releaseQueryConstructionMemory);
                 // the request's reference, the first on the context. The search context closes once every reference is gone.

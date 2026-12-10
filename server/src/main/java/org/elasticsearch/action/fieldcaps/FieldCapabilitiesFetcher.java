@@ -170,7 +170,9 @@ class FieldCapabilitiesFetcher {
         final MappingMetadata mapping = indexMetadata.mapping();
         String indexMappingHash;
         if (includeEmptyFields || enableFieldHasValue == false) {
-            indexMappingHash = mapping != null ? mappingDedupHash(mapping, indexMode, searchExecutionContext) : null;
+            indexMappingHash = mapping != null
+                ? mappingDedupHash(mapping, indexMode, searchExecutionContext, keepNestedRuntimeFields)
+                : null;
         } else {
             // even if the mapping is the same if we return only fields with values we need
             // to make sure that we consider all the shard-mappings pair, that is why we
@@ -372,12 +374,24 @@ class FieldCapabilitiesFetcher {
     private static final String RUNTIME_FIELD_FLAG_HASH_SUFFIX = "+runtime-field";
 
     /**
+     * Ends the dedup hash of a response that keeps runtime fields named under nested objects, so the coordinator does not share it
+     * with the response of a cluster that leaves them out, see {@link FieldCapabilities#nestedRuntimeFieldsVisible}.
+     */
+    private static final String NESTED_RUNTIME_FIELDS_HASH_SUFFIX = "+nested-runtime-fields";
+
+    /**
      * Indices with the same key share one response. Besides the mapping, the key includes the settings that change the response
      * without changing the mapping: {@code index.analysis} and {@code index.mapping.doc_values.multi_value}.
      */
-    static String mappingDedupHash(MappingMetadata mapping, IndexMode indexMode, SearchExecutionContext context) {
+    static String mappingDedupHash(
+        MappingMetadata mapping,
+        IndexMode indexMode,
+        SearchExecutionContext context,
+        boolean keepNestedRuntimeFields
+    ) {
         return mapping.getSha256() + indexMode + analyzerNamesDigest(configuredAnalyzerNames(context))
-            + FieldMapper.DOC_VALUES_MULTI_VALUE_SETTING.get(context.getIndexSettings().getSettings()) + RUNTIME_FIELD_FLAG_HASH_SUFFIX;
+            + FieldMapper.DOC_VALUES_MULTI_VALUE_SETTING.get(context.getIndexSettings().getSettings()) + RUNTIME_FIELD_FLAG_HASH_SUFFIX
+            + (keepNestedRuntimeFields ? NESTED_RUNTIME_FIELDS_HASH_SUFFIX : "");
     }
 
     /**

@@ -1568,6 +1568,51 @@ public abstract class FieldExtractorTestCase extends ESRestTestCase {
         }
     }
 
+    /**
+     * Another index can make a runtime field named under a nested object a column. Until every node reads that runtime field,
+     * every shard reads it as null, as a node without {@link EsqlCapabilities.Cap#RUNTIME_FIELD_UNDER_NESTED_PATH} does.
+     */
+    public void testRuntimeFieldUnderANestedObjectIsReadOnlyWhenEveryNodeReadsIt() throws IOException {
+        ESRestTestCase.createIndex("rt", Settings.builder().put("index.number_of_shards", 3).build(), """
+            "runtime": {
+              "items.calc": { "type": "long" }
+            },
+            "properties": {
+              "id": { "type": "keyword" },
+              "items": {
+                "type": "nested",
+                "dynamic": false,
+                "properties": {
+                  "qty": { "type": "long" }
+                }
+              }
+            }
+            """);
+        ESRestTestCase.createIndex("ordinary", Settings.EMPTY, """
+            "properties": {
+              "id": { "type": "keyword" },
+              "items": {
+                "properties": {
+                  "calc": { "type": "long" }
+                }
+              }
+            }
+            """);
+        index("rt", IntStream.range(0, 6).mapToObj(i -> String.format(Locale.ROOT, """
+            {"id": "d%d", "items": [{"qty": 1, "calc": %d}]}""", i, i)).toArray(String[]::new));
+        index("ordinary", """
+            {"id": "o0", "items": {"calc": 100}}""");
+
+        boolean everyNodeReadsIt = clusterHasCapability(EsqlCapabilities.Cap.RUNTIME_FIELD_UNDER_NESTED_PATH);
+        Map<String, Object> result = runEsql("FROM ordinary,rt | KEEP id, items.calc | SORT id");
+        List<ListMatcher> rows = new ArrayList<>();
+        for (int i = 0; i < 6; i++) {
+            rows.add(matchesList().item("d" + i).item(everyNodeReadsIt ? i : null));
+        }
+        rows.add(matchesList().item("o0").item(100));
+        assertResultMap(result, List.of(columnInfo("id", "keyword"), columnInfo("items.calc", "long")), rows);
+    }
+
     public void testTsIndexConflictingTypes() throws IOException {
         assumeTsIndexOriginalTypesFixed();
         Settings settings = Settings.builder().put("mode", "time_series").put("routing_path", "metric.name").build();

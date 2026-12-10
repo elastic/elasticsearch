@@ -35,7 +35,8 @@ public class ComputeSearchContextTests extends MapperServiceTestCase {
         ShardContext shardContext = new ComputeSearchContext(0, searchContext, new LongAdder()).shardContext(
             QueryWarnings.EMIT,
             Set.of(),
-            false
+            false,
+            true
         );
         shardContext.decRef();
         assertTrue(searchContext.isClosed());
@@ -53,7 +54,7 @@ public class ComputeSearchContextTests extends MapperServiceTestCase {
         try (AcquiredSearchContexts contexts = new AcquiredSearchContexts(1)) {
             ShardContext shardContext = contexts.newSubRangeView(List.of(searchContext))
                 .get(0)
-                .shardContext(QueryWarnings.EMIT, Set.of(), false);
+                .shardContext(QueryWarnings.EMIT, Set.of(), false, true);
             shardContext.addRowsEmitted(3);
             shardContext.addRowsEmitted(4);
             shardContext.decRef();

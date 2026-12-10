@@ -476,3 +476,8 @@ tests:
   - :server:test
   method: testMixedFields
   issue: https://github.com/elastic/elasticsearch/issues/169378
+- class: org.elasticsearch.xpack.stateless.StatelessRealTimeGetIT
+  tasks:
+  - :x-pack:plugin:stateless:internalClusterTest
+  method: testStress
+  issue: https://github.com/elastic/elasticsearch/issues/166620

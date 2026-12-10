@@ -1500,9 +1500,9 @@ public class LocalExecutionPlanner {
         if (sortEntry == null || sortEntry.channel() != NumericTopNOperator.SORT_KEY_CHANNEL) {
             return null;
         }
-        // Walk down the UnaryExec spine to confirm we're sitting over a narrowed ExternalSourceExec
-        // and to inspect its pushedTopN hint. Same traversal {@code InsertExternalFieldExtraction}
-        // uses (inlined here to keep the planner from depending on an optimizer-rule class).
+        // Walk down the UnaryExec spine (stopping at limiting, stateful, aggregating, and exchange
+        // boundaries via {@link #findExternalSourceBelow}) to confirm we're sitting over a
+        // narrowed ExternalSourceExec and to inspect its pushedTopN hint.
         ExternalSourceExec externalSource = findExternalSourceBelow(topNExec.child());
         if (externalSource == null) {
             return null;

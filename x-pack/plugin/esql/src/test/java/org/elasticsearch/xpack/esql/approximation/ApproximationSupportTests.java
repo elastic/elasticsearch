@@ -95,6 +95,7 @@ import org.elasticsearch.xpack.esql.plan.logical.PackDims;
 import org.elasticsearch.xpack.esql.plan.logical.ParameterizedQuery;
 import org.elasticsearch.xpack.esql.plan.logical.Rename;
 import org.elasticsearch.xpack.esql.plan.logical.Row;
+import org.elasticsearch.xpack.esql.plan.logical.SampledTimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.SparklineGenerateEmptyBuckets;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesCollapse;
@@ -258,8 +259,9 @@ public class ApproximationSupportTests extends ESTestCase {
         // internals
         Fetch.class,
         PackDims.class,
-        UnpackDims.class,
-        TopNPreFilter.class
+        SampledTimeSeriesAggregate.class,
+        TopNPreFilter.class,
+        UnpackDims.class
     );
 
     private static final Set<Class<? extends AggregateFunction>> UNSUPPORTED_AGGS = Set.of(

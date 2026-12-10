@@ -1,0 +1,6 @@
+area: Search
+issues:
+ - 168647
+pr: 169045
+summary: Record `can_match` bytes before next search phase
+type: bug

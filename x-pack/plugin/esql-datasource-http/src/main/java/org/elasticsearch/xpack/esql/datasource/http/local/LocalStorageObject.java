@@ -139,6 +139,11 @@ public final class LocalStorageObject extends AbstractMeteredStorageObject {
         }
         long startNanos = System.nanoTime();
         try {
+            // The ranged open is what a retry layer pins. Fill the cache here so a short file is EOF,
+            // not a premature end of a range that ran past it.
+            if (cachedLength == null) {
+                cachedLength = Files.size(filePath);
+            }
             // READ_TO_END: read from position to the end of the file (no length() / size() lookup).
             return metered(new RangeInputStream(filePath, position, length));
         } finally {
@@ -168,6 +173,11 @@ public final class LocalStorageObject extends AbstractMeteredStorageObject {
         } finally {
             counters.addRequest(System.nanoTime() - startNanos, bytes);
         }
+    }
+
+    @Override
+    public long knownLength() {
+        return cachedLength != null ? cachedLength : READ_TO_END;
     }
 
     @Override

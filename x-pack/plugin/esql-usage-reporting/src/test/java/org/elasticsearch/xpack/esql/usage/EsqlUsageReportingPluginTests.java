@@ -8,6 +8,8 @@
 package org.elasticsearch.xpack.esql.usage;
 
 import org.apache.logging.log4j.Level;
+import org.apache.lucene.tests.util.LuceneTestCase;
+import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.component.LifecycleComponent;
 import org.elasticsearch.common.settings.Settings;
@@ -15,6 +17,9 @@ import org.elasticsearch.env.Environment;
 import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.env.TestEnvironment;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.plugins.PluginBundle;
+import org.elasticsearch.plugins.PluginDescriptor;
+import org.elasticsearch.plugins.PluginsLoader;
 import org.elasticsearch.telemetry.InstrumentType;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.RecordingMeterRegistry;
@@ -29,6 +34,9 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
 import org.elasticsearch.xpack.core.ssl.SslProfile;
 
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -43,11 +51,14 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.hamcrest.Matchers.startsWith;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+/** ExtrasFS adds entries to the plugins directory of the loader test, which treats each entry as a plugin. */
+@LuceneTestCase.SuppressFileSystems(value = "ExtrasFS")
 public class EsqlUsageReportingPluginTests extends ESTestCase {
 
     /** The node's recording registry, to see what the plugin registers; a real class, only its registry is replaced. */
@@ -471,5 +482,104 @@ public class EsqlUsageReportingPluginTests extends ESTestCase {
         assertThat(components, hasSize(1));
         assertThat(plugin.accumulator(), not(sameInstance(NoopUsageAccumulator.INSTANCE)));
         lifecycleOf(components).close();
+    }
+
+    /** On a stateless node the plugin builds nothing, whatever its settings say, and says so once. */
+    public void testStatelessNodeBuildsNothingAndLogsOneErrorWhateverTheSettings() throws Exception {
+        Settings stateless = Settings.builder().put(DiscoveryNode.STATELESS_ENABLED_SETTING_NAME, true).build();
+        Settings[] variants = new Settings[] {
+            stateless,
+            Settings.builder().put(stateless).put(UsageReportingSettings.ENABLED.getKey(), false).build(),
+            Settings.builder().put(stateless).put(UsageReportingSettings.ENABLED.getKey(), true).build(),
+            Settings.builder().put(stateless).put(complete().build()).put(UsageReportingSettings.REPORT_EXEMPT.getKey(), true).build() };
+        for (Settings settings : variants) {
+            try (MockLog mockLog = MockLog.capture(EsqlUsageReportingPlugin.class)) {
+                mockLog.addExpectation(
+                    new MockLog.SeenEventExpectation(
+                        "loaded on a stateless node",
+                        EsqlUsageReportingPlugin.class.getCanonicalName(),
+                        Level.ERROR,
+                        "usage-reporting inactive: deployment=\"*\" reason=\"stateless\" detail=\"usage reporting is loaded on a "
+                            + "stateless node, where it must never run, nothing is reported\""
+                    )
+                );
+                // Any attempt to build a piece (accumulator, publisher of any kind, reporter, metrics) goes through activate.
+                EsqlUsageReportingPlugin plugin = new TestPlugin() {
+                    @Override
+                    UsageReportingLifecycle activate(UsageReportingSettings settings, PluginServices services) {
+                        throw new AssertionError("a stateless node must build nothing");
+                    }
+                };
+                assertThat(createComponents(plugin, settings), empty());
+                assertThat(plugin.accumulator(), sameInstance(NoopUsageAccumulator.INSTANCE));
+                assertThat(plugin.reportExempt(), is(false));
+                mockLog.assertAllExpectationsMatched();
+            }
+        }
+        assertThat(registeredMetrics(), empty());
+    }
+
+    /** The log line of a stateless node never carries the value of a setting such as the URL, which can hold credentials. */
+    public void testStatelessNodeLogsNoSettingValue() throws Exception {
+        try (MockLog mockLog = MockLog.capture(EsqlUsageReportingPlugin.class)) {
+            mockLog.addExpectation(
+                new MockLog.UnseenEventExpectation(
+                    "url",
+                    EsqlUsageReportingPlugin.class.getCanonicalName(),
+                    Level.ERROR,
+                    "*usage.example.com*"
+                )
+            );
+            Settings settings = Settings.builder().put(complete().build()).put(DiscoveryNode.STATELESS_ENABLED_SETTING_NAME, true).build();
+            assertThat(createComponents(new TestPlugin(), settings), empty());
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    public void testStatelessOffBehavesAsWithoutTheSetting() throws Exception {
+        Settings notStateless = complete().put(DiscoveryNode.STATELESS_ENABLED_SETTING_NAME, false).build();
+        try (MockLog mockLog = MockLog.capture(EsqlUsageReportingPlugin.class)) {
+            mockLog.addExpectation(
+                new MockLog.UnseenEventExpectation("no error", EsqlUsageReportingPlugin.class.getCanonicalName(), Level.ERROR, "*")
+            );
+            EsqlUsageReportingPlugin plugin = new TestPlugin();
+            LifecycleComponent component = lifecycleOf(createComponents(plugin, notStateless));
+            assertThat(plugin.accumulator(), instanceOf(AtomicUsageAccumulator.class));
+            component.close();
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    /**
+     * The first protection: the descriptor that the build generates for this plugin declares {@code STATEFUL_ONLY}, and the loader
+     * of the node leaves a bundle with it out when stateless mode is on and keeps it when it is off.
+     */
+    public void testTheLoaderExcludesThePluginOnAStatelessNode() throws Exception {
+        Path pluginsDir = createTempDir();
+        Path pluginDir = pluginsDir.resolve("esql-usage-reporting");
+        Files.createDirectories(pluginDir);
+        try (
+            InputStream descriptor = EsqlUsageReportingPlugin.class.getResourceAsStream(
+                "/META-INF/es-plugins/esql-usage-reporting/" + PluginDescriptor.INTERNAL_DESCRIPTOR_FILENAME
+            )
+        ) {
+            assertThat("the generated descriptor of the plugin is on the classpath", descriptor, notNullValue());
+            Files.copy(descriptor, pluginDir.resolve(PluginDescriptor.INTERNAL_DESCRIPTOR_FILENAME));
+        }
+        assertThat(
+            PluginDescriptor.readFromProperties(pluginDir).getDeploymentTarget(),
+            is(PluginDescriptor.DeploymentTarget.STATEFUL_ONLY)
+        );
+        assertThat(PluginsLoader.loadPluginsBundles(pluginsDir, true), empty());
+        // The artifact ships as a module of the default distribution: same predicate, other entry point.
+        assertThat(PluginsLoader.loadModulesBundles(pluginsDir, true), empty());
+        assertThat(
+            PluginsLoader.loadPluginsBundles(pluginsDir, false)
+                .stream()
+                .map(PluginBundle::pluginDescriptor)
+                .map(PluginDescriptor::getName)
+                .toList(),
+            equalTo(List.of("esql-usage-reporting"))
+        );
     }
 }

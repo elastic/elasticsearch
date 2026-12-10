@@ -55,6 +55,7 @@ import org.elasticsearch.index.shard.ShardNotFoundException;
 import org.elasticsearch.node.Node;
 import org.elasticsearch.node.NodeClosedException;
 import org.elasticsearch.node.ResponseCollectorService;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.tasks.CancellableTask;
@@ -819,6 +820,7 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
     }
 
     public void testNodeFailureClassification() {
+        assertThat("refused by the target", DataNodeRequestSender.classifyNodeFailure(refusal(node1)), equalTo(NodeFailure.REFUSED));
         assertThat(
             DataNodeRequestSender.classifyNodeFailure(new NodeDisconnectedException(node1, ComputeService.DATA_ACTION_NAME)),
             equalTo(NodeFailure.UNREACHABLE)
@@ -839,8 +841,8 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
             equalTo(NodeFailure.OTHER)
         );
         assertThat(
-            "a failure that the target sends back as it closes says nothing about whether it can be reached",
-            DataNodeRequestSender.classifyNodeFailure(new RemoteTransportException("remote", new NodeClosedException(node1))),
+            "already unwrapped",
+            DataNodeRequestSender.classifyNodeFailure(new NodeClosedException(node1)),
             equalTo(NodeFailure.OTHER)
         );
         assertThat(
@@ -858,61 +860,76 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
     }
 
     /**
-     * A lost connection leaves the node out only for the shard that lost it: another one may be resolved onto that node, since the
-     * loss may have been transient.
+     * A refusal leaves the node out for every shard that is resolved again, for the rest of the query, with the routing wait or
+     * without. A lost connection leaves the node out only for the shard that lost it: another one may be resolved onto that node,
+     * since the loss may have been transient.
      */
-    public void testUnreachableNodeIsLeftOutOnlyForItsShard() {
-        Exception lostConnection = new NodeDisconnectedException(node1, ComputeService.DATA_ACTION_NAME);
-        var resolved = ConcurrentCollections.<Set<ShardId>>newQueue();
-        var sent = ConcurrentCollections.<NodeRequest>newQueue();
-        var node1Attempts = new AtomicInteger();
-        // shard2 is only resolved again once shard1 has been retried, so node1 has failed by then
-        var shard1Retried = new SubscribableListener<Void>();
-        var future = sendRequests(true, -1, List.of(targetShard(shard1, node1), targetShard(shard2, node2)), shardIds -> {
-            resolved.add(Set.copyOf(shardIds));
-            // the routing places both shards on node1, alone for shard2
-            return shardIds.contains(shard1.shardId())
-                ? Map.of(shard1.shardId(), List.of(node1, node3))
-                : Map.of(shard2.shardId(), List.of(node1));
-        }, (node, shardIds, aliasFilters, listener) -> {
-            sent.add(nodeRequest(node, shardIds));
-            if (node.equals(node2)) {
-                shard1Retried.addListener(
-                    ActionListener.running(
-                        () -> runWithDelay(
-                            () -> listener.onResponse(
-                                new DataNodeComputeResponse(
-                                    DriverCompletionInfo.EMPTY,
-                                    Map.of(shard2.shardId(), new ShardNotFoundException(shard2.shardId()))
+    public void testOnlyRefusalExcludesNodeForOtherShards() {
+        for (boolean refused : List.of(false, true)) {
+            Exception unavailable = refused ? refusal(node1) : new NodeDisconnectedException(node1, ComputeService.DATA_ACTION_NAME);
+            var resolved = ConcurrentCollections.<Set<ShardId>>newQueue();
+            var sent = ConcurrentCollections.<NodeRequest>newQueue();
+            var node1Attempts = new AtomicInteger();
+            // shard2 is only resolved again once shard1 has been retried, so node1 has failed by then
+            var shard1Retried = new SubscribableListener<Void>();
+            var future = setup(
+                List.of(targetShard(shard1, node1), targetShard(shard2, node2)),
+                (node, shardIds, aliasFilters, listener) -> {
+                    sent.add(nodeRequest(node, shardIds));
+                    if (node.equals(node2)) {
+                        shard1Retried.addListener(
+                            ActionListener.running(
+                                () -> runWithDelay(
+                                    () -> listener.onResponse(
+                                        new DataNodeComputeResponse(
+                                            DriverCompletionInfo.EMPTY,
+                                            Map.of(shard2.shardId(), new ShardNotFoundException(shard2.shardId()))
+                                        )
+                                    )
                                 )
                             )
-                        )
+                        );
+                    } else if (node.equals(node1) && node1Attempts.incrementAndGet() == 1) {
+                        runWithDelay(() -> listener.onFailure(unavailable, false));
+                    } else {
+                        if (shardIds.contains(shard1)) {
+                            shard1Retried.onResponse(null);
+                        }
+                        runWithDelay(() -> listener.onResponse(new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of())));
+                    }
+                }
+            ).allowPartialResults(true).resolver(shardIds -> {
+                resolved.add(Set.copyOf(shardIds));
+                // the routing places both shards on node1, alone for shard2
+                return shardIds.contains(shard1.shardId())
+                    ? Map.of(shard1.shardId(), List.of(node1, node3))
+                    : Map.of(shard2.shardId(), List.of(node1));
+            }).routingWaitTimeout(randomFrom(TimeValue.ZERO, TimeValue.timeValueMillis(100))).start();
+            var response = safeGet(future);
+            assertThat(resolved.peek(), equalTo(Set.of(shard1.shardId())));
+            assertThat(response.totalShards, equalTo(2));
+            assertThat("shard1 does not go back to the node that failed it", sent, hasItem(nodeRequest(node3, shard1)));
+            if (refused) {
+                assertThat("shard2 has no copy off the node that refused", response.failedShards, equalTo(1));
+                assertThat(response.failures.get(0).shard().getShardId(), equalTo(shard2.shardId()));
+                assertThat(response.successfulShards, equalTo(1));
+                assertThat(node1Attempts.get(), equalTo(1));
+            } else {
+                assertThat(resolved, contains(Set.of(shard1.shardId()), Set.of(shard2.shardId())));
+                assertThat(
+                    "shard2 goes to the node that was unreachable for shard1",
+                    sent,
+                    containsInAnyOrder(
+                        nodeRequest(node1, shard1),
+                        nodeRequest(node2, shard2),
+                        nodeRequest(node3, shard1),
+                        nodeRequest(node1, shard2)
                     )
                 );
-            } else if (node.equals(node1) && node1Attempts.incrementAndGet() == 1) {
-                runWithDelay(() -> listener.onFailure(lostConnection, false));
-            } else {
-                if (shardIds.contains(shard1)) {
-                    shard1Retried.onResponse(null);
-                }
-                runWithDelay(() -> listener.onResponse(new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of())));
+                assertThat(response.successfulShards, equalTo(2));
+                assertThat(response.failedShards, equalTo(0));
             }
-        });
-        var response = safeGet(future);
-        assertThat(resolved, contains(Set.of(shard1.shardId()), Set.of(shard2.shardId())));
-        assertThat(response.totalShards, equalTo(2));
-        assertThat(
-            "shard1 does not go back to the node that failed it, and shard2 goes to the node that was unreachable for shard1",
-            sent,
-            containsInAnyOrder(
-                nodeRequest(node1, shard1),
-                nodeRequest(node2, shard2),
-                nodeRequest(node3, shard1),
-                nodeRequest(node1, shard2)
-            )
-        );
-        assertThat(response.successfulShards, equalTo(2));
-        assertThat(response.failedShards, equalTo(0));
+        }
     }
 
     /**
@@ -956,13 +973,13 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
     }
 
     /**
-     * A node that cannot be reached, before any page was received, makes the shard resolve again. The node is left out of the new
-     * copies, also when the routing still lists it, and before the other copy.
+     * A node that refuses the request or cannot be reached, before any page was received, makes the shard resolve again. The node
+     * is left out of the new copies, also when the routing still lists it, and before the other copy.
      */
-    public void testRetryUnreachableNodeElsewhere() {
+    public void testRetryRefusedOrDisconnectedNodeElsewhere() {
         var attempt = new AtomicInteger();
         Queue<NodeRequest> sent = ConcurrentCollections.newQueue();
-        Exception lostConnection = randomLostConnection(node1);
+        Exception unavailable = randomNodeUnavailableFailure(node1);
         // the routing may still list the departing node
         boolean departingNodeListedFirst = randomBoolean();
         var response = safeGet(sendRequests(randomBoolean(), -1, List.of(targetShard(shard1, node1)), shardIds -> {
@@ -971,7 +988,7 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         }, (node, shardIds, aliasFilters, listener) -> {
             sent.add(nodeRequest(node, shardIds));
             if (node.equals(node1)) {
-                runWithDelay(() -> listener.onFailure(lostConnection, false));
+                runWithDelay(() -> listener.onFailure(unavailable, false));
             } else {
                 runWithDelay(() -> listener.onResponse(new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of())));
             }
@@ -1017,6 +1034,57 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         }
         assertThat(attempt.get(), equalTo(1));
         assertThat("the node is asked once", sentTo.stream().filter(node1::equals).count(), equalTo(1L));
+    }
+
+    /**
+     * If the only copy that resolving again finds is on the node that refused, the shard fails with that original failure, and the
+     * node is not asked again although the routing still lists it. With the routing wait switched off this happens in the same
+     * pass. With it the shard waits, here for a short timeout, and the last try at the timeout resolves once more and still leaves
+     * the node out, where a node that could not be reached is asked once more, see
+     * {@link #testUnreachableNodeHoldingTheOnlyCopyGetsALastTry}.
+     */
+    public void testRefusedNodeIsNotRetriedWhenItHoldsTheOnlyCopy() {
+        for (boolean waitEnabled : List.of(false, true)) {
+            var attempt = new AtomicInteger();
+            var sentTo = ConcurrentCollections.<DiscoveryNode>newQueue();
+            boolean allowPartialResults = randomBoolean();
+            var future = setup(
+                List.of(targetShard(shard1, node1), targetShard(shard2, node2)),
+                (node, shardIds, aliasFilters, listener) -> {
+                    sentTo.add(node);
+                    if (node.equals(node1)) {
+                        runWithDelay(() -> listener.onFailure(refusal(node1), false));
+                    } else {
+                        runWithDelay(() -> listener.onResponse(ok()));
+                    }
+                }
+            ).allowPartialResults(allowPartialResults).resolver(shardIds -> {
+                attempt.incrementAndGet();
+                return Map.of(shard1.shardId(), List.of(node1));
+            }).routingWaitTimeout(waitEnabled ? TimeValue.timeValueMillis(100) : TimeValue.ZERO).start();
+            final Throwable reported;
+            if (allowPartialResults) {
+                var response = safeGet(future);
+                assertThat(response.successfulShards, equalTo(1));
+                assertThat(response.failedShards, equalTo(1));
+                assertThat(
+                    "a shard that is not available, not a server error",
+                    response.failures.get(0).status(),
+                    equalTo(RestStatus.SERVICE_UNAVAILABLE)
+                );
+                reported = response.failures.get(0).getCause();
+            } else {
+                reported = expectThrows(Exception.class, future::actionGet);
+                assertThat(
+                    "a shard that is not available, not a server error",
+                    ExceptionsHelper.status(reported),
+                    equalTo(RestStatus.SERVICE_UNAVAILABLE)
+                );
+            }
+            assertRefusal(reported);
+            assertThat("the last try resolves once more", attempt.get(), equalTo(waitEnabled ? 2 : 1));
+            assertThat("the node is asked once", sentTo.stream().filter(node1::equals).count(), equalTo(1L));
+        }
     }
 
     /**
@@ -1089,19 +1157,186 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
     }
 
     /**
+     * With the routing wait switched off: resolving a shard again after a refusal is not charged against the resolution attempts,
+     * and is not held back once they are spent. Here the attempts are spent by a shard that moved. A shard that is refused
+     * afterwards, and whose replacement copy only shows when it is resolved again, is still asked there, while a shard that fails as
+     * unavailable afterwards fails without being resolved again.
+     */
+    public void testRefusalIsNotChargedAgainstASpentBudget() {
+        var resolved = ConcurrentCollections.<ShardId>newQueue();
+        var sent = ConcurrentCollections.<NodeRequest>newQueue();
+        // the other two nodes only answer once shard2 has used up the only attempt
+        var attemptsSpent = new SubscribableListener<Void>();
+        var response = safeGet(
+            setup(
+                List.of(targetShard(shard1, node1), targetShard(shard2, node2), targetShard(shard3, node3)),
+                (node, shardIds, aliasFilters, listener) -> {
+                    sent.add(nodeRequest(node, shardIds));
+                    if (node.equals(node1)) {
+                        attemptsSpent.addListener(
+                            ActionListener.running(() -> runWithDelay(() -> listener.onFailure(refusal(node1), false)))
+                        );
+                    } else if (node.equals(node2)) {
+                        runWithDelay(() -> listener.onResponse(shardNotFound(shard2)));
+                    } else if (node.equals(node3)) {
+                        attemptsSpent.addListener(
+                            ActionListener.running(() -> runWithDelay(() -> listener.onResponse(shardNotFound(shard3))))
+                        );
+                    } else {
+                        if (node.equals(node4)) {
+                            attemptsSpent.onResponse(null);
+                        }
+                        runWithDelay(() -> listener.onResponse(ok()));
+                    }
+                }
+            ).allowPartialResults(true).attempts(1).resolver(shardIds -> {
+                resolved.addAll(shardIds);
+                return shardIds.stream()
+                    .collect(toMap(Function.identity(), shardId -> List.of(shardId.equals(shard2.shardId()) ? node4 : node5)));
+            }).routingWaitTimeout(TimeValue.ZERO).start()
+        );
+        assertThat("shard3 is not resolved again", resolved, containsInAnyOrder(shard2.shardId(), shard1.shardId()));
+        assertThat(sent, hasItem(nodeRequest(node4, shard2)));
+        assertThat("the refused shard is asked on the copy it resolved to", sent, hasItem(nodeRequest(node5, shard1)));
+        assertThat(response.totalShards, equalTo(3));
+        assertThat(response.successfulShards, equalTo(2));
+        assertThat(response.failedShards, equalTo(1));
+        assertThat(response.failures.get(0).shard().getShardId(), equalTo(shard3.shardId()));
+    }
+
+    /**
+     * With the routing wait switched off: a pass in which every shard that is resolved again was refused leaves the resolution
+     * attempts whole. The one attempt there is goes to a later retry after a failure that was not a refusal, and the next such
+     * failure ends the shard.
+     */
+    public void testRefusalPassesDoNotCountAgainstTheBudget() {
+        var resolutions = new AtomicInteger();
+        var sent = ConcurrentCollections.<NodeRequest>newQueue();
+        var response = safeGet(setup(List.of(targetShard(shard1, node1)), (node, shardIds, aliasFilters, listener) -> {
+            sent.add(nodeRequest(node, shardIds));
+            if (node.equals(node1)) {
+                runWithDelay(() -> listener.onFailure(refusal(node1), false));
+            } else {
+                runWithDelay(() -> listener.onResponse(shardNotFound(shard1)));
+            }
+        }).allowPartialResults(true).attempts(1).resolver(shardIds -> {
+            // the routing still lists the node that refused, which is left out
+            return Map.of(shard1.shardId(), resolutions.incrementAndGet() == 1 ? List.of(node1, node2) : List.of(node1, node3));
+        }).routingWaitTimeout(TimeValue.ZERO).start());
+        assertThat("a third resolution would need a second attempt", resolutions.get(), equalTo(2));
+        assertThat(sent, contains(nodeRequest(node1, shard1), nodeRequest(node2, shard1), nodeRequest(node3, shard1)));
+        assertThat(response.totalShards, equalTo(1));
+        assertThat(response.failedShards, equalTo(1));
+        assertRefusal(response.failures.get(0).getCause());
+    }
+
+    /**
+     * A shard still lists a copy on a node that it was never sent to, when that node refuses another shard. The shard is refused
+     * there without another request: the node stays closed to the query, and a request could find it gone by now, which would
+     * count as an unreachable node and need a resolution attempt, of which there is none here. The refusal is what lets the shard
+     * be resolved again all the same, and reach the copy that replaced it. Dropping the node from the listed copies without it
+     * would end the shard on its earlier failure. The refusal without a request leaves the requests in flight to the node, which
+     * rank its copies, as they are.
+     */
+    public void testQueuedShardOnRefuserIsRefusedWithoutAnotherRequest() {
+        var resolved = ConcurrentCollections.<ShardId>newQueue();
+        var sent = ConcurrentCollections.<NodeRequest>newQueue();
+        var node1Requests = new AtomicInteger();
+        // node2 only answers for shard2 once node1 has refused shard1
+        var node1Refused = new SubscribableListener<Void>();
+        // a request of another query that is in flight to node1 the whole time, which the refusal without a request must not complete
+        replicaSelectionStats.onRequestSent(node1.getId());
+        var response = safeGet(
+            setup(List.of(targetShard(shard1, node1), targetShard(shard2, node2, node1)), (node, shardIds, aliasFilters, listener) -> {
+                sent.add(nodeRequest(node, shardIds));
+                if (node.equals(node1)) {
+                    if (node1Requests.incrementAndGet() == 1) {
+                        runWithDelay(() -> {
+                            listener.onFailure(refusal(node1), false);
+                            node1Refused.onResponse(null);
+                        });
+                    } else {
+                        // the node is gone by the time of a second request
+                        runWithDelay(() -> listener.onFailure(randomLostConnection(node1), false));
+                    }
+                } else if (node.equals(node2)) {
+                    node1Refused.addListener(ActionListener.running(() -> runWithDelay(() -> listener.onResponse(shardNotFound(shard2)))));
+                } else {
+                    runWithDelay(() -> listener.onResponse(ok()));
+                }
+            }).allowPartialResults(true).attempts(0).resolver(shardIds -> {
+                // the replacement only shows when the shard is resolved again; the routing still lists the node that refused
+                resolved.addAll(shardIds);
+                return shardIds.stream().collect(toMap(Function.identity(), shardId -> List.of(node1, node3)));
+            }).routingWaitTimeout(randomFrom(TimeValue.ZERO, DEFAULT_ROUTING_WAIT_TIMEOUT)).start()
+        );
+        assertThat("the node that refused shard1 gets no request for shard2", node1Requests.get(), equalTo(1));
+        assertThat(sent, hasItem(nodeRequest(node1, shard1)));
+        assertThat(sent, hasItem(nodeRequest(node3, shard2)));
+        assertThat(resolved, containsInAnyOrder(shard1.shardId(), shard2.shardId()));
+        assertThat(response.totalShards, equalTo(2));
+        assertThat(response.successfulShards, equalTo(2));
+        assertThat(response.failedShards, equalTo(0));
+        assertThat(replicaSelectionStats.pendingRequests(), equalTo(Map.of(node1.getId(), 1L)));
+    }
+
+    /**
+     * With the routing wait switched off: a query that needs no more results skips the requests it has not sent, also one to a
+     * node that refused, and skips a shard that a refusal leaves without a copy, as with the wait. Neither shard is failed for what
+     * is known about its node, so the query does not fail without partial results either.
+     */
+    public void testFinishedQuerySkipsAShardOnARefuserInsteadOfRefusingIt() {
+        for (boolean allowPartialResults : List.of(false, true)) {
+            var finished = new SubscribableListener<Void>();
+            var skipped = ConcurrentCollections.<NodeRequest>newQueue();
+            // node2 only answers for shard2 once node1 has refused shard1
+            var node1Refused = new SubscribableListener<Void>();
+            var response = safeGet(
+                setup(List.of(targetShard(shard1, node1), targetShard(shard2, node2, node1)), (node, shardIds, aliasFilters, listener) -> {
+                    if (finished.isDone()) {
+                        skipped.add(nodeRequest(node, shardIds));
+                        runWithDelay(listener::onSkip);
+                    } else if (node.equals(node1)) {
+                        runWithDelay(() -> {
+                            // the query has its results before the refusal is handled
+                            finished.onResponse(null);
+                            listener.onFailure(refusal(node1), false);
+                            node1Refused.onResponse(null);
+                        });
+                    } else {
+                        node1Refused.addListener(
+                            ActionListener.running(() -> runWithDelay(() -> listener.onResponse(shardNotFound(shard2))))
+                        );
+                    }
+                }).allowPartialResults(allowPartialResults)
+                    .queryFinished(finished)
+                    // nothing but the node that refused holds the shards
+                    .resolver(shardIds -> shardIds.stream().collect(toMap(Function.identity(), shardId -> List.of(node1))))
+                    .routingWaitTimeout(TimeValue.ZERO)
+                    .start()
+            );
+            assertThat("shard2 is skipped on the node that refused shard1", skipped, contains(nodeRequest(node1, shard2)));
+            assertThat(response.totalShards, equalTo(2));
+            assertThat("shard1 is skipped, not failed", response.failedShards, equalTo(0));
+            assertThat(response.skippedShards, equalTo(2));
+        }
+    }
+
+    /**
      * A node that may have received data of the query fails its shards for good, whatever its failure says about the node and
      * whatever is left of the resolution attempts: another copy would produce the same data again.
      */
     public void testReceivedDataFailureIsNeverResolvedAgain() {
         var sent = ConcurrentCollections.<NodeRequest>newQueue();
-        NodeFailure nodeFailure = randomFrom(NodeFailure.UNREACHABLE, NodeFailure.OTHER);
+        NodeFailure nodeFailure = randomFrom(NodeFailure.values());
         var response = safeGet(
             sendRequests(true, -1, List.of(targetShard(shard1, node1, node2)), randomFrom(-1, 0, DEFAULT_RESOLUTION_ATTEMPTS), shardIds -> {
                 throw new AssertionError("no shard resolution is expected here");
             }, (node, shardIds, aliasFilters, listener) -> {
                 sent.add(nodeRequest(node, shardIds));
-                // either failure sends the shard to another copy, unless the node may have received data
+                // any of these failures sends the shard to another copy, unless the node may have received data
                 Exception failure = switch (nodeFailure) {
+                    case REFUSED -> refusal(node);
                     case UNREACHABLE -> new NodeDisconnectedException(node, ComputeService.DATA_ACTION_NAME);
                     case OTHER -> new ShardNotFoundException(shard1.shardId());
                 };
@@ -1111,6 +1346,7 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         assertThat("the other listed copy is not asked either", sent, contains(nodeRequest(node1, shard1)));
         assertThat(response.failedShards, equalTo(1));
         Class<? extends Exception> reported = switch (nodeFailure) {
+            case REFUSED -> NoShardAvailableActionException.class;
             case UNREACHABLE -> NodeDisconnectedException.class;
             // a shard that is not available is reported as that, whichever failure said so
             case OTHER -> NoShardAvailableActionException.class;
@@ -1119,24 +1355,74 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
     }
 
     /**
-     * With partial results the failure of the data node request says about the node what any failure of a request does. Without
-     * them no failure of it is read as one of the node, a lost connection included: it has cancelled the query by the time the sender
-     * hears of it.
+     * Only the open is refused by a node that stopped admitting exchanges. A {@link NodeClosedException} that fails the data node
+     * request, as the data node sends when it closes before it starts the request, is not a refusal of the open. One nested deeper,
+     * from a lookup on another node for example, is not even read as a refusal of the target. Passed to the sender classified so, the
+     * failure does not make the shard resolve again, and does not leave the node out for another shard that is resolved onto it
+     * later. Otherwise, with partial results, the failure of the data node request says about the node what any failure of a
+     * request does.
+     * <p>
+     * Without partial results no failure of the data node request is read as one of the node, a lost connection included: it has
+     * cancelled the query by the time the sender hears of it.
      */
-    public void testDataRequestFailureClassification() {
+    public void testDataRequestFailureIsNeverARefusal() {
+        Exception dataNodeClosed = new RemoteTransportException("[node1][data]", new NodeClosedException(node1));
+        assertThat(DataNodeRequestSender.classifyNodeFailure(dataNodeClosed), equalTo(NodeFailure.REFUSED));
+        assertThat(DataNodeRequestSender.classifyDataRequestFailure(dataNodeClosed, true), equalTo(NodeFailure.OTHER));
+        Exception lookupFailure = new RemoteTransportException(
+            "remote",
+            new RemoteTransportException("lookup", new NodeClosedException(node3))
+        );
+        assertThat(DataNodeRequestSender.classifyNodeFailure(lookupFailure), equalTo(NodeFailure.OTHER));
+        assertThat(DataNodeRequestSender.classifyDataRequestFailure(lookupFailure, true), equalTo(NodeFailure.OTHER));
+        assertThat(DataNodeRequestSender.classifyDataRequestFailure(refusal(node1), true), equalTo(NodeFailure.OTHER));
         Exception disconnected = new NodeDisconnectedException(node1, ComputeService.DATA_ACTION_NAME);
         assertThat(DataNodeRequestSender.classifyDataRequestFailure(disconnected, true), equalTo(NodeFailure.UNREACHABLE));
         assertThat(DataNodeRequestSender.classifyDataRequestFailure(new IOException("io"), true), equalTo(NodeFailure.OTHER));
-        for (Exception e : List.of(disconnected, randomLostConnection(node1), new IOException("io"))) {
+        for (Exception e : List.of(
+            dataNodeClosed,
+            lookupFailure,
+            refusal(node1),
+            disconnected,
+            randomLostConnection(node1),
+            new IOException("io")
+        )) {
             assertThat(e.toString(), DataNodeRequestSender.classifyDataRequestFailure(e, false), equalTo(NodeFailure.OTHER));
         }
+
+        var resolved = ConcurrentCollections.<Set<ShardId>>newQueue();
+        var sent = ConcurrentCollections.<NodeRequest>newQueue();
+        // shard2 is only resolved again once the failure of shard1 has been handled
+        var shard1Failed = new SubscribableListener<Void>();
+        var response = safeGet(sendRequests(true, -1, List.of(targetShard(shard1, node1), targetShard(shard2, node2)), shardIds -> {
+            resolved.add(Set.copyOf(shardIds));
+            return Map.of(shard2.shardId(), List.of(node1));
+        }, (node, shardIds, aliasFilters, listener) -> {
+            sent.add(nodeRequest(node, shardIds));
+            if (node.equals(node1) && shardIds.contains(shard1)) {
+                runWithDelay(() -> {
+                    listener.onFailure(dataNodeClosed, false, DataNodeRequestSender.classifyDataRequestFailure(dataNodeClosed, true));
+                    shard1Failed.onResponse(null);
+                });
+            } else if (node.equals(node2)) {
+                shard1Failed.addListener(ActionListener.running(() -> runWithDelay(() -> listener.onResponse(shardNotFound(shard2)))));
+            } else {
+                runWithDelay(() -> listener.onResponse(ok()));
+            }
+        }));
+        assertThat("shard1 is not resolved again", resolved, contains(Set.of(shard2.shardId())));
+        assertThat(response.totalShards, equalTo(2));
+        assertThat(response.failedShards, equalTo(1));
+        assertThat(response.failures.get(0).shard().getShardId(), equalTo(shard1.shardId()));
+        assertThat(response.successfulShards, equalTo(1));
+        assertThat("node1 still serves shard2", sent, hasItem(nodeRequest(node1, shard2)));
     }
 
     /**
-     * A coordinator that is closing fails its own requests with a {@link NodeClosedException}. That says nothing about the target:
-     * the shard is not resolved again.
+     * A coordinator that is closing fails its own requests with a {@link NodeClosedException}. That is not a refusal by the target: the
+     * shard is not resolved again and no node is left out.
      */
-    public void testLocalNodeClosedIsNotResolvedAgain() {
+    public void testLocalNodeClosedIsNotTreatedAsRefusal() {
         var sent = ConcurrentCollections.<NodeRequest>newQueue();
         var response = safeGet(sendRequests(true, -1, List.of(targetShard(shard1, node1)), (node, shardIds, aliasFilters, listener) -> {
             sent.add(nodeRequest(node, shardIds));
@@ -1159,7 +1445,7 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
                 if (node.equals(node1)) {
                     runWithDelay(() -> listener.onFailure(new IOException("not retryable elsewhere"), false));
                 } else {
-                    runWithDelay(() -> listener.onFailure(randomLostConnection(node), false));
+                    runWithDelay(() -> listener.onFailure(randomNodeUnavailableFailure(node), false));
                 }
             })
         );
@@ -1203,7 +1489,7 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
             (node, shardIds, aliasFilters, listener) -> {
                 sent.add(nodeRequest(node, shardIds));
                 if (node.equals(node1)) {
-                    runWithDelay(() -> listener.onFailure(randomLostConnection(node1), false));
+                    runWithDelay(() -> listener.onFailure(randomNodeUnavailableFailure(node1), false));
                 } else {
                     runWithDelay(() -> listener.onFailure(disconnected, true, NodeFailure.UNREACHABLE));
                 }
@@ -1223,22 +1509,22 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
     }
 
     /**
-     * A query that is cancelled before the lost connection to its data node arrives does not resolve the shard again: nothing is
-     * started on another node for the cancellation to stop. With the routing wait switched off the shard keeps the failure it has;
-     * with the wait it ends as cancelled, see {@link #testCancelledCandidateIsNotParked}.
+     * A query that is cancelled before the refusal of its data node, or the lost connection to it, arrives does not resolve the shard
+     * again: nothing is started on another node for the cancellation to stop. With the routing wait switched off the shard keeps the
+     * failure it has; with the wait it ends as cancelled, see {@link #testCancelledCandidateIsNotParked}.
      */
     public void testCancelledQueryIsNotResolvedAgain() {
         var resolutions = new AtomicInteger();
         var sent = ConcurrentCollections.<NodeRequest>newQueue();
         CancellableTask task = newTask();
-        Exception lostConnection = randomLostConnection(node1);
+        Exception unavailable = randomNodeUnavailableFailure(node1);
         boolean allowPartialResults = randomBoolean();
         PlainActionFuture<ComputeResponse> future = setup(List.of(targetShard(shard1, node1)), (node, shardIds, aliasFilters, listener) -> {
             sent.add(nodeRequest(node, shardIds));
             if (node.equals(node1)) {
                 runWithDelay(() -> {
                     TaskCancelHelper.cancel(task, "test");
-                    listener.onFailure(lostConnection, false);
+                    listener.onFailure(unavailable, false);
                 });
             } else {
                 runWithDelay(() -> listener.onResponse(new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of())));
@@ -1250,10 +1536,10 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         if (allowPartialResults) {
             var response = safeGet(future);
             assertThat(response.failedShards, equalTo(1));
-            assertThat(response.failures.get(0).getCause(), instanceOf(lostConnection.getCause().getClass()));
+            assertThat(response.failures.get(0).getCause(), instanceOf(reportedAs(unavailable)));
         } else {
             Exception e = expectThrows(Exception.class, future::actionGet);
-            assertThat(e, instanceOf(lostConnection.getCause().getClass()));
+            assertThat(e, instanceOf(reportedAs(unavailable)));
         }
         assertThat("the shard is not resolved again", resolutions.get(), equalTo(0));
         assertThat(sent, contains(nodeRequest(node1, shard1)));
@@ -1557,7 +1843,7 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
             contains(new ShardCopy(node3, "allocation-2", CopyState.ACTIVE), new ShardCopy(node4, "allocation-3", CopyState.INITIALIZING))
         );
         assertThat("the index has no such shard", resolved, not(hasKey(shard3.shardId())));
-        assertThat(DataNodeRequestSender.untriedCopies(resolved.get(shard3.shardId()), Map.of()).kind(), equalTo(Untried.GONE));
+        assertThat(DataNodeRequestSender.untriedCopies(resolved.get(shard3.shardId()), Map.of(), Set.of()).kind(), equalTo(Untried.GONE));
 
         Map<ShardId, List<ShardCopy>> withoutIndex = DataNodeRequestSender.resolve(
             routingState(ProjectId.DEFAULT, Map.of()),
@@ -1565,11 +1851,17 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
             shardIds
         );
         assertThat("the project has no such index", withoutIndex, anEmptyMap());
-        assertThat(DataNodeRequestSender.untriedCopies(withoutIndex.get(shard1.shardId()), Map.of()).kind(), equalTo(Untried.GONE));
+        assertThat(
+            DataNodeRequestSender.untriedCopies(withoutIndex.get(shard1.shardId()), Map.of(), Set.of()).kind(),
+            equalTo(Untried.GONE)
+        );
 
         Map<ShardId, List<ShardCopy>> withoutProject = DataNodeRequestSender.resolve(state, ProjectId.fromId("deleted"), shardIds);
         assertThat("the state has no such project", withoutProject, anEmptyMap());
-        assertThat(DataNodeRequestSender.untriedCopies(withoutProject.get(shard1.shardId()), Map.of()).kind(), equalTo(Untried.GONE));
+        assertThat(
+            DataNodeRequestSender.untriedCopies(withoutProject.get(shard1.shardId()), Map.of(), Set.of()).kind(),
+            equalTo(Untried.GONE)
+        );
     }
 
     /**
@@ -1621,29 +1913,35 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         ShardCopy target = new ShardCopy(node3, "allocation-3", CopyState.RELOCATION_TARGET);
         List<ShardCopy> copies = List.of(active1, active2, target);
 
-        assertThat("nothing was tried", DataNodeRequestSender.untriedCopies(copies, Map.of()).nodes(), contains(node1, node2, node3));
-        assertThat(DataNodeRequestSender.untriedCopies(copies, Map.of()).kind(), equalTo(Untried.COPY));
+        assertThat(
+            "nothing was tried",
+            DataNodeRequestSender.untriedCopies(copies, Map.of(), Set.of()).nodes(),
+            contains(node1, node2, node3)
+        );
+        assertThat(DataNodeRequestSender.untriedCopies(copies, Map.of(), Set.of()).kind(), equalTo(Untried.COPY));
         assertThat(
             "a copy that was tried while active is not asked again",
-            DataNodeRequestSender.untriedCopies(copies, Map.of("allocation-1", true)).nodes(),
+            DataNodeRequestSender.untriedCopies(copies, Map.of("allocation-1", true), Set.of()).nodes(),
             contains(node2, node3)
         );
         assertThat(
             "a relocation target that was tried is not asked again",
-            DataNodeRequestSender.untriedCopies(copies, Map.of("allocation-3", false)).nodes(),
+            DataNodeRequestSender.untriedCopies(copies, Map.of("allocation-3", false), Set.of()).nodes(),
             contains(node1, node2)
         );
         assertThat(
             "the same copy, started since it was tried as a relocation target, is untried",
             DataNodeRequestSender.untriedCopies(
                 List.of(active1, new ShardCopy(node3, "allocation-3", CopyState.ACTIVE)),
-                Map.of("allocation-3", false)
+                Map.of("allocation-3", false),
+                Set.of()
             ).nodes(),
             contains(node1, node3)
         );
         var answer = DataNodeRequestSender.untriedCopies(
             List.of(new ShardCopy(node3, "allocation-3", CopyState.ACTIVE)),
-            Map.of("allocation-3", true)
+            Map.of("allocation-3", true),
+            Set.of()
         );
         assertThat("a copy that was tried while active is tried, however it is listed now", answer.kind(), equalTo(Untried.NONE_YET));
         assertThat(answer.nodes(), empty());
@@ -1651,32 +1949,44 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
             "a new allocation on a node that was tried is untried",
             DataNodeRequestSender.untriedCopies(
                 List.of(new ShardCopy(node1, "allocation-4", CopyState.ACTIVE)),
-                Map.of("allocation-1", true)
+                Map.of("allocation-1", true),
+                Set.of()
             ).nodes(),
             contains(node1)
         );
         assertThat(
             "a copy tried while it was a relocation target is untried once active, the others stay tried",
-            DataNodeRequestSender.untriedCopies(copies, Map.of("allocation-1", true, "allocation-2", false, "allocation-3", true)).nodes(),
+            DataNodeRequestSender.untriedCopies(copies, Map.of("allocation-1", true, "allocation-2", false, "allocation-3", true), Set.of())
+                .nodes(),
             contains(node2)
         );
 
         ShardCopy initializing = new ShardCopy(node4, "allocation-5", CopyState.INITIALIZING);
         assertThat(
             "an initializing copy is never tried",
-            DataNodeRequestSender.untriedCopies(List.of(active1, initializing), Map.of()).nodes(),
+            DataNodeRequestSender.untriedCopies(List.of(active1, initializing), Map.of(), Set.of()).nodes(),
             contains(node1)
         );
         assertThat(
             "a shard with only tried and initializing copies waits for one to start",
-            DataNodeRequestSender.untriedCopies(List.of(active1, initializing), Map.of("allocation-1", true)).kind(),
+            DataNodeRequestSender.untriedCopies(List.of(active1, initializing), Map.of("allocation-1", true), Set.of()).kind(),
             equalTo(Untried.NONE_YET)
         );
-        assertThat(DataNodeRequestSender.untriedCopies(List.of(), Map.of()).kind(), equalTo(Untried.NONE_YET));
-        assertThat(DataNodeRequestSender.untriedCopies(List.of(), Map.of()).nodes(), empty());
+        assertThat(
+            "a copy on a node that refused is never tried",
+            DataNodeRequestSender.untriedCopies(copies, Map.of(), Set.of(node2)).nodes(),
+            contains(node1, node3)
+        );
+        assertThat(
+            "a shard whose only untried copy is on a node that refused waits for another",
+            DataNodeRequestSender.untriedCopies(copies, Map.of("allocation-1", true, "allocation-3", false), Set.of(node2)).kind(),
+            equalTo(Untried.NONE_YET)
+        );
+        assertThat(DataNodeRequestSender.untriedCopies(List.of(), Map.of(), Set.of()).kind(), equalTo(Untried.NONE_YET));
+        assertThat(DataNodeRequestSender.untriedCopies(List.of(), Map.of(), Set.of()).nodes(), empty());
         assertThat(
             "the routing does not have the shard",
-            DataNodeRequestSender.untriedCopies(null, Map.of()).kind(),
+            DataNodeRequestSender.untriedCopies(null, Map.of(), Set.of()).kind(),
             equalTo(Untried.GONE)
         );
     }
@@ -2507,8 +2817,8 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
     }
 
     /**
-     * One request that fails stalls all of its shards in the same pass. They share one wait, and so one observer on the cluster
-     * applier, however many they are.
+     * One request that fails, or is refused, stalls all of its shards in the same pass. They share one wait, and so one observer on
+     * the cluster applier, however many they are.
      */
     public void testManyStalledShardsShareOneWait() throws Exception {
         List<DataNodeRequest.Shard> shards = new ArrayList<>();
@@ -2526,9 +2836,9 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         var future = setup(shards.stream().map(shard -> targetShard(shard, node1)).toList(), (node, requested, aliasFilters, listener) -> {
             sent.add(nodeRequest(node, requested));
             if (node.equals(node1)) {
-                // either the node cannot be reached or it no longer has the shards
+                // the node refuses, cannot be reached or no longer has the shards
                 Runnable fail = randomBoolean()
-                    ? () -> listener.onFailure(randomLostConnection(node1), false)
+                    ? () -> listener.onFailure(randomNodeUnavailableFailure(node1), false)
                     : () -> listener.onResponse(shardNotFound(requested.toArray(DataNodeRequest.Shard[]::new)));
                 runWithDelay(fail);
             } else {
@@ -2764,50 +3074,78 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
     }
 
     /**
-     * With a single attempt: a pass that only parks a stalled shard costs nothing. The attempt is still there when newer routing
-     * gives the parked shard a copy, which is what takes it. After that another shard that stalls fails at once, without a wait.
+     * With a single attempt: a pass that only moves a refused shard to another copy and parks a stalled one costs nothing. The
+     * attempt is still there when newer routing gives the parked shard a copy, which is what takes it. After that a third shard
+     * that stalls fails at once, without a wait.
      */
     public void testParkingPassIsFree() throws Exception {
         RecordedMetrics recorded = new RecordedMetrics();
-        HeldPass firstPass = new HeldPass(2);
+        HeldPass firstPass = new HeldPass(3);
         Queue<NodeRequest> sent = ConcurrentCollections.newQueue();
-        publish(Map.of(shard1.shardId(), List.of(started(node1, "shard1-a")), shard2.shardId(), List.of(started(node2, "shard2-a"))));
-        var future = setup(List.of(targetShard(shard1, node1), targetShard(shard2, node2)), (node, shards, aliasFilters, listener) -> {
-            sent.add(nodeRequest(node, shards));
-            if (firstPass.take(node, listener) == false) {
-                runWithDelay(() -> listener.onResponse(ok()));
+        // shard1 has a second copy the first resolution did not list, shard2 and shard3 have a single copy
+        publish(
+            Map.of(
+                shard1.shardId(),
+                List.of(started(node1, "shard1-a"), started(node3, "shard1-b")),
+                shard2.shardId(),
+                List.of(started(node2, "shard2-a")),
+                shard3.shardId(),
+                List.of(started(node4, "shard3-a"))
+            )
+        );
+        var future = setup(
+            List.of(targetShard(shard1, node1), targetShard(shard2, node2), targetShard(shard3, node4)),
+            (node, shards, aliasFilters, listener) -> {
+                sent.add(nodeRequest(node, shards));
+                if (firstPass.take(node, listener) == false) {
+                    runWithDelay(() -> listener.onResponse(ok()));
+                }
             }
-        }).allowPartialResults(true).attempts(1).metrics(recorded).start();
+        ).allowPartialResults(true).attempts(1).metrics(recorded).start();
 
-        // one pass: shard1 stalls
-        NodeListener shard2Request = firstPass.listener(node2);
-        firstPass.listener(node1).onResponse(shardNotFound(shard1));
+        // one pass: shard1 was refused and has another copy, shard2 stalls
+        NodeListener shard3Request = firstPass.listener(node4);
+        firstPass.listener(node1).onFailure(refusal(node1), false);
+        firstPass.listener(node2).onResponse(shardNotFound(shard2));
         firstPass.release();
-        assertBusy(() -> assertThat(recorded.routingWaits(), equalTo(1L)));
+        assertBusy(() -> {
+            assertThat(recorded.routingWaits(), equalTo(1L));
+            assertThat(sent, hasItem(nodeRequest(node3, shard1)));
+        });
         assertFalse(future.isDone());
 
-        // the attempt is still there: shard1 gets the copy that newer routing shows
-        publish(Map.of(shard1.shardId(), List.of(started(node3, "shard1-b")), shard2.shardId(), List.of(started(node2, "shard2-a"))));
-        assertBusy(() -> assertThat(sent, hasItem(nodeRequest(node3, shard1))));
+        // the attempt is still there: shard2 gets the copy that newer routing shows
+        publish(
+            Map.of(
+                shard1.shardId(),
+                List.of(started(node1, "shard1-a"), started(node3, "shard1-b")),
+                shard2.shardId(),
+                List.of(started(node5, "shard2-b")),
+                shard3.shardId(),
+                List.of(started(node4, "shard3-a"))
+            )
+        );
+        assertBusy(() -> assertThat(sent, hasItem(nodeRequest(node5, shard2))));
         assertThat(recorded.attemptsExhausted(), equalTo(0L));
 
-        // and now it is spent: shard2 stalls and fails
-        shard2Request.onResponse(shardNotFound(shard2));
+        // and now it is spent: shard3 stalls and fails
+        shard3Request.onResponse(shardNotFound(shard3));
         ComputeResponse response = safeGet(future);
-        assertThat(response.totalShards, equalTo(2));
-        assertThat(response.successfulShards, equalTo(1));
+        assertThat(response.totalShards, equalTo(3));
+        assertThat(response.successfulShards, equalTo(2));
         assertThat(response.failedShards, equalTo(1));
-        assertThat(response.failures.get(0).shard().getShardId(), equalTo(shard2.shardId()));
+        assertThat(response.failures.get(0).shard().getShardId(), equalTo(shard3.shardId()));
         assertThat(response.failures.get(0).reason(), containsString("no such shard"));
-        assertThat("shard2 did not wait", recorded.routingWaits(), equalTo(1L));
+        assertThat("shard3 did not wait", recorded.routingWaits(), equalTo(1L));
         assertThat(recorded.attemptsExhausted(), equalTo(1L));
-        assertThat(sent, hasSize(3));
+        assertThat(sent, hasSize(5));
     }
 
     /**
-     * With two attempts: one pass parks a stalled shard and gives two others, which answered "not available", a copy they had not
-     * tried. The pass counts once, not once per shard. The second attempt goes to the parked shard when newer routing wakes it. Its
-     * new copy answers "not available" as well, and then nothing is left: it fails without a second wait.
+     * With two attempts: one pass parks a stalled shard and gives two others, which answered "not available" or, for one of them,
+     * refused, a copy they had not tried. The pass counts once, not once per shard, and not at all for a refused shard. The second
+     * attempt goes to the parked shard when newer routing wakes it. Its new copy answers "not available" as well, and then nothing is
+     * left: it fails without a second wait.
      */
     public void testMixedPassCountsOnce() throws Exception {
         RecordedMetrics recorded = new RecordedMetrics();
@@ -2833,7 +3171,11 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
             }
         ).allowPartialResults(true).attempts(2).metrics(recorded).start();
 
-        firstPass.listener(node1).onResponse(shardNotFound(shard1));
+        if (randomBoolean()) {
+            firstPass.listener(node1).onFailure(refusal(node1), false);
+        } else {
+            firstPass.listener(node1).onResponse(shardNotFound(shard1));
+        }
         firstPass.listener(node2).onResponse(shardNotFound(shard2));
         firstPass.listener(node4).onResponse(shardNotFound(shard3));
         firstPass.release();
@@ -2940,7 +3282,8 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
 
     /**
      * No attempt is left from the start. A shard that stalls after "not available" fails at once: a wait would only postpone
-     * that, since the copy it waits for could not be paid for.
+     * that, since the copy it waits for could not be paid for. A shard that stalls after a refusal waits all the same, see
+     * {@link #testRefusedStallWithSpentBudgetStillWaits}.
      */
     public void testStallWithSpentBudgetFailsWithoutWaiting() {
         RecordedMetrics recorded = new RecordedMetrics();
@@ -2952,6 +3295,34 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         expectThrows(NoShardAvailableActionException.class, containsString("no such shard"), () -> future.actionGet(10, TimeUnit.SECONDS));
         assertThat(recorded.routingWaits(), equalTo(0L));
         assertThat(recorded.attemptsExhausted(), equalTo(1L));
+    }
+
+    /**
+     * No attempt is left from the start, and a shard stalls after a refusal. It is not held to the attempts: it waits, and goes on
+     * to the copy that newer routing shows. A new copy on the node that refused does not end the wait.
+     */
+    public void testRefusedStallWithSpentBudgetStillWaits() throws Exception {
+        RecordedMetrics recorded = new RecordedMetrics();
+        GatedExecutor handOff = new GatedExecutor(executor);
+        Queue<NodeRequest> sent = ConcurrentCollections.newQueue();
+        publish(Map.of(shard1.shardId(), List.of(started(node1, "allocation-1"))));
+        var future = setup(List.of(targetShard(shard1, node1)), (node, shards, aliasFilters, listener) -> {
+            sent.add(nodeRequest(node, shards));
+            if (node.equals(node1)) {
+                runWithDelay(() -> listener.onFailure(refusal(node1), false));
+            } else {
+                runWithDelay(() -> listener.onResponse(ok()));
+            }
+        }).attempts(0).metrics(recorded).handOffExecutor(handOff).start();
+        assertBusy(() -> assertThat(recorded.routingWaits(), equalTo(1L)));
+        publish(Map.of(shard1.shardId(), List.of(started(node1, "allocation-1b"))));
+        assertThat("the wait has not ended", handOff.submitted(), equalTo(0));
+        assertFalse(future.isDone());
+        publish(Map.of(shard1.shardId(), List.of(started(node2, "allocation-2"))));
+        ComputeResponse response = safeGet(future);
+        assertThat(response.successfulShards, equalTo(1));
+        assertThat(sent, contains(nodeRequest(node1, shard1), nodeRequest(node2, shard1)));
+        assertThat(recorded.attemptsExhausted(), equalTo(0L));
     }
 
     /**
@@ -2997,6 +3368,29 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
             assertThat(recorded.routingWaits(), equalTo(0L));
             assertThat(recorded.attemptsExhausted(), equalTo(1L));
         }
+    }
+
+    /**
+     * A timeout of zero restores the routing retry, not the old reading of a failure: a node that refused is still left out. With
+     * no other copy the shard fails at once, and the refuser is not asked again although the routing still lists it.
+     */
+    public void testZeroTimeoutStillExcludesRefuser() {
+        RecordedMetrics recorded = new RecordedMetrics();
+        AtomicInteger requests = new AtomicInteger();
+        AtomicInteger resolutions = new AtomicInteger();
+        publish(Map.of(shard1.shardId(), List.of(started(node1, "allocation-1"))));
+        var future = setup(List.of(targetShard(shard1, node1)), (node, shards, aliasFilters, listener) -> {
+            requests.incrementAndGet();
+            runWithDelay(() -> listener.onFailure(refusal(node1), false));
+        }).routingWaitTimeout(TimeValue.ZERO).metrics(recorded).onResolve(resolved -> {
+            resolutions.incrementAndGet();
+            return resolved;
+        }).start();
+        assertRefusal(expectThrows(Exception.class, () -> future.actionGet(10, TimeUnit.SECONDS)));
+        assertThat(requests.get(), equalTo(1));
+        assertThat(resolutions.get(), equalTo(1));
+        assertThat(recorded.routingWaits(), equalTo(0L));
+        assertThat(recorded.attemptsExhausted(), equalTo(0L));
     }
 
     /**
@@ -3349,6 +3743,33 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         int submitted() {
             return submitted.get();
         }
+    }
+
+    private static RemoteTransportException refusal(DiscoveryNode node) {
+        return new RemoteTransportException("[" + node.getName() + "][open_exchange]", new NodeClosedException(node));
+    }
+
+    /**
+     * A refusal or a lost connection, see {@link #reportedAs}.
+     */
+    private static Exception randomNodeUnavailableFailure(DiscoveryNode node) {
+        return randomBoolean() ? refusal(node) : randomLostConnection(node);
+    }
+
+    /**
+     * What a shard that fails with this failure of its node reports: a refusal as a shard that is not available, a lost connection
+     * as its cause.
+     */
+    private static Class<?> reportedAs(Exception unavailable) {
+        return DataNodeRequestSender.classifyNodeFailure(unavailable) == NodeFailure.REFUSED
+            ? NoShardAvailableActionException.class
+            : unavailable.getCause().getClass();
+    }
+
+    /** A shard that failed with a refusal reports it as a shard that is not available, which keeps the refusal as its cause. */
+    private static void assertRefusal(Throwable reported) {
+        assertThat(reported, instanceOf(NoShardAvailableActionException.class));
+        assertThat(reported.getCause(), instanceOf(NodeClosedException.class));
     }
 
     private static SendRequestTransportException localNodeClosed(DiscoveryNode target) {

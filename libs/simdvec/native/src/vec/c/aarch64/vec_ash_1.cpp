@@ -13,6 +13,8 @@
 #include <arm_neon.h>
 #include <algorithm>
 #include "vec.h"
+#include "vec_common.h"
+#include "aarch64/aarch64_vec_common.h"
 
 // Scores a block of 32 vectors, in the terms of org.elasticsearch.simdvec.AshFastScan: codes holds 32 bytes per pair
 // (vector i at byte i, group 2p in the low nibble, 2p+1 in the high one) and tables 32 bytes per pair (the 16 entries of
@@ -24,67 +26,49 @@ EXPORT void vec_ash_fastscan_bulk(const int8_t* codes, const int8_t* tables, con
     const uint8_t* t8 = (const uint8_t*)tables;
     const uint8x16_t mask = vdupq_n_u8(0x0F);
     uint32x4_t acc32[8];
-    for (int k = 0; k < 8; k++) {
-        acc32[k] = vdupq_n_u32(0);
-    }
+    apply_indexed<8>([&](auto K) { acc32[K] = vdupq_n_u32(0); });
     // per pair, the two sets together receive at most 254 per vector, so 256 pairs stay below 65536
     constexpr int flush_pairs = 256;
 
-    auto pair_sum = [&](int p, uint8x16_t& r0, uint8x16_t& r1) {
-        const uint8x16_t c0 = vld1q_u8(c8 + p * 32);
-        const uint8x16_t c1 = vld1q_u8(c8 + p * 32 + 16);
+    // adds the lookups of pair p to the u16 sums in acc: vectors 0-7, 8-15, 16-23 and 24-31
+    auto add_pair = [&](int p, uint16x8_t (&acc)[4]) {
         const uint8x16_t tl = vld1q_u8(t8 + p * 32);
         const uint8x16_t th = vld1q_u8(t8 + p * 32 + 16);
-        r0 = vaddq_u8(vqtbl1q_u8(tl, vandq_u8(c0, mask)), vqtbl1q_u8(th, vshrq_n_u8(c0, 4)));
-        r1 = vaddq_u8(vqtbl1q_u8(tl, vandq_u8(c1, mask)), vqtbl1q_u8(th, vshrq_n_u8(c1, 4)));
+        apply_indexed<2>([&](auto H) {
+            const uint8x16_t c = vld1q_u8(c8 + p * 32 + 16 * H);
+            const uint8x16_t r = vaddq_u8(vqtbl1q_u8(tl, vandq_u8(c, mask)), vqtbl1q_u8(th, vshrq_n_u8(c, 4)));
+            acc[2 * H] = vaddw_u8(acc[2 * H], vget_low_u8(r));
+            acc[2 * H + 1] = vaddw_high_u8(acc[2 * H + 1], r);
+        });
     };
 
     int p = 0;
     while (p < pairs) {
         const int pend = std::min(pairs, p + flush_pairs);
-        uint16x8_t a0 = vdupq_n_u16(0), a1 = a0, a2 = a0, a3 = a0;
-        uint16x8_t b0 = a0, b1 = a0, b2 = a0, b3 = a0;
+        uint16x8_t even[4], odd[4];
+        apply_indexed<4>([&](auto K) {
+            even[K] = vdupq_n_u16(0);
+            odd[K] = vdupq_n_u16(0);
+        });
         for (; p + 1 < pend; p += 2) {
-            uint8x16_t r0, r1;
-            pair_sum(p, r0, r1);
-            a0 = vaddw_u8(a0, vget_low_u8(r0));
-            a1 = vaddw_high_u8(a1, r0);
-            a2 = vaddw_u8(a2, vget_low_u8(r1));
-            a3 = vaddw_high_u8(a3, r1);
-            pair_sum(p + 1, r0, r1);
-            b0 = vaddw_u8(b0, vget_low_u8(r0));
-            b1 = vaddw_high_u8(b1, r0);
-            b2 = vaddw_u8(b2, vget_low_u8(r1));
-            b3 = vaddw_high_u8(b3, r1);
+            add_pair(p, even);
+            add_pair(p + 1, odd);
         }
         if (p < pend) {
-            uint8x16_t r0, r1;
-            pair_sum(p, r0, r1);
-            a0 = vaddw_u8(a0, vget_low_u8(r0));
-            a1 = vaddw_high_u8(a1, r0);
-            a2 = vaddw_u8(a2, vget_low_u8(r1));
-            a3 = vaddw_high_u8(a3, r1);
+            add_pair(p, even);
             p++;
         }
-        const uint16x8_t s0 = vaddq_u16(a0, b0), s1 = vaddq_u16(a1, b1), s2 = vaddq_u16(a2, b2), s3 = vaddq_u16(a3, b3);
-        acc32[0] = vaddw_u16(acc32[0], vget_low_u16(s0));
-        acc32[1] = vaddw_high_u16(acc32[1], s0);
-        acc32[2] = vaddw_u16(acc32[2], vget_low_u16(s1));
-        acc32[3] = vaddw_high_u16(acc32[3], s1);
-        acc32[4] = vaddw_u16(acc32[4], vget_low_u16(s2));
-        acc32[5] = vaddw_high_u16(acc32[5], s2);
-        acc32[6] = vaddw_u16(acc32[6], vget_low_u16(s3));
-        acc32[7] = vaddw_high_u16(acc32[7], s3);
+        apply_indexed<4>([&](auto K) {
+            const uint16x8_t s = vaddq_u16(even[K], odd[K]);
+            acc32[2 * K] = vaddw_u16(acc32[2 * K], vget_low_u16(s));
+            acc32[2 * K + 1] = vaddw_high_u16(acc32[2 * K + 1], s);
+        });
     }
     if (count == 32) {
-        for (int k = 0; k < 8; k++) {
-            vst1q_f32(results + 4 * k, vcvtq_f32_u32(acc32[k]));
-        }
+        apply_indexed<8>([&](auto K) { vst1q_f32(results + 4 * K, vcvtq_f32_u32(acc32[K])); });
     } else {
         f32_t all[32];
-        for (int k = 0; k < 8; k++) {
-            vst1q_f32(all + 4 * k, vcvtq_f32_u32(acc32[k]));
-        }
+        apply_indexed<8>([&](auto K) { vst1q_f32(all + 4 * K, vcvtq_f32_u32(acc32[K])); });
         std::copy_n(all, count, results);
     }
 }

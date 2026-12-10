@@ -716,7 +716,6 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
         return fetch instanceof FetchException f ? f : null;
     }
 
-    /** A failure of the request that fetched a gap. The reader that started the fetch gets it; readers waiting on the gap read around. */
     /** The store's stream of a blocking fill, whose read failures are the fetch's rather than the cache file's. */
     private static final class FetchingStream extends FilterInputStream {
         private final Waits owner;
@@ -754,6 +753,7 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
         }
     }
 
+    /** A failure of the request that fetched a gap. The reader that started the fetch gets it; readers waiting on the gap read around. */
     static final class FetchException extends IOException {
         /** The {@link Waits} of the reader that started the fetch. */
         final Object origin;

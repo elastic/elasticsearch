@@ -337,6 +337,17 @@ public class SearchContextStats implements SearchStats {
     }
 
     @Override
+    public boolean isRuntimeField(FieldName field) {
+        for (SearchExecutionContext context : contexts) {
+            if (isExtractableMappedField(context, field.string())
+                && context.getFieldType(field.string()) instanceof AbstractScriptFieldType<?>) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Override
     public boolean isQueryable(FieldName field, DataType type, boolean comparesValuesAsRead) {
         boolean held = false;
         for (SearchExecutionContext context : contexts) {

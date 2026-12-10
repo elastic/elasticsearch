@@ -143,6 +143,8 @@ public class NdJsonPageDecoder implements Closeable {
      * parser's own position is wherever it gave up, which may be lines later.
      */
     private int currentRecordStart = -1;
+    /** Where the scan for the record-opening token began, to tell a token location Jackson did not update. */
+    private int nextTokenScanStart;
     /**
      * Total readable bytes for the byte-array path ({@code sourceEnd - sourceOffset}), or {@code -1}
      * on the {@link InputStream} path. Used by {@link #setMaxRecordBytes(int)} to decide whether the
@@ -974,6 +976,11 @@ public class NdJsonPageDecoder implements Closeable {
             return lineStartAfter(currentRecordStart);
         }
         long tokenStartLong = failedParser.getTokenLocation().getByteOffset();
+        if (tokenStartLong >= 0 && parserSliceStart + tokenStartLong < nextTokenScanStart) {
+            // The scanner failed before it updated the token location, which still names the previous token. The
+            // current location is on the failing line, and the previous record's line must not be scanned again.
+            tokenStartLong = failedParser.getCurrentLocation().getByteOffset();
+        }
         // getByteOffset() returns -1 for non-byte-backed sources (never on this path); 0 is a
         // valid offset (the token may start at the very first byte of the slice). Fall back to
         // getCurrentLocation() only when the location is truly unavailable (-1).
@@ -1388,6 +1395,7 @@ public class NdJsonPageDecoder implements Closeable {
             // is already the next record's failure, and must not inherit the previous record's charge.
             this.recordChargedToBudget = false;
             currentRecordStart = -1;
+            nextTokenScanStart = parserSliceStart + (int) Math.max(0L, parser.getCurrentLocation().getByteOffset());
             try {
                 if (parser.nextToken() == null) {
                     if (advanceChunk()) {

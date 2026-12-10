@@ -737,6 +737,27 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         }
     }
 
+    /** A line that fails before Jackson reads its first token is charged once, so one bad line fits {@code max_errors: 1}. */
+    public void testStreamingSkipRowChargesAFirstTokenFailureOnce() throws IOException {
+        for (String bad : List.of("/", "@", "\\")) {
+            String ndjson = "{\"v\":1}\n" + bad + "\n{\"v\":3}\n";
+            try (
+                Page page = decodePage(
+                    ndjson,
+                    List.of(attribute("v", DataType.LONG)),
+                    new ErrorPolicy(ErrorPolicy.Mode.SKIP_ROW, 1, 0.0, false)
+                )
+            ) {
+                assertNotNull(bad, page);
+                assertEquals(bad, 2, page.getPositionCount());
+                LongBlock v = page.getBlock(0);
+                assertEquals(1L, v.getLong(v.getFirstValueIndex(0)));
+                assertEquals(3L, v.getLong(v.getFirstValueIndex(1)));
+            }
+            drainWarnings();
+        }
+    }
+
     /**
      * A heterogeneous array on a node that is both a leaf and a prefix fills both columns, from whichever
      * elements address them, and the element order does not change the answer. Both entries are opened, so

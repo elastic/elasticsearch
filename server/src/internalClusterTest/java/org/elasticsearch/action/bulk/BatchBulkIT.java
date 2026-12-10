@@ -15,6 +15,7 @@ import org.apache.logging.log4j.Logger;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.search.join.ScoreMode;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.Build;
 import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.DocWriteRequest;
@@ -54,6 +55,7 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.index.mapper.SeqNoFieldMapper;
 import org.elasticsearch.index.mapper.ShardBatchMapper;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
@@ -80,6 +82,7 @@ import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.test.transport.MockTransportService;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
@@ -102,6 +105,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.index.codec.vectors.VectorTestUtils.randomFloatVector;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
@@ -113,6 +119,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.not;
 
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.SUITE, numDataNodes = 2, numClientNodes = 1)
 public class BatchBulkIT extends ESIntegTestCase {
@@ -1115,6 +1122,71 @@ public class BatchBulkIT extends ESIntegTestCase {
         }
     }
 
+    public void testBatchCountsTowardsPrimaryIndexingPressure() throws Exception {
+        String index = randomIndexName();
+        createBatchIndex(index, 1, 0);
+        String coordinatingNode = findCoordinatingNode();
+        int numDocs = randomIntBetween(50, 100);
+
+        AtomicReference<String> primaryNode = new AtomicReference<>();
+        AtomicBoolean hasBatch = new AtomicBoolean();
+        AtomicLong expectedBytes = new AtomicLong();
+        AtomicLong chargedBytes = new AtomicLong();
+        String[] nodes = internalCluster().getNodeNames();
+        for (String node : nodes) {
+            MockTransportService.getInstance(node)
+                .addRequestHandlingBehavior(TransportShardBulkAction.ACTION_NAME + "[p]", (handler, request, channel, task) -> {
+                    BulkShardRequest shardRequest = (BulkShardRequest) ((TransportReplicationAction.ConcreteShardRequest<?>) request)
+                        .getRequest();
+                    BulkShardBatch shardBatch = shardRequest.getBulkShardBatch();
+                    primaryNode.set(node);
+                    hasBatch.set(shardBatch != null);
+                    // this is not future-proof
+                    // to extract exact bytes from batch we need to know how BulkShardRequest computes all bytes
+                    // if we don't measure exact bytes test cannot guaranty that batch bytes are counted
+                    long bytes = RamUsageEstimator.shallowSizeOfInstance(BulkShardRequest.class) + internalCluster().getInstance(
+                        ThreadPool.class,
+                        node
+                    ).getThreadContext().estimatedRequestContextBytes();
+                    if (shardBatch != null) {
+                        bytes += shardBatch.getBatch().ramBytesUsed();
+                    }
+                    for (BulkItemRequest item : shardRequest.items()) {
+                        bytes += item.ramBytesUsed();
+                    }
+                    expectedBytes.set(bytes);
+                    chargedBytes.set(internalCluster().getInstance(IndexingPressure.class, node).stats().getCurrentPrimaryBytes());
+                    handler.messageReceived(request, channel, task);
+                });
+        }
+        try {
+            for (String node : nodes) {
+                assertThat(internalCluster().getInstance(IndexingPressure.class, node).stats().getCurrentPrimaryBytes(), equalTo(0L));
+            }
+            BulkRequestBuilder bulk = client(coordinatingNode).prepareBulk();
+            for (int i = 0; i < numDocs; i++) {
+                bulk.add(
+                    new IndexRequest(index).opType(DocWriteRequest.OpType.CREATE)
+                        .source(Map.of("name", "doc-" + i, "value", i, "message", "hello world " + i))
+                );
+            }
+            assertNoFailures(bulk.get());
+
+            assertThat(primaryNode.get(), not(equalTo(coordinatingNode)));
+            assertTrue(hasBatch.get());
+            assertThat(chargedBytes.get(), equalTo(expectedBytes.get()));
+            for (String node : nodes) {
+                IndexingPressure pressure = internalCluster().getInstance(IndexingPressure.class, node);
+                assertBusy(() -> assertThat(pressure.stats().getCurrentCombinedCoordinatingAndPrimaryBytes(), equalTo(0L)));
+                assertThat(pressure.stats().getCurrentPrimaryBytes(), equalTo(0L));
+            }
+        } finally {
+            for (String node : nodes) {
+                MockTransportService.getInstance(node).clearAllRules();
+            }
+        }
+    }
+
     /**
      * Batch pages come from the coordinating node's recycler. The mock recycler installed by {@link NodeMocksPlugin} charges each page
      * to the request breaker, so the breaker rises while the shard requests are held and drops back once the bulk completes. The
@@ -1647,6 +1719,37 @@ public class BatchBulkIT extends ESIntegTestCase {
             bulkRequest.add(new IndexRequest(index).opType(DocWriteRequest.OpType.CREATE).source(malformed, XContentType.JSON));
         }
         return bulkRequest;
+    }
+
+    public void testMalformedStringAfterAFloatVectorFailsOnlyThatItem() {
+        String index = "test-batch-float-vector-malformed";
+        assertAcked(
+            indicesAdmin().prepareCreate(index)
+                .setSettings(
+                    Settings.builder()
+                        .put("index.number_of_shards", 1)
+                        .put("index.number_of_replicas", 0)
+                        .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
+                        .put(IndexSettings.RECOVERY_USE_SYNTHETIC_SOURCE_SETTING.getKey(), true)
+                )
+                .setMapping("""
+                    {"properties":{"v":{"type":"dense_vector","dims":16},"s":{"type":"keyword"}}}""")
+        );
+        ensureGreen(index);
+        String vector = "[" + "0.5,".repeat(15) + "0.5]";
+        BulkRequest bulkRequest = new BulkRequest();
+        for (int i = 0; i < 5; i++) {
+            String s = i == 2 ? "bad\\qescape" : "ok-" + i;
+            bulkRequest.add(
+                new IndexRequest(index).opType(DocWriteRequest.OpType.CREATE)
+                    .source("{\"v\":" + vector + ",\"s\":\"" + s + "\"}", XContentType.JSON)
+            );
+        }
+        BulkItemResponse[] items = client(findCoordinatingNode()).bulk(bulkRequest).actionGet().getItems();
+        for (int i = 0; i < items.length; i++) {
+            assertEquals(items[i].getFailureMessage(), i == 2, items[i].isFailed());
+        }
+        assertThat(items[2].getFailure().getStatus(), equalTo(RestStatus.BAD_REQUEST));
     }
 
     public void testBatchModeWithParseFailures() throws IOException {

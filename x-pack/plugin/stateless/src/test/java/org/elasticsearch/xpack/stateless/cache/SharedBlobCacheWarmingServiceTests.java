@@ -160,7 +160,6 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
-import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThan;
@@ -2707,12 +2706,16 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
     }
 
     public void testIdLookupPreWarmingOfIdTermsDictionary() throws Exception {
+        final boolean separateIdDictionary = randomBoolean();
         final boolean alsoPrewarmIdDictionary = randomBoolean();
         final long regionSize = SharedBytes.PAGE_SIZE;
         final var codec = new Lucene104Codec() {
             @Override
             public PostingsFormat getPostingsFormatForField(String field) {
-                return IdFieldMapper.NAME.equals(field) ? new IdLucene104PostingsFormat() : super.getPostingsFormatForField(field);
+                if (separateIdDictionary && IdFieldMapper.NAME.equals(field)) {
+                    return new IdLucene104PostingsFormat();
+                }
+                return super.getPostingsFormatForField(field);
             }
         };
 
@@ -2745,11 +2748,13 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 currentOffset += length;
             }
 
-            // the terms of the `_id` field are in `_0_IdLucene104_0.tim` and the terms of the `other` field are in `_0_Lucene104_0.tim`
             final var idTermsDictionary = "_0_" + IdLucene104PostingsFormat.NAME + "_0.tim";
             final var otherTermsDictionary = "_0_Lucene104_0.tim";
-            assertThat(commitFiles, hasKey(idTermsDictionary));
-            assertThat(commitFiles, hasKey(otherTermsDictionary));
+            final var termsDictionaries = commitFiles.keySet().stream().filter(name -> name.endsWith(".tim")).collect(Collectors.toSet());
+            assertEquals(
+                separateIdDictionary ? Set.of(idTermsDictionary, otherTermsDictionary) : Set.of(otherTermsDictionary),
+                termsDictionaries
+            );
 
             final var commit = new StatelessCompoundCommit(
                 node.shardId,
@@ -2783,7 +2788,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 SharedBlobCacheService.CacheMissHandler.NOOP,
                 randomRegionTimestampMillis()
             );
-            for (var fileName : List.of(idTermsDictionary, otherTermsDictionary)) {
+            for (var fileName : termsDictionaries) {
                 final var blobLocation = commitFiles.get(fileName);
                 // file is larger than 4 regions, so the region 2 regions into the file holds neither header nor footer and is only cached
                 // if warmed

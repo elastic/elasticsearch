@@ -898,6 +898,92 @@ public class ExternalSliceQueueTests extends ESTestCase {
         assertEquals(0, queue.residentFiles());
     }
 
+    public void testReorderBestFirstAscDescNullsAndMissingStats() {
+        FileSplit low = splitWithLongRange("s3://bucket/low.parquet", "value", 1, 5);
+        FileSplit mid = splitWithLongRange("s3://bucket/mid.parquet", "value", 10, 20);
+        FileSplit high = splitWithLongRange("s3://bucket/high.parquet", "value", 30, 40);
+        FileSplit unknown = fileSplit("s3://bucket/unknown.parquet");
+        SplitStats.Builder nullBuilder = new SplitStats.Builder().rowCount(10);
+        nullBuilder.addColumn("value", 10L, null, null, 8L);
+        FileSplit allNull = FileSplit.withSplitStats(
+            "test",
+            StoragePath.of("s3://bucket/nulls.parquet"),
+            0,
+            1024,
+            "parquet",
+            Map.of(),
+            Map.of(),
+            null,
+            nullBuilder.build()
+        );
+
+        // ASC NULLS LAST: [low, mid, high, unknown, allNull]
+        ExternalSliceQueue ascLast = new ExternalSliceQueue(List.of(allNull, unknown, high, low, mid));
+        ascLast.reorder(SplitThresholdSkip.bestFirstOrder("value", ElementType.LONG, true, false));
+        assertEquals(List.of(low, mid, high, unknown, allNull), ascLast.nextSplits(5));
+
+        // DESC NULLS LAST: [high, mid, low, unknown, allNull]
+        ExternalSliceQueue descLast = new ExternalSliceQueue(List.of(low, unknown, allNull, mid, high));
+        descLast.reorder(SplitThresholdSkip.bestFirstOrder("value", ElementType.LONG, false, false));
+        assertEquals(List.of(high, mid, low, unknown, allNull), descLast.nextSplits(5));
+
+        // ASC NULLS FIRST: [allNull, low, mid, high, unknown]
+        ExternalSliceQueue ascFirst = new ExternalSliceQueue(List.of(unknown, high, low, allNull, mid));
+        ascFirst.reorder(SplitThresholdSkip.bestFirstOrder("value", ElementType.LONG, true, true));
+        assertEquals(List.of(allNull, low, mid, high, unknown), ascFirst.nextSplits(5));
+
+        // Continuation path also reorders initial splits before claims
+        ExternalSliceQueue contQueue = new ExternalSliceQueue(List.of(low, high), continuation("tok-1"));
+        contQueue.reorder(SplitThresholdSkip.bestFirstOrder("value", ElementType.LONG, false, false));
+        assertSame(high, contQueue.nextSplit());
+        assertSame(low, contQueue.nextSplit());
+    }
+
+    public void testReorderAfterClaimAssertsAndSubsequentPagesStayOrdered() {
+        ExternalSliceQueue arrayQueue = new ExternalSliceQueue(
+            List.of(fileSplit("s3://bucket/a.parquet"), fileSplit("s3://bucket/b.parquet"))
+        );
+        assertNotNull(arrayQueue.nextSplit());
+        expectThrows(
+            AssertionError.class,
+            () -> arrayQueue.reorder(SplitThresholdSkip.bestFirstOrder("value", ElementType.LONG, true, false))
+        );
+
+        ExternalSliceQueue contQueue = new ExternalSliceQueue(
+            List.of(fileSplit("s3://bucket/a.parquet"), fileSplit("s3://bucket/b.parquet")),
+            continuation("tok-1")
+        );
+        assertNotNull(contQueue.nextSplit());
+        expectThrows(
+            AssertionError.class,
+            () -> contQueue.reorder(SplitThresholdSkip.bestFirstOrder("value", ElementType.LONG, true, false))
+        );
+
+        // Paged listing: an ordering installed before claims sorts later pages and merges with non-empty pending
+        FileSplit p1Low = splitWithLongRange("s3://bucket/p1_low.parquet", "value", 1, 5);
+        FileSplit p1High = splitWithLongRange("s3://bucket/p1_high.parquet", "value", 10, 20);
+        FileSplit p2Low = splitWithLongRange("s3://bucket/p2_low.parquet", "value", 2, 6);
+        FileSplit p2High = splitWithLongRange("s3://bucket/p2_high.parquet", "value", 30, 40);
+        FileSplit p3Mid = splitWithLongRange("s3://bucket/p3_mid.parquet", "value", 12, 18);
+        FileSplit p3Highest = splitWithLongRange("s3://bucket/p3_highest.parquet", "value", 50, 60);
+        ExternalSliceQueue paged = new ExternalSliceQueue(List.of(p1Low, p1High), continuation("tok-2"));
+        paged.reorder(SplitThresholdSkip.bestFirstOrder("value", ElementType.LONG, false, false));
+        assertSame(p1High, paged.nextSplit());
+        assertSame(p1Low, paged.nextSplit());
+        paged.setRefill(
+            (cont, cancelled, listener) -> listener.onResponse(
+                new SplitDiscoveryResult(List.of(p2Low, p2High), 2, false, 0L, null, null, List.of())
+            )
+        );
+        assertTrue(paged.refill(() -> false).isDone());
+        // Merge a third page while p2High and p2Low are still pending
+        paged.appendPageForTest(new SplitDiscoveryResult(List.of(p3Mid, p3Highest), 2, false, 0L, null, null, List.of()));
+        assertSame(p3Highest, paged.nextSplit());
+        assertSame(p2High, paged.nextSplit());
+        assertSame(p3Mid, paged.nextSplit());
+        assertSame(p2Low, paged.nextSplit());
+    }
+
     public void testReleaseClaimsWakesWaiter() {
         ExternalSliceQueue queue = new ExternalSliceQueue(
             List.of(fileSplit("s3://bucket/a.csv"), fileSplit("s3://bucket/b.csv")),

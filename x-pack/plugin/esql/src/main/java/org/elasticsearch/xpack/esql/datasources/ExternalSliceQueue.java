@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryResult;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
@@ -84,6 +85,10 @@ public final class ExternalSliceQueue {
     private volatile BooleanSupplier skipPlan;
     @Nullable
     private volatile Predicate<ExternalSplit> thresholdSkip;
+    @Nullable
+    private volatile SplitThresholdSkip.SplitOrder splitOrder;
+    @Nullable
+    private ArrayDeque<SplitThresholdSkip.RankedSplit> rankedPending;
     private final AtomicInteger skippedByThreshold = new AtomicInteger();
     /** Splits returned by {@link #nextSplit()} that the producer has not {@link #releaseClaim()}ed. */
     private int claimed;
@@ -258,6 +263,62 @@ public final class ExternalSliceQueue {
         }
     }
 
+    // Reorders queued splits using precomputed SplitOrder ranks. Must be called before any split
+    // is claimed; when assertions are disabled, a late call is a safe no-op so a split-ordering
+    // heuristic can never fail a query. On paged listings, later pages are ranked and sorted
+    // outside the lock, then merged into the already-sorted pending queue.
+    void reorder(SplitThresholdSkip.SplitOrder order) {
+        if (order == null) {
+            assert false : "split order must not be null";
+            return;
+        }
+        if (lock == null) {
+            if (index.get() != 0) {
+                assert false : "cannot reorder splits after claims have started";
+                return;
+            }
+            if (splits.length > 1) {
+                SplitThresholdSkip.RankedSplit[] ranked = order.rankAndSort(Arrays.asList(splits));
+                if (index.get() != 0) {
+                    assert false : "cannot reorder splits after claims have started";
+                    return;
+                }
+                for (int i = 0; i < ranked.length; i++) {
+                    splits[i] = ranked[i].split();
+                }
+            }
+            return;
+        }
+        List<ExternalSplit> snapshot;
+        synchronized (lock) {
+            if (claimed != 0 || discovered != pendingSizeLocked()) {
+                assert false : "cannot reorder splits after claims have started";
+                return;
+            }
+            if (rankedPending != null) {
+                snapshot = new ArrayList<>(rankedPending.size());
+                for (SplitThresholdSkip.RankedSplit entry : rankedPending) {
+                    snapshot.add(entry.split());
+                }
+            } else {
+                snapshot = new ArrayList<>(pending);
+            }
+        }
+        SplitThresholdSkip.RankedSplit[] ranked = order.rankAndSort(snapshot);
+        synchronized (lock) {
+            if (claimed != 0 || discovered != pendingSizeLocked()) {
+                assert false : "cannot reorder splits after claims have started";
+                return;
+            }
+            this.splitOrder = order;
+            pending.clear();
+            this.rankedPending = new ArrayDeque<>(ranked.length);
+            for (SplitThresholdSkip.RankedSplit entry : ranked) {
+                this.rankedPending.addLast(entry);
+            }
+        }
+    }
+
     /**
      * LIST+filter of page 2 while page 1 is still being read. Reducing scans only
      * ({@code lowWater > 0}): LIMIT must not issue a second LIST before page 1 can
@@ -350,7 +411,7 @@ public final class ExternalSliceQueue {
             return new ListingState(Math.max(0, splits.length - index.get()), false);
         }
         synchronized (lock) {
-            return new ListingState(pending.size(), pending.isEmpty() && (continuation != null || failure != null));
+            return new ListingState(pendingSizeLocked(), pendingIsEmptyLocked() && (continuation != null || failure != null));
         }
     }
 
@@ -379,7 +440,7 @@ public final class ExternalSliceQueue {
                 failed.onFailure(failure);
                 return failed;
             }
-            if (closed || continuation == null || pending.size() > lowWater) {
+            if (closed || continuation == null || pendingSizeLocked() > lowWater) {
                 return SubscribableListener.nullSuccess();
             }
             listener = new SubscribableListener<>();
@@ -627,6 +688,10 @@ public final class ExternalSliceQueue {
         final Exception storedFailure;
         boolean owned = false;
         try {
+            SplitThresholdSkip.SplitOrder order = this.splitOrder;
+            SplitThresholdSkip.RankedSplit[] sortedPage = order != null && result.splits().isEmpty() == false
+                ? order.rankAndSort(result.splits())
+                : null;
             synchronized (lock) {
                 if (inFlight == listener) {
                     inFlight = null;
@@ -640,7 +705,7 @@ public final class ExternalSliceQueue {
                     prefetchCont = null;
                     loader = null;
                 } else {
-                    leftover = appendPage(result);
+                    leftover = appendPage(result, sortedPage);
                     owned = true;
                     drop = false;
                     storedFailure = null;
@@ -821,11 +886,38 @@ public final class ExternalSliceQueue {
         return new PrefetchedPage(page.files(), page.resume(), page.warnings(), listedFrom, page.listingReservation());
     }
 
-    private Releasable appendPage(SplitDiscoveryResult result) {
+    void appendPageForTest(SplitDiscoveryResult result) {
+        SplitThresholdSkip.SplitOrder order = this.splitOrder;
+        SplitThresholdSkip.RankedSplit[] sortedPage = order != null && result.splits().isEmpty() == false
+            ? order.rankAndSort(result.splits())
+            : null;
+        Releasable leftover;
+        synchronized (lock) {
+            leftover = appendPage(result, sortedPage);
+        }
+        Releasables.close(leftover);
+    }
+
+    private Releasable appendPage(SplitDiscoveryResult result, @Nullable SplitThresholdSkip.RankedSplit[] sortedPage) {
         List<ExternalSplit> page = result.splits();
-        for (ExternalSplit split : page) {
-            pending.add(split);
-            discovered++;
+        SplitThresholdSkip.SplitOrder order = this.splitOrder;
+        if (order == null) {
+            for (ExternalSplit split : page) {
+                pending.add(split);
+                discovered++;
+            }
+        } else if (page.isEmpty() == false) {
+            if (sortedPage == null) {
+                sortedPage = order.rankAndSort(page);
+            }
+            discovered += sortedPage.length;
+            if (rankedPending.isEmpty()) {
+                for (SplitThresholdSkip.RankedSplit entry : sortedPage) {
+                    rankedPending.addLast(entry);
+                }
+            } else {
+                mergeRankedPendingLocked(order, sortedPage);
+            }
         }
         pageWarnings.addAll(result.warnings());
         int files = result.filesScanned() > 0 ? result.filesScanned() : fileCount(page);
@@ -843,6 +935,45 @@ public final class ExternalSliceQueue {
             continuation = continuation.withResume(result.resume());
         }
         return emptyRefund;
+    }
+
+    private void mergeRankedPendingLocked(SplitThresholdSkip.SplitOrder order, SplitThresholdSkip.RankedSplit[] sortedPage) {
+        ArrayDeque<SplitThresholdSkip.RankedSplit> merged = new ArrayDeque<>(rankedPending.size() + sortedPage.length);
+        int pageIdx = 0;
+        while (rankedPending.isEmpty() == false && pageIdx < sortedPage.length) {
+            SplitThresholdSkip.RankedSplit head = rankedPending.peekFirst();
+            SplitThresholdSkip.RankedSplit incoming = sortedPage[pageIdx];
+            if (order.compareRanked(head, incoming) <= 0) {
+                merged.addLast(rankedPending.pollFirst());
+            } else {
+                merged.addLast(incoming);
+                pageIdx++;
+            }
+        }
+        while (rankedPending.isEmpty() == false) {
+            merged.addLast(rankedPending.pollFirst());
+        }
+        while (pageIdx < sortedPage.length) {
+            merged.addLast(sortedPage[pageIdx++]);
+        }
+        rankedPending = merged;
+    }
+
+    private int pendingSizeLocked() {
+        return rankedPending != null ? rankedPending.size() : pending.size();
+    }
+
+    private boolean pendingIsEmptyLocked() {
+        return rankedPending != null ? rankedPending.isEmpty() : pending.isEmpty();
+    }
+
+    @Nullable
+    private ExternalSplit pollPendingLocked() {
+        if (rankedPending != null) {
+            SplitThresholdSkip.RankedSplit entry = rankedPending.poll();
+            return entry == null ? null : entry.split();
+        }
+        return pending.poll();
     }
 
     /**
@@ -882,7 +1013,7 @@ public final class ExternalSliceQueue {
         List<Releasable> refunds = null;
         synchronized (lock) {
             while (true) {
-                ExternalSplit split = pending.poll();
+                ExternalSplit split = pollPendingLocked();
                 if (split == null) {
                     kick = shouldKickLowWaterLocked();
                     break;
@@ -902,6 +1033,10 @@ public final class ExternalSliceQueue {
             refill(this::cancelledNow);
         }
         return claimedSplit;
+    }
+
+    void recordThresholdSkip() {
+        skippedByThreshold.incrementAndGet();
     }
 
     private boolean skipDominated(ExternalSplit split) {
@@ -988,7 +1123,7 @@ public final class ExternalSliceQueue {
             return Math.max(0, splits.length - index.get());
         }
         synchronized (lock) {
-            return pending.size();
+            return pendingSizeLocked();
         }
     }
 
@@ -1019,13 +1154,13 @@ public final class ExternalSliceQueue {
         List<ExternalSplit> taken;
         List<Releasable> refunds = null;
         synchronized (lock) {
-            if (pending.isEmpty()) {
+            if (pendingIsEmptyLocked()) {
                 kick = shouldKickLowWaterLocked();
                 taken = List.of();
             } else {
-                taken = new ArrayList<>(Math.min(max, pending.size()));
-                while (taken.size() < max && pending.isEmpty() == false) {
-                    ExternalSplit split = pending.poll();
+                taken = new ArrayList<>(Math.min(max, pendingSizeLocked()));
+                while (taken.size() < max && pendingIsEmptyLocked() == false) {
+                    ExternalSplit split = pollPendingLocked();
                     refunds = collectRefund(refunds, onPolledLocked(split));
                     if (skipDominated(split) == false) {
                         taken.add(split);
@@ -1044,7 +1179,7 @@ public final class ExternalSliceQueue {
     }
 
     private boolean shouldKickLowWaterLocked() {
-        return lowWater > 0 && continuation != null && pending.size() <= lowWater && (inFlight == null || inFlight.isDone());
+        return lowWater > 0 && continuation != null && pendingSizeLocked() <= lowWater && (inFlight == null || inFlight.isDone());
     }
 
     private Releasable onPolledLocked(ExternalSplit split) {

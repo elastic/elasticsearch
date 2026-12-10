@@ -1266,15 +1266,28 @@ public class LocalExecutionPlanner {
                     context.plannerSettings.parallelTopNPromotionThresholdRows()
                 );
             }
-            // For a single keyword/text sort key directly over an external source, publish the generic
-            // TopNOperator's competitive BytesRef bound to DynamicThresholdAware format readers so they
-            // can skip row groups/stripes that cannot contain a globally competitive row. This is the
-            // BYTES_REF counterpart to the numeric NumericTopNOperator + SharedNumericThreshold path.
-            // Wiring the readers and obtaining the supplier are done together so a pre-set supplier on
-            // the TopNExec can never reach the operator without the readers also being wired to it.
+            // For a single- or multi-key sort whose leading key is a supported column on an external
+            // source, publish the generic TopNOperator's competitive bound to DynamicThresholdAware
+            // format readers so they can skip row groups/stripes that cannot contain a globally
+            // competitive row. Wiring the readers and obtaining the supplier are done together so a
+            // pre-set supplier on the TopNExec can never reach the operator without the readers also
+            // being wired to it.
             SharedMinCompetitive.Supplier minCompetitive = tryBuildExternalMinCompetitive(topNExec, source, topNExec.minCompetitive());
             TopNOperator.GlobalTopKMergeConfig globalTopKMerge = null;
-            if (minCompetitive == null && luceneMinCompetitivePilot != null) {
+            if (minCompetitive != null) {
+                if (common.limit > 1) {
+                    SharedGlobalTopK.Supplier globalTopK = new SharedGlobalTopK.Supplier(
+                        blockFactory.breaker(),
+                        common.limit,
+                        minCompetitive
+                    );
+                    globalTopKMerge = new TopNOperator.GlobalTopKMergeConfig(
+                        globalTopK,
+                        context.plannerSettings().minCompetitiveGlobalMergeBatchPages(),
+                        context.plannerSettings().minCompetitiveGlobalMergeMaxPendingKeys()
+                    );
+                }
+            } else if (luceneMinCompetitivePilot != null) {
                 minCompetitive = luceneMinCompetitivePilot.supplier();
                 if (luceneMinCompetitivePilot.globalTopK() != null && common.limit > 1) {
                     globalTopKMerge = new TopNOperator.GlobalTopKMergeConfig(
@@ -1308,18 +1321,19 @@ public class LocalExecutionPlanner {
 
     /**
      * Builds and wires a {@link SharedMinCompetitive} side-channel so the generic
-     * {@code TopNOperator} can publish a competitive {@code BYTES_REF} bound to the external source's
-     * {@code DynamicThresholdAware} format readers, or returns {@code null} when the plan shape does
-     * not qualify. The same supplier is handed back to the caller so the operator and the readers
-     * share one channel.
+     * {@code TopNOperator} can publish its leading-key competitive bound (either {@code BYTES_REF}
+     * or fixed-width numeric) to the external source's {@code DynamicThresholdAware} format
+     * readers, or returns {@code null} when the plan shape does not qualify. The same supplier is
+     * handed back to the caller so the operator and the readers share one channel.
      *
      * <p>Preconditions, all checked here:
      * <ul>
-     *     <li>Exactly one sort {@link Order} (the channel exposes a single comparable bound).</li>
-     *     <li>The sort attribute is a plain keyword/text {@link Attribute} that is a real column of
-     *         the external source (same id in {@link ExternalSourceExec#output()}). A computed sort
-     *         key would publish a bound that does not line up with the file column statistics the
-     *         reader compares against, so it is rejected.</li>
+     *     <li>At least one sort {@link Order} (the channel exposes the leading key's bound).</li>
+     *     <li>The leading sort attribute is a plain keyword/text or supported numeric
+     *         {@link Attribute} that is a real column of the external source (same id in
+     *         {@link ExternalSourceExec#output()}). A computed sort key would publish a bound that
+     *         does not line up with the file column statistics the reader compares against, so it
+     *         is rejected.</li>
      *     <li>The source operator factory is an {@link AsyncExternalSourceOperatorFactory}.</li>
      *     <li>The source carries no {@code pushedTopN} hint (the source already prunes; layering a
      *         threshold on top would be redundant).</li>
@@ -1339,15 +1353,16 @@ public class LocalExecutionPlanner {
         @Nullable SharedMinCompetitive.Supplier preexisting
     ) {
         List<Order> orders = topNExec.order();
-        if (orders.size() != 1) {
+        if (orders.isEmpty()) {
             return null;
         }
-        Order order = orders.get(0);
+        Order order = orders.getFirst();
         Attribute sortAttribute = Expressions.attribute(order.child());
         if (sortAttribute == null) {
             return null;
         }
-        if (isBytesRefThresholdSupportedSortType(sortAttribute.dataType()) == false) {
+        DataType dataType = sortAttribute.dataType();
+        if (isBytesRefThresholdSupportedSortType(dataType) == false && isNumericTopNSupportedSortType(dataType) == false) {
             return null;
         }
         if (source.sourceOperatorFactory instanceof AsyncExternalSourceOperatorFactory == false) {
@@ -1370,12 +1385,14 @@ public class LocalExecutionPlanner {
         if (sortIsSourceColumn == false) {
             return null;
         }
+        ElementType elementType = PlannerUtils.toElementType(dataType);
         boolean asc = order.direction() == Order.OrderDirection.ASC;
         boolean nullsFirst = order.nullsPosition() == Order.NullsPosition.FIRST;
         SharedMinCompetitive.Supplier supplier = preexisting != null
             ? preexisting
             : new SharedMinCompetitive.Supplier(blockFactory.breaker(), topNExec.minCompetitiveKeyConfig());
-        externalSourceFactory.setMinCompetitiveSupplier(supplier, sortAttribute.name(), asc, nullsFirst);
+        externalSourceFactory.setMinCompetitiveSupplier(supplier, sortAttribute.name(), elementType, asc, nullsFirst);
+        externalSourceFactory.reorderSplitsForThreshold();
         return supplier;
     }
 
@@ -1493,6 +1510,7 @@ public class LocalExecutionPlanner {
         if (source.sourceOperatorFactory instanceof AsyncExternalSourceOperatorFactory externalSourceFactory) {
             thresholdSupplier = new SharedNumericThreshold.Supplier(asc, nullsFirst);
             externalSourceFactory.setNumericThresholdSupplier(thresholdSupplier, sortAttribute.name(), keyElementType, asc, nullsFirst);
+            externalSourceFactory.reorderSplitsForThreshold();
         }
         return new NumericTopNOperator.NumericTopNOperatorFactory(limit, keyElementType, asc, nullsFirst, thresholdSupplier);
     }

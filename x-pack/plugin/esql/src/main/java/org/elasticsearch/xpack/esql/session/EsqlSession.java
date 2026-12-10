@@ -3981,8 +3981,6 @@ public class EsqlSession {
                 IntoPageWriter.Factory.requireBatchDestination(batchIndexingSupported, projectMetadata, target);
             }
         }
-        // TODO: when the plan contains an INTO node, validate the destination's mapping in projectMetadata
-        // (including column/field type mismatches against the INTO child's output).
         if (QuerySettings.COLUMN_METADATA.get(configuration.resolvedSettings())) {
             List<IndexResolution> semanticSources = new ArrayList<>(indexResolutions);
             semanticSources.addAll(r.lookupIndices().values());

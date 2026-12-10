@@ -515,6 +515,7 @@ public class FileDataSourceValidator implements DataSourceValidator {
             }
             return null;
         } catch (Exception e) {
+            // The factory throws for stored settings that resolve no auth (for example a data source stored empty).
             return null;
         }
     }
@@ -540,19 +541,14 @@ public class FileDataSourceValidator implements DataSourceValidator {
 
     @Override
     public Map<String, DataSourceSetting> validateDatasource(Map<String, Object> datasourceSettings, Set<String> existingSecretKeys) {
-        if (datasourceSettings == null || datasourceSettings.isEmpty()) {
-            return Map.of();
-        }
+        Map<String, Object> settings = datasourceSettings == null ? Map.of() : datasourceSettings;
         Boolean cache = null;
-        if (datasourceSettings.containsKey(CACHE_SETTING)) {
-            cache = parseCacheSetting(datasourceSettings.get(CACHE_SETTING));
-            datasourceSettings = new HashMap<>(datasourceSettings);
-            datasourceSettings.remove(CACHE_SETTING);
-            if (datasourceSettings.isEmpty()) {
-                return Map.of(CACHE_SETTING, new DataSourceSetting(cache, false));
-            }
+        if (settings.containsKey(CACHE_SETTING)) {
+            cache = parseCacheSetting(settings.get(CACHE_SETTING));
+            settings = new HashMap<>(settings);
+            settings.remove(CACHE_SETTING);
         }
-        DataSourceConfiguration config = configFactory.apply(datasourceSettings, existingSecretKeys);
+        DataSourceConfiguration config = configFactory.apply(settings, existingSecretKeys);
         if (config instanceof FileDataSourceConfiguration fc && fc.isManagedIdentity() && managedIdentityEnabled.getAsBoolean() == false) {
             throw new ValidationException().addValidationError(FileDataSourceConfiguration.MANAGED_IDENTITY_DISABLED_MESSAGE);
         }
@@ -564,7 +560,7 @@ public class FileDataSourceValidator implements DataSourceValidator {
             datasourceCheck.accept(config, errors);
             errors.throwIfValidationErrorsExist();
         }
-        warnDeprecatedDatasourceKeys(datasourceSettings);
+        warnDeprecatedDatasourceKeys(settings);
         Map<String, DataSourceSetting> stored = config != null ? config.toStoredSettings() : Map.of();
         if (cache != null) {
             stored = new HashMap<>(stored);
@@ -815,7 +811,8 @@ public class FileDataSourceValidator implements DataSourceValidator {
     }
 
     private boolean isFederatedIdentityUsed(DataSourceConfiguration config) {
-        return (config instanceof FileDataSourceConfiguration fc && fc.isFederatedIdentity()) || config.hasFederatedAuth();
+        return config != null
+            && ((config instanceof FileDataSourceConfiguration fc && fc.isFederatedIdentity()) || config.hasFederatedAuth());
     }
 
     /**

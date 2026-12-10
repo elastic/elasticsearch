@@ -62,6 +62,8 @@ public class ExternalQueryCpuCapIT extends AbstractExternalDataSourceIT {
      * notice the cap, which the tests check every 100 milliseconds.
      */
     private static final int ROWS_PER_FILE = 500_000;
+    /** Rows each FORK branch of the merge test returns: hashing them in the merge costs about a second of CPU. */
+    private static final int MERGE_ROWS = 300_000;
     private static final String HEAVY_QUERY = " | EVAL h = " + nestedHash(12) + " | STATS c = COUNT_DISTINCT(h)";
     /** Well above what planning spends and well below what reading the files costs. */
     private static final String CAP = "1s";
@@ -156,14 +158,20 @@ public class ExternalQueryCpuCapIT extends AbstractExternalDataSourceIT {
         assertReportedAsCappedOnce();
     }
 
-    /** The step that merges the branches of a FORK reads only exchanges, yet its CPU counts against the cap. */
+    /**
+     * The step that merges the branches of a FORK reads only exchanges, yet its CPU counts against the cap. The branches read few
+     * rows, so only the work after the FORK can reach the cap.
+     */
     public void testMergeAboveTheCapFailsTheQuery() throws Exception {
         String coordinator = startClusterWithDataNodes();
         String dataset = registerBigDataset(FILES);
-        setCap(CAP);
+        setCap("500ms");
 
         Exception e = expectThrows(Exception.class, () -> {
-            EsqlQueryRequest request = request("FROM " + dataset + " | FORK (WHERE true) (WHERE true) " + HEAVY_QUERY, "round_robin");
+            EsqlQueryRequest request = request(
+                "FROM " + dataset + " | FORK (LIMIT " + MERGE_ROWS + ") (LIMIT " + MERGE_ROWS + ") " + HEAVY_QUERY,
+                "round_robin"
+            );
             client(coordinator).execute(EsqlQueryAction.INSTANCE, request).actionGet(TIMEOUT).close();
         });
 

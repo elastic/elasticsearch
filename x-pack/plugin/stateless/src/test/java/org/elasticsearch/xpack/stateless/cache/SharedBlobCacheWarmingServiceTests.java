@@ -2820,7 +2820,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                     .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(rangeSize))
                     .put(SharedBlobCacheWarmingService.PREWARMING_RANGE_MINIMIZATION_STEP.getKey(), ByteSizeValue.ofBytes(stepSize))
                     .put(SharedBlobCacheWarmingService.PREWARM_INDEX_SHARD_FOR_ID_LOOKUPS_SETTING.getKey(), preWarmForIdLookupEnabled)
-                    .put(SharedBlobCacheWarmingService.ALSO_PREWARM_ID_DICTIONARY_FOR_ID_LOOKUPS_SETTING.getKey(), alsoPrewarmIdDictionary)
+                    .put(SharedBlobCacheWarmingService.PREWARM_ID_DICTIONARY_FOR_ID_LOOKUPS_SETTING.getKey(), alsoPrewarmIdDictionary)
                     .build();
             }
 

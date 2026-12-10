@@ -288,7 +288,7 @@ public class SharedBlobCacheWarmingService {
     /// Used to prewarm the terms dictionary (`.tim`) of the `_id` field.
     /// This setting is combined with [PREWARM_INDEX_SHARD_FOR_ID_LOOKUPS_SETTING] and when both are enabled, we attempt to
     /// fully prewarm the term dictionary (`.tim`) of the `_id` field before the handoff of a primary relocation ([Type#INDEXING_EARLY]).
-    public static final Setting<Boolean> ALSO_PREWARM_ID_DICTIONARY_FOR_ID_LOOKUPS_SETTING = Setting.boolSetting(
+    public static final Setting<Boolean> PREWARM_ID_DICTIONARY_FOR_ID_LOOKUPS_SETTING = Setting.boolSetting(
         "stateless.blob_cache_warming.also_prewarm_id_dictionary_for_id_lookups",
         false,
         Setting.Property.NodeScope,
@@ -631,7 +631,7 @@ public class SharedBlobCacheWarmingService {
             value -> this.prewarmIndexShardForIdLookupsEnabled = value
         );
         clusterSettings.initializeAndWatch(
-            ALSO_PREWARM_ID_DICTIONARY_FOR_ID_LOOKUPS_SETTING,
+            PREWARM_ID_DICTIONARY_FOR_ID_LOOKUPS_SETTING,
             value -> this.alsoPrewarmIdDictionary = value
         );
         this.searchRecoveryTimeoutCalculationService = searchRecoveryTimeoutCalculationService;

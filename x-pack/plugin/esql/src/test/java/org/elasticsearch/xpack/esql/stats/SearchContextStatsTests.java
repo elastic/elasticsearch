@@ -1835,6 +1835,35 @@ public class SearchContextStatsTests extends MapperServiceTestCase {
         assertFalse(SearchContextStats.from(List.of(unmapped)).nestedFieldIsQueryable(field, DataType.KEYWORD));
     }
 
+    public void testNestedChildWithOneValuePerChildIsSingleValued() throws IOException {
+        assertTrue(nestedChildIsSingleValued(List.of(List.of(1L), List.of(2L))));
+    }
+
+    public void testNestedChildWithSeveralValuesInOneChildIsNotSingleValued() throws IOException {
+        assertFalse(nestedChildIsSingleValued(List.of(List.of(1L), List.of(2L, 3L))));
+    }
+
+    /** Indexes one Lucene document per child of a nested {@code items.qty}, with the given values, and asks the stats about it. */
+    private boolean nestedChildIsSingleValued(List<List<Long>> children) throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "doc": { "properties": { "items": { "type": "nested", "properties": { "qty": { "type": "long" } } } } } }""");
+        mapperServices.add(mapperService);
+        try (Directory dir = newDirectory()) {
+            try (RandomIndexWriter writer = new RandomIndexWriter(random(), dir)) {
+                for (List<Long> values : children) {
+                    writer.addDocument(
+                        values.stream().map(value -> (IndexableField) new LongField("items.qty", value, Field.Store.NO)).toList()
+                    );
+                }
+                writer.forceMerge(1);
+                try (IndexReader reader = writer.getReader()) {
+                    SearchExecutionContext context = createSearchExecutionContext(mapperService, newSearcher(reader));
+                    return SearchContextStats.from(List.of(context)).nestedFieldIsSingleValued(new FieldAttribute.FieldName("items.qty"));
+                }
+            }
+        }
+    }
+
     private static boolean isQueryable(SearchExecutionContext context, String field, DataType type) {
         return SearchContextStats.isQueryable(context, field, type, false);
     }

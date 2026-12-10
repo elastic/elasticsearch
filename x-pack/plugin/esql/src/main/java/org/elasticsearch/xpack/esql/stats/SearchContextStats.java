@@ -59,6 +59,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
+import java.util.function.Predicate;
 
 import static org.elasticsearch.index.mapper.DataStreamTimestampFieldMapper.TimestampFieldType;
 import static org.elasticsearch.index.mapper.DateFieldMapper.DateFieldType;
@@ -290,6 +291,15 @@ public class SearchContextStats implements SearchStats {
             }
         }
         return mapped;
+    }
+
+    @Override
+    public boolean nestedFieldIsSingleValued(FieldName field) {
+        return doWithFieldLeafReaders(
+            field.string(),
+            context -> context.isMappedField(field.string()),
+            (fieldType, reader) -> isSingleValueLeaf(fieldType, reader, fieldType.name())
+        );
     }
 
     @Override
@@ -1002,9 +1012,14 @@ public class SearchContextStats implements SearchStats {
     }
 
     private boolean doWithFieldLeafReaders(String field, FieldLeafReaderTester tester) {
+        return doWithFieldLeafReaders(field, context -> isExtractableMappedField(context, field), tester);
+    }
+
+    /** Whether {@code tester} holds for every segment of every shard where {@code holdsField}. */
+    private boolean doWithFieldLeafReaders(String field, Predicate<SearchExecutionContext> holdsField, FieldLeafReaderTester tester) {
         try {
             for (SearchExecutionContext context : contexts) {
-                if (isExtractableMappedField(context, field) == false) {
+                if (holdsField.test(context) == false) {
                     continue;
                 }
                 MappedFieldType fieldType = context.getFieldType(field);

@@ -12,6 +12,7 @@ import org.apache.lucene.analysis.standard.StandardAnalyzer;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.lucene.EmptyIndexedByShardId;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
+import org.elasticsearch.index.query.MatchNoneQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -90,7 +91,7 @@ public class NestedPredicateTests extends ESTestCase {
     }
 
     public void testReplacingTheChildKeepsEveryOtherArgument() {
-        NestedPredicate predicate = analyzedPredicate(QUERY).withQueryBuilder(QueryBuilders.matchAllQuery());
+        NestedPredicate predicate = analyzedPredicate(QUERY).withQueryBuilders(QueryBuilders.matchAllQuery(), new MatchNoneQueryBuilder());
         Expression newBody = new Literal(Source.EMPTY, true, DataType.BOOLEAN);
 
         NestedPredicate replaced = predicate.replaceChildren(List.of(newBody));
@@ -100,7 +101,16 @@ public class NestedPredicateTests extends ESTestCase {
         assertThat(replaced.inputs(), equalTo(predicate.inputs()));
         assertThat(replaced.relativePaths(), equalTo(predicate.relativePaths()));
         assertThat(replaced.queryBuilder(), equalTo(predicate.queryBuilder()));
+        assertThat(replaced.unknownQueryBuilder(), equalTo(predicate.unknownQueryBuilder()));
         assertThat(replaced.configuration(), equalTo(predicate.configuration()));
+    }
+
+    public void testAQueryForUnknownChildrenChangesWhatThePredicateEqualsAndHashes() {
+        NestedPredicate twoValued = analyzedPredicate(QUERY).withQueryBuilder(QueryBuilders.matchAllQuery());
+        NestedPredicate threeValued = twoValued.withQueryBuilders(QueryBuilders.matchAllQuery(), new MatchNoneQueryBuilder());
+
+        assertThat(threeValued, not(equalTo(twoValued)));
+        assertThat(threeValued.hashCode(), not(equalTo(twoValued.hashCode())));
     }
 
     public void testAQueryChangesWhatThePredicateEqualsAndHashes() {

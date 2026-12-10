@@ -1056,6 +1056,52 @@ setup:
   - match: { values: [["1", null], ["2", null], ["3", true], ["4", false], ["5", null], ["6", null]] }
 
 ---
+"NESTED_ANY over a child field with several values in one child keeps that child unknown":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [fn_nested_any_three_valued]
+      reason: "NESTED_ANY is three-valued"
+  - do:
+      indices.create:
+        index: nested_any_multivalued
+        body:
+          mappings:
+            properties:
+              id: { type: keyword }
+              items:
+                type: nested
+                properties:
+                  tag: { type: keyword }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "nested_any_multivalued", "_id": "1" } }
+          - { "id": "1", "items": [ { "tag": [ "x", "y" ] } ] }
+          - { "index": { "_index": "nested_any_multivalued", "_id": "2" } }
+          - { "id": "2", "items": [ { "tag": "y" } ] }
+          - { "index": { "_index": "nested_any_multivalued", "_id": "3" } }
+          - { "id": "3", "items": [ { "tag": "x" } ] }
+  - do:
+      allowed_warnings_regex:
+        - ".*"
+      esql.query:
+        body:
+          query: 'FROM nested_any_multivalued | EVAL h = NESTED_ANY(items.tag == "x") | KEEP id, h | SORT id'
+  - match: { values: [["1", null], ["2", false], ["3", true]] }
+  - do:
+      allowed_warnings_regex:
+        - ".*"
+      esql.query:
+        body:
+          query: 'FROM nested_any_multivalued | WHERE NOT NESTED_ANY(items.tag == "x") | KEEP id | SORT id'
+  - match: { values: [["2"]] }
+
+---
 "a name under the nested path is not a child":
   - do:
       catch: bad_request

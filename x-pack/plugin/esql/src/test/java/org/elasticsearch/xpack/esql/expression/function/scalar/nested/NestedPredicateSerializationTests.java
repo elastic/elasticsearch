@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 
 import org.elasticsearch.Build;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.index.query.MatchNoneQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.SerializationTestUtils;
@@ -81,16 +82,19 @@ public class NestedPredicateSerializationTests extends AbstractExpressionSeriali
     }
 
     public void testAQueryBuilderOfTheNodeThatPlansItIsNotSerialized() throws IOException {
-        NestedPredicate predicate = analyzedPredicate("FROM ne | WHERE NESTED_ANY(items.sku == \"a\") | LIMIT 10").withQueryBuilder(
-            QueryBuilders.matchAllQuery()
+        NestedPredicate predicate = analyzedPredicate("FROM ne | WHERE NESTED_ANY(items.sku == \"a\") | LIMIT 10").withQueryBuilders(
+            QueryBuilders.matchAllQuery(),
+            new MatchNoneQueryBuilder()
         );
         assertThat(predicate.queryBuilder(), is(notNullValue()));
+        assertThat(predicate.unknownQueryBuilder(), is(notNullValue()));
         NestedPredicate copy = (NestedPredicate) SerializationTestUtils.serializeDeserialize(
             (Expression) predicate,
             PlanStreamOutput::writeNamedWriteable,
             in -> in.readNamedWriteable(Expression.class)
         );
         assertThat(copy.queryBuilder(), is(nullValue()));
+        assertThat(copy.unknownQueryBuilder(), is(nullValue()));
         assertThat(copy.path(), equalTo(predicate.path()));
         assertThat(copy.inputs().size(), equalTo(predicate.inputs().size()));
         assertThat(copy.relativePaths(), equalTo(predicate.relativePaths()));

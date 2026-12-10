@@ -318,3 +318,14 @@ esqlDataSourceBwc {
   systemProperty 'tests.rest.client_timeout', '60'
   systemProperty 'tests.rest.socket_timeout', '60'
 }
+
+// Compressed variants of the CSV/TSV fixtures for the LOCAL storage backend. They are generated
+// here because the test tasks of this project share the resource directory and run in parallel.
+ext.serverProject = serverProject
+ext.compressedFixtureInputRoots = [csvIcebergFixtureRoot, tsvFixtureOutputRoot]
+ext.compressedFixtureInputTasks = [
+  'syncCsvIcebergFixtures', 'syncCsvIcebergMultifileFixtures', 'syncCsvIcebergMultifileUbnFixtures',
+  'syncCsvIcebergMultifileTypeDriftFixtures', 'generateStandaloneTsvFixtures', 'generateMultifileCsvSplit_employees',
+  'generateBomCsvFixtures'
+]
+apply from: serverProject.file('compressed-text-fixtures.gradle')

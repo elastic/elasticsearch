@@ -3832,6 +3832,7 @@ public class EsqlSession {
             LOGGER.debug("Analyzing the plan ({}) failed with {}", description, ve.getDetailedMessage());
             if (usedFilter == false) {
                 // if the initial request didn't have a filter, then just pass the exception back to the user
+                verifier.recordFillNullRejection(ve);
                 listener.onFailure(ve);
             } else {
                 // Retrying the index resolution with less index filtering. The time range of the query goes first: the request
@@ -3980,8 +3981,6 @@ public class EsqlSession {
                 IntoPageWriter.Factory.requireBatchDestination(batchIndexingSupported, projectMetadata, target);
             }
         }
-        // TODO: when the plan contains an INTO node, validate the destination's mapping in projectMetadata
-        // (including column/field type mismatches against the INTO child's output).
         if (QuerySettings.COLUMN_METADATA.get(configuration.resolvedSettings())) {
             List<IndexResolution> semanticSources = new ArrayList<>(indexResolutions);
             semanticSources.addAll(r.lookupIndices().values());

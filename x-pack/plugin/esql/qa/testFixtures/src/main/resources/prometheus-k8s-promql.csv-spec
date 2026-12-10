@@ -854,6 +854,185 @@ result:double    | step:datetime
 1.7153028E9      | 2024-05-10T01:00:00.000Z
 ;
 
+// Prometheus stamps the samples of a function, an operator or an aggregation at the evaluation time: timestamp() of a
+// range function has one element for each series with a sample in the window.
+timestamp_of_range_function
+required_capability: promql_command_v0
+required_capability: promql_timestamp
+required_capability: fix_promql_time_bucket_v2
+required_capability: fix_tstep_bucket_rounding
+required_capability: fix_promql_drop_stored_metric_name
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: fix_promql_timestamp_over_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(timestamp(max_over_time(network.eth0.tx{cluster="qa"}[10m])))
+| SORT step, _timeseries;
+
+result:double | step:datetime            | _timeseries:keyword
+1.7152998E9   | 2024-05-10T00:10:00.000Z | "{""labels"":{""cluster"":""qa"",""pod"":""one""}}"
+1.7152998E9   | 2024-05-10T00:10:00.000Z | "{""labels"":{""cluster"":""qa"",""pod"":""three""}}"
+1.7152998E9   | 2024-05-10T00:10:00.000Z | "{""labels"":{""cluster"":""qa"",""pod"":""two""}}"
+1.7153004E9   | 2024-05-10T00:20:00.000Z | "{""labels"":{""cluster"":""qa"",""pod"":""one""}}"
+1.7153004E9   | 2024-05-10T00:20:00.000Z | "{""labels"":{""cluster"":""qa"",""pod"":""three""}}"
+1.7153004E9   | 2024-05-10T00:20:00.000Z | "{""labels"":{""cluster"":""qa"",""pod"":""two""}}"
+;
+
+timestamp_of_rate
+required_capability: promql_command_v0
+required_capability: promql_timestamp
+required_capability: fix_promql_time_bucket_v2
+required_capability: fix_tstep_bucket_rounding
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: fix_promql_timestamp_over_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(timestamp(rate(network.total_bytes_in{cluster!="prod"}[10m])))
+| STATS series = COUNT(*) BY step, result
+| SORT step;
+
+series:long | step:datetime            | result:double
+6           | 2024-05-10T00:10:00.000Z | 1.7152998E9
+6           | 2024-05-10T00:20:00.000Z | 1.7153004E9
+;
+
+// The evaluation time stays at the step under an offset, which only shifts the samples the function reads.
+timestamp_of_range_function_with_offset
+required_capability: promql_command_v0
+required_capability: promql_timestamp
+required_capability: fix_promql_time_bucket_v2
+required_capability: fix_tstep_bucket_rounding
+required_capability: promql_offset_modifier
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: fix_promql_timestamp_over_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(timestamp(max_over_time(network.eth0.tx{cluster="qa"}[10m] offset 5m)))
+| STATS series = COUNT(*) BY step, result
+| SORT step;
+
+series:long | step:datetime            | result:double
+3           | 2024-05-10T00:10:00.000Z | 1.7152998E9
+3           | 2024-05-10T00:20:00.000Z | 1.7153004E9
+;
+
+timestamp_of_range_function_filtered
+required_capability: promql_command_v0
+required_capability: promql_timestamp
+required_capability: fix_promql_time_bucket_v2
+required_capability: fix_tstep_bucket_rounding
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: fix_promql_timestamp_over_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(timestamp(max_over_time(network.eth0.tx{cluster="qa"}[10m])) > 0)
+| STATS series = COUNT(*) BY step, result
+| SORT step;
+
+series:long | step:datetime            | result:double
+3           | 2024-05-10T00:10:00.000Z | 1.7152998E9
+3           | 2024-05-10T00:20:00.000Z | 1.7153004E9
+;
+
+// An aggregation over timestamp() counts the series of the range function, not every series in the index.
+timestamp_of_rate_aggregated
+required_capability: promql_command_v0
+required_capability: promql_timestamp
+required_capability: fix_promql_time_bucket_v2
+required_capability: fix_tstep_bucket_rounding
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: fix_promql_timestamp_over_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(count by (cluster) (timestamp(rate(network.total_bytes_in{cluster!="prod"}[10m]))))
+| SORT step, cluster;
+
+result:double | step:datetime            | cluster:keyword
+3.0           | 2024-05-10T00:10:00.000Z | qa
+3.0           | 2024-05-10T00:10:00.000Z | staging
+3.0           | 2024-05-10T00:20:00.000Z | qa
+3.0           | 2024-05-10T00:20:00.000Z | staging
+;
+
+// A series without a sample in the window has no element, so it has no timestamp either: at 00:11 only pod one has
+// received an event in the last minute.
+timestamp_of_range_function_without_samples
+required_capability: promql_command_v0
+required_capability: promql_timestamp
+required_capability: fix_promql_time_bucket_v2
+required_capability: fix_tstep_bucket_rounding
+required_capability: fix_promql_empty_range_is_no_element
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: fix_promql_timestamp_over_functions
+PROMQL index=prometheus-k8s step=1m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:16:00.000Z" result=(timestamp(count_over_time(events_received{cluster="staging"}[1m])))
+| STATS series = COUNT(*) BY step, result
+| SORT step;
+
+series:long | step:datetime            | result:double
+3           | 2024-05-10T00:10:00.000Z | 1.7152998E9
+1           | 2024-05-10T00:11:00.000Z | 1.71529986E9
+1           | 2024-05-10T00:12:00.000Z | 1.71529992E9
+2           | 2024-05-10T00:13:00.000Z | 1.71529998E9
+2           | 2024-05-10T00:14:00.000Z | 1.71530004E9
+1           | 2024-05-10T00:15:00.000Z | 1.7153001E9
+1           | 2024-05-10T00:16:00.000Z | 1.71530016E9
+;
+
+// The same for an aggregation: a group whose series have no sample in the window has no element.
+timestamp_of_aggregate_without_samples
+required_capability: promql_command_v0
+required_capability: promql_timestamp
+required_capability: fix_promql_time_bucket_v2
+required_capability: fix_tstep_bucket_rounding
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: fix_promql_timestamp_over_functions
+PROMQL index=prometheus-k8s step=1m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:16:00.000Z" result=(timestamp(max by (pod) (max_over_time(events_received{cluster="staging"}[1m]))))
+| SORT step, pod;
+
+result:double | step:datetime            | pod:keyword
+1.7152998E9   | 2024-05-10T00:10:00.000Z | one
+1.7152998E9   | 2024-05-10T00:10:00.000Z | three
+1.7152998E9   | 2024-05-10T00:10:00.000Z | two
+1.71529986E9  | 2024-05-10T00:11:00.000Z | one
+1.71529992E9  | 2024-05-10T00:12:00.000Z | three
+1.71529998E9  | 2024-05-10T00:13:00.000Z | three
+1.71529998E9  | 2024-05-10T00:13:00.000Z | two
+1.71530004E9  | 2024-05-10T00:14:00.000Z | one
+1.71530004E9  | 2024-05-10T00:14:00.000Z | three
+1.7153001E9   | 2024-05-10T00:15:00.000Z | two
+1.71530016E9  | 2024-05-10T00:16:00.000Z | three
+;
+
+// A function of a selector is a new vector: its samples are stamped at the evaluation time, not at the scrape time.
+timestamp_of_value_function
+required_capability: promql_command_v0
+required_capability: promql_timestamp
+required_capability: fix_promql_time_bucket_v2
+required_capability: fix_tstep_bucket_rounding
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: fix_promql_timestamp_over_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(timestamp(abs(network.eth0.tx{cluster="qa"})))
+| STATS series = COUNT(*) BY step, result
+| SORT step;
+
+series:long | step:datetime            | result:double
+3           | 2024-05-10T00:10:00.000Z | 1.7152998E9
+3           | 2024-05-10T00:20:00.000Z | 1.7153004E9
+;
+
+// A selector keeps the scrape timestamp of the sample it selects under an offset: at 00:10 the samples of 00:03:53
+// (pod three) and 00:04:49 (pods one and two), at 00:20 those of 00:12:48 (two), 00:14:16 (one) and 00:14:30 (three).
+timestamp_of_selector_with_offset
+required_capability: promql_command_v0
+required_capability: promql_timestamp
+required_capability: fix_promql_time_bucket_v2
+required_capability: fix_tstep_bucket_rounding
+required_capability: promql_offset_modifier
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: fix_promql_timestamp_over_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(timestamp(network.eth0.tx{cluster="qa"} offset 5m))
+| KEEP result, step
+| SORT step, result;
+
+result:double | step:datetime
+1.715299433E9 | 2024-05-10T00:10:00.000Z
+1.715299489E9 | 2024-05-10T00:10:00.000Z
+1.715299489E9 | 2024-05-10T00:10:00.000Z
+1.715299968E9 | 2024-05-10T00:20:00.000Z
+1.715300056E9 | 2024-05-10T00:20:00.000Z
+1.71530007E9  | 2024-05-10T00:20:00.000Z
+;
+
 month_scalar
 required_capability: promql_command_v0
 required_capability: promql_time_functions
@@ -3042,4 +3221,22 @@ required_capability: fix_ts_block_loader_passthrough_aliasing
 PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(clamp_max(nosuchmetric{cluster="qa"}, 1));
 
 result:double | step:datetime | _timeseries:keyword
+;
+
+// A zero offset is no offset at every step, as in Prometheus. Rows from Prometheus.
+zero_offset_range_function_range
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: fix_promql_zero_offset
+required_capability: fix_ts_block_loader_passthrough_aliasing
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:20:00.000Z" result=(max by (cluster) (max_over_time(network.eth0.tx[10m] offset 0s)))
+| SORT step, cluster;
+
+result:double | step:datetime            | cluster:keyword
+409.0         | 2024-05-10T00:10:00.000Z | prod
+908.0         | 2024-05-10T00:10:00.000Z | qa
+472.0         | 2024-05-10T00:10:00.000Z | staging
+1014.0        | 2024-05-10T00:20:00.000Z | prod
+1709.0        | 2024-05-10T00:20:00.000Z | qa
+1141.0        | 2024-05-10T00:20:00.000Z | staging
 ;

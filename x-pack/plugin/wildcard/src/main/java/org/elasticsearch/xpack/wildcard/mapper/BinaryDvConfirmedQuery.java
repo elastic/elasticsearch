@@ -37,8 +37,9 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.fielddata.MultiValuedSortableBinaryDocValues;
 import org.elasticsearch.index.fielddata.SortableBinaryDocValues;
 import org.elasticsearch.index.fielddata.SortingArrayOrderBinaryDocValues;
-import org.elasticsearch.lucene.queries.BinaryDocValuesScanCost;
+import org.elasticsearch.lucene.queries.BinaryDocValuesDecodeCharge;
 import org.elasticsearch.search.internal.ContextIndexSearcher;
+import org.elasticsearch.search.internal.ContextIndexSearcher.LeafCharger;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -50,7 +51,7 @@ import java.util.function.Supplier;
  * match a provided approximation query which is key to getting good performance).
  */
 
-abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesScanCost {
+abstract class BinaryDvConfirmedQuery extends Query {
 
     protected final String field;
     protected final Query approxQuery;
@@ -220,7 +221,7 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
     @Override
     public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) throws IOException {
         final Weight approxWeight = approxQuery.createWeight(searcher, scoreMode, boost);
-        final CircuitBreaker breaker = ContextIndexSearcher.circuitBreakerOrNull(searcher);
+        final LeafCharger charger = ContextIndexSearcher.getLeafCharger(searcher);
         final BinaryDVMatcher matcher = getBinaryDVMatcher();
         return new ConstantScoreWeight(this, boost) {
 
@@ -235,11 +236,12 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
                 return new ScorerSupplier() {
                     @Override
                     public Scorer get(long leadCost) throws IOException {
-                        // Checkpoint before opening the binary doc values reader for this surviving clause/segment pair.
-                        ContextIndexSearcher.checkBinaryDvDecodeBreaker(breaker);
                         final SortableBinaryDocValues values = arrayOrder
                             ? SortingArrayOrderBinaryDocValues.from(context.reader(), field)
                             : MultiValuedSortableBinaryDocValues.fromMultiValued(context.reader(), field);
+                        // The reader allocates its decode buffer on the first decode, so reserve it now, once per surviving clause/segment
+                        // pair.
+                        BinaryDocValuesDecodeCharge.charge(charger, context, values.maxDecodeBytes());
                         final Scorer approxScorer = approxScorerSupplier.get(leadCost);
                         final DocIdSetIterator approxDisi = approxScorer.iterator();
                         final TwoPhaseIterator twoPhase = new TwoPhaseIterator(approxDisi) {
@@ -291,11 +293,6 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
 
     Query getApproximationQuery() {
         return approxQuery;
-    }
-
-    @Override
-    public String field() {
-        return field;
     }
 
     @Override

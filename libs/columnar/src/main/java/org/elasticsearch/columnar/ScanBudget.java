@@ -9,26 +9,45 @@
 
 package org.elasticsearch.columnar;
 
+import org.apache.lucene.index.BinaryDocValues;
+import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.IndexSearcher;
 
 /**
- * Consulted once per segment before a columnar query starts reading it, so a caller that keeps a budget for
- * that work can refuse it before anything is allocated.
+ * Consulted once per segment before a columnar query starts reading it, so a caller that keeps a
+ * budget for that work can refuse it before anything is allocated.
  *
- * <p>Not every shape scans, but the ones that cannot bisect do: a predicate or an automaton is tested against
- * every term, and a segment handed over as an overlay rather than as a column is decoded a document at a time.
- * Whether there is room for that is not a question this library can answer — it knows nothing of heap
- * accounting — so the search layer supplies the answer and this is the whole of the seam.
+ * <p>Not every shape scans, but the ones that cannot bisect do: a predicate or an automaton is
+ * tested against every term, and a segment handed over as an overlay rather than as a column is
+ * decoded a document at a time. Whether there is room for that is not a question this library can
+ * answer, as it knows nothing of heap accounting, so the search layer supplies the answer and this
+ * is the whole of the seam.
  *
- * <p>An implementation is expected to throw when the budget is spent, and to be cheap enough to call for
- * every segment of every query.
+ * <p>A query asks for its {@link LeafBudget} once, when it creates its weight and before any
+ * segment is read. That lets an implementation set up whatever it needs in order to release a
+ * segment's reservation when the segment is done.
  */
 @FunctionalInterface
 public interface ScanBudget {
 
     /** Permits every scan, for a caller that keeps no budget. */
-    ScanBudget UNLIMITED = searcher -> {};
+    ScanBudget UNLIMITED = searcher -> (leaf, values) -> {};
 
-    /** Throws when {@code searcher} has no room to read a segment of this column. */
-    void check(IndexSearcher searcher);
+    /** The budget that {@code searcher}'s request keeps for the segments a query reads. */
+    LeafBudget forSearcher(IndexSearcher searcher);
+
+    /**
+     * The budget for reading the segments of one search. An implementation is expected to throw
+     * when the budget is spent, and to be cheap enough to call for every segment of every query.
+     */
+    @FunctionalInterface
+    interface LeafBudget {
+
+        /**
+         * Throws when there is no room to read the segment {@code leaf} through {@code values},
+         * which is open but has not been read. The reader lets an implementation size, and
+         * reserve, what the read is about to allocate.
+         */
+        void check(LeafReaderContext leaf, BinaryDocValues values);
+    }
 }

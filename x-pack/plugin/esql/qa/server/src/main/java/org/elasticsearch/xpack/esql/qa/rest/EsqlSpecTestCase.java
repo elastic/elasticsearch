@@ -194,6 +194,7 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
     // category switch only applies the delta rather than wiping and reloading. Mutated only under CATEGORY_LOCK.
     private static Set<String> loadedIndices = Set.of();
     private static Set<String> loadedViews = Set.of();
+    private static List<String> loadedEnrich = List.of();
 
     @Before
     public void setup() throws Exception {
@@ -241,7 +242,11 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
             createInferenceEndpointsIfSupported();
 
             Set<String> targetIndices = new HashSet<>(indicesToLoad());
-            List<String> currentEnrich = loadedCategory != null ? loadedCategory.enrich() : List.of();
+            // A policy is executed against its source index, so only the category's policies whose source this suite loads can exist.
+            List<String> targetEnrich = category.enrich()
+                .stream()
+                .filter(policy -> targetIndices.contains(CsvTestsDataLoader.ENRICH_POLICIES.get(policy).index()))
+                .toList();
             CsvTestsDataLoader.syncIndicesAndEnrich(
                 client(),
                 supportsIndexModeLookup(),
@@ -251,8 +256,8 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
                 this::clusterHasCapability,
                 loadedIndices,
                 targetIndices,
-                currentEnrich,
-                category.enrich()
+                loadedEnrich,
+                targetEnrich
             );
             // wait until the newly created indices are ready to search
             ensureHealth(client(), "", request -> {
@@ -278,6 +283,7 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
 
             loadedIndices = targetIndices;
             loadedViews = targetViews;
+            loadedEnrich = targetEnrich;
             loadedCategory = category;
         }
     }
@@ -325,13 +331,19 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
     }
 
     /**
-     * The category (from the spec_data.yml manifest) this csv-spec file belongs to. Every file has exactly one
-     * category (an unmapped file fails fast in {@link CsvTestsDataLoader#categoryFor}). Because the suite runs
+     * The category (from the spec_data.yml manifest) this csv-spec file belongs to. Every file of the testFixtures
+     * corpus has exactly one category (SpecDataManifestTests fails the build otherwise); a file outside it uses the
+     * {@code external} category. Because the suite runs
      * category-sorted (see {@link #csvSpecParameters()}), all files of a category run contiguously, and the cluster is
      * loaded once per category as execution crosses category boundaries (see {@link #ensureCategoryLoaded}). Suites
      * that are not category-scoped (external-source, generative) override {@link #indicesToLoad()}/{@link #viewsToLoad()}.
      */
     protected CsvTestsDataLoader.Category category() {
+        // Suites outside the testFixtures corpus (the datasource modules own their csv-spec files) have no manifest entry and
+        // are not category-scoped: they override indicesToLoad/viewsToLoad, so they share the fixed "external" category.
+        if (CsvTestsDataLoader.FILE_CATEGORY.containsKey(groupName) == false) {
+            return CsvTestsDataLoader.dataForCategory("external");
+        }
         return CsvTestsDataLoader.categoryFor(groupName);
     }
 

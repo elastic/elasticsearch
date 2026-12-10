@@ -41,6 +41,8 @@ import java.util.List;
 import java.util.Set;
 import java.util.stream.Stream;
 
+import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.not;
 
@@ -171,6 +173,24 @@ public class IndexTimeScriptColumnarMapperTests extends MapperServiceTestCase {
         assertScriptColumnMatchesRowPath("keyword", b -> b.field("ignore_above", 3));
     }
 
+    /**
+     * A script is not source: with {@code empty_keyword_string_as_null} on, the {@code ""} that a script emits is still indexed, as the
+     * row path's {@code indexScriptValues} does (only {@code parseCreateField}, which scripts do not go through, reads it as null). The
+     * row path cannot be compared here, because this test's script copies {@code src}, which has already dropped the {@code ""}.
+     */
+    public void testKeywordScriptColumnKeepsEmptyString() throws IOException {
+        Settings settings = Settings.builder()
+            .put(modeSettings(IndexMode.COLUMNAR))
+            .put(FieldMapper.EMPTY_KEYWORD_STRING_AS_NULL_SETTING.getKey(), true)
+            .build();
+        MapperService mapperService = createMapperService(settings, mapping(IndexMode.COLUMNAR, "keyword", b -> {}));
+        List<List<String>> bare = mappedFields(mapperService, List.of("{\"src\":[\"\"]}"), "out", true, new HashSet<>());
+        assertThat("a script's empty string is indexed", bare.get(0), not(empty()));
+        List<List<String>> withOther = mappedFields(mapperService, List.of("{\"src\":[\"\",\"a\"]}"), "out", true, new HashSet<>());
+        List<List<String>> onlyOther = mappedFields(mapperService, List.of("{\"src\":[\"a\"]}"), "out", true, new HashSet<>());
+        assertThat("the empty string is kept next to another value", withOther, not(equalTo(onlyOther)));
+    }
+
     /** Guards {@link #testScriptColumnMatchesRowPath}: a source column of the same values does record offsets, so the test can see them. */
     public void testSourceColumnRecordsOffsets() throws IOException {
         for (String type : new String[] { "long", "double", "boolean" }) {
@@ -284,11 +304,14 @@ public class IndexTimeScriptColumnarMapperTests extends MapperServiceTestCase {
         }
     }
 
-    /** The fields of {@code field} and its sidecars as sorted strings, so that the order of fields and of their values is not compared. */
+    /**
+     * The fields of {@code field}, its sidecars and {@code _ignored} as sorted strings, so that the order of fields and of their values
+     * is not compared.
+     */
     private static List<String> fieldSummaries(List<IndexableField> fields, String field) {
         List<String> summaries = new ArrayList<>();
         for (IndexableField f : fields) {
-            if (f.name().equals(field) || f.name().startsWith(field + ".")) {
+            if (f.name().equals(field) || f.name().startsWith(field + ".") || f.name().equals(IgnoredFieldMapper.NAME)) {
                 Object value = f.numericValue() != null ? f.numericValue() : f.binaryValue() != null ? f.binaryValue() : f.stringValue();
                 summaries.add(f.name() + " " + f.fieldType().docValuesType() + " " + value);
             }

@@ -216,6 +216,7 @@ public final class ListingWalkHarness implements StorageProvider {
     volatile boolean failListObjectsUnavailable;
     volatile boolean failListObjectsRuntime;
     volatile Consumer<String> onListObjectsExit;
+    volatile Consumer<String> onListObjectsPageExit;
     volatile boolean failListChildrenUnavailable;
     volatile boolean failListChildrenRuntime;
     /** Return {@code null} from {@link #listChildren} after this many successful calls. {@code -1} disables. */
@@ -223,6 +224,7 @@ public final class ListingWalkHarness implements StorageProvider {
     /** Return {@code null} from {@link #listChildren} when the prefix contains this fragment. */
     volatile String nullListChildrenContaining;
     boolean childrenUnsupported;
+    volatile boolean pageListingUnsupported;
     boolean listsInKeyOrder = true;
     /** Page size for {@link #listObjectsPage}. Walk tests keep {@link #LIST_PAGE_SIZE}; paged-discovery tests use 2. */
     final int listPageSize;
@@ -305,6 +307,18 @@ public final class ListingWalkHarness implements StorageProvider {
         this.onListObjectsExit = observer;
     }
 
+    /** Invoked when a {@link #listObjectsPage} call returns. */
+    public void setOnListObjectsPageExit(Consumer<String> observer) {
+        this.onListObjectsPageExit = observer;
+    }
+
+    /** Snapshot of enumerated file paths, in enumeration order. */
+    public List<String> enumeratedFiles() {
+        synchronized (enumeratedFiles) {
+            return List.copyOf(enumeratedFiles);
+        }
+    }
+
     /** Throws from {@link #listObjects} when the prefix contains this fragment. */
     public void setFailListObjectsContaining(String fragment) {
         this.failListObjectsContaining = fragment;
@@ -340,6 +354,10 @@ public final class ListingWalkHarness implements StorageProvider {
 
     public void setChildrenUnsupported(boolean childrenUnsupported) {
         this.childrenUnsupported = childrenUnsupported;
+    }
+
+    public void setPageListingUnsupported(boolean pageListingUnsupported) {
+        this.pageListingUnsupported = pageListingUnsupported;
     }
 
     /** Throws from {@link #listChildren} when the prefix contains this fragment. */
@@ -996,6 +1014,10 @@ public final class ListingWalkHarness implements StorageProvider {
     /** Prefix listing is always recursive, like S3; {@code recursive} is ignored. */
     @Override
     public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, @Nullable String token) throws IOException {
+        if (pageListingUnsupported) {
+            delayListObjects(withTrailingSlash(dir.toString()), false);
+            return null;
+        }
         String p = withTrailingSlash(dir.toString());
         listedPrefixes.add(p);
         listObjectsRequests.incrementAndGet();
@@ -1049,6 +1071,10 @@ public final class ListingWalkHarness implements StorageProvider {
             enumeratedFiles.add(e.path().toString());
         }
         String next = end < under.size() ? Integer.toString(end) : null;
+        Consumer<String> observer = onListObjectsPageExit;
+        if (observer != null) {
+            observer.accept(p);
+        }
         return new ListingPage(page, next);
     }
 

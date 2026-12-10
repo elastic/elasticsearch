@@ -112,9 +112,9 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         long position = REGION_SIZE - 100;
         int length = 5000;
         assertArrayEquals(slice(content, position, length), readAsync(object, position, length));
-        assertEquals("the range crosses a region boundary: one request per region", 2, store.fetches.get());
+        assertEquals("the range crosses a region boundary and is still one request, as without the cache", 1, store.fetches.get());
         assertArrayEquals(slice(content, position, length), readAsync(object, position, length));
-        assertEquals("the second read must not reach the store", 2, store.fetches.get());
+        assertEquals("the second read must not reach the store", 1, store.fetches.get());
     }
 
     public void testSecondBlockingReadIsServedWithNoStorageRead() throws Exception {
@@ -127,7 +127,7 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         int length = REGION_SIZE + 500;
         assertArrayEquals(slice(content, position, length), readBlocking(object, position, length));
         int afterFirst = store.fetches.get();
-        assertTrue(afterFirst > 0);
+        assertEquals("the range crosses a region boundary and is still one request, as without the cache", 1, afterFirst);
         assertArrayEquals(slice(content, position, length), readBlocking(object, position, length));
         assertEquals("the second read must not reach the store", afterFirst, store.fetches.get());
     }
@@ -144,14 +144,34 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         try (InputStream in = object.newStream(start, length)) {
             assertArrayEquals(slice(content, start, (int) length), in.readAllBytes());
         }
-        assertEquals("one request per region the span touches", 3, store.fetches.get());
+        assertEquals("the span touches three regions and is still one request, as without the cache", 1, store.fetches.get());
 
         try (InputStream in = object.newStream(start, length)) {
             assertArrayEquals(slice(content, start, (int) length), in.readAllBytes());
         }
         assertArrayEquals(slice(content, 2 * REGION_SIZE, 4096), readBlocking(object, 2 * REGION_SIZE, 4096));
         assertArrayEquals(slice(content, REGION_SIZE + 10, 300), readAsync(object, REGION_SIZE + 10, 300));
-        assertEquals("a cached stream and range reads inside it reach no store", 3, store.fetches.get());
+        assertEquals("a cached stream and range reads inside it reach no store", 1, store.fetches.get());
+    }
+
+    /** A cold stream whose middle another read already cached reads through that part: one request, as without the cache. */
+    public void testColdStreamAroundACachedPartIsOneRequest() throws Exception {
+        startCache(EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        FakeStore store = new FakeStore();
+        int size = 3 * REGION_SIZE + 999;
+        byte[] content = store.put("s3://bucket/m.csv", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/m.csv"));
+
+        assertArrayEquals(slice(content, REGION_SIZE + 8192, 4096), readAsync(object, REGION_SIZE + 8192, 4096));
+        assertEquals(1, store.fetches.get());
+        try (InputStream in = object.newStream(0, size)) {
+            assertArrayEquals(content, in.readAllBytes());
+        }
+        assertEquals("the stream made one request", 2, store.fetches.get());
+        try (InputStream in = object.newStream(0, size)) {
+            assertArrayEquals(content, in.readAllBytes());
+        }
+        assertEquals("the second stream reached no store", 2, store.fetches.get());
     }
 
     /** A split of an object larger than the cache is cached when the split itself fits: the guard is on the span read. */

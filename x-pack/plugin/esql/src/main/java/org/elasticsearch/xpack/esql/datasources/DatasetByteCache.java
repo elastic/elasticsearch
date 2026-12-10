@@ -140,8 +140,9 @@ public final class DatasetByteCache implements Releasable {
 
     /**
      * The size of one region, the unit the cache allocates and evicts. A miss fetches only the bytes it reads, but they hold a whole
-     * region, so columnar reads that touch a little of many regions fill a cache of large regions long before its bytes are used. A
-     * cold sequential read issues one request per region it touches, so smaller regions cost requests on text formats.
+     * region, so columnar reads that touch a little of many regions fill a cache of large regions long before its bytes are used. The
+     * region size does not change how many requests a miss makes: a cached read that misses makes the request it would have made
+     * without the cache.
      */
     public static final Setting<ByteSizeValue> REGION_SIZE = new Setting<>(
         "esql.external.cache.region_size",

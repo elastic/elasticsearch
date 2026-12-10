@@ -92,6 +92,25 @@ class CiPartsSettingsPluginFuncTest extends AbstractGradleFuncTest {
         result.output.contains("Project [:upgrade] is not in") == false
     }
 
+    def "warns once, in the part that runs it, about a project with BWC tasks that the BWC assignment does not place"() {
+        given:
+        settingsFile << """
+            ciParts { suites { bwcTest { partTaskPrefix = 'bwcTestPart'; rootTask = 'bwcTest'; directory = '.ci/test-parts/bwc'; versioned = true } } }
+        """
+        assignment(".ci/test-parts/bwc", new CiPartAssignment(3, [(":upgrade"): 1]))
+        subProject(":new-bwc") << "plugins { id 'base' }\ntasks.register('v9.1.0#bwcTest')\n"
+        int home = readAssignment(".ci/test-parts/bwc").homePart(":new-bwc")
+
+        when:
+        def result = gradleRunner("v9.1.0#bwcTestPart1", "v9.1.0#bwcTestPart2", "v9.1.0#bwcTestPart3", "--dry-run").build()
+
+        then:
+        result.output.contains(":new-bwc:v9.1.0#bwcTest SKIPPED")
+        def warning = "Project [:new-bwc] is not in [.ci/test-parts/bwc/assignment.json]; CI part [" + home + "] runs it"
+        result.output.count(warning) == 1
+        result.output.count("Project [:new-bwc] is not in [.ci/test-parts/bwc/assignment.json]") == 1
+    }
+
     def "registers a generate task per suite that only keeps the durations of projects in the build"() {
         given:
         file(".ci/test-parts/config.json").text = '{ "parts": 2, "workers": 4 }'

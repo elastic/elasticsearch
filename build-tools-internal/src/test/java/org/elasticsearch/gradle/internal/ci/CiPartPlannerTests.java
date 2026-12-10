@@ -133,6 +133,28 @@ public class CiPartPlannerTests {
     }
 
     @Test
+    public void testPlacesListedProjectsWithoutDurationsAtNoCost() {
+        CiPartPlanner.Config config = CiPartPlanner.parseConfig("""
+            { "parts": 2, "workers": 1, "parallelProjectTasks": true, "placeWithoutDurations": [":nothing-measured"] }
+            """);
+        CiPartPlanner.Durations durations = new CiPartPlanner.Durations(Map.of(":a:bwcTest", 300.0, ":b:bwcTest", 100.0), Map.of());
+
+        CiPartAssignment assignment = CiPartPlanner.plan(config, durations);
+
+        // the listed project is placed, on the part that finishes first, and changes nothing else
+        assertThat(assignment.projects().keySet(), equalTo(Set.of(":a", ":b", ":nothing-measured")));
+        assertThat(assignment.homePart(":nothing-measured"), equalTo(assignment.homePart(":b")));
+        CiPartAssignment without = CiPartPlanner.plan(new CiPartPlanner.Config(2, 1, true), durations);
+        assertThat(without.places(":nothing-measured"), equalTo(false));
+        assertThat(without.homePart(":a"), equalTo(assignment.homePart(":a")));
+        assertThat(without.homePart(":b"), equalTo(assignment.homePart(":b")));
+        assertThat(
+            CiPartPlanner.estimatedMinutes(assignment, config, durations),
+            equalTo(CiPartPlanner.estimatedMinutes(without, config, durations))
+        );
+    }
+
+    @Test
     public void testProjectOf() {
         assertThat(CiPartPlanner.projectOf(":server:test"), equalTo(":server"));
         assertThat(CiPartPlanner.projectOf(":test"), equalTo(":"));

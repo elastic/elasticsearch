@@ -7,7 +7,7 @@ Running every part runs exactly what `check` runs.
 
 | File | Edited by | Content |
 |---|---|---|
-| `config.json` | hand | part count, effective workers per job, whether the part jobs run a project's tasks in parallel (`parallelProjectTasks`, true when they use the configuration cache), and `heavyTestLimit` (cluster test tasks a part runs at once, see below) |
+| `config.json` | hand | part count, effective workers per job, whether the part jobs run a project's tasks in parallel (`parallelProjectTasks`, true when they use the configuration cache), `heavyTestLimit` (cluster test tasks a part runs at once, see below), and optionally `placeWithoutDurations` (projects to place at 0 s although `durations.json` has none of their work) |
 | `durations.json` | export script | measured only: median executed duration (s) of each test task, and of each project's non-test tasks (without compilation and jars) |
 | `assignment.json` | `./gradlew generateCiPartAssignment` | the generated project to part assignment; do not edit |
 
@@ -19,8 +19,9 @@ hash of their path, so the assignment only needs regenerating to keep the parts 
 part job that runs such a project logs a warning naming it.
 
 When part tasks are requested, test tasks that start clusters (REST, cluster and spec tests) share a throttle, by default
-half the Gradle workers (8 on PR agents); `-Dtests.ci.maxParallelHeavyTests=N` overrides it and 0 turns it off.
-`heavyTestLimit` in `config.json` tells the planner that limit; `CiHeavyTestThrottleTests` checks that the two match.
+half the Gradle workers (8 on PR part agents, 4 on BWC part agents); `-Dtests.ci.maxParallelHeavyTests=N` overrides it
+and 0 turns it off. `heavyTestLimit` in `config.json` tells the planner that limit; `CiHeavyTestThrottleTests` checks
+that the two match.
 
 When the part count changes, every pipeline that runs `checkPartN` must list all parts;
 `.buildkite/scripts/ci-parts.test.ts` checks that.
@@ -70,17 +71,31 @@ only the test suites for `single-node`, whose precommit runs in `checkPartN`; so
 project there to cover it; only listed projects are in the suite. Durations come from those jobs, because release builds turn feature flags off and test
 times differ from snapshot builds. Regenerate with `./gradlew generateEsqlReleaseTestPartAssignment`.
 
+### BWC test parts
+
+`bwc/` holds the three files for `v<version>#bwcTestPart1..N`, which split `v<version>#bwcTest` across the
+`bwc-snapshots` jobs of the pull request and intake pipelines (one job per part and BWC version), one whole task at a
+time, so the long upgrade suites set the slowest parts (with the `yamlBwcTest` they wait for, which the planner does
+not count). One assignment serves every version: its keys name the version `{V}`, as in
+`:qa:rolling-upgrade:v{V}#bwcTest`, and the exporter keeps the slowest version's duration of each task; the suite
+declares `versioned = true` for that. The part jobs run with the configuration
+cache, which the planner assumes. Requesting the part task of a version the build has no BWC tasks for (not one of its
+wire or index compatible versions) fails the build rather than running nothing. Its `config.json` lists in
+`placeWithoutDurations` the projects whose `bwcTest` runs no test tasks (the `:qa:stable-api:*` API comparisons), which
+the exporter never measures; the planner places them at 0 s, so no run warns that they are unplaced. Any suite's
+`config.json` may list such projects. Regenerate with `./gradlew generateBwcTestPartAssignment`.
+
 ## Refreshing
 
 1. Export durations from the CI stats cluster with a read-only key for its `gradle-tasks` index:
    ```bash
    CI_STATS_URL=... CI_STATS_API_KEY=... node .buildkite/scripts/ci-parts/export.ts --suite check
    ```
-   `--suite` is `check`, `bc-upgrade` or `esql-release`. By default it reads the last 14 days of the suite's pull
+   `--suite` is `check`, `bc-upgrade`, `esql-release` or `bwc`. By default it reads the last 14 days of the suite's pull
    request jobs (`--days`); `--builds` reads only the given builds instead, for when main doesn't run the part layout being planned.
 2. Regenerate the assignment and review the per-part estimates it prints:
    ```bash
    ./gradlew generateCiPartAssignment --rerun
    ```
-   (or `generateBcUpgradeTestPartAssignment`, `generateEsqlReleaseTestPartAssignment`).
+   (or `generateBcUpgradeTestPartAssignment`, `generateEsqlReleaseTestPartAssignment`, `generateBwcTestPartAssignment`).
 3. Commit `durations.json` and `assignment.json` together.

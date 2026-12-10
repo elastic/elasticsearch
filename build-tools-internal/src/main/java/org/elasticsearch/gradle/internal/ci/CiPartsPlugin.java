@@ -9,10 +9,14 @@
 
 package org.elasticsearch.gradle.internal.ci;
 
+import org.elasticsearch.gradle.Version;
+import org.elasticsearch.gradle.internal.BwcVersions;
 import org.gradle.api.Plugin;
 import org.gradle.api.Project;
+import org.gradle.api.Task;
 import org.gradle.api.provider.Provider;
 import org.gradle.api.provider.ProviderFactory;
+import org.gradle.api.tasks.TaskProvider;
 import org.gradle.api.tasks.testing.Test;
 import org.gradle.language.base.plugins.LifecycleBasePlugin;
 
@@ -38,12 +42,30 @@ import static org.elasticsearch.gradle.internal.util.ParamsUtils.loadBuildParams
  * and the tasks each one's home part runs (see {@link CiPartAssignment#roots()}). One build runs the part tasks of one
  * suite.
  *
+ * <p>A {@link CiPartSuite#versioned()} suite, like BWC's {@code v<version>#bwcTestPartN}, splits {@code v<version>#bwcTest}
+ * for whichever BWC version is requested. Its part tasks are created by a task rule, since the versions differ between
+ * branches, and one assignment serves every version: its keys name the version {@value #VERSION_PLACEHOLDER}, for example
+ * {@code :qa:rolling-upgrade:v{V}#bwcTest}.
+ *
  * <p>The suites come from {@link CiPartSuitesService}; in a build without it the plugin registers no part tasks. Everything
  * else here reads only the project's own tasks, by name, so the plugin works with isolated projects.
  *
  * <p>When part tasks are requested, test tasks that start clusters are also limited by {@link CiHeavyTestThrottle}.
  */
 public abstract class CiPartsPlugin implements Plugin<Project> {
+
+    /** Stands for the BWC version in a versioned suite's assignment keys. */
+    public static final String VERSION_PLACEHOLDER = "{V}";
+
+    /** Names the tasks of one BWC version. For a suite without versions ({@code version} empty) names stay as they are. */
+    record Keys(String version) {
+        static final Keys NONE = new Keys("");
+
+        /** The task name of this version for a root task name, e.g. {@code v9.1.0#bwcTest} for {@code bwcTest}. */
+        String taskName(String name) {
+            return version.isEmpty() ? name : "v" + version + "#" + name;
+        }
+    }
 
     @Inject
     protected abstract ProviderFactory getProviders();
@@ -90,44 +112,98 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
     }
 
     private static void registerPartTasks(Project project, CiPartSuite suite, CiPartAssignment assignment, CiPartsExtension extension) {
-        int home = assignment.homePart(project.getPath());
-        List<String> roots = assignment.rootTasks(project.getPath(), suite.rootTask());
-        for (int part = 1; part <= assignment.parts(); part++) {
-            int thisPart = part;
-            project.getTasks().register(suite.partTaskPrefix() + part, t -> {
-                t.setGroup(LifecycleBasePlugin.VERIFICATION_GROUP);
-                t.setDescription("Runs " + roots + " if CI part " + thisPart + " of " + assignment.parts() + " holds this project.");
-                if (thisPart == home) {
-                    // Most projects have no bcUpgradeTest; their part tasks are empty. A project that has the root task but
-                    // that the assignment does not place still runs it here, in the part its path hashes to; this is the
-                    // one place that warns about that, for every suite.
-                    t.dependsOn((Callable<List<String>>) () -> {
-                        List<String> found = existing(project, roots);
-                        if (suite.rootTask() == null && found.size() < roots.size()) {
-                            // the assignment names these tasks, so one that does not exist is stale configuration
-                            project.getLogger()
-                                .warn(
-                                    "Project [{}] has no task {} that [{}] lists for it; see .ci/test-parts/README.md.",
-                                    project.getPath(),
-                                    roots.stream().filter(name -> found.contains(name) == false).toList(),
-                                    suite.assignmentFile()
-                                );
-                        }
-                        if (found.isEmpty() == false && assignment.places(project.getPath()) == false) {
-                            warnUnplaced(project, suite, thisPart);
-                        }
-                        return found;
-                    });
-                    if (suite.assembles()) {
-                        t.dependsOn(
-                            (Callable<List<String>>) () -> extension.getIncludeAssemble().get()
-                                ? List.of(LifecycleBasePlugin.ASSEMBLE_TASK_NAME)
-                                : List.of()
-                        );
-                    }
-                }
-            });
+        if (suite.versioned() == false) {
+            for (int part = 1; part <= assignment.parts(); part++) {
+                registerPartTask(project, suite, assignment, extension, Keys.NONE, part);
+            }
+            return;
         }
+        Pattern partTask = Pattern.compile("^v(" + CiPartSuite.VERSION_REGEX + ")#" + suite.partTaskPrefix() + "(\\d+)$");
+        project.getTasks().addRule("Pattern: v<BWC version>#" + suite.partTaskPrefix() + "<part>", name -> {
+            Matcher matcher = partTask.matcher(name);
+            if (matcher.matches()) {
+                int part = Integer.parseInt(matcher.group(2));
+                if (part >= 1 && part <= assignment.parts()) {
+                    requireKnownBwcVersion(project, name, matcher.group(1));
+                    // realized here: the lookup that fired the rule only finds tasks that exist, not registered ones
+                    registerPartTask(project, suite, assignment, extension, new Keys(matcher.group(1)), part).get();
+                }
+            }
+        });
+    }
+
+    /**
+     * Fails the request of {@code taskName} if the build has no BWC tasks for {@code version}: its part task would run
+     * nothing and pass, so a mistyped or stale version (a pipeline's {@code $BWC_VERSION} after the version was dropped, say)
+     * would hide that no BWC tests ran. Checked against the build's own version list rather than other projects' tasks,
+     * which a project may not inspect with isolated projects. Builds without the build parameters service, like plugin
+     * tests, are not checked.
+     */
+    private static void requireKnownBwcVersion(Project project, String taskName, String version) {
+        if (project.getGradle().getSharedServices().getRegistrations().findByName(BUILD_PARAMS_SERVICE_NAME) == null) {
+            return;
+        }
+        Set<Version> known = knownBwcVersions(loadBuildParams(project).get().getBwcVersions());
+        if (known.contains(Version.fromString(version)) == false) {
+            throw new IllegalArgumentException(
+                "Cannot run [" + taskName + "]: [" + version + "] is not a BWC version of this build, which has " + known
+            );
+        }
+    }
+
+    /**
+     * The versions {@code v<version>#bwcTest} tasks can exist for: projects register them for the wire or the index
+     * compatible versions ({@link BwcVersions#withWireCompatible}, {@link BwcVersions#withIndexCompatible}).
+     */
+    static Set<Version> knownBwcVersions(BwcVersions bwcVersions) {
+        Set<Version> known = new TreeSet<>(bwcVersions.getIndexCompatible());
+        known.addAll(bwcVersions.getWireCompatible());
+        return known;
+    }
+
+    private static TaskProvider<Task> registerPartTask(
+        Project project,
+        CiPartSuite suite,
+        CiPartAssignment assignment,
+        CiPartsExtension extension,
+        Keys keys,
+        int part
+    ) {
+        boolean home = assignment.homePart(project.getPath()) == part;
+        List<String> roots = assignment.rootTasks(project.getPath(), suite.rootTask()).stream().map(keys::taskName).toList();
+        return project.getTasks().register(keys.taskName(suite.partTaskPrefix() + part), t -> {
+            t.setGroup(LifecycleBasePlugin.VERIFICATION_GROUP);
+            t.setDescription("Runs " + roots + " if CI part " + part + " of " + assignment.parts() + " holds this project.");
+            if (home) {
+                // Most projects have no bcUpgradeTest or bwcTest; their part tasks are empty. A project that has the root
+                // tasks but that the assignment does not place still runs them here, in the part its path hashes to; this
+                // is the one place that warns about that, for every suite.
+                t.dependsOn((Callable<List<String>>) () -> {
+                    List<String> found = existing(project, roots);
+                    if (suite.rootTask() == null && found.size() < roots.size()) {
+                        // the assignment names these tasks, so one that does not exist is stale configuration
+                        project.getLogger()
+                            .warn(
+                                "Project [{}] has no task {} that [{}] lists for it; see .ci/test-parts/README.md.",
+                                project.getPath(),
+                                roots.stream().filter(name -> found.contains(name) == false).toList(),
+                                suite.assignmentFile()
+                            );
+                    }
+                    if (found.isEmpty() == false && assignment.places(project.getPath()) == false) {
+                        warnUnplaced(project, suite, part);
+                    }
+                    return found;
+                });
+                if (suite.assembles()) {
+                    t.dependsOn(
+                        (Callable<List<String>>) () -> extension.getIncludeAssemble().get()
+                            ? List.of(LifecycleBasePlugin.ASSEMBLE_TASK_NAME)
+                            : List.of()
+                    );
+                }
+            }
+        });
     }
 
     /** The tasks of {@code names} that {@code project} has. */
@@ -185,14 +261,17 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
         });
     }
 
-    /** The parts named by part task requests of {@code suite}, e.g. {@code checkPart3} or {@code :server:checkPart3}. */
+    /**
+     * The parts named by part task requests of {@code suite}, e.g. {@code checkPart3} or {@code :server:checkPart3}, of
+     * any BWC version for a versioned suite, e.g. {@code v9.1.0#bwcTestPart3}.
+     */
     static Set<Integer> requestedParts(CiPartSuite suite, List<String> taskNames) {
         Pattern pattern = suite.partTaskPattern();
         Set<Integer> parts = new TreeSet<>();
         for (String name : taskNames) {
             Matcher matcher = pattern.matcher(name);
             if (matcher.find()) {
-                parts.add(Integer.parseInt(matcher.group(1)));
+                parts.add(Integer.parseInt(matcher.group(2)));
             }
         }
         return parts;

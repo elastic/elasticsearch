@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 
-import { buildDurations, formatDurations, projectSeconds, testSeconds, type TaskRow } from "./durations.ts";
+import { buildDurations, formatDurations, projectSeconds, testSeconds, versionedTaskRows, versionKey, type TaskRow } from "./durations.ts";
 
 const TEST = "org.gradle.api.tasks.testing.Test";
 const REST = "org.elasticsearch.gradle.testclusters.StandaloneRestIntegTestTask";
@@ -45,5 +45,28 @@ describe("durations.json", () => {
       projects: { ":y": 3 },
     });
     expect(formatDurations(durations)).toMatch(/^\{\n "source": "test",\n "tests": \{\n  ":x:javaRestTest": 300,/);
+  });
+});
+
+describe("BWC versions", () => {
+  test("keys replace the version of BWC test task paths only", () => {
+    expect(versionKey(":qa:rolling-upgrade:v9.1.0#bwcTest")).toBe(":qa:rolling-upgrade:v{V}#bwcTest");
+    expect(versionKey(":x:esql:qa:server:multi-clusters:v8.19.10#csvSpecTests#oldToNew")).toBe(
+      ":x:esql:qa:server:multi-clusters:v{V}#csvSpecTests#oldToNew"
+    );
+    expect(versionKey(":server:test")).toBe(":server:test");
+  });
+
+  test("task rows fold to the slowest version per key and type", () => {
+    const rows: TaskRow[] = [
+      { path: ":qa:ru:v9.1.0#bwcTest", type: REST, p50Ms: 600_000 },
+      { path: ":qa:ru:v8.19.3#bwcTest", type: REST, p50Ms: 900_000 },
+      { path: ":qa:ru:v9.0.0#bwcTest", type: REST, p50Ms: 700_000 },
+      { path: ":qa:ru:compileJava", type: COMPILE, p50Ms: 5_000 },
+    ];
+    expect(versionedTaskRows(rows)).toEqual([
+      { path: ":qa:ru:v{V}#bwcTest", type: REST, p50Ms: 900_000 },
+      { path: ":qa:ru:compileJava", type: COMPILE, p50Ms: 5_000 },
+    ]);
   });
 });

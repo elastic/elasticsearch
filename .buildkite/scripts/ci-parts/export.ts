@@ -2,7 +2,7 @@ import { writeFileSync } from "fs";
 import { resolve } from "path";
 import { parseArgs } from "util";
 
-import { buildDurations, formatDurations } from "./durations.ts";
+import { buildDurations, formatDurations, versionedTaskRows } from "./durations.ts";
 import { fetchClient, taskRows, type JobSelection } from "./stats.ts";
 import { SUITES } from "./suites.ts";
 
@@ -10,13 +10,13 @@ import { SUITES } from "./suites.ts";
 // planner to turn into an assignment. Needs CI_STATS_URL and CI_STATS_API_KEY (a read-only key for the CI stats
 // cluster's gradle-tasks index).
 //
-//   node .buildkite/scripts/ci-parts/export.ts --suite check|bc-upgrade|esql-release [--days 14] [--builds 197107,197162]
+//   node .buildkite/scripts/ci-parts/export.ts --suite check|bc-upgrade|esql-release|bwc [--days 14] [--builds 197107,197162]
 //
 // --builds reads only those pull request builds (within --days), for when main doesn't run the part layout being
 // planned yet, for example from builds of a pull request that changes it.
 //
 // The suites are listed in suites.ts. Then regenerate the assignment: ./gradlew generateCiPartAssignment
-// (generateBcUpgradeTestPartAssignment, generateEsqlReleaseTestPartAssignment).
+// (generateBcUpgradeTestPartAssignment, generateEsqlReleaseTestPartAssignment, generateBwcTestPartAssignment).
 
 const PROJECT_ROOT = resolve(import.meta.dirname, "..", "..", "..");
 
@@ -46,13 +46,15 @@ const builds = values.builds?.split(",").map((b) => b.trim()).filter((b) => b.le
 const jobs: JobSelection = { jobName: suite.jobName, days: Number(values.days), ...(builds ? { builds } : {}) };
 const client = fetchClient(env("CI_STATS_URL"), env("CI_STATS_API_KEY"));
 
-const tasks = await taskRows(client, jobs);
+const rawTasks = await taskRows(client, jobs);
+const tasks = suite.versioned ? versionedTaskRows(rawTasks) : rawTasks;
 
 const today = new Date().toISOString().substring(0, 10);
 const durations = buildDurations({
   source:
     `median executed duration (s) in elasticsearch-pull-request jobs matching '${suite.jobName}' of PRs against main, ` +
     (builds ? `builds ${builds.join(", ")}` : `${jobs.days} days to ${today}`) +
+    (suite.versioned ? ", the slowest BWC version's" : "") +
     `, retried jobs left out; exported by .buildkite/scripts/ci-parts/export.ts`,
   projectWork: suite.projectWork,
   taskRows: tasks,
@@ -61,5 +63,5 @@ const out = resolve(dir, "durations.json");
 writeFileSync(out, formatDurations(durations));
 console.log(
   `Wrote ${out}: ${Object.keys(durations.tests).length} test tasks, ${Object.keys(durations.projects).length} projects ` +
-    `(from ${tasks.length} task paths)`
+    `(from ${rawTasks.length} task paths)`
 );

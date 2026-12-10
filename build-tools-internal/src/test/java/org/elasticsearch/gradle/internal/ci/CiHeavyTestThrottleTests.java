@@ -27,8 +27,16 @@ public class CiHeavyTestThrottleTests {
      */
     private static final int PR_PART_AGENT_MAX_WORKERS = 16;
 
+    /** The Gradle workers of the agents of the BWC part jobs: one per physical core of 8-core n4-standard-16 machines. */
+    private static final int BWC_PART_AGENT_MAX_WORKERS = 8;
+
     /** Suites' config.json (relative to .ci/test-parts) whose heavyTestLimit is checked, to their agents' Gradle workers. */
-    private static final Map<String, Integer> SUITE_AGENT_MAX_WORKERS = Map.of("config.json", PR_PART_AGENT_MAX_WORKERS);
+    private static final Map<String, Integer> SUITE_AGENT_MAX_WORKERS = Map.of(
+        "config.json",
+        PR_PART_AGENT_MAX_WORKERS,
+        "bwc/config.json",
+        BWC_PART_AGENT_MAX_WORKERS
+    );
 
     @Test
     public void testTasksThatStartClustersAreHeavy() {

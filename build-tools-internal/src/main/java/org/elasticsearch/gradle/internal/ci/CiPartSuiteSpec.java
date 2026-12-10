@@ -38,6 +38,12 @@ public abstract class CiPartSuiteSpec implements Named {
     public abstract Property<Boolean> getAssembles();
 
     /**
+     * Whether the suite has a set of part tasks per BWC version, {@code v<version>#<partTaskPrefix>N}, that split
+     * {@code v<version>#<rootTask>}; false unless set.
+     */
+    public abstract Property<Boolean> getVersioned();
+
+    /**
      * Name of the root project task that regenerates the assignment; {@code generate<Name>PartAssignment} unless set, e.g.
      * {@code generateBcUpgradeTestPartAssignment} for a suite named {@code bcUpgradeTest}.
      */
@@ -51,6 +57,7 @@ public abstract class CiPartSuiteSpec implements Named {
             getRootTask().getOrNull(),
             required(getDirectory(), "directory"),
             getAssembles().getOrElse(false),
+            getVersioned().getOrElse(false),
             getGenerateTaskName().getOrElse(
                 "generate" + name.substring(0, 1).toUpperCase(Locale.ROOT) + name.substring(1) + "PartAssignment"
             )

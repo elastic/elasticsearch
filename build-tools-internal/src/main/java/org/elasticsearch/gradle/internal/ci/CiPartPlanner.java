@@ -50,6 +50,9 @@ public final class CiPartPlanner {
      * @param roots                for a suite whose projects do not all share one root task, the projects in the suite
      *                             and the tasks each one's home part runs ({@link CiPartAssignment#roots()}); only these
      *                             projects are placed
+     * @param placeWithoutDurations projects to place even if the durations have none of their work, at 0 s: ones whose
+     *                              root task runs no test tasks, so the exporter never measures them, but that would
+     *                              otherwise be left to the hash of their path and warned about by every run
      */
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record Config(
@@ -57,7 +60,8 @@ public final class CiPartPlanner {
         @JsonProperty("workers") int workers,
         @JsonProperty("parallelProjectTasks") boolean parallelProjectTasks,
         @JsonProperty("heavyTestLimit") int heavyTestLimit,
-        @JsonProperty("roots") Map<String, List<String>> roots
+        @JsonProperty("roots") Map<String, List<String>> roots,
+        @JsonProperty("placeWithoutDurations") List<String> placeWithoutDurations
     ) {
         public Config {
             if (parts < 1 || workers < 1) {
@@ -67,6 +71,11 @@ public final class CiPartPlanner {
                 throw new IllegalArgumentException("heavyTestLimit must not be negative");
             }
             roots = roots == null ? Map.of() : roots;
+            placeWithoutDurations = placeWithoutDurations == null ? List.of() : placeWithoutDurations;
+        }
+
+        public Config(int parts, int workers, boolean parallelProjectTasks, int heavyTestLimit, Map<String, List<String>> roots) {
+            this(parts, workers, parallelProjectTasks, heavyTestLimit, roots, List.of());
         }
 
         public Config(int parts, int workers, boolean parallelProjectTasks, int heavyTestLimit) {
@@ -200,6 +209,10 @@ public final class CiPartPlanner {
         });
         // a project in the suite still has a home part, even without durations
         config.roots().keySet().forEach(project -> seconds.putIfAbsent(project, 0.0));
+        config.placeWithoutDurations()
+            .stream()
+            .filter(project -> inSuite(config, project))
+            .forEach(project -> seconds.putIfAbsent(project, 0.0));
         Map<String, Double> longestTest = new TreeMap<>();
         Map<String, Double> heavySeconds = new TreeMap<>();
         for (Map.Entry<String, Double> e : durations.tests().entrySet()) {

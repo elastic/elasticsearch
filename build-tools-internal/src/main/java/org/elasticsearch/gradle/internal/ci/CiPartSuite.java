@@ -26,11 +26,22 @@ import java.util.regex.Pattern;
  *                         the root of the build
  * @param assembles        whether the home part also runs {@code assemble} when {@link CiPartsExtension#getIncludeAssemble()}
  *                         asks for it (in release builds)
+ * @param versioned        whether the suite has a set of part tasks per BWC version: {@code v<version>#<partTaskPrefix>N}
+ *                         runs part N of {@code v<version>#<rootTask>}, from one assignment for every version
  * @param generateTaskName the root project task that regenerates the assignment
  */
-public record CiPartSuite(String name, String partTaskPrefix, String rootTask, String directory, boolean assembles, String generateTaskName)
-    implements
-        Serializable {
+public record CiPartSuite(
+    String name,
+    String partTaskPrefix,
+    String rootTask,
+    String directory,
+    boolean assembles,
+    boolean versioned,
+    String generateTaskName
+) implements Serializable {
+
+    /** A BWC version, as in {@code v9.1.0#bwcTest}. */
+    static final String VERSION_REGEX = "\\d+\\.\\d+\\.\\d+";
 
     public String configFile() {
         return directory + "/config.json";
@@ -44,8 +55,11 @@ public record CiPartSuite(String name, String partTaskPrefix, String rootTask, S
         return directory + "/assignment.json";
     }
 
-    /** Matches a requested part task, e.g. {@code checkPart3} or {@code :server:checkPart3}; group 1 is the part. */
+    /**
+     * Matches a requested part task, e.g. {@code checkPart3}, {@code :server:checkPart3} or {@code v9.1.0#bwcTestPart3}:
+     * group 1 is the version ("" for a suite without versions), group 2 the part.
+     */
     Pattern partTaskPattern() {
-        return Pattern.compile("(?:^|:)" + partTaskPrefix + "(\\d+)$");
+        return Pattern.compile("(?:^|:)" + (versioned ? "v(" + VERSION_REGEX + ")#" : "()") + partTaskPrefix + "(\\d+)$");
     }
 }

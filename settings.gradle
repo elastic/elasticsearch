@@ -224,6 +224,13 @@ ciParts {
       partTaskPrefix = 'releaseTestCheckEsqlPart'
       directory = '.ci/test-parts/esql-release'
     }
+    // v<version>#bwcTestPartN split v<version>#bwcTest of whichever BWC version is requested
+    bwcTest {
+      partTaskPrefix = 'bwcTestPart'
+      rootTask = 'bwcTest'
+      directory = '.ci/test-parts/bwc'
+      versioned = true
+    }
   }
 }
 

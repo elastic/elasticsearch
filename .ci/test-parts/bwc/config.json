@@ -1,0 +1,11 @@
+{
+  "parts": 6,
+  "workers": 4,
+  "parallelProjectTasks": true,
+  "heavyTestLimit": 4,
+  "placeWithoutDurations": [
+    ":qa:stable-api:logging",
+    ":qa:stable-api:plugin-analysis-api",
+    ":qa:stable-api:plugin-api"
+  ]
+}

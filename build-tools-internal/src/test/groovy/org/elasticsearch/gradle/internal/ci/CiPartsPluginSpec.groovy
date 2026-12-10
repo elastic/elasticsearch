@@ -9,7 +9,9 @@
 
 package org.elasticsearch.gradle.internal.ci
 
+import org.elasticsearch.gradle.Version
 import org.elasticsearch.gradle.fixtures.AbstractProjectBuilderPluginSpec
+import org.elasticsearch.gradle.internal.BwcVersions
 import org.elasticsearch.gradle.internal.info.BuildParameterExtension
 import org.elasticsearch.gradle.internal.info.BuildParameterService
 import org.elasticsearch.gradle.internal.util.ParamsUtils
@@ -21,12 +23,13 @@ import spock.lang.TempDir
 
 class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
 
-    static final CiPartSuite CHECK = new CiPartSuite("check", "checkPart", "check", ".ci/test-parts", true, "generateCiPartAssignment")
+    static final CiPartSuite CHECK = new CiPartSuite("check", "checkPart", "check", ".ci/test-parts", true, false, "generateCiPartAssignment")
     static final CiPartSuite BC_UPGRADE = new CiPartSuite(
         "bcUpgradeTest",
         "bcUpgradeTestPart",
         "bcUpgradeTest",
         ".ci/test-parts/bc-upgrade",
+        false,
         false,
         "generateBcUpgradeTestPartAssignment"
     )
@@ -36,8 +39,10 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
         null,
         ".ci/test-parts/esql-release",
         false,
+        false,
         "generateEsqlReleaseTestPartAssignment"
     )
+    static final CiPartSuite BWC = new CiPartSuite("bwcTest", "bwcTestPart", "bwcTest", ".ci/test-parts/bwc", false, true, "generateBwcTestPartAssignment")
 
     @TempDir
     File workspace
@@ -61,9 +66,11 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
             [(":lib"): 2],
             [(":lib"): ["releaseTestCheckRest", "releaseTestCheckGone"]]
         ).toJson()
+        new File(workspace, ".ci/test-parts/bwc").mkdirs()
+        new File(workspace, BWC.assignmentFile()).text = new CiPartAssignment(2, [(":lib"): 1]).toJson()
         rootProject = buildProject("elasticsearch", null, workspace)
         // what CiPartsSettingsPlugin registers from the ciParts block of settings.gradle
-        CiPartSuitesService.register(rootProject.gradle, [CHECK, BC_UPGRADE, ESQL_RELEASE])
+        CiPartSuitesService.register(rootProject.gradle, [CHECK, BC_UPGRADE, ESQL_RELEASE, BWC])
         project = buildProject("lib", rootProject)
         project.pluginManager.apply(JavaPlugin)
         project.tasks.register("internalClusterTest", Test)
@@ -237,6 +244,70 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
         (1..2).every { dependencies(other, it, "releaseTestCheckEsqlPart").isEmpty() }
     }
 
+    def "BWC part tasks are created per version on request"() {
+        given:
+        registerBwcTasks("9.1.0")
+        applyPlugin(project)
+
+        expect:
+        dependencies("v9.1.0#bwcTestPart", 1) == [":lib:v9.1.0#bwcTest"] as Set
+        dependencies("v9.1.0#bwcTestPart", 2) == [] as Set
+        project.tasks.findByName("v9.1.0#bwcTestPart3") == null
+        // a version this project has no BWC tasks for
+        dependencies("v9.2.0#bwcTestPart1", 0) == [] as Set
+        dependencies("v9.2.0#bwcTestPart2", 0) == [] as Set
+    }
+
+    def "a BWC part task of a version the build does not know fails the build"() {
+        given:
+        registerBwcTasks("9.1.0")
+        registerBuildParams(true, bwcVersions("8.18.0", "8.19.0", "9.0.0", "9.1.0", "9.2.0"))
+        applyPlugin(project)
+
+        when:
+        project.tasks.getByName("v1.2.3#bwcTestPart1")
+
+        then:
+        def e = thrown(Exception)
+        rootCause(e).message ==
+            "Cannot run [v1.2.3#bwcTestPart1]: [1.2.3] is not a BWC version of this build, which has [8.18.0, 8.19.0, 9.0.0, 9.1.0, 9.2.0]"
+    }
+
+    def "a BWC part task of a version the build knows works with or without BWC tasks for it"() {
+        given:
+        registerBwcTasks("9.1.0")
+        registerBuildParams(true, bwcVersions("8.18.0", "8.19.0", "9.0.0", "9.1.0", "9.2.0"))
+        applyPlugin(project)
+
+        expect:
+        dependencies("v9.1.0#bwcTestPart", 1) == [":lib:v9.1.0#bwcTest"] as Set
+        dependencies("v9.1.0#bwcTestPart", 2) == [] as Set
+        dependencies("v9.2.0#bwcTestPart1", 0) == [] as Set
+        // a part out of range is still no task, whatever the version
+        project.tasks.findByName("v1.2.3#bwcTestPart3") == null
+    }
+
+    def "a project outside the BWC assignment that has bwcTest runs it in the part its path hashes to only"() {
+        given:
+        def other = buildProject("other", rootProject)
+        other.tasks.register("v9.1.0#bwcTest", Test)
+        applyPlugin(other)
+        def assignment = CiPartAssignment.parse(new File(workspace, BWC.assignmentFile()).text)
+        int home = assignment.homePart(":other")
+
+        expect:
+        assignment.places(":other") == false
+        (1..2).findAll { dependencies(other, it, "v9.1.0#bwcTestPart").contains(":other:v9.1.0#bwcTest") } == [home]
+        (1..2).collectMany { dependencies(other, it, "v9.1.0#bwcTestPart") as List } == [":other:v9.1.0#bwcTest"]
+    }
+
+    def "requested BWC parts are read for any version"() {
+        expect:
+        CiPartsPlugin.requestedParts(BWC, ["v9.1.0#bwcTestPart2", ":qa:v8.19.10#bwcTestPart1", "v9.1#bwcTestPart3", "checkPart1"]) ==
+            [1, 2] as Set
+        CiPartsPlugin.requestedParts(CHECK, ["checkPart1", "v9.1.0#bwcTestPart2"]) == [1] as Set
+    }
+
     def "part tasks of two suites cannot be requested in one build"() {
         given:
         project.gradle.startParameter.taskNames = ["checkPart1", "bcUpgradeTestPart1"]
@@ -255,18 +326,34 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
         p.pluginManager.apply(LifecycleBasePlugin)
     }
 
+    private void registerBwcTasks(String version) {
+        def yaml = project.tasks.register("v${version}#yamlBwcTest", Test)
+        project.tasks.register("v${version}#bwcTest", Test) { dependsOn yaml }
+    }
+
     private int homeOf(String projectPath) {
         return CiPartAssignment.parse(new File(workspace, BC_UPGRADE.assignmentFile()).text).homePart(projectPath)
     }
 
     /** Registers the build parameters service that elasticsearch.global-build-info registers in real builds. */
-    private void registerBuildParams(boolean snapshotBuild) {
+    private void registerBuildParams(boolean snapshotBuild, BwcVersions bwcVersions = null) {
         BuildParameterExtension params = Stub(BuildParameterExtension) {
             getSnapshotBuild() >> snapshotBuild
+            getBwcVersions() >> bwcVersions
         }
         project.gradle.sharedServices.registerIfAbsent(ParamsUtils.BUILD_PARAMS_SERVICE_NAME, BuildParameterService) { spec ->
             spec.parameters.buildParams.set(params)
         }
+    }
+
+    /** The BWC versions of a build whose current version is the last of {@code versions}. */
+    private static BwcVersions bwcVersions(String... versions) {
+        List<Version> all = versions.collect { Version.fromString(it) }
+        return new BwcVersions(all.last(), all, [])
+    }
+
+    private static Throwable rootCause(Throwable e) {
+        return e.cause == null ? e : rootCause(e.cause)
     }
 
     private Set<String> dependencies(int part) {
@@ -278,7 +365,7 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
     }
 
     private static Set<String> dependencies(Project p, int part, String prefix = "checkPart") {
-        def task = p.tasks.getByName("$prefix$part")
+        def task = p.tasks.getByName(part == 0 ? prefix : "$prefix$part")
         return task.taskDependencies.getDependencies(task).collect { it.path } as Set
     }
 }

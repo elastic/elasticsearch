@@ -19,6 +19,14 @@ export const SHARED_PREREQUISITE_TYPES = new Set([
   "org.gradle.language.jvm.tasks.ProcessResources",
 ]);
 
+/** Stands for the BWC version in the BWC suite's assignment keys, as in CiPartsPlugin: `:qa:rolling-upgrade:v{V}#bwcTest`. */
+export const VERSION_PLACEHOLDER = "{V}";
+
+const VERSIONED_PATH = /:v(\d+\.\d+\.\d+)#/;
+
+/** The assignment key of a BWC test task path: its version replaced by VERSION_PLACEHOLDER. Other paths stay as they are. */
+export const versionKey = (taskPath: string): string => taskPath.replace(VERSIONED_PATH, `:v${VERSION_PLACEHOLDER}#`);
+
 /** Which projects' non-test work a suite's parts run. */
 export type ProjectWork = "all" | "withTests" | "none";
 
@@ -101,6 +109,32 @@ export const buildDurations = (inputs: DurationInputs): Durations => {
     projects: round(projectSeconds(inputs.taskRows, inputs.projectWork, tests)),
   };
 };
+
+// One assignment serves every BWC version (CiPartsPlugin's BWC suite), so the BWC suite's rows are folded by key before
+// anything else sees them. The slowest version's duration is kept rather than a mix, so the plan fits every version.
+// Keeping the slowest version's duration per key is conservative: it can overstate any single version's load, so plans
+// are pessimistic for the faster versions.
+
+const foldByKey = <T>(rows: T[], keyOf: (row: T) => string, ms: (row: T) => number, rekey: (row: T) => T): T[] => {
+  const folded = new Map<string, T>();
+  for (const row of rows) {
+    const key = keyOf(row);
+    const current = folded.get(key);
+    if (current === undefined || ms(row) > ms(current)) {
+      folded.set(key, rekey(row));
+    }
+  }
+  return [...folded.values()];
+};
+
+/** One task row per key and type, the slowest version's. */
+export const versionedTaskRows = (rows: TaskRow[]): TaskRow[] =>
+  foldByKey(
+    rows,
+    (r) => JSON.stringify([versionKey(r.path), r.type]),
+    (r) => r.p50Ms,
+    (r) => ({ ...r, path: versionKey(r.path) })
+  );
 
 /** Same layout as the checked-in files, so refreshes produce small diffs. */
 export const formatDurations = (durations: Durations): string => JSON.stringify(durations, null, 1) + "\n";

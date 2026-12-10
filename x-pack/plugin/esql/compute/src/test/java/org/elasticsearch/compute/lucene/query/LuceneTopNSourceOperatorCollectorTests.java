@@ -401,8 +401,6 @@ public class LuceneTopNSourceOperatorCollectorTests extends ComputeTestCase {
                 () -> 0L,
                 QueryWarnings.EMIT
             );
-            assertThat("the segment is split into slices", factory.sliceQueue.totalSlices(), greaterThan(1));
-
             List<SortKeys> expected = new ArrayList<>();
             for (ScoreDoc scoreDoc : ctx.searcher().search(query, limit, new Sort(SortField.FIELD_SCORE, FIELD_SORT), true).scoreDocs) {
                 expected.add(sortKeys(sort, shardReader, scoreDoc.doc, scoreDoc.score));
@@ -416,6 +414,8 @@ public class LuceneTopNSourceOperatorCollectorTests extends ComputeTestCase {
                     actual.add(sortKeys(sort, shardReader, doc, (float) scores.getDouble(p)));
                 }
             }
+            // The drivers slice the shard when they first read it, so the slices are only counted once they ran
+            assertThat("the segment is split into slices", factory.sliceQueue.totalSlices(), greaterThan(1));
             Collections.sort(expected);
             Collections.sort(actual);
             assertThat(sort.toString(), actual.size(), greaterThanOrEqualTo(limit));

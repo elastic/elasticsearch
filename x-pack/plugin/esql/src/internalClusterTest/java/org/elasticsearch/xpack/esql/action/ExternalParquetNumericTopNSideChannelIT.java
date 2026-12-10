@@ -16,6 +16,8 @@ import org.apache.parquet.hadoop.example.ExampleParquetWriter;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
@@ -29,9 +31,13 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.tasks.CancellableTask;
+import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.transport.AbstractTransportRequest;
+import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -70,6 +76,9 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntFunction;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
@@ -307,37 +316,72 @@ public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDat
                 Map.of()
             );
             EsqlExecutionInfo execInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
-            CancellableTask rootTask = new CancellableTask(
-                randomNonNegativeLong(),
-                "direct",
-                "compute",
-                "test",
-                TaskId.EMPTY_TASK_ID,
-                Map.of()
-            );
 
             String node = internalCluster().getNodeNames()[0];
             ComputeService computeService = internalCluster().getInstance(TransportEsqlQueryAction.class, node).computeService();
             ThreadPool threadPool = internalCluster().getInstance(ThreadPool.class, node);
+            TaskManager taskManager = internalCluster().getInstance(TransportService.class, node).getTaskManager();
+            CancellableTask rootTask = (CancellableTask) taskManager.register("direct", "compute", new AbstractTransportRequest() {
+                @Override
+                public Task createTask(long id, String type, String action, TaskId parentTaskId, Map<String, String> headers) {
+                    return new CancellableTask(id, type, action, "test", parentTaskId, headers);
+                }
+            });
             PlainActionFuture<Result> future = new PlainActionFuture<>();
-            threadPool.executor(ThreadPool.Names.SEARCH)
-                .execute(
-                    () -> computeService.execute(
-                        "collapsed-" + randomAlphaOfLength(8),
-                        rootTask,
-                        computeService.createFlags(),
-                        outerTopN,
-                        config,
-                        FoldContext.small(),
-                        execInfo,
-                        new PlanTimeProfile(),
-                        null,
-                        future
-                    )
-                );
+            AtomicBoolean abandoned = new AtomicBoolean(false);
+            AtomicReference<Result> ownedResult = new AtomicReference<>();
+            ActionListener<Result> listener = new ActionListener<>() {
+                @Override
+                public void onResponse(Result result) {
+                    if (result == null) {
+                        future.onResponse(null);
+                        return;
+                    }
+                    if (abandoned.get()) {
+                        Releasables.closeExpectNoException(result.pages());
+                        future.onResponse(null);
+                        return;
+                    }
+                    if (ownedResult.compareAndSet(null, result) == false) {
+                        Releasables.closeExpectNoException(result.pages());
+                        future.onFailure(new IllegalStateException("duplicate compute result"));
+                        return;
+                    }
+                    if (abandoned.get() && ownedResult.compareAndSet(result, null)) {
+                        Releasables.closeExpectNoException(result.pages());
+                        future.onResponse(null);
+                        return;
+                    }
+                    future.onResponse(result);
+                }
 
-            Result result = future.actionGet(LONG_TIMEOUT);
+                @Override
+                public void onFailure(Exception e) {
+                    future.onFailure(e);
+                }
+            };
+            boolean submitted = false;
             try {
+                threadPool.executor(ThreadPool.Names.SEARCH)
+                    .execute(
+                        ActionRunnable.wrap(
+                            listener,
+                            l -> computeService.execute(
+                                "collapsed-" + randomAlphaOfLength(8),
+                                rootTask,
+                                computeService.createFlags(),
+                                outerTopN,
+                                config,
+                                FoldContext.small(),
+                                execInfo,
+                                new PlanTimeProfile(),
+                                null,
+                                l
+                            )
+                        )
+                    );
+                submitted = true;
+                Result result = future.actionGet(LONG_TIMEOUT);
                 assertSingleFileStatsTop10(extractRows(result.pages()), grpSuffix);
                 var completionInfo = result.completionInfo();
                 assertCollapsedSingleSplitPlan(completionInfo.planProfiles(), completionInfo.driverProfiles());
@@ -366,7 +410,29 @@ public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDat
                     );
                 }
             } finally {
-                Releasables.closeExpectNoException(result.pages());
+                abandoned.set(true);
+                Result held = ownedResult.getAndSet(null);
+                if (held != null) {
+                    Releasables.closeExpectNoException(held.pages());
+                }
+                if (submitted && future.isDone() == false) {
+                    taskManager.cancelTaskAndDescendants(rootTask, "test finished or timed out", false, ActionListener.noop());
+                    boolean interrupted = Thread.interrupted();
+                    try {
+                        future.get(LONG_TIMEOUT.millis(), TimeUnit.MILLISECONDS);
+                    } catch (Exception ignored) {
+                        // Best-effort drain before deleting the Parquet fixture; original test failure or timeout propagates.
+                    } finally {
+                        if (interrupted) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                    Result lateHeld = ownedResult.getAndSet(null);
+                    if (lateHeld != null) {
+                        Releasables.closeExpectNoException(lateHeld.pages());
+                    }
+                }
+                taskManager.unregister(rootTask);
             }
         } finally {
             Files.deleteIfExists(file);

@@ -13,6 +13,7 @@ import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.LayeredMap;
 import org.elasticsearch.common.util.Maps;
+import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.test.AbstractChunkedSerializingTestCase;
@@ -88,6 +89,7 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
         assertThat(clusterInfo.getEstimatedIndexHeapUsage(shardId.getIndex()), equalTo(100L));
     }
 
+    @SuppressForbidden(reason = "reflectively compares every field, including private ones, to verify toBuilder() copies them all")
     public void testToBuilderCopiesAllFields() throws IllegalAccessException {
         final var clusterInfo = randomClusterInfo();
         final var copy = clusterInfo.toBuilder().build();

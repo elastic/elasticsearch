@@ -16,14 +16,11 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
-import org.apache.lucene.store.MMapDirectory;
-import org.apache.lucene.store.NIOFSDirectory;
 import org.elasticsearch.common.util.ArrayUtils;
 import org.elasticsearch.simdvec.AshScorer;
 import org.elasticsearch.simdvec.BaseVectorizationTests;
 import org.elasticsearch.simdvec.BulkMask;
 import org.elasticsearch.simdvec.ScoringQuery;
-import org.elasticsearch.xpack.searchablesnapshots.store.SearchableSnapshotDirectoryFactory;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -43,12 +40,6 @@ public class ESNextAshVectorsScorerTests extends BaseVectorizationTests {
     private final DirectoryType directoryType;
     private final int bitsPerDim;
     private final int queryBitsPerDim;
-
-    public enum DirectoryType {
-        NIOFS,
-        MMAP,
-        SNAP
-    }
 
     public ESNextAshVectorsScorerTests(DirectoryType directoryType, int bitsPerDim, int queryBitsPerDim) {
         this.directoryType = directoryType;
@@ -117,7 +108,7 @@ public class ESNextAshVectorsScorerTests extends BaseVectorizationTests {
             queryQuantized = randomByteArrayOfLength(queryBitsPerDim * planeBytes);
         }
 
-        try (Directory dir = newParametrizedDirectory()) {
+        try (Directory dir = newParametrizedDirectory(directoryType)) {
             try (IndexOutput out = dir.createOutput("test_ash.bin", IOContext.DEFAULT)) {
                 for (int i = 0; i < numVectors; i++) {
                     out.writeBytes(packedCodes[i], 0, packedCodeBytes);
@@ -195,7 +186,7 @@ public class ESNextAshVectorsScorerTests extends BaseVectorizationTests {
         }
         byte[] queryQuantized = queryBitsPerDim > 0 ? randomByteArrayOfLength(queryBitsPerDim * planeBytes) : null;
 
-        try (Directory dir = newParametrizedDirectory()) {
+        try (Directory dir = newParametrizedDirectory(directoryType)) {
             try (IndexOutput out = dir.createOutput("test_ash_masked.bin", IOContext.DEFAULT)) {
                 for (int i = 0; i < numVectors; i++) {
                     out.writeBytes(randomByteArrayOfLength(packedCodeBytes), 0, packedCodeBytes);
@@ -289,7 +280,7 @@ public class ESNextAshVectorsScorerTests extends BaseVectorizationTests {
             queryQuantized = randomByteArrayOfLength(queryBitsPerDim * planeBytes);
         }
 
-        try (Directory dir = newParametrizedDirectory()) {
+        try (Directory dir = newParametrizedDirectory(directoryType)) {
             // Write the same vector twice (one for single, one for bulk)
             try (IndexOutput out = dir.createOutput("test_ash_single.bin", IOContext.DEFAULT)) {
                 out.writeBytes(packedCode, 0, packedCodeBytes);
@@ -341,11 +332,4 @@ public class ESNextAshVectorsScorerTests extends BaseVectorizationTests {
         return "(directoryType=" + directoryType + ", D" + bitsPerDim + "Q" + queryBitsPerDim + ")";
     }
 
-    private Directory newParametrizedDirectory() throws IOException {
-        return switch (directoryType) {
-            case NIOFS -> new NIOFSDirectory(createTempDir());
-            case MMAP -> new MMapDirectory(createTempDir());
-            case SNAP -> SearchableSnapshotDirectoryFactory.newDirectory(createTempDir());
-        };
-    }
 }

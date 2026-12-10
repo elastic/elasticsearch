@@ -112,6 +112,30 @@ public class ES95TSDBDocValuesFormatTests extends AbstractTSDBDocValuesFormatTes
         return codecWithOptimizedMerge;
     }
 
+    @Override
+    protected Codec getCodecWithPrefixPartitions(boolean writePrefixPartitions) {
+        final DocValuesFormat format = new ES95TSDBDocValuesFormat(
+            128,
+            16,
+            false,
+            BinaryDVCompressionMode.COMPRESSED_ZSTD_LEVEL_1,
+            true,
+            NUMERIC_BLOCK_SHIFT,
+            writePrefixPartitions,
+            ES95TSDBDocValuesFormat.BINARY_DV_BLOCK_BYTES_THRESHOLD_DEFAULT,
+            ES95TSDBDocValuesFormat.BINARY_DV_BLOCK_COUNT_THRESHOLD_DEFAULT,
+            NumericCodecFactory.DEFAULT,
+            ES95NumericFieldReader::defaultFallbackDecoder,
+            null
+        );
+        return new Elasticsearch93Lucene104Codec() {
+            @Override
+            public DocValuesFormat getDocValuesFormatForField(String field) {
+                return format;
+            }
+        };
+    }
+
     /**
      * The other tests in this class index without a primary sort, so they never reach the ordinal-range
      * layout of the sorted ordinal stream. This drives the ES95 wiring of {@link ES95TSDBDocValuesFormat#SORTED_CODEC} through

@@ -254,6 +254,43 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
     }
 
     /**
+     * Deep copy this array and return a new independent instance
+     */
+    public BytesRefArray deepCopy() {
+        final BytesRefArray copy = new BytesRefArray(size, bigArrays, lastOffset);
+        boolean success = false;
+        try {
+            long remaining = bytes.size();
+            for (int p = 0; remaining > 0; p++) {
+                final int length = (int) Math.min(remaining, bytes.pages[p].length);
+                copy.bytes.append(bytes.pages[p], 0, length);
+                remaining -= length;
+            }
+            if (intOffsets != null) {
+                copy.intOffsets = new IntOffsets(bigArrays, intOffsets.size);
+                for (long i = 0; i < intOffsets.size; i++) {
+                    copy.intOffsets.append(intOffsets.get(i));
+                }
+            }
+            if (longOffsets != null) {
+                copy.longOffsets = new LongOffsets(bigArrays, longOffsets.size);
+                for (long i = 0; i < longOffsets.size; i++) {
+                    copy.longOffsets.append(longOffsets.get(i));
+                }
+            }
+            copy.fixedLength = fixedLength;
+            copy.lastOffset = lastOffset;
+            copy.size = size;
+            success = true;
+            return copy;
+        } finally {
+            if (success == false) {
+                copy.close();
+            }
+        }
+    }
+
+    /**
      * Truncates this array to {@code newSize} elements, discarding all elements at index
      * {@code >= newSize} and rolling the byte storage back to the end of element
      * {@code newSize - 1}. Subsequent appends overwrite the discarded bytes. No-op when
@@ -314,6 +351,37 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
             prev = curr;
         }
         return max;
+    }
+
+    /**
+     * Decides whether one contiguous slice of this array's backing storage, {@code bytes[offset, offset + length)},
+     * has some property. The slice is the data under test, not a pattern to search for. The property is fixed by
+     * the implementation (for example "does the slice contain a line-terminator lead byte?"). The slice is shared
+     * storage, so the implementation must not modify it or keep a reference to it. See {@link #anyBackingRun}.
+     */
+    @FunctionalInterface
+    public interface BackingRunPredicate {
+        /**
+         * @return {@code true} if the slice has the property being looked for
+         */
+        boolean test(byte[] bytes, int offset, int length);
+    }
+
+    /**
+     * Passes each contiguous run of bytes that backs this array's values to {@code predicate}, stopping at the
+     * first run it accepts. Returns {@code true} if {@code predicate} accepted a run, otherwise {@code false}.
+     *
+     * <p> This lets a caller answer a question about <em>every</em> value at once (for example "does any value
+     * contain a line-terminator lead byte?") with a few long, predictable scans rather than one short scan per
+     * value.
+     *
+     * <p> The runs are the underlying storage pages, so a value can be split across two runs and the runs
+     * do not respect value boundaries. The predicate must therefore only ask questions whose answer for a
+     * whole run can't be changed by where the values begin and end, such as "is this byte present". Every
+     * byte of every value is covered by exactly one run; no other bytes are.
+     */
+    public boolean anyBackingRun(BackingRunPredicate predicate) {
+        return bytes.anyBackingRun(predicate);
     }
 
     public boolean bytesEqual(long id, BytesRef other) {
@@ -762,6 +830,18 @@ public final class BytesRefArray extends AbstractRefCounted implements Accountab
                 out.writeBytes(pages[p], 0, chunk);
                 remaining -= chunk;
             }
+        }
+
+        boolean anyBackingRun(BackingRunPredicate predicate) {
+            long remaining = size();
+            for (int p = 0; p < pageCount && remaining > 0; p++) {
+                int chunk = (int) Math.min(remaining, pages[p].length);
+                if (predicate.test(pages[p], 0, chunk)) {
+                    return true;
+                }
+                remaining -= chunk;
+            }
+            return false;
         }
 
         public void append(byte[] src, int offset, int len) {

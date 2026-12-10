@@ -24,6 +24,8 @@ import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.indices.EmptySystemIndices;
 import org.elasticsearch.test.ESTestCase;
 
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.action.support.IndicesOptions.ConcreteTargetOptions.ERROR_WHEN_UNAVAILABLE_TARGETS;
@@ -102,6 +104,66 @@ public class DatasetResolutionServiceTests extends ESTestCase {
         );
         assertThat(result.datasets().length, equalTo(1));
         assertThat(result.datasets()[0].name(), equalTo(datasetName));
+    }
+
+    /** {@code _all} means every dataset, as {@code *} does: it is not the name of a dataset, and a regular index is not one. */
+    public void testAllResolvesToTheSameDatasetsAsAWildcard() {
+        Dataset first = new Dataset("logs_a", new DataSourceReference("s3_logs"), "s3://bucket/a/*.json.gz", null, Map.of());
+        Dataset second = new Dataset("logs_b", new DataSourceReference("s3_logs"), "s3://bucket/b/*.json.gz", null, Map.of());
+        IndexMetadata regularIndex = IndexMetadata.builder("a_regular_index")
+            .settings(settings(IndexVersion.current()))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .build();
+        ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT)
+            .putProjectMetadata(
+                ProjectMetadata.builder(ProjectId.DEFAULT)
+                    .put(regularIndex, false)
+                    .datasets(Map.of("logs_a", first, "logs_b", second))
+                    .build()
+            )
+            .build();
+
+        DatasetResolutionService service = newService();
+        DatasetResolutionService.DatasetResolutionResult all = service.resolveDatasets(
+            clusterState.projectState(ProjectId.DEFAULT),
+            new String[] { "_all" },
+            DATASET_OPTIONS,
+            null
+        );
+        DatasetResolutionService.DatasetResolutionResult wildcard = service.resolveDatasets(
+            clusterState.projectState(ProjectId.DEFAULT),
+            new String[] { "*" },
+            DATASET_OPTIONS,
+            null
+        );
+
+        assertThat(Arrays.stream(all.datasets()).map(Dataset::name).sorted().toList(), equalTo(List.of("logs_a", "logs_b")));
+        assertThat(
+            Arrays.stream(all.datasets()).map(Dataset::name).sorted().toList(),
+            equalTo(Arrays.stream(wildcard.datasets()).map(Dataset::name).sorted().toList())
+        );
+    }
+
+    /** With no dataset at all, {@code _all} matches nothing instead of failing as an unknown dataset, like a wildcard. */
+    public void testAllWithoutDatasetsMatchesNothing() {
+        IndexMetadata regularIndex = IndexMetadata.builder("a_regular_index")
+            .settings(settings(IndexVersion.current()))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .build();
+        ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT)
+            .putProjectMetadata(ProjectMetadata.builder(ProjectId.DEFAULT).put(regularIndex, false).build())
+            .build();
+
+        DatasetResolutionService.DatasetResolutionResult result = newService().resolveDatasets(
+            clusterState.projectState(ProjectId.DEFAULT),
+            new String[] { "_all" },
+            DATASET_OPTIONS,
+            null
+        );
+
+        assertThat(result.datasets().length, equalTo(0));
     }
 
     private static DatasetResolutionService newService() {

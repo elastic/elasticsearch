@@ -7,9 +7,13 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.elasticsearch.Build;
 import org.elasticsearch.cluster.metadata.DatasetFieldMapping;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -135,8 +139,9 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
     }
 
     /**
-     * A row-reading query over the same glob. Resolution and split discovery each hold a listing extent, so this
-     * covers the second of the two listings the subsystem performs.
+     * A row-reading {@code LIMIT} over the same hive glob. Schema listing is one {@code listObjects};
+     * paged split discovery does not reuse that cache, so LIMIT pays one extra {@code listObjectsPage}.
+     * A discarded bounded pass that then re-lists unbounded would be two {@code listObjects} and zero pages.
      */
     public void testRowReadingQueryDoesNotListRepeatedly() throws Exception {
         String dataset = registerCountingDataset("pass_rows", PADDING_FOLDERS);
@@ -148,10 +153,11 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
         }
 
         assertThat(
-            "resolution and split discovery must not each pay a discarded bounded pass",
+            "schema listing plus one paged LIMIT LIST; not a discarded unbounded re-list",
             CountingStorageProvider.listingPasses(),
-            equalTo(1L)
+            equalTo(2L)
         );
+        assertThat("the extra pass is a LIST page", CountingStorageProvider.listingPages(), equalTo(1L));
     }
 
     /**
@@ -283,6 +289,53 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
     }
 
     /**
+     * The other direction from {@link #testAnEntryWiderThanTheBoundIsNotServed}: a bounded listing that
+     * drained the glob <em>is</em> the dataset, so a later unbounded query must not list again.
+     */
+    public void testACompleteBoundedListingAnswersALaterUnboundedQuery() throws Exception {
+        String dataset = registerCountingDataset("pass_bounded_then_unbounded", PADDING_FOLDERS);
+        String coordinator = internalCluster().getNodeNames()[0];
+
+        CountingStorageProvider.reset();
+        query(coordinator, "FROM " + dataset + " | LIMIT 0").close();
+        assertThat("the cold bounded query listed", CountingStorageProvider.listingPasses(), greaterThan(0L));
+
+        CountingStorageProvider.reset();
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | STATS c = COUNT(*)")) {
+            assertThat(getValuesList(response).get(0).get(0), equalTo((long) MATCHING_FOLDERS));
+        }
+        assertThat(
+            "a bounded listing that drained the glob is the dataset; the aggregate must not list again",
+            CountingStorageProvider.listingPasses(),
+            equalTo(0L)
+        );
+        assertThat("and must not ask for directory children", CountingStorageProvider.childListings(), equalTo(0L));
+    }
+
+    /**
+     * A bounded listing that stopped short must not be offered as the dataset. Paired with
+     * {@link #testACompleteBoundedListingAnswersALaterUnboundedQuery}: either test alone passes against a
+     * rule that always aliases or never does.
+     */
+    public void testATruncatedBoundedListingDoesNotAnswerALaterUnboundedQuery() throws Exception {
+        String dataset = registerCountingDataset("pass_truncated_then_unbounded", 0, Map.of("partition_sample_size", 3));
+        String coordinator = internalCluster().getNodeNames()[0];
+
+        query(coordinator, "FROM " + dataset + " | LIMIT 0").close();
+
+        CountingStorageProvider.reset();
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | STATS c = COUNT(*)")) {
+            assertThat(getValuesList(response).get(0).get(0), equalTo((long) MATCHING_FOLDERS));
+        }
+        assertThat(
+            "a prefix of three files cannot answer an aggregate over nine; the aggregate must list as if cold",
+            CountingStorageProvider.listingPasses(),
+            equalTo((long) MATCHING_FOLDERS)
+        );
+        assertThat("and the fan-out must ask for directory children", CountingStorageProvider.childListings(), greaterThan(0L));
+    }
+
+    /**
      * A glob that matches nothing must still list once; a mistyped glob used to cost two full listings.
      * <p>
      * One pass suffices because a drain that exhausted its prefix saw every key under it, so an empty result is the
@@ -395,12 +448,89 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
     }
 
     /**
+     * A coordinator-only paged STATS issues one LIST page per listing page and does not relist.
+     */
+    public void testPagedStatsListsOncePerPage() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        Path dir = createTempDir();
+        int files = 6;
+        for (int f = 0; f < files; f++) {
+            Files.writeString(dir.resolve(String.format(Locale.ROOT, "part-%04d.csv", f)), "id,v\n" + f + ",x\n");
+        }
+        String glob = CountingStorageProvider.location(dir) + "/*.csv";
+        String dataset = registerDataset("paged_stats_list", glob, Map.of("format", "csv", "schema_resolution", "first_file_wins"));
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        QueryPragmas paged = new QueryPragmas(
+            Settings.builder()
+                .put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), true)
+                .put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only")
+                .build()
+        );
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | STATS c = COUNT(*)", paged)) {
+            assertThat(getValuesList(response).get(0).get(0), equalTo((long) files));
+        }
+        assertThat("one LIST per page, no relist", CountingStorageProvider.listingPages(), equalTo(3L));
+    }
+
+    /**
+     * An unfiltered scan whose schema listing is a {@code first_file_wins} prefix must fan out on the
+     * <em>scan</em> rail, not only at schema time. {@code SORT} is reducing so it does not page today;
+     * {@code external_distribution=round_robin} pins {@code requestPagedListing} false so a later Step 2
+     * that pages reducing plans cannot divert this into paged LIST pages. The schema is a one-file
+     * sample, and Phase-2 lists the rest. Passes follow matching folders, padding does not add any,
+     * and a repeat is a cache hit.
+     */
+    public void testAnUnfilteredScanDoesNotListOncePerPartitionFolder() throws Exception {
+        String dataset = registerCountingDataset("scan_fanout", PADDING_FOLDERS, Map.of("partition_sample_size", 1));
+        String coordinator = internalCluster().getNodeNames()[0];
+        QueryPragmas keepEager = new QueryPragmas(
+            Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "round_robin").build()
+        );
+
+        query(coordinator, "FROM " + dataset + " | LIMIT 0").close();
+
+        CountingStorageProvider.reset();
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | SORT id", keepEager)) {
+            List<Integer> ids = getValuesList(response).stream().map(row -> (Integer) row.get(0)).toList();
+            assertThat(ids, equalTo(List.of(1, 2, 3, 4, 5, 6, 7, 8, 9)));
+        }
+        long coldPasses = CountingStorageProvider.listingPasses();
+        long coldChildren = CountingStorageProvider.childListings();
+
+        CountingStorageProvider.reset();
+        query(coordinator, "FROM " + dataset + " | SORT id", keepEager).close();
+        long warmPasses = CountingStorageProvider.listingPasses();
+        long warmChildren = CountingStorageProvider.childListings();
+
+        assertThat(
+            "the scan drains one matching folder per pass, not padding siblings the glob cannot match",
+            coldPasses,
+            equalTo((long) MATCHING_FOLDERS)
+        );
+        assertThat("the fan-out asks for the prefix's children", coldChildren, greaterThan(0L));
+        assertThat("a repeat scan is served from the listing cache", warmPasses, equalTo(0L));
+        assertThat("and a repeat asks for none", warmChildren, equalTo(0L));
+    }
+
+    /**
      * Runs {@code query} on a named node. The listing cache is a per-node singleton and the resolver runs on
      * whichever node coordinates, so a test that counts listings has to pin the coordinator or it counts a
      * different node's work from one run to the next.
      */
     private EsqlQueryResponse query(String coordinator, String query) {
-        return client(coordinator).execute(EsqlQueryAction.INSTANCE, syncEsqlQueryRequest(query)).actionGet();
+        return query(coordinator, query, null);
+    }
+
+    private EsqlQueryResponse query(String coordinator, String query, @Nullable QueryPragmas pragmas) {
+        EsqlQueryRequest request = syncEsqlQueryRequest(query);
+        if (pragmas != null) {
+            request.pragmas(pragmas).acceptedPragmaRisks(true);
+        }
+        return client(coordinator).execute(EsqlQueryAction.INSTANCE, request).actionGet();
     }
 
     private static List<String> columnsOf(EsqlQueryResponse response) {

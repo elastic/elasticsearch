@@ -8,6 +8,8 @@
 package org.elasticsearch.xpack.stateless.memory;
 
 import org.elasticsearch.cluster.ClusterChangedEvent;
+import org.elasticsearch.cluster.ClusterInfo;
+import org.elasticsearch.cluster.ClusterInfoSimulator;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateListener;
 import org.elasticsearch.cluster.EstimatedHeapUsageStats;
@@ -41,6 +43,7 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.AutoscalingMissedIndicesUpdateException;
 import org.elasticsearch.xpack.core.ml.inference.IngestModelMemoryProvider;
 import org.elasticsearch.xpack.stateless.MetricQuality;
+import org.elasticsearch.xpack.stateless.allocation.EstimatedHeapUsageAllocationDecider;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -53,7 +56,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
@@ -95,6 +97,9 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
      * This feature enables the calculation of a minimum threshold for adaptive shard memory estimation,
      * derived from StatelessMemoryMetricsService#MAX_HEAP_SIZE and ShardLimitValidator#SETTING_CLUSTER_MAX_SHARDS_PER_NODE.
      * As the shard count increases, this threshold drives automatic cluster sizing to accommodate the additional memory requirements.
+     * The threshold is applied only when generating estimates for autoscaling. Per-shard estimates used by allocation,
+     * the heap monitor, and the recovery gate stay at the unfloored value. This prevents an artificial floor blocking
+     * shard movements when the shards would actually fit on the nodes that are available.
      */
     public static final Setting<Boolean> ADAPTIVE_SHARD_MEMORY_ESTIMATION_MIN_THRESHOLD_ENABLED_SETTING = Setting.boolSetting(
         "memory_metrics.adaptive_min_threshold.enabled",
@@ -146,7 +151,7 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
     private final boolean selfReportedShardMemoryOverheadEnabled;
 
     /**
-     * Fixed per-index heap overhead used by {@link #getIndexMemoryOverhead()} (legacy node-base estimate).
+     * Fixed per-index heap overhead used by {@link #getNodeBaseHeapEstimateInBytes(int)} (legacy node-base estimate).
      * The object-size estimate from {@link #getIndexMetadataEstimatedHeapBytes()} is approximate
      * and expected to be lower than {@code INDEX_MEMORY_OVERHEAD} per index for typical index metadata.
      */
@@ -174,9 +179,8 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
      * </ul>
      */
     private final Map<ShardId, ShardMemoryMetrics> shardMemoryMetrics = new ConcurrentHashMap<>();
-    private volatile int totalIndices;
-    private final AtomicReference<IndexingOperationsMemoryRequirements> indexingOperationsHeapMemoryRequirementsRef =
-        new AtomicReference<>();
+    private final ExpiringLongValue indexingOperationsHeapMemoryRequirements = new ExpiringLongValue();
+    private final ExpiringLongValue largestIndexingOperation = new ExpiringLongValue();
 
     private final LongSupplier relativeTimeInNanosSupplier;
     private volatile boolean indexingOperationsMemoryMetricsEnabled;
@@ -231,6 +235,9 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
      * reach {@link org.elasticsearch.cluster.ClusterInfo#getNodeHeapMetrics()} and are read from there by
      * {@link org.elasticsearch.xpack.stateless.allocation.EstimatedHeapUsageAllocationDecider} and
      * {@link org.elasticsearch.xpack.stateless.allocation.EstimatedHeapUsageMonitor}.
+     * <p>
+     * Does not apply {@link #getAdaptiveShardMemoryEstimationMinThreshold(int)}. That floor is applied only by
+     * {@link #aggregateShardMetrics} for autoscaling tier totals.
      *
      * @param clusterState The cluster state used to determine which shard is where
      * @return A map of node id to node-heap-estimate objects
@@ -244,7 +251,10 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
         ShardHeapUsageEstimates shardHeapUsageEstimates
     ) {
         final long nonShardHeapUsage = Math.addExact(
-            Math.addExact(getNodeBaseHeapEstimateInBytes(), minimumRequiredHeapForAcceptingLargeIndexingOps()),
+            Math.addExact(
+                getNodeBaseHeapEstimateInBytes(clusterState.metadata().getTotalNumberOfIndices()),
+                minimumRequiredHeapForAcceptingLargeIndexingOps()
+            ),
             Math.addExact(mergeMemoryEstimation(), ingestModelHeapBytes())
         );
         final var calculated = NodeHeapUsageCalculator.calculateForRoutingNodes(clusterState, nonShardHeapUsage, shardHeapUsageEstimates);
@@ -258,10 +268,6 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
     public EstimatedHeapUsageStats getEstimatedHeapUsageStats(ClusterState clusterState) {
         final var shardHeapUsageEstimates = getShardHeapUsageEstimates();
         return new EstimatedHeapUsageStats(getPerNodeMemoryMetrics(clusterState, shardHeapUsageEstimates), shardHeapUsageEstimates);
-    }
-
-    public long getIndexMemoryOverhead() {
-        return INDEX_MEMORY_OVERHEAD * totalIndices;
     }
 
     /**
@@ -282,11 +288,6 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
         return -1;
     }
 
-    /** Derived from the master-only {@link #totalIndices}; node-local callers must use {@link #getNodeBaseHeapEstimateInBytes(int)}. */
-    public long getNodeBaseHeapEstimateInBytes() {
-        return getNodeBaseHeapEstimateInBytes(this.totalIndices);
-    }
-
     /**
      * The indexing node-level base heap estimate: a per-index overhead for every index in the cluster plus the workload overhead.
      */
@@ -302,7 +303,9 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
      * @param mergeMemoryEstimateBytes  pending-merge heap estimate; a future supplier must stay at or below the master's value
      * @param ingestModelHeapBytes      heap required to load ingest trained models
      * @param shardMappingSizes         the hosted shards' sizes
-     * @return the node's estimated heap usage
+     * @return the node's estimated heap usage. Shard heap does not include
+     * {@link #getAdaptiveShardMemoryEstimationMinThreshold(int)} as that floor is applied only by
+     * {@link #aggregateShardMetrics} for autoscaling tier totals.
      */
     public NodeHeapEstimates estimateNodeHeapUsage(
         DiscoveryNode localNode,
@@ -314,6 +317,7 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
     ) {
         assert localNode.getRoles().contains(DiscoveryNodeRole.INDEX_ROLE) : "This should only ever be called for indexing nodes";
         final long nowNanos = relativeTimeInNanos();
+        final long nodeBaseHeapEstimateInBytes = getNodeBaseHeapEstimateInBytes(totalIndices);
         final ShardHeapEstimator estimator = createShardHeapEstimator();
         final Map<ShardId, ShardAndIndexHeapUsage> shardHeapUsages = new HashMap<>();
         shardMappingSizes.forEach(
@@ -323,7 +327,7 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
             )
         );
         final long nonShardHeapUsage = Math.addExact(
-            Math.addExact(getNodeBaseHeapEstimateInBytes(totalIndices), largeIndexingOpsHeapBytes),
+            Math.addExact(nodeBaseHeapEstimateInBytes, largeIndexingOpsHeapBytes),
             Math.addExact(mergeMemoryEstimateBytes, ingestModelHeapBytes)
         );
         return NodeHeapUsageCalculator.calculateForShardEstimates(
@@ -349,13 +353,14 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
         if (indexingOperationsMemoryMetricsEnabled == false) {
             return 0;
         }
-        var indexingHeapMemoryRequirements = indexingOperationsHeapMemoryRequirementsRef.get();
-        if (indexingHeapMemoryRequirements == null || indexingHeapMemoryRequirements.validUntil() < relativeTimeInNanos()) {
-            // Try to clear the memory once the results are stale
-            indexingOperationsHeapMemoryRequirementsRef.compareAndSet(indexingHeapMemoryRequirements, null);
+        return indexingOperationsHeapMemoryRequirements.valueIfValid(relativeTimeInNanos(), 0L);
+    }
+
+    public long largestRecentIndexingOpSize() {
+        if (indexingOperationsMemoryMetricsEnabled == false) {
             return 0;
         }
-        return indexingHeapMemoryRequirements.minimumRequiredHeapInBytes();
+        return largestIndexingOperation.valueIfValid(relativeTimeInNanos(), 0L);
     }
 
     public long mergeMemoryEstimation() {
@@ -392,13 +397,12 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
         return selfReportedShardMemoryOverheadEnabled;
     }
 
-    public long getAdaptiveShardMemoryEstimationMinThreshold() {
-        return getAdaptiveShardMemoryEstimationMinThreshold(getNodeBaseHeapEstimateInBytes());
-    }
-
-    /** The adaptive per-shard floor for a node with the given base estimate: an equal share of the largest node's post-base heap. */
-    long getAdaptiveShardMemoryEstimationMinThreshold(long nodeBaseHeapEstimateInBytes) {
-        return (MAX_HEAP_SIZE - nodeBaseHeapEstimateInBytes) / this.shardLimitPerNode;
+    /**
+     * The adaptive per-shard floor for the given index count: an equal share of the largest node's post-base heap.
+     * Applied only when {@link #ADAPTIVE_SHARD_MEMORY_ESTIMATION_MIN_THRESHOLD_ENABLED_SETTING} is set.
+     */
+    public long getAdaptiveShardMemoryEstimationMinThreshold(int totalIndices) {
+        return (MAX_HEAP_SIZE - getNodeBaseHeapEstimateInBytes(totalIndices)) / this.shardLimitPerNode;
     }
 
     // visible for testing
@@ -458,17 +462,10 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
 
     public void updateIndexingOperationsHeapMemoryRequirements(long indexingHeapMemoryRequirements) {
         long nowInNanos = relativeTimeInNanosSupplier.getAsLong();
-        indexingOperationsHeapMemoryRequirementsRef.accumulateAndGet(
-            new IndexingOperationsMemoryRequirements(
-                indexingHeapMemoryRequirements,
-                nowInNanos + indexingOperationsMemoryMetricsValidityDuration.nanos()
-            ),
-            (existing, proposed) -> {
-                if (existing == null || existing.validUntil() < nowInNanos) {
-                    return proposed;
-                }
-                return existing.compareTo(proposed) >= 0 ? existing : proposed;
-            }
+        indexingOperationsHeapMemoryRequirements.update(
+            indexingHeapMemoryRequirements,
+            nowInNanos,
+            indexingOperationsMemoryMetricsValidityDuration.nanos()
         );
     }
 
@@ -490,6 +487,15 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
     }
 
     /**
+     * Record the largest raw indexing operation size published by a data node. The maximum is kept until
+     * {@link #INDEXING_OPERATIONS_MEMORY_REQUIREMENTS_VALIDITY_SETTING} elapses
+     */
+    public void updateLargestIndexingOperationSize(long operationSizeInBytes) {
+        long nowInNanos = relativeTimeInNanosSupplier.getAsLong();
+        largestIndexingOperation.update(operationSizeInBytes, nowInNanos, indexingOperationsMemoryMetricsValidityDuration.nanos());
+    }
+
+    /**
      * Update our map of {@link ShardMemoryMetrics} to represent the new cluster state. This includes:
      *
      * <ul>
@@ -508,17 +514,18 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
     public void clusterChanged(ClusterChangedEvent event) {
         if (event.localNodeMaster() == false || event.state().blocks().hasGlobalBlock(GatewayService.STATE_NOT_RECOVERED_BLOCK)) {
             shardMemoryMetrics.clear();
-            indexingOperationsHeapMemoryRequirementsRef.set(null);
+            indexingOperationsHeapMemoryRequirements.clear();
+            largestIndexingOperation.clear();
             maxShardMergeMemoryEstimatePerNode.clear();
             initialized = false;
             // Set the cluster state to unknown so we don't ignore valid updates that arrive during our next promotion
             clusterStateVersion = ClusterState.UNKNOWN_VERSION;
             return;
         }
-        this.totalIndices = event.state().metadata().getTotalNumberOfIndices();
 
-        // new master use case: no indices exist in internal map
-        if (event.nodesDelta().masterNodeChanged() || initialized == false) {
+        // new master use case: no indices exist in internal map. NB deliberately not isNewMaster(): if we are re-elected in a new term
+        // without applying a not-master state then the map is still valid, and rebuilding it would overwrite its exact values.
+        if (event.previousState().nodes().isLocalNodeElectedMaster() == false || initialized == false) {
             for (Map.Entry<ProjectId, ProjectMetadata> projectEntry : event.state().metadata().projects().entrySet()) {
                 final ProjectId projectId = projectEntry.getKey();
                 for (IndexMetadata indexMetadata : projectEntry.getValue()) {
@@ -638,11 +645,11 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
      * or {@code null} if they are expired or not set.
      */
     public IndexingOperationsMemoryRequirements getValidIndexingOperationsHeapMemoryRequirements() {
-        var reqs = indexingOperationsHeapMemoryRequirementsRef.get();
-        if (reqs == null || reqs.validUntil() < relativeTimeInNanos()) {
+        var sample = indexingOperationsHeapMemoryRequirements.sampleIfValid(relativeTimeInNanos());
+        if (sample == null) {
             return null;
         }
-        return reqs;
+        return new IndexingOperationsMemoryRequirements(sample.value(), sample.validUntil());
     }
 
     /**
@@ -897,9 +904,11 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
      * {@link #newUninitialisedShardMemoryMetrics} so it matches uninitialized shards in {@link #shardMemoryMetrics}.
      * <p>
      * Called by {@link StatelessHeapUsageReader#collectEstimatedHeapUsage}, the shard-level entry point into this service, whose results
-     * reach {@link org.elasticsearch.cluster.ClusterInfo#getEstimatedShardHeapUsages()} and are read from there by
-     * {@link org.elasticsearch.xpack.stateless.allocation.EstimatedHeapUsageAllocationDecider} and
-     * {@link org.elasticsearch.cluster.ClusterInfoSimulator}.
+     * reach {@link ClusterInfo#getEstimatedShardHeapUsages()} and are read from there by
+     * {@link EstimatedHeapUsageAllocationDecider} and {@link ClusterInfoSimulator}.
+     * <p>
+     * Does not apply {@link #getAdaptiveShardMemoryEstimationMinThreshold(int)}. That floor is applied only by
+     * {@link #aggregateShardMetrics} for autoscaling tier totals.
      */
     public ShardHeapUsageEstimates getShardHeapUsageEstimates() {
         final var estimator = createShardHeapEstimator();
@@ -930,42 +939,74 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
         }
     }
 
-    /// Compute the aggregated shard metrics for the whole tier
+    /// Compute the aggregated shard metrics for the whole tier.
+    /// When [#ADAPTIVE_SHARD_MEMORY_ESTIMATION_MIN_THRESHOLD_ENABLED_SETTING] is enabled, each shard's adaptive estimate is raised to
+    /// [#getAdaptiveShardMemoryEstimationMinThreshold(int)] so autoscaling sees the capacity floor.
     ///
+    /// @param totalIndices Total indices in the caller's cluster-state view
     /// @param postingsInEstimate Whether to include postings in the shard heap estimates
     /// @param selfReportedShardOverhead Whether to use self-reported shard overhead in the shard heap estimates, when available
     public ShardHeapEstimator.ShardMetricsAggregation aggregateShardMetrics(
+        int totalIndices,
         PostingsInEstimate postingsInEstimate,
         SelfReportedShardOverhead selfReportedShardOverhead
     ) {
-        return aggregateShardMetrics(postingsInEstimate, selfReportedShardOverhead, (shardId, shardMemoryMetrics) -> {});
+        return aggregateShardMetrics(totalIndices, postingsInEstimate, selfReportedShardOverhead, (shardId, shardMemoryMetrics) -> {});
     }
 
-    /// Compute the aggregated shard metrics for the whole tier
+    /// Compute the aggregated shard metrics for the whole tier.
+    /// When [#ADAPTIVE_SHARD_MEMORY_ESTIMATION_MIN_THRESHOLD_ENABLED_SETTING] is enabled, each shard's adaptive estimate is raised to
+    /// [#getAdaptiveShardMemoryEstimationMinThreshold(int)] so autoscaling sees the capacity floor.
+    /// Allocation estimates do not use this floor.
     ///
+    /// @param totalIndices Total indices in the caller's cluster-state view
     /// @param postingsInEstimate Whether to include postings in the shard heap estimates
     /// @param selfReportedShardOverhead Whether to use self-reported shard overhead in the shard heap estimates, when available
     /// @param metricVisitor A callback that is called for each shard with its shard memory metrics
     public ShardHeapEstimator.ShardMetricsAggregation aggregateShardMetrics(
+        int totalIndices,
         PostingsInEstimate postingsInEstimate,
         SelfReportedShardOverhead selfReportedShardOverhead,
         BiConsumer<ShardId, ShardMemoryMetrics> metricVisitor
     ) {
-        return createShardHeapEstimator(selfReportedShardOverhead).aggregateShardMetrics(
+        final long shardSizeEstimateFloor = adaptiveShardMemoryEstimationMinThresholdEnabled
+            ? getAdaptiveShardMemoryEstimationMinThreshold(totalIndices)
+            : 0L;
+        return createShardHeapEstimator(selfReportedShardOverhead, shardSizeEstimateFloor).aggregateShardMetrics(
             shardMemoryMetrics,
             postingsInEstimate,
             metricVisitor
         );
     }
 
-    /// Create a [ShardHeapEstimator] with the default self-reported-shard overhead behaviour
-    /// and the specified postings behaviour
+    /// Per-shard estimator for allocation, the heap monitor, and the recovery gate.
+    /// Does not apply [#getAdaptiveShardMemoryEstimationMinThreshold]. That floor is applied only by
+    /// [#aggregateShardMetrics] for autoscaling tier totals.
     public ShardHeapEstimator createShardHeapEstimator() {
-        return createShardHeapEstimator(SelfReportedShardOverhead.DEFAULT);
+        return createShardHeapEstimator(SelfReportedShardOverhead.DEFAULT, 0L);
     }
 
     // visible for testing
     ShardHeapEstimator createShardHeapEstimator(SelfReportedShardOverhead selfReportedShardOverhead) {
+        return createShardHeapEstimator(selfReportedShardOverhead, 0L);
+    }
+
+    /// Builds a shard-heap estimator.
+    ///
+    /// Allocation, the heap monitor, and the recovery gate pass a `shardSizeEstimateFloor` of zero
+    /// ([#getShardHeapUsageEstimates], [#estimateNodeHeapUsage], and [#createShardHeapEstimator()]).
+    /// Those decisions are hard, since an inflated shard size can leave a shard unassigned or blocked from moving
+    /// even when the real heap would fit it, so they use the raw adaptive, fixed, or self-reported estimate.
+    ///
+    /// [#aggregateShardMetrics] passes [#getAdaptiveShardMemoryEstimationMinThreshold] when
+    /// [#ADAPTIVE_SHARD_MEMORY_ESTIMATION_MIN_THRESHOLD_ENABLED_SETTING] is enabled. That floor is an equal share of the
+    /// largest node's heap (`MAX_HEAP_SIZE` minus the node base, divided by `cluster.max_shards_per_node`), so a project
+    /// of many small shards still reports enough tier memory for the autoscaler to add nodes before the shard count
+    /// reaches the per-node limit.
+    ///
+    /// @param selfReportedShardOverhead whether to prefer a shard's self-reported overhead over the adaptive estimate
+    /// @param shardSizeEstimateFloor minimum adaptive per-shard heap, in bytes
+    private ShardHeapEstimator createShardHeapEstimator(SelfReportedShardOverhead selfReportedShardOverhead, long shardSizeEstimateFloor) {
         final boolean useSelfReportedShardOverhead = switch (selfReportedShardOverhead) {
             case ENABLE -> true;
             case DISABLE -> false;
@@ -974,7 +1015,7 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
         return new ShardHeapEstimator(
             fixedShardMemoryOverhead,
             adaptiveExtraOverheadRatio,
-            adaptiveShardMemoryEstimationMinThresholdEnabled ? getAdaptiveShardMemoryEstimationMinThreshold() : 0,
+            shardSizeEstimateFloor,
             useSelfReportedShardOverhead
         );
     }

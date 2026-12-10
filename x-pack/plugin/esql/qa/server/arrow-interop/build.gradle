@@ -1,0 +1,74 @@
+import org.gradle.api.provider.ValueSource
+import org.gradle.api.provider.ValueSourceParameters
+
+import java.util.concurrent.TimeUnit
+
+apply plugin: 'java'
+apply plugin: 'elasticsearch.internal-java-rest-test'
+apply plugin: org.elasticsearch.gradle.internal.precommit.CheckstylePrecommitPlugin
+apply plugin: org.elasticsearch.gradle.internal.precommit.ForbiddenApisPrecommitPlugin
+apply plugin: org.elasticsearch.gradle.internal.precommit.ForbiddenPatternsPrecommitPlugin
+apply plugin: org.elasticsearch.gradle.internal.precommit.FilePermissionsPrecommitPlugin
+apply plugin: org.elasticsearch.gradle.internal.precommit.LoggerUsagePrecommitPlugin
+apply plugin: org.elasticsearch.gradle.internal.precommit.TestingConventionsPrecommitPlugin
+
+description = 'Checks that the official Apache Arrow clients (Python, Node.js) can read ES|QL Arrow responses'
+
+dependencies {
+  // Runs the Arrow clients in Docker containers
+  javaRestTestImplementation project(':test:fixtures:arrow-interop-fixture')
+  javaRestTestImplementation project(':test:fixtures:testcontainer-utils')
+  // DataType, to know which types can be output
+  javaRestTestImplementation project(xpackModule('esql'))
+  javaRestTestImplementation project(xpackModule('esql-core'))
+  javaRestTestRuntimeOnly "org.slf4j:slf4j-simple:${versions.slf4j}"
+
+  // Modules that provide ES|QL and the field types under test, on top of the minimal distribution
+  clusterModules project(xpackModule('esql'))
+  // x-pack-esql extends x-pack-eql (-> x-pack-ql -> mapper-version)
+  clusterModules project(xpackModule('eql'))
+  clusterModules project(xpackModule('ql'))
+  clusterModules project(xpackModule('mapper-version'))
+  clusterModules project(xpackModule('mapper-unsigned-long'))
+  clusterModules project(xpackModule('mapper-aggregate-metric'))
+  clusterModules project(xpackModule('spatial'))
+  clusterModules project(xpackModule('analytics')) // histogram, exponential_histogram, tdigest
+  clusterModules project(':modules:lang-painless')
+  clusterModules project(':modules:mapper-extras')
+  clusterModules project(':modules:data-streams') // time series
+  clusterModules project(':modules:aggregations')
+  clusterModules project(xpackModule('autoscaling'))
+  clusterModules project(xpackModule('ilm')) // x-pack core registers ILM settings and actions, which must then exist
+}
+
+/**
+ * Tells whether Docker is usable, as the value of a task input. It is a value source, and not a process started while
+ * the build is configured, as that is not compatible with the configuration cache: Gradle runs it on every build, also when the
+ * configuration is reused.
+ */
+abstract class DockerAvailabilityValueSource implements ValueSource<String, ValueSourceParameters.None> {
+  @Override
+  String obtain() {
+    try {
+      Process probe = new ProcessBuilder('docker', 'info')
+        .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+        .redirectError(ProcessBuilder.Redirect.DISCARD)
+        .start()
+      // A daemon that accepts connections but doesn't answer must not hang the evaluation of the task inputs
+      if (probe.waitFor(30, TimeUnit.SECONDS) == false) {
+        probe.destroyForcibly()
+        // Inconclusive, which is not the same as no Docker: a value that is never the same twice, so that nothing is reused
+        return 'timeout-' + UUID.randomUUID()
+      }
+      return probe.exitValue() == 0 ? 'available' : 'unavailable'
+    } catch (IOException e) {
+      return 'unavailable' // no docker command
+    }
+  }
+}
+
+tasks.named('javaRestTest') {
+  // Docker availability is only checked by a JUnit rule, which skips the whole suite when Docker is missing. It must be a
+  // task input, so that a run skipped for lack of Docker is not reused (up-to-date or from the build cache) once Docker is available.
+  inputs.property('dockerAvailable', providers.of(DockerAvailabilityValueSource) {})
+}

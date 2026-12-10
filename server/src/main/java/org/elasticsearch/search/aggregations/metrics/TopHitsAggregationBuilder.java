@@ -615,7 +615,7 @@ public class TopHitsAggregationBuilder extends AbstractAggregationBuilder<TopHit
             builder.field(SearchSourceBuilder.TRACK_SCORES_FIELD.getPreferredName(), true);
         }
         if (highlightBuilder != null) {
-            builder.field(SearchSourceBuilder.HIGHLIGHT_FIELD.getPreferredName(), highlightBuilder);
+            builder.field(SearchSourceBuilder.HIGHLIGHT_FIELD.getPreferredName(), highlightBuilder, params);
         }
         builder.endObject();
         return builder;
@@ -703,6 +703,16 @@ public class TopHitsAggregationBuilder extends AbstractAggregationBuilder<TopHit
                                         parser.getTokenLocation()
                                     );
                                 }
+                            }
+                            if (script == null) {
+                                throw new ParsingException(
+                                    parser.getTokenLocation(),
+                                    "Script field ["
+                                        + scriptFieldName
+                                        + "] requires a ["
+                                        + SearchSourceBuilder.SCRIPT_FIELD.getPreferredName()
+                                        + "]"
+                                );
                             }
                             scriptFields.add(new ScriptField(scriptFieldName, script, ignoreFailure));
                         } else {

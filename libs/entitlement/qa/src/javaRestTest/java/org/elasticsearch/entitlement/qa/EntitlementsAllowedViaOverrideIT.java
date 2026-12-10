@@ -19,7 +19,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.Base64;
 import java.util.Map;
-import java.util.stream.Stream;
+import java.util.Set;
 
 import static org.elasticsearch.entitlement.qa.EntitlementsTestRule.ENTITLEMENT_QA_TEST_MODULE_NAME;
 import static org.elasticsearch.entitlement.qa.EntitlementsTestRule.ENTITLEMENT_TEST_PLUGIN_NAME;
@@ -46,13 +46,13 @@ public class EntitlementsAllowedViaOverrideIT extends AbstractEntitlementsIT {
         EntitlementsAllowedViaOverrideIT::createPolicyOverrideSystemProperty
     );
 
-    public EntitlementsAllowedViaOverrideIT(@Name("actionName") String actionName) {
-        super(actionName, true);
+    public EntitlementsAllowedViaOverrideIT(@Name("className") String className, @Name("methodName") String methodName) {
+        super(className, methodName, true);
     }
 
     @ParametersFactory
     public static Iterable<Object[]> data() {
-        return Stream.of("runtimeLoadLibrary", "fileList").map(action -> new Object[] { action }).toList();
+        return parameters(Map.of("LoadNativeLibrariesCheckActions", Set.of("runtimeLoadLibrary"), "FileCheckActions", Set.of("fileList")));
     }
 
     @Override

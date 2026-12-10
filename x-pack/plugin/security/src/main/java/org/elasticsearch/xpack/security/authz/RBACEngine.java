@@ -24,6 +24,7 @@ import org.elasticsearch.action.bulk.TransportBulkAction;
 import org.elasticsearch.action.delete.TransportDeleteAction;
 import org.elasticsearch.action.get.TransportMultiGetAction;
 import org.elasticsearch.action.index.TransportIndexAction;
+import org.elasticsearch.action.search.RenewPointInTimeRequest;
 import org.elasticsearch.action.search.SearchScrollRequest;
 import org.elasticsearch.action.search.SearchTransportService;
 import org.elasticsearch.action.search.TransportClearScrollAction;
@@ -502,6 +503,9 @@ public class RBACEngine implements AuthorizationEngine {
         // TODO this may need to change. See https://github.com/elastic/elasticsearch/issues/105598
         if (transportRequest instanceof IndicesRequest.SingleIndexNoWildcards single) {
             return single.allowsRemoteIndices();
+        } else if (transportRequest instanceof RenewPointInTimeRequest) {
+            // like a search on the point in time
+            return true;
         } else {
             return transportRequest instanceof IndicesRequest.Replaceable replaceable && replaceable.allowsRemoteIndices();
         }

@@ -7,7 +7,9 @@
 
 package org.elasticsearch.xpack.esql.optimizer.promql;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Rounding;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -18,6 +20,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Rate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Add;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
@@ -25,14 +28,17 @@ import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.PackDims;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
+import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesCollapse;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.UnpackDims;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
+import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -69,6 +75,24 @@ public class PromqlEsqlCommandTests extends AbstractPromqlPlanOptimizerTests {
     public void testPromqlExplicitOutputName() {
         var plan = planPromql("PROMQL index=k8s step=1h max_bytes=(max(network.bytes_in))");
         assertThat(plan.output().getFirst().name(), equalTo("max_bytes"));
+    }
+
+    /**
+     * The translation names the columns it derives with the label container functions under a prefix of its own. An output
+     * column of such a name would take the place of one while a node works, so it is rejected; a node without the functions
+     * derives none and keeps the name.
+     */
+    public void testOutputNameReservedForTheTranslation() {
+        String query = "PROMQL index=k8s step=1h `$prom_sig`=(max(network.bytes_in))";
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
+        assertThat(tsAnalyzer().minimumTransportVersion(old).query(query).output().getFirst().name(), equalTo("$prom_sig"));
+        TransportVersion current = TransportVersion.current();
+        if (PromqlCommand.enableTsMetaFunctions(current)) {
+            var e = expectThrows(VerificationException.class, () -> tsAnalyzer().minimumTransportVersion(current).query(query));
+            assertThat(e.getMessage(), containsString("column name [$prom_sig] is reserved"));
+        } else {
+            assertThat(tsAnalyzer().minimumTransportVersion(current).query(query).output().getFirst().name(), equalTo("$prom_sig"));
+        }
     }
 
     public void testSort() {
@@ -423,6 +447,24 @@ public class PromqlEsqlCommandTests extends AbstractPromqlPlanOptimizerTests {
         // start - (window + (-5m)) = start - 0 = start
         long lowerBoundMs = start.toEpochMilli() - window.toMillis() - signedOffset.toMillis();
         assertHasTimestampLowerBound(plan, lowerBoundMs, "window+offset");
+    }
+
+    /**
+     * {@code TS_COLLAPSE} folds the three steps into one row, so above it {@code v} holds three values while {@code one} holds one.
+     */
+    public void testStatsAfterTsCollapseKeepsAggregatesOverEqualValues() {
+        var plan = planPromql("""
+            PROMQL index=k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" v=(vector(1))
+            | TS_COLLAPSE
+            | EVAL one = 1.0
+            | STATS a = COUNT(v), b = COUNT(one)
+            """);
+
+        var limit = as(plan, Limit.class);
+        var aggregate = as(limit.child(), Aggregate.class);
+        assertThat(Expressions.names(aggregate.aggregates()), contains("a", "b"));
+        var eval = as(aggregate.child(), Eval.class);
+        as(eval.child(), TimeSeriesCollapse.class);
     }
 
     /** Finds the duration of the materialized {@code @timestamp + offset} shift produced for an offset selector. */

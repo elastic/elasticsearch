@@ -8,15 +8,16 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.action.ActionListener;
-import org.elasticsearch.action.ActionRequestValidationException;
 import org.elasticsearch.action.support.TransportAction;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
+import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.xpack.esql.streaming.StreamId;
 
 import java.io.IOException;
+import java.util.Map;
 import java.util.function.Consumer;
-
-import static org.elasticsearch.action.ValidateActions.addValidationError;
 
 /**
  * A local-only wrapper around {@link EsqlQueryRequest} that carries a
@@ -31,29 +32,25 @@ public class EsqlStreamQueryRequest extends EsqlQueryRequest {
 
     private final ActionListener<EsqlStreamQueryAction.ResultStream> resultStreamListener;
     private final boolean dropNullColumns;
-    private final int batchSize;
     private final Consumer<PageStreamPublisher.StreamFooter> preHeaderFailureFooterConsumer;
 
     EsqlStreamQueryRequest(
         EsqlQueryRequest source,
         ActionListener<EsqlStreamQueryAction.ResultStream> resultStreamListener,
-        boolean dropNullColumns,
-        int batchSize
+        boolean dropNullColumns
     ) {
-        this(source, resultStreamListener, dropNullColumns, batchSize, footer -> {});
+        this(source, resultStreamListener, dropNullColumns, footer -> {});
     }
 
     EsqlStreamQueryRequest(
         EsqlQueryRequest source,
         ActionListener<EsqlStreamQueryAction.ResultStream> resultStreamListener,
         boolean dropNullColumns,
-        int batchSize,
         Consumer<PageStreamPublisher.StreamFooter> preHeaderFailureFooterConsumer
     ) {
         super(source);
         this.resultStreamListener = resultStreamListener;
         this.dropNullColumns = dropNullColumns;
-        this.batchSize = batchSize;
         this.preHeaderFailureFooterConsumer = preHeaderFailureFooterConsumer;
     }
 
@@ -69,21 +66,26 @@ public class EsqlStreamQueryRequest extends EsqlQueryRequest {
         return dropNullColumns;
     }
 
-    public int batchSize() {
-        return batchSize;
-    }
-
-    @Override
-    public ActionRequestValidationException validate() {
-        ActionRequestValidationException e = super.validate();
-        if (batchSize < 1) {
-            e = addValidationError("[batch_size] must be greater than or equal to 1", e);
-        }
-        return e;
-    }
-
     @Override
     public final void writeTo(StreamOutput out) throws IOException {
         TransportAction.localOnly();
+    }
+
+    /**
+     * Creates the task of the stream query, which holds the id of the stream it runs. The id is made here, from the id of the task,
+     * as the execution id of an async query is made when its task is created.
+     */
+    @Override
+    public Task createTask(TaskId taskId, String type, String action, TaskId parentTaskId, Map<String, String> headers) {
+        return new EsqlStreamQueryRequestTask(
+            queryDescription(),
+            taskId.getId(),
+            type,
+            action,
+            parentTaskId,
+            headers,
+            newTaskStatus(taskId),
+            StreamId.newStreamId(taskId)
+        );
     }
 }

@@ -51,6 +51,7 @@ import java.util.stream.Stream;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -360,6 +361,7 @@ public class RemoteClusterSecurityEsqlIT extends AbstractRemoteClusterSecurityTe
             performRequestWithAdminUserIgnoreNotFound(client, new Request("DELETE", "/employees"));
             performRequestWithAdminUserIgnoreNotFound(client, new Request("DELETE", "/employees2"));
             performRequestWithAdminUserIgnoreNotFound(client, new Request("DELETE", "/employees3"));
+            performRequestWithAdminUserIgnoreNotFound(client, new Request("DELETE", "/index_eql_events"));
             performRequestWithAdminUserIgnoreNotFound(client, new Request("DELETE", "/_enrich/policy/countries"));
         };
         wipe.accept(fulfillingClusterClient);
@@ -543,6 +545,168 @@ public class RemoteClusterSecurityEsqlIT extends AbstractRemoteClusterSecurityTe
         // AND this role has DLS set to: "query": {"term" : {"emp_id" : "21"}}
         // AND this role has FLS set to: "field_security": {"grant": [ "department" ]}
         assertThat(flatList, containsInAnyOrder("engineering"));
+    }
+
+    /**
+     * The EQL source command delegates to the EQL search action, which for a remote pattern runs cross-cluster. The
+     * fulfilling cluster's document- and field-level security must apply to that delegated search too — the same as a
+     * cross-cluster {@code FROM}. Uses a dedicated EQL-compatible index matched by the cross-cluster API key's
+     * {@code index*} grant (which carries no DLS/FLS), so this isolates the role's remote_indices DLS/FLS.
+     */
+    @SuppressWarnings("unchecked")
+    public void testCrossClusterEqlCommandWithRemoteDLSAndFLS() throws Exception {
+        assumeTrue("EQL command is snapshot-only", Build.current().isSnapshot());
+        configureRemoteCluster();
+        populateData();
+
+        Request createEqlIndex = new Request("PUT", "index_eql_events");
+        createEqlIndex.setJsonEntity("""
+            {
+              "mappings": {
+                "properties": {
+                  "@timestamp": { "type": "date" },
+                  "event": { "properties": { "category": { "type": "keyword" } } },
+                  "emp_id": { "type": "keyword" },
+                  "department": { "type": "keyword" }
+                }
+              }
+            }""");
+        assertOK(performRequestAgainstFulfillingCluster(createEqlIndex));
+        Request bulk = new Request("POST", "/index_eql_events/_bulk?refresh=true");
+        bulk.setJsonEntity("""
+            { "index": {} }
+            { "@timestamp": "2024-01-01T00:00:01Z", "event": { "category": "process" }, "emp_id": "21", "department": "engineering" }
+            { "index": {} }
+            { "@timestamp": "2024-01-01T00:00:02Z", "event": { "category": "process" }, "emp_id": "25", "department": "engineering" }
+            """);
+        assertOK(performRequestAgainstFulfillingCluster(bulk));
+
+        // Role grants remote read on the EQL index, with DLS restricting to emp_id = 21.
+        final var putRoleRequest = new Request("PUT", "/_security/role/" + REMOTE_SEARCH_ROLE);
+        putRoleRequest.setJsonEntity("""
+            {
+              "indices": [{"names": [""], "privileges": ["read"]}],
+              "remote_indices": [
+                {
+                  "names": ["index_eql_events"],
+                  "privileges": ["read"],
+                  "clusters": ["my_remote_cluster"],
+                  "query": {"term": {"emp_id": "21"}}
+                }
+              ]
+            }""");
+        assertOK(adminClient().performRequest(putRoleRequest));
+
+        // The delegated cross-cluster EQL search must honor the remote DLS: only emp_id 21 comes back, not 25.
+        Response dls = performRequestWithRemoteSearchUser(esqlRequest("""
+            EQL my_remote_cluster:index_eql_events "any where true" WITH {"size": 100}
+            | KEEP emp_id
+            | SORT emp_id
+            | LIMIT 100"""));
+        assertOK(dls);
+        List<List<Object>> dlsValues = (List<List<Object>>) entityAsMap(dls).get("values");
+        assertThat(dlsValues.stream().map(row -> row.get(0)).collect(Collectors.toList()), containsInAnyOrder("21"));
+
+        Response dlsSequence = performRequestWithRemoteSearchUser(esqlRequest("""
+            EQL my_remote_cluster:index_eql_events "sequence by department [process where true] [process where true]" WITH {"size": 100}
+            | KEEP emp_id
+            | LIMIT 100"""));
+        assertOK(dlsSequence);
+        assertThat((List<List<Object>>) entityAsMap(dlsSequence).get("values"), empty());
+
+        // Add FLS: grant only the EQL-required fields plus department, denying emp_id. METADATA _source must drop it.
+        putRoleRequest.setJsonEntity("""
+            {
+              "indices": [{"names": [""], "privileges": ["read"]}],
+              "remote_indices": [
+                {
+                  "names": ["index_eql_events"],
+                  "privileges": ["read"],
+                  "clusters": ["my_remote_cluster"],
+                  "query": {"term": {"emp_id": "21"}},
+                  "field_security": {"grant": ["@timestamp", "event.category", "department"]}
+                }
+              ]
+            }""");
+        assertOK(adminClient().performRequest(putRoleRequest));
+
+        Response fls = performRequestWithRemoteSearchUser(esqlRequest("""
+            EQL my_remote_cluster:index_eql_events "any where true" METADATA _source WITH {"size": 100}
+            | KEEP _source
+            | LIMIT 100"""));
+        assertOK(fls);
+        List<List<Object>> flsValues = (List<List<Object>>) entityAsMap(fls).get("values");
+        assertThat(flsValues.size(), equalTo(1));
+        Map<String, Object> source = (Map<String, Object>) flsValues.get(0).get(0);
+        assertFalse("FLS-hidden emp_id leaked into the cross-cluster EQL _source: " + source, source.containsKey("emp_id"));
+        assertTrue("granted department must remain in _source: " + source, source.containsKey("department"));
+    }
+
+    public void testCrossClusterEqlCommandSequencesSamplesAndMixedPatterns() throws Exception {
+        assumeTrue("EQL command is snapshot-only", Build.current().isSnapshot());
+        configureRemoteCluster();
+        populateData();
+        createEqlEvents(fulfillingClusterClient, """
+            { "index": {} }
+            { "@timestamp": "2024-01-01T00:00:01Z", "event": { "category": "process" }, "user": "alice" }
+            { "index": {} }
+            { "@timestamp": "2024-01-01T00:00:02Z", "event": { "category": "network" }, "user": "alice" }
+            { "index": {} }
+            { "@timestamp": "2024-01-01T00:00:03Z", "event": { "category": "process" }, "user": "bob" }
+            """);
+        createEqlEvents(client(), """
+            { "index": {} }
+            { "@timestamp": "2024-01-01T00:00:04Z", "event": { "category": "process" }, "user": "carol" }
+            { "index": {} }
+            { "@timestamp": "2024-01-01T00:00:05Z", "event": { "category": "network" }, "user": "carol" }
+            """);
+        final var putRoleRequest = new Request("PUT", "/_security/role/" + REMOTE_SEARCH_ROLE);
+        putRoleRequest.setJsonEntity("""
+            {
+              "indices": [{"names": ["index_eql_events"], "privileges": ["read"]}],
+              "remote_indices": [{"names": ["index_eql_events"], "privileges": ["read"], "clusters": ["my_remote_cluster"]}]
+            }""");
+        assertOK(adminClient().performRequest(putRoleRequest));
+
+        String remote = "my_remote_cluster:index_eql_events";
+        String both = "index_eql_events," + remote;
+        String sequence = "sequence by user [process where true] [network where true]";
+        String sample = "sample by user [process where true] [network where true]";
+        assertEqlEventsByUser(remote, sequence, List.of(List.of(2, "alice")));
+        assertEqlEventsByUser(remote, sample, List.of(List.of(2, "alice")));
+        assertEqlEventsByUser(both, sequence, List.of(List.of(2, "alice"), List.of(2, "carol")));
+        assertEqlEventsByUser(both, sample, List.of(List.of(2, "alice"), List.of(2, "carol")));
+        assertEqlEventsByUser(both, "process where true", List.of(List.of(1, "alice"), List.of(1, "bob"), List.of(1, "carol")));
+    }
+
+    private static void createEqlEvents(RestClient client, String events) throws IOException {
+        Request createIndex = new Request("PUT", "index_eql_events");
+        createIndex.setJsonEntity("""
+            {
+              "mappings": {
+                "properties": {
+                  "@timestamp": { "type": "date" },
+                  "event": { "properties": { "category": { "type": "keyword" } } },
+                  "user": { "type": "keyword" }
+                }
+              }
+            }""");
+        assertOK(performRequestWithAdminUser(client, createIndex));
+        Request bulk = new Request("POST", "/index_eql_events/_bulk?refresh=true");
+        bulk.setJsonEntity(events);
+        assertOK(performRequestWithAdminUser(client, bulk));
+    }
+
+    private void assertEqlEventsByUser(String pattern, String eql, List<List<Object>> expected) throws IOException {
+        Response response = performRequestWithRemoteSearchUser(esqlRequest(Strings.format("""
+            EQL %s "%s" WITH {"size": 100}
+            | STATS events = COUNT(*) BY user
+            | SORT user
+            | LIMIT 100""", pattern, eql)));
+        assertOK(response);
+        Map<String, Object> body = entityAsMap(response);
+        assertThat(pattern + " " + eql, body.get("values"), equalTo(expected));
+        assertThat(pattern + " " + eql, body.get("is_partial"), equalTo(false));
     }
 
     /**

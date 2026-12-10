@@ -654,6 +654,26 @@ emp_no:integer | x:null         | _fork:keyword
 10002          | null           | fork2
 ;
 
+// https://github.com/elastic/elasticsearch/issues/156415
+coalesceOfNullTypedColumnInConversionAfterFork
+required_capability: optional_fields_nullify_tech_preview
+required_capability: fork_v9
+required_capability: fix_fold_null
+
+SET unmapped_fields="nullify"\;
+FROM employees
+| FORK (WHERE emp_no == 10001 | EVAL x = does_not_exist)
+       (WHERE emp_no == 10002)
+| EVAL shape = TO_GEOSHAPE(COALESCE(x)), a = ABS(COALESCE(does_not_exist))
+| KEEP emp_no, shape, a
+| SORT emp_no
+;
+
+emp_no:integer | shape:geo_shape | a:null
+10001          | null            | null
+10002          | null            | null
+;
+
 inlinestatsCount
 required_capability: optional_fields_nullify_tech_preview
 required_capability: fix_sum_of_null_optimization
@@ -1322,8 +1342,9 @@ FROM partial_mapping_sample_data
 ;
 
 // Reproducer for https://github.com/elastic/elasticsearch/issues/142616
-flattenedSubfieldNullified
+flattenedSubfieldIsAKey
 required_capability: optional_fields_fix_nullify_flattened_subfield
+required_capability: flattened_keys
 
 SET unmapped_fields="nullify"\;
 FROM flattened_otel_logs
@@ -1332,9 +1353,9 @@ FROM flattened_otel_logs
 | LIMIT 3
 ;
 
-@timestamp:date          | resource.attributes.host.name:null
-2020-01-01T00:00:00.000Z | null
-2020-01-01T00:02:48.461Z | null
+@timestamp:date          | resource.attributes.host.name:keyword
+2020-01-01T00:00:00.000Z | equal-host
+2020-01-01T00:02:48.461Z | infra-filebeat-6vjxr
 2020-01-01T00:04:00.000Z | null
 ;
 
@@ -2016,4 +2037,33 @@ FROM partial_mapping_sample_data
 @timestamp:date          | message:keyword
 2024-10-23T13:55:01.543Z | missing
 2024-10-23T13:53:55.832Z | Connection error?
+;
+
+// A grouping alias named like the unmapped field that its definition reads. The field in the definition is an input field.
+nullifyStatsGroupingAliasOfTheUnmappedFieldItReads
+required_capability: optional_fields_nullify_tech_preview
+required_capability: optional_fields_fix_stats_grouping_alias_of_unmapped_field
+
+SET unmapped_fields="nullify"\;
+FROM partial_mapping_sample_data
+| STATS c = COUNT(*) BY unmapped_message = TO_UPPER(unmapped_message)
+;
+
+c:long | unmapped_message:keyword
+7      | null
+;
+
+// A bare grouping named like an aliased grouping reads an input field, which is nullified.
+nullifyStatsBareGroupingNamedLikeAnAliasedGrouping
+required_capability: optional_fields_nullify_tech_preview
+required_capability: optional_fields_fix_stats_grouping_alias_of_unmapped_field
+
+SET unmapped_fields="nullify"\;
+FROM partial_mapping_sample_data
+| STATS c = COUNT(*) BY unmapped_message = TO_UPPER(message), unmapped_message
+;
+warning:Line 3:25: Field 'unmapped_message' shadowed by field at line 3:63
+
+c:long | unmapped_message:null
+7      | null
 ;

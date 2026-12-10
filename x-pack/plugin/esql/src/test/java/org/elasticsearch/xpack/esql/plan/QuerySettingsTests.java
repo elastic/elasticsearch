@@ -225,6 +225,91 @@ public class QuerySettingsTests extends ESTestCase {
         );
     }
 
+    public void testValidate_ParamAnyValue() {
+        var setting = QuerySettings.PARAM_ANY_VALUE;
+
+        assertDefault(setting, equalTo("__ANY__"));
+
+        assertValid(setting, of("*"), equalTo("*"));
+        assertValid(setting, of("__ALL__"), equalTo("__ALL__"));
+
+        assertInvalid(setting.name(), of(""), "Error validating setting [param_any_value]: must not be empty");
+        assertInvalid(setting.name(), Literal.integer(Source.EMPTY, 1), "Setting [param_any_value] must be of type KEYWORD");
+        assertInvalid(setting.name(), Literal.fromBoolean(Source.EMPTY, true), "Setting [param_any_value] must be of type KEYWORD");
+    }
+
+    public void testParamAnyValueIsSnapshotOnly() {
+        var setting = QuerySettings.PARAM_ANY_VALUE;
+
+        assertThat(setting.snapshotOnly(), is(true));
+        assertThat(QuerySettings.applicableIn(true, false), hasItem(setting));
+        assertThat(QuerySettings.applicableIn(false, false), not(hasItem(setting)));
+        assertThat(QuerySettings.applicableIn(false, true), not(hasItem(setting)));
+
+        // SET is rejected while parsing
+        assertInvalid(
+            setting.name(),
+            new SettingsValidationContext(false, false),
+            of("__ANY__"),
+            "Setting [param_any_value] is only available in snapshot builds"
+        );
+        // the request body is rejected while resolving
+        var ex = expectThrows(
+            VerificationException.class,
+            () -> QuerySettings.resolve(Map.of(QuerySettings.PARAM_ANY_VALUE, "*"), null, NON_SNAPSHOT_CTX_WITH_CPS_ENABLED)
+        );
+        assertThat(ex.getMessage(), containsString("Setting [param_any_value] is only available in snapshot builds"));
+    }
+
+    public void testParamAnyValueIsRequestBodyExposedWithoutAliasOrClusterDefault() {
+        var setting = QuerySettings.PARAM_ANY_VALUE;
+
+        assertThat(setting.requestBody(), is(true));
+        assertThat(setting.aliases().isEmpty(), is(true));
+        assertThat(setting.clusterSetting(), is(nullValue()));
+    }
+
+    public void testResolveParamAnyValuePrecedence() {
+        // Nothing supplied it: the default applies on snapshot builds only. On release builds the setting doesn't exist, so its default
+        // is not resolved, and it doesn't appear in the query log or in the settings sent to other nodes.
+        ResolvedSettings onRelease = QuerySettings.resolve(Map.of(), null, NON_SNAPSHOT_CTX_WITH_CPS_ENABLED);
+        assertThat(onRelease, equalTo(onRelease.withOverride(QuerySettings.PARAM_ANY_VALUE, null)));
+        ResolvedSettings onSnapshot = QuerySettings.resolve(Map.of(), null, SNAPSHOT_CTX_WITH_CPS_ENABLED);
+        assertThat(onSnapshot, not(equalTo(onSnapshot.withOverride(QuerySettings.PARAM_ANY_VALUE, null))));
+        assertThat(
+            QuerySettings.PARAM_ANY_VALUE.get(QuerySettings.resolve(Map.of(), null, SNAPSHOT_CTX_WITH_CPS_ENABLED)),
+            equalTo("__ANY__")
+        );
+
+        // The request overrides the default.
+        Map<QuerySettingDef<?>, Object> requestParams = Map.of(QuerySettings.PARAM_ANY_VALUE, "*");
+        assertThat(
+            QuerySettings.PARAM_ANY_VALUE.get(QuerySettings.resolve(requestParams, null, SNAPSHOT_CTX_WITH_CPS_ENABLED)),
+            equalTo("*")
+        );
+
+        // A SET overrides the request, and the last SET wins.
+        EsqlStatement statement = new EsqlStatement(
+            null,
+            List.of(
+                new QuerySetting(Source.EMPTY, new Alias(Source.EMPTY, "param_any_value", of("first"))),
+                new QuerySetting(Source.EMPTY, new Alias(Source.EMPTY, "param_any_value", of("last")))
+            )
+        );
+        assertThat(
+            QuerySettings.PARAM_ANY_VALUE.get(QuerySettings.resolve(requestParams, statement, SNAPSHOT_CTX_WITH_CPS_ENABLED)),
+            equalTo("last")
+        );
+    }
+
+    public void testResolveRequestParamAnyValueRejectsEmpty() {
+        var ex = expectThrows(
+            VerificationException.class,
+            () -> QuerySettings.resolve(Map.of(QuerySettings.PARAM_ANY_VALUE, ""), null, SNAPSHOT_CTX_WITH_CPS_ENABLED)
+        );
+        assertThat(ex.getMessage(), containsString("Error validating setting [param_any_value]: must not be empty"));
+    }
+
     public void testValidate_Approximation() {
         var def = QuerySettings.APPROXIMATION;
         assertDefault(def, is(nullValue()));
@@ -586,6 +671,42 @@ public class QuerySettingsTests extends ESTestCase {
         assertThat(resolved, is(nullValue()));
     }
 
+    public void testResolveApproximationFalseDiscardsLessSpecificValues() {
+        // The cluster default sets rows, the request body disables approximation, and SET enables it again. Disabling
+        // discards the rows of the cluster default, so the query ends up with the system default, not 20000. The
+        // approximation documentation states this, so a change of this behavior must change that text too.
+        Map<QuerySettingDef<?>, Object> requestParams = new HashMap<>();
+        requestParams.put(QuerySettings.APPROXIMATION, ApproximationSettings.EXPLICIT_NULL);
+        QuerySetting set = new QuerySetting(
+            Source.EMPTY,
+            new Alias(Source.EMPTY, "approximation", Literal.fromBoolean(Source.EMPTY, true))
+        );
+        ResolvedSettings resolved = QuerySettings.resolve(
+            clusterSetting(QuerySettings.APPROXIMATION, "{\"rows\": 20000}"),
+            Settings.EMPTY,
+            requestParams,
+            new EsqlStatement(null, List.of(set)),
+            SNAPSHOT_CTX_WITH_CPS_ENABLED
+        );
+        ApproximationSettings approximation = QuerySettings.APPROXIMATION.get(resolved);
+        assertThat(approximation.rows(), is(nullValue()));
+        assertThat(approximation.confidenceLevel(), equalTo(0.9));
+
+        // A rows that the more specific place sets itself still applies.
+        QuerySetting setWithRows = new QuerySetting(
+            Source.EMPTY,
+            new Alias(Source.EMPTY, "approximation", approxMap("rows", Literal.integer(Source.EMPTY, 30000)))
+        );
+        ResolvedSettings resolvedWithRows = QuerySettings.resolve(
+            clusterSetting(QuerySettings.APPROXIMATION, "{\"rows\": 20000}"),
+            Settings.EMPTY,
+            requestParams,
+            new EsqlStatement(null, List.of(setWithRows)),
+            SNAPSHOT_CTX_WITH_CPS_ENABLED
+        );
+        assertThat(QuerySettings.APPROXIMATION.get(resolvedWithRows).rows(), equalTo(30000));
+    }
+
     private static ApproximationSettings resolveApproximation(ApproximationSettings requestValue, Expression querySetExpr) {
         Map<QuerySettingDef<?>, Object> requestParams = new HashMap<>();
         if (requestValue != null) {
@@ -605,9 +726,9 @@ public class QuerySettingsTests extends ESTestCase {
         return new MapExpression(Source.EMPTY, entries);
     }
 
-    public void testResolveUnmappedFieldsIsSetOnly() {
-        // UNMAPPED_FIELDS opted out of body exposure. The registry exposure flag is false.
-        assertThat(QuerySettings.UNMAPPED_FIELDS.requestBody(), is(false));
+    public void testResolveUnmappedFieldsIsRequestBodyExposedWithoutAlias() {
+        // UNMAPPED_FIELDS is body-exposed under settings.{}, and has no top-level alias since there was no pre-existing field for it.
+        assertThat(QuerySettings.UNMAPPED_FIELDS.requestBody(), is(true));
         assertThat(QuerySettings.UNMAPPED_FIELDS.aliases().isEmpty(), is(true));
     }
 
@@ -697,6 +818,34 @@ public class QuerySettingsTests extends ESTestCase {
             DocsV3Support.callbacksFromSystemProperty()
         );
         toc.renderDocs();
+    }
+
+    public void testRequestBodyExposedSettings() {
+        // A tripwire for the request body schema, which is specified outside this repository: when this fails, update
+        // EsqlQuerySettings in elastic/elasticsearch-specification (specification/esql/_types/types.ts) to match.
+        // The docs line of where else each setting can be set is generated, so it follows without further changes.
+        Set<String> bodyExposed = new HashSet<>();
+        for (QuerySettingDef<?> def : QuerySettings.all()) {
+            if (def.requestBody()) {
+                bodyExposed.add(def.name());
+            }
+        }
+        assertThat(
+            bodyExposed,
+            equalTo(
+                Set.of(
+                    "project_routing",
+                    "time_zone",
+                    "unmapped_fields",
+                    "column_metadata",
+                    "wildcards_match_datasets",
+                    "wildcards_match_views",
+                    "approximation",
+                    "exemplars",
+                    "param_any_value"
+                )
+            )
+        );
     }
 
     // ---- Cluster (operator) defaults: default < cluster < body < SET ----
@@ -1338,10 +1487,10 @@ public class QuerySettingsTests extends ESTestCase {
         assertThat(e.getMessage(), containsString("its own validator rejects its default"));
     }
 
-    public void testUnmappedFieldsIsClusterSettableButNotBodyExposed() {
-        // The sources are independent axes, not a ladder: unmapped_fields is SET-only on the request side and still
-        // takes an operator default.
-        assertThat(QuerySettings.UNMAPPED_FIELDS.requestBody(), is(false));
+    public void testUnmappedFieldsIsClusterSettableAndBodyExposed() {
+        // The sources are independent axes, not a ladder: unmapped_fields is accepted under settings.{} in the request body and
+        // also takes an operator default.
+        assertThat(QuerySettings.UNMAPPED_FIELDS.requestBody(), is(true));
         assertNotNull(QuerySettings.UNMAPPED_FIELDS.clusterSetting());
         ResolvedSettings resolved = QuerySettings.resolve(
             clusterSetting(QuerySettings.UNMAPPED_FIELDS, "NULLIFY"),

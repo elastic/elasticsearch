@@ -10,6 +10,7 @@
 package org.elasticsearch.action.admin.indices.diskusage;
 
 import org.apache.lucene.codecs.Codec;
+import org.apache.lucene.codecs.CodecUtil;
 import org.apache.lucene.codecs.DocValuesFormat;
 import org.apache.lucene.codecs.KnnVectorsFormat;
 import org.apache.lucene.codecs.PostingsFormat;
@@ -62,17 +63,34 @@ import org.apache.lucene.search.suggest.document.Completion104PostingsFormat;
 import org.apache.lucene.search.suggest.document.SuggestField;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FilterDirectory;
+import org.apache.lucene.store.IOContext;
+import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.tests.geo.GeoTestUtil;
 import org.apache.lucene.tests.util.LuceneTestCase;
 import org.apache.lucene.util.BitSetIterator;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.BytesRefBuilder;
 import org.apache.lucene.util.FixedBitSet;
+import org.apache.lucene.util.StringHelper;
+import org.elasticsearch.columnar.ColumNARDocValuesFormat;
+import org.elasticsearch.columnar.ColumnarFieldType;
+import org.elasticsearch.columnar.FormatVersion;
+import org.elasticsearch.columnar.numeric.NumericBinaryPayload;
+import org.elasticsearch.columnar.numeric.NumericPipeline;
+import org.elasticsearch.columnar.string.DictionaryPolicy;
+import org.elasticsearch.columnar.string.StringBinaryPayload;
+import org.elasticsearch.columnar.string.StringColumnOptions;
+import org.elasticsearch.columnar.string.SummaryPolicy;
+import org.elasticsearch.columnar.substrate.ChunkBounds;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.index.codec.bloomfilter.ES94BloomFilterDocValuesFormat;
+import org.elasticsearch.index.codec.bwc.Elasticsearch93Lucene104Codec;
 import org.elasticsearch.index.codec.postings.ES812PostingsFormat;
+import org.elasticsearch.index.codec.tsdb.es819.ES819TSDBDocValuesFormat;
+import org.elasticsearch.index.codec.tsdb.es95.ES95TSDBDocValuesFormat;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.store.LuceneFilesExtensions;
@@ -80,8 +98,10 @@ import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.function.Consumer;
 
@@ -90,6 +110,8 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 
@@ -435,6 +457,7 @@ public class IndexDiskUsageAnalyzerTests extends ESTestCase {
             var codecMode = randomFrom(CodecMode.values());
             indexRandomly(dir, codecMode, between(100, 1000), doc -> addRandomDocValuesField(doc, true));
             final IndexDiskUsageStats stats = IndexDiskUsageAnalyzer.analyze(testShardId(), lastCommit(dir), () -> {});
+            assertThat(stats.total().getDocValuesSkipperBytes(), greaterThan(0L));
             logger.info("--> stats {}", stats);
             try (Directory perFieldDir = createNewDirectory()) {
                 rewriteIndexWithPerFieldCodec(dir, codecMode, perFieldDir);
@@ -442,6 +465,282 @@ public class IndexDiskUsageAnalyzerTests extends ESTestCase {
                 assertStats(stats, perFieldStats);
                 assertStats(IndexDiskUsageAnalyzer.analyze(testShardId(), lastCommit(perFieldDir), () -> {}), perFieldStats);
             }
+        }
+    }
+
+    public void testDocValuesSkipperBytesReportedSeparately() throws Exception {
+        assertSkipperBytesReportedSeparately(between(500, 2000));
+    }
+
+    public void testDocValuesSkipperBytesWithFullUpperIntervals() throws Exception {
+        // 512 documents fill whole upper-level skip intervals, which is where the final intervals are easiest to miss
+        assertSkipperBytesReportedSeparately(512);
+    }
+
+    /**
+     * The TSDB doc values formats report field sizes from their metadata, so their analyzed sizes must add up to their
+     * doc values files on disk, apart from the headers and footers that belong to no field. A field in a format that
+     * cannot do this shares the segment, and must still be analyzed by reading its values.
+     */
+    public void testTsdbDocValuesSizesComeFromMetadata() throws Exception {
+        final DocValuesFormat tsdbFormat = randomFrom(new ES819TSDBDocValuesFormat(), new ES95TSDBDocValuesFormat());
+        final DocValuesFormat luceneFormat = new Lucene90DocValuesFormat();
+        final String luceneField = "lucene_ndv";
+        final Codec codec = new Elasticsearch93Lucene104Codec() {
+            @Override
+            public DocValuesFormat getDocValuesFormatForField(String field) {
+                return field.equals(luceneField) ? luceneFormat : tsdbFormat;
+            }
+        };
+        try (Directory dir = createNewDirectory()) {
+            final IndexWriterConfig config = new IndexWriterConfig().setCommitOnClose(true).setUseCompoundFile(false).setCodec(codec);
+            try (IndexWriter writer = new IndexWriter(dir, config)) {
+                for (int i = between(100, 1000); i > 0; i--) {
+                    final Document doc = new Document();
+                    addRandomDocValuesField(doc, true);
+                    doc.add(new NumericDocValuesField(luceneField, randomLong()));
+                    writer.addDocument(doc);
+                }
+            }
+            final IndexDiskUsageStats stats = IndexDiskUsageAnalyzer.analyze(testShardId(), lastCommit(dir), () -> {});
+
+            final long luceneFileBytes = formatFileBytes(dir, luceneFormat, "dvd", "dvm");
+            final long luceneAnalyzedBytes = stats.getFields().get(luceneField).getDocValuesBytes();
+            assertThat(luceneAnalyzedBytes, greaterThan(0L));
+            assertThat(luceneAnalyzedBytes, lessThanOrEqualTo(luceneFileBytes));
+
+            long tsdbDocValuesBytes = 0;
+            long tsdbSkipperBytes = 0;
+            for (var field : stats.getFields().entrySet()) {
+                if (field.getKey().equals(luceneField) == false) {
+                    tsdbDocValuesBytes += field.getValue().getDocValuesBytes();
+                    tsdbSkipperBytes += field.getValue().getDocValuesSkipperBytes();
+                }
+            }
+            assertThat(tsdbSkipperBytes, greaterThan(0L));
+            assertUnattributedBytes(formatFileBytes(dir, tsdbFormat, "dvd", "dvm"), tsdbDocValuesBytes);
+            assertUnattributedBytes(formatFileBytes(dir, tsdbFormat, "dvs"), tsdbSkipperBytes);
+        }
+    }
+
+    private record ColumnarUsage(long fileBytes, long docValuesBytes) {}
+
+    /**
+     * A ColumNAR column reports its size from its metadata, so the analyzed sizes of its fields must add up to the format's
+     * files, apart from the headers and footers that belong to no field. Its skip index is not a Lucene skipper, so its bytes
+     * are doc values bytes of the field and no skipper bytes are reported. A field of another format shares the segment.
+     *
+     * <p>The same documents are written twice, the second time without the vocabulary summary of {@code columnar_string}. The
+     * summary is stored apart from the values, so the files must be larger with it, which shows that it is written, and the
+     * analyzed size must grow by exactly as much, which shows that it is counted.
+     */
+    public void testColumnarDocValuesSizesComeFromMetadata() throws Exception {
+        final int numDocs = between(3000, 4000);
+        final long[][] longValues = new long[numDocs][];
+        final List<List<BytesRef>> terms = new ArrayList<>(numDocs);
+        for (int i = 0; i < numDocs; i++) {
+            longValues[i] = new long[] { randomLong(), randomLong() };
+            terms.add(List.of(new BytesRef(randomFrom("a", "b", "c")), new BytesRef(randomAlphaOfLength(20))));
+        }
+        final long[] luceneValues = randomLongs(numDocs);
+
+        final StringColumnOptions withSummary = StringColumnOptions.DEFAULT;
+        final StringColumnOptions withoutSummary = withSummary.withPolicies(StringColumnOptions.DEFAULT_DICTIONARY, SummaryPolicy.NONE);
+        final ColumnarUsage with = indexAndAnalyzeColumnar(withSummary, longValues, terms, luceneValues);
+        final ColumnarUsage without = indexAndAnalyzeColumnar(withoutSummary, longValues, terms, luceneValues);
+
+        assertThat("the summary of columnar_string is written", with.fileBytes(), greaterThan(without.fileBytes()));
+        assertThat(
+            "and counted, to the byte",
+            with.docValuesBytes() - without.docValuesBytes(),
+            equalTo(with.fileBytes() - without.fileBytes())
+        );
+    }
+
+    private static long[] randomLongs(int count) {
+        final long[] values = new long[count];
+        for (int i = 0; i < count; i++) {
+            values[i] = randomLong();
+        }
+        return values;
+    }
+
+    /**
+     * Writes {@code columnar_long}, {@code columnar_string} with {@code termsOptions}, a sorted plain {@code columnar_string_sorted}
+     * and a Lucene field, checks what the analyzer reports for them, and answers what the ColumNAR files and fields come to.
+     */
+    private ColumnarUsage indexAndAnalyzeColumnar(
+        StringColumnOptions termsOptions,
+        long[][] longValues,
+        List<List<BytesRef>> terms,
+        long[] luceneValues
+    ) throws Exception {
+        final StringColumnOptions.Sizes defaultSizes = StringColumnOptions.DEFAULT.sizes();
+        // Small chunks, so that the skip index over the sorted values holds many entries.
+        final StringColumnOptions.Sizes smallChunks = new StringColumnOptions.Sizes(
+            defaultSizes.valuesPerBlock(),
+            ChunkBounds.ofBytes(1024),
+            defaultSizes.escapeChunks(),
+            defaultSizes.packedOrdinalBlockSize(),
+            defaultSizes.compressedOrdinalBlockSize(),
+            defaultSizes.escapeRankBlockSize(),
+            defaultSizes.slotCountsBlockSize(),
+            defaultSizes.lengthBlockSize()
+        );
+        final StringColumnOptions plainWithSkipper = StringColumnOptions.DEFAULT.withPolicies(DictionaryPolicy.NONE, SummaryPolicy.NONE)
+            .withSizes(smallChunks)
+            .withPlainSkipIndex(true);
+        final ColumNARDocValuesFormat columnarFormat = new ColumNARDocValuesFormat(
+            (fieldName, type) -> NumericPipeline::defaultPipeline,
+            field -> field.name.startsWith("columnar_string") ? ColumnarFieldType.STRING : ColumnarFieldType.LONG,
+            ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
+            (fieldName, type) -> fieldName.equals("columnar_string_sorted") ? plainWithSkipper : termsOptions,
+            FormatVersion.CURRENT
+        );
+        final DocValuesFormat luceneFormat = new Lucene90DocValuesFormat();
+        final String luceneField = "lucene_ndv";
+        final Codec codec = new Elasticsearch93Lucene104Codec() {
+            @Override
+            public DocValuesFormat getDocValuesFormatForField(String field) {
+                return field.startsWith("columnar_") ? columnarFormat : luceneFormat;
+            }
+        };
+        final FieldType binary = new FieldType();
+        binary.setDocValuesType(DocValuesType.BINARY);
+        binary.freeze();
+        final BytesRefBuilder numericBuilder = new BytesRefBuilder();
+        final StringBinaryPayload.Builder stringBuilder = new StringBinaryPayload.Builder();
+        final String padding = "x".repeat(80);
+        try (Directory dir = createNewDirectory()) {
+            final IndexWriterConfig config = new IndexWriterConfig().setCommitOnClose(true).setUseCompoundFile(false).setCodec(codec);
+            try (IndexWriter writer = new IndexWriter(dir, config)) {
+                for (int i = 0; i < longValues.length; i++) {
+                    final Document doc = new Document();
+                    doc.add(
+                        new Field(
+                            "columnar_long",
+                            BytesRef.deepCopyOf(NumericBinaryPayload.encode(longValues[i], 2, numericBuilder)),
+                            binary
+                        )
+                    );
+                    doc.add(new Field("columnar_string", BytesRef.deepCopyOf(stringBuilder.encode(terms.get(i))), binary));
+                    final BytesRef sorted = new BytesRef(String.format(Locale.ROOT, "value-%08d-%s", i, padding));
+                    doc.add(new Field("columnar_string_sorted", BytesRef.deepCopyOf(stringBuilder.encode(List.of(sorted))), binary));
+                    doc.add(new NumericDocValuesField(luceneField, luceneValues[i]));
+                    writer.addDocument(doc);
+                }
+            }
+            final IndexDiskUsageStats stats = IndexDiskUsageAnalyzer.analyze(testShardId(), lastCommit(dir), () -> {});
+
+            final long luceneAnalyzedBytes = stats.getFields().get(luceneField).getDocValuesBytes();
+            assertThat(luceneAnalyzedBytes, greaterThan(0L));
+            assertThat(luceneAnalyzedBytes, lessThanOrEqualTo(formatFileBytes(dir, luceneFormat, "dvd", "dvm")));
+
+            long columnarBytes = 0;
+            for (var field : stats.getFields().entrySet()) {
+                if (field.getKey().startsWith("columnar_")) {
+                    assertThat(field.getKey(), field.getValue().getDocValuesSkipperBytes(), equalTo(0L));
+                    columnarBytes += field.getValue().getDocValuesBytes();
+                }
+            }
+            final String[] columnarExtensions = { "cnd", "cnm", "cns", "cna", "cnl", "cnn" };
+            final long columnarFileBytes = formatFileBytes(dir, columnarFormat, columnarExtensions);
+            // What no column owns is the header and the footer of each file, and the marker that ends the metadata.
+            final long endOfMetadataMarker = Integer.BYTES;
+            assertThat(
+                columnarBytes,
+                equalTo(columnarFileBytes - framingBytes(dir, columnarFormat, columnarExtensions) - endOfMetadataMarker)
+            );
+            assertThat(
+                "the skip index is written",
+                formatFileBytes(dir, columnarFormat, "cns"),
+                greaterThan(framingBytes(dir, columnarFormat, "cns"))
+            );
+            return new ColumnarUsage(columnarFileBytes, columnarBytes);
+        }
+    }
+
+    private static long formatFileBytes(Directory dir, DocValuesFormat format, String... extensions) throws IOException {
+        long bytes = 0;
+        for (String file : dir.listAll()) {
+            if (file.contains("_" + format.getName() + "_") && List.of(extensions).contains(IndexFileNames.getExtension(file))) {
+                bytes += dir.fileLength(file);
+            }
+        }
+        return bytes;
+    }
+
+    /** The bytes of those files of {@code format} that no field owns, which are their headers and their footers. */
+    private static long framingBytes(Directory dir, DocValuesFormat format, String... extensions) throws IOException {
+        long bytes = 0;
+        for (String file : dir.listAll()) {
+            if (file.contains("_" + format.getName() + "_") && List.of(extensions).contains(IndexFileNames.getExtension(file))) {
+                bytes += indexHeaderLength(dir, file) + CodecUtil.footerLength();
+            }
+        }
+        return bytes;
+    }
+
+    /** The length of the index header at the start of {@code file}, which is read from the file as its codec name and suffix vary. */
+    private static long indexHeaderLength(Directory dir, String file) throws IOException {
+        try (IndexInput in = dir.openInput(file, IOContext.READONCE)) {
+            CodecUtil.readBEInt(in);
+            in.readString();
+            CodecUtil.readBEInt(in);
+            in.skipBytes(StringHelper.ID_LENGTH);
+            in.skipBytes(Byte.toUnsignedInt(in.readByte()));
+            return in.getFilePointer();
+        }
+    }
+
+    /** Headers, footers and end markers belong to no field, so the files hold slightly more than the fields report. */
+    private static void assertUnattributedBytes(long fileBytes, long analyzedBytes) {
+        assertUnattributedBytes(fileBytes, analyzedBytes, 512);
+    }
+
+    private static void assertUnattributedBytes(long fileBytes, long analyzedBytes, long maxUnattributedBytes) {
+        assertThat(fileBytes - analyzedBytes, greaterThanOrEqualTo(0L));
+        assertThat(fileBytes - analyzedBytes, lessThan(maxUnattributedBytes));
+    }
+
+    private void assertSkipperBytesReportedSeparately(int numDocs) throws Exception {
+        final CodecMode codecMode = randomFrom(CodecMode.values());
+        final long[] values = new long[numDocs];
+        for (int i = 0; i < numDocs; i++) {
+            values[i] = random().nextInt(1024);
+        }
+        final NumericFieldUsage withSkipper = analyzeNumericField(codecMode, values, true);
+        final NumericFieldUsage withoutSkipper = analyzeNumericField(codecMode, values, false);
+
+        assertThat(withoutSkipper.analyzed().getDocValuesSkipperBytes(), equalTo(0L));
+        assertThat(withoutSkipper.analyzed().getDocValuesBytes(), greaterThan(0L));
+        assertThat(withSkipper.analyzed().getDocValuesSkipperBytes(), greaterThan(0L));
+        // every leaf interval has a record of at least a level byte plus max/min doc id, max/min value and doc count
+        final long minRecordBytes = 1 + 2 * Integer.BYTES + 2 * Long.BYTES + Integer.BYTES;
+        assertThat(
+            withSkipper.analyzed().getDocValuesSkipperBytes(),
+            greaterThanOrEqualTo((numDocs / SMALL_SKIP_INTERVAL) * minRecordBytes)
+        );
+        // identical values must give the same doc values size whether or not the skipper exists
+        assertThat(withSkipper.analyzed().getDocValuesBytes(), greaterThan(0L));
+        assertThat(withSkipper.analyzed().getDocValuesBytes(), equalTo(withoutSkipper.analyzed().getDocValuesBytes()));
+        // the only difference between the two files on disk is the skipper, so that is the independent expected size
+        final long expectedSkipperBytes = withSkipper.onDisk().getDocValuesBytes() - withoutSkipper.onDisk().getDocValuesBytes();
+        assertFieldStats("ndv", "skipper", withSkipper.analyzed().getDocValuesSkipperBytes(), expectedSkipperBytes, 0.01, 256);
+    }
+
+    private record NumericFieldUsage(IndexDiskUsageStats.PerFieldDiskUsage analyzed, IndexDiskUsageStats.PerFieldDiskUsage onDisk) {}
+
+    private NumericFieldUsage analyzeNumericField(CodecMode codecMode, long[] values, boolean withSkipper) throws Exception {
+        try (Directory dir = createNewDirectory()) {
+            final int[] next = { 0 };
+            indexRandomly(dir, new CodecWithSmallSkipInterval(codecMode.mode()), values.length, doc -> {
+                final long value = values[next[0]++];
+                doc.add(withSkipper ? NumericDocValuesField.indexedField("ndv", value) : new NumericDocValuesField("ndv", value));
+            });
+            final IndexDiskUsageStats analyzed = IndexDiskUsageAnalyzer.analyze(testShardId(), lastCommit(dir), () -> {});
+            final IndexDiskUsageStats onDisk = collectPerFieldStats(dir);
+            return new NumericFieldUsage(analyzed.getFields().get("ndv"), onDisk.getFields().get("ndv"));
         }
     }
 
@@ -816,11 +1115,19 @@ public class IndexDiskUsageAnalyzerTests extends ESTestCase {
             IndexDiskUsageStats.PerFieldDiskUsage expectedField = perFieldStats.getFields().get(field);
             if (expectedField == null) {
                 assertThat(actualField.getDocValuesBytes(), equalTo(0L));
+                assertThat(actualField.getDocValuesSkipperBytes(), equalTo(0L));
                 assertThat(actualField.getInvertedIndexBytes(), equalTo(0L));
                 continue;
             }
             // Allow difference up to 2.5KB as we can load up to 256 long values in the table for numeric docValues
-            assertFieldStats(field, "doc values", actualField.getDocValuesBytes(), expectedField.getDocValuesBytes(), 0.01, 2560);
+            assertFieldStats(
+                field,
+                "doc values and skippers",
+                actualField.getDocValuesBytes() + actualField.getDocValuesSkipperBytes(),
+                expectedField.getDocValuesBytes() + expectedField.getDocValuesSkipperBytes(),
+                0.01,
+                2560
+            );
             assertFieldStats(
                 field,
                 "inverted index",
@@ -960,6 +1267,22 @@ public class IndexDiskUsageAnalyzerTests extends ESTestCase {
         @Override
         public BytesRef binaryValue() {
             return binaryValue;
+        }
+    }
+
+    static final int SMALL_SKIP_INTERVAL = 4;
+
+    // a tiny interval gives many skip index leaves, and several levels, from a few hundred documents
+    static class CodecWithSmallSkipInterval extends Lucene104Codec {
+        private final DocValuesFormat smallIntervalFormat = new Lucene90DocValuesFormat(SMALL_SKIP_INTERVAL);
+
+        CodecWithSmallSkipInterval(Mode mode) {
+            super(mode);
+        }
+
+        @Override
+        public DocValuesFormat getDocValuesFormatForField(String field) {
+            return smallIntervalFormat;
         }
     }
 

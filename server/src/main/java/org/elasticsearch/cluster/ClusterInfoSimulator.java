@@ -12,11 +12,12 @@ package org.elasticsearch.cluster;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
+import org.elasticsearch.cluster.routing.RecoveryPriority;
 import org.elasticsearch.cluster.routing.ShardMovementWriteLoadSimulator;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.UnassignedInfo;
 import org.elasticsearch.cluster.routing.allocation.RoutingAllocation;
-import org.elasticsearch.common.util.CopyOnFirstWriteMap;
+import org.elasticsearch.common.util.LayeredMap;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.shard.ShardId;
@@ -40,7 +41,8 @@ public class ClusterInfoSimulator {
 
     private final Map<String, DiskUsage> leastAvailableSpaceUsage;
     private final Map<String, DiskUsage> mostAvailableSpaceUsage;
-    private final CopyOnFirstWriteMap<String, Long> shardSizes;
+    /** Immutable, with each version sharing its entries with the last, so reading the cluster info does not copy the sizes. */
+    private LayeredMap<String, Long> shardSizes;
     private final Map<String, NodeHeapMetrics> initialNodeHeapMetrics;
     private final Map<ShardId, ShardAndIndexHeapUsage> estimatedShardHeapUsages;
     private final ShardAndIndexHeapUsage defaultShardHeapUsageForShardsWithoutMetrics;
@@ -51,7 +53,7 @@ public class ClusterInfoSimulator {
         this.allocation = allocation;
         this.leastAvailableSpaceUsage = getAdjustedDiskSpace(allocation, allocation.clusterInfo().getNodeLeastAvailableDiskUsages());
         this.mostAvailableSpaceUsage = getAdjustedDiskSpace(allocation, allocation.clusterInfo().getNodeMostAvailableDiskUsages());
-        this.shardSizes = new CopyOnFirstWriteMap<>(allocation.clusterInfo().shardSizes);
+        this.shardSizes = LayeredMap.of(allocation.clusterInfo().shardSizes);
         this.initialNodeHeapMetrics = allocation.clusterInfo().getNodeHeapMetrics();
         this.estimatedShardHeapUsages = allocation.clusterInfo().getEstimatedShardHeapUsages();
         this.defaultShardHeapUsageForShardsWithoutMetrics = allocation.clusterInfo().getDefaultShardHeapUsageForShardsWithoutMetrics();
@@ -127,7 +129,10 @@ public class ClusterInfoSimulator {
                 if (shouldReserveSpaceForInitializingShard(shard, allocation.metadata())) {
                     modifyDiskUsage(shard.currentNodeId(), -size);
                 }
-                shardSizes.put(shardIdentifierFromRouting(shard), project.getIndexSafe(shard.index()).ignoreDiskWatermarks() ? 0 : size);
+                shardSizes = shardSizes.with(
+                    shardIdentifierFromRouting(shard),
+                    project.getIndexSafe(shard.index()).ignoreDiskWatermarks() ? 0 : size
+                );
             }
         }
 
@@ -247,7 +252,7 @@ public class ClusterInfoSimulator {
         final long expectedShardSize = startedShard.getExpectedShardSize();
         // Use the unknown recovery priority here: it does not make any difference to the calculation, and this routing will not be added to
         // the cluster state:
-        ShardRouting.RecoveryPriority recoveryPriority = ShardRouting.RecoveryPriority.UNKNOWN;
+        RecoveryPriority recoveryPriority = RecoveryPriority.UNKNOWN;
         if (sourceNodeId != null) {
             final var relocatingShard = startedShard.moveToUnassigned(new UnassignedInfo(REINITIALIZED, "simulation"), recoveryPriority)
                 .initialize(sourceNodeId, null, expectedShardSize)
@@ -300,7 +305,7 @@ public class ClusterInfoSimulator {
             .updateWith(
                 leastAvailableSpaceUsage,
                 mostAvailableSpaceUsage,
-                shardSizes.toImmutableMap(),
+                shardSizes,
                 Map.of(),
                 computeNodeHeapMetrics(),
                 estimatedShardHeapUsages,

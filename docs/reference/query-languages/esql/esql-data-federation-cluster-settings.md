@@ -165,6 +165,28 @@ $$$esql-external-schema-max-fields$$$
 
     The same limit applies to the number of columns a dataset declares with `mappings`, and to the width of the schema merged from all files under `schema_resolution: union_by_name`. With `dynamic: false`, a declared schema is held to the limit by its number of declared columns rather than by the width of the files it reads, since only the declared columns are read. Parquet files wider than 100,000 columns can still be refused, because the planner reads a footer at that limit to check the declared types. With `dynamic: true`, each file's inferred schema is held to the limit as well.
 
+## Query CPU limit
+
+This setting limits how much CPU time a single query over an external source can use.
+
+$$$esql-external-max-query-cpu-time$$$
+
+`esql.external.max_query_cpu_time` {applies_to}`stack: preview 9.7+`
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Maximum CPU time of one query that reads an external source, summed over every node and over everything the query is billed for: planning, split discovery, query execution, and reading data. A query that exceeds it is cancelled. The error names this setting and the limit, and the query is not billed.
+
+    - **Default:** `-1`, which means no limit. `0` also means no limit.
+    - **Valid values:** A time value, such as `120s`, or `-1` or `0` for no limit
+
+    The limit is enforced from CPU time that has been measured, which is never more than the CPU time that was spent, so a query that stays under the limit is never cancelled. The reverse isn't true: a query can run past the limit before it's noticed.
+
+    - A query is checked after planning, so a query whose planning alone exceeds the limit fails before it reads anything.
+    - A data node checks its own CPU time while it reads, and fails its part of the query when that alone exceeds the limit. A node sets this from its own cluster settings.
+    - The coordinating node adds up planning, split discovery, its own CPU time, and the CPU time of the data nodes that have finished. A data node reports its CPU time to the coordinating node only when it finishes or fails, so a query that spreads over many nodes, none of which exceeds the limit alone, is cancelled late.
+
+    The sub-plans of a query, such as those of `INLINE STATS` or `FORK`, are each checked on their own, without the CPU time that planning and the rest of the query used. Such a query can exceed the limit by more.
+
+    Drivers publish their CPU time every second, and the nodes check it as often. A query that runs for less than that can complete without being checked, and one that runs on many threads at once can exceed the limit by the CPU time that all of them spend during that second. The `status_interval` query pragma shortens the interval, for testing. A node whose operating system doesn't provide thread CPU time measures nothing, and the limit doesn't apply there.
+
 ## Authentication
 
 These settings control which authentication modes data sources can use, and which endpoint hosts they can reach.

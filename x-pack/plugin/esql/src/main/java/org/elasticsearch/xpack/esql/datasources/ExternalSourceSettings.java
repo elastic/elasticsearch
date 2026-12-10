@@ -352,6 +352,25 @@ public final class ExternalSourceSettings {
     );
 
     /**
+     * The most CPU time one query that reads an external source may use, in all the components that are billed: planning, split
+     * discovery, driver execution and the CPU of format readers, summed over every node. A query that exceeds it is cancelled with
+     * an error that names this setting, and is reported as cancelled, so it is not billed. {@code -1} (the default) or {@code 0}
+     * means no cap.
+     * <p>
+     * Best effort: the cap is enforced from the CPU that has been measured, which is never more than the CPU that was spent, so a
+     * query is never cut that did not exceed the cap, and a query can exceed it by what is spent before it is measured. A data node
+     * measures its own CPU about once a second; the coordinator learns the CPU of a data node only when that node finishes or fails.
+     * A node on which thread CPU time is not available measures nothing, and the cap never fires there.
+     */
+    public static final Setting<TimeValue> MAX_QUERY_CPU_TIME = Setting.timeSetting(
+        "esql.external.max_query_cpu_time",
+        TimeValue.MINUS_ONE,
+        TimeValue.MINUS_ONE,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /**
      * How many files split discovery lists on its first attempt when the query's row demand can be covered by a
      * prefix of the dataset. Default: 1,000 - far more files than a small LIMIT needs.
      * <p>
@@ -820,6 +839,7 @@ public final class ExternalSourceSettings {
             MAX_CONCURRENT_SEGMENTATORS,
             THROTTLE_MAX_RETRY_DURATION,
             WORKER_READY_TIMEOUT,
+            MAX_QUERY_CPU_TIME,
             FIRST_ATTEMPT_LISTING_FILES,
             MAX_DISCOVERED_FILES,
             MAX_LISTED_OBJECTS,

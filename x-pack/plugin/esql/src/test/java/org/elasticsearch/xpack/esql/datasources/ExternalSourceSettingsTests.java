@@ -384,11 +384,14 @@ public class ExternalSourceSettingsTests extends ESTestCase {
 
     public void testSettingsListNotEmpty() {
         assertFalse(ExternalSourceSettings.settings().isEmpty());
-        assertEquals(22, ExternalSourceSettings.settings().size());
+        assertEquals(23, ExternalSourceSettings.settings().size());
         assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.MAX_CONCURRENT_REQUESTS));
         assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.WORKER_READY_TIMEOUT));
         assertEquals(TimeValue.timeValueSeconds(10), ExternalSourceSettings.WORKER_READY_TIMEOUT.get(Settings.EMPTY));
         assertTrue(ExternalSourceSettings.WORKER_READY_TIMEOUT.isDynamic());
+        assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.MAX_QUERY_CPU_TIME));
+        assertTrue(ExternalSourceSettings.MAX_QUERY_CPU_TIME.isDynamic());
+        assertEquals(TimeValue.MINUS_ONE, ExternalSourceSettings.MAX_QUERY_CPU_TIME.get(Settings.EMPTY));
         assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.FIRST_ATTEMPT_LISTING_FILES));
         assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.MAX_LISTED_OBJECTS));
         assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.MAX_DIRECTORY_LISTINGS));

@@ -78,6 +78,7 @@ import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
 import org.elasticsearch.xpack.esql.action.PreparedEsqlQueryRequest;
+import org.elasticsearch.xpack.esql.action.QueryCpuCap;
 import org.elasticsearch.xpack.esql.action.TimeSpanMarker;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
@@ -1130,6 +1131,14 @@ public class EsqlSession {
         EsqlCCSUtils.updateExecutionInfoAtEndOfPlanning(executionInfo);
         assert planningCpu.isMeteringCurrentThread() : "planning reached its end on a thread without an open planning CPU measurement";
         executionInfo.queryProfile().planningCpuNanos(planningCpu.finish());
+        // Layer 1 of the cap on the CPU time of a query: planning alone can exceed it, and then nothing is run
+        long cpuCapNanos = executionInfo.cpuCapNanos();
+        if (executionInfo.externalSource() && cpuCapNanos > 0 && executionInfo.cpuBaselineNanos() > cpuCapNanos) {
+            Exception exceeded = QueryCpuCap.exceeded(cpuCapNanos, executionInfo.cpuBaselineNanos());
+            executionInfo.cpuCapExceeded(exceeded);
+            listener.onFailure(exceeded);
+            return;
+        }
 
         // In explain mode, wrap the listener to transform results into EXPLAIN table format.
         // We use the same execution path as normal queries to ensure accuracy.

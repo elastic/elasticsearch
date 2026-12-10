@@ -73,6 +73,7 @@ import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.esql.action.EsqlQueryTask;
 import org.elasticsearch.xpack.esql.action.EsqlResponseListener;
+import org.elasticsearch.xpack.esql.action.QueryCpuCap;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerSettings;
 import org.elasticsearch.xpack.esql.core.async.AsyncTaskManagementService;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
@@ -102,6 +103,7 @@ import java.io.IOException;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
@@ -451,6 +453,8 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         }
         TransportVersion localMinimumVersion = clusterService.state().getMinTransportVersion();
         EsqlFlags flags = computeService.createFlags();
+        // The whole query is held to the cap it started with
+        executionInfo.cpuCapNanos(computeService.maxQueryCpuNanos());
         String sessionId = getOrCreateSessionID(task);
         // The metrics of the query are reported once, with the first outcome that is decided for it.
         AtomicBoolean metricsCollected = new AtomicBoolean();
@@ -528,7 +532,9 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
                 }
 
                 listener.onResponse(response);
-            }, ex -> {
+            }, failure -> {
+                // A query that was cut by the cap on its CPU time is reported with the failure that names the cap
+                Exception ex = QueryCpuCap.resolve(failure, executionInfo);
                 if (request.analyzeOnly() == false) {
                     recordCCSTelemetry(task, executionInfo, request, ex);
                     collectMetricsOnce(metricsCollected, executionInfo, executionInfo.failedWork(), PlanExecutor.outcomeOf(ex));
@@ -584,29 +590,21 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         // Billing listener — kept in its own try so a CPU-recording failure above never silently skips this call.
         if (metricsCollector.equals(QueryMetricsListener.NOOP) == false) {
             try {
-                metricsCollector.onQueryCompleted(
-                    outcome,
-                    Map.of(
-                        QueryMetricsListener.PLANNING_NANOS,
-                        planningNanos(qp),
-                        QueryMetricsListener.PLANNING_CPU_NANOS,
-                        planningCpu,
-                        QueryMetricsListener.CPU_NANOS,
-                        executionCpu,
-                        QueryMetricsListener.DRIVER_NANOS,
-                        ci.driverNanos(),
-                        QueryMetricsListener.READ_NANOS,
-                        ci.readNanos(),
-                        QueryMetricsListener.READ_CPU_NANOS,
-                        readCpu,
-                        QueryMetricsListener.SPLIT_DISCOVERY_NANOS,
-                        qp.splitDiscoveryNanos(),
-                        QueryMetricsListener.SPLIT_DISCOVERY_CPU_NANOS,
-                        splitDiscoveryCpu,
-                        QueryMetricsListener.BYTES_READ,
-                        ci.bytesRead()
-                    )
-                );
+                Map<String, Long> metrics = new HashMap<>();
+                metrics.put(QueryMetricsListener.PLANNING_NANOS, planningNanos(qp));
+                metrics.put(QueryMetricsListener.PLANNING_CPU_NANOS, planningCpu);
+                metrics.put(QueryMetricsListener.CPU_NANOS, executionCpu);
+                metrics.put(QueryMetricsListener.DRIVER_NANOS, ci.driverNanos());
+                metrics.put(QueryMetricsListener.READ_NANOS, ci.readNanos());
+                metrics.put(QueryMetricsListener.READ_CPU_NANOS, readCpu);
+                metrics.put(QueryMetricsListener.SPLIT_DISCOVERY_NANOS, qp.splitDiscoveryNanos());
+                metrics.put(QueryMetricsListener.SPLIT_DISCOVERY_CPU_NANOS, splitDiscoveryCpu);
+                metrics.put(QueryMetricsListener.BYTES_READ, ci.bytesRead());
+                if (outcome == QueryMetricsListener.Outcome.CANCELLED && executionInfo.cpuCapExceeded()) {
+                    // The reason a query that is cancelled is not billed, for the collectors that tell it apart
+                    metrics.put(QueryMetricsListener.QUOTA_TERMINATED, 1L);
+                }
+                metricsCollector.onQueryCompleted(outcome, Map.copyOf(metrics));
             } catch (Exception ex) {
                 logger.warn("failed to collect query metrics", ex);
             }

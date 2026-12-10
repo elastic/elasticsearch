@@ -45,6 +45,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
 
@@ -149,6 +150,15 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
      * metering independently of the scan counters, so an external-source query that ends up scanning nothing is still metered.
      */
     private transient volatile boolean externalSource;
+    /**
+     * The cap on the CPU time of the query in nanoseconds, or {@code -1} for none: {@code esql.external.max_query_cpu_time} as it was
+     * when the query started, so that the whole query is held to one value. Coordinator-only, not serialized.
+     */
+    private transient volatile long cpuCapNanos = -1;
+    /** The failure of the query if it exceeded the cap: the first one that is recorded stays. Coordinator-only, not serialized. */
+    private final transient AtomicReference<Exception> cpuCapFailure = new AtomicReference<>();
+    /** The CPU of the computes of the query that have finished, which {@link #cpuBaselineNanos} adds to what planning used. */
+    private transient volatile LongSupplier finishedComputeCpuNanos = () -> 0L;
     // The data source of each dataset the query resolved, for the query log. Coordinator-only, not serialized.
     private final transient Map<String, String> dataSourceByDataset = new ConcurrentHashMap<>();
     // What the computes that failed did: a failure carries no DriverCompletionInfo, unlike a compute that succeeds. Created when
@@ -347,6 +357,53 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     public DriverCompletionInfo failedWork() {
         DriverCompletionInfo.AtomicAccumulator accumulator = failedWork.get();
         return accumulator == null ? DriverCompletionInfo.EMPTY : accumulator.finish();
+    }
+
+    /** Sets the cap on the CPU time of the query, in nanoseconds, or {@code -1} for none. Not serialized. */
+    public void cpuCapNanos(long nanos) {
+        this.cpuCapNanos = nanos;
+    }
+
+    /** @return the cap on the CPU time of the query in nanoseconds, or {@code -1} for none */
+    public long cpuCapNanos() {
+        return cpuCapNanos;
+    }
+
+    /**
+     * Records that the query exceeded the cap on its CPU time. The first failure recorded stays: it is the one the client gets, so
+     * that the error does not depend on which part of the query noticed first. Not serialized.
+     */
+    public void cpuCapExceeded(Exception failure) {
+        cpuCapFailure.compareAndSet(null, failure);
+    }
+
+    /** @return whether the query exceeded the cap on its CPU time */
+    public boolean cpuCapExceeded() {
+        return cpuCapFailure.get() != null;
+    }
+
+    /** @return the failure that recorded that the query exceeded the cap on its CPU time, or {@code null} */
+    @Nullable
+    public Exception cpuCapFailure() {
+        return cpuCapFailure.get();
+    }
+
+    /**
+     * Installs how to read the CPU of the computes of the query that have finished, for {@link #cpuBaselineNanos}. The compute that
+     * dispatches the work to the data nodes installs the accumulator that every group and the coordinator's own drivers report to.
+     */
+    public void finishedComputeCpuNanos(LongSupplier supplier) {
+        this.finishedComputeCpuNanos = Objects.requireNonNull(supplier);
+    }
+
+    /**
+     * The CPU of the query that a compute that is watched for the cap does not see in its own drivers: planning and split
+     * discovery, which are known on the coordinator, and the computes that have finished. It is a lower bound of what the query
+     * used so far. The finished computes are read first, as {@link QueryCpuCap.Watcher} requires.
+     */
+    public long cpuBaselineNanos() {
+        long finished = finishedComputeCpuNanos.getAsLong();
+        return finished + queryProfile().planningCpuNanos() + queryProfile().splitDiscoveryCpuNanos();
     }
 
     /** @return the reservation installed for this query, or {@code null} when planning has nothing to charge */

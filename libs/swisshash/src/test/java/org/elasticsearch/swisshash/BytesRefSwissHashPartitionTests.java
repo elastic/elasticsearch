@@ -15,6 +15,7 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.BytesRefArray;
 import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.common.util.PageCacheRecycler;
@@ -157,6 +158,45 @@ public class BytesRefSwissHashPartitionTests extends PartitionedHashTestCase {
             var keys = merged.splitPartition(partitionBreaker, NOOP_SPLITTER);
             assertThat(keys, instanceOf(BytesRefSwissHash.FlatBytesRefPartitionedHashKeys.class));
             long expected = (long) PartitionedHashTable.NUM_PARTITIONS * Integer.BYTES + keyBytes + (long) (merged.size
+                + PartitionedHashTable.NUM_PARTITIONS) * Integer.BYTES;
+            assertThat(partitionBreaker.getUsed(), equalTo(expected));
+            keys.releaseAll(partitionBreaker);
+            assertThat(partitionBreaker.getUsed(), equalTo(0L));
+        }
+    }
+
+    /**
+     * Callers such as {@code LongBytesRefBlockHash} split a separate array of packed keys using a hash that holds other keys, so
+     * the partition sizes counted on insert describe the wrong keys and must not be used.
+     */
+    public void testFlatPartitionsAreExactlySizedForSeparateKeys() {
+        var recycler = new BytesRefSwissHashTests.TestRecycler();
+        BigArrays bigArrays = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofMb(200)).withCircuitBreaking();
+        CircuitBreaker hashBreaker = bigArrays.breakerService().getBreaker(CircuitBreaker.REQUEST);
+        CircuitBreaker partitionBreaker = new LimitedBreaker("partitions", ByteSizeValue.ofMb(100));
+        try (var hash = new BytesRefSwissHash(recycler, hashBreaker, bigArrays); var separate = new BytesRefArray(16, bigArrays)) {
+            final int hashKeys = randomIntBetween(10, 5_000);
+            for (int i = 0; i < hashKeys; i++) {
+                byte[] bytes = new byte[randomIntBetween(1, 40)];
+                random().nextBytes(bytes);
+                hash.add(new BytesRef(bytes));
+            }
+            final int numKeys = randomIntBetween(1_000, 20_000);
+            long keyBytes = 0;
+            for (int i = 0; i < numKeys; i++) {
+                // The first two keys differ in length so the keys are never detected as fixed length.
+                byte[] bytes = new byte[i < 2 ? i + 1 : randomIntBetween(0, 40)];
+                random().nextBytes(bytes);
+                separate.append(new BytesRef(bytes));
+                keyBytes += bytes.length;
+            }
+            var keys = hash.splitPartition(partitionBreaker, separate, NOOP_SPLITTER);
+            int total = 0;
+            for (int p = 0; p < PartitionedHashTable.NUM_PARTITIONS; p++) {
+                total += keys.keysInPartition(p);
+            }
+            assertThat(total, equalTo(numKeys));
+            long expected = (long) PartitionedHashTable.NUM_PARTITIONS * Integer.BYTES + keyBytes + (long) (numKeys
                 + PartitionedHashTable.NUM_PARTITIONS) * Integer.BYTES;
             assertThat(partitionBreaker.getUsed(), equalTo(expected));
             keys.releaseAll(partitionBreaker);

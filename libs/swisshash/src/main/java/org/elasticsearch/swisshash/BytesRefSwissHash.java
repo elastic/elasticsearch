@@ -1028,9 +1028,11 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
         int batchStart = 0;
         final long totalKeyBytes = bytesRefs.totalBytes();
         final boolean flat = totalKeyBytes <= pagedPartitionBytesThreshold;
-        // Flat partitions are sized exactly. The sizes were counted as keys were inserted unless keys were merged in bulk, in which
-        // case one pass over the keys measures them and remembers each key's partition so it is hashed only once.
-        final PartitionSizes sizes = flat ? (tallyValid ? talliedPartitions() : measurePartitions(breaker, bytesRefs, size)) : null;
+        // Flat partitions are sized exactly. The sizes were counted as keys were inserted, which only describes this hash's own keys
+        // and only if none were merged in bulk. Otherwise (including when the caller passes a different array of keys to split)
+        // one pass over the keys measures them and remembers each key's partition so it is hashed only once.
+        final boolean tallied = tallyValid && bytesRefs == this.bytesRefs;
+        final PartitionSizes sizes = flat ? (tallied ? talliedPartitions() : measurePartitions(breaker, bytesRefs, size)) : null;
         BytesRefPartitionedHashKeys partitionedKeys = null;
         boolean success = false;
         try {

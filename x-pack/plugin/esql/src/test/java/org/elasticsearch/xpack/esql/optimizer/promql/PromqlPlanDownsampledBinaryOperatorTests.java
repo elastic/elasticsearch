@@ -11,12 +11,18 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.function.scalar.BinaryScalarFunction;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.DateEsField;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Max;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
+import org.elasticsearch.xpack.esql.expression.function.scalar.math.Ceil;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Div;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Sub;
 import org.elasticsearch.xpack.esql.index.EsIndex;
@@ -26,9 +32,11 @@ import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.equalTo;
@@ -64,33 +72,45 @@ public class PromqlPlanDownsampledBinaryOperatorTests extends AbstractPromqlPlan
         LogicalPlan plan = planDownsampled("sum(metric_a) / sum(metric_b)");
         assertThat(outputNames(plan), equalTo(List.of("result", "step")));
         assertThat(countAggregates(singleOuterAggregate(plan), Sum.class), equalTo(2L));
-        assertThat(binaryOperators(plan, Div.class), hasSize(1));
+        List<Expression> operands = resolvedOperands(plan, Div.class);
+        assertOperand(operands.getFirst(), Sum.class, "metric_a", false);
+        assertOperand(operands.getLast(), Sum.class, "metric_b", false);
     }
 
     public void testBinaryAcrossSameAggregationOverDownsampledIndex() {
         LogicalPlan plan = planDownsampled("sum(metric_a) - sum(metric_a)");
         assertThat(outputNames(plan), equalTo(List.of("result", "step")));
         singleOuterAggregate(plan);
-        assertThat(binaryOperators(plan, Sub.class), hasSize(1));
+        List<Expression> operands = resolvedOperands(plan, Sub.class);
+        assertOperand(operands.getFirst(), Sum.class, "metric_a", false);
+        assertOperand(operands.getLast(), Sum.class, "metric_a", false);
     }
 
     public void testBinaryAcrossGroupedAggregationsOverDownsampledIndex() {
         LogicalPlan plan = planDownsampled("max by (hostname) (metric_a) / max by (hostname) (metric_b)");
         assertThat(outputNames(plan), containsInAnyOrder("result", "step", "hostname"));
         assertThat(countAggregates(singleOuterAggregate(plan), Max.class), equalTo(2L));
-        assertThat(binaryOperators(plan, Div.class), hasSize(1));
+        List<Expression> operands = resolvedOperands(plan, Div.class);
+        assertOperand(operands.getFirst(), Max.class, "metric_a", false);
+        assertOperand(operands.getLast(), Max.class, "metric_b", false);
     }
 
     public void testBinaryAcrossAggregationsWithFunctionOnLeftOverDownsampledIndex() {
         LogicalPlan plan = planDownsampled("ceil(sum(metric_a)) / sum(metric_b)");
         assertThat(outputNames(plan), equalTo(List.of("result", "step")));
         assertThat(countAggregates(singleOuterAggregate(plan), Sum.class), equalTo(2L));
+        List<Expression> operands = resolvedOperands(plan, Div.class);
+        assertOperand(operands.getFirst(), Sum.class, "metric_a", true);
+        assertOperand(operands.getLast(), Sum.class, "metric_b", false);
     }
 
     public void testBinaryAcrossAggregationsWithFunctionOnRightOverDownsampledIndex() {
         LogicalPlan plan = planDownsampled("sum(metric_a) / ceil(sum(metric_b))");
         assertThat(outputNames(plan), equalTo(List.of("result", "step")));
         assertThat(countAggregates(singleOuterAggregate(plan), Sum.class), equalTo(2L));
+        List<Expression> operands = resolvedOperands(plan, Div.class);
+        assertOperand(operands.getFirst(), Sum.class, "metric_a", false);
+        assertOperand(operands.getLast(), Sum.class, "metric_b", true);
     }
 
     /**
@@ -152,6 +172,41 @@ public class PromqlPlanDownsampledBinaryOperatorTests extends AbstractPromqlPlan
 
     private static long countAggregates(Aggregate aggregate, Class<?> function) {
         return aggregate.aggregates().stream().filter(e -> e.anyMatch(function::isInstance)).count();
+    }
+
+    /**
+     * The left and right arguments of the plan's single {@code operator}, each with every reference replaced by the
+     * expression that defines it, down to the fields the aggregates read. This shows which aggregate, and which function
+     * over it, each side of the operator is bound to.
+     */
+    private static List<Expression> resolvedOperands(LogicalPlan plan, Class<? extends BinaryScalarFunction> operator) {
+        List<? extends BinaryScalarFunction> operators = binaryOperators(plan, operator);
+        assertThat(operators, hasSize(1));
+        Map<NameId, Expression> definitions = new HashMap<>();
+        plan.forEachExpressionDown(Alias.class, alias -> definitions.put(alias.id(), alias.child()));
+        BinaryScalarFunction binary = operators.getFirst();
+        return List.of(inline(binary.left(), definitions, 0), inline(binary.right(), definitions, 0));
+    }
+
+    private static Expression inline(Expression expression, Map<NameId, Expression> definitions, int depth) {
+        assertTrue("references should not loop", depth < 32);
+        return expression.transformUp(ReferenceAttribute.class, reference -> {
+            Expression definition = definitions.get(reference.id());
+            return definition == null ? reference : inline(definition, definitions, depth + 1);
+        });
+    }
+
+    /** One side of the operator reads only {@code metric}, through {@code aggregate}, under {@code ceil} or not. */
+    private static void assertOperand(Expression operand, Class<?> aggregate, String metric, boolean ceil) {
+        Set<String> metrics = new TreeSet<>();
+        operand.forEachDown(FieldAttribute.class, field -> {
+            if (field.fieldName().string().startsWith("metric_")) {
+                metrics.add(field.fieldName().string());
+            }
+        });
+        assertThat(operand.toString(), metrics, equalTo(Set.of(metric)));
+        assertTrue(operand.toString(), operand.anyMatch(aggregate::isInstance));
+        assertThat(operand.toString(), operand.anyMatch(Ceil.class::isInstance), equalTo(ceil));
     }
 
     private static <T> List<T> binaryOperators(LogicalPlan plan, Class<T> operator) {

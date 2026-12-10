@@ -41,6 +41,14 @@ public interface SourceMetadata {
     List<Attribute> schema();
 
     /**
+     * The schema as the source describes it, one field per column. A source that describes more than {@link #schema()}
+     * can carry, such as the fields inside a list of structs, overrides this.
+     */
+    default List<DatasetField> columns() {
+        return DatasetField.valuesOf(schema());
+    }
+
+    /**
      * Returns the source type identifier.
      * Examples: "parquet", "iceberg", "csv", "delta"
      *

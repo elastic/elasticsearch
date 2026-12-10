@@ -1251,7 +1251,7 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
         assumeAshFeatureFlagEnabled();
 
         // ASH is not written without experimental features, so an ASH mapping is rejected rather than written with an OSQ format
-        for (IndexVersion version : List.of(IndexVersions.DISKBBQ_ES970_FORMAT, IndexVersion.current())) {
+        for (IndexVersion version : List.of(IndexVersions.DISK_BBQ_ES970_FORMAT, IndexVersion.current())) {
             MapperParsingException e = expectThrows(
                 MapperParsingException.class,
                 () -> createMapperService(version, EXPERIMENTAL_FEATURES_DISABLED, ashMapping(3072, null, null))
@@ -1404,7 +1404,7 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
     }
 
     public void testBBQDiskByteRejectedOnPre97Index() throws IOException {
-        IndexVersion preByteVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.DISKBBQ_ES970_FORMAT);
+        IndexVersion preByteVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.DISK_BBQ_ES970_FORMAT);
         Exception e = expectThrows(
             MapperParsingException.class,
             () -> createMapperService(
@@ -1427,7 +1427,7 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
 
     public void testBBQDiskByteAcceptedOn97Index() throws IOException {
         MapperService mapperService = createMapperService(
-            IndexVersions.DISKBBQ_ES970_FORMAT,
+            IndexVersions.DISK_BBQ_ES970_FORMAT,
             fieldMapping(
                 b -> b.field("type", "dense_vector")
                     .field("element_type", "byte")
@@ -1449,7 +1449,7 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
      */
     public void testBBQDiskByteVectorsFormatRequiresDiskBBQPlugin() throws IOException {
         MapperService mapperService = createMapperService(
-            IndexVersions.DISKBBQ_ES970_FORMAT,
+            IndexVersions.DISK_BBQ_ES970_FORMAT,
             fieldMapping(
                 b -> b.field("type", "dense_vector")
                     .field("element_type", "byte")
@@ -1472,7 +1472,7 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
 
     public void testBBQDiskAshRejectedOnPre97Index() throws IOException {
         assumeAshFeatureFlagEnabled();
-        IndexVersion preAshVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.DISKBBQ_ES970_FORMAT);
+        IndexVersion preAshVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.DISK_BBQ_ES970_FORMAT);
         Exception e = expectThrows(
             MapperParsingException.class,
             () -> createMapperService(
@@ -1495,7 +1495,7 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
     public void testBBQDiskAshAcceptedOn97Index() throws IOException {
         assumeAshFeatureFlagEnabled();
         MapperService mapperService = createMapperService(
-            IndexVersions.DISKBBQ_ES970_FORMAT,
+            IndexVersions.DISK_BBQ_ES970_FORMAT,
             EXPERIMENTAL_FEATURES_ENABLED,
             fieldMapping(
                 b -> b.field("type", "dense_vector")
@@ -1526,8 +1526,8 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
      */
     public void testAshAvailability() throws IOException {
         final boolean flagEnabled = DenseVectorFieldMapper.BBQIVFIndexOptions.ASH_QUANTIZATION_FEATURE_FLAG.isEnabled();
-        final IndexVersion preAshVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.DISKBBQ_ES970_FORMAT);
-        for (IndexVersion version : List.of(preAshVersion, IndexVersions.DISKBBQ_ES970_FORMAT)) {
+        final IndexVersion preAshVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.DISK_BBQ_ES970_FORMAT);
+        for (IndexVersion version : List.of(preAshVersion, IndexVersions.DISK_BBQ_ES970_FORMAT)) {
             for (boolean experimentalFeatures : new boolean[] { true, false }) {
                 String scenario = "flag ["
                     + flagEnabled
@@ -1545,7 +1545,7 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
                         () -> createMapperService(version, settings, ashMapping(64, null, null))
                     );
                     assertThat(scenario, e.getMessage(), containsString("quantization_type"));
-                } else if (version.before(IndexVersions.DISKBBQ_ES970_FORMAT)) {
+                } else if (version.before(IndexVersions.DISK_BBQ_ES970_FORMAT)) {
                     MapperParsingException e = expectThrows(
                         MapperParsingException.class,
                         scenario,
@@ -1585,7 +1585,7 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
         for (Settings settings : List.of(EXPERIMENTAL_FEATURES_ENABLED, EXPERIMENTAL_FEATURES_DISABLED)) {
             var indexOptions = getIndexOptions(
                 createMapperService(
-                    IndexVersions.DISKBBQ_ES970_FORMAT,
+                    IndexVersions.DISK_BBQ_ES970_FORMAT,
                     settings,
                     fieldMapping(
                         b -> b.field("type", "dense_vector")

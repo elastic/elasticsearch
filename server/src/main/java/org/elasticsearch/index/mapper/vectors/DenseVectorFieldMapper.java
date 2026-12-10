@@ -434,12 +434,12 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     v.validateElementType(elementType.getValue());
                     if (v.getType() == VectorIndexType.BBQ_DISK
                         && elementType.getValue() == ElementType.BYTE
-                        && indexVersionCreated.onOrAfter(IndexVersions.DISKBBQ_ES970_FORMAT) == false) {
+                        && indexVersionCreated.onOrAfter(IndexVersions.DISK_BBQ_ES970_FORMAT) == false) {
                         throw new IllegalArgumentException(
                             "[element_type] [byte] is not supported with index type ["
                                 + VectorIndexType.BBQ_DISK
                                 + "] on indices created before version "
-                                + IndexVersions.DISKBBQ_ES970_FORMAT.toReleaseVersion()
+                                + IndexVersions.DISK_BBQ_ES970_FORMAT.toReleaseVersion()
                         );
                     }
                 }
@@ -2254,10 +2254,10 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     quantizationType = BBQIVFIndexOptions.QuantizationType.OSQ;
                 }
                 if (quantizationType == BBQIVFIndexOptions.QuantizationType.ASH
-                    && indexVersion.onOrAfter(IndexVersions.DISKBBQ_ES970_FORMAT) == false) {
+                    && indexVersion.onOrAfter(IndexVersions.DISK_BBQ_ES970_FORMAT) == false) {
                     throw new IllegalArgumentException(
                         "quantization_type 'ash' is not supported on indices created before version "
-                            + IndexVersions.DISKBBQ_ES970_FORMAT.toReleaseVersion()
+                            + IndexVersions.DISK_BBQ_ES970_FORMAT.toReleaseVersion()
                             + " for field ["
                             + fieldName
                             + "]"
@@ -3213,7 +3213,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     VectorIndexType.BBQ_DISK.name
                 );
             }
-            if (indexVersionCreated.onOrAfter(IndexVersions.DISKBBQ_ES970_FORMAT)
+            if (indexVersionCreated.onOrAfter(IndexVersions.DISK_BBQ_ES970_FORMAT)
                 && experimentalFeaturesEnabled
                 && Build.current().isSnapshot()) {
                 if (usesAshFormat()) {
@@ -3252,7 +3252,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     nextMergeConfigResolver,
                     onDiskMerge
                 );
-            } else if (indexVersionCreated.onOrAfter(IndexVersions.DISKBBQ_ES970_FORMAT)) {
+            } else if (indexVersionCreated.onOrAfter(IndexVersions.DISK_BBQ_ES970_FORMAT)) {
                 if (usesAshFormat()) {
                     return new ES970DiskASHVectorsFormat(
                         ashConfigResolver(),
@@ -3435,7 +3435,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
             return quantizationType == QuantizationType.ASH
                 && ASH_QUANTIZATION_FEATURE_FLAG.isEnabled()
                 && experimentalFeaturesEnabled
-                && indexVersionCreated.onOrAfter(IndexVersions.DISKBBQ_ES970_FORMAT);
+                && indexVersionCreated.onOrAfter(IndexVersions.DISK_BBQ_ES970_FORMAT);
         }
 
         /**

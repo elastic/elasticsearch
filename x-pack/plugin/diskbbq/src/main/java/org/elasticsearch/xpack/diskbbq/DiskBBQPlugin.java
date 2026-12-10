@@ -127,7 +127,7 @@ public class DiskBBQPlugin extends Plugin implements InternalVectorFormatProvide
                             nextMergeConfigResolver,
                             onDiskMerge
                         );
-                    } else if (indexVersionCreated.onOrAfter(IndexVersions.DISKBBQ_ES970_FORMAT)) {
+                    } else if (indexVersionCreated.onOrAfter(IndexVersions.DISK_BBQ_ES970_FORMAT)) {
                         if (diskbbq.usesAshFormat()) {
                             return new ES970DiskASHVectorsFormat(
                                 diskbbq.ashConfigResolver(),

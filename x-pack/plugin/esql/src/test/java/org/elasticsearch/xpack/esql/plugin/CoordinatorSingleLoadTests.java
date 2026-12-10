@@ -94,21 +94,30 @@ public class CoordinatorSingleLoadTests extends ESTestCase {
 
             QueryLoad queryLoad = new QueryLoad();
             TaskId queryId = new TaskId("coord-node", 42);
-            DatasetLoad computeLoad = new DatasetLoad(ProjectId.DEFAULT, Set.of("ds_a"));
+            DatasetLoad computeLoad = new DatasetLoad(ProjectId.DEFAULT, Set.of("ds_a", "ds_b"));
             Map<Set<String>, RecordingTarget> datasetTargets = new HashMap<>();
             ComputeLoadTargets targets = ComputeService.computeLoadTargets(
                 "single",
                 queryId,
                 computeLoad,
                 queryLoad,
-                (projectId, datasets) -> datasetTargets.computeIfAbsent(Set.copyOf(datasets), ignored -> new RecordingTarget())
+                (projectId, datasets) -> {
+                    RecordingTarget target = new RecordingTarget();
+                    RecordingTarget prev = datasetTargets.put(Set.copyOf(datasets), target);
+                    assertThat("duplicate target registration for " + datasets, prev, nullValue());
+                    return target;
+                }
             );
 
             assertThat(targets.driverTarget(), instanceOf(CoordinatorLoad.class));
             assertThat(targets.waitingLoad(), sameInstance(queryLoad));
 
             RecordingTarget dsATarget = datasetTargets.get(Set.of("ds_a"));
+            RecordingTarget dsBTarget = datasetTargets.get(Set.of("ds_b"));
+            RecordingTarget fallbackTarget = datasetTargets.get(Set.of("ds_a", "ds_b"));
             assertThat(dsATarget, notNullValue());
+            assertThat(dsBTarget, notNullValue());
+            assertThat(fallbackTarget, notNullValue());
 
             MockBigArrays bigArrays = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofMb(16));
             BlockFactory blockFactory = BlockFactory.builder(bigArrays).build();
@@ -154,20 +163,26 @@ public class CoordinatorSingleLoadTests extends ESTestCase {
 
             // Wait for the driver pool task itself to finish charging any trailing work on driverPool.
             assertBusy(() -> assertThat(driverPool.getCompletedTaskCount(), equalTo(1L)));
-            // Driver charges must NOT reach the dataset target.
+            // Driver charges must NOT reach any dataset or fallback target.
             assertThat(dsATarget.calls(), equalTo(0L));
             assertThat(dsATarget.nanos(), equalTo(0L));
+            assertThat(dsBTarget.calls(), equalTo(0L));
+            assertThat(fallbackTarget.calls(), equalTo(0L));
 
-            // Parallel worker charges must go to QueryLoad, NOT to the dataset target.
+            // Parallel worker charges must go to QueryLoad, NOT to any dataset or fallback target.
             runCharged(TaskLoadAttribution.charging(parallelPool, targets.parallelWorkerTarget()), parallelPool, 1L);
             assertThat(dsATarget.calls(), equalTo(0L));
             assertThat(dsATarget.nanos(), equalTo(0L));
+            assertThat(dsBTarget.calls(), equalTo(0L));
+            assertThat(fallbackTarget.calls(), equalTo(0L));
 
-            // Producer and I/O charges must reach the dataset target (and QueryLoad).
+            // Producer and I/O charges for ds_a must reach only dsATarget (not dsBTarget or fallbackTarget) and QueryLoad.
             runCharged(TaskLoadAttribution.charging(producerPool, targets.externalCompute().loadFor("ds_a")), producerPool, 1L);
             runCharged(TaskLoadAttribution.charging(ioPool, targets.externalCompute().ioTargetFor("ds_a")), ioPool, 1L);
 
             assertBusy(() -> assertThat(dsATarget.calls(), equalTo(2L)));
+            assertThat(dsBTarget.calls(), equalTo(0L));
+            assertThat(fallbackTarget.calls(), equalTo(0L));
             long producerTime = producerPool.getAttributedTaskExecutionTime();
             long ioTime = ioPool.getAttributedTaskExecutionTime();
             long parallelTime = parallelPool.getAttributedTaskExecutionTime();
@@ -193,24 +208,35 @@ public class CoordinatorSingleLoadTests extends ESTestCase {
 
     public void testNonDataDatasetLoadRoutesCoordinatorOffDatasetRegardlessOfLabel() {
         QueryLoad queryLoad = new QueryLoad();
-        DatasetLoad computeLoad = new DatasetLoad(ProjectId.DEFAULT, Set.of("ds_a"));
+        DatasetLoad computeLoad = new DatasetLoad(ProjectId.DEFAULT, Set.of("ds_a", "ds_b"));
         Map<Set<String>, RecordingTarget> datasetTargets = new HashMap<>();
         ComputeLoadTargets targets = ComputeService.computeLoadTargets(
             "sub0.coord",
             new TaskId("coord-node", 7),
             computeLoad,
             queryLoad,
-            (projectId, datasets) -> datasetTargets.computeIfAbsent(Set.copyOf(datasets), ignored -> new RecordingTarget())
+            (projectId, datasets) -> {
+                RecordingTarget target = new RecordingTarget();
+                RecordingTarget prev = datasetTargets.put(Set.copyOf(datasets), target);
+                assertThat("duplicate target registration for " + datasets, prev, nullValue());
+                return target;
+            }
         );
 
         assertThat(targets.driverTarget(), instanceOf(CoordinatorLoad.class));
-        RecordingTarget dsTarget = datasetTargets.get(Set.of("ds_a"));
+        RecordingTarget dsATarget = datasetTargets.get(Set.of("ds_a"));
+        RecordingTarget dsBTarget = datasetTargets.get(Set.of("ds_b"));
+        RecordingTarget fallbackTarget = datasetTargets.get(Set.of("ds_a", "ds_b"));
         targets.driverTarget().charge(1_000L, 500L, System.nanoTime());
         targets.parallelWorkerTarget().charge(2_000L, 1_000L, System.nanoTime());
-        assertThat(dsTarget.calls(), equalTo(0L));
+        assertThat(dsATarget.calls(), equalTo(0L));
+        assertThat(dsBTarget.calls(), equalTo(0L));
+        assertThat(fallbackTarget.calls(), equalTo(0L));
 
         targets.externalCompute().loadFor("ds_a").charge(3_000L, 1_500L, System.nanoTime());
-        assertThat(dsTarget.nanos(), equalTo(3_000L));
+        assertThat(dsATarget.nanos(), equalTo(3_000L));
+        assertThat(dsBTarget.calls(), equalTo(0L));
+        assertThat(fallbackTarget.calls(), equalTo(0L));
         assertThat(queryLoad.snapshot().loadNanos(), equalTo(5_000L));
     }
 

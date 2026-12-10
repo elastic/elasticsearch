@@ -15,8 +15,9 @@ import org.elasticsearch.cluster.routing.ShardRouting;
  * How an allocator is told that a shard has been assigned or relocated, and asked whether it should go on making changes. Real
  * allocation leaves each shard in flight and never stops the allocator. A simulation can instead start each shard as soon as the
  * allocator initializes it (a new copy or a relocation target), so that the allocator can decide further changes against the simulated
- * result of the earlier ones, and a single {@code allocate()} makes many changes. The allocator treats a shard that comes back started
- * as a change that is already applied, and so decides what to do next, including whether to make another pass, for itself.
+ * result of the earlier ones, and a single {@code allocate()} makes many changes. The strategy also decides when the allocator stops
+ * making changes ({@link #shouldBreak()}) and reports whether it has applied changes ({@link #hasAppliedChanges()}), from which the allocator
+ * derives when to end an iteration and start another.
  */
 public interface AllocationProgressStrategy {
 
@@ -24,22 +25,6 @@ public interface AllocationProgressStrategy {
      * The default strategy, for real allocation: shards are left in flight and the allocator makes a single iteration.
      */
     AllocationProgressStrategy DEFAULT = new AllocationProgressStrategy() {};
-
-    /** What the allocator does next within its loop of iterations, like the loop statements of the same names. */
-    enum Flow {
-        /**
-         * Proceed with the next step in the current iteration
-         */
-        STEP,
-        /**
-         * Skip the rest of the iteration and start a new one if {@link #shouldContinue()}
-         */
-        CONTINUE,
-        /**
-         * Exit the loop immediately. A strategy that returns this must also return {@code false} from {@link #shouldContinue()}.
-         */
-        BREAK
-    }
 
     /**
      * Called at the start of each balancing iteration
@@ -58,17 +43,23 @@ public interface AllocationProgressStrategy {
     }
 
     /**
-     * Whether the allocator should start another iteration of the moveShards, balance loop
+     * Whether the allocator should stop making changes and leave its loop of iterations now, like {@code break}. It may be asked after any
+     * change, including between the moves of a batch.
      */
-    default boolean shouldContinue() {
+    default boolean shouldBreak() {
         return false;
     }
 
     /**
-     * What the allocator does next, asked after each step of an iteration (and after assigning unassigned shards, if it assigned any), so
-     * that the strategy can end an iteration, or the loop, once the allocator has made a change.
+     * Whether the changes made in the current iteration have been applied, so that decisions made before them are out of date. A strategy
+     * that starts shards inline answers {@code true} once it has started one in this iteration. One that leaves shards in flight answers
+     * {@code false}.
+     * <p>
+     * The allocator ends the iteration when a step completes and this is {@code true}, so that the remaining steps do not decide against
+     * out of date state, and then starts another iteration, unless {@link #shouldBreak()} is {@code true} or a throttled rebalance has left
+     * its model out of step with the routing table. It is not asked between the moves of a batch.
      */
-    default Flow flow() {
-        return Flow.STEP;
+    default boolean hasAppliedChanges() {
+        return false;
     }
 }

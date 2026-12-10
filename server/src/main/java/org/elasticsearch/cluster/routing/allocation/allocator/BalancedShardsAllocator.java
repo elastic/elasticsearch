@@ -199,7 +199,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         boolean shardAssigned = false, shardMoved = false, shardBalanced = false;
         try {
             shardAssigned = balancer.allocateUnassigned();
-            if (shardAssigned && balancer.flow() == AllocationProgressStrategy.Flow.BREAK) {
+            if (shardAssigned && balancer.shouldBreak()) {
                 return;
             }
 
@@ -210,10 +210,10 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             do {
                 allocation.allocationProgressStrategy().startBalancerIteration();
                 shardMoved |= balancer.moveShards();
-                if (balancer.flow() == AllocationProgressStrategy.Flow.STEP) {
+                if (balancer.endsIteration() == false) {
                     shardBalanced |= balancer.balance();
                 }
-            } while (balancer.shouldContinue());
+            } while (balancer.startsAnotherIteration());
         } finally {
             if (logger.isDebugEnabled()) {
                 logger.debug(
@@ -521,7 +521,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                 }
                 shardBalanced |= balanceByWeights(nodeSorter);
                 // TODO: We could choose to account shardBalanced separately for each partition since they do not overlap.
-                if (shardBalanced && flow() != AllocationProgressStrategy.Flow.STEP) {
+                if (shardBalanced && endsIteration()) {
                     return true;
                 }
             }
@@ -810,7 +810,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                             if (routingNodes.getRelocatingShardCount() > 0 || inlineMoveMade) {
                                 shardBalanced = true;
                             }
-                            if (shardBalanced && flow() != AllocationProgressStrategy.Flow.STEP) {
+                            if (shardBalanced && endsIteration()) {
                                 return true;
                             }
                             continue;
@@ -896,16 +896,26 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         }
 
         /**
-         * This determines if we do another iteration of allocation, it will always return false
-         * when the balancing model has diverged from the routing table, otherwise it's up to the
-         * {@link AllocationProgressStrategy}
+         * Whether to start another iteration once this one has ended: if the strategy has applied changes that the next iteration should
+         * decide with, unless the allocator should stop, or a throttled rebalance has left the model out of step with the routing table,
+         * which a further decision would be made against.
          */
-        boolean shouldContinue() {
-            return modelDiverged == false && progressStrategy.shouldContinue();
+        boolean startsAnotherIteration() {
+            return shouldBreak() == false && modelDiverged == false && progressStrategy.hasAppliedChanges();
         }
 
-        private AllocationProgressStrategy.Flow flow() {
-            return progressStrategy.flow();
+        /** Whether the strategy says to stop making changes and leave the loop of iterations now. */
+        boolean shouldBreak() {
+            return progressStrategy.shouldBreak();
+        }
+
+        /**
+         * Whether the iteration should end now that a step has made a change: because the allocator should stop, or because the strategy has
+         * applied the changes made so far, so the remaining steps would decide against out of date state. A diverged model does not end the
+         * iteration, only prevents the next one.
+         */
+        private boolean endsIteration() {
+            return shouldBreak() || progressStrategy.hasAppliedChanges();
         }
 
         /**
@@ -938,7 +948,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             final var bestNonPreferredShardMovementsTracker = new BestShardMovementsTracker();
 
             final boolean shardMoved = iterateNodesAndMoveCannotRemain(bestNonPreferredShardMovementsTracker);
-            if (shardMoved && flow() != AllocationProgressStrategy.Flow.STEP) {
+            if (shardMoved && endsIteration()) {
                 // Either the moves are applied, so the caller can make another pass that decides with their effect in place, or the
                 // allocator has been told to stop. Not-preferred shards are only moved once a pass moves nothing.
                 return true;
@@ -992,7 +1002,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                 bestNonPreferredShardMovementsTracker,
                 CanAllocateDecisions.YES_ONLY
             );
-            if (shardMoved.get() && flow() != AllocationProgressStrategy.Flow.STEP) {
+            if (shardMoved.get() && endsIteration()) {
                 // The deferred moves were decided before these moves were made, so a new pass has to decide them again: a shard that
                 // now has a YES target must move there, not to a NOT_PREFERRED one.
                 return true;
@@ -1067,7 +1077,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                         || canAllocateDecisions == CanAllocateDecisions.YES_OR_NOT_PREFERRED) {
                             executeMove(shardRouting, index, moveDecision, MoveType.CANNOT_REMAIN);
                             shardMoved.set(true);
-                            if (flow() == AllocationProgressStrategy.Flow.BREAK) {
+                            if (shouldBreak()) {
                                 break;
                             }
                         } else {

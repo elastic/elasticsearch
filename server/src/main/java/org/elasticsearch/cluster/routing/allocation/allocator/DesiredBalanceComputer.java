@@ -803,18 +803,15 @@ public class DesiredBalanceComputer {
         }
 
         @Override
-        public boolean shouldContinue() {
+        public boolean shouldBreak() {
             // The conditions on which the computation loop ends an iteration early, which it can only check between calls of the
             // allocator, and so would not meet while one call makes many moves.
-            return shardsMovedThisBalancerIteration > 0 && earlyTerminationCheck() == false;
+            return earlyTerminationCheck();
         }
 
         @Override
-        public Flow flow() {
-            if (earlyTerminationCheck()) {
-                return Flow.BREAK;
-            }
-            return shardsMovedThisBalancerIteration > 0 ? Flow.CONTINUE : Flow.STEP;
+        public boolean hasAppliedChanges() {
+            return shardsMovedThisBalancerIteration > 0;
         }
 
         @Override
@@ -857,8 +854,8 @@ public class DesiredBalanceComputer {
         }
 
         @Override
-        public Flow flow() {
-            return shardsMovedThisComputerIteration > 0 ? Flow.BREAK : Flow.STEP;
+        public boolean shouldBreak() {
+            return shardsMovedThisComputerIteration > 0;
         }
 
         @Override

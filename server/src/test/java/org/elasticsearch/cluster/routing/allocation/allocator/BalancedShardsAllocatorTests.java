@@ -847,8 +847,8 @@ public class BalancedShardsAllocatorTests extends ESAllocationTestCase {
             }
 
             @Override
-            public Flow flow() {
-                return changed ? Flow.BREAK : Flow.STEP;
+            public boolean shouldBreak() {
+                return changed;
             }
         };
     }
@@ -1508,13 +1508,8 @@ public class BalancedShardsAllocatorTests extends ESAllocationTestCase {
             }
 
             @Override
-            public boolean shouldContinue() {
+            public boolean hasAppliedChanges() {
                 return movesThisIteration > 0;
-            }
-
-            @Override
-            public Flow flow() {
-                return movesThisIteration > 0 ? Flow.CONTINUE : Flow.STEP;
             }
         };
     }

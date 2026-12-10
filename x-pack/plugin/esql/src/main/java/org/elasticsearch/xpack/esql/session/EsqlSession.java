@@ -1671,9 +1671,12 @@ public class EsqlSession {
             AtomicReference<Page> localRelationPage = new AtomicReference<>();
             subPlanAndCallback = new SubPlanAndCallback(next.id(), next.plan(), result -> {
                 // A join that may run on the data nodes sends its build side's data along with it.
-                LocalRelation resultWrapper = next.resultSentToDataNodes()
-                    ? resultToPlan(next.plan().source(), result, sendableBlockFactory(blockFactory), true)
-                    : resultToPlan(next.plan().source(), result);
+                LocalRelation resultWrapper = resultToPlan(
+                    next.plan().source(),
+                    result,
+                    next.resultSentToDataNodes() ? sendableBlockFactory(blockFactory) : blockFactory,
+                    next.checkCopiedResultSize()
+                );
                 // An IN subquery join may release this page eagerly (filter / empty paths) or swap
                 // it for a smaller, breaker-tracked dedup page (hash-join path) so the cleanup
                 // below releases the right one at end of main plan execution.
@@ -1852,10 +1855,6 @@ public class EsqlSession {
                 }
             })
         );
-    }
-
-    private LocalRelation resultToPlan(Source planSource, Result result) {
-        return resultToPlan(planSource, result, blockFactory, false);
     }
 
     /**

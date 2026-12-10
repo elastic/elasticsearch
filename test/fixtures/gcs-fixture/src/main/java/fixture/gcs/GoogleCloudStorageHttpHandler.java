@@ -98,14 +98,10 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
          */
         OPTIONAL,
         /**
-         * Every list request must have a {@code fields} parameter. The snapshot repository tests use this, so that a listing
-         * that stops asking for only the fields it reads fails the test.
+         * Every list request must have a {@code fields} parameter. Tests whose listings go through the GCS repository code use
+         * this, so that a listing that stops asking for only the fields it reads fails the test.
          */
         REQUIRED
-    }
-
-    public GoogleCloudStorageHttpHandler(final String bucket) {
-        this(bucket, ListFieldsMode.OPTIONAL);
     }
 
     public GoogleCloudStorageHttpHandler(final String bucket, final ListFieldsMode listFieldsMode) {

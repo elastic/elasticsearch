@@ -34,10 +34,6 @@ public class GoogleCloudStorageHttpFixture extends ExternalResource {
     private ExecutorService executorService;
     private GoogleCloudStorageHttpHandler handler;
 
-    public GoogleCloudStorageHttpFixture(boolean enabled, final String bucket, final String token) {
-        this(enabled, bucket, token, GoogleCloudStorageHttpHandler.ListFieldsMode.OPTIONAL);
-    }
-
     public GoogleCloudStorageHttpFixture(
         boolean enabled,
         final String bucket,

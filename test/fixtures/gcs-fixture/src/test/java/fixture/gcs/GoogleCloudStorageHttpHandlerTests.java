@@ -68,13 +68,16 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
     public void testRejectsBadUri() {
         assertEquals(
             NOT_FOUND.getStatus(),
-            handleRequest(new GoogleCloudStorageHttpHandler("bucket"), randomFrom("GET", "PUT", "POST", "DELETE", "HEAD"), "/not-in-bucket")
-                .status()
+            handleRequest(
+                new GoogleCloudStorageHttpHandler("bucket", ListFieldsMode.OPTIONAL),
+                randomFrom("GET", "PUT", "POST", "DELETE", "HEAD"),
+                "/not-in-bucket"
+            ).status()
         );
     }
 
     public void testCheckEndpoint() {
-        final var handler = new GoogleCloudStorageHttpHandler("bucket");
+        final var handler = new GoogleCloudStorageHttpHandler("bucket", ListFieldsMode.OPTIONAL);
 
         assertEquals(
             RestStatus.OK,
@@ -84,7 +87,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
     public void testSimpleObjectOperations() {
         final var bucket = randomAlphaOfLength(10);
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
         final var blobName = "path/" + randomAlphaOfLength(10);
 
         assertEquals(NOT_FOUND, getBlobContents(handler, bucket, blobName, null, null).restStatus());
@@ -153,7 +156,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
     public void testGetWithBytesRange() {
         final var bucket = randomIdentifier();
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
         final var blobName = randomIdentifier("blob_name_");
         final var blobBytes = randomBytesReference(256);
 
@@ -211,7 +214,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
     public void testZeroLengthObjectGets() {
         final var bucket = randomIdentifier();
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
         final var blobName = randomIdentifier("blob_name_");
         final var blobBytes = BytesArray.EMPTY;
 
@@ -238,7 +241,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
     public void testXmlApiHeadObject() {
         final var bucket = randomIdentifier();
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
         final var blobName = randomIdentifier("blob_name_");
         final var blobBytes = randomBytesReference(256);
         assertEquals(RestStatus.OK, executeUpload(handler, bucket, blobName, blobBytes, 0L).restStatus());
@@ -260,7 +263,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
     public void testXmlApiGetObject() {
         final var bucket = randomIdentifier();
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
         final var blobName = randomIdentifier("blob_name_");
         final var blobBytes = randomBytesReference(256);
         assertEquals(RestStatus.OK, executeUpload(handler, bucket, blobName, blobBytes, 0L).restStatus());
@@ -332,7 +335,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
     public void testResumableUpload() {
         final var bucket = randomIdentifier();
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
         final var blobName = randomIdentifier("blob_name_");
 
         final var createUploadResponse = handleRequest(
@@ -404,7 +407,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
     public void testMultipartUploadWithPlainBody() {
         final var bucket = randomIdentifier();
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
         final var blobName = randomIdentifier("blob_name_");
         final var bytes = randomBytesReference(randomIntBetween(100, 5_000));
 
@@ -417,7 +420,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
     public void testMultipartUploadWithCompressedBodyFails() {
         final var bucket = randomIdentifier();
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
         final var blobName = randomIdentifier("blob_name_");
         final var bytes = randomBytesReference(randomIntBetween(100, 5_000));
 
@@ -427,7 +430,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
     public void testIfGenerationMatch_MultipartUpload() {
         final var bucket = randomIdentifier();
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
         final var blobName = randomIdentifier("blob_name_");
 
         assertEquals(
@@ -493,7 +496,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
     public void testIfGenerationMatch_ResumableUpload() {
         final var bucket = randomIdentifier();
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
         final var blobName = randomIdentifier("blob_name_");
 
         assertEquals(
@@ -559,7 +562,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
     public void testIfGenerationMatch_GetObject() {
         final var bucket = randomIdentifier();
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
         final var blobName = randomIdentifier("blob_name_");
 
         assertEquals(
@@ -592,7 +595,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
     public void testListObjectsWithPrefix() {
         final var bucket = randomIdentifier();
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
 
         final int numberOfFiles = randomIntBetween(1, 100);
         final int numberWithMatchingPrefix = randomIntBetween(0, numberOfFiles);
@@ -624,7 +627,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
     public void testListObjectsWithPrefixAndDelimiter() {
         final var bucket = randomIdentifier();
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
         final var delimiter = randomFrom("/", ".", "+", "\\");
         final var prefix = randomBoolean() ? "" : randomIdentifier() + delimiter;
 
@@ -666,7 +669,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
      */
     public void testListObjectsExampleFromDocumentation() {
         final var bucket = randomIdentifier();
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
 
         Stream.of("a/b", "a/c", "d", "e", "e/f", "e/g/h")
             .forEach(
@@ -700,7 +703,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
     public void testListObjectsWithFieldMask() {
         final var bucket = randomIdentifier();
-        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var handler = new GoogleCloudStorageHttpHandler(bucket, ListFieldsMode.OPTIONAL);
 
         final Set<String> blobNames = Set.of("a/b", "c", "d", "e");
         blobNames.forEach(

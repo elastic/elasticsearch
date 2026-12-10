@@ -1,4 +1,4 @@
-area: "ES|QL, Infra/Core"
+area: "ES|QL"
 issues: []
 pr: 169689
 summary: Do not render values a filter drops

@@ -98,7 +98,8 @@ public class DedupKeysTests extends AnalyzerTestCase {
     public void testKeysAfterInlineStatsInSubquery() {
         assumeSubqueries();
         assertKeys(
-            "FROM (FROM test* | KEEP name, unsupported | INLINE STATS c = COUNT(*) BY name), (FROM other* | KEEP name, unsupported) | DEDUP",
+            "FROM (FROM test* | KEEP name, unsupported | INLINE STATS c = COUNT(*) BY name),"
+                + " (FROM other* | KEEP name, unsupported) | DEDUP",
             "name",
             "c"
         );

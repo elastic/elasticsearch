@@ -75,7 +75,7 @@ public class AshInt4RowScorerTests extends BaseVectorizationTests {
             try (IndexInput in = dir.openInput("rows.bin", IOContext.DEFAULT)) {
                 IndexInput nativeInput = in.clone();
                 AshBlockScorer nativeScorer = nativeProvider().getVectorScorerFactory().newAshInt4RowScorer(nativeInput, nDims);
-                if (directoryType == DirectoryType.MMAP && SimdVecLibrary.instance().isPresent() && JdkFeatures.SUPPORTS_HEAP_SEGMENTS) {
+                if (directoryType == DirectoryType.MMAP && SimdVecLibrary.instance().isPresent()) {
                     assertThat(nativeScorer, instanceOf(NativeAshInt4RowScorer.class));
                 }
                 assertScoresMatchReference(nativeScorer, nativeInput, q8, levels, nDims, numVectors);

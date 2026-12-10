@@ -1075,7 +1075,6 @@ public abstract class SimdVecLibrary {
     // of `dims` bytes. The masked variant scores only the rows whose bit is set in `mask`, at their positions.
 
     @Function("vec_ash_d4q8_bulk")
-    @Critical(fallbackAdapter = Critical.UnsupportedFallback.class)
     public abstract void ashD4Q8Bulk(
         @RawAddress @MatrixSegment(rowsParam = "count", colsParam = "dims", elementBits = 4) MemorySegment dataset,
         @VectorSegment(countParam = "dims", elementBits = Byte.SIZE) MemorySegment query,

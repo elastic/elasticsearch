@@ -29,9 +29,9 @@ public final class NativeAshInt4RowScorer implements AshBlockScorer {
 
     private static final SimdVecLibrary DISTANCE_FUNCS = SimdVecLibrary.instance().orElse(null);
 
-    /** The score array is wrapped as a heap segment, which native calls only accept from JDK 22 onwards. */
+    /** Whether the native library is available and the rows can be read from {@code in} as memory segments. */
     public static boolean supports(IndexInput in) {
-        return DISTANCE_FUNCS != null && JdkFeatures.SUPPORTS_HEAP_SEGMENTS && IndexInputUtils.canUseSegmentSlices(in);
+        return DISTANCE_FUNCS != null && IndexInputUtils.canUseSegmentSlices(in);
     }
 
     /** Returns a native scorer where possible, otherwise the scalar one. */
@@ -45,8 +45,6 @@ public final class NativeAshInt4RowScorer implements AshBlockScorer {
     private final ScoringQuery.OffHeapCopy queryCopy = new ScoringQuery.OffHeapCopy();
     private final SegmentBufferScratch scratch = new SegmentBufferScratch();
     private final SegmentBufferScratch scoresScratch = new SegmentBufferScratch();
-    private float[] cachedScoresArray;
-    private MemorySegment cachedScoresSegment;
 
     private NativeAshInt4RowScorer(IndexInput in, int nDims) {
         this.in = in;
@@ -54,24 +52,17 @@ public final class NativeAshInt4RowScorer implements AshBlockScorer {
         this.rowBytes = AshInt4Row.rowBytes(nDims);
     }
 
-    private MemorySegment scoresSegment(float[] scores) {
-        if (scores != cachedScoresArray) {
-            cachedScoresArray = scores;
-            cachedScoresSegment = MemorySegment.ofArray(scores);
-        }
-        return cachedScoresSegment;
-    }
-
     @Override
     public void scoreBulk(ScoringQuery query, int blockSize, float[] scores) throws IOException {
         MemorySegment q = queryCopy.segmentFor(query);
-        MemorySegment out = scoresSegment(scores);
+        MemorySegment out = scoresScratch.apply(blockSize * Float.BYTES);
         IndexInputUtils.withVoidSlice(
             in,
             (long) blockSize * rowBytes,
             scratch,
             rows -> DISTANCE_FUNCS.ashD4Q8Bulk(rows, q, paddedDims, blockSize, out)
         );
+        MemorySegment.copy(out, ValueLayout.JAVA_FLOAT, 0L, scores, 0, blockSize);
     }
 
     @Override

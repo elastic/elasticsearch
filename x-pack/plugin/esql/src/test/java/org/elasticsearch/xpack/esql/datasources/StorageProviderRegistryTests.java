@@ -413,21 +413,9 @@ public class StorageProviderRegistryTests extends ESTestCase {
                 registry.registerFactory("stub", recordingFactory(seenByFactory));
 
                 StorageProvider plain = registry.createProvider("stub", Settings.EMPTY, datasource(Map.of("endpoint", "e")));
-                StorageProvider declined = registry.createProvider(
-                    "stub",
-                    Settings.EMPTY,
-                    dataset(Map.of("endpoint", "e"), false)
-                );
-                StorageProvider cached = registry.createProvider(
-                    "stub",
-                    Settings.EMPTY,
-                    dataset(Map.of("endpoint", "e"), true)
-                );
-                StorageProvider cachedWithNothingElse = registry.createProvider(
-                    "stub",
-                    Settings.EMPTY,
-                    dataset(Map.of(), "true")
-                );
+                StorageProvider declined = registry.createProvider("stub", Settings.EMPTY, dataset(Map.of("endpoint", "e"), false));
+                StorageProvider cached = registry.createProvider("stub", Settings.EMPTY, dataset(Map.of("endpoint", "e"), true));
+                StorageProvider cachedWithNothingElse = registry.createProvider("stub", Settings.EMPTY, dataset(Map.of(), "true"));
 
                 assertThat(unwrap(plain), not(instanceOf(ByteCachedStorageProvider.class)));
                 assertThat(unwrap(declined), not(instanceOf(ByteCachedStorageProvider.class)));
@@ -498,11 +486,7 @@ public class StorageProviderRegistryTests extends ESTestCase {
     public void testAskingWithoutANodeCacheReadsFromStorage() throws IOException {
         try (StorageProviderRegistry registry = new StorageProviderRegistry(Settings.EMPTY)) {
             registry.registerFactory("stub", recordingFactory(new ArrayList<>()));
-            StorageProvider provider = registry.createProvider(
-                "stub",
-                Settings.EMPTY,
-                dataset(Map.of("endpoint", "e"), true)
-            );
+            StorageProvider provider = registry.createProvider("stub", Settings.EMPTY, dataset(Map.of("endpoint", "e"), true));
             assertThat(unwrap(provider), instanceOf(RetryableStorageProvider.class));
         }
     }

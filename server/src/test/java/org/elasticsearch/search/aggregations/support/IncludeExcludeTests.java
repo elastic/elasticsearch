@@ -15,6 +15,7 @@ import org.apache.lucene.tests.util.automaton.AutomatonTestUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.LongBitSet;
 import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
@@ -23,11 +24,13 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.fielddata.AbstractSortedSetDocValues;
+import org.elasticsearch.lucene.search.cost.LongBitSetCost;
 import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.aggregations.bucket.terms.IncludeExclude;
 import org.elasticsearch.search.aggregations.bucket.terms.IncludeExclude.OrdinalsFilter;
 import org.elasticsearch.search.aggregations.bucket.terms.IncludeExclude.StringFilter;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.IndexSettingsModule;
 import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -37,19 +40,29 @@ import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.SortedSet;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongConsumer;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 public class IncludeExcludeTests extends ESTestCase {
 
     private static final int DEFAULT_MAX_REGEX_LENGTH = IndexSettings.MAX_REGEX_LENGTH_SETTING.getDefault(Settings.EMPTY);
     private static final CircuitBreaker BREAKER = new NoopCircuitBreaker("test");
+    private static final LongConsumer DO_NOTHING = bytes -> {};
 
     public static IncludeExclude randomIncludeExclude() {
         switch (randomInt(7)) {
@@ -81,12 +94,12 @@ public class IncludeExcludeTests extends ESTestCase {
 
     public void testEmptyTermsWithOrds() throws IOException {
         IncludeExclude inexcl = new IncludeExclude(null, null, new TreeSet<>(Set.of(new BytesRef("foo"))), null);
-        OrdinalsFilter filter = inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, BREAKER);
+        OrdinalsFilter filter = inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, BREAKER, DO_NOTHING);
         LongBitSet acceptedOrds = filter.acceptedGlobalOrdinals(DocValues.emptySortedSet());
         assertEquals(0, acceptedOrds.length());
 
         inexcl = new IncludeExclude(null, null, null, new TreeSet<>(Set.of(new BytesRef("foo"))));
-        filter = inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, BREAKER);
+        filter = inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, BREAKER, DO_NOTHING);
         acceptedOrds = filter.acceptedGlobalOrdinals(DocValues.emptySortedSet());
         assertEquals(0, acceptedOrds.length());
     }
@@ -128,7 +141,7 @@ public class IncludeExcludeTests extends ESTestCase {
             }
 
         };
-        OrdinalsFilter ordFilter = inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, BREAKER);
+        OrdinalsFilter ordFilter = inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, BREAKER, DO_NOTHING);
         LongBitSet acceptedOrds = ordFilter.acceptedGlobalOrdinals(ords);
         assertEquals(1, acceptedOrds.length());
         assertEquals(acceptedOrds.get(0), accept);
@@ -182,6 +195,189 @@ public class IncludeExcludeTests extends ESTestCase {
         testCaseTermAccept(new IncludeExclude(null, barRgx, barSet, null), false);
         testCaseTermAccept(new IncludeExclude(barRgx, null, null, barSet), false);
         testCaseTermAccept(new IncludeExclude(barRgx, barRgx, null, null), false);
+    }
+
+    /**
+     * Every shape keeps one bit set of one bit per value of the field, so each is charged exactly that, once. The second set that a
+     * value list and a pattern need together is held on the breaker only while they are built.
+     */
+    public void testAcceptedOrdinalsChargeTheBitSetTheyKeep() throws IOException {
+        int valueCount = between(2, 100_000);
+        SortedSetDocValues ords = termDictionary(valueCount);
+        long bitSetBytes = LongBitSetCost.bytes(valueCount);
+        // The first and last values of the field, and one past it.
+        SortedSet<BytesRef> values = new TreeSet<>(Set.of(term(0), term(valueCount - 1), term(valueCount)));
+        for (IncludeExclude inexcl : List.of(
+            new IncludeExclude(null, null, values, null),
+            new IncludeExclude(null, null, null, values),
+            new IncludeExclude(null, null, values, values),
+            new IncludeExclude("t-00000.*", null, null, null),
+            new IncludeExclude(null, "t-00000.*", null, null),
+            new IncludeExclude("t-00000.*", null, null, values),
+            new IncludeExclude(null, "t-00000.*", values, null),
+            new IncludeExclude(0, between(1, 10))
+        )) {
+            CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(100));
+            AtomicLong charged = new AtomicLong();
+            LongBitSet accepted = inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, breaker, charged::addAndGet)
+                .acceptedGlobalOrdinals(ords);
+            assertEquals(Strings.toString(inexcl, false, false), bitSetBytes, charged.get());
+            assertEquals(accepted.ramBytesUsed(), charged.get());
+            assertEquals("nothing is left on the breaker after the build", 0L, breaker.getUsed());
+        }
+    }
+
+    /** The charge is made before the bit set is allocated, so a full breaker refuses it. */
+    public void testAcceptedOrdinalsChargeTripsTheBreaker() {
+        int valueCount = 1_000_000;
+        SortedSetDocValues ords = termDictionary(valueCount);
+        IncludeExclude inexcl = randomFrom(
+            new IncludeExclude(null, null, new TreeSet<>(Set.of(term(1))), null),
+            new IncludeExclude("t-0000001", null, null, null),
+            new IncludeExclude(0, 2)
+        );
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofKb(64));
+        expectThrows(
+            CircuitBreakingException.class,
+            () -> inexcl.convertToOrdinalsFilter(
+                DocValueFormat.RAW,
+                DEFAULT_MAX_REGEX_LENGTH,
+                BREAKER,
+                bytes -> breaker.addEstimateBytesAndMaybeBreak(bytes, IncludeExclude.ACCEPTED_ORDINALS_LABEL)
+            ).acceptedGlobalOrdinals(ords)
+        );
+        assertEquals(0L, breaker.getUsed());
+    }
+
+    /**
+     * The {@link AggregationContext} variant charges the kept set to the context under {@link IncludeExclude#ACCEPTED_ORDINALS_LABEL},
+     * for the search context to release when it closes, before the set is allocated, so a breaker that refuses that label fails the
+     * build. The context is a mock: the real one charges
+     * through its {@code SearchExecutionContext}, which needs a whole search context with a request breaker to build, and
+     * {@code AggregatorTestCase} builds one without a breaker. The size of the charge is covered by the tests above.
+     */
+    public void testContextChargesAcceptedOrdinalsUnderTheLabel() throws IOException {
+        int valueCount = 1_000_000;
+        SortedSetDocValues ords = termDictionary(valueCount);
+        IncludeExclude inexcl = new IncludeExclude(null, null, new TreeSet<>(Set.of(term(1))), null);
+
+        AggregationContext context = mockContext();
+        LongBitSet accepted = inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, context).acceptedGlobalOrdinals(ords);
+        assertTrue(accepted.get(1));
+        verify(context).addCircuitBreakerMemory(anyLong(), anyString());
+        verify(context).addCircuitBreakerMemory(LongBitSetCost.bytes(valueCount), IncludeExclude.ACCEPTED_ORDINALS_LABEL);
+
+        AcceptedOrdinalsBreaker refusing = new AcceptedOrdinalsBreaker(true);
+        AggregationContext full = mockContext();
+        doAnswer(invocation -> {
+            refusing.addEstimateBytesAndMaybeBreak(invocation.getArgument(0), invocation.getArgument(1));
+            return null;
+        }).when(full).addCircuitBreakerMemory(anyLong(), anyString());
+        CircuitBreakingException e = expectThrows(
+            CircuitBreakingException.class,
+            () -> inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, full).acceptedGlobalOrdinals(ords)
+        );
+        assertThat(e.getMessage(), containsString("[" + IncludeExclude.ACCEPTED_ORDINALS_LABEL + "]"));
+        assertEquals("the refused charge is the kept set", LongBitSetCost.bytes(valueCount), refusing.reserved);
+        assertEquals("nothing is held after the refusal", 0L, refusing.held);
+    }
+
+    private static AggregationContext mockContext() {
+        AggregationContext context = mock(AggregationContext.class);
+        when(context.getIndexSettings()).thenReturn(IndexSettingsModule.newIndexSettings("test", Settings.EMPTY));
+        when(context.breaker()).thenReturn(BREAKER);
+        return context;
+    }
+
+    /**
+     * A value list and an exclude pattern build a second set to AND with the first. It is reserved on the breaker while it is live, so
+     * a breaker that refuses it fails the build, and the reservation is released either way. The breaker refuses only this label:
+     * compiling the pattern reserves at least {@code AutomatonQueryCostEstimator}'s floor of 128 KiB on the same breaker, more than the
+     * set, so no byte limit could let the pattern compile and still stop the set.
+     */
+    public void testSecondBitSetOfValueListAndPatternIsReserved() throws IOException {
+        int valueCount = 1_000_000;
+        SortedSetDocValues ords = termDictionary(valueCount);
+        long bitSetBytes = LongBitSetCost.bytes(valueCount);
+        IncludeExclude inexcl = new IncludeExclude(null, "t-0000002", new TreeSet<>(Set.of(term(1), term(2))), null);
+
+        AcceptedOrdinalsBreaker refusing = new AcceptedOrdinalsBreaker(true);
+        OrdinalsFilter refused = inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, refusing, DO_NOTHING);
+        expectThrows(CircuitBreakingException.class, () -> refused.acceptedGlobalOrdinals(ords));
+        assertEquals("the second set is checked against the breaker", bitSetBytes, refusing.reserved);
+        assertEquals("nothing is held after the refusal", 0L, refusing.held);
+
+        AcceptedOrdinalsBreaker recording = new AcceptedOrdinalsBreaker(false);
+        LongBitSet accepted = inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, recording, DO_NOTHING)
+            .acceptedGlobalOrdinals(ords);
+        assertTrue(accepted.get(1));
+        assertFalse(accepted.get(2));
+        assertEquals("the second set is reserved under the label", bitSetBytes, recording.reserved);
+        assertEquals("and released after the build", 0L, recording.held);
+    }
+
+    /** Records reservations under {@link IncludeExclude#ACCEPTED_ORDINALS_LABEL}, and optionally refuses them; other labels pass. */
+    private static final class AcceptedOrdinalsBreaker extends NoopCircuitBreaker {
+        private final boolean refuse;
+        private long reserved;
+        private long held;
+
+        AcceptedOrdinalsBreaker(boolean refuse) {
+            super("test");
+            this.refuse = refuse;
+        }
+
+        @Override
+        public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+            if (label.equals(IncludeExclude.ACCEPTED_ORDINALS_LABEL)) {
+                reserved += bytes;
+                if (refuse) {
+                    throw new CircuitBreakingException("refused [" + bytes + "] for [" + label + "]", bytes, 0, Durability.TRANSIENT);
+                }
+                held += bytes;
+            }
+        }
+
+        @Override
+        public void addWithoutBreaking(long bytes, String label) {
+            if (label.equals(IncludeExclude.ACCEPTED_ORDINALS_LABEL)) {
+                held += bytes;
+            }
+        }
+    }
+
+    private static BytesRef term(int ord) {
+        return new BytesRef(String.format(Locale.ROOT, "t-%07d", ord));
+    }
+
+    /** The term dictionary of a field whose ordinal {@code i} is {@link #term(int) term(i)}, without any documents. */
+    private static SortedSetDocValues termDictionary(int valueCount) {
+        return new AbstractSortedSetDocValues() {
+            @Override
+            public boolean advanceExact(int target) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public long nextOrd() {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public int docValueCount() {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public BytesRef lookupOrd(long ord) {
+                return term(Math.toIntExact(ord));
+            }
+
+            @Override
+            public long getValueCount() {
+                return valueCount;
+            }
+        };
     }
 
     public void testPartitionedEquals() throws IOException {
@@ -475,7 +671,7 @@ public class IncludeExcludeTests extends ESTestCase {
             assertThat(e.getMessage(), containsString(IndexSettings.MAX_REGEX_LENGTH_SETTING.getKey()));
             e = expectThrows(
                 IllegalArgumentException.class,
-                () -> inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, BREAKER)
+                () -> inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, BREAKER, DO_NOTHING)
             );
             assertThat(e.getMessage(), containsString(IndexSettings.MAX_REGEX_LENGTH_SETTING.getKey()));
         }
@@ -504,6 +700,26 @@ public class IncludeExcludeTests extends ESTestCase {
             () -> inexcl.convertToStringFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, limited)
         );
         assertEquals("the reservation is released on failure", 0L, limited.getUsed());
+    }
+
+    /**
+     * The ordinals filter compiles its pattern into a {@code CompiledAutomaton}, whose peak is reserved on the breaker while it is
+     * built, as the string filter's run automaton is. That reservation is at least {@code AutomatonQueryCostEstimator}'s floor of
+     * 128 KiB, while this short pattern's parse and determinize steps take a few KiB, so a 64 KiB limit trips on that reservation
+     * alone. Nothing is held after the build, whether it fails or succeeds.
+     */
+    public void testOrdinalsFilterCompileTripsTheBreaker() {
+        IncludeExclude inexcl = new IncludeExclude("t-00000.*", null, null, null);
+        CircuitBreaker small = newLimitedBreaker(ByteSizeValue.ofKb(64));
+        expectThrows(
+            CircuitBreakingException.class,
+            () -> inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, small, DO_NOTHING)
+        );
+        assertEquals("the reservation is released on failure", 0L, small.getUsed());
+
+        CircuitBreaker roomy = newLimitedBreaker(ByteSizeValue.ofMb(1));
+        inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, roomy, DO_NOTHING);
+        assertEquals("the reservation is released after the build", 0L, roomy.getUsed());
     }
 
     /**
@@ -634,7 +850,7 @@ public class IncludeExcludeTests extends ESTestCase {
         String regex = "(".repeat(depth) + "a" + ")".repeat(depth);
         IncludeExclude inexcl = new IncludeExclude(regex, null, null, null);
         assertDeepNestingRejected(() -> inexcl.convertToStringFilter(DocValueFormat.RAW, Integer.MAX_VALUE, BREAKER));
-        assertDeepNestingRejected(() -> inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, Integer.MAX_VALUE, BREAKER));
+        assertDeepNestingRejected(() -> inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, Integer.MAX_VALUE, BREAKER, DO_NOTHING));
         IncludeExclude excl = new IncludeExclude("a", regex, null, null);
         assertDeepNestingRejected(() -> excl.convertToStringFilter(DocValueFormat.RAW, Integer.MAX_VALUE, BREAKER));
     }

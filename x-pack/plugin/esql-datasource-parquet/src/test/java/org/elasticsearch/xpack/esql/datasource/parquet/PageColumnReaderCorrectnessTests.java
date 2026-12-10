@@ -2463,6 +2463,246 @@ public class PageColumnReaderCorrectnessTests extends ESTestCase {
         };
     }
 
+    public void testPreferBulkDecode() {
+        ColumnInfo plain = new ColumnInfo(null, INT64, DataType.LONG, 0, 0, null);
+        int source = 1_000;
+        int[] sparse = new int[10];
+        for (int i = 0; i < sparse.length; i++) {
+            sparse[i] = i * 100;
+        }
+        assertFalse(PageColumnReader.preferBulkDecode(true, plain, source, sparse, sparse.length));
+
+        int[] dense = new int[source / 2];
+        for (int i = 0; i < dense.length; i++) {
+            dense[i] = i * 2;
+        }
+        assertTrue(PageColumnReader.preferBulkDecode(true, plain, source, dense, dense.length));
+
+        // Exactly 10% of the batch, scattered. The comparison is strict less-than, so this is bulk.
+        int[] atThreshold = new int[source / 10];
+        for (int i = 0; i < atThreshold.length; i++) {
+            atThreshold[i] = i * 2;
+        }
+        assertTrue(PageColumnReader.preferBulkDecode(true, plain, source, atThreshold, atThreshold.length));
+        int[] under = new int[atThreshold.length - 1];
+        System.arraycopy(atThreshold, 0, under, 0, under.length);
+        assertFalse(PageColumnReader.preferBulkDecode(true, plain, source, under, under.length));
+
+        int[] oneRun = new int[500];
+        for (int i = 0; i < oneRun.length; i++) {
+            oneRun[i] = 100 + i;
+        }
+        assertFalse(PageColumnReader.preferBulkDecode(true, plain, source, oneRun, oneRun.length));
+        assertFalse(PageColumnReader.preferBulkDecode(false, plain, source, dense, dense.length));
+
+        ColumnInfo keywordToLong = new ColumnInfo(null, BINARY, DataType.KEYWORD, 0, 0, LogicalTypeAnnotation.stringType()).targetTyped(
+            DataType.LONG,
+            null
+        );
+        assertTrue(PageColumnReader.preferBulkDecode(true, keywordToLong, source, dense, dense.length));
+
+        ColumnInfo parsed = new ColumnInfo(null, BINARY, DataType.KEYWORD, 0, 0, LogicalTypeAnnotation.stringType()).targetTyped(
+            DataType.DATETIME,
+            null
+        );
+        assertFalse(PageColumnReader.preferBulkDecode(true, parsed, source, dense, dense.length));
+
+        LogicalTypeAnnotation micros = LogicalTypeAnnotation.timestampType(true, LogicalTypeAnnotation.TimeUnit.MICROS);
+        ColumnInfo microsNanos = new ColumnInfo(null, INT64, DataType.DATE_NANOS, 0, 0, micros);
+        assertFalse(PageColumnReader.preferBulkDecode(true, microsNanos, source, dense, dense.length));
+        ColumnInfo microsAsDatetime = microsNanos.targetTyped(DataType.DATETIME, null);
+        assertTrue(PageColumnReader.preferBulkDecode(true, microsAsDatetime, source, dense, dense.length));
+        ColumnInfo intToLong = new ColumnInfo(null, INT32, DataType.INTEGER, 0, 0, null).targetTyped(DataType.LONG, null);
+        assertTrue(PageColumnReader.preferBulkDecode(true, intToLong, source, dense, dense.length));
+        ColumnInfo nanos = new ColumnInfo(
+            null,
+            INT64,
+            DataType.DATE_NANOS,
+            0,
+            0,
+            LogicalTypeAnnotation.timestampType(true, LogicalTypeAnnotation.TimeUnit.NANOS)
+        );
+        assertTrue(PageColumnReader.preferBulkDecode(true, nanos, source, dense, dense.length));
+    }
+
+    /**
+     * A value the filter drops must not fail a strict cast. Keyword to long goes through
+     * {@code castBlock} after the filter, so the bulk arm is taken and {@code "nope"} is never parsed.
+     * Decoding the declared type over the whole batch would throw.
+     */
+    public void testReadSurvivorsCastsAfterSelection() throws IOException {
+        int rows = 100;
+        String[] values = new String[rows];
+        int[] survivors = new int[rows / 2];
+        for (int i = 0; i < rows; i++) {
+            values[i] = i % 2 == 0 ? Integer.toString(i) : "nope";
+            if (i % 2 == 0) {
+                survivors[i / 2] = i;
+            }
+        }
+        byte[] data = writeStringColumn(values);
+        try (Block block = readSurvivors(data, DataType.LONG, survivors)) {
+            LongBlock longs = (LongBlock) block;
+            assertEquals(survivors.length, longs.getPositionCount());
+            for (int i = 0; i < survivors.length; i++) {
+                assertEquals(survivors[i], longs.getLong(longs.getFirstValueIndex(i)));
+            }
+        }
+    }
+
+    /**
+     * String to datetime is parsed inside the decode. Bulk-decoding would fail the strict read on
+     * {@code not-a-date} even though that row does not survive. The choice stays per-run.
+     */
+    public void testReadSurvivorsDoesNotParseDroppedDatetime() throws IOException {
+        int rows = 100;
+        String[] values = new String[rows];
+        int[] survivors = new int[rows / 2];
+        for (int i = 0; i < rows; i++) {
+            values[i] = i % 2 == 0 ? "2024-01-01T00:00:00Z" : "not-a-date";
+            if (i % 2 == 0) {
+                survivors[i / 2] = i;
+            }
+        }
+        byte[] data = writeStringColumn(values);
+        try (ParquetFileReader reader = openReader(data); Block block = readSurvivors(reader, DataType.DATETIME, survivors)) {
+            LongBlock longs = (LongBlock) block;
+            assertEquals(survivors.length, longs.getPositionCount());
+            for (int i = 0; i < survivors.length; i++) {
+                assertEquals(1_704_067_200_000L, longs.getLong(longs.getFirstValueIndex(i)));
+            }
+        }
+    }
+
+    /**
+     * Dense, non-contiguous survivors over a reader that skips a gap page. The positions would
+     * bulk-decode if every page were present, and that decode would be wrong: the store has no
+     * bytes for the gap. The reader must stay on the per-run arm and return the source row numbers.
+     */
+    public void testReadSurvivorsDoesNotBulkAcrossSkippedPages() throws IOException {
+        int rows = 100;
+        byte[] data = writePagedLongs(rows, 10);
+        int[] survivors = new int[40];
+        int n = 0;
+        for (int i = 0; i < rows; i += 2) {
+            if (i >= 40 && i < 60) {
+                continue;
+            }
+            survivors[n++] = i;
+        }
+        assertEquals(40, n);
+        RowRanges ranges = RowRanges.ofSorted(new long[] { 0, 60 }, new long[] { 40, 100 }, rows);
+        try (
+            ParquetFileReader chosenReader = openReader(data);
+            ParquetFileReader sparseReader = openReader(data);
+            Block chosen = readLongRange(chosenReader, ranges, survivors, true);
+            Block sparse = readLongRange(sparseReader, ranges, survivors, false)
+        ) {
+            LongBlock chosenLongs = (LongBlock) chosen;
+            LongBlock sparseLongs = (LongBlock) sparse;
+            assertEquals(survivors.length, chosenLongs.getPositionCount());
+            for (int i = 0; i < survivors.length; i++) {
+                assertEquals(survivors[i], chosenLongs.getLong(chosenLongs.getFirstValueIndex(i)));
+                assertEquals(survivors[i], sparseLongs.getLong(sparseLongs.getFirstValueIndex(i)));
+            }
+        }
+    }
+
+    private Block readLongRange(ParquetFileReader reader, RowRanges ranges, int[] survivors, boolean survivorsPath) throws IOException {
+        ColumnDescriptor desc = SKIP_OVERSHOOT_SCHEMA.getColumns().getFirst();
+        ColumnInfo info = new ColumnInfo(
+            desc,
+            desc.getPrimitiveType().getPrimitiveTypeName(),
+            DataType.LONG,
+            desc.getMaxDefinitionLevel(),
+            desc.getMaxRepetitionLevel(),
+            desc.getPrimitiveType().getLogicalTypeAnnotation()
+        );
+        int rgRows = Math.toIntExact(reader.getRowGroups().getFirst().getRowCount());
+        assertTrue(PageColumnReader.preferBulkDecode(true, info, rgRows, survivors, survivors.length));
+        PageReadStore store = reader.readNextRowGroup();
+        assertNotNull(store);
+        try (PageColumnReader pcr = new PageColumnReader(store.getPageReader(desc), desc, info, ranges)) {
+            Block decoded = survivorsPath
+                ? pcr.readSurvivors(rgRows, blockFactory, survivors, survivors.length)
+                : pcr.readBatchSparse(rgRows, blockFactory, survivors, survivors.length);
+            if (survivorsPath) {
+                assertFalse(pcr.lastReadWasBulk());
+            }
+            return decoded;
+        }
+    }
+
+    private byte[] writePagedLongs(int rows, int pageRows) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(SKIP_OVERSHOOT_SCHEMA);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(outputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(codecFactory)
+                .withType(SKIP_OVERSHOOT_SCHEMA)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(false)
+                .withRowGroupSize(64L * 1024 * 1024)
+                .withPageRowCountLimit(pageRows)
+                .build()
+        ) {
+            for (int i = 0; i < rows; i++) {
+                writer.write(factory.newGroup().append("v", (long) i));
+            }
+        }
+        return out.toByteArray();
+    }
+
+    private Block readSurvivors(byte[] data, DataType declared, int[] survivors) throws IOException {
+        try (ParquetFileReader reader = openReader(data)) {
+            return readSurvivors(reader, declared, survivors);
+        }
+    }
+
+    private Block readSurvivors(ParquetFileReader reader, DataType declared, int[] survivors) throws IOException {
+        BlockMetaData block = reader.getRowGroups().getFirst();
+        ColumnDescriptor desc = reader.getFileMetaData().getSchema().getColumnDescription(new String[] { "s" });
+        ColumnInfo info = new ColumnInfo(
+            desc,
+            desc.getPrimitiveType().getPrimitiveTypeName(),
+            DataType.KEYWORD,
+            desc.getMaxDefinitionLevel(),
+            desc.getMaxRepetitionLevel(),
+            desc.getPrimitiveType().getLogicalTypeAnnotation()
+        ).targetTyped(declared, null);
+        int rgRows = Math.toIntExact(block.getRowCount());
+        boolean bulk = PageColumnReader.preferBulkDecode(true, info, rgRows, survivors, survivors.length);
+        assertEquals(declared == DataType.LONG, bulk);
+        PageReadStore store = reader.readNextRowGroup();
+        assertNotNull(store);
+        try (PageColumnReader pcr = new PageColumnReader(store.getPageReader(desc), desc, info, RowRanges.all(rgRows))) {
+            Block decoded = pcr.readSurvivors(rgRows, blockFactory, survivors, survivors.length);
+            assertEquals(bulk, pcr.lastReadWasBulk());
+            return decoded;
+        }
+    }
+
+    private byte[] writeStringColumn(String[] values) throws IOException {
+        MessageType schema = Types.buildMessage().required(BINARY).as(LogicalTypeAnnotation.stringType()).named("s").named("s");
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(outputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(codecFactory)
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(false)
+                .build()
+        ) {
+            for (String value : values) {
+                writer.write(factory.newGroup().append("s", value));
+            }
+        }
+        return out.toByteArray();
+    }
+
     private static OutputFile outputFile(ByteArrayOutputStream out) {
         return new OutputFile() {
             @Override

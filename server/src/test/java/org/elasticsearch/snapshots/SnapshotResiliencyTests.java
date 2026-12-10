@@ -258,9 +258,10 @@ public class SnapshotResiliencyTests extends ESTestCase {
 
             @Override
             public void clusterStateProcessed(ClusterState initialState, ClusterState newState) {
-                // Enqueue a second create-snapshot task after the RepositoryMetadata update. This one captures the updated metadata and
-                // thus updates SnapshotsInProgress without needing to retry. If we didn't do this, the SLM task would be treated as a
-                // no-op and thus the premature registration fixed by (#169437) wouldn't be seen.
+                // Enqueue a second create-snapshot task after the RepositoryMetadata update. The SLM task hasn't run yet, so these get
+                // batched together. This one captures the updated metadata and thus updates SnapshotsInProgress without needing to retry.
+                // If we didn't do this, the SLM task would be treated as a no-op and thus the premature registration fixed by (#169437)
+                // wouldn't be seen.
                 master.snapshotsService()
                     .createSnapshot(
                         DEFAULT_PROJECT_ID,

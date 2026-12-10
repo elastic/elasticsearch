@@ -7,12 +7,14 @@
 
 package org.elasticsearch.xpack.esql.datasources.pushdown;
 
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.VirtualAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvCompare;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
@@ -35,8 +37,10 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Les
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThanOrEqual;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.NotEquals;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Set;
 import java.util.function.Predicate;
 
 import static org.elasticsearch.xpack.esql.expression.Foldables.literalValueOf;
@@ -90,6 +94,25 @@ public final class PushdownPredicates {
      */
     public static boolean isVirtualColumn(Expression e) {
         return e instanceof MetadataAttribute || e instanceof VirtualAttribute;
+    }
+
+    /**
+     * The plan's {@code attributes} as an {@link ExternalSchema} of the columns a reader produces: without virtual columns
+     * and without the named Hive partition columns.
+     */
+    public static ExternalSchema dataAttributesOf(List<Attribute> attributes, Set<String> partitionColumnNames) {
+        List<Attribute> data = new ArrayList<>(attributes.size());
+        for (Attribute attr : attributes) {
+            if (isVirtualColumn(attr) == false) {
+                data.add(attr);
+            }
+        }
+        return ExternalSchema.withoutPartitionColumns(data, partitionColumnNames);
+    }
+
+    /** {@link #dataAttributesOf(List, Set)} for a relation with no partition columns. */
+    public static ExternalSchema dataAttributesOf(List<Attribute> attributes) {
+        return dataAttributesOf(attributes, Set.of());
     }
 
     /**

@@ -64,6 +64,7 @@ import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.StorageIterator;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
+import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
@@ -477,7 +478,7 @@ public class ExternalPlanningBreakerTests extends ESTestCase {
             output.add(referenceAttribute(column.getKey(), column.getValue()));
         }
         output.add(new ExternalMetadataAttribute(Source.EMPTY, FileMetadataColumns.NAME, DataType.KEYWORD));
-        ExternalSchema schema = ExternalSchema.dataAttributesOf(output);
+        ExternalSchema schema = PushdownPredicates.dataAttributesOf(output);
         Set<String> metadataNames = ExternalMetadataColumns.metadataNames(output);
         Set<String> retained = PartitionValueLayout.retainedKeys(schema, metadata, metadataNames);
         SplitDiscoveryContext context = new SplitDiscoveryContext(

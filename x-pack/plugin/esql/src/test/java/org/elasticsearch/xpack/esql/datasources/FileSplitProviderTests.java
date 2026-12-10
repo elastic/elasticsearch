@@ -57,6 +57,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService
 import org.elasticsearch.xpack.esql.datasources.glob.ExclusionConfig;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
+import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
@@ -10991,7 +10992,7 @@ public class FileSplitProviderTests extends ESTestCase {
                     Map.of(),
                     PartitionMetadata.EMPTY,
                     List.of(filter),
-                    ExternalSchema.dataAttributesOf(output),
+                    PushdownPredicates.dataAttributesOf(output),
                     ExternalMetadataColumns.metadataNames(output)
                 );
                 assertEquals(name, 1, provider.discoverSplits(context).filesScanned());

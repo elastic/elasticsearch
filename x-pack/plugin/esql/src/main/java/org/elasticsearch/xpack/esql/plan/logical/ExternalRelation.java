@@ -430,14 +430,13 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
      * this produces the same narrow schema on a data node (where the fileList is {@code UNRESOLVED}) as on the
      * coordinator — previously the data-node build silently kept the wider, partition-inclusive view.
      * <p>
-     * Delegates to {@link ExternalSchema#dataAttributesOf(List, Set)}. {@code metadata.schema()} is
-     * constrained to {@code ReferenceAttribute}, so the virtual-column arm is a no-op: the metadata
-     * bind appends to the relation's {@code output}, not to {@code metadata.schema()}. A bound
+     * Delegates to {@link ExternalSchema#withoutPartitionColumns(List, Set)}. Only the partition columns need dropping:
+     * the metadata bind appends to the relation's {@code output}, not to {@code metadata.schema()}. A bound
      * metadata name can therefore leave this unified view wider than the query schema;
      * {@code ColumnMapping.pruneToPerFileQuery} drops the extra output slot.
      */
     private ExternalSchema dataOnlyUnifiedSchema() {
-        return ExternalSchema.dataAttributesOf(metadata.schema(), partitionColumnNames());
+        return ExternalSchema.withoutPartitionColumns(metadata.schema(), partitionColumnNames());
     }
 
     @Override

@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 
 import java.util.List;
@@ -53,7 +54,7 @@ public final class Phase2Reservation {
             return 0L;
         }
         return bytesForFileSet(
-            ExternalSchema.dataAttributesOf(output),
+            PushdownPredicates.dataAttributesOf(output),
             ExternalMetadataColumns.metadataNames(output),
             list,
             list.fileCount()

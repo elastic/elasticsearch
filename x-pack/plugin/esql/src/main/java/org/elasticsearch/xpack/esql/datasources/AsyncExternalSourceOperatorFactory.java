@@ -35,6 +35,7 @@ import org.elasticsearch.xpack.esql.core.expression.VirtualAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.datasources.cache.StatsCapturingIterator;
+import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorAware;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorProducer;
@@ -158,7 +159,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     // stripped). Built once at construction; used to shape pages handed to SchemaAdaptingIterator
     // and to scope filter adaptation in mapFilters. Partition columns are excluded so this width
     // matches the file-backed ColumnMapping even when a partition key shadows a same-named physical
-    // column (see ExternalSchema#dataAttributesOf(List, Set)).
+    // column (see PushdownPredicates#dataAttributesOf(List, Set)).
     private final ExternalSchema queryDataSchema;
     /**
      * {@link #attributes} minus the synthetic {@link ColumnExtractor#ROW_POSITION_COLUMN}, used when
@@ -491,8 +492,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         // metadata names unioned above) is final: the data-only schema must exclude
         // partition and virtual/metadata columns so its width matches the file-backed ColumnMapping
         // (a partition key may shadow a same-named physical column). See
-        // ExternalSchema#dataAttributesOf(List, Set).
-        this.queryDataSchema = ExternalSchema.dataAttributesOf(attributes, this.partitionColumnNames);
+        // PushdownPredicates#dataAttributesOf(List, Set).
+        this.queryDataSchema = PushdownPredicates.dataAttributesOf(attributes, this.partitionColumnNames);
         this.partitionValues = partitionValues != null ? partitionValues : Map.of();
         this.renames = renames == null ? Map.of() : renames;
         this.readConfigFingerprinter = readConfigFingerprinter == null ? schema -> "" : readConfigFingerprinter;

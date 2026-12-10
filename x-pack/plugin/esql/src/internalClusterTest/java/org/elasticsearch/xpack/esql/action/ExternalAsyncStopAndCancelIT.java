@@ -113,6 +113,8 @@ public class ExternalAsyncStopAndCancelIT extends AbstractEsqlIntegTestCase {
     /** Diagnostic counter — number of {@link SlowFileStorageProvider} reads that were forced into the trickle path.
      *  Non-zero means the source was actually slow at STOP / cancel time, not just slow on paper. */
     static final AtomicInteger trickleBytesServed = new AtomicInteger();
+    /** Streams opened through {@link SlowFileObject}, used to confirm admission prevents reader startup. */
+    static final AtomicInteger streamsOpened = new AtomicInteger();
     /** When non-null, the first trickle read parks here so a test can cancel or trip the breaker before
      *  natural EOF. Null in the tests that rely on the timed trickle window. */
     static volatile CountDownLatch trickleHold;
@@ -279,11 +281,13 @@ public class ExternalAsyncStopAndCancelIT extends AbstractEsqlIntegTestCase {
 
         @Override
         public InputStream newStream() throws IOException {
+            streamsOpened.incrementAndGet();
             return new SlowInputStream(Files.newInputStream(file));
         }
 
         @Override
         public InputStream newStream(long position, long length) throws IOException {
+            streamsOpened.incrementAndGet();
             InputStream in = Files.newInputStream(file);
             long skipped = 0;
             while (skipped < position) {
@@ -495,6 +499,7 @@ public class ExternalAsyncStopAndCancelIT extends AbstractEsqlIntegTestCase {
         planningHold = null;
         planningArrived = null;
         trickleBytesServed.set(0);
+        streamsOpened.set(0);
         meteredOutcomes.clear();
         lastMeteredMetrics = null;
 

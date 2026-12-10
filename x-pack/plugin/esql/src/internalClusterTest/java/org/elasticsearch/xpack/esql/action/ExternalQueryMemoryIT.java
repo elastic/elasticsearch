@@ -109,6 +109,7 @@ public class ExternalQueryMemoryIT extends AbstractEsqlIntegTestCase {
         ExternalAsyncStopAndCancelIT.planningHold = null;
         ExternalAsyncStopAndCancelIT.planningArrived = null;
         ExternalAsyncStopAndCancelIT.trickleBytesServed.set(0);
+        ExternalAsyncStopAndCancelIT.streamsOpened.set(0);
 
         ExternalAsyncStopAndCancelIT.slowFile = slowFile;
         StringBuilder body = new StringBuilder("id:integer,value:integer\n");

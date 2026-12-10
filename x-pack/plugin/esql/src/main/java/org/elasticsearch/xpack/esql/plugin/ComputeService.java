@@ -1972,6 +1972,7 @@ public class ComputeService {
                     LocalPhysicalOptimization.ENABLED,
                     distributionResult.coordinatorSplits(),
                     planTimeProfile,
+                    null,
                     computeListener.acquireCompute()
                 );
                 return;
@@ -2513,7 +2514,7 @@ public class ComputeService {
         PlanTimeProfile planTimeProfile,
         ActionListener<DriverCompletionInfo> listener
     ) {
-        runCompute(task, context, plan, plannerSettings, localPhysicalOptimization, List.of(), planTimeProfile, listener);
+        runCompute(task, context, plan, plannerSettings, localPhysicalOptimization, List.of(), planTimeProfile, null, listener);
     }
 
     void runCompute(
@@ -2524,6 +2525,7 @@ public class ComputeService {
         LocalPhysicalOptimization localPhysicalOptimization,
         List<ExternalSplit> coordinatorExternalSplits,
         PlanTimeProfile planTimeProfile,
+        @Nullable QueryScheduler.QueryPart admittedPart,
         ActionListener<DriverCompletionInfo> listener
     ) {
         if (task instanceof EsqlQueryTask asyncTask && asyncTask.executionInfo() != null) {
@@ -2570,7 +2572,9 @@ public class ComputeService {
         QueryLoad waitingLoad = computeLoad == null ? null : queryLoad;
         Executor parallelWorkers = searchService.queryScheduler().executor(context.queryId(), computeExecutor, List.of(), waitingLoad);
         // the compute allocates through the query's breaker until it completes
-        QueryScheduler.QueryPart computePart = searchService.queryScheduler().part(context.queryId(), task.getId());
+        QueryScheduler.QueryPart computePart = admittedPart != null
+            ? admittedPart
+            : searchService.queryScheduler().part(context.queryId(), task.getId());
 
         try {
             BigArrays queryBigArrays = computePart.bigArrays(bigArrays);

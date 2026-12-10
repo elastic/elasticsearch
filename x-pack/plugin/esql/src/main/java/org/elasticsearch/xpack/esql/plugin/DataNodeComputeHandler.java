@@ -17,6 +17,7 @@ import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.support.ChannelActionListener;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.RefCountingRunnable;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateObserver;
 import org.elasticsearch.cluster.node.DiscoveryNode;
@@ -29,6 +30,8 @@ import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.AbstractRunnable;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.TaskLoadAttribution;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.lucene.EmptyIndexedByShardId;
@@ -63,6 +66,7 @@ import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.internal.SearchContext;
 import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.search.scheduling.QueryLoad;
+import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
@@ -94,6 +98,7 @@ import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
+import org.elasticsearch.xpack.esql.planner.ExternalReadEstimate;
 import org.elasticsearch.xpack.esql.planner.FetchOperatorProvider;
 import org.elasticsearch.xpack.esql.planner.PlanConcurrencyCalculator;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
@@ -142,6 +147,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
     /** {@link ExternalSourceSettings#WORKER_READY_TIMEOUT}, tracked live; see {@link #awaitFirstClusterState}. */
     private final AtomicReference<TimeValue> workerReadyTimeout = new AtomicReference<>();
     private final AtomicReference<TimeValue> shardRoutingWaitTimeout = new AtomicReference<>();
+    private final AtomicBoolean dataNodeAdmissionEnabled = new AtomicBoolean();
+    private final AtomicReference<TimeValue> dataNodeAdmissionTimeout = new AtomicReference<>();
     private final ShardResolutionMetrics shardResolutionMetrics;
 
     DataNodeComputeHandler(
@@ -170,6 +177,10 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         clusterService.getClusterSettings()
             .initializeAndWatchIfRegistered(ExternalSourceSettings.WORKER_READY_TIMEOUT, workerReadyTimeout::set);
         clusterService.getClusterSettings().initializeAndWatch(EsqlPlugin.SHARD_ROUTING_WAIT_TIMEOUT, shardRoutingWaitTimeout::set);
+        clusterService.getClusterSettings()
+            .initializeAndWatchIfRegistered(ExternalSourceSettings.ADMISSION_DATA_NODE_ENABLED, dataNodeAdmissionEnabled::set);
+        clusterService.getClusterSettings()
+            .initializeAndWatchIfRegistered(ExternalSourceSettings.ADMISSION_DATA_NODE_TIMEOUT, dataNodeAdmissionTimeout::set);
         transportService.registerRequestHandler(ComputeService.DATA_ACTION_NAME, searchExecutor, DataNodeRequest::new, this);
     }
 
@@ -2260,6 +2271,182 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             return;
         }
 
+        final long estimatedBytes = dataNodeAdmissionEnabled.get()
+            && configuration.explainOnly() == false
+            && searchService.queryScheduler().hasMemoryLimit()
+                ? ExternalReadEstimate.of(planWithSplits, configuration.pragmas(), clusterService.getSettings())
+                : 0L;
+        if (estimatedBytes <= 0L) {
+            startExternalCompute(
+                request,
+                task,
+                listener,
+                planTimeProfile,
+                sessionId,
+                externalSink,
+                sinkExec,
+                configuration,
+                flags,
+                plannerSettings,
+                planWithSplits,
+                null
+            );
+            return;
+        }
+
+        final var admitResult = new SubscribableListener<QueryScheduler.QueryPart>();
+        final Scheduler.Cancellable admitHandle = searchService.queryScheduler()
+            .admitAsync(queryId(request, task), task, estimatedBytes, dataNodeAdmissionTimeout.get(), admitResult);
+        subscribeAdmitWithSinkFinish(
+            externalSink,
+            admitHandle,
+            admitResult,
+            searchExecutor,
+            threadPool.getThreadContext(),
+            task,
+            ActionListener.wrap(
+                admittedPart -> startExternalCompute(
+                    request,
+                    task,
+                    listener,
+                    planTimeProfile,
+                    sessionId,
+                    externalSink,
+                    sinkExec,
+                    configuration,
+                    flags,
+                    plannerSettings,
+                    planWithSplits,
+                    admittedPart
+                ),
+                e -> failWithoutStarting(request, listener, e)
+            ),
+            () -> {
+                exchangeService.finishSinkHandler(sessionId, null);
+                listener.onResponse(new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of()));
+            },
+            e -> failWithoutStarting(request, listener, e)
+        );
+    }
+
+    /**
+     * Subscribes to both {@code admitResult} and {@code externalSink} completion while waiting for memory admission.
+     * A graceful exchange finish (such as async STOP or an already-satisfied downstream LIMIT) aborts the wait and
+     * runs {@code onGracefulFinish} with no rows instead of waiting for the admission timeout and failing with 429.
+     */
+    static void subscribeAdmitWithSinkFinish(
+        ExchangeSinkHandler externalSink,
+        Scheduler.Cancellable admitHandle,
+        SubscribableListener<QueryScheduler.QueryPart> admitResult,
+        Executor searchExecutor,
+        ThreadContext threadContext,
+        CancellableTask task,
+        ActionListener<QueryScheduler.QueryPart> onAdmitted,
+        Runnable onGracefulFinish,
+        Consumer<Exception> onFailed
+    ) {
+        final AtomicBoolean computeStarted = new AtomicBoolean();
+        externalSink.addCompletionListener(ActionListener.wrap(ignored -> {
+            if (computeStarted.get() == false) {
+                admitHandle.cancel();
+            }
+        }, e -> {
+            if (computeStarted.get() == false) {
+                admitHandle.cancel();
+            }
+        }));
+        subscribeAdmitListener(admitResult, searchExecutor, threadContext, task, ActionListener.wrap(admittedPart -> {
+            computeStarted.set(true);
+            if (externalSink.isFinishedGracefully()) {
+                admittedPart.close();
+                onGracefulFinish.run();
+                return;
+            }
+            Exception failure = externalSink.failure();
+            if (failure != null) {
+                admittedPart.close();
+                onFailed.accept(failure);
+                return;
+            }
+            onAdmitted.onResponse(admittedPart);
+        }, onFailed::accept), e -> {
+            if (task.isCancelled()) {
+                onFailed.accept(new TaskCancelledException(task.getReasonCancelled()));
+                return;
+            }
+            if (externalSink.isFinishedGracefully()) {
+                onGracefulFinish.run();
+                return;
+            }
+            Exception failure = externalSink.failure();
+            onFailed.accept(failure != null ? failure : e);
+        });
+    }
+
+    /**
+     * Subscribes to {@code admitResult} so inline grants run on the caller's search thread while
+     * queued grants restore {@code threadContext} and fork onto {@code searchExecutor}.
+     */
+    static void subscribeAdmitListener(
+        SubscribableListener<QueryScheduler.QueryPart> admitResult,
+        Executor searchExecutor,
+        ThreadContext threadContext,
+        CancellableTask task,
+        ActionListener<QueryScheduler.QueryPart> onAdmitted,
+        Consumer<Exception> onFailed
+    ) {
+        // Inline grants run on the caller's search thread; queued grants run on a releasing thread and must fork.
+        if (admitResult.isDone()) {
+            admitResult.addListener(ActionListener.wrap(admittedPart -> {
+                if (task.isCancelled()) {
+                    admittedPart.close();
+                    onFailed.accept(new TaskCancelledException(task.getReasonCancelled()));
+                    return;
+                }
+                onAdmitted.onResponse(admittedPart);
+            }, onFailed::accept));
+            return;
+        }
+        admitResult.addListener(ActionListener.wrap(admittedPart -> {
+            try {
+                searchExecutor.execute(new AbstractRunnable() {
+                    @Override
+                    protected void doRun() {
+                        if (task.isCancelled()) {
+                            admittedPart.close();
+                            onFailed.accept(new TaskCancelledException(task.getReasonCancelled()));
+                            return;
+                        }
+                        onAdmitted.onResponse(admittedPart);
+                    }
+
+                    @Override
+                    public void onFailure(Exception e) {
+                        admittedPart.close();
+                        onFailed.accept(e);
+                    }
+                });
+            } catch (Exception e) {
+                admittedPart.close();
+                onFailed.accept(e);
+            }
+        }, onFailed::accept), EsExecutors.DIRECT_EXECUTOR_SERVICE, threadContext);
+    }
+
+    private void startExternalCompute(
+        DataNodeRequest request,
+        CancellableTask task,
+        ActionListener<DataNodeComputeResponse> listener,
+        PlanTimeProfile planTimeProfile,
+        String sessionId,
+        ExchangeSinkHandler externalSink,
+        ExchangeSinkExec sinkExec,
+        Configuration configuration,
+        EsqlFlags flags,
+        PlannerSettings plannerSettings,
+        PhysicalPlan planWithSplits,
+        @Nullable QueryScheduler.QueryPart admittedPart
+    ) {
         final ThreadContext threadContext = transportService.getThreadPool().getThreadContext();
         try (
             ComputeListener computeListener = new ComputeListener(
@@ -2295,7 +2482,9 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                     planWithSplits,
                     plannerSettings,
                     LocalPhysicalOptimization.DISABLED,
+                    List.of(),
                     planTimeProfile,
+                    admittedPart,
                     new ComputeCompletionListener() {
                         @Override
                         public void onResponse(DriverCompletionInfo resp) {
@@ -2326,6 +2515,9 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 );
                 parentListener.onResponse(null);
             } catch (Exception e) {
+                if (admittedPart != null) {
+                    admittedPart.close();
+                }
                 LOGGER.warn(
                     "failed to start external source compute on data node [{}], session [{}]",
                     transportService.getLocalNode().getName(),
@@ -2336,6 +2528,12 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 driverCompletionListener.onFailure(e);
                 parentListener.onFailure(e);
             }
+        } catch (Throwable t) {
+            // Close admittedPart if ComputeListener setup or an Error exits before runCompute takes ownership; close() is idempotent.
+            if (admittedPart != null) {
+                admittedPart.close();
+            }
+            throw t;
         }
     }
 

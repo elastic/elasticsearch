@@ -41,7 +41,15 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
         List<Attribute> output = randomFieldAttributes(1, 5, false);
         Map<String, Object> config = randomBoolean() ? Map.of() : Map.of("endpoint", "https://s3.example.com");
         Map<String, Object> sourceMetadata = randomBoolean() ? Map.of() : randomSourceMetadataWithStats();
-        SimpleSourceMetadata metadata = new SimpleSourceMetadata(output, sourceType, sourcePath, null, null, sourceMetadata, config);
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(
+            SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(output)),
+            sourceType,
+            sourcePath,
+            null,
+            null,
+            sourceMetadata,
+            config
+        );
         return new ExternalRelation(randomSource(), sourcePath, metadata, output, FileList.UNRESOLVED, Map.of());
     }
 
@@ -82,7 +90,15 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
             case 2 -> sourceType = randomValueOtherThan(sourceType, () -> randomFrom("parquet", "csv", "file", "iceberg"));
             default -> throw new IllegalStateException();
         }
-        SimpleSourceMetadata metadata = new SimpleSourceMetadata(output, sourceType, sourcePath, null, null, sourceMetadata, config);
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(
+            SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(output)),
+            sourceType,
+            sourcePath,
+            null,
+            null,
+            sourceMetadata,
+            config
+        );
         return new ExternalRelation(instance.source(), sourcePath, metadata, output, FileList.UNRESOLVED, Map.of());
     }
 
@@ -104,7 +120,7 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
         // Pick a strict subset for the narrowed output.
         List<Attribute> narrowedOutput = List.of(fullSchema.get(0));
         SimpleSourceMetadata metadata = new SimpleSourceMetadata(
-            fullSchema,
+            SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(fullSchema)),
             "csv",
             "s3://bucket/" + randomAlphaOfLength(8) + ".csv",
             null,
@@ -214,7 +230,15 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
     public void testDeclaredReadSpecSurvivesRoundTripWhenSupported() throws IOException {
         DeclaredReadSpec spec = DeclaredReadSpec.of(Map.of("id", "emp_no"));
         List<Attribute> output = randomFieldAttributes(1, 3, false);
-        SimpleSourceMetadata metadata = new SimpleSourceMetadata(output, "csv", "s3://bucket/x.csv", null, null, Map.of(), Map.of());
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(
+            SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(output)),
+            "csv",
+            "s3://bucket/x.csv",
+            null,
+            null,
+            Map.of(),
+            Map.of()
+        );
         ExternalRelation original = new ExternalRelation(
             randomSource(),
             metadata.location(),
@@ -238,7 +262,15 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
         DeclaredReadSpec spec = DeclaredReadSpec.of(Map.of("id", "emp_no"));
         TransportVersion before = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("dataset_declared_schema"));
         List<Attribute> output = randomFieldAttributes(1, 3, false, before);
-        SimpleSourceMetadata metadata = new SimpleSourceMetadata(output, "csv", "s3://bucket/x.csv", null, null, Map.of(), Map.of());
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(
+            SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(output)),
+            "csv",
+            "s3://bucket/x.csv",
+            null,
+            null,
+            Map.of(),
+            Map.of()
+        );
         ExternalRelation original = new ExternalRelation(
             randomSource(),
             metadata.location(),
@@ -261,7 +293,15 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
     public void testEmptyDeclaredReadSpecSerializesToOlderTransportVersion() throws IOException {
         TransportVersion before = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("dataset_declared_schema"));
         List<Attribute> output = randomFieldAttributes(1, 3, false, before);
-        SimpleSourceMetadata metadata = new SimpleSourceMetadata(output, "csv", "s3://bucket/x.csv", null, null, Map.of(), Map.of());
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(
+            SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(output)),
+            "csv",
+            "s3://bucket/x.csv",
+            null,
+            null,
+            Map.of(),
+            Map.of()
+        );
         // Six-arg constructor => default (NONE) spec.
         ExternalRelation original = new ExternalRelation(
             randomSource(),
@@ -288,7 +328,15 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
     public void testPagedListingRejectedForOlderTransportVersion() throws IOException {
         TransportVersion before = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("esql_external_paged_listing"));
         List<Attribute> output = randomFieldAttributes(1, 3, false, before);
-        SimpleSourceMetadata metadata = new SimpleSourceMetadata(output, "csv", "s3://bucket/x.csv", null, null, Map.of(), Map.of());
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(
+            SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(output)),
+            "csv",
+            "s3://bucket/x.csv",
+            null,
+            null,
+            Map.of(),
+            Map.of()
+        );
         ExternalRelation original = new ExternalRelation(
             randomSource(),
             metadata.location(),

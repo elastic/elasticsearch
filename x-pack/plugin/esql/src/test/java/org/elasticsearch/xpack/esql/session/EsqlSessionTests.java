@@ -44,6 +44,7 @@ import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperatorFactory;
 import org.elasticsearch.xpack.esql.datasources.DatasetClosedException;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
@@ -52,6 +53,7 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSpec;
 import org.elasticsearch.xpack.esql.datasources.PartitionFilterHintExtractor;
 import org.elasticsearch.xpack.esql.datasources.PartitionSpec;
+import org.elasticsearch.xpack.esql.datasources.SchemaAttributeBridge;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
@@ -164,13 +166,23 @@ public class EsqlSessionTests extends ESTestCase {
             new ReferenceAttribute(EMPTY, "y", DataType.INTEGER),
             new ReferenceAttribute(EMPTY, "z", DataType.INTEGER)
         );
-        ExternalSchema readSchema = new ExternalSchema(schema);
+        ExternalSchema readSchema = new ExternalSchema(
+            SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(schema))
+        );
         Map<String, Object> config = Map.of("schema_resolution", "first_file_wins");
         AtomicInteger sourcePathReads = new AtomicInteger();
         ExternalRelation relation = new ExternalRelation(
             EMPTY,
             resource,
-            new SimpleSourceMetadata(schema, "parquet", resource, null, null, Map.of(), config),
+            new SimpleSourceMetadata(
+                SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(schema)),
+                "parquet",
+                resource,
+                null,
+                null,
+                Map.of(),
+                config
+            ),
             schema,
             GlobExpander.fileListOf(
                 List.of(
@@ -384,12 +396,22 @@ public class EsqlSessionTests extends ESTestCase {
 
     private static ExternalRelation unionByNamePinnedRelation(String path) {
         List<Attribute> schema = List.of(new ReferenceAttribute(EMPTY, "val", DataType.DOUBLE));
-        ExternalSchema readSchema = new ExternalSchema(schema);
+        ExternalSchema readSchema = new ExternalSchema(
+            SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(schema))
+        );
         Map<String, Object> config = Map.of("schema_resolution", "union_by_name");
         return new ExternalRelation(
             EMPTY,
             path,
-            new SimpleSourceMetadata(schema, "parquet", path, null, null, Map.of(), config),
+            new SimpleSourceMetadata(
+                SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(schema)),
+                "parquet",
+                path,
+                null,
+                null,
+                Map.of(),
+                config
+            ),
             schema,
             GlobExpander.fileListOf(List.of(new StorageEntry(StoragePath.of(path), 100, Instant.EPOCH)), path),
             Map.of(StoragePath.of(path), new SchemaReconciliation.FileSchemaInfo(readSchema, null, null, Map.of("val", DataType.LONG)))

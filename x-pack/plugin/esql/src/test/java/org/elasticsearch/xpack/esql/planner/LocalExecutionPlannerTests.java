@@ -123,6 +123,7 @@ import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.OperatorFactoryRegistry;
 import org.elasticsearch.xpack.esql.datasources.PartitionMetadata;
+import org.elasticsearch.xpack.esql.datasources.SchemaAttributeBridge;
 import org.elasticsearch.xpack.esql.datasources.SourceExtractors;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
@@ -3412,7 +3413,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
                 Map.of(),
                 Map.of(),
                 null,
-                List.of(tsFileDatetime, id)
+                SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(List.of(tsFileDatetime, id)))
             ),
             FileSplit.withReadSchema(
                 "file",
@@ -3423,7 +3424,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
                 Map.of(),
                 Map.of(),
                 null,
-                List.of(tsFileDateNanos, id)
+                SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(List.of(tsFileDateNanos, id)))
             )
         );
 
@@ -3501,7 +3502,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
                 Map.of(),
                 Map.of(),
                 null,
-                List.of(tsFileDateNanos, id)
+                SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(List.of(tsFileDateNanos, id)))
             ),
             FileSplit.withReadSchema(
                 "file",
@@ -3512,7 +3513,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
                 Map.of(),
                 Map.of(),
                 null,
-                List.of(tsFileDateNanos, id)
+                SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(List.of(tsFileDateNanos, id)))
             )
         );
         TopNOperator.TopNOperatorFactory uniformMultiFactory = as(

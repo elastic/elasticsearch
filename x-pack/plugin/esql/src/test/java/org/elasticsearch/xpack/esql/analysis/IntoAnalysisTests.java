@@ -21,6 +21,8 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperatorFactory;
+import org.elasticsearch.xpack.esql.datasources.SchemaAttributeBridge;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.into.IntoOptions;
@@ -132,7 +134,15 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
         Attribute year = new ReferenceAttribute(Source.EMPTY, "year", DataType.INTEGER);
         List<Attribute> output = List.of(year);
         String location = "s3://bucket/data.parquet";
-        var metadata = new SimpleSourceMetadata(output, "parquet", location, null, null, Map.of(), Map.of());
+        var metadata = new SimpleSourceMetadata(
+            SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(output)),
+            "parquet",
+            location,
+            null,
+            null,
+            Map.of(),
+            Map.of()
+        );
         var external = new ExternalRelation(Source.EMPTY, location, metadata, output, FileList.UNRESOLVED, Map.of());
         Failures failures = new Failures();
         new Into(Source.EMPTY, external, "dst", IntoOptions.DEFAULT).postAnalysisVerification(failures);

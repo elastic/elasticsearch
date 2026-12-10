@@ -452,7 +452,13 @@ public class AsyncExternalSourceOperatorFactoryDeferredExtractionTests extends E
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(
             path,
             new SchemaReconciliation.FileSchemaInfo(
-                new ExternalSchema(List.of(field("a", DataType.INTEGER), field("b", DataType.INTEGER), field("c", DataType.INTEGER))),
+                new ExternalSchema(
+                    SchemaAttributeBridge.attributes(
+                        AsyncExternalSourceOperatorFactory.readFields(
+                            List.of(field("a", DataType.INTEGER), field("b", DataType.INTEGER), field("c", DataType.INTEGER))
+                        )
+                    )
+                ),
                 new ColumnMapping(new int[] { 2, 1, 0 }, null),
                 null
             )
@@ -896,7 +902,11 @@ public class AsyncExternalSourceOperatorFactoryDeferredExtractionTests extends E
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(
             path,
             new SchemaReconciliation.FileSchemaInfo(
-                new ExternalSchema(List.of(field("b", DataType.INTEGER), field("a", DataType.INTEGER))),
+                new ExternalSchema(
+                    SchemaAttributeBridge.attributes(
+                        AsyncExternalSourceOperatorFactory.readFields(List.of(field("b", DataType.INTEGER), field("a", DataType.INTEGER)))
+                    )
+                ),
                 new ColumnMapping(new int[] { 1, 0 }, null),
                 null
             )

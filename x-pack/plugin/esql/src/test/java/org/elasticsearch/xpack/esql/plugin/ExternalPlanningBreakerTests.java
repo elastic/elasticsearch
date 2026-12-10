@@ -42,6 +42,7 @@ import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperatorFactory;
 import org.elasticsearch.xpack.esql.datasources.DataSourceCapabilities;
 import org.elasticsearch.xpack.esql.datasources.DataSourceCredentials;
 import org.elasticsearch.xpack.esql.datasources.DataSourceModule;
@@ -60,6 +61,7 @@ import org.elasticsearch.xpack.esql.datasources.OperatorFactoryRegistry;
 import org.elasticsearch.xpack.esql.datasources.PartitionMetadata;
 import org.elasticsearch.xpack.esql.datasources.PartitionValueLayout;
 import org.elasticsearch.xpack.esql.datasources.Phase2Reservation;
+import org.elasticsearch.xpack.esql.datasources.SchemaAttributeBridge;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.StorageIterator;
@@ -717,7 +719,7 @@ public class ExternalPlanningBreakerTests extends ESTestCase {
         SourceMetadata metadata = new SourceMetadata() {
             @Override
             public List<Attribute> schema() {
-                return attrs;
+                return SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(attrs));
             }
 
             @Override

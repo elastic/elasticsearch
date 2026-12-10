@@ -434,7 +434,7 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
     private static ExternalRelation externalRelation() {
         List<Attribute> output = List.of(fieldAttr("year", DataType.INTEGER), fieldAttr("month", DataType.INTEGER));
         SimpleSourceMetadata metadata = new SimpleSourceMetadata(
-            output,
+            SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(output)),
             "parquet",
             "s3://bucket/data/*.parquet",
             null,

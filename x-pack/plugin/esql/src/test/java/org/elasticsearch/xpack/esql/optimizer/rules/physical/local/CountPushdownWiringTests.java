@@ -21,8 +21,10 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperatorFactory;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
+import org.elasticsearch.xpack.esql.datasources.SchemaAttributeBridge;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitCoalescer;
 import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
@@ -460,7 +462,7 @@ public class CountPushdownWiringTests extends ESTestCase {
         return new SourceMetadata() {
             @Override
             public List<Attribute> schema() {
-                return attrs;
+                return SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(attrs));
             }
 
             @Override
@@ -524,7 +526,7 @@ public class CountPushdownWiringTests extends ESTestCase {
         SourceMetadata metadata = new SourceMetadata() {
             @Override
             public List<Attribute> schema() {
-                return attrs;
+                return SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(attrs));
             }
 
             @Override

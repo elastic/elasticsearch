@@ -18,9 +18,11 @@ import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.NodeUtils;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperatorFactory;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
+import org.elasticsearch.xpack.esql.datasources.SchemaAttributeBridge;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
@@ -243,7 +245,15 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             ? DeclaredReadSpec.readFrom(in)
             : DeclaredReadSpec.NONE;
         boolean pagedListing = in.getTransportVersion().supports(ESQL_EXTERNAL_PAGED_LISTING) && in.readBoolean();
-        var metadata = new SimpleSourceMetadata(sourceSchema, sourceType, sourcePath, null, null, sourceMetadata, config);
+        var metadata = new SimpleSourceMetadata(
+            SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(sourceSchema)),
+            sourceType,
+            sourcePath,
+            null,
+            null,
+            sourceMetadata,
+            config
+        );
         ExternalRelation relation = new ExternalRelation(
             source,
             sourcePath,

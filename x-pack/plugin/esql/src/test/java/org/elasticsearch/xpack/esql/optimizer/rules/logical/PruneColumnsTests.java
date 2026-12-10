@@ -22,7 +22,9 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.TimeSeriesMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperatorFactory;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
+import org.elasticsearch.xpack.esql.datasources.SchemaAttributeBridge;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.expression.Order;
@@ -2723,7 +2725,7 @@ public class PruneColumnsTests extends AbstractLogicalPlanOptimizerTests {
         SourceMetadata metadata = new SourceMetadata() {
             @Override
             public List<Attribute> schema() {
-                return attributes;
+                return SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(attributes));
             }
 
             @Override

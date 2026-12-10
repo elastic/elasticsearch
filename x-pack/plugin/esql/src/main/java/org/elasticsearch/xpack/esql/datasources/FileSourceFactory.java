@@ -640,7 +640,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 );
                 FormatReader format = prototype.withConfig(config)
                     .withPushedFilter(context.pushedFilter())
-                    .withSchema(context.attributes())
+                    .withSchema(SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(context.attributes())))
                     // Declared per-column date formats: the spec keys them by logical name, but the reader sees physical
                     // (file) column names, so physicalize the keys through the same `path` renames here at the last mile.
                     .withDeclaredDateFormats(physicalDateFormats(context.declaredReadSpec()))

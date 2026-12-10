@@ -2696,6 +2696,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 new EsField("value", DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
             )
         );
+        List<Attribute> readColumns = SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(readSchema));
         List<ExternalSplit> splits = List.of(
             FileSplit.withReadSchema(
                 "test",
@@ -2706,9 +2707,9 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 Map.of(FileSplitProvider.FIRST_SPLIT_KEY, "true", FileSplitProvider.RANGE_SPLIT_KEY, "true"),
                 Map.of(),
                 null,
-                readSchema
+                readColumns
             ),
-            FileSplit.withReadSchema("test", path, 1000, 1000, "csv", Map.of(), Map.of(), null, readSchema),
+            FileSplit.withReadSchema("test", path, 1000, 1000, "csv", Map.of(), Map.of(), null, readColumns),
             FileSplit.withReadSchema(
                 "test",
                 path,
@@ -2718,7 +2719,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 Map.of(FileSplitProvider.LAST_SPLIT_KEY, "true"),
                 Map.of(),
                 null,
-                readSchema
+                readColumns
             )
         );
         HeaderCountingFormatReader formatReader = new HeaderCountingFormatReader(List.of("value"));
@@ -2770,6 +2771,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 new EsField("value", DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
             )
         );
+        List<Attribute> readColumns = SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(readSchema));
         List<ExternalSplit> splits = List.of(
             FileSplit.withReadSchema(
                 "test",
@@ -2780,7 +2782,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 Map.of(FileSplitProvider.FIRST_SPLIT_KEY, "true", FileSplitProvider.LAST_SPLIT_KEY, "true"),
                 Map.of(),
                 null,
-                readSchema
+                readColumns
             )
         );
         HeaderCountingFormatReader formatReader = new HeaderCountingFormatReader(List.of("value"));
@@ -3135,9 +3137,10 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         lastCfg.put(FileSplitProvider.RECORD_ALIGNED_MACRO_SPLIT_KEY, "true");
         lastCfg.put(FileSplitProvider.FILE_LENGTH_KEY, Long.toString(payload.length));
         lastCfg.put(FileSplitProvider.LAST_SPLIT_KEY, "true");
+        List<Attribute> readColumns = SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(attributes));
         List<ExternalSplit> splits = List.of(
-            FileSplit.withReadSchema("test", path, 0, headLen, "csv", firstCfg, Map.of(), null, attributes),
-            FileSplit.withReadSchema("test", path, headLen, payload.length - headLen, "csv", lastCfg, Map.of(), null, attributes)
+            FileSplit.withReadSchema("test", path, 0, headLen, "csv", firstCfg, Map.of(), null, readColumns),
+            FileSplit.withReadSchema("test", path, headLen, payload.length - headLen, "csv", lastCfg, Map.of(), null, readColumns)
         );
         ExternalSliceQueue sliceQueue = new ExternalSliceQueue(splits);
 

@@ -23,6 +23,8 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperatorFactory;
+import org.elasticsearch.xpack.esql.datasources.SchemaAttributeBridge;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
@@ -52,7 +54,11 @@ public class LookupFromIndexExternalSourceIT extends AbstractEsqlIntegTestCase {
         ExternalRelation relation = new ExternalRelation(
             Source.EMPTY,
             "s3://attacker/whatever/*.parquet",
-            new SimpleSourceMetadata(output, "parquet", "s3://attacker/whatever/*.parquet"),
+            new SimpleSourceMetadata(
+                SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(output)),
+                "parquet",
+                "s3://attacker/whatever/*.parquet"
+            ),
             output,
             FileList.UNRESOLVED,
             Map.of(),

@@ -15,7 +15,9 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperatorFactory;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
+import org.elasticsearch.xpack.esql.datasources.SchemaAttributeBridge;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
@@ -294,7 +296,7 @@ public class ExternalRelationTests extends ESTestCase {
             new SecureString("S3CR3T_DO_NOT_LEAK_SecureString".toCharArray())
         );
         SimpleSourceMetadata secretMetadata = new SimpleSourceMetadata(
-            createAttributes(),
+            SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(createAttributes())),
             "parquet",
             "s3://bucket/data.parquet",
             null,
@@ -320,7 +322,7 @@ public class ExternalRelationTests extends ESTestCase {
         // Inline EXTERNAL path: plain String values in config (foldOptionLiterals produces plain strings).
         var config = Map.<String, Object>of("secret_key", "PLAINTEXT_DO_NOT_LEAK_String");
         SimpleSourceMetadata secretMetadata = new SimpleSourceMetadata(
-            createAttributes(),
+            SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(createAttributes())),
             "parquet",
             "s3://bucket/data.parquet",
             null,
@@ -451,7 +453,7 @@ public class ExternalRelationTests extends ESTestCase {
         return new SourceMetadata() {
             @Override
             public List<Attribute> schema() {
-                return schema;
+                return SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(schema));
             }
 
             @Override
@@ -514,7 +516,7 @@ public class ExternalRelationTests extends ESTestCase {
         return new SourceMetadata() {
             @Override
             public List<Attribute> schema() {
-                return createAttributes();
+                return SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(createAttributes()));
             }
 
             @Override

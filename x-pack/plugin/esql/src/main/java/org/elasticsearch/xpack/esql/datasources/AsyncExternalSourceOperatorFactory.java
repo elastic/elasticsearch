@@ -451,7 +451,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         this.registryPrototype = registryPrototype;
         this.path = path;
         this.attributes = attributes;
-        this.readerResolvedAttributes = stripRowPosition(attributes);
+        this.readerResolvedAttributes = SchemaAttributeBridge.attributes(readFields(stripRowPosition(attributes)));
         this.executor = executor;
         // Fall back to the read/parse executor when no distinct consumer executor is supplied (single-pool callers,
         // e.g. tests). Production wires this to esql_worker via the builder so the drain is isolated from the parsers.

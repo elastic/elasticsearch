@@ -16,9 +16,11 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperatorFactory;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.OperatorFactoryRegistry;
+import org.elasticsearch.xpack.esql.datasources.SchemaAttributeBridge;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
@@ -169,12 +171,27 @@ public class ComputeServiceSplitListingTests extends ESTestCase {
 
     private static ExternalRelation relation(FileList fileList, Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap) {
         List<Attribute> output = List.of(attr());
-        SourceMetadata metadata = new SimpleSourceMetadata(output, "parquet", "s3://bucket/data/*.parquet", null, null, Map.of(), Map.of());
+        SourceMetadata metadata = new SimpleSourceMetadata(
+            SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(output)),
+            "parquet",
+            "s3://bucket/data/*.parquet",
+            null,
+            null,
+            Map.of(),
+            Map.of()
+        );
         return new ExternalRelation(EMPTY, "s3://bucket/data/*.parquet", metadata, output, fileList, schemaMap);
     }
 
     private static Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap(StoragePath path) {
-        return Map.of(path, new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(List.of(attr())), null, null));
+        return Map.of(
+            path,
+            new SchemaReconciliation.FileSchemaInfo(
+                new ExternalSchema(SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(List.of(attr())))),
+                null,
+                null
+            )
+        );
     }
 
     private static Attribute attr() {

@@ -32,11 +32,13 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperatorFactory;
 import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.PartitionMetadata;
+import org.elasticsearch.xpack.esql.datasources.SchemaAttributeBridge;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitCoalescer;
 import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
@@ -980,7 +982,7 @@ public class ExternalDistributionTests extends ESTestCase {
             new FieldAttribute(SRC, "name", new EsField("name", DataType.KEYWORD, Map.of(), false, EsField.TimeSeriesFieldType.NONE))
         );
         SimpleSourceMetadata metadata = new SimpleSourceMetadata(
-            output,
+            SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(output)),
             "parquet",
             "s3://bucket/data/*.parquet",
             null,
@@ -1161,7 +1163,11 @@ public class ExternalDistributionTests extends ESTestCase {
         List<Attribute> output = List.of(
             new FieldAttribute(SRC, "name", new EsField("name", DataType.KEYWORD, Map.of(), false, EsField.TimeSeriesFieldType.NONE))
         );
-        SimpleSourceMetadata metadata = new SimpleSourceMetadata(output, "parquet", "s3://bucket/data/*.parquet");
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(
+            SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(output)),
+            "parquet",
+            "s3://bucket/data/*.parquet"
+        );
         return new ExternalRelation(SRC, "s3://bucket/data/*.parquet", metadata, output, null, Map.of());
     }
 
@@ -1169,7 +1175,11 @@ public class ExternalDistributionTests extends ESTestCase {
         List<Attribute> output = List.of(
             new FieldAttribute(SRC, "name", new EsField("name", DataType.KEYWORD, Map.of(), false, EsField.TimeSeriesFieldType.NONE))
         );
-        SimpleSourceMetadata metadata = new SimpleSourceMetadata(output, "parquet", "s3://bucket/data/*.parquet");
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(
+            SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(output)),
+            "parquet",
+            "s3://bucket/data/*.parquet"
+        );
         return new ExternalRelation(SRC, "s3://bucket/data/*.parquet", metadata, output, null, Map.of(), datasetName);
     }
 
@@ -1186,7 +1196,11 @@ public class ExternalDistributionTests extends ESTestCase {
             new FieldAttribute(SRC, "salary", new EsField("salary", DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE)),
             new FieldAttribute(SRC, "age", new EsField("age", DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE))
         );
-        SimpleSourceMetadata metadata = new SimpleSourceMetadata(output, "parquet", "s3://bucket/data/*.parquet");
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(
+            SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(output)),
+            "parquet",
+            "s3://bucket/data/*.parquet"
+        );
         return new ExternalRelation(SRC, "s3://bucket/data/*.parquet", metadata, output, null, Map.of());
     }
 

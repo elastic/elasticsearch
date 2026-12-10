@@ -92,7 +92,11 @@ public class ReceivedExternalPlansTests extends ESTestCase {
 
     private static ExternalRelation relation(String datasetName) {
         List<Attribute> output = output();
-        SimpleSourceMetadata metadata = new SimpleSourceMetadata(output, "parquet", "s3://bucket/data/*.parquet");
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(
+            SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(output)),
+            "parquet",
+            "s3://bucket/data/*.parquet"
+        );
         return new ExternalRelation(SRC, "s3://bucket/data/*.parquet", metadata, output, FileList.UNRESOLVED, Map.of(), datasetName);
     }
 }

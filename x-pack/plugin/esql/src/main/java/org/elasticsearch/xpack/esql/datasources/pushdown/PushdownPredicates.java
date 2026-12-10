@@ -14,7 +14,9 @@ import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.VirtualAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperatorFactory;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
+import org.elasticsearch.xpack.esql.datasources.SchemaAttributeBridge;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvCompare;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
@@ -98,7 +100,8 @@ public final class PushdownPredicates {
 
     /**
      * At planner level, the plan's {@code attributes} as an {@link ExternalSchema} of only the columns a reader produces,
-     * dropping virtual columns by {@link #isVirtualColumn} and Hive partition columns by name.
+     * dropping virtual columns by {@link #isVirtualColumn} and Hive partition columns by name. The columns are the
+     * {@link AsyncExternalSourceOperatorFactory#readFields read fields} of the attributes that remain.
      */
     public static ExternalSchema dataAttributesOf(List<Attribute> attributes, Set<String> partitionColumnNames) {
         List<Attribute> data = new ArrayList<>(attributes.size());
@@ -107,7 +110,10 @@ public final class PushdownPredicates {
                 data.add(attr);
             }
         }
-        return ExternalSchema.withoutPartitionColumns(data, partitionColumnNames);
+        return ExternalSchema.withoutPartitionColumns(
+            SchemaAttributeBridge.attributes(AsyncExternalSourceOperatorFactory.readFields(data)),
+            partitionColumnNames
+        );
     }
 
     /** {@link #dataAttributesOf(List, Set)} for a relation with no partition columns. */

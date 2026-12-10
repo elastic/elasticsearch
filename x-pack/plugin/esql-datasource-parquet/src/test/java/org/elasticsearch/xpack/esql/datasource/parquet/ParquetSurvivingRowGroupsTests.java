@@ -58,8 +58,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class ParquetSurvivingRowGroupsTests extends ESTestCase {
 
     private static final int ROWS_PER_GROUP = 1024;
-    private static final int ROW_GROUPS = 4;
-    private static final long GROUP_VALUE_STRIDE = 10_000L;
+    private static final int VALUE_RANGES = 4;
+    private static final long RANGE_STRIDE = 10_000L;
     private static final MessageType SCHEMA = Types.buildMessage()
         .required(PrimitiveType.PrimitiveTypeName.INT64)
         .named("id")
@@ -85,7 +85,7 @@ public class ParquetSurvivingRowGroupsTests extends ESTestCase {
      */
     public void testSeededPassDoesNotEvaluateStatisticsAgain() throws IOException {
         byte[] file = writeFile(false);
-        CountingThreshold threshold = new CountingThreshold(2 * GROUP_VALUE_STRIDE);
+        CountingThreshold threshold = new CountingThreshold(2 * RANGE_STRIDE);
         FilterPredicate predicate = FilterApi.userDefined(FilterApi.longColumn("id"), threshold);
         FilterCompat.Filter filter = FilterCompat.get(predicate);
 
@@ -117,12 +117,12 @@ public class ParquetSurvivingRowGroupsTests extends ESTestCase {
         byte[] file = writeFile(false);
         List<FilterPredicate> predicates = List.of(
             FilterApi.gtEq(FilterApi.longColumn("id"), 0L),
-            FilterApi.gt(FilterApi.longColumn("id"), 100L * GROUP_VALUE_STRIDE),
+            FilterApi.gt(FilterApi.longColumn("id"), 100L * RANGE_STRIDE),
             FilterApi.and(
-                FilterApi.gtEq(FilterApi.longColumn("id"), GROUP_VALUE_STRIDE),
-                FilterApi.lt(FilterApi.longColumn("id"), 3 * GROUP_VALUE_STRIDE)
+                FilterApi.gtEq(FilterApi.longColumn("id"), RANGE_STRIDE),
+                FilterApi.lt(FilterApi.longColumn("id"), 3 * RANGE_STRIDE)
             ),
-            FilterApi.eq(FilterApi.longColumn("id"), 2 * GROUP_VALUE_STRIDE + 2)
+            FilterApi.eq(FilterApi.longColumn("id"), 2 * RANGE_STRIDE + 2)
         );
         try (ParquetFileReader reader = open(file)) {
             List<BlockMetaData> blocks = reader.getRowGroups();
@@ -161,10 +161,10 @@ public class ParquetSurvivingRowGroupsTests extends ESTestCase {
                 );
             }
 
-            long absentInsideGroupTwo = 2 * GROUP_VALUE_STRIDE + 1;
-            FilterPredicate absent = FilterApi.eq(FilterApi.longColumn("id"), absentInsideGroupTwo);
-            long presentInGroupTwo = 2 * GROUP_VALUE_STRIDE + 2;
-            FilterPredicate present = FilterApi.eq(FilterApi.longColumn("id"), presentInGroupTwo);
+            long absentInsideRangeTwo = 2 * RANGE_STRIDE + 1;
+            FilterPredicate absent = FilterApi.eq(FilterApi.longColumn("id"), absentInsideRangeTwo);
+            long presentInRangeTwo = 2 * RANGE_STRIDE + 2;
+            FilterPredicate present = FilterApi.eq(FilterApi.longColumn("id"), presentInRangeTwo);
 
             for (FilterPredicate predicate : List.of(absent, present)) {
                 FilterCompat.Filter filter = FilterCompat.get(predicate);
@@ -179,6 +179,35 @@ public class ParquetSurvivingRowGroupsTests extends ESTestCase {
                     assertEquals("a present value keeps exactly its row group", countTrue(statsSurvivors), countTrue(seeded));
                 }
             }
+        }
+    }
+
+    /**
+     * A row group that survives STATISTICS but whose bloom pages were not pre-warmed must stay a
+     * survivor: BLOOMFILTER is not applied to it, exactly as in the unseeded pass.
+     */
+    public void testSeededPassKeepsStatisticsSurvivorsWhenBloomIsNotPreWarmed() throws IOException {
+        byte[] file = writeFile(true);
+        try (ParquetFileReader reader = open(file)) {
+            List<BlockMetaData> blocks = reader.getRowGroups();
+            Set<String> predicateColumns = Set.of("id");
+            NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> nothingPreWarmed = new TreeMap<>();
+            for (BlockMetaData block : blocks) {
+                assertFalse(
+                    "bloom level must not apply without pre-warmed pages",
+                    ParquetFormatReader.bloomFilterLevelApplies(block, predicateColumns, nothingPreWarmed)
+                );
+            }
+
+            FilterPredicate absent = FilterApi.eq(FilterApi.longColumn("id"), 2 * RANGE_STRIDE + 1);
+            FilterCompat.Filter filter = FilterCompat.get(absent);
+            boolean[] statsSurvivors = statisticsSurvivors(reader, blocks, filter);
+            assertTrue("statistics must keep the group holding the absent value", countTrue(statsSurvivors) > 0);
+
+            boolean[] unseeded = survivingWithPreWarm(reader, blocks, filter, absent, predicateColumns, nothingPreWarmed, null);
+            boolean[] seeded = survivingWithPreWarm(reader, blocks, filter, absent, predicateColumns, nothingPreWarmed, statsSurvivors);
+            assertArrayEquals(unseeded, seeded);
+            assertArrayEquals("without bloom the statistics survivors are the survivors", statsSurvivors, seeded);
         }
     }
 
@@ -249,15 +278,16 @@ public class ParquetSurvivingRowGroupsTests extends ESTestCase {
     }
 
     /**
-     * Row group {@code g} holds the even values {@code g * GROUP_VALUE_STRIDE + 2 * i}, so group
-     * ranges are disjoint and every odd value inside a range is absent.
+     * Values rise across the whole file: value range {@code g} holds the even values
+     * {@code g * RANGE_STRIDE + 2 * i}. The writer cuts many small row groups, so row-group min/max
+     * ranges are disjoint, and every odd value inside a value range is absent.
      */
     private byte[] writeFile(boolean withBloomFilter) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         SimpleGroupFactory factory = new SimpleGroupFactory(SCHEMA);
         ExampleParquetWriter.Builder builder = ExampleParquetWriter.builder(outputFile(out))
             .withConf(new PlainParquetConfiguration())
-            .withCodecFactory(new PlainCompressionCodecFactory())
+            .withCodecFactory(codecFactory)
             .withType(SCHEMA)
             // A tiny group size starts a new row group at each periodic size check.
             .withRowGroupSize(1L)
@@ -267,9 +297,9 @@ public class ParquetSurvivingRowGroupsTests extends ESTestCase {
             builder.withBloomFilterEnabled("id", true).withBloomFilterNDV("id", ROWS_PER_GROUP);
         }
         try (ParquetWriter<Group> writer = builder.build()) {
-            for (int g = 0; g < ROW_GROUPS; g++) {
+            for (int g = 0; g < VALUE_RANGES; g++) {
                 for (int i = 0; i < ROWS_PER_GROUP; i++) {
-                    writer.write(factory.newGroup().append("id", g * GROUP_VALUE_STRIDE + 2L * i));
+                    writer.write(factory.newGroup().append("id", g * RANGE_STRIDE + 2L * i));
                 }
             }
         }

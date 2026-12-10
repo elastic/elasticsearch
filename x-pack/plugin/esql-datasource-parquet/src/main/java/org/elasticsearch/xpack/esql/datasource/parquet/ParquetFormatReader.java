@@ -3654,7 +3654,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * Computes the per-row-group survival flag using parquet-mr's {@link RowGroupFilter}, which
      * applies row-group level statistics, dictionary, and bloom filters (in that order). Page-level
      * column-index filtering is intentionally excluded — the optimized iterator handles that itself
-     * via the {@link RowRanges} path. Returns {@code null} when no filter is set.
+     * via the {@link RowRanges} path. Returns {@code null} when no filter is set. When
+     * {@code statsSurvivors} is given, STATISTICS is not evaluated again here.
      * <p>
      * BLOOMFILTER runs only when every bloom page it would read was pre-warmed (see
      * {@link #bloomFilterLevelApplies}). parquet-mr reads those pages through the reader's

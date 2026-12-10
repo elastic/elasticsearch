@@ -11,7 +11,9 @@ import org.elasticsearch.cluster.ClusterInfo;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.InternalClusterInfoService;
 import org.elasticsearch.cluster.NodeHeapMetrics;
+import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
+import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.cluster.routing.RoutingNode;
 import org.elasticsearch.cluster.routing.allocation.RoutingAllocation;
 import org.elasticsearch.common.settings.ClusterSettings;
@@ -109,12 +111,13 @@ public class EstimatedHeapUsageAllocationDecider extends AbstractEstimatedHeapAl
     }
 
     /**
-     * We don't use the cluster state here. The partitioned version does, though
+     * Usage percentages of the index nodes only, the nodes this decider applies to.
      */
-    private static Map<String, Double> nodeUsagePercentages(ClusterInfo clusterInfo, ClusterState ignored) {
-        return clusterInfo.getNodeHeapMetrics()
-            .entrySet()
-            .stream()
-            .collect(Collectors.toUnmodifiableMap(Map.Entry::getKey, entry -> entry.getValue().estimatedUsageAsPercentage()));
+    private static Map<String, Double> nodeUsagePercentages(ClusterInfo clusterInfo, ClusterState clusterState) {
+        final DiscoveryNodes nodes = clusterState.nodes();
+        return clusterInfo.getNodeHeapMetrics().entrySet().stream().filter(entry -> {
+            final DiscoveryNode node = nodes.get(entry.getKey());
+            return node != null && EstimatedHeapSettings.appliesToNode(node);
+        }).collect(Collectors.toUnmodifiableMap(Map.Entry::getKey, entry -> entry.getValue().estimatedUsageAsPercentage()));
     }
 }

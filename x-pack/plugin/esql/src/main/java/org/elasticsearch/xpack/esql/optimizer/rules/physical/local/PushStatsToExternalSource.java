@@ -63,9 +63,9 @@ import java.util.Set;
  * <p>
  * Mixed MATCH + AMBIGUOUS splits in {@link AggregatorMode#INITIAL} keep the aggregate and scan
  * only AMBIGUOUS splits; MATCH stats become one extra INITIAL page into the existing gather sink
- * so FINAL still reduces across partitions. Per-aggregate {@code WHERE} and a pushed source LIMIT
- * refuse this fold. A {@code LimitExec} between the aggregate and the source already fails
- * {@link ExternalSourceAggregatePushdown#extractExternalSource}.
+ * so FINAL still reduces across partitions. Per-aggregate {@code WHERE}, a pushed source LIMIT,
+ * and a non-exhausted listing continuation refuse this fold. A {@code LimitExec} between the
+ * aggregate and the source already fails {@link ExternalSourceAggregatePushdown#extractExternalSource}.
  * <p>
  * Substitution from metadata statistics is skipped when scan-only predicates remain after
  * {@link PushFiltersToSource}. The gate is {@code filterCondition == null} (no remaining
@@ -128,6 +128,12 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
         // LimitExec between STATS and the source already fails extractExternalSource (null above);
         // the live gate is a LIMIT pushed by PushLimitToExternalSource.
         if (externalExec.pushedLimit() != FormatReader.NO_LIMIT) {
+            return aggregateExec;
+        }
+
+        // Stats describe the splits currently on the plan. A ListingContinuation means later pages
+        // exist, so folding now would answer COUNT/MIN/MAX from page 1 only.
+        if (externalExec.listingContinuation() != null) {
             return aggregateExec;
         }
 

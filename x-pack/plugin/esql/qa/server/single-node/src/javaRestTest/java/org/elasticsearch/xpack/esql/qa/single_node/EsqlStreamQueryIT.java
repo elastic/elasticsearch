@@ -17,6 +17,7 @@ import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.RestApiVersion;
 import org.elasticsearch.test.TestClustersThreadFilter;
@@ -37,9 +38,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Pattern;
+import java.util.stream.IntStream;
 
 import static org.elasticsearch.xpack.esql.EsqlStreamTestUtils.parseNdjson;
 import static org.elasticsearch.xpack.esql.EsqlStreamTestUtils.tolerateDefaultLimitWarning;
+import static org.elasticsearch.xpack.esql.core.util.TestUtils.isServerless;
 import static org.elasticsearch.xpack.esql.qa.rest.RestEsqlTestCase.hasCapabilities;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
@@ -54,6 +57,7 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.startsWith;
+import static org.junit.Assume.assumeFalse;
 import static org.junit.Assume.assumeTrue;
 
 @ThreadLeakFilters(filters = TestClustersThreadFilter.class)
@@ -466,6 +470,7 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
 
         assertThat(streamed.rows(), hasSize(4));
         assertThat(streamed.footer().get("complete"), equalTo(true));
+        assertThat("nothing is stored, so there is no stream to read later", streamed.header(), not(hasKey("stream_id")));
     }
 
     public void testUnknownStoreIsRejected() {
@@ -1081,6 +1086,91 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
         }
     }
 
+    public void testStoredStreamCanBeReadWithGet() throws Exception {
+        assumeStreamGetIsAuthorized();
+        Streamed posted = storeQueryResult();
+        Streamed read = getStoredStream(posted.streamId());
+        assertThat("the first line is the one of the POST", read.header(), equalTo(posted.header()));
+        assertThat(read.rows(), equalTo(posted.rows()));
+        assertThat(read.footer().get("complete"), equalTo(true));
+        assertThat(read.footer().get("next_offset"), equalTo(4));
+        assertThat(read.footer().get("is_partial"), equalTo(false));
+        assertThat(read.footer(), not(hasKey("error")));
+    }
+
+    public void testStoredStreamCanBeReadFromAnOffsetAndInParts() throws Exception {
+        assumeStreamGetIsAuthorized();
+        String streamId = storeQueryResult().streamId();
+        Streamed first = getStoredStream(streamId, "offset=1", "max_rows=2");
+        assertThat(first.rows(), equalTo(List.of(List.of(2), List.of(3))));
+        assertThat("the limit ended the response before the end of the result", first.footer().get("complete"), equalTo(false));
+        assertThat(first.footer().get("next_offset"), equalTo(3));
+        Streamed rest = getStoredStream(streamId, "offset=3");
+        assertThat(rest.rows(), equalTo(List.of(List.of(4))));
+        assertThat(rest.footer().get("complete"), equalTo(true));
+        assertThat(rest.footer().get("next_offset"), equalTo(4));
+    }
+
+    public void testOverflowIsReadWithGetFromWhereThePostEnded() throws Exception {
+        assumeStreamGetIsAuthorized();
+        enableBatchIndexing();
+        Streamed posted = stream("""
+            {"query": "FROM stream-test | SORT value | LIMIT 100 | KEEP value", "store": "overflow", "max_rows": 2}
+            """);
+        assertThat(posted.rows(), equalTo(List.of(List.of(1), List.of(2))));
+        assertThat(posted.footer().get("complete"), equalTo(false));
+        assertThat(posted.footer().get("next_offset"), equalTo(2));
+        assertThat("a stored stream has an id", posted.streamId(), notNullValue());
+        awaitStreamReadable(posted.streamId(), 2);
+
+        Streamed rest = getStoredStream(posted.streamId(), "offset=2");
+        assertThat("the first line is the one of the POST", rest.header(), equalTo(posted.header()));
+        assertThat(rest.rows(), equalTo(List.of(List.of(3), List.of(4))));
+        assertThat(rest.footer().get("complete"), equalTo(true));
+        assertThat(rest.footer().get("next_offset"), equalTo(4));
+    }
+
+    public void testGetBelowTheStoredOverflowIsRejected() throws Exception {
+        assumeStreamGetIsAuthorized();
+        enableBatchIndexing();
+        Request bulk = new Request("POST", "/_bulk?index=stream-many&refresh=true");
+        StringBuilder docs = new StringBuilder();
+        for (int i = 0; i < 100; i++) {
+            docs.append("{\"index\": {}}\n{\"v\": ").append(i).append("}\n");
+        }
+        bulk.setJsonEntity(docs.toString());
+        assertOK(client().performRequest(bulk));
+
+        Streamed posted = stream("""
+            {"query": "FROM stream-many | KEEP v | LIMIT 100", "store": "overflow", "max_rows": 25,
+             "pragma": {"page_size": 10}, "accept_pragma_risks": true}
+            """);
+        assertThat(posted.rows(), hasSize(25));
+        assertThat(posted.footer().get("next_offset"), equalTo(25));
+        awaitStreamReadable(posted.streamId(), 25);
+
+        ResponseException e = expectThrows(ResponseException.class, () -> getStoredStream(posted.streamId(), "offset=0"));
+        assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+        assertThat(e.getMessage(), containsString("the rows from [0] to [20] of the stream are not stored"));
+
+        // the rows after the ones of the POST can still be read, each of them once
+        List<List<Object>> all = new ArrayList<>(posted.rows());
+        Streamed rest = getStoredStream(posted.streamId(), "offset=25");
+        all.addAll(rest.rows());
+        assertThat(rest.footer().get("complete"), equalTo(true));
+        assertThat(all, hasSize(100));
+        assertThat(all.stream().map(row -> (Integer) row.get(0)).sorted().toList(), equalTo(IntStream.range(0, 100).boxed().toList()));
+    }
+
+    public void testGetOfAnUnknownStreamIsNotFound() throws IOException {
+        assumeStreamGetIsAuthorized();
+        ResponseException e = expectThrows(
+            ResponseException.class,
+            () -> client().performRequest(new Request("GET", "/_query/stream/an-id-that-is-not-a-stream"))
+        );
+        assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(404));
+    }
+
     private void initBucketIndex() throws IOException {
         Request createIndex = new Request("PUT", "/stream-bucket-test");
         createIndex.setJsonEntity("""
@@ -1219,6 +1309,11 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
             return (Map<String, Object>) lines.get(0);
         }
 
+        /** The id of the stored stream, or {@code null} if the stream is not stored. */
+        String streamId() {
+            return (String) header().get("stream_id");
+        }
+
         @SuppressWarnings("unchecked")
         Map<String, Object> footer() {
             return (Map<String, Object>) lines.get(lines.size() - 1);
@@ -1239,8 +1334,86 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
         }
     }
 
+    /**
+     * Skips a test of {@code GET /_query/stream/{id}} on serverless, which runs this suite with security. The request carries a stream id
+     * and no indices, and {@code RBACEngine} does not know the action as one of those yet, so it fails the request with an assertion that
+     * stops the node.
+     * <p>
+     * TODO (follow-up): remove once the action is added to {@code RBACEngine#isAsyncRelatedAction}.
+     */
+    private static void assumeStreamGetIsAuthorized() throws IOException {
+        assumeFalse("RBACEngine does not authorize the stream GET yet, and serverless always has security", isServerless(adminClient()));
+    }
+
+    /**
+     * A stream is stored with batch indexing, and test clusters randomly start with {@code indices.batch_indexing} off. The setting is
+     * dynamic and is reset after each test, with the rest of the cluster settings.
+     */
+    private static void enableBatchIndexing() throws IOException {
+        updateClusterSettings(Settings.builder().put("indices.batch_indexing", true).build());
+    }
+
+    /** Stores the result of a query with {@code POST /_query/stream} and waits until the stream can be read.*/
+    private Streamed storeQueryResult() throws Exception {
+        enableBatchIndexing();
+        Streamed posted = stream("""
+            {"query": "FROM stream-test | SORT value | LIMIT 100 | KEEP value", "store": "all"}
+            """);
+        assertThat("a stored stream has an id", posted.streamId(), notNullValue());
+        awaitStreamReadable(posted.streamId(), 0);
+        return posted;
+    }
+
+    /**
+     * Waits until the stream is complete, which a status only read ({@code max_rows=0}) reports, and then until a read from
+     * {@code offset} returns a row, without refreshing the index: the stream must become readable by itself. Until then a read finds no
+     * rows or fails:
+     * <ul>
+     *   <li>no rows, because the pages are visible to a read only after the refresh that is made with the final status;</li>
+     *   <li>404, because the first stream that is stored creates the stream index, and the stream is not found until its metadata is
+     *       stored;</li>
+     *   <li>503, until the shard of that index has started.</li>
+     * </ul>
+     * <p>
+     * TODO: once https://github.com/elastic/elasticsearch/pull/169234 is merged, pages are visible as soon as the status is complete.
+     *  Then drop the second wait and assert that the rows are returned right after the status is complete, so that a page that is not
+     *  visible after completion fails the test. The 404 and 503 cases above remain.
+     */
+    private void awaitStreamReadable(String streamId, int offset) throws Exception {
+        assertBusy(() -> {
+            try {
+                assertThat(
+                    "the stream is not complete yet",
+                    getStoredStream(streamId, "max_rows=0").footer().get("complete"),
+                    equalTo(true)
+                );
+            } catch (ResponseException e) {
+                throw new AssertionError("the stream is not readable yet", e);
+            }
+        });
+        assertBusy(() -> {
+            try {
+                assertThat(getStoredStream(streamId, "offset=" + offset, "max_rows=1").rows(), hasSize(1));
+            } catch (ResponseException e) {
+                throw new AssertionError("the stream is not readable yet", e);
+            }
+        });
+    }
+
+    /** Reads a stored stream with {@code GET /_query/stream/{id}}. */
+    private Streamed getStoredStream(String streamId, String... queryParams) throws IOException {
+        String path = "/_query/stream/" + streamId;
+        if (queryParams.length > 0) {
+            path += "?" + String.join("&", queryParams);
+        }
+        return streamed(client().performRequest(new Request("GET", path)));
+    }
+
     private Streamed stream(String bodyJson, String... queryParams) throws IOException {
-        Response response = EsqlStreamTestUtils.rawStream(client(), bodyJson, queryParams);
+        return streamed(EsqlStreamTestUtils.rawStream(client(), bodyJson, queryParams));
+    }
+
+    private static Streamed streamed(Response response) throws IOException {
         assertThat(
             "/_query/stream must respond with application/x-ndjson",
             response.getEntity().getContentType().getValue(),

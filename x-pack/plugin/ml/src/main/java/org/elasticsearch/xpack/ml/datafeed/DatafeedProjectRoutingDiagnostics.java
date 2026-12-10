@@ -10,55 +10,63 @@ package org.elasticsearch.xpack.ml.datafeed;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.search.crossproject.NoMatchingProjectException;
+import org.elasticsearch.xpack.core.ml.job.messages.Messages;
 
 /**
  * Actionable user-facing messages when {@code project_routing} fails to resolve linked projects.
  */
 public final class DatafeedProjectRoutingDiagnostics {
 
-    public enum Phase {
-        VALIDATE_BEFORE_MINT,
-        RUNTIME
+    /** The operation that hit the missing project. It selects the verb of the message. */
+    public enum Action {
+        CREATE("create"),
+        UPDATE("update"),
+        PREVIEW("preview"),
+        START("start"),
+        RUN(null);
+
+        private final String verb;
+
+        Action(@Nullable String verb) {
+            this.verb = verb;
+        }
     }
+
+    private static final String NAMED_PROJECT_REASON_PREFIX = "No such project:";
+    private static final String WITH_ROUTING_MARKER = " with project routing [";
 
     private DatafeedProjectRoutingDiagnostics() {}
 
-    public static Exception enrichIfNoMatchingProject(String datafeedId, @Nullable String projectRouting, Exception failure) {
-        return enrichIfNoMatchingProject(datafeedId, projectRouting, failure, Phase.RUNTIME);
-    }
-
-    public static Exception enrichIfNoMatchingProject(String datafeedId, @Nullable String projectRouting, Exception failure, Phase phase) {
+    /**
+     * Wraps a {@link NoMatchingProjectException} in an actionable message that keeps the core reason. The remediation comes from the core
+     * reason only, because the datafeed's stored project_routing does not say which routing the search applied.
+     */
+    public static Exception enrichIfNoMatchingProject(String datafeedId, Exception failure, Action action) {
         Throwable unwrapped = ExceptionsHelper.unwrap(failure, NoMatchingProjectException.class);
         if (unwrapped instanceof NoMatchingProjectException noMatchingProject) {
-            NoMatchingProjectException enriched = new NoMatchingProjectException(
-                formatMessage(datafeedId, projectRouting, noMatchingProject, phase)
-            );
+            NoMatchingProjectException enriched = new NoMatchingProjectException(formatMessage(datafeedId, noMatchingProject, action));
             enriched.initCause(noMatchingProject);
             return enriched;
         }
         return failure;
     }
 
-    private static String formatMessage(String datafeedId, @Nullable String projectRouting, NoMatchingProjectException cause, Phase phase) {
-        String routing = projectRouting != null ? projectRouting : "unspecified";
-        String causeMessage = cause.getMessage();
-        if (phase == Phase.VALIDATE_BEFORE_MINT) {
-            return "Cannot update datafeed ["
-                + datafeedId
-                + "]: project_routing ["
-                + routing
-                + "] matched no linked project ("
-                + causeMessage
-                + "). Link the missing project in Elastic Cloud project settings, or update project_routing to a valid linked alias "
-                + "(for example _origin for local-only scope).";
+    private static String formatMessage(String datafeedId, NoMatchingProjectException cause, Action action) {
+        String opening = action == Action.RUN
+            ? Messages.getMessage(Messages.DATAFEED_PROJECT_ROUTING_RUN_FAILED, datafeedId)
+            : Messages.getMessage(Messages.DATAFEED_PROJECT_ROUTING_ACTION_FAILED, action.verb, datafeedId);
+        String reason = Messages.getMessage(Messages.DATAFEED_PROJECT_ROUTING_NO_PROJECT_MATCHES, cause.getMessage());
+        // The core resolver words a missing qualifier as "No such project: [alias]". When the search applied a routing it appends
+        // " with project routing [r]", and then the project may be linked but excluded by that routing. Any other reason is an empty scope.
+        String coreReason = cause.getMessage();
+        String remediation;
+        if (coreReason == null || coreReason.startsWith(NAMED_PROJECT_REASON_PREFIX) == false) {
+            remediation = Messages.DATAFEED_PROJECT_ROUTING_CORRECT_ROUTING;
+        } else if (coreReason.contains(WITH_ROUTING_MARKER)) {
+            remediation = Messages.DATAFEED_PROJECT_ROUTING_EXCLUDES_PROJECT;
+        } else {
+            remediation = Messages.DATAFEED_PROJECT_ROUTING_LINK_MISSING_PROJECT;
         }
-        return "Datafeed ["
-            + datafeedId
-            + "] cannot search any project: project_routing ["
-            + routing
-            + "] matched no linked projects at run time ("
-            + causeMessage
-            + "). Link the missing project(s) in Elastic Cloud project settings, or update project_routing to an expression that "
-            + "matches at least one linked project (for example _origin for local-only scope).";
+        return opening + " " + reason + " " + remediation;
     }
 }

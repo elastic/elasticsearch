@@ -560,7 +560,12 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         this.bigArrays = bigArrays;
         this.fetchPhase = fetchPhase;
         this.circuitBreaker = circuitBreakerService.getBreaker(CircuitBreaker.REQUEST);
-        this.queryScheduler = new QueryScheduler(System::nanoTime, circuitBreaker);
+        this.queryScheduler = new QueryScheduler(
+            System::nanoTime,
+            circuitBreaker,
+            (command, delay) -> threadPool.schedule(command, delay, threadPool.generic()),
+            taskId -> taskManager.getTask(taskId) != null
+        );
         // a query is tracked on this node at most until the tasks that run it here are removed
         this.closeQueryParts = queryScheduler.removedTaskListener();
         this.multiBucketConsumerService = new MultiBucketConsumerService(clusterService, settings, circuitBreaker);
@@ -912,6 +917,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
     protected void doStop() {
         taskManager.unregisterCancelledChildRequestListener(freeOnCancelledRequest);
         taskManager.unregisterRemovedTaskListener(closeQueryParts);
+        queryScheduler.close();
         for (final ReaderContext context : activeReaders.values()) {
             freeReaderContext(context.id(), "search service stopping");
         }

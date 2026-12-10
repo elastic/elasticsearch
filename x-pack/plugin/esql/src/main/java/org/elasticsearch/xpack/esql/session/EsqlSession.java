@@ -920,6 +920,11 @@ public class EsqlSession {
             fallback.run();
             return;
         }
+        if (PlanJsonLog.isEnabled()) {
+            // The plan of every stage is logged, and the full pipeline is what goes through all of them.
+            fallback.run();
+            return;
+        }
         if (fastQuery.filtersOn(MetadataAttribute.TIMESTAMP_FIELD)) {
             // The full pipeline resolves the indices of such a query with the time range of the filter, which can leave indices
             // and the fields only they map out of the result, and reports the range (see QueryTimeRangeExtractor).

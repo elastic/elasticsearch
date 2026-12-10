@@ -3000,6 +3000,133 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
         );
     }
 
+    public void testDefaultHnswParamsForBitWithoutIndexOptions() throws IOException {
+        assertHnswParams(ElementType.BIT, null, "ES93HnswVectorsFormat", DEFAULT_MAX_CONN, DEFAULT_BEAM_WIDTH);
+    }
+
+    public void testDefaultHnswParamsForByteWithoutIndexOptions() throws IOException {
+        assertHnswParams(ElementType.BYTE, null, "ES93HnswVectorsFormat", DEFAULT_MAX_CONN, DEFAULT_BEAM_WIDTH);
+    }
+
+    public void testDefaultHnswParamsForSmallFloatWithoutIndexOptions() throws IOException {
+        ElementType elementType = randomFrom(ElementType.FLOAT, ElementType.BFLOAT16);
+        int dims = randomIntBetween(1, DenseVectorFieldMapper.BBQ_DIMS_DEFAULT_THRESHOLD - 1);
+        assertHnswParams(elementType, dims, null, "ES94HnswScalarQuantizedVectorsFormat", DEFAULT_MAX_CONN, DEFAULT_BEAM_WIDTH);
+    }
+
+    public void testDefaultHnswParamsForLargeFloatWithoutIndexOptions() throws IOException {
+        ElementType elementType = randomFrom(ElementType.FLOAT, ElementType.BFLOAT16);
+        int dims = randomIntBetween(DenseVectorFieldMapper.BBQ_DIMS_DEFAULT_THRESHOLD, 2048);
+        assertHnswParams(elementType, dims, null, "ES93HnswBinaryQuantizedVectorsFormat", DEFAULT_MAX_CONN, DEFAULT_BEAM_WIDTH);
+    }
+
+    public void testDefaultHnswParamsForHnswTypeWithoutParams() throws IOException {
+        ElementType elementType = randomFrom(ElementType.BIT, ElementType.BYTE, ElementType.FLOAT, ElementType.BFLOAT16);
+        assertRandomlyOmittedHnswParams(elementType, "hnsw", "ES93HnswVectorsFormat");
+    }
+
+    public void testDefaultHnswParamsForInt8HnswTypeWithoutParams() throws IOException {
+        ElementType elementType = randomFrom(ElementType.FLOAT, ElementType.BFLOAT16);
+        assertRandomlyOmittedHnswParams(elementType, "int8_hnsw", "ES94HnswScalarQuantizedVectorsFormat");
+    }
+
+    public void testDefaultHnswParamsForInt4HnswTypeWithoutParams() throws IOException {
+        ElementType elementType = randomFrom(ElementType.FLOAT, ElementType.BFLOAT16);
+        assertRandomlyOmittedHnswParams(elementType, "int4_hnsw", "ES94HnswScalarQuantizedVectorsFormat");
+    }
+
+    public void testDefaultHnswParamsForBbqHnswTypeWithoutParams() throws IOException {
+        ElementType elementType = randomFrom(ElementType.FLOAT, ElementType.BFLOAT16);
+        assertRandomlyOmittedHnswParams(elementType, "bbq_hnsw", "ES93HnswBinaryQuantizedVectorsFormat");
+    }
+
+    private void assertRandomlyOmittedHnswParams(ElementType elementType, String type, String expectedFormatName) throws IOException {
+        int m = randomIntBetween(2, DEFAULT_MAX_CONN + 10);
+        int efConstruction = randomIntBetween(1, DEFAULT_BEAM_WIDTH + 10);
+        boolean setM = randomBoolean();
+        boolean setEfConstruction = randomBoolean();
+        Map<String, Object> indexOptions = new HashMap<>();
+        indexOptions.put("type", type);
+        if (setM) {
+            indexOptions.put("m", m);
+        }
+        if (setEfConstruction) {
+            indexOptions.put("ef_construction", efConstruction);
+        }
+        int dims = DenseVectorFieldMapperTestUtils.randomCompatibleDimensions(elementType, 64, 512);
+        if (type.equals("int4_hnsw")) {
+            dims = dims % 2 == 0 ? dims : dims + 1;
+        }
+        assertHnswParams(
+            elementType,
+            dims,
+            indexOptions,
+            expectedFormatName,
+            setM ? m : DEFAULT_MAX_CONN,
+            setEfConstruction ? efConstruction : DEFAULT_BEAM_WIDTH
+        );
+    }
+
+    private void assertHnswParams(
+        ElementType elementType,
+        Map<String, Object> indexOptions,
+        String expectedFormatName,
+        int expectedMaxConn,
+        int expectedBeamWidth
+    ) throws IOException {
+        assertHnswParams(
+            elementType,
+            DenseVectorFieldMapperTestUtils.randomCompatibleDimensions(elementType, 64, 512),
+            indexOptions,
+            expectedFormatName,
+            expectedMaxConn,
+            expectedBeamWidth
+        );
+    }
+
+    private void assertHnswParams(
+        ElementType elementType,
+        int dims,
+        Map<String, Object> indexOptions,
+        String expectedFormatName,
+        int expectedMaxConn,
+        int expectedBeamWidth
+    ) throws IOException {
+        SimilarityMeasure similarity = randomFrom(DenseVectorFieldMapperTestUtils.getSupportedSimilarities(elementType));
+        MapperService mapperService = createMapperService(
+            IndexVersion.current(),
+            fieldMapping(
+                b -> new DenseVectorMappingBuilder().dims(dims)
+                    .elementType(elementType)
+                    .index(true)
+                    .similarity(similarity.vectorSimilarity())
+                    .indexOptions(indexOptions)
+                    .build(b)
+            )
+        );
+        CodecService codecService = new CodecService(mapperService, BigArrays.NON_RECYCLING_INSTANCE, null);
+        Codec codec = codecService.codec("default");
+        assertThat(codec, instanceOf(PerFieldMapperCodec.class));
+        KnnVectorsFormat knnVectorsFormat = ((PerFieldMapperCodec) codec).getKnnVectorsFormatForField("field");
+
+        assertThat(
+            "element type [" + elementType + "], dims [" + dims + "], similarity [" + similarity + "], index options [" + indexOptions + "]",
+            knnVectorsFormat,
+            hasToString(
+                startsWith(
+                    expectedFormatName
+                        + "(name="
+                        + expectedFormatName
+                        + ", maxConn="
+                        + expectedMaxConn
+                        + ", beamWidth="
+                        + expectedBeamWidth
+                        + ","
+                )
+            )
+        );
+    }
+
     public void testConfidenceIntervalDeprecationOnLatestIndexVersion() throws IOException {
         DocumentMapper mapper = createDocumentMapper(
             IndexVersions.UPGRADE_TO_LUCENE_10_4_0,

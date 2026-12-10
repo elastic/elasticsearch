@@ -226,7 +226,7 @@ public final class AnalysisRegistry implements Closeable {
             if (settings == null) {
                 settings = NO_INDEX_SETTINGS;
             }
-            return factory.get(settings, environment, "__anonymous__" + type, nod.definition);
+            return validateInlineDefinition(factory.get(settings, environment, "__anonymous__" + type, nod.definition), settings);
         }
         if (settings == null) {
             // no index provided, so we use prebuilt analysis components
@@ -248,6 +248,13 @@ public final class AnalysisRegistry implements Closeable {
             Settings s = getSettingsFromIndexSettings(settings, "index.analysis." + componentType + "." + nod.name);
             return factory.get(settings, environment, nod.name, s);
         }
+    }
+
+    private static <T> T validateInlineDefinition(T component, IndexSettings settings) {
+        if (component instanceof DefinitionValidatingFactory v) {
+            v.validateInlineDefinition(settings);
+        }
+        return component;
     }
 
     /**

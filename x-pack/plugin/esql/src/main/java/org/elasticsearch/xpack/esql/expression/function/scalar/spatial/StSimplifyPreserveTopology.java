@@ -55,6 +55,8 @@ public class StSimplifyPreserveTopology extends SpatialDocValuesFunction impleme
     );
     public static final FunctionDefinition DEFINITION = FunctionDefinition.def(StSimplifyPreserveTopology.class)
         .binary(StSimplifyPreserveTopology::new)
+        // Multi-valued shape fields are combined into a collection of all their values, not of the first value repeated
+        .capabilities("multi_value_fix")
         .name("st_simplifypreservetopology");
     private static final SpatialGeometryBlockProcessor processor = new SpatialGeometryBlockProcessor(
         UNSPECIFIED,

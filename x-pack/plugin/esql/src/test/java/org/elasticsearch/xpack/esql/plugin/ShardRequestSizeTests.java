@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.esql.index.EsIndexGenerator;
 import org.elasticsearch.xpack.esql.optimizer.TestPlannerOptimizer;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -147,6 +148,33 @@ public class ShardRequestSizeTests extends ESTestCase {
             """), equalTo(20));
     }
 
+    /**
+     * The plan sent to the data nodes ends at the first limit above the relation. A filter and a second limit above it
+     * run on the coordinator, so the larger, inner limit is the one the shards are asked for.
+     */
+    public void testInnerLimitBelowFilterAndSmallerLimit() {
+        assertThat(requestSize("""
+            FROM test
+            | WHERE MATCH(last_name, "doe")
+            | LIMIT 200
+            | WHERE salary > 1
+            | LIMIT 100
+            """), equalTo(200));
+    }
+
+    /**
+     * Two limits with nothing between them that drops rows are combined into the smaller one before the plan is sent.
+     */
+    public void testCombinedLimits() {
+        assertThat(requestSize("""
+            FROM test
+            | WHERE MATCH(last_name, "doe")
+            | LIMIT 200
+            | EVAL double_salary = salary * 2
+            | LIMIT 100
+            """), equalTo(100));
+    }
+
     public void testLimitAboveLookupJoin() {
         assertThat(requestSize("""
             FROM test
@@ -231,6 +259,21 @@ public class ShardRequestSizeTests extends ESTestCase {
                    (WHERE MATCH(last_name, "smith") | LIMIT 25)
             """);
         assertThat(ShardRequestSize.of(unsplit), nullValue());
+    }
+
+    /**
+     * A fragment can hold more than one limit, as when a join that runs on the data nodes sits between them. The limit
+     * nearest to the relation is the one that bounds the rows read from the shard, whatever the limits above it are.
+     */
+    public void testSeveralLimitsInTheSameFragment() {
+        LogicalPlan inner = new Limit(Source.EMPTY, of(200), new Filter(Source.EMPTY, relation(), Literal.TRUE));
+        assertThat(ShardRequestSize.of(new Limit(Source.EMPTY, of(100), new Filter(Source.EMPTY, inner, Literal.TRUE))), equalTo(200));
+
+        LogicalPlan smallerInner = new Limit(Source.EMPTY, of(50), new Filter(Source.EMPTY, relation(), Literal.TRUE));
+        assertThat(
+            ShardRequestSize.of(new Limit(Source.EMPTY, of(100), new Filter(Source.EMPTY, smallerInner, Literal.TRUE))),
+            equalTo(50)
+        );
     }
 
     public void testLimitAboveAggregationInTheSameFragment() {

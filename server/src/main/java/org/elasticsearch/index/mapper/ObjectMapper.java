@@ -550,13 +550,6 @@ public class ObjectMapper extends Mapper {
                 if (this instanceof PassThroughObjectMapper.Builder ptBuilder) {
                     collector.merge(fullName, new PrefixProperties(null, ptBuilder.priority, null), PrefixProperties::merge);
                 }
-                if (enabled.value() == false) {
-                    // Capture the disabled prefix and skip all children — the entire subtree is
-                    // treated as disabled at both mapping time (no leaf mappers created) and index
-                    // time (resolveDynamic returns Dynamic.FALSE for any field under this prefix).
-                    collector.merge(fullName, new PrefixProperties(null, null, Boolean.FALSE), PrefixProperties::merge);
-                    return;
-                }
             }
             // Merge together prefix properties collected from flattened objects
             prefixProperties.forEach((prefix, properties) -> collector.merge(prefix, properties, PrefixProperties::merge));
@@ -597,8 +590,8 @@ public class ObjectMapper extends Mapper {
                     "the value of [" + Mapper.SYNTHETIC_SOURCE_KEEP_PARAM + "] is [ " + sourceKeepMode.get() + " ]"
                 );
             }
-            // In strict columnar mode, enabled:false objects are allowed; the prefix is captured in
-            // enabledByPrefix and the subtree is dropped at index time (same as dynamic:false).
+            // In strict columnar mode enabled:false is ignored (the parser drops it), so nothing is recorded for it and the
+            // object is flattened like any other.
             if (enabled.value() == false && context.isStrictColumnar() == false) {
                 throwAutoFlatteningException(
                     fullName,

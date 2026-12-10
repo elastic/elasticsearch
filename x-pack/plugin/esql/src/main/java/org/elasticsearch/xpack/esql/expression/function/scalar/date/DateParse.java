@@ -260,7 +260,8 @@ public class DateParse extends EsqlConfigurationFunction implements TwoOptionalA
         DateFormatter formatter = literals.length == 2
             ? DateFormatter.forPattern(((BytesRef) literals[0].value()).utf8ToString())
             : DEFAULT_DATE_TIME_FORMATTER;
-        long millis = process(date, formatter.withLocale(Locale.ROOT), DateFunctionLiterals.zoneId(configuration), Locale.ROOT);
+        Locale locale = configuration.locale();
+        long millis = process(date, formatter.withLocale(locale), DateFunctionLiterals.zoneId(configuration), locale);
         return new Literal(source, millis, DataType.DATETIME);
     }
 
@@ -307,7 +308,7 @@ public class DateParse extends EsqlConfigurationFunction implements TwoOptionalA
 
         var parsedOptions = this.parseOptions();
         String localeAsString = (String) parsedOptions.get(LOCALE_PARAM_NAME);
-        Locale locale = localeAsString == null ? Locale.ROOT : LocaleUtils.parse(localeAsString);
+        Locale locale = localeAsString == null ? configuration().locale() : LocaleUtils.parse(localeAsString);
 
         String timezoneAsString = (String) parsedOptions.get(TIME_ZONE_PARAM_NAME);
         ZoneId timezone = QuerySettings.TIME_ZONE.get(configuration().resolvedSettings());

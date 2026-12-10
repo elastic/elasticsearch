@@ -175,14 +175,14 @@ public class EsqlDataExtractor implements DataExtractor {
     }
 
     @Override
-    public Result next() throws IOException {
+    public EsqlResult next() throws IOException {
         if (hasNext() == false) {
             throw new NoSuchElementException();
         }
         hasNext = false;
         SearchInterval searchInterval = new SearchInterval(context.start(), context.end());
         if (isCancelled) {
-            return new Result(searchInterval, Optional.empty(), List.of());
+            return new EsqlResult(searchInterval, Optional.empty(), List.of(), 0L);
         }
 
         QueryBuilder requestFilter = buildRequestFilter();
@@ -219,7 +219,7 @@ public class EsqlDataExtractor implements DataExtractor {
             if (rowCount > 0) {
                 data = Optional.of(out.bytes().streamInput());
             }
-            return new Result(searchInterval, data, lastLinkedClusterStates, rowCount);
+            return new EsqlResult(searchInterval, data, lastLinkedClusterStates, rowCount);
         }
     }
 

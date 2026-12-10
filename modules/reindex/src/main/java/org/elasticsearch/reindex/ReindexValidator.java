@@ -93,6 +93,7 @@ public class ReindexValidator {
         validateAgainstAliases(source, request.getDestination(), request.getRemoteInfo(), indexResolver, autoCreateIndex, projectMetadata);
         if (SliceIndexing.SLICE_FEATURE_FLAG.isEnabled()) {
             validateSliceRouting(request, projectMetadata);
+            markSourceReadingEverySlice(request, projectMetadata);
         }
         SearchSourceBuilder searchSource = source.source();
         if (searchSource != null && searchSource.sorts() != null && searchSource.sorts().isEmpty() == false) {
@@ -113,7 +114,9 @@ public class ReindexValidator {
         final String destinationIndex = destination.index();
         final boolean destinationSliceEnabled = isDestinationSliceEnabled(destination, destinationIndex, projectMetadata);
         final boolean destSliceProvided = destination.isRoutingFromSlice();
-        final boolean sourceSliceMode = request.getSearchRequest().isRoutingFromSlice();
+        // Whether the source names a slice. The mark of a source that reads every slice does not count: validation runs again for
+        // each worker of a parallel reindex, on a request that already carries it.
+        final boolean sourceSliceMode = request.getSearchRequest().searchSlice() != null;
 
         final SourceSlices sourceSlices = validateNoRequiredRoutingMixedWithSlices(
             request,
@@ -272,7 +275,7 @@ public class ReindexValidator {
     }
 
     private static boolean routingRequired(IndexMetadata indexMetadata) {
-        return indexMetadata.mapping() != null && indexMetadata.mapping().routingRequired();
+        return indexMetadata.isRoutingRequired();
     }
 
     private IndexMetadata existingDestinationMetadata(IndexRequest destination, String destinationIndex, ProjectMetadata projectMetadata) {
@@ -382,6 +385,35 @@ public class ReindexValidator {
                 ActionRequestValidationException e = new ActionRequestValidationException();
                 e.addValidationError("reindex cannot write into an index its reading from [" + target + ']');
                 throw e;
+            }
+        }
+    }
+
+    /**
+     * Reindex is the one reader of every slice: it is how the documents of all slices are moved to another index. A local source
+     * with no {@code _slice} that targets a slice-enabled index is marked as read in slice mode with no routing, the state the
+     * search accepts as reading every slice. So is a source that can reach indices of another cluster or project, which are not
+     * in this cluster state and may be slice-enabled; the mark changes nothing for indices without slices.
+     */
+    private void markSourceReadingEverySlice(ReindexRequest request, ProjectMetadata projectMetadata) {
+        final SearchRequest source = request.getSearchRequest();
+        if (request.getRemoteInfo() != null || source.isRoutingFromSlice() || source.routing() != null) {
+            return;
+        }
+        if (source.indicesOptions().resolveCrossProjectIndexExpression()
+            || Arrays.stream(source.indices()).anyMatch(RemoteClusterAware::isRemoteIndexName)) {
+            source.setRoutingFromSlice(true);
+            return;
+        }
+        final SearchRequest localSource = skipRemoteIndexNames(source);
+        if (localSource.indices().length == 0) {
+            return;
+        }
+        for (Index index : indexResolver.concreteIndices(projectMetadata, localSource)) {
+            final IndexMetadata indexMetadata = projectMetadata.index(index);
+            if (indexMetadata != null && IndexSettings.SLICE_ENABLED.get(indexMetadata.getSettings())) {
+                source.setRoutingFromSlice(true);
+                return;
             }
         }
     }

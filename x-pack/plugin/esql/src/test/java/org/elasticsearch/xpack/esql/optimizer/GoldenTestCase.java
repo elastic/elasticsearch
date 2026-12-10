@@ -66,6 +66,9 @@ import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.QueryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
+import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
@@ -102,10 +105,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -905,6 +910,7 @@ public abstract class GoldenTestCase extends ESTestCase {
                 // optimization. Since subplan execution is not done in the golden tests,
                 // manually replace the placeholders instead by a fixed value.
                 logicallyOptimized = ApproximationPlan.substituteSampleProbability(logicallyOptimized, SAMPLE_PROBABILITY);
+                logicallyOptimized = substituteHashJoinBuildSides(logicallyOptimized);
                 var physicalPlanOptimizer = new PhysicalPlanOptimizer(new PhysicalOptimizerContext(configuration, transportVersion));
                 PhysicalPlan physicalPlan = physicalPlanOptimizer.optimize(
                     new Mapper().map(new Versioned<>(logicallyOptimized, transportVersion))
@@ -1121,6 +1127,23 @@ public abstract class GoldenTestCase extends ESTestCase {
         }
     }
 
+    /**
+     * Replaces the build side of each {@link HashJoin} with an empty result, as {@code EsqlSession} replaces it with the result of
+     * running it as a sub-plan, which golden tests don't do. The physical planner only maps a {@link HashJoin} whose build side is
+     * a result.
+     */
+    private static LogicalPlan substituteHashJoinBuildSides(LogicalPlan plan) {
+        Set<LocalRelation> results = Collections.newSetFromMap(new IdentityHashMap<>());
+        HashJoin.LogicalPlanTuple subPlans;
+        while ((subPlans = HashJoin.firstSubPlan(plan, results)) != null) {
+            LogicalPlan subPlan = subPlans.subPlan();
+            LocalRelation result = new LocalRelation(subPlan.source(), subPlan.output(), EmptyLocalSupplier.EMPTY);
+            results.add(result);
+            plan = HashJoin.newMainPlan(plan, subPlans, result);
+        }
+        return plan;
+    }
+
     private static Test.TestResult createNewOutput(Path output, QueryPlan<?> plan) throws IOException {
         if (output.getFileName().toString().contains("extra")) {
             throw new IllegalStateException("Extra output files should not be created automatically:" + output);
@@ -1164,11 +1187,13 @@ public abstract class GoldenTestCase extends ESTestCase {
     }
 
     /**
-     * Rewrites seeds of random sampling queries to a fixed seed of 42.
+     * Rewrites seeds of random sampling queries, sampled time-series aggregates, and time series sampling to a fixed seed of 42.
      * The seed generated during plan building can vary between runs, so this is needed to keep golden output deterministic.
      */
     private static String normalizeRandomSeeds(String line) {
-        return line.replaceAll("(\"seed\"\\s*:\\s*)(-?\\d+)", "$142");
+        return line.replaceAll("(\"seed\"\\s*:\\s*)(-?\\d+)", "$142")
+            .replaceAll("(TSIDHASH\\([^,)]*,)-?\\d+(\\[LONG\\]\\))", "$142$2")
+            .replaceAll("(?m)(SampledTimeSeriesAggregate\\[.*,)-?\\d+((?:,true)?])$", "$142$2");
     }
 
     /**

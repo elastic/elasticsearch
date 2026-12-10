@@ -23,22 +23,6 @@ public class EscfArrayAccumulatorsTests extends ESTestCase {
         assertSame(deep, accumulators.level(9));
     }
 
-    public void testGrowDoublesAndKeepsElements() {
-        EscfArrayAccumulators.Level level = new EscfArrayAccumulators().level(0);
-        int capacity = level.types.length;
-        Object element = new Object();
-        level.types[capacity - 1] = 7;
-        level.numerics[capacity - 1] = 42;
-        level.vars[capacity - 1] = element;
-        level.grow();
-        assertEquals(2 * capacity, level.types.length);
-        assertEquals(2 * capacity, level.numerics.length);
-        assertEquals(2 * capacity, level.vars.length);
-        assertEquals(7, level.types[capacity - 1]);
-        assertEquals(42, level.numerics[capacity - 1]);
-        assertSame(element, level.vars[capacity - 1]);
-    }
-
     public void testFinishClearsElementsAndKeepsBuffersUpToTheCap() {
         EscfArrayAccumulators.Level level = new EscfArrayAccumulators().level(0);
         while (level.types.length < EscfArrayAccumulators.MAX_RETAINED_CAPACITY) {

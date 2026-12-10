@@ -58,6 +58,7 @@ dimensions of each metric:
   - is_false: errors
 
   # Each metric gets the union of the dimensions of its time series, and only those.
+  # METRICS_INFO reads the most recent day unless the request has a time range.
   - do:
       esql.query:
         body:
@@ -67,6 +68,7 @@ dimensions of each metric:
             | EVAL dimension_fields = MV_SORT(dimension_fields)
             | SORT metric_name
             | LIMIT 10
+          filter: { range: { "@timestamp": { gte: "2021-04-28T18:00:00Z", lte: "2021-04-28T19:00:00Z" } } }
   - match: { columns.0.name: metric_name }
   - match: { columns.1.name: data_stream }
   - match: { columns.2.name: unit }
@@ -87,6 +89,7 @@ dimensions of each metric:
             | METRICS_INFO
             | KEEP metric_name, dimension_fields
             | LIMIT 10
+          filter: { range: { "@timestamp": { gte: "2021-04-28T18:00:00Z", lte: "2021-04-28T19:00:00Z" } } }
   - length: { values: 1 }
   - match: { values.0: [ "cpu", "host" ] }
 
@@ -147,5 +150,6 @@ dimension keys of a flattened field:
             | EVAL dimension_fields = MV_SORT(dimension_fields)
             | KEEP metric_name, dimension_fields
             | LIMIT 10
+          filter: { range: { "@timestamp": { gte: "2021-04-28T18:00:00Z", lte: "2021-04-28T19:00:00Z" } } }
   - length: { values: 1 }
   - match: { values.0: [ "voltage", [ "deployment.build.tag", "uid" ] ] }

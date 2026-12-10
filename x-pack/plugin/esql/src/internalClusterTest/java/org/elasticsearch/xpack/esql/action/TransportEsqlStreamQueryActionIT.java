@@ -39,8 +39,10 @@ import org.elasticsearch.xpack.core.security.authc.AuthenticationField;
 import org.elasticsearch.xpack.core.security.authc.support.AuthenticationContextSerializer;
 import org.elasticsearch.xpack.core.security.user.User;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor;
 import org.elasticsearch.xpack.esql.streaming.StreamId;
+import org.elasticsearch.xpack.esql.streaming.StreamMetadata;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -57,6 +59,7 @@ import static org.elasticsearch.index.query.QueryBuilders.termQuery;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.action.StreamQueryTestUtils.awaitMetadataStatus;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_OFFSET_FIELD;
@@ -64,7 +67,6 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_SIZE_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_HEADERS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_ID_FIELD;
-import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_STATUS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_TOTAL_PAGES;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_TOTAL_ROWS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_ZONE_ID;
@@ -127,7 +129,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
         String streamId = (String) parseJson(lines.getFirst()).get(STREAM_ID_FIELD);
         assertNotNull("the first line must carry the stream id", streamId);
 
-        assertBusy(() -> assertThat(getMetadataDocument(streamId).get(STREAM_STATUS), equalTo("COMPLETE")));
+        awaitMetadataStatus(client(), streamId, StreamMetadata.Status.COMPLETE);
 
         Map<String, Object> metadata = getMetadataDocument(streamId);
         assertThat(((Number) metadata.get(STREAM_TOTAL_ROWS)).longValue(), equalTo((long) docCount));
@@ -182,7 +184,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
 
             String streamId = (String) parseJson(lines.getFirst()).get(STREAM_ID_FIELD);
             assertNotNull("the first line must carry the stream id of [" + query + "]", streamId);
-            assertBusy(() -> assertThat(getMetadataDocument(streamId).get(STREAM_STATUS), equalTo("COMPLETE")));
+            awaitMetadataStatus(client(), streamId, StreamMetadata.Status.COMPLETE);
             Map<String, Object> storedHeaders = parseJson((String) getMetadataDocument(streamId).get(STREAM_HEADERS));
             assertThat(query, storedHeaders.keySet(), equalTo(Set.of(AuthenticationField.AUTHENTICATION_KEY)));
             Authentication stored = AuthenticationContextSerializer.decode(
@@ -199,7 +201,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
         List<String> lines = executeStream("FROM " + SOURCE_INDEX + " | LIMIT " + docCount, unlimited(StreamOptions.Store.ALL));
 
         String streamId = (String) parseJson(lines.getFirst()).get(STREAM_ID_FIELD);
-        assertBusy(() -> assertThat(getMetadataDocument(streamId).get(STREAM_STATUS), equalTo("COMPLETE")));
+        awaitMetadataStatus(client(), streamId, StreamMetadata.Status.COMPLETE);
         assertThat(parseJson((String) getMetadataDocument(streamId).get(STREAM_HEADERS)), equalTo(Map.of()));
     }
 
@@ -250,7 +252,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
 
             String streamId = (String) parseJson(lines.getFirst()).get(STREAM_ID_FIELD);
             assertThat("the response returns the id of the task", streamId, equalTo(task.streamId().encoded()));
-            assertBusy(() -> assertThat(getMetadataDocument(streamId).get(STREAM_STATUS), equalTo("COMPLETE")));
+            awaitMetadataStatus(client(), streamId, StreamMetadata.Status.COMPLETE);
 
             assertNotNull("the task must hold its owner when the stream starts", ownerAtStart.get());
             assertThat(query, ownerAtStart.get().keySet(), equalTo(Set.of(AuthenticationField.AUTHENTICATION_KEY)));
@@ -302,7 +304,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
         String streamId = (String) parseJson(lines.getFirst()).get(STREAM_ID_FIELD);
         assertNotNull("the first line must carry the stream id", streamId);
 
-        assertBusy(() -> assertThat(getMetadataDocument(streamId).get(STREAM_STATUS), equalTo("COMPLETE")));
+        awaitMetadataStatus(client(), streamId, StreamMetadata.Status.COMPLETE);
 
         Map<String, Object> metadata = getMetadataDocument(streamId);
         assertThat(((Number) metadata.get(STREAM_TOTAL_ROWS)).longValue(), equalTo((long) docCount));
@@ -311,21 +313,55 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
         List<Map<String, Object>> stored = getPageDocuments(streamId);
         assertThat(stored, not(empty()));
 
-        int firstSeq = ((Number) stored.getFirst().get(PAGE_SEQ_FIELD)).intValue();
         long firstOffset = ((Number) stored.getFirst().get(PAGE_OFFSET_FIELD)).longValue();
         long firstSize = ((Number) stored.getFirst().get(PAGE_SIZE_FIELD)).longValue();
         assertThat("the first stored page must hold the first unsent row", firstOffset, lessThanOrEqualTo((long) maxRows));
         assertThat("the first stored page must hold the first unsent row", firstOffset + firstSize, greaterThan((long) maxRows));
-        assertThat("pages are stored up to the last one", firstSeq + stored.size(), equalTo(pages));
+        assertThat("the metadata counts the stored pages", stored.size(), equalTo(pages));
         long offset = firstOffset;
         for (int i = 0; i < stored.size(); i++) {
             Map<String, Object> page = stored.get(i);
-            assertThat(((Number) page.get(PAGE_SEQ_FIELD)).intValue(), equalTo(firstSeq + i));
+            assertThat(((Number) page.get(PAGE_SEQ_FIELD)).intValue(), equalTo(i));
             assertThat(((Number) page.get(PAGE_OFFSET_FIELD)).longValue(), equalTo(offset));
             assertNotNull(page.get(PAGE_FIELD));
             offset += ((Number) page.get(PAGE_SIZE_FIELD)).intValue();
         }
         assertThat("every row after the sent ones must be stored", offset, equalTo((long) docCount));
+    }
+
+    /**
+     * The pages sent to the client are not stored and not counted: the stored pages are numbered from 0, so the number of pages in
+     * the metadata is the number of stored pages.
+     */
+    public void testStoreOverflowNumbersStoredPagesFromZero() throws Exception {
+        int docCount = indexDocs();
+        int pageSize = 10;
+        // more rows than the first page holds are sent, so the first page is sent and not stored
+        int maxRows = randomIntBetween(2 * pageSize, docCount - 1);
+        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest("FROM " + SOURCE_INDEX + " | LIMIT " + docCount)
+            .pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), pageSize).build()));
+
+        List<String> lines = executeStream(
+            client(),
+            internalCluster().getInstance(EscfBulkService.class),
+            request,
+            new StreamOptions(StreamOptions.Store.OVERFLOW, maxRows, StreamOptions.NO_LIMIT)
+        );
+
+        String streamId = (String) parseJson(lines.getFirst()).get(STREAM_ID_FIELD);
+        assertNotNull("the first line must carry the stream id", streamId);
+        awaitMetadataStatus(client(), streamId, StreamMetadata.Status.COMPLETE);
+        int pages = ((Number) getMetadataDocument(streamId).get(STREAM_TOTAL_PAGES)).intValue();
+
+        List<Map<String, Object>> stored = getPageDocuments(streamId);
+        assertThat(stored, not(empty()));
+        assertThat(((Number) stored.getFirst().get(PAGE_SEQ_FIELD)).intValue(), equalTo(0));
+        assertThat(
+            "the first page was sent and is not stored",
+            ((Number) stored.getFirst().get(PAGE_OFFSET_FIELD)).longValue(),
+            greaterThan(0L)
+        );
+        assertThat(stored.size(), equalTo(pages));
     }
 
     public void testStoreOverflowWhenResultFitsTheLimit() throws Exception {
@@ -344,7 +380,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
         String streamId = (String) parseJson(lines.getFirst()).get(STREAM_ID_FIELD);
         assertNotNull("the first line must carry the stream id", streamId);
 
-        assertBusy(() -> assertThat(getMetadataDocument(streamId).get(STREAM_STATUS), equalTo("COMPLETE")));
+        awaitMetadataStatus(client(), streamId, StreamMetadata.Status.COMPLETE);
 
         Map<String, Object> metadata = getMetadataDocument(streamId);
         assertThat(((Number) metadata.get(STREAM_TOTAL_ROWS)).longValue(), equalTo((long) docCount));
@@ -363,7 +399,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
         String streamId = (String) parseJson(lines.getFirst()).get(STREAM_ID_FIELD);
         assertNotNull("the first line must carry the stream id", streamId);
 
-        assertBusy(() -> assertThat(getMetadataDocument(streamId).get(STREAM_STATUS), equalTo("COMPLETE")));
+        awaitMetadataStatus(client(), streamId, StreamMetadata.Status.COMPLETE);
 
         Map<String, Object> metadata = getMetadataDocument(streamId);
         assertThat(((Number) metadata.get(STREAM_TOTAL_ROWS)).longValue(), equalTo(0L));
@@ -388,7 +424,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
 
         String streamId = (String) parseJson(lines.getFirst()).get(STREAM_ID_FIELD);
         assertNotNull("the first line must carry the stream id", streamId);
-        assertBusy(() -> assertThat(getMetadataDocument(streamId).get(STREAM_STATUS), equalTo("COMPLETE")));
+        awaitMetadataStatus(client(), streamId, StreamMetadata.Status.COMPLETE);
         assertThat(getMetadataDocument(streamId).get(STREAM_ZONE_ID), equalTo(zone.normalized().getId()));
     }
 

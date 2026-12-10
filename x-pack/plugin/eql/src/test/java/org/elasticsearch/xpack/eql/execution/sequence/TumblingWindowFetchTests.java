@@ -6,16 +6,23 @@
 
 package org.elasticsearch.xpack.eql.execution.sequence;
 
+import org.elasticsearch.action.search.ShardSearchFailure;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.search.SearchHit;
+import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.eql.action.EqlClusterShards;
 import org.elasticsearch.xpack.eql.action.EqlSearchResponse;
 import org.elasticsearch.xpack.eql.execution.assembler.BoxedQueryRequest;
 import org.elasticsearch.xpack.eql.execution.assembler.SequenceCriterion;
+import org.elasticsearch.xpack.eql.execution.search.FetchStepQueryClient;
 import org.elasticsearch.xpack.eql.execution.search.HitReference;
 import org.elasticsearch.xpack.eql.execution.search.Ordinal;
+import org.elasticsearch.xpack.eql.execution.search.QueryClient;
 import org.elasticsearch.xpack.eql.execution.search.Timestamp;
 import org.elasticsearch.xpack.eql.session.Payload;
 
@@ -92,6 +99,58 @@ public class TumblingWindowFetchTests extends ESTestCase {
         assertEquals("remote1", payload.shardFailures().get(0).shard().getClusterAlias());
     }
 
+    public void testADropLeavesTheShardCounts() {
+        QueryClient client = new FetchStepQueryClient(remoteCounts(), List.of());
+        Payload payload = window(client, new boolean[] { false, false }, false, true).sequencesFromFetch(keptAndLost(), keptAndLostRows());
+        assertEquals(remoteCounts(), payload.clusterShards());
+        assertEquals(-1, payload.shardFailures().get(0).shard().getShardId().id());
+    }
+
+    public void testAFetchFailureNextToADropCountsAsOneFailedShard() {
+        QueryClient client = new FetchStepQueryClient(remoteCounts(), List.of(remoteShardFailure()));
+        Payload payload = window(client, new boolean[] { false, false }, false, true).sequencesFromFetch(keptAndLost(), keptAndLostRows());
+        assertEquals(1, payload.values().size());
+        assertEquals(2, payload.shardFailures().size());
+        assertEquals(List.of(new EqlClusterShards("remote1", 2, 1, 0, 1)), payload.clusterShards());
+    }
+
+    public void testDisallowingPartialSequencesKeepsTheShardCountsOfTheEmptyResult() {
+        QueryClient client = new FetchStepQueryClient(remoteCounts(), List.of(remoteShardFailure()));
+        Payload payload = window(client, new boolean[] { false, false }, false, false).sequencesFromFetch(keptAndLost(), keptAndLostRows());
+        assertEquals(0, payload.values().size());
+        assertEquals(List.of(new EqlClusterShards("remote1", 2, 1, 0, 1)), payload.clusterShards());
+    }
+
+    public void testDisallowingPartialSequencesReturnsNoneOnAFetchFailureWithoutADrop() {
+        SearchHit kept = new SearchHit(1, "kept");
+        QueryClient client = new FetchStepQueryClient(remoteCounts(), List.of(remoteShardFailure()));
+        Payload payload = window(client, new boolean[] { false, false }, false, false).sequencesFromFetch(
+            completed(sequence("kept", "1", "2"), sequence("other", "3", "4")),
+            List.of(List.of(kept, new SearchHit(2, "kept-2")), List.of(new SearchHit(3, "other"), new SearchHit(4, "other-2")))
+        );
+        assertEquals(0, payload.values().size());
+        assertEquals(1, payload.shardFailures().size());
+        assertEquals(List.of(new EqlClusterShards("remote1", 2, 1, 0, 1)), payload.clusterShards());
+        assertFalse(kept.hasReferences());
+    }
+
+    private static List<EqlClusterShards> remoteCounts() {
+        return List.of(new EqlClusterShards("remote1", 2, 2, 0, 0));
+    }
+
+    private static List<Sequence> keptAndLost() {
+        return completed(sequence("kept", "1", "2"), sequence("lost", "3", "4", "remote1:logs"));
+    }
+
+    private static List<List<SearchHit>> keptAndLostRows() {
+        return List.of(List.of(new SearchHit(1, "kept"), new SearchHit(2, "kept-2")), Arrays.asList(new SearchHit(3, "lost"), null));
+    }
+
+    private static ShardSearchFailure remoteShardFailure() {
+        SearchShardTarget shard = new SearchShardTarget("n1", new ShardId("logs", IndexMetadata.INDEX_UUID_NA_VALUE, 0), "remote1");
+        return new ShardSearchFailure(new IllegalStateException("lost"), shard);
+    }
+
     private static List<Sequence> completed(Sequence... sequences) {
         SequenceMatcher matcher = new SequenceMatcher(
             sequences[0].hits().size(),
@@ -108,12 +167,16 @@ public class TumblingWindowFetchTests extends ESTestCase {
     }
 
     private static TumblingWindow window(boolean[] missing, boolean descending, boolean allowPartialSequenceResults) {
+        return window(new FetchStepQueryClient(), missing, descending, allowPartialSequenceResults);
+    }
+
+    private static TumblingWindow window(QueryClient client, boolean[] missing, boolean descending, boolean allowPartialSequenceResults) {
         List<SequenceCriterion> criteria = new ArrayList<>();
         for (int i = 0; i < missing.length; i++) {
             criteria.add(criterion(i, i == 0 && descending));
         }
         return new TumblingWindow(
-            null,
+            client,
             criteria,
             null,
             new SequenceMatcher(missing.length, false, TimeValue.MINUS_ONE, null, missing, NoopCircuitBreaker.INSTANCE),

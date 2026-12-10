@@ -231,7 +231,7 @@ public class StatelessCoordinationTests extends AtomicRegisterCoordinatorTests {
 
                 @Override
                 public void beforeCommit(long term, long version, ActionListener<Void> listener) {
-                    super.beforeCommit(term, version, maybeHoldCommitCheck(threadPool, listener));
+                    super.beforeCommit(term, version, maybeForkCommitCheck(threadPool, listener));
                 }
             };
             final var heartbeatFrequency = HEARTBEAT_FREQUENCY.get(settings);

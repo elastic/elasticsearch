@@ -181,14 +181,14 @@ public final class TransportConsistentClusterStateReadAction extends TransportAc
                 return;
             }
 
-            var state = coordinator.getLatestCommittedState();
-            var blockException = state.blocks().globalBlockedException(ClusterBlockLevel.METADATA_READ);
+            var blockException = clusterService.state().blocks().globalBlockedException(ClusterBlockLevel.METADATA_READ);
             if (blockException != null) {
                 listener.onFailure(blockException);
                 return;
             }
 
-            listener.onResponse(new ReadMasterTermAndVersionResponse(state.term(), state.version()));
+            var committed = coordinator.getLastCommittedAsMaster();
+            listener.onResponse(new ReadMasterTermAndVersionResponse(committed.term(), committed.version()));
         } finally {
             request.decRef();
         }

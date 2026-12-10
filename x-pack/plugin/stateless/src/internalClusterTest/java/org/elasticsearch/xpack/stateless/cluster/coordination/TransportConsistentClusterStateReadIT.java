@@ -34,6 +34,7 @@ import static org.elasticsearch.cluster.coordination.LeaderChecker.LEADER_CHECK_
 import static org.elasticsearch.cluster.coordination.LeaderChecker.LEADER_CHECK_TIMEOUT_SETTING;
 import static org.elasticsearch.discovery.PeerFinder.DISCOVERY_FIND_PEERS_INTERVAL_SETTING;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
@@ -247,9 +248,11 @@ public class TransportConsistentClusterStateReadIT extends AbstractStatelessPlug
 
             // the master committed the state but has not applied it
             var masterClusterService = internalCluster().clusterService(masterNode);
-            assertFalse(masterClusterService.state().metadata().getProject().hasIndex(indexName));
-            var masterCommitted = internalCluster().getInstance(Coordinator.class, masterNode).getLatestCommittedState();
-            assertTrue(masterCommitted.metadata().getProject().hasIndex(indexName));
+            var masterApplied = masterClusterService.state();
+            assertFalse(masterApplied.metadata().getProject().hasIndex(indexName));
+            var masterCommitted = internalCluster().getInstance(Coordinator.class, masterNode).getLastCommittedAsMaster();
+            assertThat(masterCommitted.term(), equalTo(masterApplied.term()));
+            assertThat(masterCommitted.version(), greaterThan(masterApplied.version()));
 
             // the read must still be waiting, and the master must still not have applied the state
             assertFalse(waitUntil(readFuture::isDone, 2, TimeUnit.SECONDS));

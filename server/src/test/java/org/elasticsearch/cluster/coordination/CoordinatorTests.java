@@ -41,18 +41,12 @@ import org.elasticsearch.gateway.GatewayMetaState;
 import org.elasticsearch.gateway.GatewayService;
 import org.elasticsearch.monitor.NodeHealthService;
 import org.elasticsearch.monitor.StatusInfo;
-import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.NodeRoles;
 import org.elasticsearch.test.junit.annotations.TestLogging;
-import org.elasticsearch.threadpool.ThreadPool;
-import org.elasticsearch.transport.TransportInterceptor;
-import org.elasticsearch.transport.TransportRequest;
-import org.elasticsearch.transport.TransportRequestHandler;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xcontent.ToXContent;
 
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -61,7 +55,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CyclicBarrier;
-import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
@@ -770,142 +763,6 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
 
             cluster.stabilise();
             assertThat(cluster.getAnyLeader().coordinator.getCurrentTerm(), greaterThanOrEqualTo(originalTerm + 1));
-        }
-    }
-
-    /// Node whose apply-commit message to itself is captured instead of handled, or null when nothing is being held.
-    @Nullable
-    private DiscoveryNode nodeHoldingOwnApplyCommit;
-    private final List<Runnable> heldOwnApplyCommits = new ArrayList<>();
-
-    @Override
-    protected TransportInterceptor getTransportInterceptor(DiscoveryNode localNode, ThreadPool threadPool) {
-        return new TransportInterceptor() {
-            @Override
-            public <T extends TransportRequest> TransportRequestHandler<T> interceptHandler(
-                String action,
-                Executor executor,
-                boolean forceExecution,
-                TransportRequestHandler<T> actualHandler
-            ) {
-                if (Coordinator.COMMIT_STATE_ACTION_NAME.equals(action) == false) {
-                    return actualHandler;
-                }
-                return (request, channel, task) -> {
-                    if (request instanceof ApplyCommitRequest applyCommit
-                        && localNode.equals(nodeHoldingOwnApplyCommit)
-                        && localNode.equals(applyCommit.getSourceNode())) {
-                        final var storedContext = threadPool.getThreadContext().newRestorableContext(false);
-                        heldOwnApplyCommits.add(() -> {
-                            try (var ignored = storedContext.get()) {
-                                actualHandler.messageReceived(request, channel, task);
-                            } catch (Exception e) {
-                                channel.sendResponse(e); // a failure must still answer the publication
-                            }
-                        });
-                    } else {
-                        actualHandler.messageReceived(request, channel, task);
-                    }
-                };
-            }
-        };
-    }
-
-    private void holdOwnApplyCommit(ClusterNode node) {
-        assertNull(nodeHoldingOwnApplyCommit);
-        nodeHoldingOwnApplyCommit = node.getLocalNode();
-    }
-
-    /// Stops holding and handles everything held so far, synchronously.
-    private void releaseOwnApplyCommits(ClusterNode node) {
-        nodeHoldingOwnApplyCommit = null;
-        final var held = List.copyOf(heldOwnApplyCommits);
-        heldOwnApplyCommits.clear();
-        node.onNode(() -> held.forEach(Runnable::run)).run();
-    }
-
-    /// The master committed a state and the followers applied it, but the master has not handled its own apply-commit yet.
-    public void testLatestCommittedStateAheadOfMasterApplierState() {
-        try (Cluster cluster = new Cluster(3)) {
-            cluster.runRandomly();
-            cluster.stabilise();
-            final ClusterNode leader = cluster.getAnyLeader();
-            final ClusterNode follower0 = cluster.getAnyNodeExcept(leader);
-            final ClusterNode follower1 = cluster.getAnyNodeExcept(leader, follower0);
-            final ClusterState stateBefore = leader.coordinator.getApplierState();
-            assertThat(leader.coordinator.getLatestCommittedState(), sameInstance(stateBefore));
-            final long newValue = randomValueOtherThan(value(stateBefore), ESTestCase::randomLong);
-
-            holdOwnApplyCommit(leader);
-            final AckCollector ackCollector = leader.submitValue(newValue);
-            cluster.runFor(DEFAULT_CLUSTER_STATE_UPDATE_DELAY, "committing value");
-
-            assertThat(heldOwnApplyCommits, hasSize(1));
-            final ClusterState committed = leader.coordinator.getLatestCommittedState();
-            assertThat(committed.version(), greaterThan(stateBefore.version()));
-            assertThat(value(committed), equalTo(newValue));
-            assertThat(follower0.getLastAppliedClusterState().version(), equalTo(committed.version()));
-            assertThat(follower1.getLastAppliedClusterState().version(), equalTo(committed.version()));
-            // both followers applied a state the master's applier state does not have yet
-            assertThat(leader.coordinator.getApplierState(), sameInstance(stateBefore));
-            assertTrue(leader.coordinator.publicationInProgress());
-
-            releaseOwnApplyCommits(leader);
-            assertThat(leader.coordinator.getApplierState().version(), equalTo(committed.version()));
-            assertThat(leader.coordinator.getLatestCommittedState(), sameInstance(leader.coordinator.getApplierState()));
-
-            cluster.stabilise(DEFAULT_CLUSTER_STATE_UPDATE_DELAY);
-            assertTrue("expected ack from " + leader, ackCollector.hasAckedSuccessfully(leader));
-        }
-    }
-
-    /// A master that stands down before handling its own apply-commit still reports the state it committed, since other nodes
-    /// applied it.
-    public void testLatestCommittedStateKeptWhenMasterStepsDown() {
-        try (Cluster cluster = new Cluster(3)) {
-            cluster.runRandomly();
-            cluster.stabilise();
-            final ClusterNode leader = cluster.getAnyLeader();
-            final ClusterNode follower0 = cluster.getAnyNodeExcept(leader);
-            final ClusterNode follower1 = cluster.getAnyNodeExcept(leader, follower0);
-            final ClusterState stateBefore = leader.coordinator.getApplierState();
-            assertThat(leader.coordinator.getLatestCommittedState(), sameInstance(stateBefore));
-            final long newValue = randomValueOtherThan(value(stateBefore), ESTestCase::randomLong);
-
-            holdOwnApplyCommit(leader);
-            final AckCollector ackCollector = leader.submitValue(newValue);
-            cluster.runFor(DEFAULT_CLUSTER_STATE_UPDATE_DELAY, "committing value");
-
-            assertThat(heldOwnApplyCommits, hasSize(1));
-            final ClusterState committed = leader.coordinator.getLatestCommittedState();
-            assertThat(committed.version(), greaterThan(stateBefore.version()));
-            assertThat(value(committed), equalTo(newValue));
-            assertThat(follower0.getLastAppliedClusterState().version(), equalTo(committed.version()));
-            assertThat(follower1.getLastAppliedClusterState().version(), equalTo(committed.version()));
-            assertThat(leader.coordinator.getApplierState(), sameInstance(stateBefore));
-            assertTrue(leader.coordinator.publicationInProgress());
-
-            // a check from a node claiming a higher term: the master stands down and will reject its own held apply-commit
-            final long originalTerm = leader.coordinator.getCurrentTerm();
-            leader.onNode(
-                () -> leader.coordinator.onFollowerCheckRequest(
-                    new FollowersChecker.FollowerCheckRequest(originalTerm + 1, follower0.getLocalNode())
-                )
-            ).run();
-            assertThat(leader.coordinator.getMode(), not(equalTo(Coordinator.Mode.LEADER)));
-            assertThat(leader.coordinator.getLatestCommittedState().version(), equalTo(committed.version()));
-            assertThat(value(leader.coordinator.getLatestCommittedState()), equalTo(newValue));
-
-            releaseOwnApplyCommits(leader);
-            // its own apply-commit was rejected, so the applier state stays behind for good
-            assertThat(leader.coordinator.getApplierState().version(), equalTo(stateBefore.version()));
-            assertThat(leader.coordinator.getLatestCommittedState().version(), equalTo(committed.version()));
-            assertThat(value(leader.coordinator.getLatestCommittedState()), equalTo(newValue));
-
-            cluster.stabilise();
-            assertTrue(ackCollector.hasAckedSuccessfully(follower0));
-            assertTrue(ackCollector.hasAckedSuccessfully(follower1));
-            assertTrue("expected nack from " + leader, ackCollector.hasAckedUnsuccessfully(leader));
         }
     }
 

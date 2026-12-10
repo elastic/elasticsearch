@@ -42,26 +42,26 @@ public class EsqlWorkerThreadPoolTests extends ESTestCase {
         EsqlPlugin plugin = new EsqlPlugin();
         Settings settings = Settings.EMPTY;
         List<ExecutorBuilder<?>> builders = plugin.getExecutorBuilders(settings);
-        // Two pools: the esql_worker compute pool plus the dedicated esql_external_io pool that runs blocking
+        // Three pools: the esql_worker compute pool plus the dedicated esql_external_io pool that runs blocking
         // external reads and the streaming parse pipeline. They are kept separate so the parse pipeline cannot
-        // starve the compute drivers that consume its output (the heap-attack external stall).
-        assertEquals(2, builders.size());
+        // starve the compute drivers that consume its output (the heap-attack external stall). The third is the
+        // byte cache's fill pool.
+        assertEquals(3, builders.size());
     }
 
-    /** The byte cache's fill pool is registered only on a node with the cache on, after the two pools every node has. */
-    public void testCacheFillPoolRegisteredOnlyWithTheCacheOn() {
-        assumeTrue("requires the byte cache feature flag", DatasetByteCache.FEATURE_FLAG.isEnabled());
+    /** The byte cache's fill pool is registered on every node, as searchable snapshots and stateless register theirs. */
+    public void testCacheFillPoolRegisteredOnEveryNode() {
         EsqlPlugin plugin = new EsqlPlugin();
-        Settings settings = Settings.builder().put(DatasetByteCache.MAX_SIZE.getKey(), "1gb").build();
-        List<ExecutorBuilder<?>> builders = plugin.getExecutorBuilders(settings);
-        assertEquals(3, builders.size());
-        assertTrue(
-            builders.get(2)
-                .getRegisteredSettings()
-                .stream()
-                .anyMatch(s -> s.getKey().equals("thread_pool." + DatasetByteCache.FILL_THREAD_POOL + ".max"))
-        );
-        assertEquals(2, plugin.getExecutorBuilders(Settings.EMPTY).size());
+        for (Settings settings : List.of(Settings.EMPTY, Settings.builder().put(DatasetByteCache.MAX_SIZE.getKey(), "1gb").build())) {
+            List<ExecutorBuilder<?>> builders = plugin.getExecutorBuilders(settings);
+            assertEquals(3, builders.size());
+            assertTrue(
+                builders.get(2)
+                    .getRegisteredSettings()
+                    .stream()
+                    .anyMatch(s -> s.getKey().equals("thread_pool." + DatasetByteCache.FILL_THREAD_POOL + ".max"))
+            );
+        }
     }
 
     public void testExternalIoPoolRegistered() {

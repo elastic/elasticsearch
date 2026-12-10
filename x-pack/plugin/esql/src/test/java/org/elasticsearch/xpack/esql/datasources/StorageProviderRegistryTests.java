@@ -396,7 +396,7 @@ public class StorageProviderRegistryTests extends ESTestCase {
         try (NodeEnvironment environment = singlePathEnvironment()) {
             ThreadPool threadPool = new TestThreadPool(getTestName(), byteCachePools());
             try (
-                DatasetByteCache cache = DatasetByteCache.create(BYTE_CACHE_ON, environment, threadPool, MeterRegistry.NOOP, true);
+                DatasetByteCache cache = DatasetByteCache.create(BYTE_CACHE_ON, environment, threadPool, MeterRegistry.NOOP);
                 StorageProviderRegistry registry = new StorageProviderRegistry(Settings.EMPTY)
             ) {
                 assertNotNull(cache);
@@ -453,7 +453,7 @@ public class StorageProviderRegistryTests extends ESTestCase {
         .build();
 
     private static ExecutorBuilder<?>[] byteCachePools() {
-        return DatasetByteCache.fillExecutorBuilders(BYTE_CACHE_ON, true).toArray(ExecutorBuilder<?>[]::new);
+        return new ExecutorBuilder<?>[] { DatasetByteCache.fillExecutorBuilder(BYTE_CACHE_ON) };
     }
 
     /** The settings planning passes on for a dataset of a data source with these settings. */

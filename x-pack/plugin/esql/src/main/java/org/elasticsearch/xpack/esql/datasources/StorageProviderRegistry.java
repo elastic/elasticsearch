@@ -390,7 +390,8 @@ public class StorageProviderRegistry implements Closeable {
         // Only a data source that asks for it is cached. Local files are on disk already, and their reads are not
         // conditional on the version the key carries.
         DatasetByteCache cache = byteCache;
-        return cache == null || cacheRequested == false || "file".equals(scheme) ? retryable : cache.wrap(retryable);
+        boolean cached = cache != null && cache.enabled() && cacheRequested && "file".equals(scheme) == false;
+        return cached ? cache.wrap(retryable) : retryable;
     }
 
     /**

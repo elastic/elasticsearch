@@ -76,6 +76,8 @@ import org.elasticsearch.plugins.ShutdownAwarePlugin;
 import org.elasticsearch.plugins.SystemIndexPlugin;
 import org.elasticsearch.plugins.spi.SPIClassIterator;
 import org.elasticsearch.rest.RestHandler;
+import org.elasticsearch.env.NodeEnvironment;
+import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.threadpool.ExecutorBuilder;
 import org.elasticsearch.threadpool.FixedExecutorBuilder;
 import org.elasticsearch.threadpool.ScalingExecutorBuilder;
@@ -458,6 +460,16 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
     /** The node's disk cache for dataset reads, or {@code null} when it is off. Closed by {@link #close()}. */
     private volatile DatasetByteCache datasetByteCache;
 
+    // overridable for testing
+    protected DatasetByteCache createDatasetByteCache(
+        Settings settings,
+        NodeEnvironment nodeEnvironment,
+        ThreadPool threadPool,
+        MeterRegistry meterRegistry
+    ) {
+        return DatasetByteCache.create(settings, nodeEnvironment, threadPool, meterRegistry);
+    }
+
     @Override
     public Collection<?> createComponents(PluginServices services) {
         Settings settings = services.clusterService().getSettings();
@@ -622,7 +634,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             // The live flag, not the yml value: setEnabled doubles as the cache's clear operation.
             cacheService::isEnabled
         );
-        datasetByteCache = DatasetByteCache.create(
+        datasetByteCache = createDatasetByteCache(
             settings,
             services.nodeEnvironment(),
             services.threadPool(),
@@ -1150,8 +1162,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 EsExecutors.HotThreadsOnLargeQueueConfig.DISABLED
             )
         );
-        // After the pools above, so that their positions do not depend on whether the cache is on.
-        return CollectionUtils.concatLists(pools, DatasetByteCache.fillExecutorBuilders(settings));
+        return CollectionUtils.appendToCopy(pools, DatasetByteCache.fillExecutorBuilder(settings));
     }
 
     @Override

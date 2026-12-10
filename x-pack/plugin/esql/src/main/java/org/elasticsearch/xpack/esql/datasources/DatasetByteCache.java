@@ -13,6 +13,7 @@ import org.elasticsearch.blobcache.shared.SharedBlobCacheService;
 import org.elasticsearch.blobcache.shared.SharedBytes;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.settings.SettingsException;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
@@ -20,6 +21,7 @@ import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.env.Environment;
 import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
@@ -31,10 +33,8 @@ import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 
-import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.file.Files;
-import java.nio.file.Path;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -42,6 +42,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.LongSupplier;
 
 /**
  * A node-local disk cache for the bytes ES|QL reads from object storage, for every read that goes through a
@@ -57,15 +58,32 @@ public final class DatasetByteCache implements Releasable {
     private static final Logger logger = LogManager.getLogger(DatasetByteCache.class);
 
     /**
-     * Gates the cache: with the flag off its settings are not registered and no node creates it. Snapshot-on, release-off; override in
+     * Gates the cache: with the flag off its settings are not registered, so no node can give it a size. Snapshot-on, release-off; override in
      * release with {@code -Des.esql_external_byte_cache_feature_flag_enabled=true}.
      */
     public static final FeatureFlag FEATURE_FLAG = new FeatureFlag("esql_external_byte_cache");
 
     /** The largest the cache file may be; zero, the default, sets no size. */
-    public static final Setting<ByteSizeValue> MAX_SIZE = Setting.byteSizeSetting(
+    public static final Setting<ByteSizeValue> MAX_SIZE = new Setting<>(
         "esql.external.cache.max_size",
-        ByteSizeValue.ZERO,
+        ByteSizeValue.ZERO.getStringRep(),
+        s -> ByteSizeValue.parseBytesSizeValue(s, "esql.external.cache.max_size"),
+        new Setting.Validator<>() {
+            @Override
+            public void validate(ByteSizeValue value) {}
+
+            @Override
+            public void validate(ByteSizeValue value, Map<Setting<?>, Object> settings, boolean isPresent) {
+                if (value.getBytes() > 0) {
+                    rejectMultipleDataPaths("esql.external.cache.max_size", value.getStringRep(), settings);
+                }
+            }
+
+            @Override
+            public Iterator<Setting<?>> settings() {
+                return List.<Setting<?>>of(Environment.PATH_DATA_SETTING).iterator();
+            }
+        },
         Setting.Property.NodeScope
     );
 
@@ -83,15 +101,40 @@ public final class DatasetByteCache implements Releasable {
 
             @Override
             public void validate(Double value, Map<Setting<?>, Object> settings, boolean isPresent) {
-                if (isPresent && (value <= 0 || value > 1)) {
+                if (isPresent == false) {
+                    return;
+                }
+                if (value <= 0 || value > 1) {
                     throw new IllegalArgumentException(
                         "setting [esql.external.cache.max_size_ratio_to_total_space] must be above 0 and at most 1, got [" + value + "]"
                     );
                 }
+                rejectMultipleDataPaths("esql.external.cache.max_size_ratio_to_total_space", value.toString(), settings);
+            }
+
+            @Override
+            public Iterator<Setting<?>> settings() {
+                return List.<Setting<?>>of(Environment.PATH_DATA_SETTING).iterator();
             }
         },
         Setting.Property.NodeScope
     );
+
+    /**
+     * The blob cache keeps its file in one data path, so, as for its own size setting, a size is refused on a node with several.
+     */
+    private static void rejectMultipleDataPaths(String key, String value, Map<Setting<?>, Object> settings) {
+        @SuppressWarnings("unchecked")
+        List<String> dataPaths = (List<String>) settings.get(Environment.PATH_DATA_SETTING);
+        if (dataPaths.size() > 1) {
+            throw new SettingsException(
+                "setting [{}={}] is not permitted on nodes with multiple data paths [{}]",
+                key,
+                value,
+                String.join(",", dataPaths)
+            );
+        }
+    }
 
     /**
      * The size of one region, the unit the cache allocates and evicts. A miss fetches only the bytes it reads, but they hold a whole
@@ -124,137 +167,63 @@ public final class DatasetByteCache implements Releasable {
         return featureFlag ? List.of(MAX_SIZE, MAX_SIZE_RATIO_TO_TOTAL_SPACE, REGION_SIZE) : List.of();
     }
 
-    private static boolean configured(Settings settings, boolean featureFlag) {
-        return featureFlag && (MAX_SIZE.get(settings).getBytes() > 0 || MAX_SIZE_RATIO_TO_TOTAL_SPACE.exists(settings));
-    }
-
     /**
      * The size of the cache file: {@link #MAX_SIZE}, the share {@link #MAX_SIZE_RATIO_TO_TOTAL_SPACE} gives of {@code totalSpace}, or
      * the smaller of the two when both are set; zero when neither is.
      */
-    static long resolveSize(Settings settings, long totalSpace) {
+    static long resolveSize(Settings settings, LongSupplier totalSpace) {
         long maxSize = MAX_SIZE.get(settings).getBytes();
         if (MAX_SIZE_RATIO_TO_TOTAL_SPACE.exists(settings) == false) {
             return maxSize;
         }
-        long share = (long) (MAX_SIZE_RATIO_TO_TOTAL_SPACE.get(settings) * totalSpace);
+        long share = (long) (MAX_SIZE_RATIO_TO_TOTAL_SPACE.get(settings) * totalSpace.getAsLong());
         return maxSize > 0 ? Math.min(maxSize, share) : share;
     }
 
-    /** The builder of the fill pool, or none when the cache is off: a node without the cache has no use for the pool. */
-    public static List<ExecutorBuilder<?>> fillExecutorBuilders(Settings settings) {
-        return fillExecutorBuilders(settings, FEATURE_FLAG.isEnabled());
-    }
-
-    static List<ExecutorBuilder<?>> fillExecutorBuilders(Settings settings, boolean featureFlag) {
-        if (configured(settings, featureFlag) == false) {
-            return List.of();
-        }
-        return List.of(
-            new ScalingExecutorBuilder(
-                FILL_THREAD_POOL,
-                0,
-                ExternalSourceSettings.externalIoThreads(settings),
-                TimeValue.timeValueSeconds(30),
-                true
-            )
-        );
+    /**
+     * The fill pool, registered on every node as searchable snapshots and stateless register the pools of their caches: it scales from
+     * zero, so a node whose cache has no size pays nothing for it. It rejects after shutdown, so a read waiting for a region to fill
+     * is failed rather than left waiting for a fill that will never run.
+     */
+    public static ExecutorBuilder<?> fillExecutorBuilder(Settings settings) {
+        return new ScalingExecutorBuilder(FILL_THREAD_POOL, 0, ExternalSourceSettings.externalIoThreads(settings), TimeValue.timeValueSeconds(30), true);
     }
 
     /**
-     * Builds the cache from node settings, or returns {@code null} when it is off or cannot run on this node. The cache is an
-     * optimisation, so a node that cannot have one starts without it. A node without one deletes the cache file an earlier start
-     * left, so turning the cache off gives its disk space back.
+     * Builds the cache from node settings, as searchable snapshots and stateless build theirs: on every node, with a size of zero
+     * when neither size setting is set, in which case the blob cache creates no file and deletes the one an earlier start left. A
+     * failure to create it, such as too little free space for the file, fails the node's start, as it does for them.
      */
-    @Nullable
-    public static DatasetByteCache create(
-        Settings settings,
-        NodeEnvironment environment,
-        ThreadPool threadPool,
-        MeterRegistry meterRegistry
-    ) {
-        return create(settings, environment, threadPool, meterRegistry, FEATURE_FLAG.isEnabled());
-    }
-
-    @Nullable
-    static DatasetByteCache create(
-        Settings settings,
-        NodeEnvironment environment,
-        ThreadPool threadPool,
-        MeterRegistry meterRegistry,
-        boolean featureFlag
-    ) {
-        if (configured(settings, featureFlag) == false) {
-            deleteCacheFile(environment);
-            return null;
-        }
-        // The blob cache checks for one data path only with an assertion, and with assertions off would use the first.
-        if (environment.nodeDataPaths().length != 1) {
-            logger.warn(
-                "ES|QL external byte cache is disabled: it needs exactly one data path, the node has [{}]",
-                environment.nodeDataPaths().length
-            );
-            deleteCacheFile(environment);
-            return null;
-        }
-        final ByteSizeValue size;
-        try {
-            size = ByteSizeValue.ofBytes(resolveSize(settings, SharedBlobCacheService.totalFsSize(environment)));
-        } catch (RuntimeException e) {
-            logger.warn("ES|QL external byte cache is disabled: the size of the data path's filesystem could not be read", e);
-            deleteCacheFile(environment);
-            return null;
-        }
+    public static DatasetByteCache create(Settings settings, NodeEnvironment environment, ThreadPool threadPool, MeterRegistry meterRegistry) {
+        ByteSizeValue size = ByteSizeValue.ofBytes(resolveSize(settings, () -> SharedBlobCacheService.totalFsSize(environment)));
         ByteSizeValue regionSize = REGION_SIZE.get(settings);
-        if (size.getBytes() < regionSize.getBytes()) {
-            logger.warn("ES|QL external byte cache is disabled: its size [{}] is below one region [{}]", size, regionSize);
-            deleteCacheFile(environment);
-            return null;
-        }
-        // The blob cache gets settings of its own, not this node's: its size validator admits a positive size only on nodes with the
-        // frozen, search or indexing role, and this cache serves ES|QL on any node, so the validator must see the default roles.
+        // The blob cache reads its configuration from its own settings, which on this node belong to searchable snapshots and
+        // stateless, so it gets settings of its own built from this cache's. Their validators do not see them: this cache's own
+        // settings carry the checks that apply to it.
         Settings shared = Settings.builder()
             .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), size.getStringRep())
             .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), regionSize.getStringRep())
             .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), regionSize.getStringRep())
             .build();
-        try {
-            Executor fillExecutor = threadPool.executor(FILL_THREAD_POOL);
-            SharedBlobCacheService<ByteCacheKey> service = new SharedBlobCacheService<>(
-                environment,
-                shared,
-                threadPool,
-                fillExecutor,
-                BlobCacheMetrics.NOOP,
-                System::nanoTime,
-                new DefaultEvictionPolicy<>(),
-                CACHE_FILE_NAME
-            );
+        Executor fillExecutor = threadPool.executor(FILL_THREAD_POOL);
+        SharedBlobCacheService<ByteCacheKey> service = new SharedBlobCacheService<>(
+            environment,
+            shared,
+            threadPool,
+            fillExecutor,
+            BlobCacheMetrics.NOOP,
+            System::nanoTime,
+            new DefaultEvictionPolicy<>(),
+            CACHE_FILE_NAME
+        );
+        long fillHeap = JvmInfo.jvmInfo().getMem().getHeapMax().getBytes() / 32;
+        DatasetByteCache cache = new DatasetByteCache(service, fillExecutor, FILL_THREAD_POOL, threadPool.getThreadContext(), fillHeap);
+        DatasetByteCacheMetrics.register(meterRegistry, cache);
+        if (cache.enabled()) {
             logger.info("ES|QL external byte cache enabled: size [{}], region size [{}]", size, regionSize);
-            long fillHeap = JvmInfo.jvmInfo().getMem().getHeapMax().getBytes() / 32;
-            DatasetByteCache cache = new DatasetByteCache(service, fillExecutor, FILL_THREAD_POOL, threadPool.getThreadContext(), fillHeap);
-            cache.countersLog = threadPool.scheduleWithFixedDelay(
-                cache::logCountersIfChanged,
-                TimeValue.timeValueMinutes(1),
-                threadPool.generic()
-            );
-            DatasetByteCacheMetrics.register(meterRegistry, cache);
-            return cache;
-        } catch (RuntimeException e) {
-            logger.warn("ES|QL external byte cache is disabled: it could not be created", e);
-            deleteCacheFile(environment);
-            return null;
+            cache.countersLog = threadPool.scheduleWithFixedDelay(cache::logCountersIfChanged, TimeValue.timeValueMinutes(1), threadPool.generic());
         }
-    }
-
-    private static void deleteCacheFile(NodeEnvironment environment) {
-        for (Path path : environment.nodeDataPaths()) {
-            try {
-                Files.deleteIfExists(path.resolve(CACHE_FILE_NAME));
-            } catch (IOException e) {
-                logger.warn(() -> "could not delete the unused ES|QL external byte cache file in [" + path + "]", e);
-            }
-        }
+        return cache;
     }
 
     private final SharedBlobCacheService<ByteCacheKey> service;
@@ -289,6 +258,11 @@ public final class DatasetByteCache implements Releasable {
         this.maxFillHeap = maxFillHeap;
         // Regions are allocated whole: the service has cacheSize / regionSize of them, so the space it can use may be less than the size.
         this.usableCapacity = (service.getCacheSize() / service.getRegionSize()) * service.getRegionSize();
+    }
+
+    /** Whether the cache has room for a region: one whose size is zero, or below one region, holds nothing and is not read through. */
+    public boolean enabled() {
+        return usableCapacity > 0;
     }
 
     /** Wraps a provider so that the objects it opens read through this cache. */

@@ -9,7 +9,9 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.apache.logging.log4j.Level;
 import org.elasticsearch.blobcache.shared.SharedBlobCacheService;
+import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.settings.SettingsException;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.env.NodeEnvironment;
@@ -26,6 +28,7 @@ import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -42,32 +45,21 @@ public class DatasetByteCacheTests extends ESTestCase {
 
     public void testOffByDefault() throws Exception {
         assertEquals(0L, DatasetByteCache.MAX_SIZE.get(Settings.EMPTY).getBytes());
-        assertEquals(0L, DatasetByteCache.resolveSize(Settings.EMPTY, ByteSizeValue.ofTb(1).getBytes()));
-        assertTrue("no fill pool without the cache", DatasetByteCache.fillExecutorBuilders(Settings.EMPTY).isEmpty());
+        assertEquals(0L, DatasetByteCache.resolveSize(Settings.EMPTY, () -> ByteSizeValue.ofTb(1).getBytes()));
         try (NodeEnvironment environment = singlePathEnvironment()) {
-            ThreadPool threadPool = new TestThreadPool(getTestName());
-            try {
-                assertNull(DatasetByteCache.create(Settings.EMPTY, environment, threadPool, MeterRegistry.NOOP));
+            ThreadPool threadPool = new TestThreadPool(getTestName(), fillPools(Settings.EMPTY));
+            try (DatasetByteCache cache = DatasetByteCache.create(Settings.EMPTY, environment, threadPool, MeterRegistry.NOOP)) {
+                assertFalse(cache.enabled());
+                assertFalse(Files.exists(environment.nodeDataPaths()[0].resolve(DatasetByteCache.CACHE_FILE_NAME)));
             } finally {
                 terminate(threadPool);
             }
         }
     }
 
-    /** With the feature flag off the cache has no settings, no fill pool and no file, whatever its size is set to. */
-    public void testFeatureFlagOff() throws Exception {
+    /** With the feature flag off the cache has no settings, so a node cannot give it a size. */
+    public void testFeatureFlagOff() {
         assertTrue(DatasetByteCache.settings(false).isEmpty());
-        assertTrue(DatasetByteCache.fillExecutorBuilders(ENABLED, false).isEmpty());
-        try (NodeEnvironment environment = singlePathEnvironment()) {
-            // With the fill pool there, so that only the flag stops the cache from starting.
-            ThreadPool threadPool = new TestThreadPool(getTestName(), fillPools(ENABLED));
-            try {
-                assertNull(DatasetByteCache.create(ENABLED, environment, threadPool, MeterRegistry.NOOP, false));
-                assertFalse(Files.exists(environment.nodeDataPaths()[0].resolve(DatasetByteCache.CACHE_FILE_NAME)));
-            } finally {
-                terminate(threadPool);
-            }
-        }
     }
 
     public void testSettingsRegisteredWithTheFeatureFlagOn() {
@@ -79,13 +71,13 @@ public class DatasetByteCacheTests extends ESTestCase {
 
     public void testSizeFromMaxSizeAlone() {
         Settings settings = Settings.builder().put(DatasetByteCache.MAX_SIZE.getKey(), "200gb").build();
-        assertEquals(ByteSizeValue.ofGb(200).getBytes(), DatasetByteCache.resolveSize(settings, ByteSizeValue.ofTb(1).getBytes()));
+        assertEquals(ByteSizeValue.ofGb(200).getBytes(), DatasetByteCache.resolveSize(settings, () -> ByteSizeValue.ofTb(1).getBytes()));
     }
 
     /** The ratio is a share of the filesystem's total size, as ClickHouse's {@code max_size_ratio_to_total_space} is. */
     public void testSizeFromRatioAlone() {
         Settings settings = Settings.builder().put(DatasetByteCache.MAX_SIZE_RATIO_TO_TOTAL_SPACE.getKey(), 0.25).build();
-        assertEquals(ByteSizeValue.ofGb(250).getBytes(), DatasetByteCache.resolveSize(settings, ByteSizeValue.ofGb(1000).getBytes()));
+        assertEquals(ByteSizeValue.ofGb(250).getBytes(), DatasetByteCache.resolveSize(settings, () -> ByteSizeValue.ofGb(1000).getBytes()));
     }
 
     public void testSizeFromBothIsTheSmaller() {
@@ -93,8 +85,8 @@ public class DatasetByteCacheTests extends ESTestCase {
             .put(DatasetByteCache.MAX_SIZE.getKey(), "200gb")
             .put(DatasetByteCache.MAX_SIZE_RATIO_TO_TOTAL_SPACE.getKey(), 0.5)
             .build();
-        assertEquals("the size is smaller", ByteSizeValue.ofGb(200).getBytes(), DatasetByteCache.resolveSize(settings, 1L << 40));
-        assertEquals("the share is smaller", ByteSizeValue.ofGb(100).getBytes(), DatasetByteCache.resolveSize(settings, 200L << 30));
+        assertEquals("the size is smaller", ByteSizeValue.ofGb(200).getBytes(), DatasetByteCache.resolveSize(settings, () -> 1L << 40));
+        assertEquals("the share is smaller", ByteSizeValue.ofGb(100).getBytes(), DatasetByteCache.resolveSize(settings, () -> 200L << 30));
     }
 
     public void testRatioOutOfRangeIsRejected() {
@@ -115,7 +107,7 @@ public class DatasetByteCacheTests extends ESTestCase {
         try (NodeEnvironment environment = singlePathEnvironment()) {
             long total = SharedBlobCacheService.totalFsSize(environment);
             Settings settings = Settings.builder().put(DatasetByteCache.MAX_SIZE_RATIO_TO_TOTAL_SPACE.getKey(), 0.001).build();
-            assertEquals((long) (0.001 * total), DatasetByteCache.resolveSize(settings, total));
+            assertEquals((long) (0.001 * total), DatasetByteCache.resolveSize(settings, () -> total));
         }
     }
 
@@ -128,7 +120,7 @@ public class DatasetByteCacheTests extends ESTestCase {
             Settings settings = Settings.builder().put(ENABLED).putList("node.roles", roles).build();
             try (NodeEnvironment environment = singlePathEnvironment()) {
                 ThreadPool threadPool = new TestThreadPool(getTestName(), fillPools(settings));
-                try (DatasetByteCache cache = DatasetByteCache.create(settings, environment, threadPool, MeterRegistry.NOOP, true)) {
+                try (DatasetByteCache cache = DatasetByteCache.create(settings, environment, threadPool, MeterRegistry.NOOP)) {
                     assertNotNull("roles " + roles, cache);
                 } finally {
                     terminate(threadPool);
@@ -142,7 +134,7 @@ public class DatasetByteCacheTests extends ESTestCase {
         RecordingMeterRegistry registry = new RecordingMeterRegistry();
         try (NodeEnvironment environment = singlePathEnvironment()) {
             ThreadPool threadPool = new TestThreadPool(getTestName(), fillPools(ENABLED));
-            try (DatasetByteCache cache = DatasetByteCache.create(ENABLED, environment, threadPool, registry, true)) {
+            try (DatasetByteCache cache = DatasetByteCache.create(ENABLED, environment, threadPool, registry)) {
                 assertNotNull(cache);
                 cache.counters().asyncHits.add(3);
                 cache.counters().blockingHits.add(1);
@@ -168,16 +160,51 @@ public class DatasetByteCacheTests extends ESTestCase {
         }
     }
 
-    /** A node without the cache registers no instrument. */
-    public void testCacheOffRegistersNoMetrics() throws Exception {
+    /** A node without a cache size reports its metrics as every node does, with a size of zero. */
+    public void testCacheOffReportsASizeOfZero() throws Exception {
         RecordingMeterRegistry registry = new RecordingMeterRegistry();
         try (NodeEnvironment environment = singlePathEnvironment()) {
-            ThreadPool threadPool = new TestThreadPool(getTestName());
+            ThreadPool threadPool = new TestThreadPool(getTestName(), fillPools(Settings.EMPTY));
+            try (DatasetByteCache cache = DatasetByteCache.create(Settings.EMPTY, environment, threadPool, registry)) {
+                assertFalse(cache.enabled());
+                registry.getRecorder().collect();
+                assertEquals(0L, sum(registry, InstrumentType.LONG_ASYNC_GAUGE, DatasetByteCacheMetrics.SIZE));
+                assertEquals(0L, sum(registry, InstrumentType.LONG_ASYNC_COUNTER, DatasetByteCacheMetrics.HITS));
+            } finally {
+                terminate(threadPool);
+            }
+        }
+    }
+
+    /** As for the blob cache's own size setting, a size is refused on a node with several data paths, and no size is not. */
+    public void testSizeOnSeveralDataPathsIsRejected() {
+        Settings twoPaths = Settings.builder().putList(Environment.PATH_DATA_SETTING.getKey(), "/a", "/b").build();
+        for (Setting<?> setting : List.of(DatasetByteCache.MAX_SIZE, DatasetByteCache.MAX_SIZE_RATIO_TO_TOTAL_SPACE)) {
+            String value = setting == DatasetByteCache.MAX_SIZE ? "10gb" : "0.5";
+            Settings settings = Settings.builder().put(twoPaths).put(setting.getKey(), value).build();
+            SettingsException e = expectThrows(SettingsException.class, () -> setting.get(settings));
+            assertEquals(
+                "setting [" + setting.getKey() + "=" + value + "] is not permitted on nodes with multiple data paths [/a,/b]",
+                e.getMessage()
+            );
+        }
+        assertEquals(0L, DatasetByteCache.MAX_SIZE.get(twoPaths).getBytes());
+        assertEquals(0L, DatasetByteCache.MAX_SIZE.get(Settings.builder().put(twoPaths).put(DatasetByteCache.MAX_SIZE.getKey(), "0b").build()).getBytes());
+    }
+
+    /** As for searchable snapshots and stateless, a cache that cannot be created fails the node's start rather than going missing. */
+    public void testACacheThatCannotBeCreatedFails() throws Exception {
+        try (NodeEnvironment environment = singlePathEnvironment()) {
+            // Larger than the whole filesystem, so the blob cache finds too little free space for the file.
+            long tooLarge = SharedBlobCacheService.totalFsSize(environment) + ByteSizeValue.ofGb(1).getBytes();
+            Settings settings = Settings.builder().put(DatasetByteCache.MAX_SIZE.getKey(), tooLarge + "b").build();
+            ThreadPool threadPool = new TestThreadPool(getTestName(), fillPools(settings));
             try {
-                assertNull(DatasetByteCache.create(Settings.EMPTY, environment, threadPool, registry, true));
-                for (InstrumentType type : InstrumentType.values()) {
-                    assertTrue(type.toString(), registry.getRecorder().getRegisteredMetrics(type).isEmpty());
-                }
+                UncheckedIOException e = expectThrows(
+                    UncheckedIOException.class,
+                    () -> DatasetByteCache.create(settings, environment, threadPool, MeterRegistry.NOOP)
+                );
+                assertTrue(e.getMessage(), e.getMessage().contains("Not enough free space"));
             } finally {
                 terminate(threadPool);
             }
@@ -194,12 +221,14 @@ public class DatasetByteCacheTests extends ESTestCase {
             Path file = environment.nodeDataPaths()[0].resolve(DatasetByteCache.CACHE_FILE_NAME);
             ThreadPool threadPool = new TestThreadPool(getTestName(), fillPools(ENABLED));
             try {
-                DatasetByteCache cache = DatasetByteCache.create(ENABLED, environment, threadPool, MeterRegistry.NOOP, true);
+                DatasetByteCache cache = DatasetByteCache.create(ENABLED, environment, threadPool, MeterRegistry.NOOP);
                 assertNotNull(cache);
                 cache.close();
                 Files.write(file, new byte[] { 1, 2, 3 });
 
-                assertNull(DatasetByteCache.create(Settings.EMPTY, environment, threadPool, MeterRegistry.NOOP));
+                try (DatasetByteCache off = DatasetByteCache.create(Settings.EMPTY, environment, threadPool, MeterRegistry.NOOP)) {
+                    assertFalse(off.enabled());
+                }
                 assertFalse("the cache file is deleted", Files.exists(file));
             } finally {
                 terminate(threadPool);
@@ -212,7 +241,7 @@ public class DatasetByteCacheTests extends ESTestCase {
         assertEquals(1, pools.length);
         try (NodeEnvironment environment = singlePathEnvironment()) {
             ThreadPool threadPool = new TestThreadPool(getTestName(), pools);
-            try (DatasetByteCache cache = DatasetByteCache.create(ENABLED, environment, threadPool, MeterRegistry.NOOP, true)) {
+            try (DatasetByteCache cache = DatasetByteCache.create(ENABLED, environment, threadPool, MeterRegistry.NOOP)) {
                 assertNotNull(cache);
                 assertNotNull(threadPool.executor(DatasetByteCache.FILL_THREAD_POOL));
                 assertTrue(Files.exists(environment.nodeDataPaths()[0].resolve(DatasetByteCache.CACHE_FILE_NAME)));
@@ -227,7 +256,7 @@ public class DatasetByteCacheTests extends ESTestCase {
     public void testCountersAreLoggedAtDebugWhenTheyChange() throws Exception {
         try (NodeEnvironment environment = singlePathEnvironment()) {
             ThreadPool threadPool = new TestThreadPool(getTestName(), fillPools(ENABLED));
-            try (DatasetByteCache cache = DatasetByteCache.create(ENABLED, environment, threadPool, MeterRegistry.NOOP, true)) {
+            try (DatasetByteCache cache = DatasetByteCache.create(ENABLED, environment, threadPool, MeterRegistry.NOOP)) {
                 assertNotNull(cache);
                 cache.counters().fillRequests.increment();
                 try (MockLog mockLog = MockLog.capture(DatasetByteCache.class)) {
@@ -270,6 +299,6 @@ public class DatasetByteCacheTests extends ESTestCase {
     }
 
     private static ExecutorBuilder<?>[] fillPools(Settings settings) {
-        return DatasetByteCache.fillExecutorBuilders(settings, true).toArray(ExecutorBuilder<?>[]::new);
+        return new ExecutorBuilder<?>[] { DatasetByteCache.fillExecutorBuilder(settings) };
     }
 }

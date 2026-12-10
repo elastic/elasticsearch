@@ -323,17 +323,22 @@ public abstract class CrossIndexModeGenerativeRestRunner extends GenerativeRestT
                     surviving.add(REF_PREFIX + dataset.indexName());
                     logger.info("Cross-mode: loaded dataset [{}] as ref+cand", dataset.indexName());
                 } catch (Exception e) {
-                    // Delete the ref_ index so it does not appear in wildcard patterns like
-                    // ref_* and cause schema divergences with the cand_ side.
+                    // Delete both indices so neither appears in wildcard patterns like ref_* / cand_* and causes schema divergences.
+                    // The cand_ index can exist despite the failure: it is created before its documents are loaded,
+                    // so a failure while loading leaves it behind.
                     logger.info(
-                        "Cross-mode: skipping dataset [{}] (cand creation failed), deleting orphaned ref index: {}",
+                        "Cross-mode: skipping dataset [{}] (cand creation failed), deleting orphaned indices: {}",
                         dataset.indexName(),
                         e.getMessage()
                     );
-                    try {
-                        deleteIndex(ref.indexName());
-                    } catch (Exception de) {
-                        logger.warn("Cross-mode: failed to delete orphaned ref index [{}]: {}", ref.indexName(), de.getMessage());
+                    for (String index : List.of(ref.indexName(), cand.indexName())) {
+                        try {
+                            if (indexExists(index)) {
+                                deleteIndex(index);
+                            }
+                        } catch (Exception de) {
+                            logger.warn("Cross-mode: failed to delete orphaned index [{}]: {}", index, de.getMessage());
+                        }
                     }
                 }
             }

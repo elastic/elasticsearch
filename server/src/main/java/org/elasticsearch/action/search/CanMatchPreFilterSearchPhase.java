@@ -98,8 +98,8 @@ final class CanMatchPreFilterSearchPhase {
      * from iterators and counted in {@link CanMatchResult#skippedByClusterAlias()}.
      */
     private final boolean includeSkippedShardsInIterators;
-    private final LongAdder canMatchResultBytesRead = new LongAdder();
-    private final LongAdder canMatchRequestBytesWritten = new LongAdder();
+    private final LongAdder canMatchResultBytesRead;
+    private final LongAdder canMatchRequestBytesWritten;
 
     private CanMatchPreFilterSearchPhase(
         Logger logger,
@@ -115,8 +115,12 @@ final class CanMatchPreFilterSearchPhase {
         boolean requireAtLeastOneMatch,
         CoordinatorRewriteContextProvider coordinatorRewriteContextProvider,
         boolean includeSkippedShardsInIterators,
+        LongAdder canMatchResultBytesRead,
+        LongAdder canMatchRequestBytesWritten,
         ActionListener<CanMatchResult> listener
     ) {
+        this.canMatchResultBytesRead = canMatchResultBytesRead;
+        this.canMatchRequestBytesWritten = canMatchRequestBytesWritten;
         this.logger = logger;
         this.searchTransportService = searchTransportService;
         this.nodeIdToConnection = nodeIdToConnection;
@@ -171,21 +175,25 @@ final class CanMatchPreFilterSearchPhase {
         }
         final SubscribableListener<CanMatchResult> listener = new SubscribableListener<>();
         long phaseStartTimeInNanos = System.nanoTime();
+        final LongAdder canMatchResultBytesRead = new LongAdder();
+        final LongAdder canMatchRequestBytesWritten = new LongAdder();
 
-        listener.addListener(new ActionListener<>() {
-            @Override
-            public void onResponse(CanMatchResult canMatchResult) {
-                searchResponseMetrics.recordSearchPhaseDuration(
-                    PHASE_NAME,
-                    System.nanoTime() - phaseStartTimeInNanos,
-                    searchRequestAttributes
-                );
+        // Callers start the next search phase from the returned listener, after which the search can respond at any time. So the
+        // metrics are recorded before the returned listener is completed. Recording them from another listener subscribed to it is
+        // not enough: a caller that subscribes while it is being completed is notified right away, possibly before that listener.
+        // Failed phases record neither duration nor bytes.
+        final ActionListener<CanMatchResult> phaseListener = listener.delegateFailure((l, canMatchResult) -> {
+            searchResponseMetrics.recordSearchPhaseDuration(PHASE_NAME, System.nanoTime() - phaseStartTimeInNanos, searchRequestAttributes);
+            long resultBytes = canMatchResultBytesRead.sumThenReset();
+            long requestBytes = canMatchRequestBytesWritten.sumThenReset();
+            if (resultBytes > 0) {
+                assert requestBytes > 0 : "successful responses from remote nodes must have corresponding request bytes set";
+                searchResponseMetrics.recordSearchPhaseShardResultBytes(PHASE_NAME, resultBytes, searchRequestAttributes);
             }
-
-            @Override
-            public void onFailure(Exception e) {
-                // do not record duration of failed phases
+            if (requestBytes > 0) {
+                searchResponseMetrics.recordSearchPhaseShardRequestBytes(PHASE_NAME, requestBytes, searchRequestAttributes);
             }
+            l.onResponse(canMatchResult);
         });
 
         // Note that the search is failed when this task is rejected by the executor
@@ -215,27 +223,10 @@ final class CanMatchPreFilterSearchPhase {
                     requireAtLeastOneMatch,
                     coordinatorRewriteContextProvider,
                     includeSkippedShardsInIterators,
-                    listener
+                    canMatchResultBytesRead,
+                    canMatchRequestBytesWritten,
+                    phaseListener
                 );
-                listener.addListener(new ActionListener<>() {
-                    @Override
-                    public void onResponse(CanMatchResult canMatchResult) {
-                        long resultBytes = phase.canMatchResultBytesRead.sumThenReset();
-                        long requestBytes = phase.canMatchRequestBytesWritten.sumThenReset();
-                        if (resultBytes > 0) {
-                            assert requestBytes > 0 : "successful responses from remote nodes must have corresponding request bytes set";
-                            searchResponseMetrics.recordSearchPhaseShardResultBytes(PHASE_NAME, resultBytes, searchRequestAttributes);
-                        }
-                        if (requestBytes > 0) {
-                            searchResponseMetrics.recordSearchPhaseShardRequestBytes(PHASE_NAME, requestBytes, searchRequestAttributes);
-                        }
-                    }
-
-                    @Override
-                    public void onFailure(Exception e) {
-                        // do not record bytes of failed phases
-                    }
-                });
                 phase.runCoordinatorRewritePhase();
             }
         });

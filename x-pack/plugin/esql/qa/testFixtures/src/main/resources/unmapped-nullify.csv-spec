@@ -2180,3 +2180,45 @@ emp_no:integer | language_name:keyword | foo:null
 10003          | German                | null
 10005          | English               | null
 ;
+
+nullifySubqueryJoinUnmappedFieldDroppedInSubquery
+required_capability: join_on_subquery
+required_capability: join_on_subquery_unmapped_fields
+
+SET unmapped_fields="nullify"\;
+FROM employees
+| EVAL language_code = languages
+| LEFT OUTER JOIN (FROM languages | EVAL right_foo = foo | DROP foo) ON language_code
+| KEEP emp_no, language_name, right_foo
+| SORT emp_no
+| LIMIT 3
+;
+
+emp_no:integer | language_name:keyword | right_foo:null
+10001          | French                | null
+10002          | null                  | null
+10003          | German                | null
+;
+
+nullifySubqueryJoinInOneForkBranch
+required_capability: join_on_subquery
+required_capability: join_on_subquery_unmapped_fields
+required_capability: fork_v9
+
+SET unmapped_fields="nullify"\;
+FROM partial_mapping_sample_data
+| WHERE message LIKE "Connected*"
+| FORK (EVAL k = "1" | LEFT OUTER JOIN (FROM partial_mapping_sample_data | WHERE message == "42" | EVAL k = "1" | KEEP k, unmapped_message) ON k)
+       (WHERE true)
+| KEEP message, unmapped_message, _fork
+| SORT _fork, message
+;
+
+message:keyword        | unmapped_message:null | _fork:keyword
+Connected to 10.1.0.1! | null                  | fork1
+Connected to 10.1.0.2! | null                  | fork1
+Connected to 10.1.0.3! | null                  | fork1
+Connected to 10.1.0.1! | null                  | fork2
+Connected to 10.1.0.2! | null                  | fork2
+Connected to 10.1.0.3! | null                  | fork2
+;

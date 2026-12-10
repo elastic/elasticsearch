@@ -52,6 +52,7 @@ import org.elasticsearch.xpack.esql.EsqlStreamTestUtils.Terminal;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.plugin.ComputeService;
 import org.elasticsearch.xpack.esql.plugin.DataNodeComputeResponses;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.plugin.TransportEsqlQueryAction;
 import org.junit.After;
 import org.junit.Before;
@@ -806,6 +807,7 @@ public class EsqlStreamDisruptionIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testDataNodeRequestsUnderNetworkDelayYieldFooter() throws Exception {
+        assumeTrue("requires query pragmas for open_exchange_before_data_request", canUseQueryPragmas());
         Set<String> dataNodes = new HashSet<>(List.of(internalCluster().getNodeNames()));
         dataNodes.remove(coordinatingNode);
         ServiceDisruptionScheme delay = installDisruption(
@@ -826,7 +828,15 @@ public class EsqlStreamDisruptionIT extends AbstractEsqlIntegTestCase {
                 });
         }
 
-        StreamOutcome outcome = stream(streamBody("FROM " + STREAM_INDEX + " | LIMIT 1000"), null);
+        // The delay is armed on the open-exchange, which the coordinator only sends when it opens the exchange first.
+        String body;
+        try (XContentBuilder builder = JsonXContent.contentBuilder()) {
+            builder.startObject().field("query", "FROM " + STREAM_INDEX + " | LIMIT 1000");
+            builder.startObject("pragma").field(QueryPragmas.OPEN_EXCHANGE_BEFORE_DATA_REQUEST.getKey(), true).endObject();
+            builder.field("accept_pragma_risks", true);
+            body = Strings.toString(builder.endObject());
+        }
+        StreamOutcome outcome = stream(body, null);
 
         assertTrue("the delay must have been armed", armed.get());
         assertServerFullyCleanedUp();

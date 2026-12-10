@@ -3657,8 +3657,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * predicate is still applied per row.
      *
      * <p>The DICTIONARY level reads only the columns in {@code dictionaryColumns} (or, when that
-     * list is null, the columns {@link DictionaryPruning#columns} selects) and probes them with
-     * parquet-mr's {@code DictionaryFilter}. That set includes a large dictionary and a range
+     * list is null, the columns {@link DictionaryPruning#columns} selects). An equality or a small
+     * {@code IN} scans the dictionary bytes; every other shape uses parquet-mr's {@code DictionaryFilter}.
+     * The probed columns include a large dictionary and a range
      * whose min/max does not already decide the leaf. An exact numeric bound that already
      * matches, and a bound that contains every value, are left unread. Preload fetched the same
      * pages. On the pushed-expressions path a column that

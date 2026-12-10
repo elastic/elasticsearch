@@ -104,14 +104,6 @@ public class ApproximationPlan {
     public static final String BUCKET_NAME_PART = "bucket";
 
     /**
-     * Reduced t-digest compression used for internal approximation bucket columns.
-     * Bucket columns only need rough quantile estimates for BCa bootstrap CI computation,
-     * so full compression is unnecessary and wastes significant memory.
-     */
-    // visible for testing
-    static final double PERCENTILE_BUCKET_TDIGEST_STATE_COMPRESSION = QuantileStates.DEFAULT_COMPRESSION / 10.0;
-
-    /**
      * The number of times (trials) the sampled rows are divided into buckets.
      */
     public static final int TRIAL_COUNT = 2;
@@ -120,6 +112,14 @@ public class ApproximationPlan {
      * The number of buckets to use for computing confidence intervals.
      */
     public static final int BUCKET_COUNT = 16;
+
+    /**
+     * Reduced t-digest compression used for internal approximation bucket columns.
+     * Bucket columns only need rough quantile estimates for BCa bootstrap CI computation,
+     * so full compression is unnecessary and wastes significant memory.
+     */
+    // visible for testing
+    static final double PERCENTILE_BUCKET_TDIGEST_STATE_COMPRESSION = QuantileStates.DEFAULT_COMPRESSION / 10.0;
 
     /**
      * For grouped statistics (STATS ... BY), a grouping needs at least this
@@ -908,5 +908,4 @@ public class ApproximationPlan {
         }
         return confidenceIntervalsAndCertified;
     }
-
 }

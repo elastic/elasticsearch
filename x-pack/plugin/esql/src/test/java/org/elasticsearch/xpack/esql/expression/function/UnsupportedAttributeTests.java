@@ -7,8 +7,6 @@
 
 package org.elasticsearch.xpack.esql.expression.function;
 
-import org.elasticsearch.TransportVersion;
-import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -34,7 +32,7 @@ public class UnsupportedAttributeTests extends AbstractNamedExpressionSerializat
         UnsupportedEsField field = randomUnsupportedEsField(4);
         String customMessage = randomBoolean() ? null : randomAlphaOfLength(9);
         NameId id = new NameId();
-        return new UnsupportedAttribute(Source.EMPTY, qualifier, name, field, customMessage, id, randomBoolean());
+        return new UnsupportedAttribute(Source.EMPTY, qualifier, name, field, customMessage, id);
     }
 
     @Override
@@ -57,10 +55,9 @@ public class UnsupportedAttributeTests extends AbstractNamedExpressionSerializat
         return new UnsupportedAttribute(source, qualifier, name, field, customMessage, id, alwaysNull);
     }
 
-    public void testBackcompatSerializationDropsAlwaysNull() throws IOException {
-        TransportVersion oldVersion = TransportVersionUtils.getPreviousVersion(UnsupportedAttribute.ESQL_UNSUPPORTED_ATTRIBUTE_ALWAYS_NULL);
+    public void testSerializationDoesNotCarryAlwaysNull() throws IOException {
         UnsupportedAttribute attribute = randomUnsupportedAttribute().withAlwaysNull(true);
-        UnsupportedAttribute copy = copyInstance(attribute, oldVersion);
+        UnsupportedAttribute copy = copyInstance(attribute);
         assertThat(copy.isAlwaysNull(), is(false));
         assertThat(copy, equalTo(attribute.withAlwaysNull(false)));
     }

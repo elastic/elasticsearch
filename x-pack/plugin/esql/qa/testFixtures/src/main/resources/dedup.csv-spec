@@ -510,3 +510,80 @@ c:long
 0
 ;
 
+
+
+dedupKeepsRowsThatDifferInAVisibleColumnNextToAnUnsupportedOne
+required_capability: dedup_command
+
+FROM client_cidr
+| KEEP env, client_cidr
+| DEDUP
+| STATS c = COUNT(*)
+;
+
+c:long
+3
+;
+
+
+dedupIgnoresUnsupportedColumnMissingFromAnotherSubquery
+required_capability: dedup_command
+required_capability: subquery_in_from_command
+
+FROM (FROM client_cidr | KEEP env, client_cidr), (FROM client_cidr | KEEP env)
+| DEDUP
+| STATS c = COUNT(*)
+;
+
+c:long
+3
+;
+
+
+dedupComparesTheForkColumnAndIgnoresUnsupportedColumn
+required_capability: dedup_command
+required_capability: fork_v9
+
+FROM client_cidr
+| WHERE env == "QA"
+| KEEP env, client_cidr
+| FORK (WHERE true) (WHERE true)
+| DEDUP
+| STATS c = COUNT(*)
+;
+
+c:long
+2
+;
+
+
+dedupComparesNullifiedUnmappedField
+required_capability: dedup_command
+required_capability: optional_fields_nullify_tech_preview
+
+SET unmapped_fields="nullify"\;
+FROM client_cidr
+| KEEP env, no_such_field
+| DEDUP
+| STATS c = COUNT(*)
+;
+
+c:long
+3
+;
+
+
+dedupOnlyNullifiedUnmappedFieldKeepsOneRow
+required_capability: dedup_command
+required_capability: optional_fields_nullify_tech_preview
+
+SET unmapped_fields="nullify"\;
+FROM client_cidr
+| KEEP no_such_field
+| DEDUP
+| STATS c = COUNT(*)
+;
+
+c:long
+1
+;

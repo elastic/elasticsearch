@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.core.expression;
 
-import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -46,10 +45,6 @@ public final class UnsupportedAttribute extends FieldAttribute implements Unreso
         Expression.class,
         ENTRY.name,
         UnsupportedAttribute::readFrom
-    );
-
-    public static final TransportVersion ESQL_UNSUPPORTED_ATTRIBUTE_ALWAYS_NULL = TransportVersion.fromName(
-        "esql_unsupported_attribute_always_null"
     );
 
     private final boolean hasCustomMessage; // TODO remove me and just use message != null?
@@ -112,9 +107,8 @@ public final class UnsupportedAttribute extends FieldAttribute implements Unreso
         UnsupportedEsField field = EsField.readFrom(in);
         String message = in.readOptionalString();
         NameId id = NameId.readFrom((PlanStreamInput) in);
-        boolean alwaysNull = in.getTransportVersion().supports(ESQL_UNSUPPORTED_ATTRIBUTE_ALWAYS_NULL) && in.readBoolean();
 
-        return new UnsupportedAttribute(source, qualifier, name, field, message, id, alwaysNull);
+        return new UnsupportedAttribute(source, qualifier, name, field, message, id);
     }
 
     @Override
@@ -126,9 +120,6 @@ public final class UnsupportedAttribute extends FieldAttribute implements Unreso
             field().writeTo(out);
             out.writeOptionalString(hasCustomMessage ? message : null);
             id().writeTo(out);
-            if (out.getTransportVersion().supports(ESQL_UNSUPPORTED_ATTRIBUTE_ALWAYS_NULL)) {
-                out.writeBoolean(alwaysNull);
-            }
         }
     }
 
@@ -216,7 +207,8 @@ public final class UnsupportedAttribute extends FieldAttribute implements Unreso
      * Whether this column is {@code null} in every row, so it cannot tell rows apart. Only set where that is known: a field of a
      * type ES|QL does not support, a column the {@code EQL} command cannot extract, and a merge whose inputs either have such a
      * column or lack the column. Any other unsupported column, such as a type conflict between subqueries, may hold values, and
-     * is {@code false} by default.
+     * is {@code false} by default. Only analysis on the coordinator reads it, so it is not serialized and a deserialized attribute is
+     * never marked.
      */
     public boolean isAlwaysNull() {
         return alwaysNull;

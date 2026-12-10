@@ -2,5 +2,5 @@ area: Mapping
 issues:
  - 169376
 pr: 169503
-summary: "Count chars, not bytes, in intervals prefix on `index_prefixes` fields"
+summary: "Fix intervals prefix on `index_prefixes` fields: count chars, not bytes, and match prefixes shorter than `min_chars` correctly"
 type: bug

@@ -811,8 +811,9 @@ public final class TextFieldMapper extends FieldMapper {
             // similar to how the prefix subfield is built, count characters (code points)
             String prefix = term.utf8ToString();
             int length = prefix.codePointCount(0, prefix.length());
+            int maxExpansions = IndexSearcher.getMaxClauseCount();
             if (length > maxChars) {
-                return Intervals.prefix(term);
+                return Intervals.prefix(term, maxExpansions);
             }
             if (length >= minChars) {
                 return Intervals.fixField(name(), Intervals.term(term));
@@ -821,7 +822,6 @@ public final class TextFieldMapper extends FieldMapper {
             String escaped = prefix.replaceAll("[*?\\\\]", "\\\\$0");
             // tokens of at least min_chars, by their min_chars long prefix in the prefix subfield
             int missing = minChars - length;
-            int maxExpansions = IndexSearcher.getMaxClauseCount();
             String wildcardTerm = escaped + "?".repeat(missing);
             IntervalsSource indexedPrefixes = Intervals.fixField(name(), Intervals.wildcard(new BytesRef(wildcardTerm), maxExpansions));
             if (missing == 1) {
@@ -829,7 +829,7 @@ public final class TextFieldMapper extends FieldMapper {
             }
             // Match all shorter tokens in a single clause on the parent field.
             Automaton suffix = Operations.repeat(Automata.makeAnyChar(), 0, missing - 1);
-            Automaton shortTokens = Operations.concatenate(Automata.makeString(prefix), suffix);
+            Automaton shortTokens = Operations.concatenate(List.of(Automata.makeString(prefix), suffix));
             return Intervals.or(
                 indexedPrefixes,
                 Intervals.multiterm(new CompiledAutomaton(shortTokens, true, false), maxExpansions, prefix + "*")

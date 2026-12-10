@@ -2167,20 +2167,27 @@ public class TextFieldMapperTests extends MapperTestCase {
                 iw.addDocument(mapperService.documentMapper().parse(source(b -> b.field("field", value))).rootDoc());
             }
             iw.addDocument(mapperService.documentMapper().parse(source(b -> b.field("field", "ab"))).rootDoc());
-            iw.addDocument(mapperService.documentMapper().parse(source(b -> b.field("field", "a?c"))).rootDoc());
+            for (String value : List.of("a?c", "a*c", "a\\c")) {
+                iw.addDocument(mapperService.documentMapper().parse(source(b -> b.field("field", value))).rootDoc());
+            }
             iw.forceMerge(1);
         }, reader -> {
             IndexSearcher searcher = newSearcher(reader);
             SearchExecutionContext context = createSearchExecutionContext(mapperService, searcher);
             assertEquals(
-                numAbc + 2,
+                numAbc + 4,
                 searcher.count(new IntervalQueryBuilder("field", new IntervalsSourceProvider.Prefix("a", null, null)).toQuery(context))
             );
-            // a literal ? is not a wildcard
-            assertEquals(
-                1,
-                searcher.count(new IntervalQueryBuilder("field", new IntervalsSourceProvider.Prefix("a?", null, null)).toQuery(context))
-            );
+            // literal ?, * and \ are not wildcard syntax
+            for (String prefix : List.of("a?", "a*", "a\\")) {
+                assertEquals(
+                    prefix,
+                    1,
+                    searcher.count(
+                        new IntervalQueryBuilder("field", new IntervalsSourceProvider.Prefix(prefix, null, null)).toQuery(context)
+                    )
+                );
+            }
         });
     }
 

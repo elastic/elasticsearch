@@ -21,6 +21,7 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.LayeredMap;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.common.xcontent.ChunkedToXContent;
+import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -84,6 +85,7 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
     final Map<String, NodeHeapMetrics> nodeHeapMetrics;
     final Map<ShardId, ShardAndIndexHeapUsage> estimatedShardHeapUsages;
     final ShardAndIndexHeapUsage defaultShardHeapUsageForShardsWithoutMetrics;
+    private final NodeHeapUsageCalculator.IndexHeapUsages estimatedIndexHeapUsages;
     final Map<String, NodeUsageStatsForThreadPools> nodeUsageStatsForThreadPools;
     final Map<ShardId, Double> shardWriteLoads;
     // per-shard search-lane requirement in vCPU, populated by a SearchLaneRequirementsCollector and read by an allocation decider.
@@ -190,7 +192,8 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
             shardSearchLaneRequirements,
             shardSearchLoads,
             searchCopyDemands,
-            nodeSearchCapacities
+            nodeSearchCapacities,
+            NodeHeapUsageCalculator.IndexHeapUsages.of(estimatedShardHeapUsages, defaultShardHeapUsageForShardsWithoutMetrics)
         );
     }
 
@@ -215,7 +218,8 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
         Map<ShardId, Double> shardSearchLaneRequirements,
         Map<ShardId, Double> shardSearchLoads,
         Map<NodeAndShard, SearchCopyDemand> searchCopyDemands,
-        Map<String, NodeSearchCapacity> nodeSearchCapacities
+        Map<String, NodeSearchCapacity> nodeSearchCapacities,
+        NodeHeapUsageCalculator.IndexHeapUsages estimatedIndexHeapUsages
     ) {
         this.leastAvailableSpaceUsage = Map.copyOf(leastAvailableSpaceUsage);
         this.mostAvailableSpaceUsage = Map.copyOf(mostAvailableSpaceUsage);
@@ -228,6 +232,7 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
         this.nodeHeapMetrics = Map.copyOf(nodeHeapMetrics);
         this.estimatedShardHeapUsages = Map.copyOf(estimatedShardHeapUsages);
         this.defaultShardHeapUsageForShardsWithoutMetrics = defaultShardHeapUsageForShardsWithoutMetrics;
+        this.estimatedIndexHeapUsages = estimatedIndexHeapUsages;
         this.nodeUsageStatsForThreadPools = Map.copyOf(nodeUsageStatsForThreadPools);
         this.shardWriteLoads = Map.copyOf(shardWriteLoads);
         this.maxHeapSizePerNode = Map.copyOf(maxHeapSizePerNode);
@@ -284,6 +289,10 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
         } else {
             this.defaultShardHeapUsageForShardsWithoutMetrics = ShardAndIndexHeapUsage.ZERO;
         }
+        this.estimatedIndexHeapUsages = NodeHeapUsageCalculator.IndexHeapUsages.of(
+            estimatedShardHeapUsages,
+            defaultShardHeapUsageForShardsWithoutMetrics
+        );
         this.shardToNodeIds = computeShardToNodeIds(dataPath);
         if (in.getTransportVersion().supports(CACHE_METADATA_IN_CLUSTER_INFO)) {
             this.shardCacheRequirements = in.readImmutableMap(ShardId::new, BoostedAndUnboostedCacheRequirements::new);
@@ -350,7 +359,11 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
             shardSearchLaneRequirements,
             shardSearchLoads,
             searchCopyDemands,
-            nodeSearchCapacities
+            nodeSearchCapacities,
+            // Shard estimates stay fixed during simulation, so reuse their per-index maxima across iterations.
+            estimatedShardHeapUsages == this.estimatedShardHeapUsages
+                ? estimatedIndexHeapUsages
+                : NodeHeapUsageCalculator.IndexHeapUsages.of(estimatedShardHeapUsages, defaultShardHeapUsageForShardsWithoutMetrics)
         );
     }
 
@@ -528,6 +541,14 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
 
     public Map<ShardId, ShardAndIndexHeapUsage> getEstimatedShardHeapUsages() {
         return estimatedShardHeapUsages;
+    }
+
+    /**
+     * Returns the largest index heap estimate reported by any shard of the index, so allocation projections use the same conservative
+     * overhead as {@link NodeHeapUsageCalculator}. Uses the default index overhead when no shard of the index has metrics.
+     */
+    public long getEstimatedIndexHeapUsage(Index index) {
+        return estimatedIndexHeapUsages.get(index);
     }
 
     /**

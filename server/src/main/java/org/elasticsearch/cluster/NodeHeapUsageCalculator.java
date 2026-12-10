@@ -17,6 +17,7 @@ import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
 
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
@@ -71,6 +72,7 @@ public final class NodeHeapUsageCalculator {
         ShardHeapUsageEstimates shardHeapUsageEstimates
     ) {
         assert nonShardHeapUsage >= 0;
+        final IndexHeapUsages indexHeapUsages = IndexHeapUsages.of(shardHeapUsageEstimates);
         final Map<DiscoveryNode, NodeHeapUsageComponents> nodeHeapUsageComponentsByNode = Maps.newHashMapWithExpectedSize(
             routingNodes.size()
         );
@@ -80,7 +82,11 @@ public final class NodeHeapUsageCalculator {
             if (isIndexingNode(discoveryNode) == false && isSearchNode(discoveryNode) == false) {
                 continue;
             }
-            final NodeHeapUsageComponents nodeHeapUsageComponents = componentsForActiveShards(routingNode, shardHeapUsageEstimates);
+            final NodeHeapUsageComponents nodeHeapUsageComponents = componentsForActiveShards(
+                routingNode,
+                shardHeapUsageEstimates,
+                indexHeapUsages
+            );
             nodeHeapUsageComponentsByNode.put(discoveryNode, nodeHeapUsageComponents);
             if (isIndexingNode(discoveryNode)) {
                 maxIndexingNodePostingsHeapUsage = Math.max(maxIndexingNodePostingsHeapUsage, nodeHeapUsageComponents.postingsHeapUsage);
@@ -154,9 +160,13 @@ public final class NodeHeapUsageCalculator {
     /** Shard and index heap for the active shards on one routing node. Index overhead is counted once per index. */
     private static NodeHeapUsageComponents componentsForActiveShards(
         RoutingNode routingNode,
-        ShardHeapUsageEstimates shardHeapUsageEstimates
+        ShardHeapUsageEstimates shardHeapUsageEstimates,
+        IndexHeapUsages indexHeapUsages
     ) {
-        final NodeHeapUsageComponentsAccumulator accumulator = new NodeHeapUsageComponentsAccumulator(shardHeapUsageEstimates);
+        final NodeHeapUsageComponentsAccumulator accumulator = new NodeHeapUsageComponentsAccumulator(
+            shardHeapUsageEstimates,
+            indexHeapUsages
+        );
         for (var shardRouting : routingNode) {
             // Only active shards contribute. A relocating shard is still active on its source until the caller starts it on the target.
             if (shardRouting.active() == false) {
@@ -169,7 +179,10 @@ public final class NodeHeapUsageCalculator {
 
     /** Shard and index heap for every shard in the estimates, including ones that are still initializing. */
     private static NodeHeapUsageComponents componentsForShards(ShardHeapUsageEstimates shardHeapUsageEstimates) {
-        final NodeHeapUsageComponentsAccumulator accumulator = new NodeHeapUsageComponentsAccumulator(shardHeapUsageEstimates);
+        final NodeHeapUsageComponentsAccumulator accumulator = new NodeHeapUsageComponentsAccumulator(
+            shardHeapUsageEstimates,
+            IndexHeapUsages.of(shardHeapUsageEstimates)
+        );
         shardHeapUsageEstimates.perShard().keySet().forEach(accumulator::add);
         return accumulator.result();
     }
@@ -178,13 +191,15 @@ public final class NodeHeapUsageCalculator {
 
     private static class NodeHeapUsageComponentsAccumulator {
         private final ShardHeapUsageEstimates shardHeapUsageEstimates;
+        private final IndexHeapUsages indexHeapUsages;
         private final Set<Index> seenIndices = new HashSet<>();
         private long shardHeapUsageExcludingPostings;
         private long indexHeapUsage;
         private long postingsHeapUsage;
 
-        private NodeHeapUsageComponentsAccumulator(ShardHeapUsageEstimates shardHeapUsageEstimates) {
+        private NodeHeapUsageComponentsAccumulator(ShardHeapUsageEstimates shardHeapUsageEstimates, IndexHeapUsages indexHeapUsages) {
             this.shardHeapUsageEstimates = shardHeapUsageEstimates;
+            this.indexHeapUsages = indexHeapUsages;
         }
 
         private void add(ShardId shardId) {
@@ -195,12 +210,34 @@ public final class NodeHeapUsageCalculator {
             );
             postingsHeapUsage = Math.addExact(postingsHeapUsage, shardAndIndexHeapUsage.postingsHeapUsageBytes());
             if (seenIndices.add(shardId.getIndex())) {
-                indexHeapUsage = Math.addExact(indexHeapUsage, shardAndIndexHeapUsage.indexHeapUsageBytes());
+                indexHeapUsage = Math.addExact(indexHeapUsage, indexHeapUsages.get(shardId.getIndex()));
             }
         }
 
         private NodeHeapUsageComponents result() {
             return new NodeHeapUsageComponents(Math.addExact(shardHeapUsageExcludingPostings, indexHeapUsage), postingsHeapUsage);
+        }
+    }
+
+    /**
+     * The heap each index contributes to a node hosting it. Mapping updates can reach shards at different times, so use the largest
+     * reported estimate to avoid underestimating the index overhead when a shard's metrics are missing or stale. An index with no
+     * reported shard metrics uses the default index overhead.
+     */
+    record IndexHeapUsages(Map<Index, Long> perIndex, long defaultIndexHeapUsage) {
+
+        static IndexHeapUsages of(ShardHeapUsageEstimates shardHeapUsageEstimates) {
+            return of(shardHeapUsageEstimates.perShard(), shardHeapUsageEstimates.defaultForShardsWithoutMetrics());
+        }
+
+        static IndexHeapUsages of(Map<ShardId, ShardAndIndexHeapUsage> perShard, ShardAndIndexHeapUsage defaultForShardsWithoutMetrics) {
+            final Map<Index, Long> perIndex = new HashMap<>();
+            perShard.forEach((shardId, usage) -> perIndex.merge(shardId.getIndex(), usage.indexHeapUsageBytes(), Math::max));
+            return new IndexHeapUsages(perIndex, defaultForShardsWithoutMetrics.indexHeapUsageBytes());
+        }
+
+        long get(Index index) {
+            return perIndex.getOrDefault(index, defaultIndexHeapUsage);
         }
     }
 

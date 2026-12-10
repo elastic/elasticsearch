@@ -68,6 +68,7 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
         IndexMode.VECTORDB_COLUMNAR
     );
     private static final List<IndexMode> TIMESTAMP_MODES = List.of(IndexMode.LOGSDB, IndexMode.LOGSDB_COLUMNAR);
+    private static final Set<IndexMode> LOGSDB_MODES = Set.copyOf(TIMESTAMP_MODES);
 
     /** Types whose values do not survive dynamic mapping in a comparable form; such columns are compared by presence only. */
     private static final Set<DataType> PRESENCE_ONLY_TYPES = Set.of(
@@ -108,7 +109,6 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
         "version conflict, document already exists",
         "timestamp field \\[@timestamp\\] is missing",
         "INTO cannot be preceded by an unbounded SORT",
-        "Field \\[[^]]*\\] .* cannot be used in columnar|doc values|reconstruct",
         "INTO column \\[_id\\] must be of type"
     ).map(Pattern::compile).toList();
 
@@ -116,10 +116,22 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
     private static final Pattern BRANCHING = Pattern.compile("\\|\\s*fork\\b|\\(\\s*from\\b", Pattern.CASE_INSENSITIVE);
 
     /**
-     * Calls whose result differs from one run to the next: random draws and the clock, and, because two runs can break ties for the
-     * first or last value of a group differently, {@code FIRST} and {@code LAST}.
+     * Calls whose result differs from one run to the next: random draws and the clock; {@code FIRST} and {@code LAST} (which also
+     * match {@code MV_FIRST} and {@code MV_LAST}), because two runs can break ties for the first or last value of a group differently;
+     * and the functions that turn the order of a multi-value into a result, as the order of {@code VALUES} is not guaranteed.
      */
-    private static final List<String> NONDETERMINISTIC_CALLS = List.of("NOW(", "RANDOM(", "SAMPLE(", "SCORE(", "FIRST(", "LAST(");
+    private static final List<String> NONDETERMINISTIC_CALLS = List.of(
+        "NOW(",
+        "RANDOM(",
+        "SAMPLE(",
+        "SCORE(",
+        "FIRST(",
+        "LAST(",
+        "MV_SLICE(",
+        "MV_CONCAT(",
+        "MV_ZIP(",
+        "MV_DIFFERENCE("
+    );
 
     /** Commands that sample, or that label the row of a tie in their sort key ({@code CHANGE_POINT}) differently from one run to the next. */
     private static final Set<String> NONDETERMINISTIC_COMMANDS = Set.of("sample", "change_point");
@@ -432,6 +444,8 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
             .filter(name -> writtenNames.contains(name) == false)
             // Dynamic mapping adds a keyword multi-field to every string.
             .filter(name -> (name.endsWith(".keyword") && writtenNames.contains(name.substring(0, name.length() - 8))) == false)
+            // The logsdb modes add host.name to the default mapping, which reads back as a column of nulls.
+            .filter(name -> (LOGSDB_MODES.contains(mode) && name.equals("host.name")) == false)
             .findFirst()
             .ifPresent(name -> fail(Strings.format("the target holds a column [%s] that was never written%s", name, context)));
 
@@ -459,8 +473,14 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
             // A double column whose rows hold enough values (32 in the vectordb modes, 128 elsewhere) is dynamically
             // mapped as a dense_vector, which quantizes what it stores; such a column is compared by presence only.
             boolean mappedAsVector = backIndex >= 0 && dataType(backSchema.get(backIndex)) == DataType.DENSE_VECTOR;
-            DataType type = compareType(mappedAsVector ? DataType.DENSE_VECTOR : dataType(column));
-            return new ComparedColumn(column, indexOf(ref.outputSchema(), column.name()), backIndex, type);
+            DataType type = mappedAsVector ? DataType.DENSE_VECTOR : dataType(column);
+            return new ComparedColumn(
+                column,
+                indexOf(ref.outputSchema(), column.name()),
+                backIndex,
+                compareType(type),
+                PRESENCE_ONLY_TYPES.contains(type)
+            );
         }).toList();
         List<Column> compareSchema = columns.stream().map(ComparedColumn::asCompareColumn).toList();
         columns.stream()
@@ -500,9 +520,9 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
 
     /**
      * A written column that is compared: where it is in the plain query's result and in the read-back (-1 if the target never mapped
-     * it, so it only ever held nulls), and the type its values are compared as.
+     * it, so it only ever held nulls), the type its values are compared as, and whether only the presence of its values is compared.
      */
-    private record ComparedColumn(Column column, int refIndex, int backIndex, DataType type) {
+    private record ComparedColumn(Column column, int refIndex, int backIndex, DataType type, boolean presenceOnly) {
         Column asCompareColumn() {
             return new Column(column.name(), type.typeName().toLowerCase(Locale.ROOT), column.originalTypes());
         }
@@ -515,13 +535,15 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
         ToIntFunction<ComparedColumn> position,
         boolean reference
     ) {
-        return rows.stream()
-            .map(row -> columns.stream().map(c -> cell(row, position.applyAsInt(c), c.type(), reference)).toList())
-            .toList();
+        return rows.stream().map(row -> columns.stream().map(c -> cell(row, position.applyAsInt(c), c, reference)).toList()).toList();
     }
 
-    private static Object cell(List<Object> row, int index, DataType type, boolean reference) {
+    private static Object cell(List<Object> row, int index, ComparedColumn column, boolean reference) {
         Object value = index < 0 ? null : row.get(index);
+        if (column.presenceOnly()) {
+            return value == null ? null : "present";
+        }
+        DataType type = column.type();
         if (value instanceof List<?> values) {
             // Strings come back from a keyword, which keeps one copy of each value; and a one-element list is
             // the same document as a scalar once indexed.
@@ -551,14 +573,8 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
 
     /** The type the comparison treats a written column as: what dynamic mapping turned it into, as far as values go. */
     private static DataType compareType(DataType type) {
-        if (PRESENCE_ONLY_TYPES.contains(type)) {
-            // Compared by presence only, like the cross-mode test does for spatial columns.
-            return DataType.GEO_POINT;
-        }
-        if (STRING_LIKE_TYPES.contains(type)) {
-            return DataType.KEYWORD;
-        }
-        return type;
+        // The values of a presence-only column are replaced by a marker string before they are compared.
+        return PRESENCE_ONLY_TYPES.contains(type) || STRING_LIKE_TYPES.contains(type) ? DataType.KEYWORD : type;
     }
 
     /** The type of a column, which the REST response gives as a name; an unknown name means the test needs to learn about a type. */

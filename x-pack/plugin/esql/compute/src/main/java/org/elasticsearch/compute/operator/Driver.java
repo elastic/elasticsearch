@@ -17,6 +17,7 @@ import org.elasticsearch.common.util.concurrent.TaskLoadAttribution;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.Describable;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.data.SharedDictionaryReleases;
 import org.elasticsearch.compute.operator.exchange.ExchangeSinkOperator;
 import org.elasticsearch.compute.operator.exchange.PageToBatchPageOperator;
 import org.elasticsearch.core.Nullable;
@@ -274,11 +275,17 @@ public class Driver implements Releasable, Describable {
         return driverContext.meteredCpu(() -> {
             Boolean outer = LOOP_RUNNING.get();
             LOOP_RUNNING.set(Boolean.TRUE);
+            SharedDictionaryReleases.activate(driverContext.dictionaryReleases());
             try {
                 return runLoop(maxTime, maxIterations, currentTimeNanosSupplier);
             } finally {
-                if (outer == null) {
-                    LOOP_RUNNING.remove();
+                try {
+                    // Flush before the next slice, which may run on another thread.
+                    SharedDictionaryReleases.deactivate();
+                } finally {
+                    if (outer == null) {
+                        LOOP_RUNNING.remove();
+                    }
                 }
             }
         });
@@ -369,8 +376,13 @@ public class Driver implements Releasable, Describable {
                         now
                     );
                 }
-                driverContext.finish();
-                Releasables.close(releasable, driverContext.getSnapshot());
+                try {
+                    driverContext.finish();
+                } finally {
+                    // finish() publishes the snapshot before throwing a dictionary-close failure,
+                    // so the local breaker is still released.
+                    Releasables.close(releasable, driverContext.getSnapshot());
+                }
                 return Operator.NOT_BLOCKED.listener();
             }
             if (totalIterationsThisRun >= maxIterations) {
@@ -708,8 +720,11 @@ public class Driver implements Releasable, Describable {
         }
         planNodeIds = Map.of();
         exchangeIds = Map.of();
-        driverContext.finish();
-        Releasables.closeWhileHandlingException(releasable, driverContext.getSnapshot());
+        try {
+            driverContext.finish();
+        } finally {
+            Releasables.closeWhileHandlingException(releasable, driverContext.getSnapshot());
+        }
     }
 
     /**

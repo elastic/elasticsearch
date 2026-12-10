@@ -58,6 +58,12 @@ public abstract class AbstractBlockRefCounted implements RefCounted, Releasable 
      * Set once by the owning thread before safe publication; never cleared.
      */
     private boolean threadSafe;
+    /**
+     * When {@code true}, a driver may record releases locally and apply them in batches via
+     * {@link #releaseRefs(int)}. Set once, after the refcount is thread-safe, and never cleared.
+     * A reader that misses the flag releases one reference at a time, which is still correct.
+     */
+    private volatile boolean batchedReleases;
     private Releasable onClose;
 
     /**
@@ -88,6 +94,45 @@ public abstract class AbstractBlockRefCounted implements RefCounted, Releasable 
         }
         atomicRefCount = refCount;
         threadSafe = true;
+    }
+
+    /**
+     * Allows {@link SharedDictionaryReleases} to coalesce {@code decRef} on this object.
+     * A shared dictionary is closed once per page from many drivers; batching those releases
+     * keeps that from bouncing one cache line per page. Idempotent.
+     */
+    public final void enableBatchedReleases() {
+        makeRefCountsThreadSafe();
+        batchedReleases = true;
+    }
+
+    /** Whether {@link #enableBatchedReleases()} has been called. */
+    final boolean batchedReleases() {
+        return batchedReleases;
+    }
+
+    /**
+     * Drops {@code n} references at once. Used by {@link SharedDictionaryReleases} so a driver
+     * applies a batch with one atomic update. Closes this object when the count reaches zero,
+     * including {@link #attachReleasable}'s callback.
+     */
+    final void releaseRefs(int n) {
+        if (n <= 0) {
+            throw new IllegalArgumentException("release count must be positive, got [" + n + "]");
+        }
+        if (threadSafe == false) {
+            throw new IllegalStateException("batched release requires a thread-safe ref count [" + this + "]");
+        }
+        int prev;
+        do {
+            prev = (int) VH_ATOMIC_REFCOUNT_FIELD.get(this);
+            if (prev < n) {
+                throw new IllegalStateException("can't release [" + n + "] references from [" + prev + "] on [" + this + "]");
+            }
+        } while (VH_ATOMIC_REFCOUNT_FIELD.compareAndSet(this, prev, prev - n) == false);
+        if (prev == n) {
+            reachedZero();
+        }
     }
 
     @Override
@@ -135,10 +180,14 @@ public abstract class AbstractBlockRefCounted implements RefCounted, Releasable 
             closed = --refCount == 0;
         }
         if (closed) {
-            closeInternal();
-            Releasables.closeExpectNoException(onClose);
+            reachedZero();
         }
         return closed;
+    }
+
+    private void reachedZero() {
+        closeInternal();
+        Releasables.closeExpectNoException(onClose);
     }
 
     @Override

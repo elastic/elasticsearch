@@ -187,7 +187,9 @@ public final class OrdinalBytesRefVector extends AbstractBlockRefCounted impleme
 
     @Override
     protected void closeInternal() {
-        Releasables.close(ordinals, bytes);
+        // Ordinals are per page. The dictionary may be shared across pages and drivers; closeVector
+        // coalesces those releases when a driver buffer is active.
+        Releasables.close(ordinals, () -> SharedDictionaryReleases.closeVector(bytes));
     }
 
     @Override

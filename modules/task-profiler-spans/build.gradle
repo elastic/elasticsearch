@@ -17,12 +17,8 @@ esplugin {
 // The async-profiler artifact bundles the native profiler for several platforms (~1MB). Only the span API is needed: the native
 // library is provided by the attached profiler, which binds to the one.profiler.Recording class by name.
 FilteringJarTransform.registerTransform(dependencies) { spec ->
-  spec.exclude('linux-*/**')
-  spec.exclude('macos/**')
-  spec.exclude('one/profiler/Agent.class')
-  spec.exclude('one/profiler/AsyncProfiler*.class')
-  spec.exclude('one/profiler/Counter.class')
-  spec.exclude('one/profiler/Events.class')
+  spec.include('one/profiler/Recording.class')
+  spec.include('one/profiler/Span*.class')
 }
 
 dependencies {

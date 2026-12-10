@@ -25,6 +25,6 @@ steps:
           machineType: n4d-standard-8
           diskType: hyperdisk-balanced
           preemptible: true
-          spotZones: "asia-south2-a,asia-south2-b,asia-south2-c,us-east1-b,us-east1-c,us-east1-d,us-west1-a,us-west1-b,us-west1-c"
+          spotZones: "asia-south2-a,asia-south2-b,asia-south2-c,us-east1-b,us-east1-c,us-west1-a,us-west1-b,us-west1-c"
         env:
           PACKAGING_TASK: "{{matrix.PACKAGING_TASK}}"

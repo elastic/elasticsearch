@@ -173,14 +173,9 @@ import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedIpLocation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
-import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
-import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
-import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
-import org.elasticsearch.xpack.esql.plan.logical.join.MarkJoin;
-import org.elasticsearch.xpack.esql.plan.logical.join.SemiJoin;
-import org.elasticsearch.xpack.esql.plan.logical.join.StubRelation;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubPlanJoin;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
@@ -216,7 +211,6 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -251,7 +245,8 @@ public class EsqlSession {
     private static final Logger LOGGER = LogManager.getLogger(EsqlSession.class);
 
     /**
-     * Phase label for the final main plan of a query that ran subplans first. Subplan phases are labelled {@code subplan-N}.
+     * Phase label for the final main plan of a query that ran subplans first. Subplan phases are labelled {@code subplan-N}, where N
+     * is the id of the holder the subplan's result goes to.
      */
     private static final String MAIN_PHASE = "main";
 
@@ -399,7 +394,7 @@ public class EsqlSession {
         }
     }
 
-    private record ExplainSubPlan(String logicalPlan, String physicalPlan, String logicalPlanJson, String physicalPlanJson) {}
+    private record ExplainSubPlan(String phase, String logicalPlan, String physicalPlan, String logicalPlanJson, String physicalPlanJson) {}
 
     private static List<Object> explainRow(String cluster, String node, String role, String type, String plan, String planJson) {
         // Arrays.asList permits a null planJson when a remote node did not send one.
@@ -1266,9 +1261,10 @@ public class EsqlSession {
      * callbacks) must go through this method — adding a new subplan execution path without calling
      * it silently drops rows from EXPLAIN output.
      */
-    private void recordExplainSubPlan(LogicalPlan subPlan, PhysicalPlan physicalSubPlan) {
+    private void recordExplainSubPlan(String phase, LogicalPlan subPlan, PhysicalPlan physicalSubPlan) {
         explainContext.subPlans.add(
             new ExplainSubPlan(
+                phase,
                 subPlan.toString(Node.NodeStringFormat.LIMITED, NodeStringMapper.IDENTITY),
                 physicalSubPlan.toString(Node.NodeStringFormat.LIMITED, NodeStringMapper.IDENTITY),
                 PlanJsonLog.toJsonOrNull(subPlan),
@@ -1336,11 +1332,9 @@ public class EsqlSession {
 
             // Add the coordinator-level plans of the subplans that were actually executed (recorded
             // by executeSubPlan as execution progresses)
-            int subPlanIndex = 0;
             for (ExplainSubPlan subPlan : explainContext.subPlans) {
-                values.add(localExplainRow("subplan-" + subPlanIndex, "logicalPlan", subPlan.logicalPlan(), subPlan.logicalPlanJson()));
-                values.add(localExplainRow("subplan-" + subPlanIndex, "physicalPlan", subPlan.physicalPlan(), subPlan.physicalPlanJson()));
-                subPlanIndex++;
+                values.add(localExplainRow(subPlan.phase(), "logicalPlan", subPlan.logicalPlan(), subPlan.logicalPlanJson()));
+                values.add(localExplainRow(subPlan.phase(), "physicalPlan", subPlan.physicalPlan(), subPlan.physicalPlanJson()));
             }
 
             // Extract plans from profile data (captured during execution)
@@ -1406,8 +1400,10 @@ public class EsqlSession {
         PlanTimeProfile planTimeProfile,
         ActionListener<Result> listener
     ) {
-        var subPlansResults = Collections.newSetFromMap(new IdentityHashMap<LocalRelation, Boolean>());
-        var subPlan = firstSubPlan(optimizedPlan, configuration, approximation, subPlansResults);
+        // Give every join that needs a sub-plan a holder for its result. This fixes the sub-plans and what they depend on up front.
+        SubPlans subPlans = SubPlans.of(optimizedPlan);
+        LOGGER.debug("Sub-plans to execute: {}", subPlans);
+        var subPlan = firstSubPlan(subPlans, configuration, approximation);
 
         // TODO: merge into one method
         if (subPlan != null) {
@@ -1419,7 +1415,6 @@ public class EsqlSession {
             executeSubPlan(
                 completionInfoAccumulator,
                 new HashMap<>(),
-                0,
                 subPlan,
                 configuration,
                 foldContext,
@@ -1427,7 +1422,7 @@ public class EsqlSession {
                 executionInfo,
                 runner,
                 request,
-                subPlansResults,
+                subPlans,
                 physicalPlanOptimizer,
                 planTimeProfile,
                 // Ensure we don't have subplan flag stuck in there on failure
@@ -1644,15 +1639,17 @@ public class EsqlSession {
     }
 
     /**
-     * Returns a subplan if one has to be executed, or null otherwise.
-     * @param subPlan     first subplan that needs to be executed
-     * @param newMainPlan callback to build the new main plan based on the subplan results
+     * A subplan that has to be executed before the main plan.
+     * @param phaseId     names the phase the subplan runs in: the id of the holder its result goes to, or an id of its own
+     * @param subPlan     the subplan that needs to be executed
+     * @param onResult    callback that hands the subplan results to the plans that wait for them
      * @param cleanup     callback to release any resources hold by the subplan results
      * @param maxResultSize limit enforced while the subplan runs, or {@code null} if its result does not become a local relation
      */
     private record SubPlanAndCallback(
+        int phaseId,
         LogicalPlan subPlan,
-        java.util.function.Function<Result, LogicalPlan> newMainPlan,
+        Consumer<Result> onResult,
         Runnable cleanup,
         boolean isSubqueryJoinSubPlan,
         boolean isApproximationCalibration,
@@ -1662,113 +1659,61 @@ public class EsqlSession {
     ) {};
 
     /**
-     * Names the kind of subplan a join needs, for the phase lines of {@link PlanJsonLog}.
-     * The subquery join subclass tells whether it came from {@code IN}, {@code NOT IN}, or an {@code IN} under {@code OR}.
+     * Returns the next subplan that has to be executed, or null when the main plan can run.
      */
-    private static String subPlanKind(LogicalPlan join) {
-        return switch (join) {
-            case SemiJoin ignored -> "semi_join";
-            case AntiJoin ignored -> "anti_join";
-            case MarkJoin ignored -> "mark_join";
-            case HashJoin ignored -> "hash_join";
-            case InlineJoin ignored -> "inline_join";
-            default -> throw new IllegalStateException("unexpected subplan join [" + join.nodeName() + "]");
-        };
-    }
-
-    private SubPlanAndCallback firstSubPlan(
-        LogicalPlan mainPlan,
-        Configuration configuration,
-        Holder<ApproximationDriver> approximation,
-        Set<LocalRelation> subPlansResults
-    ) {
+    private SubPlanAndCallback firstSubPlan(SubPlans subPlans, Configuration configuration, Holder<ApproximationDriver> approximation) {
         SubPlanAndCallback subPlanAndCallback = null;
 
-        // Find the first (bottom-up) SemiJoin/HashJoin/InlineJoin that needs subplan execution.
-        // Processing bottom-up ensures inner subplans (e.g. INLINE STATS inside IN subquery)
+        // The next join subplan whose dependencies all have results. Inner subplans (e.g. INLINE STATS inside IN subquery)
         // are resolved before outer ones that depend on them.
-        LogicalPlan firstJoin = findFirstSubPlanJoin(mainPlan, subPlansResults);
-
-        if (firstJoin instanceof AbstractInSubqueryJoin) {
-            AbstractInSubqueryJoin.LogicalPlanTuple semiJoinTuple = AbstractInSubqueryJoin.firstSubPlan(mainPlan, subPlansResults);
-            if (semiJoinTuple != null) {
-                AtomicReference<Page> localRelationPage = new AtomicReference<>();
-                subPlanAndCallback = new SubPlanAndCallback(semiJoinTuple.subPlan(), result -> {
-                    LocalRelation resultWrapper = resultToPlan(semiJoinTuple.subPlan().source(), result);
-                    // AbstractInSubqueryJoin.inlineData may release this page eagerly (filter / empty paths) or swap
-                    // it for a smaller, breaker-tracked dedup page (hash-join path) so the cleanup
-                    // below releases the right one at end of main plan execution.
-                    localRelationPage.set(resultWrapper.supplier().get());
-                    subPlansResults.add(resultWrapper);
-                    return AbstractInSubqueryJoin.newMainPlan(
-                        mainPlan,
-                        semiJoinTuple,
-                        resultWrapper,
+        SubPlans.SubPlan next = subPlans.next();
+        if (next != null) {
+            AtomicReference<Page> localRelationPage = new AtomicReference<>();
+            subPlanAndCallback = new SubPlanAndCallback(next.id(), next.plan(), result -> {
+                // A join that may run on the data nodes sends its build side's data along with it.
+                LocalRelation resultWrapper = resultToPlan(
+                    next.plan().source(),
+                    result,
+                    next.resultSentToDataNodes() ? sendableBlockFactory(blockFactory) : blockFactory,
+                    next.checkCopiedResultSize()
+                );
+                // An IN subquery join may release this page eagerly (filter / empty paths) or swap
+                // it for a smaller, breaker-tracked dedup page (hash-join path) so the cleanup
+                // below releases the right one at end of main plan execution.
+                localRelationPage.set(resultWrapper.supplier().get());
+                subPlans.complete(
+                    next.id(),
+                    resultWrapper,
+                    new SubPlanJoin.ResultContext(
                         resolveInSubqueryHashJoinThreshold(configuration),
                         this::maxIndexedInSubqueryValues,
                         blockFactory,
                         localRelationPage
-                    );
-                },
-                    () -> releaseLocalRelationBlocks(localRelationPage),
-                    true,
-                    false,
-                    subPlanKind(firstJoin),
-                    firstJoin.source(),
-                    plannerSettings.intermediateLocalRelationMaxSize()
+                    )
                 );
-            }
-        } else if (firstJoin instanceof HashJoin hashJoin) {
-            HashJoin.LogicalPlanTuple subPlans = HashJoin.firstSubPlan(mainPlan, subPlansResults);
-            if (subPlans != null) {
-                AtomicReference<Page> localRelationPage = new AtomicReference<>();
-                subPlanAndCallback = new SubPlanAndCallback(subPlans.subPlan(), result -> {
-                    // A join that may run on the data nodes sends its build side's data along with it.
-                    LocalRelation resultWrapper = hashJoin.executesOn() == ExecutesOn.ExecuteLocation.COORDINATOR
-                        ? resultToPlan(subPlans.subPlan().source(), result)
-                        : resultToPlan(subPlans.subPlan().source(), result, sendableBlockFactory(blockFactory), true);
-                    localRelationPage.set(resultWrapper.supplier().get());
-                    subPlansResults.add(resultWrapper);
-                    return HashJoin.newMainPlan(mainPlan, subPlans, resultWrapper);
-                },
-                    () -> releaseLocalRelationBlocks(localRelationPage),
-                    true,
-                    false,
-                    subPlanKind(firstJoin),
-                    firstJoin.source(),
-                    plannerSettings.intermediateLocalRelationMaxSize()
-                );
-            }
-        } else if (firstJoin instanceof InlineJoin) {
-            InlineJoin.LogicalPlanTuple subPlans = InlineJoin.firstSubPlan(mainPlan, subPlansResults);
-            if (subPlans != null) {
-                AtomicReference<Page> localRelationPage = new AtomicReference<>();
-                subPlanAndCallback = new SubPlanAndCallback(subPlans.stubReplacedSubPlan(), result -> {
-                    LocalRelation resultWrapper = resultToPlan(subPlans.stubReplacedSubPlan().source(), result);
-                    localRelationPage.set(resultWrapper.supplier().get());
-                    subPlansResults.add(resultWrapper);
-                    return InlineJoin.newMainPlan(mainPlan, subPlans, resultWrapper);
-                },
-                    () -> releaseLocalRelationBlocks(localRelationPage),
-                    false,
-                    false,
-                    subPlanKind(firstJoin),
-                    firstJoin.source(),
-                    plannerSettings.intermediateLocalRelationMaxSize()
-                );
-            }
+            },
+                () -> releaseLocalRelationBlocks(localRelationPage),
+                next.isSubqueryJoin(),
+                false,
+                next.kind(),
+                next.origin(),
+                plannerSettings.intermediateLocalRelationMaxSize()
+            );
         }
 
-        LogicalPlan plan = subPlanAndCallback != null ? subPlanAndCallback.subPlan() : mainPlan;
+        LogicalPlan plan = next != null ? next.plan() : subPlans.mainPlan();
         if (ApproximationPlan.is(plan)) {
             if (approximation.get() == null) {
                 approximation.set(ApproximationDriver.create(plan, QuerySettings.APPROXIMATION.get(configuration.resolvedSettings())));
             }
             LogicalPlan subPlan = approximation.get().firstSubPlan();
             if (subPlan != null) {
+                // Approximation is a loop of its own: how many of these it runs depends on their results, so they have no holders.
+                // The sample probability may go into the main plan or into a subplan that has not run yet.
                 subPlanAndCallback = new SubPlanAndCallback(
+                    subPlans.newPhaseId(),
                     subPlan,
-                    result -> approximation.get().newMainPlan(mainPlan, result),
+                    result -> subPlans.rewrite(approximation.get().processResult(result)),
                     () -> {},
                     false,
                     true,
@@ -1782,48 +1727,9 @@ public class EsqlSession {
         return subPlanAndCallback;
     }
 
-    /**
-     * Finds the first (bottom-up) SemiJoin, HashJoin or InlineJoin in the plan that has an unresolved subplan.
-     * Returns the join node itself, or null if none found.
-     */
-    private static LogicalPlan findFirstSubPlanJoin(LogicalPlan plan, Set<LocalRelation> subPlansResults) {
-        Holder<LogicalPlan> result = new Holder<>();
-        // Evaluate the right hand side of a SemiJoin/HashJoin/InlineJoin, unless it is a LocalRelation and registered in subPlansResults
-        // already
-        plan.forEachUp(p -> {
-            if (result.get() != null) {
-                return;
-            }
-            // Whether checking the subquery join, HashJoin or InlineJoin first does not matter, the plan is processed bottom up, looking
-            // for
-            // joins whose right child haven't been evaluated yet
-            if (p instanceof AbstractInSubqueryJoin sj) {
-                if (sj.right() instanceof LocalRelation lr && subPlansResults.contains(lr)) {
-                    return; // already processed
-                }
-                result.set(sj);
-            } else if (p instanceof HashJoin ej) {
-                if (ej.right() instanceof LocalRelation lr && subPlansResults.contains(lr)) {
-                    return; // already processed
-                }
-                result.set(ej);
-            } else if (p instanceof InlineJoin ij) {
-                if (ij.right().anyMatch(r -> r instanceof StubRelation)) {
-                    result.set(ij);
-                } else if (ij.right() instanceof LocalRelation lr && (subPlansResults.isEmpty() || subPlansResults.contains(lr) == false)) {
-                    result.set(ij);
-                } else if (ij.right() instanceof LocalRelation == false && ij.right().anyMatch(r -> r instanceof LocalRelation)) {
-                    result.set(ij);
-                }
-            }
-        });
-        return result.get();
-    }
-
     private void executeSubPlan(
         DriverCompletionInfo.Accumulator completionInfoAccumulator,
         Map<String, PinnedColumns> pinnedReads,
-        int subPlanIndex,
         SubPlanAndCallback subPlan,
         Configuration configuration,
         FoldContext foldContext,
@@ -1831,14 +1737,14 @@ public class EsqlSession {
         EsqlExecutionInfo executionInfo,
         PlanRunner runner,
         EsqlQueryRequest request,
-        Set<LocalRelation> subPlansResults,
+        SubPlans subPlans,
         PhysicalPlanOptimizer physicalPlanOptimizer,
         PlanTimeProfile planTimeProfile,
         ActionListener<Result> listener
     ) {
         LOGGER.debug("Executing subplan:\n{}", subPlan.subPlan);
-        // Same numbering as the subplan rows of EXPLAIN, so log and EXPLAIN phases can be matched up
-        String phase = "subplan-" + subPlanIndex;
+        // The phase is named after the holder the result goes to, in the log, in EXPLAIN and in PROFILE, so they can be matched up
+        String phase = "subplan-" + subPlan.phaseId();
         PlanJsonLog.phase(phase, subPlan.kind(), subPlan.origin());
         PlanJsonLog.debug(PlanJsonLog.Stage.LOGICAL, phase, subPlan.subPlan);
         // Create a physical plan out of the logical sub-plan
@@ -1851,7 +1757,7 @@ public class EsqlSession {
         }
 
         if (explainContext != null) {
-            recordExplainSubPlan(subPlan.subPlan, physicalSubPlan);
+            recordExplainSubPlan(phase, subPlan.subPlan, physicalSubPlan);
         }
 
         executionInfo.startSubPlans(subPlan.isSubqueryJoinSubPlan());
@@ -1874,7 +1780,8 @@ public class EsqlSession {
                 completionInfoAccumulator.accumulate(subPlanCompletionInfo.withPhase(phase, subPlan.kind()));
                 try {
                     var releasingNext = ActionListener.runAfter(next, subPlan.cleanup);
-                    LogicalPlan newMainPlan = subPlan.newMainPlan.apply(result);
+                    subPlan.onResult.accept(result);
+                    LogicalPlan newMainPlan = subPlans.mainPlan();
                     LOGGER.debug("New main plan after subplan execution:\n{}", newMainPlan);
 
                     // Pins for this subplan are only consumed at the final reconcile. Collect after
@@ -1882,7 +1789,7 @@ public class EsqlSession {
                     collectPinnedReads(subPlan.subPlan, pinnedReads);
 
                     // look for the next inlinejoin plan
-                    var newSubPlan = firstSubPlan(newMainPlan, configuration, approximation, subPlansResults);
+                    var newSubPlan = firstSubPlan(subPlans, configuration, approximation);
                     LOGGER.debug("Next subplan: {}", newSubPlan != null ? newSubPlan.subPlan() : "null");
 
                     if (newSubPlan == null) {
@@ -1924,7 +1831,6 @@ public class EsqlSession {
                         executeSubPlan(
                             completionInfoAccumulator,
                             pinnedReads,
-                            subPlanIndex + 1,
                             newSubPlan,
                             configuration,
                             foldContext,
@@ -1932,7 +1838,7 @@ public class EsqlSession {
                             executionInfo,
                             runner,
                             request,
-                            subPlansResults,
+                            subPlans,
                             physicalPlanOptimizer,
                             planTimeProfile,
                             releasingNext
@@ -1949,10 +1855,6 @@ public class EsqlSession {
                 }
             })
         );
-    }
-
-    private LocalRelation resultToPlan(Source planSource, Result result) {
-        return resultToPlan(planSource, result, blockFactory, false);
     }
 
     /**

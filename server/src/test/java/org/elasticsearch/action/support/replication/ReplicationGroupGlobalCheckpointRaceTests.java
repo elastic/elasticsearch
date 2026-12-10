@@ -89,6 +89,11 @@ public class ReplicationGroupGlobalCheckpointRaceTests extends ESIndexLevelRepli
                     }
 
                     @Override
+                    public boolean isClosed() {
+                        return false;
+                    }
+
+                    @Override
                     public void failShard(String message, Exception exception) {
                         throw new AssertionError("shard should not be failed: " + message, exception);
                     }

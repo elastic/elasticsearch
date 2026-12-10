@@ -13,6 +13,7 @@ import org.elasticsearch.xpack.esql.optimizer.PhysicalOptimizerRules;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.NestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
+import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
 import org.elasticsearch.xpack.esql.plan.physical.UnaryExec;
 
 import java.util.ArrayList;
@@ -48,11 +49,18 @@ public final class ReadParentFieldsBeforeNestedExpand extends PhysicalOptimizerR
         return rest.isEmpty() ? below : ((FieldExtractExec) extract.replaceChild(below)).withAttributesToExtract(rest);
     }
 
-    /** The expansion that the nodes of {@code plan} lead down to, each with one input, or {@code null} if there is none. */
+    /**
+     * The expansion that the nodes of {@code plan} lead down to, each with one input, or {@code null} if there is none. A read above
+     * a {@code TopNExec} stays there: it reads only the rows that survive the sort and limit, and moving it below the expansion would
+     * read every parent the expansion sees.
+     */
     private static NestedExpandExec expansionBelow(PhysicalPlan plan) {
         while (plan instanceof UnaryExec unary) {
             if (unary instanceof NestedExpandExec expand) {
                 return expand;
+            }
+            if (unary instanceof TopNExec) {
+                return null;
             }
             plan = unary.child();
         }

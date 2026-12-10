@@ -353,7 +353,7 @@ public class EsqlQueryLogTests extends ESTestCase {
         return new TimeSpan(startNanos / 1_000_000, startNanos, stopNanos / 1_000_000, stopNanos);
     }
 
-    /** Planning CPU is always logged, and each split discovery field only when it is not zero, as the profile writes them. */
+    /** Planning CPU is always logged, and each split discovery field only when it is not zero (the profile response always has both). */
     public void testProducerLogsPlanningAndSplitDiscovery() {
         long planningCpu = randomLongBetween(1, 1_000_000);
         long splitDiscovery = randomLongBetween(1, 1_000_000);

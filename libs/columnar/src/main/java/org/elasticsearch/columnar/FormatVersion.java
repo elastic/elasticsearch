@@ -38,7 +38,8 @@ package org.elasticsearch.columnar;
  *       {@code readFrom} methods.
  *   <li>Register the new id in the relevant registry (field types, numeric transforms and terminals,
  *       block-byte codecs, skip-index codecs).
- *   <li>Add the new version's fixtures to {@code ColumnarBwcFixtureTests}, as its Javadoc describes, before the bump merges.
+ *   <li>Extend the documents of {@code ColumnarFormatVersionRoundTripTests}, which writes and reads back every version, to
+ *       cover what the new version changes.
  * </ol>
  */
 public record FormatVersion(int version) {

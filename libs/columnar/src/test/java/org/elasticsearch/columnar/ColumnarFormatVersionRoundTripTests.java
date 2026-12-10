@@ -32,28 +32,26 @@ import org.apache.lucene.index.VectorEncoding;
 import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.store.Directory;
-import org.apache.lucene.store.FSDirectory;
 import org.apache.lucene.store.IOContext;
-import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefBuilder;
 import org.apache.lucene.util.InfoStream;
 import org.apache.lucene.util.Version;
+import org.elasticsearch.columnar.numeric.ColumnarNumericBinaryDocValues;
 import org.elasticsearch.columnar.numeric.NumericBinaryPayload;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
 import org.elasticsearch.columnar.string.ColumnarStringBinaryDocValues;
 import org.elasticsearch.columnar.string.DictionaryPolicy;
-import org.elasticsearch.columnar.string.PlainStringColumnReader;
+import org.elasticsearch.columnar.string.DictionaryStringColumnReader;
 import org.elasticsearch.columnar.string.StringBinaryPayload;
 import org.elasticsearch.columnar.string.StringColumnOptions;
 import org.elasticsearch.columnar.string.StringColumnReader;
 import org.elasticsearch.columnar.string.SummaryPolicy;
+import org.elasticsearch.columnar.substrate.ChunkBounds;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -61,34 +59,33 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.function.IntFunction;
+import java.util.function.Predicate;
 import java.util.stream.IntStream;
 
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.notNullValue;
 
 /**
- * Reads segments that earlier format versions wrote, from files committed under {@code bwc/}, so a reader change that breaks an
- * older version fails here.
+ * Writes one segment in every format version a reader accepts and reads it back, so a version that can no longer be written or
+ * read fails here. {@link #stringSlots} and {@link #longValue} define the documents. The segment holds a plain column, a sorted
+ * plain column whose skipper spans many chunks, a dictionary column with an ordinal skip index, and a numeric column with a skip
+ * index; range queries read every skip index back.
  *
- * <p>Each fixture holds only the ColumNAR files of one segment, so a Lucene upgrade does not touch them. The test supplies the
- * segment's name, id and fields. {@link #stringSlots} and {@link #longValues} define the documents.
- *
- * <p>A new format version fails here until its fixtures are committed. To write them, run
- * {@code ./gradlew :libs:columnar:test --tests org.elasticsearch.columnar.ColumnarBwcFixtureTests.testGenerateFixtures
- * -Dtests.columnar.bwc.fixtures=true -Dtests.leaveTemporary=true}. It writes every version's fixtures into a
- * {@code columnar-bwc-*} directory under {@code libs/columnar/build/testrun/test/temp}. Copy only the new version's directory
- * into {@code bwc/}; a released version's fixtures are never regenerated.
+ * <p>A roundtrip only shows that today's writer and reader agree. It does not catch a change to an existing version's layout made
+ * on both sides; {@link ColumnarFrozenIdsTests} pins the ids such a layout records.
  */
-public class ColumnarBwcFixtureTests extends ESTestCase {
+public class ColumnarFormatVersionRoundTripTests extends ESTestCase {
 
-    /** Every version a reader accepts, so a new version without fixtures fails here. */
+    /** Every version a reader accepts, so a new version is covered as soon as it exists. */
     private static final FormatVersion[] VERSIONS = IntStream.rangeClosed(FormatVersion.BASELINE.version(), FormatVersion.CURRENT.version())
         .mapToObj(FormatVersion::new)
         .toArray(FormatVersion[]::new);
 
-    private static final String GENERATE_PROPERTY = "tests.columnar.bwc.fixtures";
     private static final String SEGMENT = "_0";
-    private static final byte[] SEGMENT_ID = "columnar-bwc-fix".getBytes(StandardCharsets.US_ASCII);
-    private static final int MAX_DOC = 64;
+    private static final byte[] SEGMENT_ID = "columnar-bwc-seg".getBytes(StandardCharsets.US_ASCII);
+    /** Enough documents for several numeric and ordinal skip intervals. */
+    private static final int MAX_DOC = 10_000;
     private static final String[] EXTENSIONS = {
         ColumNARDocValuesFormat.META_EXTENSION,
         ColumNARDocValuesFormat.DATA_EXTENSION,
@@ -102,12 +99,13 @@ public class ColumnarBwcFixtureTests extends ESTestCase {
     private static final String DICTIONARY = "dictionary";
     private static final String LONG = "long";
     private static final String[] STRING_FIELDS = { PLAIN, PLAIN_SKIP, DICTIONARY };
+    private static final String[] TERMS = { "", "a", "b", "value-0", "value-1", "value-2", "value-3", "value-4", "x", "y" };
 
     public void testEveryVersionReadsBack() throws IOException {
         for (FormatVersion version : VERSIONS) {
             try (Directory dir = newDirectory()) {
-                copyFixture(version, dir);
-                try (DocValuesProducer producer = new ColumNARDocValuesFormat().fieldsProducer(readState(dir))) {
+                write(dir, version, true);
+                try (DocValuesProducer producer = producer(dir)) {
                     for (String field : STRING_FIELDS) {
                         assertStrings(version, field, producer.getBinary(fieldInfos().fieldInfo(field)));
                     }
@@ -117,11 +115,10 @@ public class ColumnarBwcFixtureTests extends ESTestCase {
         }
     }
 
-    /** Each fixture's header names the version of its directory. */
-    public void testEveryFixtureIsStampedWithItsVersion() throws IOException {
+    public void testEveryFileIsStampedWithItsVersion() throws IOException {
         for (FormatVersion version : VERSIONS) {
             try (Directory dir = newDirectory()) {
-                copyFixture(version, dir);
+                write(dir, version, true);
                 for (String extension : EXTENSIONS) {
                     try (var in = dir.openInput(IndexFileNames.segmentFileName(SEGMENT, "", extension), IOContext.READONCE)) {
                         CodecUtil.readBEInt(in);
@@ -133,81 +130,118 @@ public class ColumnarBwcFixtureTests extends ESTestCase {
         }
     }
 
-    /** Range queries on the sorted plain column read its skipper in every version that writes one. */
-    public void testRangeQueriesReadThePlainSkipper() throws IOException {
+    /** The same segment with and without the plain skipper: only a version with room for one writes more skip bytes. */
+    public void testThePlainSkipperIsWrittenWhereTheVersionHasOne() throws IOException {
+        final String skipFile = IndexFileNames.segmentFileName(SEGMENT, "", ColumNARDocValuesFormat.SKIP_EXTENSION);
+        for (FormatVersion version : VERSIONS) {
+            try (Directory with = newDirectory(); Directory without = newDirectory()) {
+                write(with, version, true);
+                write(without, version, false);
+                if (version.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN)) {
+                    assertThat(label(version), with.fileLength(skipFile), greaterThan(without.fileLength(skipFile)));
+                } else {
+                    assertEquals(label(version), without.fileLength(skipFile), with.fileLength(skipFile));
+                }
+            }
+        }
+    }
+
+    /** Range queries over every column read back its skip index, against the values themselves. */
+    public void testRangeQueriesReadEverySkipIndex() throws IOException {
         for (FormatVersion version : VERSIONS) {
             try (Directory dir = newDirectory()) {
-                copyFixture(version, dir);
-                try (DocValuesProducer producer = new ColumNARDocValuesFormat().fieldsProducer(readState(dir))) {
-                    final BinaryDocValues values = producer.getBinary(fieldInfos().fieldInfo(PLAIN_SKIP));
-                    final StringColumnReader column = ((ColumnarStringBinaryDocValues) values).reader();
-                    assertThat(column, instanceOf(PlainStringColumnReader.class));
-                    final boolean shouldHaveSkipper = version.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN);
-                    assertEquals(directoryName(version), shouldHaveSkipper, ((PlainStringColumnReader) column).hasSkipper());
+                write(dir, version, true);
+                try (DocValuesProducer producer = producer(dir)) {
+                    final StringColumnReader sorted = stringColumn(producer, PLAIN_SKIP);
+                    assertTrue("the sorted path is taken", sorted.valuesSorted() && sorted.hasValueAddresses() == false);
                     for (int i = 0; i < 50; i++) {
-                        assertRange(version, column);
+                        assertStringRange(version, sorted, PLAIN_SKIP, sortedValue(between(0, MAX_DOC)), sortedValue(between(0, MAX_DOC)));
+                    }
+
+                    final StringColumnReader dictionary = stringColumn(producer, DICTIONARY);
+                    assertThat(dictionary, instanceOf(DictionaryStringColumnReader.class));
+                    // A dictionary column keeps an ordinal skip index only when nothing escaped it.
+                    assertEquals(0, ((DictionaryStringColumnReader) dictionary).escapeCount());
+                    for (int i = 0; i < 50; i++) {
+                        assertStringRange(
+                            version,
+                            dictionary,
+                            DICTIONARY,
+                            new BytesRef(randomFrom(TERMS)),
+                            new BytesRef(randomFrom(TERMS))
+                        );
+                    }
+
+                    final var numbers = (ColumnarNumericBinaryDocValues) producer.getBinary(fieldInfos().fieldInfo(LONG));
+                    assertThat(label(version), numbers.skipper(), notNullValue());
+                    for (int i = 0; i < 50; i++) {
+                        assertLongRange(version, producer, randomLongBetween(-10, MAX_DOC * 3L), randomLongBetween(-10, MAX_DOC * 3L));
                     }
                 }
             }
         }
     }
 
-    private static void assertRange(FormatVersion version, StringColumnReader column) throws IOException {
-        final BytesRef lower = randomBoolean() ? null : sortedValue(between(0, MAX_DOC));
-        final BytesRef upper = randomBoolean() ? null : sortedValue(between(0, MAX_DOC));
+    private static void assertStringRange(FormatVersion version, StringColumnReader column, String field, BytesRef low, BytesRef high)
+        throws IOException {
+        final BytesRef lower = randomBoolean() ? null : low;
+        final BytesRef upper = randomBoolean() ? null : high;
         final boolean includeLower = randomBoolean();
         final boolean includeUpper = randomBoolean();
+        final Predicate<String> inRange = value -> {
+            final BytesRef bytes = new BytesRef(value);
+            if (lower != null) {
+                final int cmp = bytes.compareTo(lower);
+                if (cmp < 0 || (cmp == 0 && includeLower == false)) {
+                    return false;
+                }
+            }
+            if (upper != null) {
+                final int cmp = bytes.compareTo(upper);
+                return cmp < 0 || (cmp == 0 && includeUpper);
+            }
+            return true;
+        };
         final List<Integer> expected = new ArrayList<>();
         for (int doc = 0; doc < MAX_DOC; doc++) {
-            final List<String> slots = stringSlots(PLAIN_SKIP, doc);
-            if (slots != null
-                && slots.stream().anyMatch(s -> s != null && inRange(new BytesRef(s), lower, includeLower, upper, includeUpper))) {
+            final List<String> slots = stringSlots(field, doc);
+            if (slots != null && slots.stream().anyMatch(s -> s != null && inRange.test(s))) {
                 expected.add(doc);
             }
         }
-        final List<Integer> actual = new ArrayList<>();
-        final DocIdSetIterator matches = column.matchRange(lower, includeLower, upper, includeUpper);
-        for (int doc = matches.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = matches.nextDoc()) {
-            actual.add(doc);
-        }
         final String range = (includeLower ? "[" : "(") + lower + ", " + upper + (includeUpper ? "]" : ")");
-        assertEquals(directoryName(version) + " " + range, expected, actual);
+        assertEquals(
+            label(version) + " " + field + " " + range,
+            expected,
+            docs(column.matchRange(lower, includeLower, upper, includeUpper))
+        );
     }
 
-    private static boolean inRange(BytesRef value, BytesRef lower, boolean includeLower, BytesRef upper, boolean includeUpper) {
-        if (lower != null) {
-            final int cmp = value.compareTo(lower);
-            if (cmp < 0 || (cmp == 0 && includeLower == false)) {
-                return false;
+    private static void assertLongRange(FormatVersion version, DocValuesProducer producer, long lower, long upper) throws IOException {
+        final var numbers = (ColumnarNumericBinaryDocValues) producer.getBinary(fieldInfos().fieldInfo(LONG));
+        final List<Integer> expected = new ArrayList<>();
+        for (int doc = 0; doc < MAX_DOC; doc++) {
+            final Long value = longValue(doc);
+            if (value != null && value >= lower && value <= upper) {
+                expected.add(doc);
             }
         }
-        if (upper != null) {
-            final int cmp = value.compareTo(upper);
-            return cmp < 0 || (cmp == 0 && includeUpper);
+        assertEquals(label(version) + " [" + lower + ", " + upper + "]", expected, docs(numbers.rangeIterator(lower, upper)));
+    }
+
+    private static List<Integer> docs(DocIdSetIterator iterator) throws IOException {
+        final List<Integer> docs = new ArrayList<>();
+        for (int doc = iterator.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = iterator.nextDoc()) {
+            docs.add(doc);
         }
-        return true;
+        return docs;
     }
 
-    private static BytesRef sortedValue(int doc) {
-        return new BytesRef(String.format(Locale.ROOT, "sorted-%03d", doc));
+    private static StringColumnReader stringColumn(DocValuesProducer producer, String field) throws IOException {
+        return ((ColumnarStringBinaryDocValues) producer.getBinary(fieldInfos().fieldInfo(field))).reader();
     }
 
-    /**
-     * Writes every version's fixtures into a temporary directory and logs where. Runs only with the system property set.
-     * Entitlements limit a test to its temporary directories, so copy the fixtures from there by hand.
-     */
-    public void testGenerateFixtures() throws IOException {
-        assumeTrue("generates fixtures only when -D" + GENERATE_PROPERTY + "=true", Boolean.getBoolean(GENERATE_PROPERTY));
-        final Path target = createTempDir("columnar-bwc");
-        logger.info("writing ColumNAR BWC fixtures to [{}]", target);
-        for (FormatVersion version : VERSIONS) {
-            try (Directory dir = FSDirectory.open(target.resolve(directoryName(version)))) {
-                write(dir, version);
-            }
-        }
-    }
-
-    private static void write(Directory dir, FormatVersion version) throws IOException {
+    private static void write(Directory dir, FormatVersion version, boolean plainSkipper) throws IOException {
         final ColumNARDocValuesFormat format = new ColumNARDocValuesFormat(
             (field, type) -> NumericPipeline::defaultPipeline,
             field -> field.name.equals(LONG) ? ColumnarFieldType.LONG : ColumnarFieldType.STRING,
@@ -215,7 +249,8 @@ public class ColumnarBwcFixtureTests extends ESTestCase {
             (field, type) -> switch (field) {
                 case PLAIN -> StringColumnOptions.DEFAULT.withPolicies(DictionaryPolicy.NONE, SummaryPolicy.NONE).withPlainSkipIndex(false);
                 case PLAIN_SKIP -> StringColumnOptions.DEFAULT.withPolicies(DictionaryPolicy.NONE, SummaryPolicy.NONE)
-                    .withPlainSkipIndex(true);
+                    .withSizes(smallPlainChunks())
+                    .withPlainSkipIndex(plainSkipper);
                 case DICTIONARY -> StringColumnOptions.DEFAULT.withPolicies(
                     new DictionaryPolicy(512 * 1024, 0.0, Double.MAX_VALUE),
                     StringColumnOptions.DEFAULT_SUMMARY
@@ -234,42 +269,64 @@ public class ColumnarBwcFixtureTests extends ESTestCase {
         );
         try (DocValuesConsumer consumer = format.fieldsConsumer(state)) {
             for (String field : STRING_FIELDS) {
-                consumer.addBinaryField(fieldInfos().fieldInfo(field), producer(doc -> stringPayload(stringSlots(field, doc))));
+                consumer.addBinaryField(fieldInfos().fieldInfo(field), payloads(doc -> stringPayload(stringSlots(field, doc))));
             }
-            consumer.addBinaryField(fieldInfos().fieldInfo(LONG), producer(ColumnarBwcFixtureTests::longPayload));
+            consumer.addBinaryField(fieldInfos().fieldInfo(LONG), payloads(ColumnarFormatVersionRoundTripTests::longPayload));
         }
+    }
+
+    /** Chunks of a few values, so the plain skipper bounds many of them. */
+    private static StringColumnOptions.Sizes smallPlainChunks() {
+        final StringColumnOptions.Sizes defaults = StringColumnOptions.DEFAULT_SIZES;
+        return new StringColumnOptions.Sizes(
+            defaults.valuesPerBlock(),
+            new ChunkBounds(64, 4),
+            defaults.escapeChunks(),
+            defaults.packedOrdinalBlockSize(),
+            defaults.compressedOrdinalBlockSize(),
+            defaults.escapeRankBlockSize(),
+            defaults.slotCountsBlockSize(),
+            defaults.lengthBlockSize()
+        );
     }
 
     /** The slots of string document {@code doc}, or null for no value. */
     private static List<String> stringSlots(String field, int doc) {
-        if (field.equals(PLAIN_SKIP)) {
-            // In ascending order, which is the only order a plain column keeps a skipper for.
-            final String value = sortedValue(doc).utf8ToString();
-            return switch (doc % 4) {
+        return switch (field) {
+            // One value a document in ascending order, so the column is read on its sorted path.
+            case PLAIN_SKIP -> doc % 4 == 0 ? null : List.of(sortedValue(doc).utf8ToString());
+            // Every value is a term, so nothing escapes the dictionary.
+            case DICTIONARY -> switch (doc % 8) {
                 case 0 -> null;
-                case 1 -> List.of(value);
-                case 2 -> List.of(value, value);
-                default -> Arrays.asList(value, null);
+                case 1 -> List.of("value-" + doc % 5);
+                case 2 -> List.of("");
+                case 3 -> List.of();
+                case 4 -> List.of("b", "a", "b");
+                case 5 -> Arrays.asList((String) null);
+                case 6 -> Arrays.asList("x", null, "", "y");
+                default -> List.of("value-" + (doc + 1) % 5);
             };
-        }
-        return switch (doc % 8) {
-            case 0 -> null;
-            case 1 -> List.of("value-" + doc % 5);
-            case 2 -> List.of("");
-            case 3 -> List.of();
-            case 4 -> List.of("b", "a", "b");
-            case 5 -> Arrays.asList((String) null);
-            case 6 -> Arrays.asList("x", null, "", "y");
-            default -> List.of("a-longer-value-" + doc);
+            case PLAIN -> switch (doc % 8) {
+                case 0 -> null;
+                case 1 -> List.of("value-" + doc % 5);
+                case 2 -> List.of("");
+                case 3 -> List.of();
+                case 4 -> List.of("b", "a", "b");
+                case 5 -> Arrays.asList((String) null);
+                case 6 -> Arrays.asList("x", null, "", "y");
+                default -> List.of("a-longer-value-" + doc);
+            };
+            default -> throw new IllegalArgumentException("not a string field [" + field + "]");
         };
     }
 
-    /** The values of numeric document {@code doc}, or null where the document has no value. */
-    private static long[] longValues(int doc) {
-        if (doc % 3 == 0) {
-            return null;
-        }
-        return doc % 5 == 0 ? new long[] { doc, -doc } : new long[] { doc * 3L - 7 };
+    private static BytesRef sortedValue(int doc) {
+        return new BytesRef(String.format(Locale.ROOT, "sorted-%05d", doc));
+    }
+
+    /** The value of numeric document {@code doc}, or null where the document has no value. */
+    private static Long longValue(int doc) {
+        return doc % 3 == 0 ? null : doc * 3L - 7;
     }
 
     private static BytesRef stringPayload(List<String> slots) {
@@ -284,8 +341,8 @@ public class ColumnarBwcFixtureTests extends ESTestCase {
     }
 
     private static BytesRef longPayload(int doc) {
-        final long[] values = longValues(doc);
-        return values == null ? null : BytesRef.deepCopyOf(NumericBinaryPayload.encode(values, values.length, new BytesRefBuilder()));
+        final Long value = longValue(doc);
+        return value == null ? null : BytesRef.deepCopyOf(NumericBinaryPayload.encode(new long[] { value }, 1, new BytesRefBuilder()));
     }
 
     private static void assertStrings(FormatVersion version, String field, BinaryDocValues values) throws IOException {
@@ -306,41 +363,31 @@ public class ColumnarBwcFixtureTests extends ESTestCase {
                 expected.put(doc, slots);
             }
         }
-        assertEquals(directoryName(version) + " " + field, expected, actual);
+        assertEquals(label(version) + " " + field, expected, actual);
     }
 
     private static void assertLongs(FormatVersion version, BinaryDocValues values) throws IOException {
-        final long[][] buffer = { new long[4] };
-        int expectedDoc = -1;
+        final long[][] buffer = { new long[1] };
+        final Map<Integer, Long> actual = new HashMap<>();
         for (int doc = values.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = values.nextDoc()) {
-            for (expectedDoc++; longValues(expectedDoc) == null; expectedDoc++) {
-                // a document without a value
-            }
-            assertEquals(directoryName(version), expectedDoc, doc);
-            final int count = NumericBinaryPayload.decode(values.binaryValue(), buffer);
-            assertArrayEquals(directoryName(version) + " doc " + doc, longValues(doc), Arrays.copyOf(buffer[0], count));
+            assertEquals(label(version) + " doc " + doc, 1, NumericBinaryPayload.decode(values.binaryValue(), buffer));
+            actual.put(doc, buffer[0][0]);
         }
-        for (expectedDoc++; expectedDoc < MAX_DOC; expectedDoc++) {
-            assertNull("doc " + expectedDoc, longValues(expectedDoc));
-        }
-    }
-
-    private static void copyFixture(FormatVersion version, Directory dir) throws IOException {
-        for (String extension : EXTENSIONS) {
-            final String file = IndexFileNames.segmentFileName(SEGMENT, "", extension);
-            final String resource = "bwc/" + directoryName(version) + "/" + file;
-            try (InputStream in = ColumnarBwcFixtureTests.class.getResourceAsStream(resource)) {
-                assertNotNull("missing fixture [" + resource + "]", in);
-                try (IndexOutput out = dir.createOutput(file, IOContext.DEFAULT)) {
-                    final byte[] bytes = in.readAllBytes();
-                    out.writeBytes(bytes, bytes.length);
-                }
+        final Map<Integer, Long> expected = new HashMap<>();
+        for (int doc = 0; doc < MAX_DOC; doc++) {
+            if (longValue(doc) != null) {
+                expected.put(doc, longValue(doc));
             }
         }
+        assertEquals(label(version), expected, actual);
     }
 
-    private static String directoryName(FormatVersion version) {
+    private static String label(FormatVersion version) {
         return "v" + version.version();
+    }
+
+    private static DocValuesProducer producer(Directory dir) throws IOException {
+        return new ColumNARDocValuesFormat().fieldsProducer(new SegmentReadState(dir, segmentInfo(dir), fieldInfos(), IOContext.DEFAULT));
     }
 
     private static SegmentInfo segmentInfo(Directory dir) {
@@ -358,10 +405,6 @@ public class ColumnarBwcFixtureTests extends ESTestCase {
             Map.of(),
             null
         );
-    }
-
-    private static SegmentReadState readState(Directory dir) {
-        return new SegmentReadState(dir, segmentInfo(dir), fieldInfos(), IOContext.DEFAULT);
     }
 
     private static FieldInfos fieldInfos() {
@@ -393,7 +436,7 @@ public class ColumnarBwcFixtureTests extends ESTestCase {
     }
 
     /** Hands the consumer one field's documents, as a flush would: a fresh iterator each time it asks. */
-    private static DocValuesProducer producer(IntFunction<BytesRef> payloads) {
+    private static DocValuesProducer payloads(IntFunction<BytesRef> payloads) {
         return new DocValuesProducer() {
             @Override
             public BinaryDocValues getBinary(FieldInfo field) {

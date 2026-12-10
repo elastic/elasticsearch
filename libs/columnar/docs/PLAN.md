@@ -97,7 +97,7 @@ The direction, the decisions that constrain it, and the build order. Update as d
 ## Next
 
 - **Required before the first format bump**: readers must validate recorded ids against the segment
-  header version while loading metadata. `ColumnarBwcFixtureTests` reads the fixtures of every
+  header version while loading metadata. `ColumnarFormatVersionRoundTripTests` writes and reads back every
   format version.
   While ColumNAR is behind a feature flag and has no stable on-disk compatibility commitment,
   a format-version bump is required only for layout changes, not for id additions.

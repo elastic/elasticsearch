@@ -150,6 +150,13 @@ public final class QueryPragmas implements Writeable {
     public static final Setting<String> EXTERNAL_DISTRIBUTION = Setting.simpleString("external_distribution", "adaptive");
 
     /**
+     * Snapshot-only. When true, a reducing plan ({@code STATS}, {@code SORT}/{@code TopN},
+     * {@code LIMIT BY}) that is guaranteed to scan on the coordinator lists one page at a time
+     * instead of the whole glob. Default false; LIMIT-only paging does not need this.
+     */
+    public static final Setting<Boolean> EXTERNAL_PAGED_REDUCERS = Setting.boolSetting("external_paged_reducers", false);
+
+    /**
      * Query-level override for the IN subquery hash join threshold.
      * Defaults to {@code -1}, meaning the cluster-level setting {@link PlannerSettings#IN_SUBQUERY_HASH_JOIN_THRESHOLD} is used.
      * When set to a value {@code >= 0}, it overrides the cluster-level threshold for this query only.
@@ -311,6 +318,7 @@ public final class QueryPragmas implements Writeable {
         ROUNDTO_PUSHDOWN_THRESHOLD,
         MAX_KEYWORD_SORT_FIELDS,
         EXTERNAL_DISTRIBUTION,
+        EXTERNAL_PAGED_REDUCERS,
         IN_SUBQUERY_HASH_JOIN_THRESHOLD,
         BRANCH_PARALLEL_DEGREE,
         MAX_BRANCH_COUNT,
@@ -509,6 +517,14 @@ public final class QueryPragmas implements Writeable {
 
     public String externalDistribution() {
         return EXTERNAL_DISTRIBUTION.get(settings);
+    }
+
+    /**
+     * Whether coordinator-only reducing plans should page the listing. Snapshot-only;
+     * always false in a release build even if the setting is present.
+     */
+    public boolean externalPagedReducers() {
+        return Build.current().isSnapshot() && EXTERNAL_PAGED_REDUCERS.get(settings);
     }
 
     /**

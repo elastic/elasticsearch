@@ -88,36 +88,53 @@ public final class PlainStringColumnReader extends StringColumnReader {
     }
 
     private ColumnIterator presenceWithin(PlainSkipQuery query) throws IOException {
-        final ColumnIterator presence = iterator();
-        if (skipper == null) {
-            return presence;
+        return skipper == null ? iterator() : presenceWithin(query, newBoundsReader());
+    }
+
+    /**
+     * Returns the documents an any-of has to look at. Skipping costs a check on every document, so the bounds are used
+     * only where they rule out at least one entry.
+     */
+    private ColumnIterator presenceForAnyOf(NavigableSet<BytesRef> terms) throws IOException {
+        if (skipper == null || skipper.kind() != ChunkRangeSkip.ID) {
+            return iterator();
         }
-        return new PlainRangePresence(
-            presence,
-            PlainSkipKind.forId(skipper.kind()).newReader(skipper, numValues, skipIndex),
-            query,
-            new PlainRangePresence.Slots() {
-                @Override
-                public long firstAddress(int rank) throws IOException {
-                    return firstValueAddress(rank);
-                }
-
-                @Override
-                public long count(int rank) throws IOException {
-                    return valueCount(rank);
-                }
-
-                @Override
-                public boolean oneSlotADocument() {
-                    return hasValueAddresses() == false;
-                }
-
-                @Override
-                public boolean everySlotHoldsAValue() {
-                    return hasNullSlots == false;
-                }
+        final PlainSkipQuery query = PlainSkipQuery.terms(terms);
+        final PlainSkipKind.Reader bounds = newBoundsReader();
+        for (int entry = 0; entry < bounds.entryCount(); entry++) {
+            if (bounds.excludes(entry, query)) {
+                return presenceWithin(query, bounds);
             }
-        );
+        }
+        return iterator();
+    }
+
+    private PlainSkipKind.Reader newBoundsReader() throws IOException {
+        return PlainSkipKind.forId(skipper.kind()).newReader(skipper, numValues, skipIndex);
+    }
+
+    private ColumnIterator presenceWithin(PlainSkipQuery query, PlainSkipKind.Reader bounds) throws IOException {
+        return new PlainRangePresence(iterator(), bounds, query, new PlainRangePresence.Slots() {
+            @Override
+            public long firstAddress(int rank) throws IOException {
+                return firstValueAddress(rank);
+            }
+
+            @Override
+            public long count(int rank) throws IOException {
+                return valueCount(rank);
+            }
+
+            @Override
+            public boolean oneSlotADocument() {
+                return hasValueAddresses() == false;
+            }
+
+            @Override
+            public boolean everySlotHoldsAValue() {
+                return hasNullSlots == false;
+            }
+        });
     }
 
     /** See {@link PlainValues.Reader#prefetch}. */
@@ -385,9 +402,7 @@ public final class PlainStringColumnReader extends StringColumnReader {
 
     @Override
     protected DocIdSetIterator unorderedAnyOfMatches(NavigableSet<BytesRef> terms, Set<BytesRef> membership) throws IOException {
-        final ColumnIterator presence = skipper != null && skipper.kind() == ChunkRangeSkip.ID
-            ? presenceWithin(PlainSkipQuery.terms(terms))
-            : iterator();
+        final ColumnIterator presence = presenceForAnyOf(terms);
         final LastSeen lastSeen = new LastSeen();
         return TwoPhaseIterator.asDocIdSetIterator(new TwoPhaseIterator(presence) {
             @Override

@@ -94,6 +94,16 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
         assertThat("with the bounds " + seeks[0] + ", without " + seeks[1], seeks[1], greaterThan(seeks[0] * 2));
     }
 
+    public void testAnAnyOfThatNoChunkCanBeRuledOutForMatchesItsValues() throws IOException {
+        final BytesRef[] pool = pool();
+        final BytesRef[][] docSlots = clustered(pool, randomBoolean(), randomBoolean(), randomBoolean());
+        final NavigableSet<BytesRef> terms = new TreeSet<>(Arrays.asList(pool));
+        withColumn(docSlots, adaptive(PlainStringColumnSkipperTests.sizes(128, 1024)), (metadata, reader) -> {
+            assertEquals(ChunkRangeSkip.ID, skipperOf(metadata).kind());
+            assertEquals(StringMatchOracle.expected(docSlots, terms::contains), StringMatchOracle.matched(reader.matchAnyOf(terms, terms)));
+        });
+    }
+
     public void testTheBoundsOfAChunkKeepAsManyBytesAsTheOptionSays() throws IOException {
         final BytesRef[] pool = new BytesRef[GROUPS * 8];
         for (int i = 0; i < pool.length; i++) {

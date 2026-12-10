@@ -61,12 +61,7 @@ public class SharedMinCompetitive extends SideChannel {
      */
     private volatile long generation;
     private volatile DecodedBound cachedBound;
-    /**
-     * Leading numeric sort key decoded inside {@link #offer} under {@link #value} so reader hot
-     * paths read it with a single lock-free volatile load.
-     */
-    @Nullable
-    private volatile Long publishedLongBound;
+    private volatile DecodedLong cachedLongBound;
 
     /**
      * Set once the source can be abandoned entirely: under {@code NULLS FIRST} the top-K is full of
@@ -76,6 +71,8 @@ public class SharedMinCompetitive extends SideChannel {
     private volatile boolean noFurtherCandidates;
 
     private record DecodedBound(long generation, @Nullable BytesRef value) {}
+
+    private record DecodedLong(long generation, @Nullable Long value) {}
 
     private record EncodedSnapshot(long generation, @Nullable byte[] copy) {}
 
@@ -103,12 +100,6 @@ public class SharedMinCompetitive extends SideChannel {
             }
             value.clear();
             value.append(minCompetitive);
-            if (keyConfig.isEmpty() == false && isNumericBoundType(keyConfig.getFirst().elementType())) {
-                // Decode the leading numeric key under the offer lock so reader hot paths only
-                // perform a single lock-free volatile read. Copy at most 1 marker + 8 value bytes.
-                int copyLen = Math.min(value.length(), 1 + Long.BYTES);
-                publishedLongBound = decodeLong(keyConfig.getFirst(), Arrays.copyOfRange(value.bytes(), 0, copyLen));
-            }
             generation++;
             return true;
         }
@@ -215,7 +206,7 @@ public class SharedMinCompetitive extends SideChannel {
         if (cached != null && cached.generation == gen) {
             return view(cached.value);
         }
-        EncodedSnapshot snapshot = snapshotIfDifferent(cached == null ? -1L : cached.generation);
+        EncodedSnapshot snapshot = snapshotIfDifferent(cached == null ? -1L : cached.generation, Integer.MAX_VALUE);
         if (snapshot == null) {
             DecodedBound current = cachedBound;
             return current == null ? null : view(current.value);
@@ -234,23 +225,38 @@ public class SharedMinCompetitive extends SideChannel {
      * <p>
      * Returns {@code null} when nothing has been offered yet, when the leading key is {@code null}
      * or {@link Double#isNaN(double)}, or when the leading key's {@link ElementType} is not one of
-     * those fixed-width numeric types. Lock-free single volatile read on the reader hot path.
+     * those fixed-width numeric types. Lock-free on the reader hot path while the generation holds.
      */
     @Nullable
     public Long minCompetitiveLong() {
         assert keyConfig.isEmpty() == false : "minCompetitiveLong requires at least one sort key";
-        return publishedLongBound;
+        long gen = generation;
+        if (gen == 0L) {
+            return null;
+        }
+        DecodedLong cached = cachedLongBound;
+        if (cached != null && cached.generation == gen) {
+            return cached.value;
+        }
+        EncodedSnapshot snapshot = snapshotIfDifferent(cached == null ? -1L : cached.generation, 1 + Long.BYTES);
+        if (snapshot == null) {
+            DecodedLong current = cachedLongBound;
+            return current == null ? null : current.value;
+        }
+        Long decoded = decodeLong(keyConfig.getFirst(), snapshot.copy);
+        cachedLongBound = new DecodedLong(snapshot.generation, decoded);
+        return decoded;
     }
 
     // Returns null when cachedGeneration already matches the current generation, otherwise copies
-    // the raw encoded bytes under the value monitor.
+    // up to maxBytes of the raw encoded bytes under the value monitor.
     @Nullable
-    private EncodedSnapshot snapshotIfDifferent(long cachedGeneration) {
+    private EncodedSnapshot snapshotIfDifferent(long cachedGeneration, int maxBytes) {
         synchronized (value) {
             if (cachedGeneration == generation) {
                 return null;
             }
-            int length = value.length();
+            int length = Math.min(value.length(), maxBytes);
             // Decoding munges the bytes in place (see TopNEncoder#decode*), so work on a private
             // copy and never touch the shared buffer that other operators keep updating.
             byte[] copy = length == 0 ? null : Arrays.copyOfRange(value.bytes(), 0, length);

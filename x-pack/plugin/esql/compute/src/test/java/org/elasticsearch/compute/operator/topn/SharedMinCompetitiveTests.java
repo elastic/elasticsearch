@@ -477,6 +477,22 @@ public class SharedMinCompetitiveTests extends ComputeTestCase {
         }
     }
 
+    public void testOfferOpaqueShortBytesDoesNotDecodeOnOffer() {
+        BlockFactory bf = blockFactory();
+        SharedMinCompetitive.KeyConfig longKey = new SharedMinCompetitive.KeyConfig(
+            ElementType.LONG,
+            TopNEncoder.DEFAULT_SORTABLE,
+            false,
+            false
+        );
+        // Callers such as SharedSortBound use SharedMinCompetitive as an opaque byte bound and may
+        // offer short synthetic slices without ever calling minCompetitiveLong().
+        try (SharedMinCompetitive channel = new SharedMinCompetitive.Supplier(bf.breaker(), List.of(longKey)).get()) {
+            assertTrue(channel.offer(new BytesRef(new byte[] { 1, 2, 3 })));
+            assertThat(channel.generation(), equalTo(1L));
+        }
+    }
+
     private static void offerSingleKey(BlockFactory bf, SharedMinCompetitive channel, SharedMinCompetitive.KeyConfig config, Block block) {
         try (block; BreakingBytesRefBuilder b = new BreakingBytesRefBuilder(bf.breaker(), "work")) {
             TopNOperator.SortOrder so = new TopNOperator.SortOrder(0, config.asc(), config.nullsFirst());

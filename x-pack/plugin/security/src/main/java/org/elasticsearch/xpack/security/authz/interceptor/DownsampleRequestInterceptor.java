@@ -8,14 +8,18 @@ package org.elasticsearch.xpack.security.authz.interceptor;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.downsample.DownsampleAction;
+import org.elasticsearch.action.downsample.DownsampleConfig;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.xpack.core.security.authz.AuthorizationEngine;
 import org.elasticsearch.xpack.core.security.authz.AuthorizationEngine.AuthorizationInfo;
 import org.elasticsearch.xpack.core.security.authz.AuthorizationEngine.RequestInfo;
+import org.elasticsearch.xpack.core.security.authz.RoleDescriptor;
+import org.elasticsearch.xpack.core.security.authz.privilege.IndexPrivilege;
 import org.elasticsearch.xpack.core.security.support.Exceptions;
 import org.elasticsearch.xpack.core.security.user.InternalUser;
 import org.elasticsearch.xpack.security.audit.AuditTrail;
@@ -29,14 +33,26 @@ import static org.elasticsearch.action.support.ContextPreservingActionListener.w
 import static org.elasticsearch.xpack.security.audit.AuditUtil.extractRequestId;
 
 /**
- * Rejects a downsample request when the caller has privileges on the target index that it lacks on the source index. The request
- * is authorized against the source only, so a caller could otherwise read the source's data through a target it is allowed to read.
- * This is the same rule that {@link ResizeRequestInterceptor} applies to resize requests.
+ * Authorizes a downsample request beyond the source-index authorization that the transport layer already performs.
  * <p>
- * Lifecycle feature downsample indices to prefixed targets. To ensure that lifecycle management can work:
- * - ILM downsamples as the user that stored the policy, who usually has no privileges on the generated prefixed
- * target name; consequently, we allow no privileges on the target.
- * - DLM uses an internal user to downsample, internal users are exempt to ensure lifecycle will work correctly.
+ * Checks, in order:
+ * <ol>
+ * <li><b>Internal users</b> skip all checks.</li>
+ * <li><b>Target is not more privileged than the source</b>: every privilege the caller holds on the target must also be held on the
+ * source. Otherwise, the caller could read the source's data through a target it is allowed to read. If the source is a backing index,
+ * the target may alternatively be within the privileges of the parent data stream.</li>
+ * <li><b>Target creation</b>: the target is created without index-level authorization, so if it does not exist yet the caller must
+ * hold {@code create_index} on it. This check is skipped when the target already exists or when its name is a generated downsample
+ * name, see {@link DownsampleConfig#isGeneratedDownsampleIndexName}.</li>
+ * </ol>
+ * <p>
+ * Lifecycle management is compatible with these checks:
+ * <ul>
+ * <li><b>DLM</b> downsamples as an internal user, so it is exempt.</li>
+ * <li><b>ILM</b> downsamples as the user that stored the policy, who usually has no privileges on the generated target name. Since
+ * the target has no privileges to exceed the source's (check 2) and its generated name is exempt from {@code create_index}
+ * (check 3), ILM requests pass.</li>
+ * </ul>
  */
 public final class DownsampleRequestInterceptor implements RequestInterceptor {
 
@@ -72,7 +88,7 @@ public final class DownsampleRequestInterceptor implements RequestInterceptor {
                 Map.of(request.getSourceIndex(), List.of(request.getTargetIndex())),
                 wrapPreservingContext(ActionListener.wrap(authzResult -> {
                     if (authzResult.isGranted()) {
-                        listener.onResponse(null);
+                        checkTargetCreation(requestInfo, authorizationEngine, authorizationInfo, request, auditTrail, listener);
                         return;
                     }
                     final IndexAbstraction abstraction = projectSupplier.get().getIndicesLookup().get(request.getSourceIndex());
@@ -85,7 +101,7 @@ public final class DownsampleRequestInterceptor implements RequestInterceptor {
                             Map.of(parentDataStream.getName(), List.of(request.getTargetIndex())),
                             wrapPreservingContext(ActionListener.wrap(parentResult -> {
                                 if (parentResult.isGranted()) {
-                                    listener.onResponse(null);
+                                    checkTargetCreation(requestInfo, authorizationEngine, authorizationInfo, request, auditTrail, listener);
                                 } else {
                                     accessDenied(requestInfo, authorizationInfo, request, auditTrail, listener);
                                 }
@@ -102,12 +118,88 @@ public final class DownsampleRequestInterceptor implements RequestInterceptor {
         }
     }
 
+    /**
+     * The downsample target is created by the transport action without index-level authorization, so we verify here that the caller
+     * is allowed to create it. This is not needed when the target already exists, or when the target has the shape of a generated
+     * downsample index name, which is what lifecycle management uses.
+     */
+    private void checkTargetCreation(
+        RequestInfo requestInfo,
+        AuthorizationEngine authorizationEngine,
+        AuthorizationInfo authorizationInfo,
+        DownsampleAction.Request request,
+        AuditTrail auditTrail,
+        SubscribableListener<Void> listener
+    ) {
+        final ProjectMetadata project = projectSupplier.get();
+        final String targetIndex = request.getTargetIndex();
+        if (project.getIndicesLookup().containsKey(targetIndex)) {
+            listener.onResponse(null);
+            return;
+        }
+        final IndexMetadata sourceMetadata = project.index(request.getSourceIndex());
+        if (sourceMetadata != null && DownsampleConfig.isGeneratedDownsampleIndexName(targetIndex, sourceMetadata)) {
+            listener.onResponse(null);
+            return;
+        }
+        final AuthorizationEngine.PrivilegesToCheck privilegesToCheck = new AuthorizationEngine.PrivilegesToCheck(
+            new String[0],
+            new RoleDescriptor.IndicesPrivileges[] {
+                RoleDescriptor.IndicesPrivileges.builder().indices(targetIndex).privileges(IndexPrivilege.CREATE_INDEX.name()).build() },
+            new RoleDescriptor.ApplicationResourcePrivileges[0],
+            false
+        );
+        authorizationEngine.checkPrivileges(
+            authorizationInfo,
+            privilegesToCheck,
+            List.of(),
+            wrapPreservingContext(ActionListener.wrap(result -> {
+                if (result.allChecksSuccess()) {
+                    listener.onResponse(null);
+                } else {
+                    deny(
+                        requestInfo,
+                        authorizationInfo,
+                        request,
+                        auditTrail,
+                        listener,
+                        "Downsampling into the new index ["
+                            + targetIndex
+                            + "] requires the [create_index] privilege on it, unless the index name follows the format ["
+                            + DownsampleConfig.DOWNSAMPLED_INDEX_PREFIX
+                            + "<any text>"
+                            + (sourceMetadata == null ? "-<source index name>" : DownsampleConfig.baseIndexName(sourceMetadata))
+                            + "]"
+                    );
+                }
+            }, listener::onFailure), threadContext)
+        );
+    }
+
     private void accessDenied(
         RequestInfo requestInfo,
         AuthorizationInfo authorizationInfo,
         DownsampleAction.Request request,
         AuditTrail auditTrail,
         SubscribableListener<Void> listener
+    ) {
+        deny(
+            requestInfo,
+            authorizationInfo,
+            request,
+            auditTrail,
+            listener,
+            "Downsampling an index is not allowed when the target index has more permissions than the source index"
+        );
+    }
+
+    private void deny(
+        RequestInfo requestInfo,
+        AuthorizationInfo authorizationInfo,
+        DownsampleAction.Request request,
+        AuditTrail auditTrail,
+        SubscribableListener<Void> listener,
+        String message
     ) {
         auditTrail.accessDenied(
             extractRequestId(threadContext),
@@ -116,10 +208,6 @@ public final class DownsampleRequestInterceptor implements RequestInterceptor {
             request,
             authorizationInfo
         );
-        listener.onFailure(
-            Exceptions.authorizationError(
-                "Downsampling an index is not allowed when the target index has more permissions than the source index"
-            )
-        );
+        listener.onFailure(Exceptions.authorizationError(message));
     }
 }

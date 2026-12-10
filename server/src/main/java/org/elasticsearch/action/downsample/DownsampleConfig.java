@@ -336,7 +336,11 @@ public class DownsampleConfig implements NamedWriteable, ToXContentObject {
             && targetIndexName.endsWith(baseIndexName(sourceIndexMetadata));
     }
 
-    private static String baseIndexName(IndexMetadata sourceIndexMetadata) {
+    /**
+     * The name that generated downsample index names end with: the original index name when the source is itself a downsample index,
+     * otherwise the name of the source.
+     */
+    public static String baseIndexName(IndexMetadata sourceIndexMetadata) {
         String downsampleOriginName = IndexMetadata.INDEX_DOWNSAMPLE_ORIGIN_NAME.get(sourceIndexMetadata.getSettings());
         if (Strings.hasText(downsampleOriginName)) {
             return downsampleOriginName;

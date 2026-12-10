@@ -13,12 +13,14 @@ import org.elasticsearch.action.downsample.DownsampleConfig;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.DataStreamTestHelper;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Tuple;
+import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.license.MockLicenseState;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.aggregations.bucket.histogram.DateHistogramInterval;
@@ -45,6 +47,7 @@ import java.util.Set;
 
 import static org.elasticsearch.test.ActionListenerUtils.anyActionListener;
 import static org.elasticsearch.xpack.core.security.test.TestRestrictedIndices.RESTRICTED_INDICES;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
@@ -98,7 +101,63 @@ public class DownsampleRequestInterceptorTests extends ESTestCase {
         assertDenied(intercept(userAuthentication(), role));
     }
 
-    public void testGrantedWhenUserHasNoPrivilegesOnTarget() {
+    public void testGrantedWhenUserHasNoPrivilegesOnGeneratedTargetName() {
+        addIndex(SOURCE);
+        Role role = Role.builder(RESTRICTED_INDICES, "role").add(IndexPrivilege.MANAGE, SOURCE).build();
+        String generatedName = DownsampleConfig.generateDownsampleIndexName(project.index(SOURCE), DateHistogramInterval.HOUR);
+        intercept(userAuthentication(), role, SOURCE, generatedName).actionGet();
+    }
+
+    public void testGrantedWhenUserHasNoPrivilegesOnGeneratedTargetNameOfDownsampledSource() {
+        // The generated name of a downsample index ends with the name of the original index, not with the name of the source.
+        String originName = "origin";
+        String downsampledSource = DownsampleConfig.DOWNSAMPLED_INDEX_PREFIX + "1h-" + originName;
+        project = ProjectMetadata.builder(project)
+            .put(
+                IndexMetadata.builder(downsampledSource)
+                    .settings(
+                        indexSettings(IndexVersion.current(), 1, 0).put(IndexMetadata.INDEX_DOWNSAMPLE_ORIGIN_NAME.getKey(), originName)
+                    )
+                    .build(),
+                false
+            )
+            .build();
+        Role role = Role.builder(RESTRICTED_INDICES, "role").add(IndexPrivilege.MANAGE, downsampledSource).build();
+        String generatedName = DownsampleConfig.generateDownsampleIndexName(project.index(downsampledSource), DateHistogramInterval.DAY);
+        assertThat(generatedName, equalTo(DownsampleConfig.DOWNSAMPLED_INDEX_PREFIX + "1d-" + originName));
+        intercept(userAuthentication(), role, downsampledSource, generatedName).actionGet();
+    }
+
+    public void testDeniedWhenNewTargetHasCustomNameAndCannotBeCreated() {
+        addIndex(SOURCE);
+        Role role = Role.builder(RESTRICTED_INDICES, "role").add(IndexPrivilege.MANAGE, SOURCE).build();
+        assertDeniedCreation(intercept(userAuthentication(), role));
+
+        // write on the target is not enough to create it, even when the source has it too so the target is not more privileged
+        role = Role.builder(RESTRICTED_INDICES, "role")
+            .add(IndexPrivilege.MANAGE, SOURCE)
+            .add(IndexPrivilege.WRITE, SOURCE, TARGET)
+            .build();
+        assertDeniedCreation(intercept(userAuthentication(), role));
+    }
+
+    public void testDeniedWhenNewTargetHasCustomNameAndSourceDoesNotExist() {
+        Role role = Role.builder(RESTRICTED_INDICES, "role").add(IndexPrivilege.MANAGE, SOURCE).build();
+        assertDeniedCreation(intercept(userAuthentication(), role, SOURCE, "downsample-1h-" + SOURCE));
+    }
+
+    public void testGrantedWhenNewTargetHasCustomNameAndCanBeCreated() {
+        addIndex(SOURCE);
+        Role role = Role.builder(RESTRICTED_INDICES, "role")
+            .add(IndexPrivilege.MANAGE, SOURCE)
+            .add(IndexPrivilege.CREATE_INDEX, TARGET)
+            .build();
+        intercept(userAuthentication(), role).actionGet();
+    }
+
+    public void testGrantedWhenTargetExistsEvenWithoutCreatePrivilege() {
+        addIndex(SOURCE);
+        addIndex(TARGET);
         Role role = Role.builder(RESTRICTED_INDICES, "role").add(IndexPrivilege.MANAGE, SOURCE).build();
         intercept(userAuthentication(), role).actionGet();
     }
@@ -107,6 +166,8 @@ public class DownsampleRequestInterceptorTests extends ESTestCase {
         Role role = Role.builder(RESTRICTED_INDICES, "role").add(IndexPrivilege.MANAGE, SOURCE, TARGET).build();
         intercept(userAuthentication(), role).actionGet();
 
+        // an existing target does not need to be created
+        addIndex(TARGET);
         role = Role.builder(RESTRICTED_INDICES, "role").add(IndexPrivilege.MANAGE, SOURCE).add(IndexPrivilege.READ, SOURCE, TARGET).build();
         intercept(userAuthentication(), role).actionGet();
     }
@@ -142,6 +203,12 @@ public class DownsampleRequestInterceptorTests extends ESTestCase {
         assertDenied(intercept(userAuthentication(), role, backingIndex, target));
     }
 
+    private void addIndex(String name) {
+        project = ProjectMetadata.builder(project)
+            .put(IndexMetadata.builder(name).settings(indexSettings(IndexVersion.current(), 1, 0)).build(), false)
+            .build();
+    }
+
     /**
      * Overrides the mocked {@link #project} with a new project that contains a data stream with the provided name
      * @return the data stream
@@ -165,6 +232,12 @@ public class DownsampleRequestInterceptorTests extends ESTestCase {
             e.getMessage(),
             equalTo("Downsampling an index is not allowed when the target index has more permissions than the source index")
         );
+    }
+
+    private static void assertDeniedCreation(PlainActionFuture<Void> future) {
+        ElasticsearchSecurityException e = expectThrows(ElasticsearchSecurityException.class, future::actionGet);
+        assertThat(e.status(), equalTo(RestStatus.FORBIDDEN));
+        assertThat(e.getMessage(), containsString("requires the [create_index] privilege"));
     }
 
     private PlainActionFuture<Void> intercept(Authentication authentication, Role role) {

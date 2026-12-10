@@ -20,3 +20,12 @@ downsample_data_stream_role:
   indices:
     - names: [ "inherited-metrics-*", "downsample-*" ]
       privileges: [ "all" ]
+
+# Manages a source it cannot read and can create indices that match a pattern, but holds nothing else on the targets.
+# Used by downsample-with-security/10_basic.yml.
+downsample_target_creator_role:
+  indices:
+    - names: [ "unreadable-source" ]
+      privileges: [ "manage" ]
+    - names: [ "created-target-*" ]
+      privileges: [ "create_index" ]

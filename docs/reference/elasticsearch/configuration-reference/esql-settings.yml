@@ -25,6 +25,7 @@ groups:
         description: |
           Sets how many rows an {{esql}} query returns when it has no `LIMIT`. This includes a `TS` query that has no `STATS`, such as `TS metrics-*`. This is a dynamic cluster setting. Allowed values are `1` to `10000`.
         datatype: integer
+        type: dynamic
         default: 1000
         applies_to:
           stack: ga
@@ -39,6 +40,7 @@ groups:
         description: |
           Sets the highest `LIMIT` an {{esql}} query can return. This includes a `TS` query that has no `STATS`, such as `TS metrics-*`. This is a dynamic cluster setting. Allowed values are `1` to `1000000`. Raising this setting raises the ceiling for an explicit `LIMIT`. It does not raise the cap for a query that omits `LIMIT`.
         datatype: integer
+        type: dynamic
         default: 10000
         important: |
           A larger result set uses more memory, takes longer to process, and can increase internode traffic within and across clusters.
@@ -55,6 +57,7 @@ groups:
         description: |
           Sets how many rows a `TS` query that uses `STATS`, or a `PROMQL` query, returns when it has no `LIMIT`. This includes a request to the [{{promql}} HTTP API](/reference/query-languages/promql/promql-http-api.md). A `TS` query without `STATS` uses [`esql.query.result_truncation_default_size`](#esql-query-result-truncation-default-size). This is a dynamic cluster setting. Allowed values are `1` to `10000000`.
         datatype: integer
+        type: dynamic
         default: 10000
         note: |
           :applies_to: stack: ga 9.2-9.3
@@ -72,6 +75,7 @@ groups:
         description: |
           Sets the highest `LIMIT` a `TS` query that uses `STATS`, or a `PROMQL` query, can return. This includes a request to the [{{promql}} HTTP API](/reference/query-languages/promql/promql-http-api.md). A `TS` query without `STATS` uses [`esql.query.result_truncation_max_size`](#esql-query-result-truncation-max-size). This is a dynamic cluster setting. Allowed values are `1` to `1000000000`. Raising this setting raises the ceiling for an explicit `LIMIT`. It does not raise the cap for a query that omits `LIMIT`.
         datatype: integer
+        type: dynamic
         default: 10000000
         important: |
           A larger result set uses more memory, takes longer to process, and can increase internode traffic within and across clusters.

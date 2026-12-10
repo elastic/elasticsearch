@@ -4538,6 +4538,22 @@ public class VerifierTests extends AnalyzerTestCase {
                     + " or a `@timestamp` range in the query filter"
             )
         );
+
+        // unsigned_long is a whole number, but folding it as a long yields its sortable encoding instead of its value
+        sampleData().error(
+            "from test | stats max(event_duration) by tbucket(6::unsigned_long, \"2023-01-01T00:00:00Z\", \"2023-12-31T00:00:00Z\")",
+            equalTo(
+                "1:42: argument of [tbucket(6::unsigned_long, \"2023-01-01T00:00:00Z\", \"2023-12-31T00:00:00Z\")] "
+                    + "must be [integer, date_period or time_duration], found value [6::unsigned_long] type [unsigned_long]"
+            )
+        );
+        sampleData().error(
+            "from test | stats max(event_duration) by tbucket(6::unsigned_long)",
+            equalTo(
+                "1:42: argument of [tbucket(6::unsigned_long)] must be [integer, date_period or time_duration], "
+                    + "found value [6::unsigned_long] type [unsigned_long]"
+            )
+        );
     }
 
     public void testBucketOptionInsertEmptyBuckets_nestedBucketRejected() {

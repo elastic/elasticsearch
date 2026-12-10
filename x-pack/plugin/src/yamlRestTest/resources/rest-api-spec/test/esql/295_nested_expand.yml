@@ -710,6 +710,81 @@ setup:
   - match: { values: [[1, "red"], [2, "blue"]] }
 
 ---
+"A runtime field hides a key of a nested flattened field of the same name in its own index":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [flattened_keys, nested_runtime_fields]
+      reason: "flattened keys are behind a feature flag"
+  - do:
+      indices.create:
+        index: ne_flat_shadow_empty
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            runtime:
+              items.attrs.color:
+                type: keyword
+                script:
+                  source: "def v = params._source['absent']; if (v != null) { emit(v.toString()) }"
+            properties:
+              items:
+                type: nested
+                properties:
+                  qty:
+                    type: long
+                  attrs:
+                    type: flattened
+  - do:
+      indices.create:
+        index: ne_flat_shadow_long
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            runtime:
+              items.attrs.color:
+                type: long
+                script:
+                  source: "emit(7)"
+            properties:
+              items:
+                type: nested
+                properties:
+                  qty:
+                    type: long
+                  attrs:
+                    type: flattened
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "ne_flat_shadow_empty", "_id": "e" } }
+          - { "items": [ { "qty": 1, "attrs": { "color": "red" } } ] }
+          - { "index": { "_index": "ne_flat_shadow_long", "_id": "l" } }
+          - { "items": [ { "qty": 1, "attrs": { "color": "red" } }, { "qty": 2, "attrs": { "color": "blue" } } ] }
+  - do:
+      esql.query:
+        allow_partial_results: false
+        body:
+          query: 'FROM ne_flat_shadow_empty | NESTED_EXPAND items | KEEP items.qty, items.attrs.color | LIMIT 10'
+  - match: { columns.1.name: items.attrs.color }
+  - match: { columns.1.type: keyword }
+  - match: { values: [[1, null]] }
+  - do:
+      esql.query:
+        allow_partial_results: false
+        body:
+          query: 'FROM ne_flat_shadow_long | NESTED_EXPAND items | KEEP items.qty, items.attrs.color | SORT items.qty | LIMIT 10'
+  - match: { columns.1.name: items.attrs.color }
+  - match: { columns.1.type: long }
+  - match: { values: [[1, 7], [2, 7]] }
+
+---
 "A column of the query named _doc does not replace the document NESTED_EXPAND reads":
   - do:
       allowed_warnings_regex:

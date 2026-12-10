@@ -224,6 +224,18 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         assertThat(attrs.getProperties().get("color").getDataType(), equalTo(DataType.KEYWORD));
     }
 
+    public void testARuntimeFieldOfTheSameNameHidesAKeyOfAFlattenedFieldInItsOwnIndex() {
+        FieldCapabilitiesIndexResponse both = index(
+            "both",
+            field("items", "nested"),
+            field("items.attrs", "flattened"),
+            new IndexFieldCapabilitiesBuilder("items.attrs.color", "long").isRuntimeField(true).build()
+        );
+        Map<String, EsField> mapping = resolve(new IndexResolver.NamedFields(Set.of("items.attrs.color"), Set.of()), both);
+        assertThat(nestedLeaf(mapping, "items", "attrs").getProperties().get("color"), nullValue());
+        assertThat(ordinary(mapping, "items", "attrs").getProperties().get("color").getDataType(), equalTo(DataType.LONG));
+    }
+
     private static EsField nestedLeaf(Map<String, EsField> mapping, String collection, String name) {
         return mapping.get(NestedScopeField.NAMESPACE).getProperties().get(collection).getProperties().get(name);
     }

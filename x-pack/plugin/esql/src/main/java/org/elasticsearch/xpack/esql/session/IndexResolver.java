@@ -588,7 +588,8 @@ public class IndexResolver {
 
         /**
          * The names that may be keys of a {@code flattened} field in nested scope. A leaf outside that scope, such as a runtime field
-         * of the parent, does not hide a key inside it: the namespace itself leaves out a name that an index maps as a field there.
+         * of the parent, does not hide a key inside it in another index: the namespace itself leaves out a name that an index maps as
+         * a field there.
          */
         Set<String> nestedKeyNames() {
             return keyNames(true);
@@ -1169,6 +1170,11 @@ public class IndexResolver {
         boolean inNestedScope,
         boolean nestedScope
     ) {
+        IndexFieldCapabilities exact = fields.get(name);
+        if (exact != null && exact.isRuntimeField()) {
+            // The shard reads the exact name before a key, so a runtime field of that name hides the key in its own index
+            return null;
+        }
         IndexFieldCapabilities root = flattenedRoot(fields, name);
         if (root == null) {
             return null;

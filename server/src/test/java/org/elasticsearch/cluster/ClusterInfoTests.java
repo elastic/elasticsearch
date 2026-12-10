@@ -78,32 +78,44 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
         final var clusterInfo = ClusterInfo.builder()
             .estimatedShardHeapUsages(Map.of(shardId, new ShardAndIndexHeapUsage(10, 100, 0)))
             .build();
-        final var unchanged = clusterInfo.updateWith(
-            Map.of(),
-            Map.of(),
-            Map.of(),
-            Map.of(),
-            Map.of(),
-            clusterInfo.getEstimatedShardHeapUsages(),
-            Map.of(),
-            Map.of(),
-            Map.of()
-        );
+        final var unchanged = clusterInfo.toBuilder().build();
         assertThat(unchanged.getEstimatedIndexHeapUsage(shardId.getIndex()), equalTo(100L));
 
-        final var updated = unchanged.updateWith(
-            Map.of(),
-            Map.of(),
-            Map.of(),
-            Map.of(),
-            Map.of(),
-            Map.of(shardId, new ShardAndIndexHeapUsage(10, 200, 0)),
-            Map.of(),
-            Map.of(),
-            Map.of()
-        );
+        final var updated = unchanged.toBuilder().estimatedShardHeapUsages(Map.of(shardId, new ShardAndIndexHeapUsage(10, 200, 0))).build();
         assertThat(updated.getEstimatedIndexHeapUsage(shardId.getIndex()), equalTo(200L));
         assertThat(clusterInfo.getEstimatedIndexHeapUsage(shardId.getIndex()), equalTo(100L));
+    }
+
+    public void testToBuilderCopiesAllFields() {
+        final var clusterInfo = randomClusterInfo();
+        final var copy = clusterInfo.toBuilder().build();
+        assertThat(copy, equalTo(clusterInfo));
+        assertThat(copy.shardSizes, sameInstance(clusterInfo.shardSizes));
+        for (var nodeAndShard : clusterInfo.dataPath.keySet()) {
+            assertThat(copy.getNodeIdsForShard(nodeAndShard.shardId()), equalTo(clusterInfo.getNodeIdsForShard(nodeAndShard.shardId())));
+        }
+    }
+
+    public void testToBuilderRecomputesNodeIdsWhenDataPathReplaced() {
+        final var shardId = randomShardId();
+        final var original = ClusterInfo.builder().dataPath(Map.of(new ClusterInfo.NodeAndShard("node-1", shardId), "/data")).build();
+
+        final var updated = original.toBuilder().dataPath(Map.of(new ClusterInfo.NodeAndShard("node-2", shardId), "/data")).build();
+
+        assertThat(original.toBuilder().build().getNodeIdsForShard(shardId), equalTo(Set.of("node-1")));
+        assertThat(updated.getNodeIdsForShard(shardId), equalTo(Set.of("node-2")));
+    }
+
+    public void testToBuilderRecomputesIndexHeapUsagesWhenDefaultReplaced() {
+        final var index = new Index("index", "uuid");
+        final var original = ClusterInfo.builder()
+            .defaultShardHeapUsageForShardsWithoutMetrics(new ShardAndIndexHeapUsage(0, 50, 0))
+            .build();
+
+        final var updated = original.toBuilder().defaultShardHeapUsageForShardsWithoutMetrics(new ShardAndIndexHeapUsage(0, 70, 0)).build();
+
+        assertThat(original.toBuilder().build().getEstimatedIndexHeapUsage(index), equalTo(50L));
+        assertThat(updated.getEstimatedIndexHeapUsage(index), equalTo(70L));
     }
 
     public void testShardSizesAreCopiedUnlessLayered() {

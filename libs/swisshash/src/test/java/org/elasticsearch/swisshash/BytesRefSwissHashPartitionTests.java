@@ -121,6 +121,49 @@ public class BytesRefSwissHashPartitionTests extends PartitionedHashTestCase {
         }
     }
 
+    /**
+     * A table that received keys in bulk from another table's partitions does not tally them as they arrive, so splitting it
+     * measures the keys instead. The partitions must still be exactly sized.
+     */
+    public void testFlatPartitionsAreExactlySizedAfterBulkMerge() {
+        var recycler = new BytesRefSwissHashTests.TestRecycler();
+        BigArrays bigArrays = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofMb(200)).withCircuitBreaking();
+        CircuitBreaker hashBreaker = bigArrays.breakerService().getBreaker(CircuitBreaker.REQUEST);
+        CircuitBreaker partitionBreaker = new LimitedBreaker("partitions", ByteSizeValue.ofMb(100));
+        try (
+            var source = new BytesRefSwissHash(recycler, hashBreaker, bigArrays);
+            var merged = new BytesRefSwissHash(recycler, hashBreaker, bigArrays)
+        ) {
+            final int numKeys = randomIntBetween(1_000, 20_000);
+            for (int i = 0; i < numKeys; i++) {
+                // The first two keys differ in length so the keys are never detected as fixed length.
+                byte[] bytes = new byte[i < 2 ? i + 1 : randomIntBetween(0, 40)];
+                random().nextBytes(bytes);
+                source.add(new BytesRef(bytes));
+            }
+            var sourceKeys = source.splitPartition(partitionBreaker, NOOP_SPLITTER);
+            for (int p = 0; p < PartitionedHashTable.NUM_PARTITIONS; p++) {
+                merged.combinePartition(sourceKeys, p, new int[sourceKeys.keysInPartition(p)]);
+            }
+            sourceKeys.releaseAll(partitionBreaker);
+            assertThat(partitionBreaker.getUsed(), equalTo(0L));
+            assertThat(merged.size, equalTo(source.size));
+
+            long keyBytes = 0;
+            BytesRef scratch = new BytesRef();
+            for (int id = 0; id < merged.size; id++) {
+                keyBytes += merged.get(id, scratch).length;
+            }
+            var keys = merged.splitPartition(partitionBreaker, NOOP_SPLITTER);
+            assertThat(keys, instanceOf(BytesRefSwissHash.FlatBytesRefPartitionedHashKeys.class));
+            long expected = (long) PartitionedHashTable.NUM_PARTITIONS * Integer.BYTES + keyBytes + (long) (merged.size
+                + PartitionedHashTable.NUM_PARTITIONS) * Integer.BYTES;
+            assertThat(partitionBreaker.getUsed(), equalTo(expected));
+            keys.releaseAll(partitionBreaker);
+            assertThat(partitionBreaker.getUsed(), equalTo(0L));
+        }
+    }
+
     /** A breaker that trips while sizing the partitions leaves nothing charged. */
     public void testFlatPartitionBreakerTripLeavesNothingCharged() {
         var recycler = new BytesRefSwissHashTests.TestRecycler();

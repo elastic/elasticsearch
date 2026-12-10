@@ -122,6 +122,18 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
     private final BytesRef scratch = new BytesRef();
     private final PagedBytesCursor cursorScratch = new PagedBytesCursor();
 
+    /**
+     * Keys and key bytes in each partition, counted as keys are inserted so that {@link #splitPartition} can size every partition
+     * exactly without a pass over the keys. Only meaningful while {@link #tallyValid} is set.
+     */
+    private final int[] tallyKeys = new int[NUM_PARTITIONS];
+    private final long[] tallyBytes = new long[NUM_PARTITIONS];
+    /**
+     * False once keys were added in bulk by {@link #mergeKeys} or {@link #combinePartition}, which skip the tally because
+     * those tables are merge targets that are never split. A split then measures the keys instead.
+     */
+    private boolean tallyValid;
+
     private SmallCore smallCore;
     private BigCore bigCore;
 
@@ -168,6 +180,7 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
         this.bigArrays = bigArrays;
         this.bytesRefs = bytesRefs;
         this.ownsBytesRefs = ownsBytesRefs;
+        this.tallyValid = ownsBytesRefs;
         this.pagedPartitionBytesThreshold = pagedPartitionBytesThreshold;
         boolean success = false;
         try {
@@ -304,6 +317,12 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
         return (int) (hash64 >>> Integer.SIZE) & PARTITION_MASK;
     }
 
+    private void tally(long hash64, int keyLength) {
+        final int p = partition(hash64);
+        tallyKeys[p]++;
+        tallyBytes[p] += keyLength;
+    }
+
     @Override
     public void close() {
         Releasables.close(smallCore, bigCore);
@@ -387,6 +406,7 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
                 if (id == -1) {
                     final int nextId = (int) bytesRefs.size();
                     bytesRefs.append(key);
+                    tally(hash, key.length);
                     slots[slot] = ((long) nextId << 32) | Integer.toUnsignedLong((int) hash);
                     controlData[slot] = control(hash);
                     size++;
@@ -409,7 +429,9 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
                 final int id = (int) (packed >>> 32);
                 if (id == -1) {
                     final int nextId = (int) bytesRefs.size();
+                    final int keyLength = key.remaining();
                     bytesRefs.append(key);
+                    tally(hash, keyLength);
                     slots[slot] = ((long) nextId << 32) | Integer.toUnsignedLong((int) hash);
                     controlData[slot] = control(hash);
                     size++;
@@ -661,6 +683,7 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
                     final int insertSlot = slot(group + Long.numberOfTrailingZeros(empty));
                     final int id = (int) bytesRefs.size();
                     bytesRefs.append(key);
+                    tally(hash64, key.length);
                     bigCore.insertAtSlot(insertSlot, hash, control, id);
                     size++;
                     return id;
@@ -699,7 +722,9 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
                 if (empty != 0) {
                     final int insertSlot = slot(group + Long.numberOfTrailingZeros(empty));
                     final int id = (int) bytesRefs.size();
+                    final int keyLength = key.remaining();
                     bytesRefs.append(key);
+                    tally(hash64, keyLength);
                     bigCore.insertAtSlot(insertSlot, hash, control, id);
                     size++;
                     return id;
@@ -977,6 +1002,9 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
     public void clear() {
         size = 0;
         growCount = 0;
+        Arrays.fill(tallyKeys, 0);
+        Arrays.fill(tallyBytes, 0L);
+        tallyValid = ownsBytesRefs;
         if (ownsBytesRefs) {
             bytesRefs.truncateTo(0);
         }
@@ -1000,8 +1028,9 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
         int batchStart = 0;
         final long totalKeyBytes = bytesRefs.totalBytes();
         final boolean flat = totalKeyBytes <= pagedPartitionBytesThreshold;
-        // Flat partitions are sized exactly from a first pass, which also remembers each key's partition so it is hashed once.
-        final PartitionSizes sizes = flat ? measurePartitions(breaker, bytesRefs, size) : null;
+        // Flat partitions are sized exactly. The sizes were counted as keys were inserted unless keys were merged in bulk, in which
+        // case one pass over the keys measures them and remembers each key's partition so it is hashed only once.
+        final PartitionSizes sizes = flat ? (tallyValid ? talliedPartitions() : measurePartitions(breaker, bytesRefs, size)) : null;
         BytesRefPartitionedHashKeys partitionedKeys = null;
         boolean success = false;
         try {
@@ -1011,7 +1040,7 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
             final int[] partitionOffsets = partitionedKeys.partitionCounts;
             for (int id = 0; id < size; id++) {
                 final int p;
-                if (sizes != null) {
+                if (sizes != null && sizes.partitionOf != null) {
                     p = sizes.partitionOf[id] & 0xFF;
                 } else {
                     bytesRefs.get(id, scratch);
@@ -1037,7 +1066,7 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
             }
             success = true;
         } finally {
-            if (sizes != null) {
+            if (sizes != null && sizes.partitionOf != null) {
                 breaker.addWithoutBreaking(-sizes.partitionOf.length);
             }
             if (success == false && partitionedKeys != null) {
@@ -1048,10 +1077,23 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
     }
 
     /**
-     * The partition of every key, and how many keys and key bytes each partition receives. {@code partitionOf} is charged
-     * to the breaker and the caller releases it.
+     * How many keys and key bytes each partition receives. {@code partitionOf} is the partition of every key when it was measured
+     * in a pass over them, charged to the breaker for the caller to release, or {@code null} when the sizes were tallied on insert
+     * and each key's partition has to be recomputed.
      */
     private record PartitionSizes(byte[] partitionOf, int[] keys, int[] bytes) {}
+
+    private PartitionSizes talliedPartitions() {
+        assert ownsBytesRefs;
+        final int[] bytes = new int[NUM_PARTITIONS];
+        long keys = 0;
+        for (int p = 0; p < NUM_PARTITIONS; p++) {
+            bytes[p] = Math.toIntExact(tallyBytes[p]);
+            keys += tallyKeys[p];
+        }
+        assert keys == bytesRefs.size() : keys + " != " + bytesRefs.size();
+        return new PartitionSizes(null, tallyKeys, bytes);
+    }
 
     private PartitionSizes measurePartitions(CircuitBreaker breaker, BytesRefArray bytesRefs, int size) {
         breaker.addEstimateBytesAndMaybeBreak(size, "BytesRefSwissHash#partition");
@@ -1071,6 +1113,7 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
     boolean mergeKeys(BytesRefArray keys, int len, int[] ids) {
         Objects.checkFromIndexSize(0, len, Math.toIntExact(keys.size()));
         Objects.checkFromIndexSize(0, len, ids.length);
+        tallyValid = false;
         ensureCapacity(Math.addExact(size, len));
         return smallCore != null ? smallCore.mergeKeys(keys, len, ids) : bigCore.mergeKeys(keys, len, ids);
     }
@@ -1081,6 +1124,7 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
         final int keysInPartition = keys.keysInPartition(partitionIndex);
         assert keysInPartition <= resultIds.length : keysInPartition + " > " + resultIds.length;
         final int needed = Math.addExact(size, keysInPartition);
+        tallyValid = false;
         ensureCapacity(needed);
         if (keys instanceof FlatBytesRefPartitionedHashKeys flat) {
             assert flat.partitionData[partitionIndex] != null : "partition [" + partitionIndex + "] was already released";

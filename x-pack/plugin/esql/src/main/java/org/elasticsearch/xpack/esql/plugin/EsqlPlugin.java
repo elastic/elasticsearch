@@ -463,7 +463,9 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         IOUtils.close(dataSourceModule, datasetByteCache);
     }
 
-    /** The node's disk cache for dataset reads, or {@code null} when it is off. Closed by {@link #close()}. */
+    /**
+     * The node's disk cache for dataset reads, or {@code null} with {@link DatasetByteCache#FEATURE_FLAG} off. Closed by {@link #close()}.
+     */
     private volatile DatasetByteCache datasetByteCache;
 
     // overridable for testing
@@ -640,12 +642,14 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             // The live flag, not the yml value: setEnabled doubles as the cache's clear operation.
             cacheService::isEnabled
         );
-        datasetByteCache = createDatasetByteCache(
-            settings,
-            services.nodeEnvironment(),
-            services.threadPool(),
-            services.telemetryProvider().getMeterRegistry()
-        );
+        if (DatasetByteCache.FEATURE_FLAG.isEnabled()) {
+            datasetByteCache = createDatasetByteCache(
+                settings,
+                services.nodeEnvironment(),
+                services.threadPool(),
+                services.telemetryProvider().getMeterRegistry()
+            );
+        }
         dataSourceModule.storageProviderRegistry().setByteCache(datasetByteCache);
 
         EsqlFunctionRegistry functionRegistry = new EsqlFunctionRegistry();
@@ -1134,7 +1138,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         int configuredSize = ESQL_WORKER_THREAD_POOL_SIZE.get(settings);
         int poolSize = configuredSize > 0 ? configuredSize : ThreadPool.searchOrGetThreadPoolSize(allocatedProcessors);
         int queueSize = workerQueueSize(JvmInfo.jvmInfo().getMem().getHeapMax().getBytes(), allocatedProcessors);
-        List<ExecutorBuilder<?>> pools = List.of(
+        List<ExecutorBuilder<?>> pools = new ArrayList<>(List.of(
             new FixedExecutorBuilder(
                 settings,
                 ESQL_WORKER_THREAD_POOL_NAME,
@@ -1166,11 +1170,13 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                     .attributeTaskLoad()
                     .build(),
                 EsExecutors.HotThreadsOnLargeQueueConfig.DISABLED
-            ),
+            )
+        ));
+        if (DatasetByteCache.FEATURE_FLAG.isEnabled()) {
             // The disk cache's fill pool, sized and tracked like esql_external_io, whose reads it fills. It rejects after shutdown,
             // as searchable snapshots' fetch pool does, so a reader waiting for a fill is failed instead of waiting for a fill that
             // will never run.
-            new ScalingExecutorBuilder(
+            pools.add(new ScalingExecutorBuilder(
                 EXTERNAL_CACHE_FILL_THREAD_POOL_NAME,
                 0,
                 ExternalSourceSettings.externalIoThreads(settings),
@@ -1182,8 +1188,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                     .attributeTaskLoad()
                     .build(),
                 EsExecutors.HotThreadsOnLargeQueueConfig.DISABLED
-            )
-        );
+            ));
+        }
         return pools;
     }
 

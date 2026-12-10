@@ -297,6 +297,56 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         assertArrayEquals(slice(content, 400, 1000), bytes(waiting.actionGet(10, TimeUnit.SECONDS)));
     }
 
+    /** A blocking reader's own fetch that fails with an unchecked storage failure gets that failure, and storage is not read again. */
+    public void testBlockingReadGetsItsOwnFetchsUncheckedFailure() throws Exception {
+        startCache(EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        FakeStore store = new FakeStore();
+        store.put("s3://bucket/n.csv", REGION_SIZE, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/n.csv"));
+        store.failRequests = new IllegalStateException("object changed");
+
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> readBlocking(object, 10, 100));
+        assertEquals("object changed", e.getMessage());
+        assertEquals("the failed fetch is not issued a second time around the cache", 1, store.fetches.get());
+        assertEquals(0, cache.counters().fallbacks.sum());
+    }
+
+    /** A stream whose refill failed returns no bytes of the refill before it on the next read. */
+    public void testReadAfterAFailedRefillReturnsNoStaleBytes() throws Exception {
+        startCache(EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        FakeStore store = new FakeStore();
+        byte[] content = store.put("s3://bucket/o.csv", 3 * REGION_SIZE, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/o.csv"));
+        try (InputStream stream = object.newStream(0, content.length)) {
+            byte[] first = stream.readNBytes(REGION_SIZE);
+            assertArrayEquals(slice(content, 0, REGION_SIZE), first);
+            store.failRequests = new IllegalStateException("unavailable");
+            byte[] next = new byte[100];
+            expectThrows(IllegalStateException.class, () -> stream.read(next, 0, next.length));
+            expectThrows(IllegalStateException.class, () -> stream.read(next, 0, next.length));
+            store.failRequests = null;
+            assertEquals(next.length, stream.read(next, 0, next.length));
+            assertArrayEquals("the stream resumes where the failed refill was", slice(content, REGION_SIZE, next.length), next);
+        }
+    }
+
+    /** An async fill whose fetch throws as it starts fails its reader, and leaves no gap behind that later readers wait on forever. */
+    public void testAsyncFillThatThrowsAsItStartsFailsItsReader() throws Exception {
+        startCache(EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        FakeStore store = new FakeStore();
+        byte[] content = store.put("s3://bucket/p.parquet", REGION_SIZE, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/p.parquet"));
+        store.throwOnAsyncStart = new IllegalStateException("no client");
+
+        PlainActionFuture<DirectReadBuffer> failed = new PlainActionFuture<>();
+        object.startReadBytesAsync(100, 1000, HEAP, EsExecutors.DIRECT_EXECUTOR_SERVICE, failed);
+        Exception e = expectThrows(Exception.class, () -> failed.actionGet(10, TimeUnit.SECONDS));
+        assertNotNull(e.toString(), ExceptionsHelper.unwrap(e, IllegalStateException.class));
+
+        store.throwOnAsyncStart = null;
+        assertArrayEquals(slice(content, 100, 1000), readAsync(object, 100, 1000));
+    }
+
     /** A listener that throws on its response is completed once, and the result is not released under it. */
     public void testListenerThatThrowsIsCompletedOnce() throws Exception {
         startCache(EsExecutors.DIRECT_EXECUTOR_SERVICE);
@@ -441,6 +491,10 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         final CountDownLatch streamParked = new CountDownLatch(1);
         volatile boolean parkAsync;
         volatile boolean blockStreams;
+        /** Thrown by every request while set, as the storage layer throws its typed failures: unchecked. */
+        volatile RuntimeException failRequests;
+        /** Thrown by an async read as it starts, instead of failing its listener. */
+        volatile RuntimeException throwOnAsyncStart;
         volatile Runnable onStreamOpened = () -> {};
         volatile Runnable onStreamClosed = () -> {};
 
@@ -534,6 +588,9 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         public InputStream newStream(long position, long length) throws IOException {
             store.fetches.incrementAndGet();
             requests.incrementAndGet();
+            if (store.failRequests != null) {
+                throw store.failRequests;
+            }
             store.onStreamOpened.run();
             int end = length == READ_TO_END ? content.length : (int) Math.min(content.length, position + length);
             if (store.blockStreams) {
@@ -576,6 +633,9 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
             Executor executor,
             ActionListener<DirectReadBuffer> listener
         ) {
+            if (store.throwOnAsyncStart != null) {
+                throw store.throwOnAsyncStart;
+            }
             if (store.parkAsync) {
                 store.parked.add(failure -> {
                     if (failure == null) {

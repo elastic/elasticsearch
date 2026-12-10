@@ -460,6 +460,7 @@ public class StorageProviderRegistryTests extends ESTestCase {
         .build();
 
     private static ExecutorBuilder<?>[] byteCachePools() {
+        assumeTrue("the fill pool exists only with the cache's feature flag on", DatasetByteCache.FEATURE_FLAG.isEnabled());
         return new EsqlPlugin().getExecutorBuilders(BYTE_CACHE_ON).toArray(ExecutorBuilder<?>[]::new);
     }
 

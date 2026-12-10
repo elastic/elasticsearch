@@ -34,6 +34,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 
+import static org.hamcrest.Matchers.containsString;
+
 /**
  * How {@link DatasetByteCache} starts from node settings: off by default, and what a node with it on or off leaves behind.
  */
@@ -69,6 +71,22 @@ public class DatasetByteCacheTests extends ESTestCase {
     /** With the feature flag off the cache has no settings, so a node cannot give it a size. */
     public void testFeatureFlagOff() {
         assertTrue(DatasetByteCache.settings(false).isEmpty());
+    }
+
+    public void testNegativeMaxSizeIsRejected() {
+        Settings settings = Settings.builder().put(DatasetByteCache.MAX_SIZE.getKey(), "-1").build();
+        SettingsException e = expectThrows(SettingsException.class, () -> DatasetByteCache.MAX_SIZE.get(settings));
+        assertThat(e.getMessage(), containsString("setting [esql.external.cache.max_size] must be non-negative"));
+    }
+
+    public void testRegionSizeMustBeWholePages() {
+        for (String value : List.of("0", "-1", "4097b", "3gb")) {
+            Settings settings = Settings.builder().put(DatasetByteCache.REGION_SIZE.getKey(), value).build();
+            SettingsException e = expectThrows(SettingsException.class, () -> DatasetByteCache.REGION_SIZE.get(settings));
+            assertThat(value, e.getMessage(), containsString("setting [esql.external.cache.region_size] must be greater than zero"));
+        }
+        Settings settings = Settings.builder().put(DatasetByteCache.REGION_SIZE.getKey(), "64kb").build();
+        assertEquals(ByteSizeValue.ofKb(64), DatasetByteCache.REGION_SIZE.get(settings));
     }
 
     public void testSettingsRegisteredWithTheFeatureFlagOn() {
@@ -371,6 +389,7 @@ public class DatasetByteCacheTests extends ESTestCase {
     }
 
     private static ExecutorBuilder<?>[] fillPools(Settings settings) {
+        assumeTrue("the fill pool exists only with the cache's feature flag on", DatasetByteCache.FEATURE_FLAG.isEnabled());
         return new EsqlPlugin().getExecutorBuilders(settings).toArray(ExecutorBuilder<?>[]::new);
     }
 }

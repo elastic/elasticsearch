@@ -56,8 +56,8 @@ public final class DatasetByteCache implements Releasable {
     private static final Logger logger = LogManager.getLogger(DatasetByteCache.class);
 
     /**
-     * Gates the cache: with the flag off its settings are not registered, so no node can give it a size. Snapshot-on, release-off; override in
-     * release with {@code -Des.esql_external_byte_cache_feature_flag_enabled=true}.
+     * Gates the cache: with the flag off its settings and fill pool are not registered and no cache is built. Snapshot-on,
+     * release-off; override in release with {@code -Des.esql_external_byte_cache_feature_flag_enabled=true}.
      */
     public static final FeatureFlag FEATURE_FLAG = new FeatureFlag("esql_external_byte_cache");
 
@@ -68,7 +68,11 @@ public final class DatasetByteCache implements Releasable {
         s -> ByteSizeValue.parseBytesSizeValue(s, "esql.external.cache.max_size"),
         new Setting.Validator<>() {
             @Override
-            public void validate(ByteSizeValue value) {}
+            public void validate(ByteSizeValue value) {
+                if (value.getBytes() < 0) {
+                    throw new SettingsException("setting [esql.external.cache.max_size] must be non-negative");
+                }
+            }
 
             @Override
             public void validate(ByteSizeValue value, Map<Setting<?>, Object> settings, boolean isPresent) {
@@ -139,9 +143,22 @@ public final class DatasetByteCache implements Releasable {
      * region, so columnar reads that touch a little of many regions fill a cache of large regions long before its bytes are used. A
      * cold sequential read issues one request per region it touches, so smaller regions cost requests on text formats.
      */
-    public static final Setting<ByteSizeValue> REGION_SIZE = Setting.byteSizeSetting(
+    public static final Setting<ByteSizeValue> REGION_SIZE = new Setting<>(
         "esql.external.cache.region_size",
-        ByteSizeValue.ofMb(4),
+        ByteSizeValue.ofMb(4).getStringRep(),
+        s -> ByteSizeValue.parseBytesSizeValue(s, "esql.external.cache.region_size"),
+        value -> {
+            // The blob cache's own checks on its region size, which it reads as an int.
+            if (value.getBytes() <= 0 || value.getBytes() > Integer.MAX_VALUE || value.getBytes() % SharedBytes.PAGE_SIZE != 0) {
+                throw new SettingsException(
+                    "setting [esql.external.cache.region_size] must be greater than zero, at most [{}] bytes and a multiple of [{}], "
+                        + "got [{}]",
+                    Integer.MAX_VALUE,
+                    SharedBytes.PAGE_SIZE,
+                    value.getStringRep()
+                );
+            }
+        },
         Setting.Property.NodeScope
     );
 
@@ -176,9 +193,10 @@ public final class DatasetByteCache implements Releasable {
     }
 
     /**
-     * Builds the cache from node settings, as searchable snapshots and stateless build theirs: on every node, with a size of zero
-     * when neither size setting is set, in which case the blob cache creates no file and deletes the one an earlier start left. A
-     * failure to create it, such as too little free space for the file, fails the node's start, as it does for them.
+     * Builds the cache from node settings, as searchable snapshots and stateless build theirs: with a size of zero when neither size
+     * setting is set, in which case the blob cache creates no file and deletes the one an earlier start left, and a failure to create
+     * it, such as too little free space for the file, fails the node's start. Unlike searchable snapshots, which build theirs only on
+     * nodes that can hold data, it is built on every node: a coordinating node reads datasets itself when it runs a scan locally.
      */
     public static DatasetByteCache create(
         Settings settings,
@@ -190,8 +208,8 @@ public final class DatasetByteCache implements Releasable {
         ByteSizeValue size = ByteSizeValue.ofBytes(resolveSize(settings, () -> SharedBlobCacheService.totalFsSize(environment)));
         ByteSizeValue regionSize = REGION_SIZE.get(settings);
         // The blob cache reads its configuration from its own settings, which on this node belong to searchable snapshots and
-        // stateless, so it gets settings of its own built from this cache's. Their validators do not see them: this cache's own
-        // settings carry the checks that apply to it.
+        // stateless, so it gets settings of its own built from this cache's. This cache's settings check their values first, so the
+        // blob cache's checks, which name its own settings, do not fail on them.
         Settings shared = Settings.builder()
             .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), size.getStringRep())
             .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), regionSize.getStringRep())

@@ -13,7 +13,6 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 
 import java.io.IOException;
 import java.time.Instant;
-import java.util.List;
 
 /**
  * Opens objects that read through the {@link DatasetByteCache}. Listing and metadata go to the delegate unchanged.
@@ -59,25 +58,10 @@ final class ByteCachedStorageProvider extends DelegatingStorageProvider {
 
     /**
      * Opens the object async fills read through: the same path, length and version as {@code key}, so a fill's request is conditional
-     * on the version in the key, and not closed with the reader that started the fill.
+     * on the version in the key. The cached object that opens it closes it when it is itself closed.
      */
     StorageObject openFillObject(StoragePath path, ByteCacheKey key) {
         return delegate.newObject(path, key.fileLength(), null, key.version());
-    }
-
-    @Override
-    public List<String> supportedSchemes() {
-        return delegate.supportedSchemes();
-    }
-
-    @Override
-    public boolean supportsStableMetadata() {
-        return delegate.supportsStableMetadata();
-    }
-
-    @Override
-    public boolean listsInKeyOrder() {
-        return delegate.listsInKeyOrder();
     }
 
     @Override

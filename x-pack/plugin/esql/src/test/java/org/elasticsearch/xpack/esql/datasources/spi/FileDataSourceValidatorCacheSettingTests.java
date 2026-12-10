@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasources.spi;
 
 import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.datasources.DatasetByteCache;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceSetting;
 
 import java.util.ArrayList;
@@ -27,6 +28,11 @@ public class FileDataSourceValidatorCacheSettingTests extends ESTestCase {
 
     private final List<Map<String, Object>> seenByConfiguration = new ArrayList<>();
 
+    /** The validator reads the feature flag, so the tests that go through it need it on, as it is on snapshot builds. */
+    private static void assumeFeatureFlag() {
+        assumeTrue("the cache setting exists only with its feature flag on", DatasetByteCache.FEATURE_FLAG.isEnabled());
+    }
+
     private FileDataSourceValidator validator(Set<String> schemes) {
         return new FileDataSourceValidator("remote", (raw, secretKeys) -> {
             seenByConfiguration.add(raw);
@@ -35,6 +41,7 @@ public class FileDataSourceValidatorCacheSettingTests extends ESTestCase {
     }
 
     public void testAcceptedAsABooleanOrItsString() {
+        assumeFeatureFlag();
         for (Object value : new Object[] { true, "true", " TRUE ", false, "false" }) {
             Map<String, DataSourceSetting> stored = validator(Set.of("s3")).validateDatasource(
                 Map.of(FileDataSourceValidator.CACHE_SETTING, value, "endpoint", "http://localhost")
@@ -45,6 +52,7 @@ public class FileDataSourceValidatorCacheSettingTests extends ESTestCase {
     }
 
     public void testNeverReachesTheTypesConfiguration() {
+        assumeFeatureFlag();
         validator(Set.of("s3")).validateDatasource(Map.of(FileDataSourceValidator.CACHE_SETTING, true, "endpoint", "http://localhost"));
         assertEquals(1, seenByConfiguration.size());
         assertFalse(seenByConfiguration.get(0).containsKey(FileDataSourceValidator.CACHE_SETTING));
@@ -52,6 +60,7 @@ public class FileDataSourceValidatorCacheSettingTests extends ESTestCase {
     }
 
     public void testAloneIsStored() {
+        assumeFeatureFlag();
         Map<String, DataSourceSetting> stored = validator(Set.of("https")).validateDatasource(
             Map.of(FileDataSourceValidator.CACHE_SETTING, true)
         );
@@ -60,6 +69,7 @@ public class FileDataSourceValidatorCacheSettingTests extends ESTestCase {
     }
 
     public void testNotABooleanIsRejected() {
+        assumeFeatureFlag();
         ValidationException e = expectThrows(
             ValidationException.class,
             () -> validator(Set.of("s3")).validateDatasource(Map.of(FileDataSourceValidator.CACHE_SETTING, "yes"))
@@ -68,11 +78,21 @@ public class FileDataSourceValidatorCacheSettingTests extends ESTestCase {
     }
 
     public void testRejectedForLocalFiles() {
+        assumeFeatureFlag();
         ValidationException e = expectThrows(
             ValidationException.class,
             () -> validator(Set.of("file")).validateDatasource(Map.of(FileDataSourceValidator.CACHE_SETTING, true))
         );
         assertThat(e.getMessage(), containsString("setting [cache] is not supported by data sources of type [remote]"));
+    }
+
+    public void testUnknownWithTheFeatureFlagOff() {
+        ValidationException e = expectThrows(
+            ValidationException.class,
+            () -> FileDataSourceValidator.parseCacheSetting(true, false, Set.of("s3"), "remote")
+        );
+        assertThat(e.getMessage(), containsString("unknown setting [cache]"));
+        assertEquals(Boolean.TRUE, FileDataSourceValidator.parseCacheSetting(true, true, Set.of("s3"), "remote"));
     }
 
     public void testRequested() {

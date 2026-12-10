@@ -42,15 +42,16 @@ public class EsqlWorkerThreadPoolTests extends ESTestCase {
         EsqlPlugin plugin = new EsqlPlugin();
         Settings settings = Settings.EMPTY;
         List<ExecutorBuilder<?>> builders = plugin.getExecutorBuilders(settings);
-        // Three pools: the esql_worker compute pool plus the dedicated esql_external_io pool that runs blocking
+        // Two pools: the esql_worker compute pool plus the dedicated esql_external_io pool that runs blocking
         // external reads and the streaming parse pipeline. They are kept separate so the parse pipeline cannot
-        // starve the compute drivers that consume its output (the heap-attack external stall). The third is the
-        // byte cache's fill pool.
-        assertEquals(3, builders.size());
+        // starve the compute drivers that consume its output (the heap-attack external stall). The byte cache's
+        // fill pool is a third, with its feature flag on.
+        assertEquals(DatasetByteCache.FEATURE_FLAG.isEnabled() ? 3 : 2, builders.size());
     }
 
-    /** The byte cache's fill pool is registered on every node, as searchable snapshots and stateless register theirs. */
+    /** With its feature flag on, the byte cache's fill pool is registered on every node, whether or not the cache has a size. */
     public void testCacheFillPoolRegisteredOnEveryNode() {
+        assumeTrue("the fill pool exists only with the cache's feature flag on", DatasetByteCache.FEATURE_FLAG.isEnabled());
         EsqlPlugin plugin = new EsqlPlugin();
         for (Settings settings : List.of(Settings.EMPTY, Settings.builder().put(DatasetByteCache.MAX_SIZE.getKey(), "1gb").build())) {
             List<ExecutorBuilder<?>> builders = plugin.getExecutorBuilders(settings);

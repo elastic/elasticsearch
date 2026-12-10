@@ -25,6 +25,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.RowGroupIo;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageIoAffinity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObjectMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -42,6 +43,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.IntConsumer;
 
 /**
@@ -54,7 +57,8 @@ import java.util.function.IntConsumer;
  * delegate, so closing the stream or this object ends the fill as it would end an uncached read.
  *
  * <p>The executor an async read is given runs only reads that go around the cache. A hit completes on the calling thread and a miss
- * on the fill pool, as a native async read completes on its client's threads rather than on the executor.
+ * on the thread that filled it: the fill pool, or the thread of a blocking read that was filling the same bytes. A native async read
+ * likewise completes on its client's threads rather than on the executor.
  *
  * <p>A failure that came from the fetch itself is passed to the caller. Any other failure means the cache could not serve the read,
  * and the read is re-issued on the delegate.
@@ -133,6 +137,12 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
         final ByteRange rangeToRead = ByteRange.of(position, position + length);
         final ByteRange rangeToWrite = pageAligned(rangeToRead, key.fileLength());
         final SharedBlobCacheService<ByteCacheKey>.CacheFile cacheFile = cacheFile(key);
+        // A fallback can start on another reader's fill thread, so it starts with the caller's storage affinity and cancellation, as
+        // the caller's own read would have, and the handle returned here cancels it.
+        final StorageIoAffinity.Scope affinity = StorageIoAffinity.current();
+        final BooleanSupplier cancellation = StorageRetryCancellation.current();
+        final AtomicBoolean released = new AtomicBoolean();
+        final AtomicReference<Releasable> fallbackRead = new AtomicReference<>();
         final ActionListener<Integer> completion = new ActionListener<>() {
             // Once the result is handed over it belongs to the caller: a throw from the caller's listener must not release it or
             // complete the listener a second time through the failure path.
@@ -172,7 +182,11 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
                     return;
                 }
                 cache.counters().fallbacks.increment();
-                delegate.startReadBytesAsync(position, length, factory, executor, listener, barge);
+                Releasable handle = startFallback(position, length, factory, executor, listener, barge, affinity, cancellation);
+                fallbackRead.set(handle);
+                if (released.get()) {
+                    handle.close();
+                }
             }
         };
         // A miss can complete on another reader's fill; the caller's context is restored, as the retry layer below does.
@@ -191,8 +205,40 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
             return () -> {};
         }
         (absent == 0 ? cache.counters().asyncHits : cache.counters().asyncMisses).increment();
-        // Cancelling does not abort the fill: other reads may be waiting on it, and its bytes are worth keeping.
-        return () -> {};
+        // Cancelling does not abort the fill: other reads may be waiting on it, and its bytes are worth keeping. It does cancel a read
+        // that went around the cache.
+        return () -> {
+            if (released.compareAndSet(false, true)) {
+                Releasable handle = fallbackRead.get();
+                if (handle != null) {
+                    handle.close();
+                }
+            }
+        };
+    }
+
+    /** Starts the read of a failed cached read on the delegate, with the storage affinity and cancellation the caller had. */
+    private Releasable startFallback(
+        long position,
+        long length,
+        DirectBufferFactory factory,
+        Executor executor,
+        ActionListener<DirectReadBuffer> listener,
+        boolean barge,
+        StorageIoAffinity.Scope affinity,
+        BooleanSupplier cancellation
+    ) {
+        try (StorageIoAffinity.Scope ignored = affinity == null ? null : StorageIoAffinity.open(affinity.lease(), affinity.countGets)) {
+            if (cancellation == null) {
+                return delegate.startReadBytesAsync(position, length, factory, executor, listener, barge);
+            }
+            AtomicReference<Releasable> handle = new AtomicReference<>();
+            StorageRetryCancellation.runWithCancellation(
+                cancellation,
+                () -> handle.set(delegate.startReadBytesAsync(position, length, factory, executor, listener, barge))
+            );
+            return handle.get();
+        }
     }
 
     /**
@@ -211,7 +257,7 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
                 }
                 return new DirectReadBuffer(ByteBuffer.allocate(size), () -> cache.releaseFillHeap(size));
             };
-            fillObject(key).startReadBytesAsync(writeStart + relativePos, len, fillBuffers, fillExecutor, ActionListener.wrap(fetched -> {
+            ActionListener<DirectReadBuffer> onFetched = ActionListener.wrap(fetched -> {
                 try {
                     fillExecutor.execute(() -> ActionListener.completeWith(completion, () -> {
                         try (fetched) {
@@ -234,7 +280,14 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
             }, e -> {
                 Throwable refused = ExceptionsHelper.unwrap(e, FillHeapExhaustedException.class);
                 completion.onFailure(refused instanceof FillHeapExhaustedException r ? r : new FetchException(e, waits));
-            }));
+            });
+            // The blob cache does not fail the gap when its writer throws, so a throw starting the fetch fails it here, or the readers
+            // of the gap would wait for it forever.
+            try {
+                fillObject(key).startReadBytesAsync(writeStart + relativePos, len, fillBuffers, fillExecutor, onFetched);
+            } catch (Exception e) {
+                onFetched.onFailure(e);
+            }
         };
     }
 
@@ -411,16 +464,17 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
             completion,
             () -> {
                 cache.counters().fillRequests.increment();
+                // Every failure here is the fetch's, the storage layer's runtime exceptions included, as it is for an async fill.
                 InputStream in;
                 try {
                     in = delegate.newStream(writeStart + relativePos, len);
-                } catch (IOException e) {
+                } catch (Exception e) {
                     throw new FetchException(e, owner);
                 }
                 owner.register(in);
                 try (in) {
                     copyToCache(channel, in, channelPos, relativePos, len, progressUpdater);
-                } catch (IOException e) {
+                } catch (Exception e) {
                     throw e instanceof FetchException ? e : new FetchException(e, owner);
                 } finally {
                     owner.unregister(in);
@@ -527,6 +581,7 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
                 key.fileLength()
             );
             buffer.clear();
+            boolean refilled = false;
             try {
                 int n = readThroughCache(
                     key,
@@ -537,6 +592,7 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
                 );
                 buffer.flip();
                 position += n;
+                refilled = true;
                 return true;
             } catch (CacheUnavailableException e) {
                 cache.counters().fallbacks.increment();
@@ -549,6 +605,11 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
                     throw new IOException("stream closed");
                 }
                 return false;
+            } finally {
+                if (refilled == false) {
+                    // The buffer was cleared for the refill; a read after a failed one must not see the bytes of the refill before.
+                    buffer.limit(0);
+                }
             }
         }
 
@@ -633,7 +694,13 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
             FetchException fetch = fetchFailure(cause);
             // Only the reader that started a fetch sees its failure; a reader that waited on another's fill reads around the cache.
             if (fetch != null && fetch.origin == owner) {
-                throw fetch.getCause() instanceof IOException io ? io : fetch;
+                if (fetch.getCause() instanceof IOException io) {
+                    throw io;
+                }
+                if (fetch.getCause() instanceof RuntimeException runtime) {
+                    throw runtime;
+                }
+                throw fetch;
             }
             if (cause instanceof ReadAbandonedException abandoned) {
                 throw abandoned;

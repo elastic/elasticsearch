@@ -570,7 +570,12 @@ public class FileDataSourceValidator implements DataSourceValidator {
     }
 
     private Boolean parseCacheSetting(Object value) {
-        if (DatasetByteCache.FEATURE_FLAG.isEnabled() == false) {
+        return parseCacheSetting(value, DatasetByteCache.FEATURE_FLAG.isEnabled(), supportedSchemes, type);
+    }
+
+    /** The {@code cache} setting's value; refused with {@code featureFlag} off, as a setting no data source knows. */
+    static Boolean parseCacheSetting(Object value, boolean featureFlag, Set<String> supportedSchemes, String type) {
+        if (featureFlag == false) {
             throw new ValidationException().addValidationError("unknown setting [" + CACHE_SETTING + "]");
         }
         if (supportedSchemes.contains("file")) {

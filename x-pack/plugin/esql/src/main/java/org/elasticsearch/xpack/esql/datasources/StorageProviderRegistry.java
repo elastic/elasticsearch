@@ -289,7 +289,7 @@ public class StorageProviderRegistry implements Closeable {
         config = ExternalSourceResolver.storageConfig(config);
         // Caching is the data source's choice. No provider claims the key, so planning rejects it as a query option and it
         // reaches here only from a data source's settings; it is taken out so the storage client never sees it.
-        boolean cacheRequested = FileDataSourceValidator.cacheRequested(config);
+        boolean cached = FileDataSourceValidator.cacheRequested(config) && readsThroughCache(normalizedScheme);
         if (config != null && config.containsKey(FileDataSourceValidator.CACHE_SETTING)) {
             config = new HashMap<>(config);
             config.remove(FileDataSourceValidator.CACHE_SETTING);
@@ -298,7 +298,7 @@ public class StorageProviderRegistry implements Closeable {
             config = credentials.decryptInPlace(config);
         }
         Map<String, Object> storageConfig = stripFrameworkKeys(config);
-        if ((storageConfig == null || storageConfig.isEmpty()) && cacheRequested == false) {
+        if ((storageConfig == null || storageConfig.isEmpty()) && cached == false) {
             StorageProvider provider = providers.get(normalizedScheme);
             if (provider == null) {
                 provider = createDefaultProvider(normalizedScheme);
@@ -322,10 +322,11 @@ public class StorageProviderRegistry implements Closeable {
         // reuse the same cloud client and connection pool instead of constructing a new one.
         // The cache key uses the stripped config so framework-only keys (e.g. format) don't
         // produce spurious cache misses.
-        // The cache choice is part of the key, so a data source that caches never shares a provider with one that does not.
+        // Whether reads go through the cache is part of the key, so a data source that caches never shares a provider with one that
+        // does not.
         Map<String, Object> factoryConfig = storageConfig == null ? Map.of() : storageConfig;
         Map<String, Object> keyConfig = factoryConfig;
-        if (cacheRequested) {
+        if (cached) {
             keyConfig = new HashMap<>(factoryConfig);
             keyConfig.put(FileDataSourceValidator.CACHE_SETTING, true);
         }
@@ -334,7 +335,7 @@ public class StorageProviderRegistry implements Closeable {
             return configuredProviderCache.getOrCreate(cacheKey, () -> {
                 Configured<StorageProvider> raw = factory.createTrackingConsumedKeys(settings, factoryConfig);
                 return new Configured<>(
-                    wrapProvider(raw.value(), normalizedScheme, cacheRequested),
+                    wrapProvider(raw.value(), normalizedScheme, cached),
                     raw.consumedKeys(),
                     raw.identity(),
                     raw.secretIdentity()
@@ -376,7 +377,7 @@ public class StorageProviderRegistry implements Closeable {
         return provider;
     }
 
-    private StorageProvider wrapProvider(StorageProvider provider, String scheme, boolean cacheRequested) {
+    private StorageProvider wrapProvider(StorageProvider provider, String scheme, boolean cached) {
         // Wrap order: caller -> Retryable(per-scope adaptive backoff) -> ConcurrencyLimited(per-scheme permits) -> raw.
         // The permit semaphore bounds in-flight reads per scheme; file:// is exempt (local reads are not rate-limited
         // and raise plain IOExceptions, never the throttling-typed ExternalUnavailableException the retry layer acts
@@ -387,11 +388,16 @@ public class StorageProviderRegistry implements Closeable {
             : new ConcurrencyLimitedStorageProvider(provider, limiterForScheme(scheme));
         StorageProvider retryable = new RetryableStorageProvider(bounded, retryScheduler, this::retryPolicyForScope, threadContext);
         // Above the retry layer, so a cache hit skips retries and permits, and a fill is retried like any read.
-        // Only a data source that asks for it is cached. Local files are on disk already, and their reads are not
-        // conditional on the version the key carries.
+        return cached ? byteCache.wrap(retryable) : retryable;
+    }
+
+    /**
+     * Whether a data source that asks for caching reads through the node's cache: only when the node has one with room in it, and never
+     * for local files, which are on disk already and whose reads are not conditional on the version the cache key carries.
+     */
+    private boolean readsThroughCache(String scheme) {
         DatasetByteCache cache = byteCache;
-        boolean cached = cache != null && cache.enabled() && cacheRequested && "file".equals(scheme) == false;
-        return cached ? cache.wrap(retryable) : retryable;
+        return cache != null && cache.enabled() && "file".equals(scheme) == false;
     }
 
     /**

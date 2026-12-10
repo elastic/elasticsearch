@@ -384,14 +384,11 @@ public class MetadataStateFormatTests extends ESTestCase {
     }
 
     public void testWriteWithoutFsync() throws IOException {
-        final var paths = new Path[randomIntBetween(1, 5)];
-        for (int i = 0; i < paths.length; i++) {
-            paths[i] = createTempDir();
-        }
+        final var path = createTempDir();
         final var format = new Format("foo-");
-        writeAndReadStateSuccessfully(format, paths);
+        writeAndReadStateSuccessfully(format, path);
 
-        // any fsync of the tmp file (in any location) or of the state directory would fail the write
+        // any fsync of the tmp file or of the state directory would fail the write
         format.failOnMethods(Format.FAIL_FSYNC_TMP_FILE, Format.FAIL_FSYNC_STATE_DIRECTORY);
         final var newState = new DummyState(
             randomRealisticUnicodeOfCodepointLengthBetween(1, 100),
@@ -400,15 +397,13 @@ public class MetadataStateFormatTests extends ESTestCase {
             randomDouble(),
             randomBoolean()
         );
-        expectThrows(WriteStateException.class, () -> format.writeAndCleanup(newState, true, paths));
-        format.writeAndCleanup(newState, false, paths);
+        expectThrows(WriteStateException.class, () -> format.writeAndCleanup(newState, true, path));
+        format.writeAndCleanup(newState, false, path);
 
         format.noFailures();
-        assertEquals(newState, format.loadLatestState(logger, NamedXContentRegistry.EMPTY, paths));
-        for (final var path : paths) {
-            try (var dir = new NIOFSDirectory(path.resolve(MetadataStateFormat.STATE_DIR_NAME))) {
-                assertThat(dir.listAll().length, equalTo(1));
-            }
+        assertEquals(newState, format.loadLatestState(logger, NamedXContentRegistry.EMPTY, path));
+        try (var dir = new NIOFSDirectory(path.resolve(MetadataStateFormat.STATE_DIR_NAME))) {
+            assertThat(dir.listAll().length, equalTo(1));
         }
     }
 

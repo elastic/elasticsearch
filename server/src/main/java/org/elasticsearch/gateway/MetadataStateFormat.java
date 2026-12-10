@@ -140,8 +140,7 @@ public abstract class MetadataStateFormat<T> {
         }
     }
 
-    private static void copyStateToExtraLocations(List<Tuple<Path, Directory>> stateDirs, String tmpFileName, boolean fsync)
-        throws WriteStateException {
+    private static void copyStateToExtraLocations(List<Tuple<Path, Directory>> stateDirs, String tmpFileName) throws WriteStateException {
         Directory srcStateDir = stateDirs.get(0).v2();
         for (int i = 1; i < stateDirs.size(); i++) {
             Tuple<Path, Directory> extraStatePathAndDir = stateDirs.get(i);
@@ -150,9 +149,7 @@ public abstract class MetadataStateFormat<T> {
             try {
                 deleteFileIfExists(extraStateLocation, extraStateDir, tmpFileName);
                 extraStateDir.copyFrom(srcStateDir, tmpFileName, tmpFileName, IOContext.DEFAULT);
-                if (fsync) {
-                    extraStateDir.sync(Collections.singleton(tmpFileName));
-                }
+                extraStateDir.sync(Collections.singleton(tmpFileName));
             } catch (Exception e) {
                 throw new WriteStateException(false, "failed to copy tmp state file to extra location " + extraStateLocation, e);
             }
@@ -270,7 +267,11 @@ public abstract class MetadataStateFormat<T> {
             }
 
             writeStateToFirstLocation(state, directories.get(0).v1(), directories.get(0).v2(), tmpFileName, fsync);
-            copyStateToExtraLocations(directories, tmpFileName, fsync);
+            // stateless only skips the fsync is for single location.
+            assert fsync || locations.length == 1;
+            if (locations.length > 1) {
+                copyStateToExtraLocations(directories, tmpFileName);
+            }
             performRenames(tmpFileName, fileName, directories);
             if (fsync) {
                 performStateDirectoriesFsync(directories);

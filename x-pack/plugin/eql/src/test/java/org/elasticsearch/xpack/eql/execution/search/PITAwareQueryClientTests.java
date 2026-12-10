@@ -22,6 +22,7 @@ import org.elasticsearch.action.search.SearchContextId;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.action.search.ShardSearchFailure;
+import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -84,6 +85,7 @@ import static org.elasticsearch.index.query.QueryBuilders.termQuery;
 import static org.elasticsearch.index.query.QueryBuilders.termsQuery;
 import static org.elasticsearch.xpack.eql.EqlTestUtils.booleanArrayOf;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
 
 public class PITAwareQueryClientTests extends ESTestCase {
 
@@ -141,53 +143,7 @@ public class PITAwareQueryClientTests extends ESTestCase {
                     }
                 }
             };
-            EqlConfiguration eqlConfiguration = new EqlConfiguration(
-                INDICES,
-                INDICES,
-                org.elasticsearch.xpack.ql.util.DateUtils.UTC,
-                "nobody",
-                "cluster",
-                null,
-                emptyMap(),
-                null,
-                TimeValue.timeValueSeconds(30),
-                null,
-                123,
-                1,
-                true,
-                true,
-                null,
-                "",
-                new TaskId("test", 123),
-                new EqlSearchTask(
-                    randomLong(),
-                    "transport",
-                    EqlSearchAction.NAME,
-                    "",
-                    null,
-                    emptyMap(),
-                    emptyMap(),
-                    new AsyncExecutionId("", new TaskId(randomAlphaOfLength(10), 1)),
-                    TimeValue.timeValueDays(5)
-                ),
-                false,
-                null,
-                null,
-                ccsMinimizeRoundtrips
-            );
-            EqlSession eqlSession = new EqlSession(
-                esClient,
-                eqlConfiguration,
-                new IndexResolver(esClient, "cluster", DefaultDataTypeRegistry.INSTANCE, () -> emptySet()),
-                new PreAnalyzer(),
-                new PostAnalyzer(),
-                new EqlFunctionRegistry(),
-                new Verifier(new Metrics()),
-                new Optimizer(),
-                new Planner(),
-                NoopCircuitBreaker.INSTANCE
-            );
-            BasicQueryClient queryClient = new BasicQueryClient(eqlSession);
+            BasicQueryClient queryClient = new BasicQueryClient(basicSession(esClient, ccsMinimizeRoundtrips, true));
             queryClient.query(() -> SearchSourceBuilder.searchSource().query(matchAllQuery()), ActionListener.noop());
             boolean single = captured[0].isCcsMinimizeRoundtrips();
             SearchRequest inner = new SearchRequest("remote1:logs");
@@ -196,6 +152,84 @@ public class PITAwareQueryClientTests extends ESTestCase {
             assertThat(captured[0].isCcsMinimizeRoundtrips(), equalTo(ccsMinimizeRoundtrips));
             return single;
         }
+    }
+
+    public void testFetchHitsLoadsTheSourceOnlyWhenAsked() {
+        assertTrue(fetchHitsLoadsSource(true));
+        assertFalse(fetchHitsLoadsSource(false));
+    }
+
+    private boolean fetchHitsLoadsSource(boolean fetchSource) {
+        try (var threadPool = createThreadPool()) {
+            List<SearchRequest> captured = new ArrayList<>();
+            NoOpClient esClient = new NoOpClient(threadPool) {
+                @Override
+                protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                    ActionType<Response> action,
+                    Request request,
+                    ActionListener<Response> listener
+                ) {
+                    if (request instanceof MultiSearchRequest multi) {
+                        captured.addAll(multi.requests());
+                    }
+                    listener.onFailure(new IllegalStateException("stop"));
+                }
+            };
+            BasicQueryClient queryClient = new BasicQueryClient(basicSession(esClient, false, fetchSource));
+            queryClient.fetchHits(List.of(List.of(new HitReference("test1", "1"))), ActionListener.noop());
+            assertThat(captured, hasSize(1));
+            return captured.get(0).source().fetchSource().fetchSource();
+        }
+    }
+
+    private static EqlSession basicSession(Client client, boolean ccsMinimizeRoundtrips, boolean fetchSource) {
+        EqlConfiguration eqlConfiguration = new EqlConfiguration(
+            INDICES,
+            INDICES,
+            org.elasticsearch.xpack.ql.util.DateUtils.UTC,
+            "nobody",
+            "cluster",
+            null,
+            emptyMap(),
+            null,
+            TimeValue.timeValueSeconds(30),
+            null,
+            123,
+            1,
+            true,
+            true,
+            null,
+            "",
+            new TaskId("test", 123),
+            new EqlSearchTask(
+                randomLong(),
+                "transport",
+                EqlSearchAction.NAME,
+                "",
+                null,
+                emptyMap(),
+                emptyMap(),
+                new AsyncExecutionId("", new TaskId(randomAlphaOfLength(10), 1)),
+                TimeValue.timeValueDays(5)
+            ),
+            false,
+            null,
+            null,
+            ccsMinimizeRoundtrips,
+            fetchSource
+        );
+        return new EqlSession(
+            client,
+            eqlConfiguration,
+            new IndexResolver(client, "cluster", DefaultDataTypeRegistry.INSTANCE, () -> emptySet()),
+            new PreAnalyzer(),
+            new PostAnalyzer(),
+            new EqlFunctionRegistry(),
+            new Verifier(new Metrics()),
+            new Optimizer(),
+            new Planner(),
+            NoopCircuitBreaker.INSTANCE
+        );
     }
 
     public void testRemoteClustersSkippedByThePitOrASearchAreRecorded() {

@@ -38,6 +38,8 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.test.TestBlockFactory;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
@@ -678,9 +680,15 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
                     Request request,
                     ActionListener<Response> listener
                 ) {
-                    if (action == TransportBulkAction.TYPE) {
+                    if (TransportBulkAction.TYPE.equals(action)) {
                         bulksInFlight.incrementAndGet();
-                        super.doExecute(action, request, ActionListener.runBefore(listener, bulksInFlight::decrementAndGet));
+                        Releasable release = Releasables.releaseOnce(bulksInFlight::decrementAndGet);
+                        try {
+                            super.doExecute(action, request, ActionListener.runBefore(listener, release::close));
+                        } catch (Throwable t) {
+                            release.close();
+                            throw t;
+                        }
                     } else {
                         super.doExecute(action, request, listener);
                     }

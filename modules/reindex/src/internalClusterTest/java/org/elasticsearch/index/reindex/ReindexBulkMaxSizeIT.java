@@ -32,6 +32,7 @@ import static org.elasticsearch.index.query.QueryBuilders.termQuery;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitCount;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 1)
 public class ReindexBulkMaxSizeIT extends ReindexTestCase {
@@ -67,6 +68,7 @@ public class ReindexBulkMaxSizeIT extends ReindexTestCase {
         indexLargeDocs("source", numDocs);
         setBulkMaxSize("256kb");
         final long rejectionsBefore = coordinatingRejections();
+        final long requestsBefore = coordinatingRequests();
 
         final var response = updateByQuery().source("source")
             .script(new Script(ScriptType.INLINE, MockScriptPlugin.NAME, TOUCH_SCRIPT, Map.of()))
@@ -75,6 +77,7 @@ public class ReindexBulkMaxSizeIT extends ReindexTestCase {
         assertThat(response.getBulkFailures(), empty());
         assertThat(response.getUpdated(), equalTo((long) numDocs));
         assertThat(response.getBatches(), equalTo(1));
+        assertThat(coordinatingRequests() - requestsBefore, greaterThan(1L));
         assertThat(coordinatingRejections(), equalTo(rejectionsBefore));
         assertRequestBreakerIsReleased();
         refresh("source");

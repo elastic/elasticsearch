@@ -397,7 +397,9 @@ public class UserManagedServiceAccountStore implements CacheInvalidatorRegistry.
      * attribution fields are not written to a cluster whose nodes do not all declare them, because until then the
      * index mapping may not hold them and the write would be rejected. The initials are held back for the same reason,
      * but they come from the caller rather than from the server, so a write that sets them is refused until then rather
-     * than stored without them; a write that does not set them leaves the field out entirely.
+     * than stored without them; a write that does not set them leaves the field out entirely. A full name is refused
+     * until then too, even though its mapping already exists: an older node replacing the account would leave the
+     * field out of its update, so a full name stored by a newer node would survive the replacement.
      */
     void putAccount(
         ServiceAccountId accountId,
@@ -427,10 +429,11 @@ public class UserManagedServiceAccountStore implements CacheInvalidatorRegistry.
             clusterService.state(),
             SecurityFeatures.USER_MANAGED_SERVICE_ACCOUNT_INITIALS
         );
-        if (writeInitials == false && initials != null) {
+        if (writeInitials == false && (fullName != null || initials != null)) {
             listener.onFailure(
                 new IllegalArgumentException(
-                    "cannot set the initials of a user-managed service account because not all nodes in the cluster support them yet"
+                    "cannot set the full name or initials of a user-managed service account "
+                        + "because not all nodes in the cluster support them yet"
                 )
             );
             return;
@@ -640,7 +643,8 @@ public class UserManagedServiceAccountStore implements CacheInvalidatorRegistry.
         @Nullable ServiceAccountAuthor updatedBy,
         Instant now
     ) throws IOException {
-        assert writeInitials || initials == null : "initials must be refused before the cluster supports them";
+        assert writeInitials || (fullName == null && initials == null)
+            : "a full name or initials must be refused before the cluster supports them";
         final XContentBuilder builder = XContentFactory.jsonBuilder()
             .startObject()
             .field("version", UserManagedServiceAccount.Version.CURRENT.id())

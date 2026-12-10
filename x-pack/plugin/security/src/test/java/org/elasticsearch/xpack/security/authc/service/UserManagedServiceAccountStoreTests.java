@@ -700,38 +700,61 @@ public class UserManagedServiceAccountStoreTests extends ESTestCase {
 
     /**
      * Until every node declares the initials field the strict mapping may not hold it, so not even an explicit null is
-     * written for it. The full name needs no such care, because its mapping already exists.
+     * written for it. The full name's mapping already exists, so its explicit null is still written.
      */
     public void testPutAccountNeverWritesTheInitialsUntilEveryNodeSupportsThem() {
         when(featureService.clusterHasFeature(any(), eq(SecurityFeatures.USER_MANAGED_SERVICE_ACCOUNT_INITIALS))).thenReturn(false);
         respondWithUpdateResult(DocWriteResponse.Result.UPDATED);
 
         final PlainActionFuture<UserManagedServiceAccountStore.PutResult> future = new PlainActionFuture<>();
-        store.putAccount(ACCOUNT_ID, List.of(ROLE_A), true, null, "Deploy Bot", null, authentication, RefreshPolicy.NONE, future);
+        store.putAccount(ACCOUNT_ID, List.of(ROLE_A), true, null, null, null, authentication, RefreshPolicy.NONE, future);
         assertThat(future.actionGet(), is(UserManagedServiceAccountStore.PutResult.UPDATED));
 
         final Map<String, Object> upsert = upsertDocument();
-        assertThat(upsert.get("full_name"), equalTo("Deploy Bot"));
+        assertThat(upsert, not(hasKey("full_name")));
         assertThat(upsert, not(hasKey("initials")));
         final Map<String, Object> changes = changesDocument();
-        assertThat(changes.get("full_name"), equalTo("Deploy Bot"));
+        assertThat(changes, hasKey("full_name"));
+        assertThat(changes.get("full_name"), nullValue());
         assertThat(changes, not(hasKey("initials")));
     }
 
     /**
-     * Unlike the attribution, which the server makes up and can leave out, the initials are the caller's, so a write
-     * that sets them is refused rather than stored without them.
+     * Unlike the attribution, which the server makes up and can leave out, the full name and initials are the caller's,
+     * so a write that sets either is refused rather than stored without them. The full name is refused even though its
+     * mapping already exists, because an older node replacing the account would leave it out of its update and so let
+     * it survive the replacement.
      */
-    public void testPutAccountRefusesInitialsUntilEveryNodeSupportsThem() {
+    public void testPutAccountRefusesFullNameOrInitialsUntilEveryNodeSupportsThem() {
         when(featureService.clusterHasFeature(any(), eq(SecurityFeatures.USER_MANAGED_SERVICE_ACCOUNT_INITIALS))).thenReturn(false);
+        final String fullName;
+        final String initials;
+        switch (between(0, 2)) {
+            case 0 -> {
+                fullName = "Deploy Bot";
+                initials = null;
+            }
+            case 1 -> {
+                fullName = null;
+                initials = "DB";
+            }
+            case 2 -> {
+                fullName = "Deploy Bot";
+                initials = "DB";
+            }
+            default -> throw new AssertionError("unreachable");
+        }
 
         final PlainActionFuture<UserManagedServiceAccountStore.PutResult> future = new PlainActionFuture<>();
-        store.putAccount(ACCOUNT_ID, List.of(ROLE_A), true, null, "Deploy Bot", "DB", authentication, RefreshPolicy.NONE, future);
+        store.putAccount(ACCOUNT_ID, List.of(ROLE_A), true, null, fullName, initials, authentication, RefreshPolicy.NONE, future);
 
         final IllegalArgumentException e = expectThrows(IllegalArgumentException.class, future::actionGet);
         assertThat(
             e.getMessage(),
-            equalTo("cannot set the initials of a user-managed service account because not all nodes in the cluster support them yet")
+            equalTo(
+                "cannot set the full name or initials of a user-managed service account "
+                    + "because not all nodes in the cluster support them yet"
+            )
         );
         assertThat(requests, empty());
     }

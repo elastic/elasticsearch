@@ -38,7 +38,9 @@ public class SecurityFeatures implements FeatureSpecification {
     /**
      * Gates storing the initials of a user-managed service account. As with attribution, the strict security index
      * mapping gains the field only once every node declares it. Unlike attribution, the initials come from the caller,
-     * so a write that sets them is refused until then rather than stored without them.
+     * so a write that sets them is refused until then rather than stored without them. A full name is refused until
+     * then as well: its mapping already exists, but an older node replacing the account would leave it out of the
+     * update, so a full name set by a newer node would outlive the replacement.
      */
     public static final NodeFeature USER_MANAGED_SERVICE_ACCOUNT_INITIALS = new NodeFeature("user_managed_service_account_initials");
 

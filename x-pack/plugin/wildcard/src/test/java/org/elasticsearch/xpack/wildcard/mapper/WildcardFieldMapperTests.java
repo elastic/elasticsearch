@@ -113,6 +113,8 @@ import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.wildcard.Wildcard;
 import org.elasticsearch.xpack.wildcard.mapper.WildcardFieldMapper.Builder;
+import org.elasticsearch.xpack.wildcard.mapper.WildcardFieldMapper.WildcardFieldType;
+import org.elasticsearch.xpack.wildcard.mapper.WildcardFieldMapper.WildcardFieldType.QueryNgram;
 import org.junit.After;
 import org.junit.AssumptionViolatedException;
 import org.junit.Before;
@@ -125,7 +127,10 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
@@ -1254,11 +1259,9 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             { "..foobar", "+eoo +ooa +oaa +aaq +aq_ +q__" },
             { "(maynotexist)?foobar", "+eoo +ooa +oaa +aaq +aq_ +q__" },
             { ".*/etc/passw.*", "+\\/es +esc +sc\\/ +c\\/o +\\/oa +oas +ass +ssw" },
-            { ".*etc/passwd", " +esc +sc\\/ +c\\/o +\\/oa +oas +ass +ssw +swc +wc_ +c__" },
+            { ".*etc/passwd", "+esc +sc\\/ +\\/oa +oas +ass +ssw +wc_ +c__" },
             { "(http|ftp)://foo.*", "+\\/\\/\\/ +\\/\\/e +\\/eo +eoo +((+gss +sso) eso)" },
-            {
-                "[Pp][Oo][Ww][Ee][Rr][Ss][Hh][Ee][Ll][Ll]\\.[Ee][Xx][Ee]",
-                "+_oo +oow +owe +weq +eqs +qsg +sge +gek +ekk +kk\\/ +k\\/e +\\/ew +ewe +we_ +e__" },
+            { "[Pp][Oo][Ww][Ee][Rr][Ss][Hh][Ee][Ll][Ll]\\.[Ee][Xx][Ee]", "+_oo +owe +eqs +sge +ekk +k\\/e +ewe +e__" },
             { "foo<1-100>bar", "+_eo +eoo +aaq +aq_ +q__" },
             { "(aaa.+&.+bbb)cat", "+cas +as_ +s__" },
             { ".a", "a__" } };
@@ -1475,7 +1478,102 @@ public class WildcardFieldMapperTests extends MapperTestCase {
                 totalQueries[0]++;
             }
         });
-        assertThat(totalQueries[0], equalTo(11));
+        // the value has more ngrams than a value is looked up by, plus the query that confirms them
+        assertThat(totalQueries[0], equalTo(WildcardFieldMapper.MAX_NGRAMS_PER_VALUE + 1));
+    }
+
+    public void testRegexpLiteralsAreLookedUpByFewNgrams() {
+        String literal = randomAlphaOfLength(randomIntBetween(40, 200));
+        Query query = wildcardFieldType.fieldType().regexpQuery(".*" + literal + ".*", RegExp.ALL, 0, 20000, null, MOCK_CONTEXT);
+        int[] terms = new int[] { 0 };
+        query.visit(new QueryVisitor() {
+            @Override
+            public void consumeTerms(Query query, Term... queryTerms) {
+                terms[0] += queryTerms.length;
+            }
+        });
+        assertThat(terms[0], equalTo(WildcardFieldMapper.MAX_NGRAMS_PER_VALUE));
+    }
+
+    private static LinkedHashSet<QueryNgram> ngrams(int count, boolean constrained) {
+        LinkedHashSet<QueryNgram> ngrams = new LinkedHashSet<>();
+        for (int i = 0; i < count; i++) {
+            ngrams.add(new QueryNgram(constrained ? Set.of(String.format(Locale.ROOT, "%03d", i)) : Set.of(), false));
+        }
+        return ngrams;
+    }
+
+    public void testValuesWithFewNgramsAreLookedUpByAllOfThem() {
+        LinkedHashSet<QueryNgram> ngrams = ngrams(randomIntBetween(1, WildcardFieldMapper.MAX_NGRAMS_PER_VALUE), true);
+        assertThat(WildcardFieldType.selectNgrams(ngrams), equalTo(List.copyOf(ngrams)));
+    }
+
+    public void testValuesWithMoreNgramsAreLookedUpBySpreadNotByPrefix() {
+        int count = randomIntBetween(WildcardFieldMapper.MAX_NGRAMS_PER_VALUE + 1, 500);
+        List<QueryNgram> all = List.copyOf(ngrams(count, true));
+
+        List<QueryNgram> selected = WildcardFieldType.selectNgrams(new LinkedHashSet<>(all));
+
+        assertThat(selected.size(), equalTo(WildcardFieldMapper.MAX_NGRAMS_PER_VALUE));
+        assertThat(selected.getFirst(), equalTo(all.getFirst()));
+        assertThat(selected.getLast(), equalTo(all.getLast()));
+        int previous = -1;
+        for (QueryNgram ngram : selected) {
+            int position = all.indexOf(ngram);
+            assertThat("the ngrams stay in the order of the value", position, greaterThan(previous));
+            previous = position;
+        }
+    }
+
+    public void testUnconstrainedNgramsAreNotChosenWhenOthersAreAvailable() {
+        // A set holds each unconstrained ngram once, so there are at most two: partial or not
+        LinkedHashSet<QueryNgram> mixed = new LinkedHashSet<>();
+        mixed.add(new QueryNgram(Set.of(), false));
+        List<QueryNgram> constrained = List.copyOf(ngrams(randomIntBetween(1, 100), true));
+        mixed.addAll(constrained);
+        mixed.add(new QueryNgram(Set.of(), true));
+
+        List<QueryNgram> selected = WildcardFieldType.selectNgrams(mixed);
+
+        assertThat(selected.isEmpty(), equalTo(false));
+        for (QueryNgram ngram : selected) {
+            assertThat(ngram.forms().isEmpty(), equalTo(false));
+        }
+        assertThat(selected.getFirst(), equalTo(constrained.getFirst()));
+        assertThat(selected.getLast(), equalTo(constrained.getLast()));
+    }
+
+    public void testOneUnconstrainedNgramIsKeptWhenNothingElseIsLeft() {
+        LinkedHashSet<QueryNgram> unconstrained = new LinkedHashSet<>();
+        unconstrained.add(new QueryNgram(Set.of(), false));
+        unconstrained.add(new QueryNgram(Set.of(), true));
+
+        assertThat(WildcardFieldType.selectNgrams(unconstrained), equalTo(List.of(unconstrained.getFirst())));
+        assertThat(WildcardFieldType.selectNgrams(new LinkedHashSet<>()), equalTo(List.of()));
+    }
+
+    public void testQueriesForTheSameValueAreEqual() {
+        String value = "http://" + randomAlphaOfLength(randomIntBetween(30, 200));
+        assertEquals(
+            wildcardFieldType.fieldType().termQuery(value, MOCK_CONTEXT),
+            wildcardFieldType.fieldType().termQuery(value, MOCK_CONTEXT)
+        );
+        assertEquals(
+            wildcardFieldType.fieldType().wildcardQuery("*" + value + "*", null, MOCK_CONTEXT),
+            wildcardFieldType.fieldType().wildcardQuery("*" + value + "*", null, MOCK_CONTEXT)
+        );
+    }
+
+    /** The index analysis folds characters together, so the tails use letters and digits, which are never folded into each other. */
+    public void testLongValuesWithTheSamePrefixAreLookedUpByDifferentNgrams() {
+        String prefix = "http://www.example.com/path/";
+        Query first = wildcardFieldType.fieldType().termQuery(prefix + "zyxwvutsrqzyxwvutsrq", MOCK_CONTEXT);
+        Query second = wildcardFieldType.fieldType().termQuery(prefix + "56789056789056789056", MOCK_CONTEXT);
+
+        assertNotEquals(
+            ((BinaryDvConfirmedQuery) first).getApproximationQuery(),
+            ((BinaryDvConfirmedQuery) second).getApproximationQuery()
+        );
     }
 
     @Override

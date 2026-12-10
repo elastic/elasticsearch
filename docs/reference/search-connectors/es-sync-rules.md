@@ -13,27 +13,22 @@ mapped_pages:
 :::{include} _snippets/content-crawlers-rename-note.md
 :::
 
-
-Use content crawler sync rules to help control which documents are synced between the third-party data source and Elasticsearch.
+Use content crawler sync rules to help control which documents are synced between the third-party data source and {{es}}.
 
 ::::{applies-switch}
-
-:::{applies-item} stack: ga
-Define sync rules in the Kibana UI for each content crawler index, under the **Sync rules** tab.
-:::
-
 :::{applies-item} serverless: ga
 Use the [update connector filtering API]({{es-apis}}operation/operation-connector-update-filtering) to define sync rules.
 :::
-
+:::{applies-item} stack: ga
+Define sync rules in the {{kib}} UI for each content crawler index, under the **Sync rules** tab.
+:::
 ::::
 
 ## Availability and prerequisites [es-sync-rules-availability-prerequisites]
 
 In Elastic versions **8.8.0 and later** all content crawlers have support for *basic* sync rules.
 
-Some content crawlers support *advanced* sync rules. Learn more in the [individual content crawler’s reference documentation](/reference/search-connectors/index.md).
-
+Some content crawlers support *advanced* sync rules. Learn more in the [individual content crawler's reference documentation](/reference/search-connectors/index.md).
 
 ## Types of sync rule [es-sync-rules-types]
 
@@ -47,10 +42,9 @@ There are two types of sync rule:
 :class: screenshot
 :::
 
-
 ## General data filtering concepts [es-sync-rules-general-filtering]
 
-Before discussing sync rules, it’s important to establish a basic understanding of *data filtering* concepts. The following diagram shows that data filtering can occur in several different processes/locations.
+Before discussing sync rules, it's important to establish a basic understanding of *data filtering* concepts. The following diagram shows that data filtering can occur in several different processes/locations.
 
 :::{image} images/filtering-general-diagram.png
 :alt: Filtering
@@ -59,27 +53,22 @@ Before discussing sync rules, it’s important to establish a basic understandin
 
 In this documentation we will focus on remote and integration filtering. Sync rules can be used to modify both of these.
 
-
 ### Remote filtering [es-sync-rules-general-filtering-remote]
 
 Data might be filtered at its source. We call this **remote filtering**, as the filtering process is external to Elastic.
 
-
 ### Integration filtering [es-sync-rules-general-filtering-integration]
 
-**Integration filtering** acts as a bridge between the original data source and Elasticsearch. Filtering that takes place in content crawlers is an example of integration filtering.
-
+**Integration filtering** acts as a bridge between the original data source and {{es}}. Filtering that takes place in content crawlers is an example of integration filtering.
 
 ### Pipeline filtering [es-sync-rules-general-filtering-pipeline]
 
-Finally, Elasticsearch can filter data right *before persistence* using [ingest pipelines](docs-content://solutions/search/ingest-for-search.md). We will not focus on ingest pipeline filtering in this guide.
+Finally, {{es}} can filter data right *before persistence* using [ingest pipelines](docs-content://solutions/search/ingest-for-search.md). We will not focus on ingest pipeline filtering in this guide.
 
 ::::{note}
 Currently, basic sync rules are the only way to control *integration filtering* for content crawlers. Remember that remote filtering extends far beyond the scope of content crawlers alone. For best results, collaborate with the owners and maintainers of your data source. Ensure the source data is well-organized and optimized for the query types made by the content crawlers.
 
 ::::
-
-
 
 ## Sync rules overview [es-sync-rules-overview]
 
@@ -87,27 +76,22 @@ In most cases, your data lake will contain far more data than you want to expose
 
 The optimal time to filter data is *early* in the data pipeline. There are two main reasons:
 
-* **Performance**: It’s more efficient to send a query to the backing data source than to obtain all the data and then filter it in the content crawler. It’s faster to send a smaller dataset over a network and to process it on the content crawler side.
+* **Performance**: It's more efficient to send a query to the backing data source than to obtain all the data and then filter it in the content crawler. It's faster to send a smaller dataset over a network and to process it on the content crawler side.
 * **Security**: Query-time filtering is applied on the data source side, so the data is not sent over the network and into the content crawler, which limits the exposure of your data.
 
 In a perfect world, all filtering would be done as remote filtering.
 
 In practice, however, this is not always possible. Some sources do not allow robust remote filtering. Others do, but require special setup (building indexes on specific fields, tweaking settings, etc.) that may require attention from other stakeholders in your organization.
 
-With this in mind, sync rules were designed to modify both remote filtering and integration filtering. Your goal should be to do as much remote filtering as possible, but integration is a perfectly viable fall-back. By definition, remote filtering is applied before the data is obtained from a third-party source. Integration filtering is applied after the data is obtained from a third-party source, but before it is ingested into the Elasticsearch index.
+With this in mind, sync rules were designed to modify both remote filtering and integration filtering. Your goal should be to do as much remote filtering as possible, but integration is a perfectly viable fall-back. By definition, remote filtering is applied before the data is obtained from a third-party source. Integration filtering is applied after the data is obtained from a third-party source, but before it is ingested into the {{es}} index.
 
 ::::{note}
 All sync rules are applied to a given document *before* any [ingest pipelines](docs-content://solutions/search/ingest-for-search.md) are run on that document. Therefore, you can use ingest pipelines for any processing that must occur *after* integration filtering has occurred.
-
 ::::
-
 
 ::::{note}
 If a sync rule is added, edited or removed, it will only take effect after the next full sync.
-
 ::::
-
-
 
 ## Basic sync rules [es-sync-rules-basic]
 
@@ -119,9 +103,7 @@ The `Field` column should be used to define which field on a given document shou
 
 ::::{note}
 Only top-level fields are supported. Nested/object fields cannot be referenced with "dot notation".
-
 ::::
-
 
 The following rules are available in the `Rule` column:
 
@@ -138,11 +120,9 @@ Finally, the `Value` column is dependent on:
 * the data type in the specified "field"
 * which "rule" was selected.
 
-For example, if a value of `[A-Z]{{2}}` might make sense for a `regex` rule, but much less so for a `>` rule. Similarly, you probably wouldn’t have a value of `espresso` when operating on an `ip_address` field, but perhaps you would for a `beverage` field.
-
+For example, if a value of `[A-Z]{{2}}` might make sense for a `regex` rule, but much less so for a `>` rule. Similarly, you probably wouldn't have a value of `espresso` when operating on an `ip_address` field, but perhaps you would for a `beverage` field.
 
 ### Basic sync rules examples [es-sync-rules-basic-examples]
-
 
 #### Example 1 [es-sync-rules-basic-examples-1]
 
@@ -153,7 +133,6 @@ Exclude all documents that have an `ID` field with the value greater than 1000.
 :class: screenshot
 :::
 
-
 #### Example 2 [es-sync-rules-basic-examples-2]
 
 Exclude all documents that have a `state` field that matches a specified regex.
@@ -163,17 +142,16 @@ Exclude all documents that have a `state` field that matches a specified regex.
 :class: screenshot
 :::
 
-
 ### Performance implications [es-sync-rules-performance-implications]
 
-* If you’re relying solely on basic sync rules in the integration filtering phase the content crawler will fetch **all** the data from the data source
+* If you're relying solely on basic sync rules in the integration filtering phase the content crawler will fetch **all** the data from the data source
 * For data sources without automatic pagination, or similar optimizations, fetching all the data can lead to memory issues. For example, loading datasets which are too big to fit in memory at once.
 
 ::::{note}
 The MongoDB content crawler provided by Elastic uses pagination and therefore has optimized performance. Keep in mind that custom community-built self-managed content crawlers may not have these performance optimizations.
 ::::
 
-The following diagrams illustrate the concept of pagination. A huge data set may not fit into a content crawler instance’s memory. Splitting data into smaller chunks reduces the risk of out-of-memory errors.
+The following diagrams illustrate the concept of pagination. A huge data set may not fit into a content crawler instance's memory. Splitting data into smaller chunks reduces the risk of out-of-memory errors.
 
 This diagram illustrates an entire dataset being extracted at once:
 
@@ -189,14 +167,12 @@ By comparison, this diagram illustrates a paginated dataset:
 :class: screenshot
 :::
 
-
 ## Advanced sync rules [es-sync-rules-advanced]
 
 ::::{important}
 Advanced sync rules overwrite any remote filtering query that could have been inferred from the basic sync rules. If an advanced sync rule is defined, any defined basic sync rules will be used exclusively for integration filtering.
 
 ::::
-
 
 Advanced sync rules are only used in remote filtering. You can think of advanced sync rules as a language-agnostic way to represent queries to the data source. Therefore, these rules are highly **source-specific**.
 
@@ -219,7 +195,6 @@ The following content crawlers support advanced sync rules:
 
 Each content crawler supporting advanced sync rules provides its own DSL to specify rules. Refer to the documentation for [each content crawler](/reference/search-connectors/index.md) for details.
 
-
 ## Combining basic and advanced sync rules [es-interplay-basic-rules-advanced-rules]
 
 You can also use basic sync rules and advanced sync rules together to filter a data set.
@@ -231,10 +206,9 @@ The following diagram provides an overview of the order in which advanced sync r
 :class: screenshot
 :::
 
-
 ### Example [es-example-interplay-basic-rules-advanced-rules]
 
-In the following example we want to filter a data set containing apartments to only contain apartments with specific properties. We’ll use basic and advanced sync rules throughout the example.
+In the following example we want to filter a data set containing apartments to only contain apartments with specific properties. We'll use basic and advanced sync rules throughout the example.
 
 A sample apartment looks like this in the `.json` format:
 
@@ -262,8 +236,7 @@ The target data set should fulfill the following conditions:
 3. The apartment with id *1234* should get included without considering the first two conditions
 4. Each apartment should be located in either *Portugal* or *Spain*
 
-The first 3 conditions can be handled by basic sync rules, but we’ll need to use advanced sync rules for number 4.
-
+The first 3 conditions can be handled by basic sync rules, but we'll need to use advanced sync rules for number 4.
 
 #### Basic sync rules examples [es-example-interplay-basic-rules]
 
@@ -274,14 +247,14 @@ To create a new basic sync rule, navigate to the *Sync Rules* tab and select **D
 :class: screenshot
 :::
 
-Afterwards you need to press the *Save and validate draft* button to validate these rules. Note that when saved the rules will be in *draft* state. They won’t be executed in the next sync unless they are *applied*.
+Afterwards you need to press the *Save and validate draft* button to validate these rules. Note that when saved the rules will be in *draft* state. They won't be executed in the next sync unless they are *applied*.
 
 :::{image} images/sync-rules-save-and-validate-draft.png
 :alt: Save and validate draft
 :class: screenshot
 :::
 
-After a successful validation you can apply your rules so they’ll be executed in the next sync.
+After a successful validation you can apply your rules so they'll be executed in the next sync.
 
 These following conditions can be covered by basic sync rules:
 
@@ -299,13 +272,11 @@ Remember that order matters for basic sync rules. You may get different results 
 
 ::::
 
-
-
 #### Advanced sync rules example [es-example-interplay-advanced-rules]
 
-You want to only include apartments which are located in Portugal or Spain. We need to use advanced sync rules here, because we’re dealing with deeply nested objects.
+You want to only include apartments which are located in Portugal or Spain. We need to use advanced sync rules here, because we're dealing with deeply nested objects.
 
-Let’s assume that the apartment data is stored inside a MongoDB instance. For MongoDB we support [aggregation pipelines](https://www.mongodb.com/docs/manual/core/aggregation-pipeline/) in our advanced sync rules among other things. An aggregation pipeline to only select properties located in Portugal or Spain looks like this:
+Let's assume that the apartment data is stored inside a MongoDB instance. For MongoDB we support [aggregation pipelines](https://www.mongodb.com/docs/manual/core/aggregation-pipeline/) in our advanced sync rules among other things. An aggregation pipeline to only select properties located in Portugal or Spain looks like this:
 
 ```js
     [
@@ -348,5 +319,4 @@ After a successful sync you can expand the sync details to see which rules were 
 
 ::::{warning}
 Active sync rules can become invalid when changed outside of the UI. Sync jobs with invalid rules will fail. One workaround is to revalidate the draft rules and override the invalid active rules.
-
 ::::

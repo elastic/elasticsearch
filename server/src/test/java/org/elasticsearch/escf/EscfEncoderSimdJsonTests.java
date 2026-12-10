@@ -580,6 +580,12 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
             {"b":false,"d":1.50,"u":"bad\\qescape"}""");
     }
 
+    public void testMalformedStringAfterASpelledDoubleArrayIsDiscardedOnCommit() throws IOException {
+        // 12.40 and 1.90 are not how the doubles render, so the array keeps their spellings
+        assertMalformedStringIsDiscardedOnCommit("""
+            {"a":[12.40,1.90],"u":"bad\\qescape"}""");
+    }
+
     public void testMalformedStringArrayElementIsDiscardedOnCommit() throws IOException {
         assertMalformedStringIsDiscardedOnCommit("""
             {"t":["ok","bad\\u12G4"]}""");
@@ -609,9 +615,9 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
     private void assertMalformedStringIsDiscardedOnCommit(String malformed) throws IOException {
         assumeTrue("strings are staged unread only on the simdjson path", EscfEncoder.isSimdEnabled());
         String before = "{\"s\":\"" + LONG_VALUE + "\"," + """
-            "n":1,"b":true,"d":1.25,"t":["x","y\\n"],"u":"plain","o":{"v":"w"}}""";
+            "n":1,"b":true,"d":1.25,"a":[0.5,7.25],"t":["x","y\\n"],"u":"plain","o":{"v":"w"}}""";
         String after = """
-            {"s":"b","n":2,"b":false,"d":2.5,"t":["z"],"u":"more","o":{"v":"x"}}""";
+            {"s":"b","n":2,"b":false,"d":2.5,"a":[2.5,3.5],"t":["z"],"u":"more","o":{"v":"x"}}""";
 
         Recycler<BytesRef> recycler = newRecycler();
         try (EscfEncoder simdEncoder = new EscfEncoder(recycler, true); EscfEncoder jacksonEncoder = new EscfEncoder(recycler, false)) {

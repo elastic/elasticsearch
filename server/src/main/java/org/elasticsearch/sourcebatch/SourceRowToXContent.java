@@ -82,9 +82,7 @@ public final class SourceRowToXContent {
             case SourceValueType.LONG -> builder.field(leafName, row.getLongValue(leafIdx));
             case SourceValueType.DOUBLE -> {
                 if (builder.contentType() == XContentType.JSON) {
-                    // The client's spelling when the column kept one, else the canonical rendering: either is a JSON
-                    // number token. Only the JSON generator writes a raw token.
-                    builder.field(leafName).rawValue(row.getStringValue(leafIdx).string());
+                    writeDoubleText(builder.field(leafName), row.getDoubleValue(leafIdx), row.getStringValue(leafIdx).string());
                 } else {
                     builder.field(leafName, row.getDoubleValue(leafIdx));
                 }
@@ -112,6 +110,19 @@ public final class SourceRowToXContent {
         }
     }
 
+    /**
+     * Writes a double to a JSON builder as the raw token {@code text}: the client's spelling when the batch kept one, else the
+     * canonical rendering. Only the JSON generator writes a raw token. The canonical rendering of a non-finite value
+     * ({@code Infinity}, {@code -Infinity}, {@code NaN}) is not a JSON number, so the generator writes that value itself.
+     */
+    private static void writeDoubleText(XContentBuilder builder, double value, String text) throws IOException {
+        if (Double.isFinite(value) || text.equals(Double.toString(value)) == false) {
+            builder.rawValue(text);
+        } else {
+            builder.value(value);
+        }
+    }
+
     static void writeArray(ArrayReader reader, XContentBuilder builder) throws IOException {
         builder.startArray();
         while (reader.next()) {
@@ -127,9 +138,7 @@ public final class SourceRowToXContent {
             case SourceValueType.LONG -> builder.value(array.longValue());
             case SourceValueType.DOUBLE -> {
                 if (builder.contentType() == XContentType.JSON) {
-                    // The element's stored spelling when it has one, else its canonical rendering: either is a JSON number
-                    // token, and only the JSON generator writes a raw token (see writeLeafValue).
-                    builder.rawValue(array.textValue().string());
+                    writeDoubleText(builder, array.doubleValue(), array.textValue().string());
                 } else {
                     builder.value(array.doubleValue());
                 }

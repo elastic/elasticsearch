@@ -432,8 +432,9 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
             elemTypes[elemCount] = SourceValueType.DOUBLE;
             elemNumeric[elemCount] = Double.doubleToRawLongBits(value);
         }
-        // Park the spelling overrides in elemVar.
-        elemVar[elemCount] = lexicalForm(value, srcBuf, srcOff, srcLen);
+        // Park the spelling overrides in elemVar. Only a top-level array hands them on; a nested or key-value array is packed
+        // inline and drops them, so skip the rendering there, as the JSON parser path does.
+        elemVar[elemCount] = arrayDepth == 1 && kvDepth == 0 ? lexicalForm(value, srcBuf, srcOff, srcLen) : null;
         elemCount++;
     }
 

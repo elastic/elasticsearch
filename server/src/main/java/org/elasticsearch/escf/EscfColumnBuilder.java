@@ -452,7 +452,8 @@ public final class EscfColumnBuilder implements Releasable {
         if (ab != null) {
             ab.startRow();
             for (int i = 0; i < size; i++) {
-                ab.appendFixedBits(elemKind, values[i]);
+                // Only raw bits, no lexical form associated with it
+                ab.appendFixedBits(elemKind, values[i], null, 0, 0);
             }
         } else {
             // Column is (or became) a union — scalar+array under SPLIT, or a child-kind mismatch.
@@ -680,10 +681,22 @@ public final class EscfColumnBuilder implements Releasable {
      * @param bits      the raw 64-bit value (for DOUBLE: {@link Double#doubleToRawLongBits(double)})
      */
     public void appendFixedBits(byte childKind, long bits) {
+        appendFixedBits(childKind, bits, null);
+    }
+
+    /**
+     * Like {@link #appendFixedBits(byte, long)}, carrying a DOUBLE element's stored spelling when it has one. Only an element
+     * that goes into a DOUBLE child keeps it; one that goes inline on a union keeps none.
+     */
+    public void appendFixedBits(byte childKind, long bits, @Nullable BytesRef lexicalForm) {
         assert childKind == EscfColumnKind.LONG || childKind == EscfColumnKind.DOUBLE;
+        assert lexicalForm == null || childKind == EscfColumnKind.DOUBLE : "only doubles carry a lexical form";
         if (current instanceof ArrayBuilder ab) {
             if (ab.childKind() == UNSET_ARRAY_KIND || ab.childKind() == childKind) {
-                ab.appendFixedBits(childKind, bits);
+                byte[] text = lexicalForm == null ? null : lexicalForm.bytes;
+                int off = lexicalForm == null ? 0 : lexicalForm.offset;
+                int len = lexicalForm == null ? 0 : lexicalForm.length;
+                ab.appendFixedBits(childKind, bits, text, off, len);
                 return;
             }
             byte typeByte = childKind == EscfColumnKind.LONG ? SourceValueType.LONG : SourceValueType.DOUBLE;
@@ -1827,7 +1840,7 @@ public final class EscfColumnBuilder implements Releasable {
         @Override
         public long ramBytesUsed() {
             return (consumed ? 0 : allocatedBytes(childData)) + arrayBytes(childOffsets) + arrayBytes(rowOffsets) + validityBytes()
-                + stringScratchBytes();
+                + stringScratchBytes() + (childLexicalForms == null ? 0 : childLexicalForms.ramBytesUsed());
         }
 
         private byte childKind;
@@ -1941,6 +1954,7 @@ public final class EscfColumnBuilder implements Releasable {
                 if (elemCount > firstElem) {
                     childDataLen = childOffsets[firstElem];
                     elemCount = firstElem;
+                    truncateLexicalForms(firstElem);
                 }
                 clearValidity(rows);
                 count = rows;
@@ -1987,12 +2001,16 @@ public final class EscfColumnBuilder implements Releasable {
             elemCount++;
         }
 
-        /** Appends an 8-byte element from its raw bit pattern; avoids a bits→double→bits round trip. */
-        void appendFixedBits(byte elemKind, long bits) {
+        /**
+         * Appends an 8-byte element from its raw bit pattern; avoids a bits→double→bits round trip. A DOUBLE element comes with
+         * its stored spelling, or {@code null} when it has none.
+         */
+        void appendFixedBits(byte elemKind, long bits, byte[] lexicalForm, int off, int len) {
             resolveKind(elemKind);
             recordElemOffset();
             writeLongLE(childData, bits);
             childDataLen += Long.BYTES;
+            recordLexicalForm(lexicalForm, off, len);
             elemCount++;
         }
 
@@ -2032,11 +2050,24 @@ public final class EscfColumnBuilder implements Releasable {
             }
         }
 
+        /** Drops the spellings of the elements from {@code elemCount} on, and the sidecar itself once it holds none. */
+        private void truncateLexicalForms(int elemCount) {
+            if (childLexicalForms != null) {
+                childLexicalForms.truncate(elemCount);
+                if (childLexicalForms.dataLen == 0) {
+                    // A stored spelling is never empty, so the sidecar holds none: it was created by a dropped row.
+                    childLexicalForms.discard();
+                    childLexicalForms = null;
+                }
+            }
+        }
+
         /** Closes the child buffers after a rewrite or replay copied them out. */
         void release() {
             childData.close();
             if (childLexicalForms != null) {
                 childLexicalForms.discard();
+                childLexicalForms = null;
             }
             consumed = true;
         }

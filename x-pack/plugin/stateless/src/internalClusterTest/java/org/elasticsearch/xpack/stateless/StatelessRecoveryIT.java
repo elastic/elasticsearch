@@ -26,6 +26,8 @@ import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.env.NodeEnvironment;
+import org.elasticsearch.gateway.MetadataStateFormat;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.engine.Segment;
@@ -33,6 +35,7 @@ import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.seqno.SeqNoStats;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.index.shard.ShardStateMetadata;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.PostRecoveryMerger;
 import org.elasticsearch.indices.recovery.RecoveryState;
@@ -42,6 +45,7 @@ import org.elasticsearch.snapshots.mockstore.MockRepository;
 import org.elasticsearch.test.InternalSettingsPlugin;
 import org.elasticsearch.test.InternalTestCluster;
 import org.elasticsearch.transport.TransportSettings;
+import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xpack.shutdown.PutShutdownNodeAction;
 import org.elasticsearch.xpack.shutdown.ShutdownPlugin;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
@@ -51,6 +55,11 @@ import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreTestUtils;
 import org.junit.Before;
 
 import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
@@ -74,12 +83,15 @@ import static org.elasticsearch.index.MergePolicyConfig.INDEX_MERGE_ENABLED;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitCount;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.elasticsearch.xpack.stateless.commits.BccBlob.blobNameFromGeneration;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.not;
 
 public class StatelessRecoveryIT extends AbstractStatelessPluginIntegTestCase {
 
@@ -569,4 +581,65 @@ public class StatelessRecoveryIT extends AbstractStatelessPluginIntegTestCase {
         assertBusy(() -> assertThat(searchableSegmentCountSupplier.getAsLong(), lessThan((long) initialSegmentCount)));
     }
 
+    /// Stateless writes the shard state file without fsync, so after an OS crash a node may come back with its local
+    /// disk and a state file whose rename reached the disk but whose content did not. The shard must still be created
+    /// on that node, as a new shard, after deleting the shard's local directories.
+    public void testRecoveryWithUnreadableShardStateFile() throws Exception {
+        final var indexNode = startIndexNode();
+        final var indexName = randomIndexName();
+        createIndex(indexName, indexSettings(1, 0).build());
+        ensureGreen(indexName);
+        final int numDocs = randomIntBetween(1, 10);
+        indexDocs(indexName, numDocs);
+        flush(indexName);
+
+        final var shardId = new ShardId(resolveIndex(indexName), 0);
+        final var shardPaths = internalCluster().getInstance(NodeEnvironment.class, indexNode).availableShardPaths(shardId);
+
+        internalCluster().restartNode(indexNode, new InternalTestCluster.RestartCallback() {
+            @Override
+            public Settings onNodeStopped(String nodeName) throws Exception {
+                truncateShardStateFiles(shardPaths);
+                for (final var shardPath : shardPaths) {
+                    Files.createFile(shardPath.resolve(LEFTOVER_MARKER_FILE));
+                }
+                return super.onNodeStopped(nodeName);
+            }
+        });
+
+        ensureGreen(indexName);
+        assertThat(indicesAdmin().prepareStats(indexName).setDocs(true).get().getPrimaries().getDocs().getCount(), equalTo((long) numDocs));
+        // the shard directories were deleted, and the unreadable state file was replaced by a readable one
+        for (final var shardPath : shardPaths) {
+            assertFalse(Files.exists(shardPath.resolve(LEFTOVER_MARKER_FILE)));
+        }
+        assertThat(listShardStateFiles(shardPaths), hasSize(1));
+        final var shardState = ShardStateMetadata.FORMAT.loadLatestState(logger, NamedXContentRegistry.EMPTY, shardPaths);
+        assertThat(shardState.indexUUID, equalTo(shardId.getIndex().getUUID()));
+    }
+
+    private static final String LEFTOVER_MARKER_FILE = "leftover-marker";
+
+    private static void truncateShardStateFiles(Path[] shardPaths) throws IOException {
+        final var stateFiles = listShardStateFiles(shardPaths);
+        assertThat(stateFiles, not(empty()));
+        for (final var stateFile : stateFiles) {
+            try (var channel = FileChannel.open(stateFile, StandardOpenOption.WRITE)) {
+                channel.truncate(randomLongBetween(0, channel.size() - 1));
+            }
+        }
+    }
+
+    private static List<Path> listShardStateFiles(Path[] shardPaths) throws IOException {
+        final List<Path> stateFiles = new ArrayList<>();
+        for (final var shardPath : shardPaths) {
+            final var stateDir = shardPath.resolve(MetadataStateFormat.STATE_DIR_NAME);
+            if (Files.exists(stateDir)) {
+                try (var files = Files.newDirectoryStream(stateDir, "state-*.st")) {
+                    files.forEach(stateFiles::add);
+                }
+            }
+        }
+        return stateFiles;
+    }
 }

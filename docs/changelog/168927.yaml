@@ -1,0 +1,5 @@
+area: Columnar
+issues: []
+pr: 168927
+summary: "Feat(columnar): skip chunks of unordered plain string columns by value bounds"
+type: enhancement

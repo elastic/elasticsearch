@@ -105,12 +105,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -1133,15 +1131,14 @@ public abstract class GoldenTestCase extends ESTestCase {
      * a result.
      */
     private static LogicalPlan substituteHashJoinBuildSides(LogicalPlan plan) {
-        Set<LocalRelation> results = Collections.newSetFromMap(new IdentityHashMap<>());
-        HashJoin.LogicalPlanTuple subPlans;
-        while ((subPlans = HashJoin.firstSubPlan(plan, results)) != null) {
-            LogicalPlan subPlan = subPlans.subPlan();
-            LocalRelation result = new LocalRelation(subPlan.source(), subPlan.output(), EmptyLocalSupplier.EMPTY);
-            results.add(result);
-            plan = HashJoin.newMainPlan(plan, subPlans, result);
-        }
-        return plan;
+        LogicalPlan substituted = plan.transformUp(
+            HashJoin.class,
+            join -> join.right() instanceof LocalRelation
+                ? join
+                : join.withSubPlanResult(new LocalRelation(join.right().source(), join.right().output(), EmptyLocalSupplier.EMPTY), null)
+        );
+        substituted.setOptimized();
+        return substituted;
     }
 
     private static Test.TestResult createNewOutput(Path output, QueryPlan<?> plan) throws IOException {
@@ -1187,11 +1184,13 @@ public abstract class GoldenTestCase extends ESTestCase {
     }
 
     /**
-     * Rewrites seeds of random sampling queries to a fixed seed of 42.
+     * Rewrites seeds of random sampling queries, sampled time-series aggregates, and time series sampling to a fixed seed of 42.
      * The seed generated during plan building can vary between runs, so this is needed to keep golden output deterministic.
      */
     private static String normalizeRandomSeeds(String line) {
-        return line.replaceAll("(\"seed\"\\s*:\\s*)(-?\\d+)", "$142");
+        return line.replaceAll("(\"seed\"\\s*:\\s*)(-?\\d+)", "$142")
+            .replaceAll("(TSIDHASH\\([^,)]*,)-?\\d+(\\[LONG\\]\\))", "$142$2")
+            .replaceAll("(?m)(SampledTimeSeriesAggregate\\[.*,)-?\\d+((?:,true)?])$", "$142$2");
     }
 
     /**

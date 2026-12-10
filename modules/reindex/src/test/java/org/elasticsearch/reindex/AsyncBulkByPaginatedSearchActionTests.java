@@ -567,16 +567,56 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         configurePitOrScroll();
         var maxDocs = between(1, 100);
         testRequest.setMaxDocs(maxDocs);
-        testRequest.getSearchRequest().source().size(100);
 
-        // when receiving bulk response
-        var responses = randomArray(0, maxDocs, BulkItemResponse[]::new, AsyncBulkByPaginatedSearchActionTests::createBulkResponse);
-        new DummyAsyncBulkByPaginatedSearchAction().onBulkResponse(new BulkResponse(responses, 0), () -> fail("should not be called"));
+        // Stay under maxDocs so only the no-cursor check can finish the job
+        var responses = randomArray(0, maxDocs - 1, BulkItemResponse[]::new, AsyncBulkByPaginatedSearchActionTests::createBulkResponse);
+        var action = new DummyAsyncBulkByPaginatedSearchAction();
+        var usedUpPage = new AbstractAsyncBulkByPaginatedSearchAction.PaginatedSearchConsumableHitsResponse(
+            new PaginatedHitSource.AsyncResponse() {
+                @Override
+                public PaginatedHitSource.Response response() {
+                    return createPaginatedResponse(false, false, emptyList(), 0, emptyList(), null, null);
+                }
+
+                @Override
+                public void done(TimeValue extraKeepAlive) {
+                    fail("there is no next page to fetch");
+                }
+            }
+        );
+        action.onBulkResponse(new BulkResponse(responses, 0), () -> action.notifyDone(System.nanoTime(), usedUpPage, responses.length));
 
         // then should refresh and finish
         assertThat(listener.isDone(), equalTo(true));
         var status = listener.actionGet().getStatus();
         assertThat(status.getCreated() + status.getUpdated() + status.getDeleted(), equalTo((long) responses.length));
+    }
+
+    /**
+     * Assert a no-scroll page that is used up finishes the job with no resume info when relocation is requested and a node is available.
+     */
+    public void testNoScrollPageFinishesInsteadOfRelocatingWhenRelocationIsRequested() {
+        configurePitOrScroll();
+        testTask.requestRelocation();
+        worker.setHasNodeToRelocateToSupplier(() -> true);
+        final var action = new DummyAsyncBulkByPaginatedSearchAction();
+        final var usedUpPage = new AbstractAsyncBulkByPaginatedSearchAction.PaginatedSearchConsumableHitsResponse(
+            new PaginatedHitSource.AsyncResponse() {
+                @Override
+                public PaginatedHitSource.Response response() {
+                    return createPaginatedResponse(false, false, emptyList(), 0, emptyList(), null, null);
+                }
+
+                @Override
+                public void done(TimeValue extraKeepAlive) {
+                    fail("there is no next page to fetch");
+                }
+            }
+        );
+
+        action.notifyDone(System.nanoTime(), usedUpPage, 0);
+
+        assertFalse(safeGet(listener).getTaskResumeInfo().isPresent());
     }
 
     public void testHandlesBulkWhenMaxDocsIsReached() {
@@ -2383,8 +2423,8 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     /**
-     * When PIT relocation is requested but search_after values are missing (the action has no pagination state),
-     * verifies that an {@link IllegalStateException} is thrown with an appropriate message.
+     * Assert an {@link IllegalStateException} is thrown when PIT relocation is requested and the response has no search_after values. The
+     * state is set up directly because a real page copies its search_after values onto the source, so this proves a defensive guard.
      */
     public void testNotifyDoneRelocationWithPITFailsWhenSearchAfterMissing() {
         configurePitOrScroll(true);
@@ -2392,6 +2432,8 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         worker.setHasNodeToRelocateToSupplier(() -> true);
 
         final DummyAsyncBulkByPaginatedSearchAction action = new DummyAsyncBulkByPaginatedSearchAction();
+        // The source has a next page, so relocation is reached, but the response carries no search_after values to resume from.
+        action.setSearchAfterValues(new Object[] { "search_after" });
         final var asyncResponse = new AbstractAsyncBulkByPaginatedSearchAction.PaginatedSearchConsumableHitsResponse(
             new PaginatedHitSource.AsyncResponse() {
                 @Override
@@ -2449,13 +2491,15 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         worker.setHasNodeToRelocateToSupplier(() -> true);
 
         final DummyAsyncBulkByPaginatedSearchAction action = new DummyAsyncBulkByPaginatedSearchAction(TimeValue.timeValueHours(1));
+        final String nextScrollId = scrollId();
+        action.setScroll(nextScrollId);
 
         final AtomicBoolean doneCalled = new AtomicBoolean();
         final var asyncResponse = new AbstractAsyncBulkByPaginatedSearchAction.PaginatedSearchConsumableHitsResponse(
             new PaginatedHitSource.AsyncResponse() {
                 @Override
                 public PaginatedHitSource.Response response() {
-                    return new PaginatedHitSource.Response(false, emptyList(), 0, emptyList(), scrollId());
+                    return new PaginatedHitSource.Response(false, emptyList(), 0, emptyList(), nextScrollId);
                 }
 
                 @Override

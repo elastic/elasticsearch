@@ -443,20 +443,9 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
 
         Read read = read(readStored(readNode, id, null, 0, NO_LIMIT, NO_LIMIT, null, false));
 
-        assertThat("the rows that a search sees", read.values(), equalTo(range(0, 4)));
-        assertThat(
-            "6 more rows are stored, so the last line must not report the failure yet: " + read.last(),
-            read.last(),
-            not(hasKey("error"))
-        );
-        assertEnd(read, false, 4);
-
-        // once the rows are visible, the client that comes back gets them, and then the failure
-        indicesAdmin().prepareRefresh(INDEX).get();
-        writer.status = StreamMetadata.Status.FAILED;
-        Read rest = getFrom(readNode, id, "offset", "4");
-        assertThat(rest.values(), equalTo(range(4, 10)));
-        assertThat(rest.last(), hasKey("error"));
+        // the reader refreshes when it finds no further page, so the stored rows and the failure become visible together
+        assertThat("the rows stored before the failure", read.values(), equalTo(range(0, 10)));
+        assertThat(read.last(), hasKey("error"));
     }
 
     public void testAStoredFailureWithAStatusCodeThisNodeDoesNotKnow() throws Exception {

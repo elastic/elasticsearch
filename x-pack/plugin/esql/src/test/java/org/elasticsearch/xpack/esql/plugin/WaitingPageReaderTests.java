@@ -128,13 +128,23 @@ public class WaitingPageReaderTests extends ESTestCase {
         assertFalse(future.isDone());
         assertThat(refreshes.get(), equalTo(1));
 
-        // the reader registers after its second read, so write until it answers
-        assertBusy(() -> {
-            notifier.streamWritten(streamId);
-            assertTrue(future.isDone());
-        });
+        notifier.streamWritten(streamId);
         assertThat(answer(future), equalTo(Answer.PAGE));
         assertThat(refreshes.get(), equalTo(2));
+    }
+
+    /**
+     * The reader registers for writes before it refreshes and reads, so a write arriving while those run is not lost.
+     */
+    public void testWriteDuringTheRefreshAndReadIsNotLost() {
+        ScriptedSource source = new ScriptedSource(Read.NOTHING, Read.NOTHING, Read.PAGE);
+        PlainActionFuture<Response> future = read(source, LONG_WAIT);
+
+        notifier.streamWritten(streamId);
+
+        assertThat(answer(future), equalTo(Answer.PAGE));
+        assertThat(refreshes.get(), equalTo(2));
+        assertThat(source.reads.get(), equalTo(3));
     }
 
     /**
@@ -143,22 +153,20 @@ public class WaitingPageReaderTests extends ESTestCase {
     public void testReadFindingNothingAfterWriteKeepsWaiting() throws Exception {
         ScriptedSource source = new ScriptedSource(Read.NOTHING, Read.NOTHING, Read.NOTHING, Read.PAGE);
         PlainActionFuture<Response> future = read(source, LONG_WAIT);
-        // a write between a read and the next wait is not seen, so write until the reader answers
-        assertBusy(() -> {
-            notifier.streamWritten(streamId);
-            assertTrue(future.isDone());
-        });
+
+        notifier.streamWritten(streamId);
+        assertBusy(() -> assertThat(source.reads.get(), equalTo(3)));
+        assertFalse(future.isDone());
+
+        notifier.streamWritten(streamId);
         assertThat(answer(future), equalTo(Answer.PAGE));
-        assertThat(refreshes.get(), greaterThanOrEqualTo(3));
+        assertThat(refreshes.get(), equalTo(3));
     }
 
     public void testWriteThatEndsResultAnswersEnd() throws Exception {
         ScriptedSource source = new ScriptedSource(Read.NOTHING, Read.NOTHING, Read.END);
         PlainActionFuture<Response> future = read(source, LONG_WAIT);
-        assertBusy(() -> {
-            notifier.streamWritten(streamId);
-            assertTrue(future.isDone());
-        });
+        notifier.streamWritten(streamId);
         assertThat(answer(future), equalTo(Answer.END));
     }
 
@@ -172,15 +180,19 @@ public class WaitingPageReaderTests extends ESTestCase {
         assertThat(source.reads.get(), greaterThanOrEqualTo(2));
     }
 
-    public void testShardClosingFailsWaitingRead() throws Exception {
+    public void testShardClosingFailsWaitingRead() {
         ScriptedSource source = new ScriptedSource(Read.NOTHING, Read.NOTHING);
         PlainActionFuture<Response> future = read(source, LONG_WAIT);
-        assertBusy(() -> {
-            notifier.beforeIndexShardClosed(shardId, null, Settings.EMPTY);
-            assertTrue(future.isDone());
-        });
+        notifier.beforeIndexShardClosed(shardId, null, Settings.EMPTY);
         expectThrows(IndexShardClosedException.class, containsString("Closed"), future::actionGet);
         assertThat(refreshes.get(), equalTo(1));
+    }
+
+    public void testShardClosedBeforeTheWaitFailsWaitingRead() {
+        ScriptedSource source = new ScriptedSource(Read.NOTHING, Read.NOTHING);
+        PlainActionFuture<Response> future = new PlainActionFuture<>();
+        reader.read(shardId, streamId, LONG_WAIT, () -> true, source, future);
+        expectThrows(IndexShardClosedException.class, containsString("Closed"), future::actionGet);
     }
 
     public void testReadFailureFailsRead() {
@@ -191,7 +203,7 @@ public class WaitingPageReaderTests extends ESTestCase {
 
     private PlainActionFuture<Response> read(WaitingPageReader.Source source, TimeValue wait) {
         PlainActionFuture<Response> future = new PlainActionFuture<>();
-        reader.read(shardId, streamId, wait, source, future);
+        reader.read(shardId, streamId, wait, () -> false, source, future);
         return future;
     }
 

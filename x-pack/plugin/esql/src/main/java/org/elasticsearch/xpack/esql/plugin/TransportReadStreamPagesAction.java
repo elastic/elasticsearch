@@ -58,6 +58,7 @@ import org.elasticsearch.index.mapper.KeywordFieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.index.shard.IndexShard;
+import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
@@ -96,8 +97,8 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
  * indexing shard, others from any copy.
  * <p>
  * The stream index is not refreshed while a stream runs, so the pages of a running stream are not visible to a search. When a read
- * finds no page and the result has not ended, the shard is refreshed and read again. A request with a wait timeout first waits for a
- * write of the stream, see {@link WaitingPageReader}.
+ * finds no page and the result has not ended, the shard is refreshed and read again. If that read is still empty, a request with a
+ * wait timeout waits for a write of the stream and refreshes again, see {@link WaitingPageReader}.
  * <p>
  * A page read must follow a consistent (realtime) read of the stream metadata, see
  * {@code SystemIndexStreamReader#getStreamMetadata}. Without it a read cannot tell a missing stream, a running stream and a finished
@@ -193,7 +194,15 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
 
     @Override
     protected void asyncShardOperation(Request request, ShardId shardId, ActionListener<Response> listener) {
-        waitingReader.read(shardId, request.streamId, request.waitTimeout, () -> shardOperation(request, shardId), listener);
+        IndexShard shard = indicesService.indexServiceSafe(shardId.getIndex()).getShard(shardId.id());
+        waitingReader.read(
+            shardId,
+            request.streamId,
+            request.waitTimeout,
+            () -> shard.state() == IndexShardState.CLOSED,
+            () -> shardOperation(request, shardId),
+            listener
+        );
     }
 
     /**

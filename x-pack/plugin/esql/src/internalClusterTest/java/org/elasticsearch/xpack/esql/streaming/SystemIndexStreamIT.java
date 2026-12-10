@@ -131,8 +131,9 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
             }
 
             assertMetadata(streamId, StreamMetadata.started(streamId, taskId, expiration, zoneId, columns, headers, warnings));
-            // the index is not refreshed while the stream runs, so the read has to make the pages visible
-            assertBusy(() -> assertPagesRead(streamId, pages, version, false));
+            // the index is not refreshed while the stream runs, so the reads have to make the pages visible: only a read that finds
+            // nothing refreshes, so advance from the last seen page like a client would instead of expecting one read to see them all
+            assertBusy(() -> assertAllPagesRead(streamId, pages, version));
         } finally {
             Releasables.close(pages);
         }
@@ -311,30 +312,53 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
     }
 
     private void assertPagesRead(String streamId, TestPage[] specs, TransportVersion version, boolean resultEnded) throws IOException {
+        var response = readPages(streamId, specs[0].seq());
+        try {
+            assertThat(response.pages().size(), equalTo(specs.length));
+            for (int i = 0; i < specs.length; i++) {
+                assertPage(response.pages().get(i), specs[i], version);
+            }
+            assertThat(response.resultEnded(), equalTo(resultEnded));
+        } finally {
+            response.decRef();
+        }
+    }
+
+    private void assertAllPagesRead(String streamId, TestPage[] specs, TransportVersion version) throws IOException {
+        int seq = 0;
+        while (seq < specs.length) {
+            var response = readPages(streamId, seq);
+            try {
+                assertFalse("no page from [" + seq + "] is visible", response.pages().isEmpty());
+                for (PageDocument page : response.pages()) {
+                    assertPage(page, specs[seq++], version);
+                }
+                assertFalse(response.resultEnded());
+            } finally {
+                response.decRef();
+            }
+        }
+    }
+
+    private TransportReadStreamPagesAction.Response readPages(String streamId, int fromSeq) {
         PlainActionFuture<TransportReadStreamPagesAction.Response> future = new PlainActionFuture<>();
         new SystemIndexStreamReader(createSystemIndexClient(client(), ProjectId.DEFAULT)).getStreamPages(
-            TransportReadStreamPagesAction.Request.fromSeq(streamId, specs[0].seq()),
+            TransportReadStreamPagesAction.Request.fromSeq(streamId, fromSeq),
             future.delegateFailure((l, response) -> {
                 response.incRef();
                 l.onResponse(response);
             })
         );
-        var response = future.actionGet();
-        try {
-            assertThat(response.pages().size(), equalTo(specs.length));
-            for (int i = 0; i < specs.length; i++) {
-                PageDocument page = response.pages().get(i);
-                assertThat(page.seq(), equalTo(specs[i].seq()));
-                assertThat(page.offset(), equalTo(specs[i].offset()));
-                assertThat(page.size(), equalTo(specs[i].size()));
-                assertThat(page.version(), equalTo(version));
-                try (var actual = page.asPage(TestBlockFactory.getNonBreakingInstance())) {
-                    assertThat(actual, equalTo(specs[i].page()));
-                }
-            }
-            assertThat(response.resultEnded(), equalTo(resultEnded));
-        } finally {
-            response.decRef();
+        return future.actionGet();
+    }
+
+    private static void assertPage(PageDocument page, TestPage spec, TransportVersion version) throws IOException {
+        assertThat(page.seq(), equalTo(spec.seq()));
+        assertThat(page.offset(), equalTo(spec.offset()));
+        assertThat(page.size(), equalTo(spec.size()));
+        assertThat(page.version(), equalTo(version));
+        try (var actual = page.asPage(TestBlockFactory.getNonBreakingInstance())) {
+            assertThat(actual, equalTo(spec.page()));
         }
     }
 }

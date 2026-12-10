@@ -31,7 +31,7 @@ public class ShardRefresherTests extends ESTestCase {
 
     @Before
     public void createThreadPool() {
-        threadPool = new TestThreadPool(getTestName());
+        threadPool = new TestThreadPool(getTestName(), Settings.builder().put("thread_pool.refresh.max", 2).build());
     }
 
     @After

@@ -28,6 +28,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 
 /**
  * Lets a reader wait for the next write of a stream. The stream index is not refreshed while a stream runs, so a reader cannot see new
@@ -52,10 +53,28 @@ public final class StreamWriteNotifier implements IndexingOperationListener, Ind
     }
 
     /**
+     * A wait registered by {@link #awaitWrite}. {@link #cancel()} removes it without completing its listener.
+     */
+    public interface Registration {
+        void cancel();
+    }
+
+    /**
      * Completes {@code listener} with {@code true} when a document of the stream is written, or with {@code false} when {@code timeout}
      * elapses first. It fails if the shard closes. A write that happened before this call is not reported.
+     *
+     * @param shardClosed whether the shard has closed, checked after the waiter is registered: a close before the check fails the
+     *                    waiter here, a close after it sweeps the waiter in {@link #afterIndexShardClosed}, which runs once the
+     *                    shard state is closed
+     * @return the registered wait, for a reader that stops needing the write to cancel
      */
-    public void awaitWrite(ShardId shardId, String streamId, TimeValue timeout, ActionListener<Boolean> listener) {
+    public Registration awaitWrite(
+        ShardId shardId,
+        String streamId,
+        TimeValue timeout,
+        BooleanSupplier shardClosed,
+        ActionListener<Boolean> listener
+    ) {
         Waiter waiter = new Waiter(
             shardId,
             streamId,
@@ -67,8 +86,18 @@ public final class StreamWriteNotifier implements IndexingOperationListener, Ind
             waiterCount.incrementAndGet();
             return updated;
         });
+        if (shardClosed.getAsBoolean()) {
+            waiter.complete(false, new IndexShardClosedException(shardId));
+            return waiter;
+        }
         // scheduled after the registration, so that a timeout always finds the waiter to remove
-        waiter.setTimeout(threadPool.schedule(() -> waiter.complete(false, null), timeout, executor));
+        try {
+            waiter.setTimeout(threadPool.schedule(() -> waiter.complete(false, null), timeout, executor));
+        } catch (RuntimeException e) {
+            // the timeout cannot be scheduled, for example on shutdown: do not leave the waiter registered
+            waiter.complete(false, e);
+        }
+        return waiter;
     }
 
     @Override
@@ -95,6 +124,19 @@ public final class StreamWriteNotifier implements IndexingOperationListener, Ind
 
     @Override
     public void beforeIndexShardClosed(ShardId shardId, @Nullable IndexShard indexShard, Settings indexSettings) {
+        failWaitersOf(shardId);
+    }
+
+    /**
+     * Swept again because a reader can register its waiter after the sweep of {@link #beforeIndexShardClosed}. This event runs once
+     * the shard state is closed, so a waiter that both sweeps miss sees the closed state in {@code awaitWrite} and fails there.
+     */
+    @Override
+    public void afterIndexShardClosed(ShardId shardId, @Nullable IndexShard indexShard, Settings indexSettings) {
+        failWaitersOf(shardId);
+    }
+
+    private void failWaitersOf(ShardId shardId) {
         List<Waiter> closing = new ArrayList<>();
         for (String streamId : waiters.keySet()) {
             waiters.computeIfPresent(streamId, (id, list) -> {
@@ -133,7 +175,7 @@ public final class StreamWriteNotifier implements IndexingOperationListener, Ind
         });
     }
 
-    private final class Waiter {
+    private final class Waiter implements Registration {
         private final ShardId shardId;
         private final String streamId;
         private final ActionListener<Boolean> listener;
@@ -159,9 +201,25 @@ public final class StreamWriteNotifier implements IndexingOperationListener, Ind
          * Completes the waiter once; later calls, such as a timeout racing a write, do nothing.
          */
         void complete(boolean written, @Nullable Exception failure) {
+            if (finish() == false) {
+                return;
+            }
+            if (failure != null) {
+                listener.onFailure(failure);
+            } else {
+                listener.onResponse(written);
+            }
+        }
+
+        @Override
+        public void cancel() {
+            finish();
+        }
+
+        private boolean finish() {
             synchronized (this) {
                 if (done) {
-                    return;
+                    return false;
                 }
                 done = true;
                 if (timeout != null) {
@@ -170,11 +228,7 @@ public final class StreamWriteNotifier implements IndexingOperationListener, Ind
             }
             remove(this);
             waiterCount.decrementAndGet();
-            if (failure != null) {
-                listener.onFailure(failure);
-            } else {
-                listener.onResponse(written);
-            }
+            return true;
         }
     }
 }

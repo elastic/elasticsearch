@@ -11,6 +11,7 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.engine.Engine;
@@ -20,6 +21,7 @@ import org.elasticsearch.index.mapper.Uid;
 import org.elasticsearch.index.shard.IndexShardClosedException;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.XContentType;
@@ -27,6 +29,7 @@ import org.junit.After;
 import org.junit.Before;
 
 import java.util.List;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.containsString;
@@ -122,18 +125,73 @@ public class StreamWriteNotifierTests extends ESTestCase {
 
     public void testTimeoutCompletesWithoutWrite() {
         PlainActionFuture<Boolean> future = new PlainActionFuture<>();
-        notifier.awaitWrite(shardId, "a", TimeValue.timeValueMillis(between(0, 20)), future);
+        notifier.awaitWrite(shardId, "a", TimeValue.timeValueMillis(between(0, 20)), () -> false, future);
         assertFalse(future.actionGet());
         assertThat(notifier.waiterCount(), equalTo(0));
         // nothing is left to wake
         notifier.streamWritten("a");
     }
 
+    public void testWaiterOfAClosedShardFailsAtOnce() {
+        PlainActionFuture<Boolean> future = new PlainActionFuture<>();
+        notifier.awaitWrite(shardId, "a", LONG_WAIT, () -> true, future);
+        expectThrows(IndexShardClosedException.class, containsString("Closed"), future::actionGet);
+        assertThat(notifier.waiterCount(), equalTo(0));
+    }
+
+    /**
+     * A waiter registered after the sweep of beforeIndexShardClosed, while the shard state is not yet closed, is failed by the second
+     * sweep of afterIndexShardClosed.
+     */
+    public void testWaiterRegisteredWhileTheShardClosesIsSweptAfterTheClose() {
+        notifier.beforeIndexShardClosed(shardId, null, Settings.EMPTY);
+        PlainActionFuture<Boolean> late = await("a");
+        assertThat(notifier.waiterCount(), equalTo(1));
+
+        notifier.afterIndexShardClosed(shardId, null, Settings.EMPTY);
+
+        expectThrows(IndexShardClosedException.class, containsString("Closed"), late::actionGet);
+        assertThat(notifier.waiterCount(), equalTo(0));
+    }
+
+    public void testCancelledWaiterIsRemovedAndNeverCompleted() {
+        PlainActionFuture<Boolean> cancelled = new PlainActionFuture<>();
+        StreamWriteNotifier.Registration registration = notifier.awaitWrite(shardId, "a", LONG_WAIT, () -> false, cancelled);
+        PlainActionFuture<Boolean> staying = await("a");
+
+        registration.cancel();
+
+        assertThat(notifier.waiterCount(), equalTo(1));
+        notifier.streamWritten("a");
+        assertTrue(staying.actionGet());
+        assertFalse(cancelled.isDone());
+    }
+
+    public void testWaiterIsNotLeftBehindWhenTimeoutCannotBeScheduled() {
+        ThreadPool rejecting = new TestThreadPool(getTestName()) {
+            @Override
+            public Scheduler.ScheduledCancellable schedule(Runnable command, TimeValue delay, Executor executor) {
+                throw new EsRejectedExecutionException("shutting down");
+            }
+        };
+        try {
+            StreamWriteNotifier rejectingNotifier = new StreamWriteNotifier(rejecting);
+            try {
+                rejectingNotifier.awaitWrite(shardId, "a", LONG_WAIT, () -> false, new PlainActionFuture<>());
+            } catch (EsRejectedExecutionException e) {
+                // reporting the rejection to the caller is fine
+            }
+            assertThat(rejectingNotifier.waiterCount(), equalTo(0));
+        } finally {
+            terminate(rejecting);
+        }
+    }
+
     public void testClosingShardFailsItsWaitersOnly() {
         ShardId otherShard = new ShardId("index", "uuid", 1);
         PlainActionFuture<Boolean> closing = await("a");
         PlainActionFuture<Boolean> staying = new PlainActionFuture<>();
-        notifier.awaitWrite(otherShard, "b", LONG_WAIT, staying);
+        notifier.awaitWrite(otherShard, "b", LONG_WAIT, () -> false, staying);
 
         notifier.beforeIndexShardClosed(shardId, null, Settings.EMPTY);
 
@@ -150,7 +208,7 @@ public class StreamWriteNotifierTests extends ESTestCase {
         PlainActionFuture<Boolean> future = new PlainActionFuture<>();
         try (ThreadContext.StoredContext ignored = context.stashContext()) {
             context.putHeader("reader", "header");
-            notifier.awaitWrite(shardId, "a", LONG_WAIT, ActionListener.wrap(written -> {
+            notifier.awaitWrite(shardId, "a", LONG_WAIT, () -> false, ActionListener.wrap(written -> {
                 header.set(context.getHeader("reader"));
                 future.onResponse(written);
             }, future::onFailure));
@@ -172,7 +230,7 @@ public class StreamWriteNotifierTests extends ESTestCase {
 
     private PlainActionFuture<Boolean> await(String streamId) {
         PlainActionFuture<Boolean> future = new PlainActionFuture<>();
-        notifier.awaitWrite(shardId, streamId, LONG_WAIT, future);
+        notifier.awaitWrite(shardId, streamId, LONG_WAIT, () -> false, future);
         return future;
     }
 }

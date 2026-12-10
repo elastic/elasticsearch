@@ -8,7 +8,9 @@
 package org.elasticsearch.xpack.esql.datasources.spi;
 
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.datasources.SchemaAttributeBridge;
 
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -39,6 +41,14 @@ public interface SourceMetadata {
      * @return list of attributes representing the schema, never null
      */
     List<Attribute> schema();
+
+    /**
+     * The schema as the source describes it, one field per column. By default each attribute of {@link #schema()} becomes
+     * a field with no children; this stands in until sources describe their columns themselves.
+     */
+    default List<DatasetField> columns() {
+        return Collections.unmodifiableList(SchemaAttributeBridge.fields(schema()));
+    }
 
     /**
      * Returns the source type identifier.

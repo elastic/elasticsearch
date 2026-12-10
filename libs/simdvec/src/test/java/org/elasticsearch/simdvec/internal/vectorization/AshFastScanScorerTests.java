@@ -94,7 +94,7 @@ public class AshFastScanScorerTests extends BaseVectorizationTests {
                 IndexInput nativeInput = in.clone();
                 AshBlockScorer nativeScorer = nativeProvider().getVectorScorerFactory()
                     .newAshFastScanScorer(nativeInput, nDims, bitsPerDim);
-                if (directoryType == DirectoryType.MMAP && SimdVecLibrary.instance().isPresent() && JdkFeatures.SUPPORTS_HEAP_SEGMENTS) {
+                if (directoryType == DirectoryType.MMAP && SimdVecLibrary.instance().isPresent()) {
                     assertThat(nativeScorer, instanceOf(NativeAshFastScanScorer.class));
                 }
                 assertScoresMatchReference(nativeScorer, nativeInput, tables, levels, nDims, bitsPerDim, numVectors);

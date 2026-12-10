@@ -32,9 +32,9 @@ public final class NativeAshFastScanScorer implements AshBlockScorer {
 
     private static final SimdVecLibrary DISTANCE_FUNCS = SimdVecLibrary.instance().orElse(null);
 
-    /** The score array is wrapped as a heap segment, which native calls only accept from JDK 22 onwards. */
+    /** Whether the native library is available and the codes can be read from {@code in} as memory segments. */
     public static boolean supports(IndexInput in) {
-        return DISTANCE_FUNCS != null && JdkFeatures.SUPPORTS_HEAP_SEGMENTS && IndexInputUtils.canUseSegmentSlices(in);
+        return DISTANCE_FUNCS != null && IndexInputUtils.canUseSegmentSlices(in);
     }
 
     /** Returns a native scorer where possible, otherwise the scalar one. */
@@ -48,20 +48,11 @@ public final class NativeAshFastScanScorer implements AshBlockScorer {
     private final SegmentBufferScratch scratch = new SegmentBufferScratch();
     private final SegmentBufferScratch tailScratch = new SegmentBufferScratch();
     private final HeapBufferScratch tailBytes = new HeapBufferScratch();
-    private float[] cachedScoresArray;
-    private MemorySegment cachedScoresSegment;
+    private final SegmentBufferScratch scoresScratch = new SegmentBufferScratch();
 
     private NativeAshFastScanScorer(IndexInput in, int nDims, int bitsPerDim) {
         this.in = in;
         this.pairs = AshFastScan.pairs(nDims, bitsPerDim);
-    }
-
-    private MemorySegment scoresSegment(float[] scores) {
-        if (scores != cachedScoresArray) {
-            cachedScoresArray = scores;
-            cachedScoresSegment = MemorySegment.ofArray(scores);
-        }
-        return cachedScoresSegment;
     }
 
     @Override
@@ -69,7 +60,7 @@ public final class NativeAshFastScanScorer implements AshBlockScorer {
         assert blockSize >= 1 && blockSize <= AshFastScan.BLOCK_SIZE : "block of " + blockSize + " vectors";
         assert query.bytes().length == pairs * AshFastScan.TABLE_BYTES_PER_PAIR;
         MemorySegment tables = tablesCopy.segmentFor(query);
-        MemorySegment scoresSegment = scoresSegment(scores);
+        MemorySegment scoresSegment = scoresScratch.apply(blockSize * Float.BYTES);
         if (blockSize == AshFastScan.BLOCK_SIZE) {
             IndexInputUtils.withVoidSlice(
                 in,
@@ -77,15 +68,16 @@ public final class NativeAshFastScanScorer implements AshBlockScorer {
                 scratch,
                 codes -> DISTANCE_FUNCS.ashFastScanBulk(codes, tables, pairs, blockSize, scoresSegment)
             );
-            return;
+        } else {
+            byte[] packed = tailBytes.apply(blockSize * pairs);
+            in.readBytes(packed, 0, blockSize * pairs);
+            MemorySegment spread = tailScratch.apply(AshFastScan.BLOCK_SIZE * pairs);
+            spread.fill((byte) 0);
+            for (int p = 0; p < pairs; p++) {
+                MemorySegment.copy(packed, p * blockSize, spread, ValueLayout.JAVA_BYTE, (long) p * AshFastScan.BLOCK_SIZE, blockSize);
+            }
+            DISTANCE_FUNCS.ashFastScanBulk(spread, tables, pairs, blockSize, scoresSegment);
         }
-        byte[] packed = tailBytes.apply(blockSize * pairs);
-        in.readBytes(packed, 0, blockSize * pairs);
-        MemorySegment spread = tailScratch.apply(AshFastScan.BLOCK_SIZE * pairs);
-        spread.fill((byte) 0);
-        for (int p = 0; p < pairs; p++) {
-            MemorySegment.copy(packed, p * blockSize, spread, ValueLayout.JAVA_BYTE, (long) p * AshFastScan.BLOCK_SIZE, blockSize);
-        }
-        DISTANCE_FUNCS.ashFastScanBulk(spread, tables, pairs, blockSize, scoresSegment);
+        MemorySegment.copy(scoresSegment, ValueLayout.JAVA_FLOAT, 0L, scores, 0, blockSize);
     }
 }

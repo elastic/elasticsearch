@@ -1052,7 +1052,6 @@ public abstract class SimdVecLibrary {
     // bytes of tables per pair. Only the first `count` (at most 32) raw scores are written.
 
     @Function("vec_ash_fastscan_bulk")
-    @Critical(fallbackAdapter = Critical.UnsupportedFallback.class)
     public abstract void ashFastScanBulk(
         @RawAddress @VectorSegment(countParam = "pairs", elementBits = 32 * Byte.SIZE) MemorySegment codes,
         @VectorSegment(countParam = "pairs", elementBits = 32 * Byte.SIZE) MemorySegment tables,

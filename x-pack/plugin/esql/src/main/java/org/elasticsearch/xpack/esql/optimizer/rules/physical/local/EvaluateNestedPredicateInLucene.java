@@ -31,8 +31,9 @@ import java.util.List;
  * The query cannot tell a parent whose children are all {@code false} from one with a {@code null} child, where the
  * predicate is {@code null}. So it only replaces the evaluator where that difference cannot show: for a predicate that is never
  * {@code null}, or for one in a filter that only {@code AND} and {@code OR} separate from the condition, since a filter keeps a
- * row only when the condition is {@code true}. Anywhere else, such as {@code NOT}, {@code IS NULL} or {@code EVAL}, the
- * children are read.
+ * row only when the condition is {@code true}. Anywhere else, such as {@code NOT}, {@code IS NULL} or {@code EVAL}, it needs a
+ * second nested query for the parents with a {@code null} child, which only some predicates have (see
+ * {@link PushNestedPredicateToSource#translate}); without one the children are read.
  * </p>
  */
 public final class EvaluateNestedPredicateInLucene extends PhysicalOptimizerRules.ParameterizedOptimizerRule<
@@ -71,12 +72,18 @@ public final class EvaluateNestedPredicateInLucene extends PhysicalOptimizerRule
     }
 
     private static NestedPredicate withQuery(NestedPredicate predicate, boolean onlyTrueMatters, LocalPhysicalOptimizerContext context) {
-        if (predicate.queryBuilder() != null || (onlyTrueMatters == false && predicate.nullable() != Nullability.FALSE)) {
+        if (predicate.queryBuilder() != null) {
             return predicate;
         }
         LucenePushdownPredicates children = PushNestedPredicateToSource.childFields(context.flags());
         SearchStats stats = context.searchStats();
         PushNestedPredicateToSource.Translation translation = PushNestedPredicateToSource.translate(predicate, children, stats);
-        return translation != null && translation.exact() ? predicate.withQueryBuilder(translation.query()) : predicate;
+        if (translation == null || translation.exact() == false) {
+            return predicate;
+        }
+        if (onlyTrueMatters || predicate.nullable() == Nullability.FALSE) {
+            return predicate.withQueryBuilder(translation.query());
+        }
+        return translation.unknown() == null ? predicate : predicate.withQueryBuilders(translation.query(), translation.unknown());
     }
 }

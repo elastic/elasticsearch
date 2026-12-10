@@ -1577,22 +1577,21 @@ public class SharedBlobCacheWarmingService {
                 fileExtension,
                 preWarmForIdLookup,
                 alsoPrewarmIdDictionary && warmingRun.type == Type.INDEXING_EARLY // only before the handoff
-            )
-                || blobLocation.fileLength() <= BUFFER_SIZE) {
-                    // warm entire file when it is small or required for id lookup
-                    addLocation(blobLocation, fileName, listeners.acquire());
-                } else {
-                    // header
-                    addLocation(blobLocation, fileName, blobLocation.offset(), BUFFER_SIZE, listeners.acquire());
-                    // footer
-                    addLocation(
-                        blobLocation,
-                        fileName,
-                        blobLocation.offset() + blobLocation.fileLength() - CodecUtil.footerLength(),
-                        CodecUtil.footerLength(),
-                        listeners.acquire()
-                    );
-                }
+            ) || blobLocation.fileLength() <= BUFFER_SIZE) {
+                // warm entire file when it is small or required for id lookup
+                addLocation(blobLocation, fileName, listeners.acquire());
+            } else {
+                // header
+                addLocation(blobLocation, fileName, blobLocation.offset(), BUFFER_SIZE, listeners.acquire());
+                // footer
+                addLocation(
+                    blobLocation,
+                    fileName,
+                    blobLocation.offset() + blobLocation.fileLength() - CodecUtil.footerLength(),
+                    CodecUtil.footerLength(),
+                    listeners.acquire()
+                );
+            }
         }
 
         private void addLocation(BlobLocation location, String fileName, ActionListener<Void> listener) {
@@ -1699,6 +1698,13 @@ public class SharedBlobCacheWarmingService {
             }
         }
 
+        // whether to warm the whole file or just its header and footer (see `addFile`)
+        //
+        // - `fileName`: the name of the physical file (i.e., for files embedded in a `.cfs`, this is the `.cfs` file name)
+        // - `luceneFileName`: the name of the Lucene file (i.e., for files embedded in a `.cfs`, the entry's name)
+        // - `fileExtension`: the extension of `luceneFileName`, or `null` if it has none
+        // - `preWarmForIdLookup`: whether to fully warm the files (e.g., terms and bloom filter index) that `_id` lookups read
+        // - `alsoPrewarmIdDictionary`: whether to also fully warm the terms dictionary of `_id`; no effect without `preWarmForIdLookup`
         private static boolean shouldFullyWarmUp(
             String fileName,
             String luceneFileName,

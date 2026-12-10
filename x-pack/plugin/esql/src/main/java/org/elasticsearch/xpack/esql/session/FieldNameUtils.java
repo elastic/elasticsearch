@@ -114,6 +114,35 @@ public class FieldNameUtils {
      * instead of turning them into ordinary columns.
      */
     private static PreAnalysisResult addNestedExpand(LogicalPlan parsed, PreAnalysisResult result) {
+        Set<String> collections = nestedCollections(parsed);
+        if (collections.isEmpty()) {
+            return result;
+        }
+        if (result.fieldNames().contains(WILDCARD)) {
+            return new PreAnalysisResult(result.fieldNames(), result.parentPaths(), true, result.wildcardJoinIndices());
+        }
+        Set<String> fieldNames = new HashSet<>(result.fieldNames());
+        for (String name : result.fieldNames()) {
+            fieldNames.addAll(parentPrefixes(name));
+        }
+        for (String collection : collections) {
+            fieldNames.add(collection);
+            fieldNames.add(collection + ".*");
+            fieldNames.addAll(parentPrefixes(collection));
+        }
+        return new PreAnalysisResult(fieldNames, result.parentPaths(), true, result.wildcardJoinIndices());
+    }
+
+    /**
+     * Whether {@code parsed} uses {@code NESTED_EXPAND} or {@code NESTED_ANY}, so field caps is asked for the fields under nested
+     * objects and the main source is resolved with {@link PreAnalysisResult#nestedScope()}.
+     */
+    public static boolean usesNestedScope(LogicalPlan parsed) {
+        return nestedCollections(parsed).isEmpty() == false;
+    }
+
+    /** The nested collections that {@code NESTED_EXPAND} and {@code NESTED_ANY} name in {@code parsed}. */
+    private static Set<String> nestedCollections(LogicalPlan parsed) {
         Set<String> collections = new HashSet<>();
         parsed.forEachDown(NestedExpand.class, expand -> {
             if (expand.bound() == false && expand.target() != null) {
@@ -133,22 +162,7 @@ public class FieldNameUtils {
                 collections.add(dot < 0 ? name : name.substring(0, dot));
             });
         });
-        if (collections.isEmpty()) {
-            return result;
-        }
-        if (result.fieldNames().contains(WILDCARD)) {
-            return new PreAnalysisResult(result.fieldNames(), result.parentPaths(), true, result.wildcardJoinIndices());
-        }
-        Set<String> fieldNames = new HashSet<>(result.fieldNames());
-        for (String name : result.fieldNames()) {
-            fieldNames.addAll(parentPrefixes(name));
-        }
-        for (String collection : collections) {
-            fieldNames.add(collection);
-            fieldNames.add(collection + ".*");
-            fieldNames.addAll(parentPrefixes(collection));
-        }
-        return new PreAnalysisResult(fieldNames, result.parentPaths(), true, result.wildcardJoinIndices());
+        return collections;
     }
 
     private static PreAnalysisResult collectFieldNames(LogicalPlan parsed, boolean hasEnriches, boolean includePrefixFields) {

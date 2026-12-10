@@ -34,6 +34,7 @@ public class EsqlSearchExecutionContext extends SearchExecutionContext {
     private final QueryWarnings queryWarnings;
     private final Set<String> unmappedFieldNames;
     private final boolean flattenedKeys;
+    private final boolean nestedScope;
     private final Map<String, Optional<MappedFieldType>> unmappedFieldTypes = new ConcurrentHashMap<>();
 
     public EsqlSearchExecutionContext(SearchExecutionContext base, QueryWarnings queryWarnings) {
@@ -57,10 +58,26 @@ public class EsqlSearchExecutionContext extends SearchExecutionContext {
         Set<String> unmappedFieldNames,
         boolean flattenedKeys
     ) {
+        this(base, queryWarnings, unmappedFieldNames, flattenedKeys, false);
+    }
+
+    /**
+     * @param unmappedFieldNames the fields the plan reads that some shards may not map
+     * @param flattenedKeys whether a name under a {@code flattened} field is a field, the key of that name
+     * @param nestedScope whether the query uses {@code NESTED_EXPAND} or {@code NESTED_ANY}; see {@link #readsRuntimeParentColumn}
+     */
+    public EsqlSearchExecutionContext(
+        SearchExecutionContext base,
+        QueryWarnings queryWarnings,
+        Set<String> unmappedFieldNames,
+        boolean flattenedKeys,
+        boolean nestedScope
+    ) {
         super(base);
         this.queryWarnings = queryWarnings;
         this.unmappedFieldNames = Set.copyOf(unmappedFieldNames);
         this.flattenedKeys = flattenedKeys;
+        this.nestedScope = nestedScope;
     }
 
     @Override
@@ -87,6 +104,16 @@ public class EsqlSearchExecutionContext extends SearchExecutionContext {
      */
     public boolean readsKey(String name) {
         return flattenedKeys && super.fieldType(name) instanceof FlattenedFieldMapper.KeyedFlattenedFieldType && isFieldVisible(name);
+    }
+
+    /**
+     * Whether this shard reads {@code name}, a runtime field it names under a nested object, as a column of the parent documents.
+     * A runtime field is defined at the root of the mapping, so it is a field of the parent documents whatever its name. Only a
+     * query that uses {@code NESTED_EXPAND} or {@code NESTED_ANY} asks field caps for the fields under nested objects, so only
+     * there is it a column; elsewhere it stays hidden like every other field under a nested object.
+     */
+    public boolean readsRuntimeParentColumn(String name) {
+        return nestedScope && isRuntimeField(name, getFieldType(name));
     }
 
     /**

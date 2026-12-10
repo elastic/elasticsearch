@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 
 import org.elasticsearch.Build;
+import org.elasticsearch.action.fieldcaps.FieldCapabilities;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.test.TransportVersionUtils;
@@ -104,7 +105,7 @@ public class NestedPredicateSerializationTests extends AbstractExpressionSeriali
         assumeTrue("NESTED_ANY is snapshot-only", Build.current().isSnapshot());
         assumeTrue("NESTED_EXPAND is snapshot-only", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
         List<NestedPredicate> found = new ArrayList<>();
-        nestedAnalyzer(NestedPredicate.VERSION).query(query).forEachExpressionDown(NestedPredicate.class, found::add);
+        nestedAnalyzer(FieldCapabilities.FIELD_CAPS_RUNTIME_FIELD).query(query).forEachExpressionDown(NestedPredicate.class, found::add);
         return found.getFirst();
     }
 

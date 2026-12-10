@@ -68,6 +68,7 @@ import java.util.Set;
 import static org.elasticsearch.index.mapper.DateFieldMapper.DateFieldType;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.dateNanosToLong;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.dateTimeToLong;
+import static org.hamcrest.Matchers.is;
 
 public class SearchContextStatsTests extends MapperServiceTestCase {
     private final Directory directory = newDirectory();
@@ -939,6 +940,36 @@ public class SearchContextStatsTests extends MapperServiceTestCase {
             assertEquals("count must ignore the nested shard", 1L, mixed.count(field));
         } finally {
             IOUtils.close(toClose);
+        }
+    }
+
+    public void testRuntimeFieldNamedUnderANestedFieldIsExtractableOnlyInNestedScope() throws IOException {
+        final MapperService mapper = createMapperService("""
+            { "doc": {
+                "runtime": { "item.calc": { "type": "long" } },
+                "properties": {
+                    "id": { "type": "keyword" },
+                    "item": { "type": "nested", "properties": { "value": { "type": "integer" } } }
+                }
+            }}""");
+        final Directory dir = newDirectory();
+        final IndexReader reader;
+        try (RandomIndexWriter writer = new RandomIndexWriter(random(), dir)) {
+            writer.addDocument(List.of(new StringField("id", "a", Field.Store.NO)));
+            reader = writer.getReader();
+        }
+        try {
+            SearchExecutionContext base = createSearchExecutionContext(mapper, newSearcher(reader));
+            SearchExecutionContext nested = new EsqlSearchExecutionContext(base, QueryWarnings.EMIT, Set.of(), false, true);
+            SearchExecutionContext ordinary = new EsqlSearchExecutionContext(base, QueryWarnings.EMIT, Set.of(), false, false);
+            assertThat(SearchContextStats.isExtractableMappedField(nested, "item.calc"), is(true));
+            assertThat(SearchContextStats.isExtractableMappedField(nested, "item.value"), is(false));
+            assertThat(SearchContextStats.from(List.of(nested)).exists(new FieldAttribute.FieldName("item.calc")), is(true));
+            assertThat(SearchContextStats.isExtractableMappedField(ordinary, "item.calc"), is(false));
+            assertThat(SearchContextStats.isExtractableMappedField(base, "item.calc"), is(false));
+            assertThat(SearchContextStats.from(List.of(ordinary)).exists(new FieldAttribute.FieldName("item.calc")), is(false));
+        } finally {
+            IOUtils.close(reader, mapper, dir);
         }
     }
 

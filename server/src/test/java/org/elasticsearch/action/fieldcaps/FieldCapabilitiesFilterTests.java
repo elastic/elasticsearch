@@ -28,6 +28,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.is;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -64,6 +66,65 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
         assertNotNull(response.get("field4"));
         assertNull(response.get("field2"));
         assertNull(response.get("field2.field3"));
+    }
+
+    public void testExcludeNestedFieldsDropsARuntimeFieldNamedUnderANestedField() throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "_doc" : {
+              "runtime" : { "items.calc" : { "type" : "long" } },
+              "properties" : {
+                "id" : { "type" : "keyword" },
+                "items" : { "type" : "nested", "properties" : { "qty" : { "type" : "long" } } }
+              }
+            } }
+            """);
+
+        Map<String, IndexFieldCapabilities> response = retrieve(mapperService, "-nested", "-metadata");
+
+        assertThat(response.keySet(), containsInAnyOrder("id"));
+    }
+
+    public void testRuntimeFieldNamedUnderANestedFieldIsReportedAndFlaggedWithoutTheFilter() throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "_doc" : {
+              "runtime" : { "items.calc" : { "type" : "long" } },
+              "properties" : { "items" : { "type" : "nested", "properties" : { "qty" : { "type" : "long" } } } }
+            } }
+            """);
+
+        Map<String, IndexFieldCapabilities> response = retrieve(mapperService, "-metadata");
+
+        assertThat(response.keySet(), containsInAnyOrder("items", "items.qty", "items.calc"));
+        assertThat(response.get("items.calc").isRuntimeField(), is(true));
+        assertThat(response.get("items.qty").isRuntimeField(), is(false));
+        assertThat(response.get("items").isRuntimeField(), is(false));
+    }
+
+    public void testRuntimeFieldIsFlaggedAndMappedFieldIsNot() throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "_doc" : {
+              "runtime" : { "calc" : { "type" : "long" }, "id" : { "type" : "keyword" } },
+              "properties" : { "id" : { "type" : "long" }, "name" : { "type" : "keyword" } }
+            } }
+            """);
+
+        Map<String, IndexFieldCapabilities> response = retrieve(mapperService, "-metadata");
+
+        assertThat(response.get("calc").isRuntimeField(), is(true));
+        assertThat(response.get("id").isRuntimeField(), is(true));
+        assertThat(response.get("name").isRuntimeField(), is(false));
+    }
+
+    private Map<String, IndexFieldCapabilities> retrieve(MapperService mapperService, String... filters) {
+        return FieldCapabilitiesFetcher.retrieveFieldCaps(
+            createSearchExecutionContext(mapperService),
+            s -> true,
+            filters,
+            Strings.EMPTY_ARRAY,
+            FieldPredicate.ACCEPT_ALL,
+            getMockIndexShard(),
+            true
+        );
     }
 
     public void testMetadataFilters() throws IOException {

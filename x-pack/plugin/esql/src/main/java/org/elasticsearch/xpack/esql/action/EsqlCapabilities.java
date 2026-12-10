@@ -5205,6 +5205,12 @@ public class EsqlCapabilities {
         NESTED_EXPAND(Build.current().isSnapshot()),
 
         /**
+         * A runtime field named under a nested path is a column of the parent in a query that uses {@code NESTED_EXPAND} or
+         * {@code NESTED_ANY}: {@code NESTED_EXPAND} repeats it on each child row and {@code NESTED_ANY} rejects it.
+         */
+        NESTED_RUNTIME_FIELDS(NESTED_EXPAND.isEnabled()),
+
+        /**
          * Streaming execution on {@code POST /_query/stream}: the response streams a columns line, one line
          * per row and a last line (with {@code complete} and {@code next_offset}) as NDJSON as rows are produced.
          * Replaces {@link #STREAMING}: streaming no longer runs on {@code POST /_query}.

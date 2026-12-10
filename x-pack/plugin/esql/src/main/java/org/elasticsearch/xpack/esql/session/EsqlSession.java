@@ -922,7 +922,7 @@ public class EsqlSession {
                     // Data nodes read the keys of flattened fields only if every node does
                     Configuration executionConfiguration = finalConfiguration.withFlattenedKeys(
                         finalConfiguration.flattenedKeys(minimumVersion)
-                    );
+                    ).withNestedScope(FieldNameUtils.usesNestedScope(plan));
 
                     if (request.analyzeOnly()) {
                         EsqlCCSUtils.updateExecutionInfoAtEndOfPlanning(executionInfo);

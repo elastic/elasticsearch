@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.analysis;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.fieldcaps.FieldCapabilities;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.logging.LoggerMessageFormat;
 import org.elasticsearch.common.lucene.BytesRefs;
@@ -2044,7 +2045,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
             NamedExpression target = expand.target();
             // The plan can only run if every node can read and serialize the command
-            if (context.minimumVersion().supports(NestedExpand.VERSION) == false) {
+            if (context.minimumVersion().supports(NestedExpand.VERSION) == false
+                || context.minimumVersion().supports(FieldCapabilities.FIELD_CAPS_RUNTIME_FIELD) == false) {
                 throw nestedExpandError(target, "NESTED_EXPAND requires all nodes to support nested expansion");
             }
             String name = target.name();
@@ -2103,14 +2105,100 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             children.sort(Comparator.comparing(FieldAttribute::name));
             List<Attribute> expanded = new ArrayList<>();
             List<String> paths = new ArrayList<>();
+            List<Alias> parentValues = new ArrayList<>();
+            List<Alias> merged = new ArrayList<>();
+            Map<String, FieldAttribute> runtimeParents = runtimeFieldsOfTheParent(childrenOutput, scope, expand.child());
+            Set<String> takenNames = new HashSet<>();
+            expand.child().output().forEach(attribute -> takenNames.add(attribute.name()));
             for (FieldAttribute child : children) {
                 String relative = child.name().substring(NestedScopeField.PREFIX.length() + path.length() + 1);
                 String childName = path + "." + relative;
                 String parentName = childName.substring(0, childName.lastIndexOf('.'));
-                expanded.add(fieldAttribute(expand.source(), parentName, childName, ((NestedScopeField) child.field()).leaf(), false));
+                FieldAttribute expandedChild = fieldAttribute(
+                    expand.source(),
+                    parentName,
+                    childName,
+                    ((NestedScopeField) child.field()).leaf(),
+                    false
+                );
                 paths.add(relative);
+                FieldAttribute parentField = runtimeParents.get(childName);
+                boolean dates = parentField != null && parentField.dataType().isDate() && expandedChild.dataType().isDate();
+                if (parentField != null && parentField.dataType() != expandedChild.dataType() && dates == false) {
+                    // The name has two types, so it is unsupported: the expansion does not stop, and using the name is an error
+                    String message = Strings.format(
+                        "NESTED_EXPAND cannot read [%s]: it is a runtime field of type [%s] in some indices and a field of "
+                            + "nested [%s] of type [%s] in others",
+                        childName,
+                        parentField.dataType().typeName(),
+                        path,
+                        expandedChild.dataType().typeName()
+                    );
+                    List<String> types = List.of(parentField.dataType().typeName(), expandedChild.dataType().typeName());
+                    expanded.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
+                    continue;
+                }
+                expanded.add(expandedChild);
+                if (parentField != null) {
+                    Alias parentValue = new Alias(expand.source(), parentValueName(takenNames, childName), parentField, null, true);
+                    parentValues.add(parentValue);
+                    Expression parentSide = parentValue.toAttribute();
+                    Expression childSide = expandedChild;
+                    if (parentField.dataType() != expandedChild.dataType()) {
+                        // A date and a date_nanos are read as date_nanos, as they are for a field mapped with both types
+                        parentSide = asDateNanos(parentSide, context);
+                        childSide = asDateNanos(childSide, context);
+                    }
+                    merged.add(new Alias(expand.source(), childName, new Coalesce(expand.source(), parentSide, List.of(childSide))));
+                }
             }
-            return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths);
+            if (parentValues.isEmpty()) {
+                return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths);
+            }
+            // Indices that define a name under the collection as a runtime field and map it as a child of the collection give it
+            // two owners. The expansion's own column replaces the parent's by name, so the parent's value is kept under a hidden
+            // name until it is merged back: each shard has only one of the two values.
+            LogicalPlan parentWithValues = new Eval(expand.source(), expand.child(), parentValues);
+            return new Eval(expand.source(), new NestedExpand(expand.source(), parentWithValues, null, path, expanded, paths), merged);
+        }
+
+        private static Expression asDateNanos(Expression value, AnalyzerContext context) {
+            return value.dataType() == DATE_NANOS ? value : new ToDateNanos(value.source(), value, context.configuration());
+        }
+
+        /**
+         * A name for the parent's value of {@code childName} that is not in {@code takenNames}, and is added to them. An
+         * {@code Eval} replaces a column of the same name, and the {@code $$} prefix does not keep a query from using it.
+         */
+        private static String parentValueName(Set<String> takenNames, String childName) {
+            String base = Attribute.rawTemporaryName("nested_expand", "parent", childName);
+            String name = base;
+            for (int suffix = 1; takenNames.add(name) == false; suffix++) {
+                name = base + "$" + suffix;
+            }
+            return name;
+        }
+
+        /**
+         * The columns of the runtime fields that some index defines under {@code collection}, by name. A column of a LOOKUP JOIN
+         * index is not one, as its documents are not the rows being read.
+         */
+        private static Map<String, FieldAttribute> runtimeFieldsOfTheParent(
+            List<Attribute> output,
+            NestedScopeField collection,
+            LogicalPlan input
+        ) {
+            Map<String, FieldAttribute> parents = new HashMap<>();
+            for (Attribute attribute : output) {
+                if (attribute instanceof FieldAttribute field
+                    && field.synthetic() == false
+                    && field.field() instanceof NestedScopeField == false
+                    && collection.parentRuntimeFields().contains(field.name())
+                    && NestedRowChecks.fromLookupIndex(input, field.id()) == false) {
+                    parents.putIfAbsent(field.name(), field);
+                }
+            }
+            return parents;
         }
 
         private static boolean inNestedPath(String attributeName, String path) {

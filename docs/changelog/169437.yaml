@@ -1,4 +1,4 @@
-area: "Snapshot/Restore, SLM"
+area: Snapshot/Restore
 issues: []
 pr: 169437
 summary: Avoid SLM snapshot registration on retry

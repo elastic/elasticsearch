@@ -701,3 +701,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testWhereLimitPushedAndUnpushedPredicatesPage
   issue: https://github.com/elastic/elasticsearch/issues/169540
+- class: org.elasticsearch.xpack.esql.action.ExternalPagedReducerIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testCancelWhileParkedOnStatsRefill
+  issue: https://github.com/elastic/elasticsearch/issues/169561

@@ -195,8 +195,7 @@ public class SubqueryJoinFullTextIT extends AbstractEsqlIntegTestCase {
      */
     private void assertRejectedForEachJoin(String query, String error) {
         for (String join : JOINS) {
-            VerificationException e = expectThrows(VerificationException.class, () -> run(Strings.format(query, join)));
-            assertThat(e.getMessage(), containsString(Strings.format(error, join)));
+            expectThrows(VerificationException.class, containsString(Strings.format(error, join)), () -> run(Strings.format(query, join)));
         }
     }
 }

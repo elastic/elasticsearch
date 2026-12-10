@@ -633,6 +633,7 @@ result:double       | step:datetime            | cluster:keyword | pod:keyword
 vector_match_group_left_match_on_computed_label
 required_capability: promql_command_v0
 required_capability: promql_vector_matching_v0
+required_capability: promql_label_functions
 required_capability: fn_match_runtime_filter
 PROMQL index=k8s step=10m result=(sum by (cluster) (network.eth0.tx) / on (cluster) group_left (dst) sum by (cluster, dst) (label_replace(network.eth0.rx, "dst", "c-$1", "cluster", "(.*)")))
 | WHERE MATCH(dst, "c-prod")

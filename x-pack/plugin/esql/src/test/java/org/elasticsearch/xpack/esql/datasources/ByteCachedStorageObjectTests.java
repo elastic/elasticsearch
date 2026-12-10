@@ -19,9 +19,12 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
+import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.env.TestEnvironment;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.threadpool.TestThreadPool;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.esql.datasource.gzip.GzipDecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
@@ -61,6 +64,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
 import java.util.zip.GZIPOutputStream;
@@ -1211,6 +1215,243 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         assertEquals(0L, cache.streamHeapInUse());
     }
 
+    /**
+     * A reader moved to another thread between reads, as a drain parked on a full buffer is resumed on whichever pool thread is free,
+     * closes its stream there as it would on one thread: the rest of the page it stopped in is read and cached whole. An abort from
+     * another thread, or closing the object, is a cancel and reads nothing more.
+     */
+    public void testStreamClosedAfterAHandOffCachesItsLastPage() throws Exception {
+        ManualExecutor fills = new ManualExecutor();
+        startCache(fills);
+        FakeStore store = new FakeStore();
+        int size = 327_680;
+        int read = 100_000;
+        int pageEnd = 102_400;
+
+        byte[] content = store.put("s3://bucket/handoff.csv", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/handoff.csv"));
+        InputStream stream = object.newStream(0, size);
+        onAnotherThread(() -> assertArrayEquals(slice(content, 0, read), stream.readNBytes(read)));
+        onAnotherThread(stream::close);
+        Map<String, Long> counters = cache.counters().snapshot();
+        assertEquals("the page was read to its end", pageEnd - read, (long) counters.get("stream_pad_bytes"));
+        assertEquals(0L, (long) counters.get("tee_bytes_dropped_partial_page"));
+        assertEquals(pageEnd, store.bytesRead.get());
+        fills.runAll();
+        assertEquals(0L, cache.streamHeapInUse());
+        assertArrayEquals(slice(content, 0, pageEnd), readSpan(object, 0, size, pageEnd, 10_000, null));
+        assertEquals("the page the reader stopped in was cached whole", 1, store.fetches.get());
+
+        // Aborted from another thread: nothing more is read, and the partial page is dropped.
+        byte[] aborted = store.put("s3://bucket/aborted.csv", size, "v1");
+        StorageObject abortedObject = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/aborted.csv"));
+        InputStream abortedStream = abortedObject.newStream(0, size);
+        assertArrayEquals(slice(aborted, 0, read), abortedStream.readNBytes(read));
+        abortOnAnotherThread(abortedObject, abortedStream);
+        abortedStream.close();
+        counters = cache.counters().snapshot();
+        assertEquals("an abort reads no pad", pageEnd - read, (long) counters.get("stream_pad_bytes"));
+        assertEquals((long) read - 98_304, (long) counters.get("tee_bytes_dropped_partial_page"));
+
+        // The object closed from another thread: a cancel too.
+        store.put("s3://bucket/closed.csv", size, "v1");
+        StorageObject closedObject = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/closed.csv"));
+        InputStream closedStream = closedObject.newStream(0, size);
+        closedStream.readNBytes(read);
+        onAnotherThread(closedObject::close);
+        expectThrows(IOException.class, () -> closedStream.read(new byte[10]));
+        closedStream.close();
+        counters = cache.counters().snapshot();
+        assertEquals("closing the object reads no pad", pageEnd - read, (long) counters.get("stream_pad_bytes"));
+        assertEquals(2L * (read - 98_304), (long) counters.get("tee_bytes_dropped_partial_page"));
+        assertEquals(pageEnd + 2L * read, store.bytesRead.get());
+        fills.runAll();
+        assertEquals(0L, cache.streamHeapInUse());
+        assertEquals(0, cache.streamChunksOut());
+    }
+
+    /**
+     * Races the close of cached streams against their reads, with a real fill pool of several threads writing behind them: reads in
+     * cache mode, in store mode and through the store bypass, against a close on the reading thread, a close or an abort from another
+     * thread, two closers at once, and closing the object, each landing at a random point of the read, a switch to store mode included.
+     * Every byte a reader gets is the object's; every byte read again afterwards, much of it from the cache, is the object's; the heap
+     * the streams reserved is returned; and the chunk pool's assertions see no chunk returned twice or used after it was returned.
+     * Every few handshakes a thread parks between writing its own flag and reading the other's, which a race lands in far more often
+     * than the few instructions it is without the pause: an edit that reads before it writes there leaks or reuses a chunk.
+     */
+    public void testStreamCloseRacesItsReadsWithAConcurrentFillPool() throws Exception {
+        ThreadPool pool = new TestThreadPool(getTestName());
+        try {
+            startCache(pool.executor(ThreadPool.Names.GENERIC));
+            AtomicInteger handshakes = new AtomicInteger();
+            cache.streamHandshakeHook(() -> {
+                if (handshakes.incrementAndGet() % 16 == 0) {
+                    LockSupport.parkNanos(20_000);
+                }
+            });
+            FakeStore store = new FakeStore();
+            store.yieldInReads = true;
+            int objects = 4;
+            List<String> paths = new ArrayList<>();
+            List<byte[]> contents = new ArrayList<>();
+            for (int i = 0; i < objects; i++) {
+                String path = "s3://bucket/race-" + i + ".csv";
+                paths.add(path);
+                contents.add(store.put(path, between(REGION_SIZE / 2, 3 * REGION_SIZE + 5_000), "v1"));
+            }
+            Queue<Throwable> failures = new ConcurrentLinkedQueue<>();
+            int rounds = between(10, 25);
+            for (int round = 0; round < rounds; round++) {
+                List<Thread> threads = new ArrayList<>();
+                int readers = between(2, 6);
+                for (int r = 0; r < readers; r++) {
+                    int which = between(0, objects - 1);
+                    threads.addAll(raceOneStream(store, paths.get(which), contents.get(which), failures));
+                }
+                for (Thread thread : threads) {
+                    thread.start();
+                }
+                for (Thread thread : threads) {
+                    thread.join(30_000);
+                    assertFalse("a reader or closer is stuck", thread.isAlive());
+                }
+                assertNull(String.valueOf(failures.peek()), failures.peek());
+                assertBusy(() -> {
+                    assertEquals(0L, cache.streamHeapInUse());
+                    assertEquals(0, cache.streamChunksOut());
+                });
+                for (int i = 0; i < objects; i++) {
+                    StorageObject fresh = cache.wrap(store.provider()).newObject(StoragePath.of(paths.get(i)));
+                    byte[] content = contents.get(i);
+                    assertArrayEquals(content, readSpan(fresh, 0, content.length, content.length, between(1, 70_000), null));
+                }
+            }
+            assertBusy(() -> {
+                assertEquals(0L, cache.streamHeapInUse());
+                assertEquals(0, cache.streamChunksOut());
+            });
+        } finally {
+            terminate(pool);
+        }
+    }
+
+    /** How a raced stream is closed. */
+    private enum Close {
+        /** By its reader, on its own thread, where it stops. */
+        OWN,
+        /** By another thread with a plain close, at a random point of the read. */
+        FOREIGN,
+        /** Aborted by another thread. */
+        ABORT,
+        /** By two other threads at once, a close and an abort. */
+        TWO_CLOSERS,
+        /** Its object closed by another thread. */
+        OBJECT
+    }
+
+    /**
+     * A reader of a random span of one object, and the threads that close its stream. The reader checks every byte it gets and closes
+     * its stream when it is done, as a parser does, which a close from another thread may already have done.
+     */
+    private List<Thread> raceOneStream(FakeStore store, String path, byte[] content, Queue<Throwable> failures) throws IOException {
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of(path));
+        int start = between(0, content.length - 1);
+        int length = between(1, content.length - start);
+        Close close = randomFrom(Close.values());
+        int stopAt = between(0, length);
+        int closeAt = between(0, length);
+        // Byte-at-a-time reads make the most handshakes; they are kept to short spans so a round stays short.
+        int maxRead = length <= 5_000 ? randomFrom(1, 100, 4096) : randomFrom(100, 4096, 10_000, 70_000);
+        int bypassAt = randomBoolean() ? between(0, length) : Integer.MAX_VALUE;
+        int yields = between(0, 50);
+        InputStream stream = object.newStream(start, length);
+        AtomicLong progress = new AtomicLong();
+        AtomicBoolean closing = new AtomicBoolean();
+        List<Thread> threads = new ArrayList<>();
+        threads.add(new Thread(() -> {
+            ByteArrayOutputStream got = new ByteArrayOutputStream();
+            try {
+                InputStream source = stream;
+                byte[] buffer = new byte[maxRead];
+                while (got.size() < length && (close != Close.OWN || got.size() < stopAt)) {
+                    if (source == stream && got.size() >= bypassAt) {
+                        source = ResumeBypassingStorageObject.withoutResume(object, stream);
+                    }
+                    int n = source.read(buffer, 0, Math.min(maxRead, length - got.size()));
+                    if (n < 0) {
+                        break;
+                    }
+                    got.write(buffer, 0, n);
+                    progress.set(got.size());
+                }
+            } catch (IOException e) {
+                if (closing.get() == false) {
+                    failures.add(e);
+                }
+            } catch (Throwable t) {
+                failures.add(t);
+            } finally {
+                progress.set(Long.MAX_VALUE);
+                try {
+                    stream.close();
+                } catch (Throwable t) {
+                    failures.add(t);
+                }
+            }
+            byte[] bytes = got.toByteArray();
+            if (Arrays.equals(slice(content, start, bytes.length), bytes) == false) {
+                failures.add(new AssertionError("wrong bytes from [" + path + "] at [" + start + "], " + bytes.length + " long"));
+            }
+        }));
+        int closers = switch (close) {
+            case OWN -> 0;
+            case FOREIGN, ABORT, OBJECT -> 1;
+            case TWO_CLOSERS -> 2;
+        };
+        for (int c = 0; c < closers; c++) {
+            boolean abort = close == Close.ABORT || (close == Close.TWO_CLOSERS && c == 1);
+            threads.add(new Thread(() -> {
+                while (progress.get() < closeAt) {
+                    Thread.onSpinWait();
+                }
+                for (int y = 0; y < yields; y++) {
+                    Thread.yield();
+                }
+                closing.set(true);
+                try {
+                    if (close == Close.OBJECT) {
+                        object.close();
+                    } else if (abort) {
+                        object.abortStream(stream);
+                    } else {
+                        stream.close();
+                    }
+                } catch (Throwable t) {
+                    failures.add(t);
+                }
+            }));
+        }
+        return threads;
+    }
+
+    /** Runs {@code action} on a new thread and waits for it, so the stream it touches is used by a thread other than the test's. */
+    private static void onAnotherThread(CheckedRunnable<Exception> action) throws Exception {
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread thread = new Thread(() -> {
+            try {
+                action.run();
+            } catch (Throwable t) {
+                failure.set(t);
+            }
+        });
+        thread.start();
+        thread.join(10_000);
+        assertFalse(thread.isAlive());
+        if (failure.get() != null) {
+            throw new AssertionError(failure.get());
+        }
+    }
+
     /** Aborts {@code stream} from a thread other than its reader's, as a cancelled query does, and waits for the abort to return. */
     private static void abortOnAnotherThread(StorageObject object, InputStream stream) throws Exception {
         AtomicReference<Exception> failure = new AtomicReference<>();
@@ -1459,6 +1700,8 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         volatile long parkAfterBytes = -1;
         /** Run when a stream has returned its last byte, before the reader goes on. */
         volatile Runnable onStreamDrained = () -> {};
+        /** Yields the reading thread on each read of a stream, so a close from another thread can land inside the read. */
+        volatile boolean yieldInReads;
 
         byte[] put(String path, int size, String version) {
             byte[] bytes = randomByteArrayOfLength(size);
@@ -1620,6 +1863,9 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
                 public int read(byte[] b, int off, int len) throws IOException {
                     if (failed) {
                         store.readsAfterFailure.incrementAndGet();
+                    }
+                    if (store.yieldInReads) {
+                        Thread.yield();
                     }
                     long parkAfter = store.parkAfterBytes;
                     if (parkAfter >= 0) {

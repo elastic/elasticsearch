@@ -35,8 +35,10 @@ import java.nio.ByteBuffer;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
@@ -265,6 +267,11 @@ public final class DatasetByteCache implements Releasable {
     private final long usableCapacity;
     private final ArrayBlockingQueue<ByteBuffer> copyBuffers = new ArrayBlockingQueue<>(MAX_POOLED_COPY_BUFFERS);
     private final ArrayBlockingQueue<byte[]> streamChunks = new ArrayBlockingQueue<>(MAX_POOLED_STREAM_CHUNKS);
+    /**
+     * The stream chunks handed out and not yet returned, kept only when assertions are enabled: a chunk returned twice, or written
+     * after it was returned, would hand one stream's bytes to another's write. An array's identity is its equality.
+     */
+    private final Set<byte[]> streamChunksOut = ConcurrentHashMap.newKeySet();
     private final Counters counters = new Counters();
     @Nullable
     private final ThreadContext threadContext;
@@ -386,13 +393,45 @@ public final class DatasetByteCache implements Releasable {
 
     /** A chunk of {@link #STREAM_CHUNK_SIZE} bytes, pooled: a cold stream hands one to the fill pool every chunk it reads. */
     byte[] acquireStreamChunk() {
-        byte[] chunk = streamChunks.poll();
-        return chunk != null ? chunk : new byte[STREAM_CHUNK_SIZE];
+        byte[] pooled = streamChunks.poll();
+        byte[] chunk = pooled != null ? pooled : new byte[STREAM_CHUNK_SIZE];
+        assert streamChunksOut.add(chunk) : "a stream chunk was handed out while in use";
+        return chunk;
     }
 
     /** Returns a chunk to the pool; only its last owner may, since the pool hands it to the next stream as it is. */
     void releaseStreamChunk(byte[] chunk) {
+        assert streamChunksOut.remove(chunk) : "a stream chunk was returned twice, or was never handed out";
         streamChunks.offer(chunk);
+    }
+
+    /** Whether {@code chunk} is out of the pool: an assertion that its holder still owns it before writing into it. */
+    boolean streamChunkIsOut(byte[] chunk) {
+        return streamChunksOut.contains(chunk);
+    }
+
+    /** The stream chunks handed out and not returned; only counted when assertions are enabled. */
+    int streamChunksOut() {
+        return streamChunksOut.size();
+    }
+
+    /**
+     * Run by a stream between writing its side of the close/read handshake and reading the other's, and only through an assertion, so
+     * a test can widen that gap; null, and never called with assertions off, in production.
+     */
+    private volatile Runnable streamHandshakeHook;
+
+    void streamHandshakeHook(Runnable hook) {
+        this.streamHandshakeHook = hook;
+    }
+
+    /** Runs the test hook, if any; returns true so that it can be called from an assertion. */
+    boolean runStreamHandshakeHook() {
+        Runnable hook = streamHandshakeHook;
+        if (hook != null) {
+            hook.run();
+        }
+        return true;
     }
 
     ByteBuffer acquireCopyBuffer() {

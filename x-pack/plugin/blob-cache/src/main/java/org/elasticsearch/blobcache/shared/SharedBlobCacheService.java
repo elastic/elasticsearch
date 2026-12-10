@@ -1873,6 +1873,9 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
          * absent, or that another reader is filling, is reported as not there and left alone, so a later {@code populate} still finds
          * the gap.
          *
+         * <p>Unlike {@link #tryRead} it does not record the read in {@link BlobCacheMetrics}: its one caller's cache keeps no such
+         * metrics. A caller on a cache that does should record its hits itself, or add the call here.
+         *
          * @return true with the bytes in {@code buf} when they were all present in one region; false, with {@code buf}'s position
          *         unchanged, when the range spans regions, any byte of it is absent or pending, or the region was evicted under the read
          */

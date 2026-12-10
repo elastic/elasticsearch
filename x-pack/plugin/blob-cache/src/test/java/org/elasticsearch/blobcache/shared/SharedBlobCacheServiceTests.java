@@ -6077,6 +6077,60 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
         }
     }
 
+    /**
+     * {@code tryReadIfPresent} on a region evicted since its last hit: the region the cache file remembers still says the bytes are
+     * there, so the copy is made, and the eviction check after it reports a miss with the buffer as it was. The file then forgets that
+     * region, so once the range is cached again in a new region the read is served from it, with the new bytes.
+     */
+    public void testTryReadIfPresentMissesAnEvictedRegionAndForgetsIt() throws Exception {
+        final long regionSize = size(10);
+        Settings settings = Settings.builder()
+            .put(NODE_NAME_SETTING.getKey(), "node")
+            .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(size(50)).getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSize).getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_MMAP.getKey(), randomBoolean())
+            .put("path.home", createTempDir())
+            .build();
+        final DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
+        try (
+            NodeEnvironment environment = new NodeEnvironment(settings, TestEnvironment.newEnvironment(settings));
+            var cacheService = new SharedBlobCacheService<TestCacheKey>(
+                environment,
+                settings,
+                taskQueue.getThreadPool(),
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                BlobCacheMetrics.NOOP
+            )
+        ) {
+            final TestCacheKey key = generateCacheKey();
+            final var cacheFile = cacheService.getCacheFile(
+                key,
+                regionSize,
+                SharedBlobCacheService.CacheMissHandler.NOOP,
+                irrelevantTimestamp()
+            );
+            final ByteRange cached = ByteRange.of(size(4), size(7));
+            final byte[] first = randomByteArrayOfLength((int) regionSize);
+            populateFrom(cacheFile, cached, first);
+            final int offset = (int) size(5);
+            final int length = 100;
+            final ByteBuffer hit = ByteBuffer.allocate(length);
+            assertTrue(cacheFile.tryReadIfPresent(hit, offset));
+            assertArrayEquals(Arrays.copyOfRange(first, offset, offset + length), hit.array());
+
+            assertEquals(1, cacheService.forceEvict(key::equals));
+            final ByteBuffer evicted = ByteBuffer.allocate(length + 7).position(7);
+            assertFalse("the region was evicted under the read", cacheFile.tryReadIfPresent(evicted, offset));
+            assertEquals("the buffer is left as it was", 7, evicted.position());
+
+            final byte[] second = randomByteArrayOfLength((int) regionSize);
+            populateFrom(cacheFile, cached, second);
+            final ByteBuffer refilled = ByteBuffer.allocate(length);
+            assertTrue("the evicted region is not used again", cacheFile.tryReadIfPresent(refilled, offset));
+            assertArrayEquals(Arrays.copyOfRange(second, offset, offset + length), refilled.array());
+        }
+    }
+
     /** Writes {@code range} of {@code data} into the cache file, on the calling thread. */
     private static void populateFrom(SharedBlobCacheService<TestCacheKey>.CacheFile cacheFile, ByteRange range, byte[] data)
         throws Exception {

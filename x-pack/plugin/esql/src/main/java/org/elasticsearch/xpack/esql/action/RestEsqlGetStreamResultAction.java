@@ -4,36 +4,36 @@
  * 2.0; you may not use this file except in compliance with the Elastic License
  * 2.0.
  */
+
 package org.elasticsearch.xpack.esql.action;
 
-import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.client.internal.node.NodeClient;
-import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.rest.BaseRestHandler;
 import org.elasticsearch.rest.RestRequest;
-import org.elasticsearch.rest.RestResponse;
-import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.rest.Scope;
 import org.elasticsearch.rest.ServerlessScope;
-import org.elasticsearch.rest.action.RestActionListener;
 import org.elasticsearch.rest.action.RestCancellableNodeClient;
 import org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest;
 
 import java.util.List;
 
 import static org.elasticsearch.rest.RestRequest.Method.GET;
+import static org.elasticsearch.xpack.esql.formatter.TextFormat.URL_PARAM_FORMAT;
 
 /**
- * {@code GET /_query/stream/{id}}: reads the stored result of a stream, from {@code offset}, limited by {@code max_rows} and
- * {@code max_bytes} when they are set. It is the counterpart of {@code RestEsqlGetAsyncResultAction}, and {@code wait_timeout} plays the
- * role of {@code wait_for_completion_timeout}. For now nothing is stored, so every id is not found.
- * <p>
- * {@code max_rows=0} and {@code max_bytes=0} are both accepted and return the status only. This differs from {@code POST /_query/stream},
- * which rejects {@code max_bytes=0} because its response always writes the first row.
- * <p>
- * {@code max_bytes} is a whole number of bytes, as a JSON number is for {@code POST /_query/stream}, or a size with a unit such as
- * {@code 1mb}.
+ * {@code GET /_query/stream/{id}}: reads the stored result of a stream as NDJSON, the counterpart of {@code RestEsqlGetAsyncResultAction}.
+ * The response is written by the {@link EsqlStreamResponseListener} that {@code POST /_query/stream} uses.
+ * <ul>
+ *   <li>{@code offset}: the first row to return.</li>
+ *   <li>{@code max_rows} and {@code max_bytes}: stop after this many rows, or about this many bytes. {@code max_bytes} is a number of
+ *       bytes or a size with a unit such as {@code 1mb}. Setting either to {@code 0} returns the status only, unlike
+ *       {@code POST /_query/stream}, which rejects {@code max_bytes=0} because its response always writes the first row.</li>
+ *   <li>{@code wait_timeout}: how long to wait for rows, as {@code wait_for_completion_timeout} does for an async query.
+ *       TODO (follow-up): it is accepted but not honored yet.</li>
+ * </ul>
+ * NDJSON is the only format: a {@code format} parameter or an {@code Accept} header that asks for another one is a 400, as for
+ * {@code POST /_query/stream}.
  */
 @ServerlessScope(Scope.PUBLIC)
 public class RestEsqlGetStreamResultAction extends BaseRestHandler {
@@ -50,19 +50,23 @@ public class RestEsqlGetStreamResultAction extends BaseRestHandler {
 
     @Override
     protected RestChannelConsumer prepareRequest(RestRequest request, NodeClient client) {
+        // NDJSON is the only format, as for the POST
+        RestEsqlStreamQueryAction.validateFormat("GET /_query/stream/{id}", request.param(URL_PARAM_FORMAT), request.header("Accept"));
         GetStreamResultRequest get = parseRequest(request);
-        return channel -> new RestCancellableNodeClient(client, request.getHttpChannel()).execute(
-            EsqlStreamGetResultAction.INSTANCE,
-            get,
-            new RestActionListener<ActionResponse.Empty>(channel) {
-                @Override
-                protected void processResponse(ActionResponse.Empty response) {
-                    // Unreachable until streams are stored: every id is not found, so the action fails. The real implementation replaces
-                    // this with the body that streams the rows.
-                    channel.sendResponse(new RestResponse(RestStatus.OK, RestEsqlStreamQueryAction.NDJSON_MEDIA_TYPE, BytesArray.EMPTY));
-                }
-            }
-        );
+        StreamOptions options = new StreamOptions(StreamOptions.Store.NONE, get.maxRows(), get.maxBytes());
+        return channel -> {
+            EsqlStreamResponseListener restListener = new EsqlStreamResponseListener(
+                channel,
+                client.threadPool().getThreadContext(),
+                options,
+                get.offset()
+            );
+            new RestCancellableNodeClient(client, request.getHttpChannel()).execute(
+                EsqlStreamGetResultAction.INSTANCE,
+                get.withResultStreamListener(restListener.resultStreamListener()),
+                restListener
+            );
+        };
     }
 
     /**
@@ -102,5 +106,4 @@ public class RestEsqlGetStreamResultAction extends BaseRestHandler {
             return request.paramAsSize("max_bytes", null).getBytes();
         }
     }
-
 }

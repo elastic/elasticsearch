@@ -3110,7 +3110,15 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
         KnnVectorsFormat knnVectorsFormat = ((PerFieldMapperCodec) codec).getKnnVectorsFormatForField("field");
 
         assertThat(
-            "element type [" + elementType + "], dims [" + dims + "], similarity [" + similarity + "], index options [" + indexOptions + "]",
+            "element type ["
+                + elementType
+                + "], dims ["
+                + dims
+                + "], similarity ["
+                + similarity
+                + "], index options ["
+                + indexOptions
+                + "]",
             knnVectorsFormat,
             hasToString(
                 startsWith(

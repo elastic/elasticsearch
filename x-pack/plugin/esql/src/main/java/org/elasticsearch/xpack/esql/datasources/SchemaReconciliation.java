@@ -11,6 +11,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.SchemaConflict;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
@@ -124,9 +125,10 @@ public final class SchemaReconciliation {
      * Result of schema reconciliation during planning.
      *
      * @param unifiedSchema the merged/validated schema used for planning
+     * @param unifiedColumns the columns {@code unifiedSchema} was made from, in the same order
      * @param perFileInfo per-file schema info keyed by file path
      */
-    public record Result(ExternalSchema unifiedSchema, Map<StoragePath, FileSchemaInfo> perFileInfo) {}
+    public record Result(ExternalSchema unifiedSchema, List<DatasetField> unifiedColumns, Map<StoragePath, FileSchemaInfo> perFileInfo) {}
 
     /**
      * Per-file schema information collected during reconciliation.
@@ -290,6 +292,7 @@ public final class SchemaReconciliation {
             throw new IllegalArgumentException("Reference file not found in metadata: " + referenceFile.objectName());
         }
         List<Attribute> refSchema = refMeta.schema();
+        List<DatasetField> refColumns = pairedColumns(refMeta);
         boolean compareByName = fileMetadata.values().stream().allMatch(meta -> "ndjson".equals(meta.sourceType()));
         FileLabels label = new FileLabels(fileMetadata.keySet());
 
@@ -322,7 +325,7 @@ public final class SchemaReconciliation {
             perFileInfo.put(filePath, new FileSchemaInfo(interner.intern(canonical), mapping, stats));
         }
 
-        return new Result(new ExternalSchema(refSchema), Map.copyOf(perFileInfo));
+        return new Result(new ExternalSchema(refSchema), refColumns, Map.copyOf(perFileInfo));
     }
 
     private static void validateStrictMatch(
@@ -539,16 +542,18 @@ public final class SchemaReconciliation {
         for (Map.Entry<StoragePath, SourceMetadata> entry : fileMetadata.entrySet()) {
             StoragePath filePath = entry.getKey();
             List<Attribute> fileSchema = entry.getValue().schema();
+            List<DatasetField> fileColumns = pairedColumns(entry.getValue());
 
             validateNoDuplicateColumns(filePath, fileSchema, label);
 
-            for (Attribute attr : fileSchema) {
+            for (int i = 0; i < fileSchema.size(); i++) {
+                Attribute attr = fileSchema.get(i);
                 String name = attr.name();
                 contributions.computeIfAbsent(name, ColumnContributions::new).add(filePath, attr.dataType());
                 MergeEntry existing = unified.get(name);
                 if (existing == null) {
                     boolean attrNullable = attr.nullable() == Nullability.TRUE;
-                    unified.put(name, new MergeEntry(attr.dataType(), attrNullable, filePath));
+                    unified.put(name, new MergeEntry(attr.dataType(), attrNullable, filePath, fileColumns.get(i)));
                     if (unified.size() > maxFields) {
                         throw ExternalClientException.schemaTooWide(
                             "the union of the files' columns has more than [" + maxFields + "] columns; "
@@ -565,6 +570,7 @@ public final class SchemaReconciliation {
                     }
                     boolean fileIsNullable = attr.nullable() == Nullability.TRUE;
                     existing.nullable = existing.nullable || fileIsNullable;
+                    existing.addShape(fileColumns.get(i), filePath);
                 }
             }
         }
@@ -585,13 +591,11 @@ public final class SchemaReconciliation {
             }
         }
 
-        List<Attribute> unifiedSchema = new ArrayList<>(unified.size());
+        List<DatasetField> unifiedColumns = new ArrayList<>(unified.size());
         for (Map.Entry<String, MergeEntry> e : unified.entrySet()) {
-            String name = e.getKey();
-            MergeEntry me = e.getValue();
-            Nullability nullability = me.nullable ? Nullability.TRUE : Nullability.FALSE;
-            unifiedSchema.add(DatasetAttributes.mint(DatasetField.value(name, me.type, nullability)));
+            unifiedColumns.add(e.getValue().merged(e.getKey()));
         }
+        List<Attribute> unifiedSchema = DatasetAttributes.mint(unifiedColumns);
 
         Map<StoragePath, FileSchemaInfo> perFileInfo = new LinkedHashMap<>();
         for (Map.Entry<StoragePath, SourceMetadata> entry : fileMetadata.entrySet()) {
@@ -625,7 +629,7 @@ public final class SchemaReconciliation {
             perFileInfo.put(filePath, new FileSchemaInfo(interner.intern(canonical), mapping, stats, inferredTypes));
         }
 
-        return new Result(new ExternalSchema(unifiedSchema), Map.copyOf(perFileInfo));
+        return new Result(new ExternalSchema(unifiedSchema), List.copyOf(unifiedColumns), Map.copyOf(perFileInfo));
     }
 
     static ColumnMapping computeMapping(List<Attribute> unifiedSchema, List<Attribute> fileSchema) {
@@ -815,12 +819,69 @@ public final class SchemaReconciliation {
         DataType type;
         boolean nullable;
         final StoragePath firstSeenIn;
+        /** The column as the first file reported it, whose collection flag, children and conflict the merge keeps. */
+        private final DatasetField shape;
+        /** The first file whose column has another collection flag, other children or another conflict, if any. */
+        @Nullable
+        private StoragePath disagreeingFile;
 
-        MergeEntry(DataType type, boolean nullable, StoragePath firstSeenIn) {
+        MergeEntry(DataType type, boolean nullable, StoragePath firstSeenIn, DatasetField shape) {
             this.type = type;
             this.nullable = nullable;
             this.firstSeenIn = firstSeenIn;
+            this.shape = shape;
         }
+
+        void addShape(DatasetField column, StoragePath file) {
+            if (disagreeingFile == null
+                && (column.collection() != shape.collection()
+                    || column.children().equals(shape.children()) == false
+                    || Objects.equals(column.conflict(), shape.conflict()) == false)) {
+                disagreeingFile = file;
+            }
+        }
+
+        /**
+         * The merged column: the widened type and nullability, and the first file's collection flag and children when
+         * every file agrees on them. When files disagree no rule picks one, so the column keeps no children and records
+         * the disagreement as its conflict.
+         */
+        DatasetField merged(String name) {
+            Nullability nullability = nullable ? Nullability.TRUE : Nullability.FALSE;
+            if (disagreeingFile == null) {
+                return new DatasetField(name, type, nullability, shape.collection(), shape.children(), shape.conflict());
+            }
+            SchemaConflict conflict = new SchemaConflict(
+                "column ["
+                    + name
+                    + "] has different fields in ["
+                    + firstSeenIn.objectName()
+                    + "] and ["
+                    + disagreeingFile.objectName()
+                    + "]"
+            );
+            return new DatasetField(name, type, nullability, shape.collection(), Map.of(), conflict);
+        }
+    }
+
+    /**
+     * {@code metadata}'s columns, which describe its schema column for column. A source whose columns and schema
+     * disagree in number cannot be read, since a column could not be paired with the attribute the plan uses for it.
+     */
+    static List<DatasetField> pairedColumns(SourceMetadata metadata) {
+        List<DatasetField> columns = metadata.columns();
+        if (columns.size() != metadata.schema().size()) {
+            throw new IllegalStateException(
+                "source ["
+                    + metadata.location()
+                    + "] describes ["
+                    + columns.size()
+                    + "] columns for a schema of ["
+                    + metadata.schema().size()
+                    + "]"
+            );
+        }
+        return columns;
     }
 
     private static boolean isStringType(DataType type) {

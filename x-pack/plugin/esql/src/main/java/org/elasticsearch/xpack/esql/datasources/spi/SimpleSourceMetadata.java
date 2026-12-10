@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources.spi;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 
 import java.util.List;
@@ -34,6 +35,9 @@ public final class SimpleSourceMetadata implements SourceMetadata {
     private final List<String> warnings;
     /** See {@link SourceMetadata#widenedColumns()}. Not part of equals/hashCode, for the same reason as {@link #warnings}. */
     private final List<WidenedColumn> widenedColumns;
+    /** See {@link SourceMetadata#columns()}; {@code null} when the source describes no more than its schema. */
+    @Nullable
+    private final List<DatasetField> columns;
 
     /**
      * Creates a SimpleSourceMetadata with required fields only.
@@ -67,7 +71,7 @@ public final class SimpleSourceMetadata implements SourceMetadata {
         Map<String, Object> sourceMetadata,
         Map<String, Object> config
     ) {
-        this(schema, sourceType, location, statistics, partitionColumns, sourceMetadata, config, List.of(), List.of());
+        this(schema, sourceType, location, statistics, partitionColumns, sourceMetadata, config, List.of(), List.of(), null);
     }
 
     private SimpleSourceMetadata(
@@ -79,7 +83,8 @@ public final class SimpleSourceMetadata implements SourceMetadata {
         Map<String, Object> sourceMetadata,
         Map<String, Object> config,
         List<String> warnings,
-        List<WidenedColumn> widenedColumns
+        List<WidenedColumn> widenedColumns,
+        @Nullable List<DatasetField> columns
     ) {
         if (schema == null) {
             throw new IllegalArgumentException("schema must not be null");
@@ -99,6 +104,7 @@ public final class SimpleSourceMetadata implements SourceMetadata {
         this.config = config != null ? Map.copyOf(config) : Map.of();
         this.warnings = warnings != null ? List.copyOf(warnings) : List.of();
         this.widenedColumns = widenedColumns != null ? List.copyOf(widenedColumns) : List.of();
+        this.columns = columns;
     }
 
     /** A copy of this metadata carrying {@code warnings}; see {@link SourceMetadata#warnings()}. */
@@ -112,7 +118,8 @@ public final class SimpleSourceMetadata implements SourceMetadata {
             sourceMetadata,
             config,
             warnings,
-            widenedColumns
+            widenedColumns,
+            columns
         );
     }
 
@@ -127,13 +134,50 @@ public final class SimpleSourceMetadata implements SourceMetadata {
             sourceMetadata,
             config,
             warnings,
-            widenedColumns
+            widenedColumns,
+            columns
+        );
+    }
+
+    /**
+     * A copy of this metadata whose {@link SourceMetadata#columns()} are {@code columns}, for a source that describes more
+     * than its schema can carry, such as the fields inside a list of structs.
+     *
+     * @throws IllegalArgumentException unless {@code columns} name the schema's columns, in the schema's order
+     */
+    public SimpleSourceMetadata withColumns(List<DatasetField> columns) {
+        if (columns.size() != schema.size()) {
+            throw new IllegalArgumentException("[" + columns.size() + "] columns for a schema of [" + schema.size() + "]");
+        }
+        for (int i = 0; i < columns.size(); i++) {
+            if (columns.get(i).name().equals(schema.get(i).name()) == false) {
+                throw new IllegalArgumentException(
+                    "column [" + columns.get(i).name() + "] at position [" + i + "] describes schema column [" + schema.get(i).name() + "]"
+                );
+            }
+        }
+        return new SimpleSourceMetadata(
+            schema,
+            sourceType,
+            location,
+            statistics,
+            partitionColumns,
+            sourceMetadata,
+            config,
+            warnings,
+            widenedColumns,
+            List.copyOf(columns)
         );
     }
 
     @Override
     public List<Attribute> schema() {
         return schema;
+    }
+
+    @Override
+    public List<DatasetField> columns() {
+        return columns != null ? columns : SourceMetadata.super.columns();
     }
 
     @Override

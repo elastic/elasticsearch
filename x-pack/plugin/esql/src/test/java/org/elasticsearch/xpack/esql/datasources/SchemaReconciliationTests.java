@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
@@ -1619,6 +1620,58 @@ public class SchemaReconciliationTests extends ESTestCase {
     /** Like {@link #meta(List)} but carrying a within-file widening record, as a CSV/TSV/NDJSON reader would report it. */
     private static SourceMetadata metaWithWidenedColumns(List<Attribute> schema, List<WidenedColumn> widenedColumns) {
         return new SimpleMetadata(schema, "csv", widenedColumns);
+    }
+
+    /** Files that describe a column's fields alike merge into a column with those fields, under every strategy. */
+    public void testMergedColumnKeepsTheFieldsTheFilesAgreeOn() {
+        StoragePath f1 = path("s3://b/f1.parquet");
+        StoragePath f2 = path("s3://b/f2.parquet");
+        DatasetField items = nested(Map.of("sku", DatasetField.value("sku", DataType.KEYWORD, Nullability.TRUE)));
+        Map<StoragePath, SourceMetadata> metadata = orderedMap(f1, nestedMeta(items), f2, nestedMeta(items));
+
+        SchemaReconciliation.Result union = SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING);
+        SchemaReconciliation.Result strict = SchemaReconciliation.reconcileStrict(f1, metadata);
+
+        for (SchemaReconciliation.Result result : List.of(union, strict)) {
+            assertThat(result.unifiedColumns().size(), equalTo(result.unifiedSchema().size()));
+            DatasetField merged = result.unifiedColumns().get(1);
+            assertThat(merged.children(), equalTo(items.children()));
+            assertTrue(merged.collection());
+            assertNull(merged.conflict());
+        }
+    }
+
+    /** No rule picks between two files' fields for one column, so the merge keeps neither and records why. */
+    public void testUnionByNameRecordsAConflictWhenFilesDisagreeOnAColumnsFields() {
+        StoragePath f1 = path("s3://b/f1.parquet");
+        StoragePath f2 = path("s3://b/f2.parquet");
+        Map<StoragePath, SourceMetadata> metadata = orderedMap(
+            f1,
+            nestedMeta(nested(Map.of("sku", DatasetField.value("sku", DataType.KEYWORD, Nullability.TRUE)))),
+            f2,
+            nestedMeta(nested(Map.of("qty", DatasetField.value("qty", DataType.LONG, Nullability.TRUE))))
+        );
+
+        DatasetField merged = SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING).unifiedColumns().get(1);
+
+        assertThat(merged.children(), equalTo(Map.of()));
+        assertNotNull(merged.conflict());
+        assertThat(merged.conflict().message(), equalTo("column [items] has different fields in [f1.parquet] and [f2.parquet]"));
+    }
+
+    private static DatasetField nested(Map<String, DatasetField> children) {
+        return new DatasetField("items", DataType.UNSUPPORTED, Nullability.TRUE, true, children, null);
+    }
+
+    /** A file with an {@code id} column and the given {@code items} column, described with its fields. */
+    private static SourceMetadata nestedMeta(DatasetField items) {
+        List<Attribute> schema = List.of(attr("id", DataType.LONG), attrNullable("items", DataType.UNSUPPORTED, Nullability.TRUE));
+        return new SimpleMetadata(schema, "parquet", List.of()) {
+            @Override
+            public List<DatasetField> columns() {
+                return List.of(DatasetField.value("id", DataType.LONG, schema.get(0).nullable()), items);
+            }
+        };
     }
 
     private static Map<StoragePath, SourceMetadata> orderedMap(StoragePath k1, SourceMetadata v1, StoragePath k2, SourceMetadata v2) {

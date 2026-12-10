@@ -10818,6 +10818,11 @@ public class ExternalSourceResolverTests extends ESTestCase {
         }
 
         @Override
+        public List<DatasetField> columns() {
+            return stubColumns(schema);
+        }
+
+        @Override
         public String sourceType() {
             return "parquet";
         }
@@ -10826,6 +10831,118 @@ public class ExternalSourceResolverTests extends ESTestCase {
         public String location() {
             return location;
         }
+    }
+
+    private static final String NESTED_NAME = "items";
+
+    private static final List<Attribute> NESTED_SCHEMA = List.of(attr("id", DataType.LONG), attr(NESTED_NAME, DataType.UNSUPPORTED));
+
+    /** A column whose source describes fields inside it reaches the resolved metadata with those fields, on one file. */
+    public void testNestedColumnSurvivesSingleFileResolve() throws Exception {
+        String path = "s3://bucket/data/one.parquet";
+        ExternalSourceResolution resolution = resolveSingleFile(path, Map.of(path, NESTED_SCHEMA));
+        assertNestedColumnKept("single file", soleResolvedSource(resolution, path).metadata());
+    }
+
+    /** The same across a glob, under every way of resolving the files' schemas into one. */
+    public void testNestedColumnSurvivesEveryMultiFileStrategy() throws Exception {
+        Map<String, List<Attribute>> schemas = Map.of(
+            "s3://bucket/data/a.parquet",
+            NESTED_SCHEMA,
+            "s3://bucket/data/b.parquet",
+            NESTED_SCHEMA
+        );
+        List<StorageEntry> listing = List.of(entry("s3://bucket/data/a.parquet", 100), entry("s3://bucket/data/b.parquet", 200));
+        for (FormatReader.SchemaResolution strategy : FormatReader.SchemaResolution.values()) {
+            ExternalSourceResolution resolution = resolveMultiFileWithConfig(GLOB, schemas, listing, configFor(strategy));
+            assertNestedColumnKept(strategy.name(), soleResolvedSource(resolution, GLOB).metadata());
+        }
+    }
+
+    /** Partition columns are added after the file's columns without losing what the file described. */
+    public void testNestedColumnSurvivesPartitionColumns() throws Exception {
+        String a = "s3://bucket/data/year=2024/a.parquet";
+        String b = "s3://bucket/data/year=2023/b.parquet";
+        String glob = "s3://bucket/data/year=*/*.parquet";
+        Map<String, List<Attribute>> schemas = Map.of(a, NESTED_SCHEMA, b, NESTED_SCHEMA);
+        List<StorageEntry> listing = List.of(entry(a, 100), entry(b, 200));
+        for (FormatReader.SchemaResolution strategy : FormatReader.SchemaResolution.values()) {
+            SourceMetadata metadata = soleResolvedSource(resolveMultiFileWithConfig(glob, schemas, listing, configFor(strategy)), glob)
+                .metadata();
+            assertNestedColumnKept(strategy.name(), metadata);
+            assertTrue(strategy.name(), metadata.columns().stream().anyMatch(c -> c.name().equals("year")));
+        }
+    }
+
+    /** A declaration over an inferred schema keeps the fields of a column it does not declare. */
+    public void testNestedColumnSurvivesDeclaredOverlay() throws Exception {
+        ExternalSourceResolution resolution = resolveWithDeclaredMapping(
+            NESTED_SCHEMA,
+            Map.of("id", new DatasetFieldMapping("long", null)),
+            DatasetMapping.Dynamic.TRUE
+        );
+        assertNestedColumnKept("declared overlay", soleResolvedSource(resolution, DECLARED_GLOB).metadata());
+    }
+
+    /** A warm resolve serves the schema from the cache, which keeps the fields too. */
+    public void testNestedColumnSurvivesTheSchemaCache() throws Exception {
+        Map<String, List<Attribute>> schemas = Map.of(
+            "s3://bucket/data/a.parquet",
+            NESTED_SCHEMA,
+            "s3://bucket/data/b.parquet",
+            NESTED_SCHEMA
+        );
+        ThreeFileStats stats = new ThreeFileStats(schemas, Map.of("s3://bucket/data/a.parquet", 2L, "s3://bucket/data/b.parquet", 2L));
+        List<StorageEntry> listing = List.of(entry("s3://bucket/data/a.parquet", 100), entry("s3://bucket/data/b.parquet", 200));
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            CountingStorageProvider provider = new CountingStorageProvider(Map.of(PREFIX, listing), schemas);
+            ExternalSourceResolver resolver = buildStatsResolver(provider, stats, null, cacheService);
+            assertNestedColumnKept("cold", soleResolvedSource(resolveFfw(resolver, Set.of(GLOB)), GLOB).metadata());
+            int coldReads = provider.schemaCallCount.get();
+            assertNestedColumnKept("warm", soleResolvedSource(resolveFfw(resolver, Set.of(GLOB)), GLOB).metadata());
+            assertEquals("the warm resolve is served from the cache", coldReads, provider.schemaCallCount.get());
+        }
+    }
+
+    private static void assertNestedColumnKept(String context, SourceMetadata metadata) {
+        assertEquals(
+            context + ": columns describe the schema column for column",
+            metadata.schema().stream().map(Attribute::name).toList(),
+            metadata.columns().stream().map(DatasetField::name).toList()
+        );
+        DatasetField items = metadata.columns()
+            .stream()
+            .filter(c -> c.name().equals(NESTED_NAME))
+            .findFirst()
+            .orElseThrow(() -> new AssertionError(context + ": no [" + NESTED_NAME + "] column"));
+        assertTrue(context, items.collection());
+        assertEquals(context, List.copyOf(NESTED_CHILDREN.values()), List.copyOf(items.children().values()));
+        assertNull(context, items.conflict());
+    }
+
+    /**
+     * The columns a stub file reports: one value per attribute, except that an attribute named {@link #NESTED_NAME}
+     * is reported as a collection whose fields are {@link #NESTED_CHILDREN}, as a list of structs would be.
+     */
+    private static List<DatasetField> stubColumns(List<Attribute> schema) {
+        List<DatasetField> columns = new ArrayList<>(schema.size());
+        for (Attribute attribute : schema) {
+            if (attribute.name().equals(NESTED_NAME)) {
+                columns.add(new DatasetField(NESTED_NAME, attribute.dataType(), attribute.nullable(), true, NESTED_CHILDREN, null));
+            } else {
+                columns.add(DatasetField.value(attribute.name(), attribute.dataType(), attribute.nullable()));
+            }
+        }
+        return columns;
+    }
+
+    private static final Map<String, DatasetField> NESTED_CHILDREN = nestedChildren();
+
+    private static Map<String, DatasetField> nestedChildren() {
+        Map<String, DatasetField> children = new LinkedHashMap<>();
+        children.put("sku", DatasetField.value("sku", DataType.KEYWORD, Nullability.TRUE));
+        children.put("qty", DatasetField.value("qty", DataType.LONG, Nullability.TRUE));
+        return children;
     }
 
     /**
@@ -10871,6 +10988,11 @@ public class ExternalSourceResolverTests extends ESTestCase {
                 @Override
                 public List<Attribute> schema() {
                     return schema;
+                }
+
+                @Override
+                public List<DatasetField> columns() {
+                    return stubColumns(schema);
                 }
 
                 @Override

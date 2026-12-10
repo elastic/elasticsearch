@@ -116,6 +116,19 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
         assertThat(preSearchLoadMetricsCopy.getNodeSearchCapacities(), equalTo(Map.of()));
     }
 
+    public void testPerShardDemandsAreTransportVersionGated() throws Exception {
+        final var shardId = randomShardId();
+        final var perShardDemands = Map.of(shardId, new SearchCopyDemand(randomDouble(), randomDouble()));
+        final var clusterInfo = ClusterInfo.builder().perShardDemands(perShardDemands).build();
+
+        final var currentVersionCopy = copyInstance(clusterInfo, TransportVersion.current());
+        assertThat(currentVersionCopy.getPerShardDemands(), equalTo(perShardDemands));
+
+        final var prePerShardDemandsVersion = TransportVersionUtils.getPreviousVersion(ClusterInfo.PER_SHARD_DEMANDS_IN_CLUSTER_INFO);
+        final var prePerShardDemandsCopy = copyInstance(clusterInfo, prePerShardDemandsVersion);
+        assertThat(prePerShardDemandsCopy.getPerShardDemands(), equalTo(Map.of()));
+    }
+
     public void testSearchLoadsAreTransportVersionGated() throws Exception {
         final var clusterInfo = ClusterInfo.builder().shardSearchLoads(randomPerShardDoubles()).build();
 
@@ -159,7 +172,8 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
         var shardSearchLoads = instance.getShardSearchLoads();
         var searchCopyDemands = instance.getSearchCopyDemands();
         var nodeSearchCapacities = instance.getNodeSearchCapacities();
-        switch (between(0, 19)) {
+        var perShardDemands = instance.getPerShardDemands();
+        switch (between(0, 20)) {
             case 0 -> leastAvailableSpaceUsage = randomValueOtherThan(leastAvailableSpaceUsage, ClusterInfoTests::randomDiskUsage);
             case 1 -> mostAvailableSpaceUsage = randomValueOtherThan(mostAvailableSpaceUsage, ClusterInfoTests::randomDiskUsage);
             case 2 -> shardSizes = randomValueOtherThan(shardSizes, ClusterInfoTests::randomShardSizes);
@@ -198,6 +212,7 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
             case 17 -> shardSearchLoads = randomValueOtherThan(shardSearchLoads, ClusterInfoTests::randomPerShardDoubles);
             case 18 -> searchCopyDemands = randomValueOtherThan(searchCopyDemands, ClusterInfoTests::randomSearchCopyDemands);
             case 19 -> nodeSearchCapacities = randomValueOtherThan(nodeSearchCapacities, ClusterInfoTests::randomNodeSearchCapacities);
+            case 20 -> perShardDemands = randomValueOtherThan(perShardDemands, ClusterInfoTests::randomPerShardDemands);
             default -> throw new IllegalArgumentException();
         }
         return new ClusterInfo(
@@ -220,7 +235,8 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
             shardSearchLaneRequirements,
             shardSearchLoads,
             searchCopyDemands,
-            nodeSearchCapacities
+            nodeSearchCapacities,
+            perShardDemands
         );
     }
 
@@ -245,8 +261,18 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
             randomPerShardDoubles(),
             randomPerShardDoubles(),
             randomSearchCopyDemands(),
-            randomNodeSearchCapacities()
+            randomNodeSearchCapacities(),
+            randomPerShardDemands()
         );
+    }
+
+    private static Map<ShardId, SearchCopyDemand> randomPerShardDemands() {
+        final int numEntries = randomIntBetween(0, 128);
+        final Map<ShardId, SearchCopyDemand> demands = new HashMap<>(numEntries);
+        for (int i = 0; i < numEntries; i++) {
+            demands.put(randomShardId(), new SearchCopyDemand(randomDouble(), randomDouble()));
+        }
+        return demands;
     }
 
     private static Map<ClusterInfo.NodeAndShard, SearchCopyDemand> randomSearchCopyDemands() {

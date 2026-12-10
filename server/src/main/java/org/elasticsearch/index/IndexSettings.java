@@ -30,6 +30,7 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.CachedSupplier;
 import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.core.Booleans;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.codec.CodecService;
 import org.elasticsearch.index.codec.bloomfilter.SyntheticIdBloomFilterSettings;
@@ -1335,6 +1336,74 @@ public final class IndexSettings {
         Property.Final
     );
 
+    /** Gates the columnar membership filter settings while the filters they opt into are under development. */
+    public static final FeatureFlag COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG = new FeatureFlag("columnar_membership_filter");
+
+    /**
+     * Whether the string columns of a strict columnar index keep Bloom filters, of each compressed chunk of a plain column and
+     * of the escaped values of a dictionary column, which let a term or any-of query skip what cannot hold its values. On by
+     * default for the fields without an index, so that benchmarks see them, on an index created on or after
+     * {@link IndexVersions#COLUMNAR_MEMBERSHIP_FILTER}; older indices and other modes never write any. A field with an index writes
+     * none unless its {@code bloom_filter} mapping parameter is {@code true}. Only registered while the
+     * {@code columnar_membership_filter} feature flag is enabled.
+     */
+    public static final Setting<Boolean> COLUMNAR_MEMBERSHIP_FILTER_ENABLED_SETTING = Setting.boolSetting(
+        "index.mapping.bloom_filter.enabled",
+        true,
+        new Setting.Validator<>() {
+            @Override
+            public void validate(Boolean value) {}
+
+            @Override
+            public void validate(Boolean value, Map<Setting<?>, Object> settings, boolean isPresent) {
+                if (isPresent == false) {
+                    return;
+                }
+                final var indexMode = (IndexMode) settings.get(MODE);
+                if (indexMode.isStrictColumnar() == false) {
+                    throw new IllegalArgumentException(
+                        String.format(
+                            Locale.ROOT,
+                            "The setting [%s] is only permitted when [%s] is a columnar index mode. Current mode: [%s].",
+                            COLUMNAR_MEMBERSHIP_FILTER_ENABLED_SETTING.getKey(),
+                            MODE.getKey(),
+                            indexMode.getName()
+                        )
+                    );
+                }
+                final var indexVersion = (IndexVersion) settings.get(SETTING_INDEX_VERSION_CREATED);
+                if (indexVersion.before(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER)) {
+                    throw new IllegalArgumentException(
+                        String.format(
+                            Locale.ROOT,
+                            "The setting [%s] is only permitted on an index created on or after [%s].",
+                            COLUMNAR_MEMBERSHIP_FILTER_ENABLED_SETTING.getKey(),
+                            IndexVersions.COLUMNAR_MEMBERSHIP_FILTER
+                        )
+                    );
+                }
+            }
+
+            @Override
+            public Iterator<Setting<?>> settings() {
+                final List<Setting<?>> settings = List.of(MODE, SETTING_INDEX_VERSION_CREATED);
+                return settings.iterator();
+            }
+        },
+        Property.IndexScope,
+        Property.Final
+    );
+
+    /** Bits a value the membership filter of a chunk spends; about 1% of absent terms pass a filter at 10. */
+    public static final Setting<Integer> COLUMNAR_MEMBERSHIP_FILTER_BITS_PER_VALUE_SETTING = Setting.intSetting(
+        "index.mapping.bloom_filter.bits_per_value",
+        10,
+        4,
+        32,
+        Property.IndexScope,
+        Property.Final
+    );
+
     /**
      * Legacy index setting, kept for 7.x BWC compatibility. This setting has no effect in 8.x. Do not use.
      * TODO: Remove in 9.0
@@ -1741,6 +1810,9 @@ public final class IndexSettings {
     private final boolean useTimeSeriesDocValuesFormatLargeBinaryBlockSize;
     private final boolean timeSeriesEs95CodecEnabled;
     private final boolean binaryNumericDocValues;
+    private final boolean columnarMembershipFilterSupported;
+    private final boolean columnarMembershipFilterEnabled;
+    private final int columnarMembershipFilterBitsPerValue;
     private final boolean useEs812PostingsFormat;
     private final boolean disableSequenceNumbers;
     private final boolean indexDisabledByDefault;
@@ -1979,6 +2051,11 @@ public final class IndexSettings {
         timeSeriesEs95CodecEnabled = scopedSettings.get(TIME_SERIES_ES95_CODEC_ENABLED_SETTING);
         binaryNumericDocValues = BINARY_NUMERIC_DOC_VALUES_FEATURE_FLAG.isEnabled()
             && scopedSettings.get(BINARY_NUMERIC_DOC_VALUES_ENABLED_SETTING);
+        columnarMembershipFilterSupported = COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled()
+            && mode.isStrictColumnar()
+            && version.onOrAfter(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER);
+        columnarMembershipFilterEnabled = scopedSettings.get(COLUMNAR_MEMBERSHIP_FILTER_ENABLED_SETTING);
+        columnarMembershipFilterBitsPerValue = scopedSettings.get(COLUMNAR_MEMBERSHIP_FILTER_BITS_PER_VALUE_SETTING);
         useEs812PostingsFormat = scopedSettings.get(USE_ES_812_POSTINGS_FORMAT);
         intraMergeParallelismEnabled = scopedSettings.get(INTRA_MERGE_PARALLELISM_ENABLED_SETTING);
         useTimeSeriesSyntheticId = scopedSettings.get(SYNTHETIC_ID);
@@ -2886,6 +2963,32 @@ public final class IndexSettings {
      */
     public boolean useBinaryNumericDocValues() {
         return binaryNumericDocValues;
+    }
+
+    /**
+     * @return whether this index can write Bloom filters in its string columns at all: it is strict columnar, was created on or
+     *         after {@link IndexVersions#COLUMNAR_MEMBERSHIP_FILTER}, and runs with the {@code columnar_membership_filter} feature flag
+     */
+    public boolean columnarMembershipFilterSupported() {
+        return columnarMembershipFilterSupported;
+    }
+
+    /**
+     * @return the bits a value spends in a string column's Bloom filters when the field does not choose, or zero for an index
+     *         that writes none by default: one that does not support them, or that turns them off
+     */
+    public int columnarMembershipFilterBitsPerValue() {
+        return columnarMembershipFilterBitsPerValue(null);
+    }
+
+    /**
+     * @param fieldChoice the {@code bloom_filter} mapping parameter of the field, or {@code null} when it is not set, which leaves
+     *                    the choice to the index setting
+     * @return the bits a value spends in the field's Bloom filters, or zero for a field that writes none
+     */
+    public int columnarMembershipFilterBitsPerValue(@Nullable Boolean fieldChoice) {
+        final boolean enabled = fieldChoice != null ? fieldChoice : columnarMembershipFilterEnabled;
+        return columnarMembershipFilterSupported && enabled ? columnarMembershipFilterBitsPerValue : 0;
     }
 
     /**

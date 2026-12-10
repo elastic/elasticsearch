@@ -10,6 +10,7 @@
 package org.elasticsearch.columnar.string;
 
 import org.apache.lucene.index.DocValuesSkipper;
+import org.elasticsearch.columnar.membership.MembershipProbe;
 import org.elasticsearch.columnar.substrate.ColumnIterator;
 
 import java.io.IOException;
@@ -22,7 +23,9 @@ import java.io.IOException;
  * end of its interval. Of the levels covering a document it takes the highest that misses.
  *
  * <p>It only hides documents that no slot in the range can belong to, so a window read through it finds the
- * slots it would have found. It is built only over a column with no escapes, where every value has an ordinal.
+ * slots it would have found. An escaped value has no ordinal of its own: the bounds of an interval that holds one
+ * reach the escape ordinal. When escapes can match, such an interval is hidden only when the Bloom filters of the
+ * escapes say that none of its documents holds one the query is for.
  *
  * <p>It supports forward traversal only. {@code advanceExact} and {@code ranks} throw, because positioning on a
  * document of a hidden interval would break the assumption that the cached interval was accepted.
@@ -33,6 +36,10 @@ final class OrdinalRangePresence extends ColumnIterator {
     private final DocValuesSkipper skipper;
     private final long lowOrdinal;
     private final long highOrdinal;
+    private final boolean escapesCanMatch;
+    private final long escapeOrdinal;
+    private final EscapeFilterReader escapeFilters;
+    private final MembershipProbe probe;
 
     private int intervalLastDoc = -1;
     private int highestExcludedLevel = -1;
@@ -44,10 +51,33 @@ final class OrdinalRangePresence extends ColumnIterator {
      * @param highOrdinal the largest ordinal in the range
      */
     OrdinalRangePresence(ColumnIterator presence, DocValuesSkipper skipper, long lowOrdinal, long highOrdinal) {
+        this(presence, skipper, lowOrdinal, highOrdinal, false, Long.MAX_VALUE, null, null);
+    }
+
+    /**
+     * @param escapesCanMatch whether an escaped value can be one the query is for
+     * @param escapeOrdinal   the ordinal that marks an escaped value
+     * @param escapeFilters   the filters of the escaped values, or null when the column has none
+     * @param probe           the values the query is for when a filter can tell, or null when any escape can match
+     */
+    OrdinalRangePresence(
+        ColumnIterator presence,
+        DocValuesSkipper skipper,
+        long lowOrdinal,
+        long highOrdinal,
+        boolean escapesCanMatch,
+        long escapeOrdinal,
+        EscapeFilterReader escapeFilters,
+        MembershipProbe probe
+    ) {
         this.presence = presence;
         this.skipper = skipper;
         this.lowOrdinal = lowOrdinal;
         this.highOrdinal = highOrdinal;
+        this.escapesCanMatch = escapesCanMatch;
+        this.escapeOrdinal = escapeOrdinal;
+        this.escapeFilters = escapeFilters;
+        this.probe = probe;
     }
 
     @Override
@@ -106,16 +136,25 @@ final class OrdinalRangePresence extends ColumnIterator {
         return NO_MORE_DOCS;
     }
 
-    private void evaluateIntervalBounds() {
+    private void evaluateIntervalBounds() throws IOException {
         highestExcludedLevel = -1;
         for (int level = skipper.numLevels() - 1; level >= 0 && highestExcludedLevel < 0; level--) {
-            if (boundsDisjointFromRange(skipper.minValue(level), skipper.maxValue(level))) {
+            if (excludes(level)) {
                 highestExcludedLevel = level;
             }
         }
     }
 
-    private boolean boundsDisjointFromRange(long min, long max) {
-        return max < lowOrdinal || min > highOrdinal;
+    private boolean excludes(int level) throws IOException {
+        final long max = skipper.maxValue(level);
+        // An empty range holds no ordinal, whatever the bounds are.
+        if (lowOrdinal <= highOrdinal && max >= lowOrdinal && skipper.minValue(level) <= highOrdinal) {
+            return false;
+        }
+        // No ordinal of the range is in it, so only an escape can be a match.
+        if (escapesCanMatch == false || max < escapeOrdinal) {
+            return true;
+        }
+        return escapeFilters != null && escapeFilters.mayContain(skipper.minDocID(level), skipper.maxDocID(level), probe) == false;
     }
 }

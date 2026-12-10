@@ -73,6 +73,8 @@ public class IpFieldMapperTests extends MapperTestCase {
     protected void registerParameters(ParameterChecker checker) throws IOException {
         checker.registerConflictCheck("doc_values", b -> b.field("doc_values", false));
         checker.registerIgnoredParameter("multi_value");
+        // Only a columnar index accepts it; testBloomFilterParameterCannotBeUpdated covers the conflict.
+        checker.registerIgnoredParameter("bloom_filter");
         checker.registerIgnoredParameter("nullability");
         checker.registerIgnoredParameter("on_failure");
         checker.registerConflictCheck("index", b -> b.field("index", false));
@@ -949,4 +951,91 @@ public class IpFieldMapperTests extends MapperTestCase {
         assertScriptedFieldIsNotStaticallySingleValued("non-empty");
     }
 
+    public void testBloomFilterParameterIsReadAndSerialized() throws IOException {
+        assumeTrue("behind a feature flag", IndexSettings.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled());
+        final Settings columnar = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
+        for (Boolean value : new Boolean[] { null, true, false }) {
+            final MapperService mapperService = createMapperService(columnar, fieldMapping(b -> {
+                b.field("type", "ip");
+                if (value != null) {
+                    b.field("bloom_filter", value);
+                }
+            }));
+            final FieldMapper mapper = (FieldMapper) mapperService.documentMapper().mappers().getMapper("field");
+            assertEquals(value, mapper.columnarBloomFilter());
+            final String source = mapperService.documentMapper().mappingSource().string();
+            assertEquals(source, value != null, source.contains("bloom_filter"));
+            if (value != null) {
+                assertThat(source, containsString("\"bloom_filter\":" + value));
+            }
+        }
+    }
+
+    public void testBloomFilterParameterIsRejectedOutsideColumnarMode() throws IOException {
+        assumeTrue("behind a feature flag", IndexSettings.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled());
+        for (IndexMode mode : new IndexMode[] { IndexMode.STANDARD, IndexMode.LOGSDB }) {
+            final Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), mode.getName()).build();
+            for (boolean value : new boolean[] { true, false }) {
+                final Exception e = expectThrows(
+                    MapperParsingException.class,
+                    () -> createMapperService(settings, fieldMapping(b -> b.field("type", "ip").field("bloom_filter", value)))
+                );
+                assertThat(e.getMessage(), containsString("Parameter [bloom_filter] is only supported in a columnar index mode"));
+            }
+        }
+    }
+
+    public void testBloomFilterParameterIsRejectedBeforeTheFiltersExisted() throws IOException {
+        assumeTrue("behind a feature flag", IndexSettings.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled());
+        final Settings columnar = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
+        final IndexVersion older = IndexVersionUtils.randomVersionBetween(
+            IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER)
+        );
+        final Exception e = expectThrows(
+            MapperParsingException.class,
+            () -> createMapperService(older, columnar, fieldMapping(b -> b.field("type", "ip").field("bloom_filter", true)))
+        );
+        assertThat(e.getMessage(), containsString("Parameter [bloom_filter] needs an index created on or after"));
+    }
+
+    public void testBloomFilterParameterIsRejectedOnThePrimarySortField() throws IOException {
+        assumeTrue("behind a feature flag", IndexSettings.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled());
+        final Settings sorted = Settings.builder()
+            .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
+            .putList(IndexSortConfig.INDEX_SORT_FIELD_SETTING.getKey(), "field")
+            .build();
+        final Exception e = expectThrows(
+            MapperParsingException.class,
+            () -> createMapperService(sorted, fieldMapping(b -> b.field("type", "ip").field("bloom_filter", false)))
+        );
+        assertThat(e.getMessage(), containsString("Parameter [bloom_filter] is not supported on [field], the primary index sort field"));
+        // Without the parameter the same field maps.
+        createMapperService(sorted, fieldMapping(b -> b.field("type", "ip")));
+    }
+
+    public void testBloomFilterParameterMustBeABoolean() throws IOException {
+        assumeTrue("behind a feature flag", IndexSettings.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled());
+        final Settings columnar = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
+        expectThrows(
+            MapperParsingException.class,
+            () -> createMapperService(columnar, fieldMapping(b -> b.field("type", "ip").field("bloom_filter", "maybe")))
+        );
+    }
+
+    public void testBloomFilterParameterCannotBeUpdated() throws IOException {
+        assumeTrue("behind a feature flag", IndexSettings.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled());
+        final Settings columnar = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
+        final MapperService mapperService = createMapperService(
+            columnar,
+            fieldMapping(b -> b.field("type", "ip").field("bloom_filter", true))
+        );
+        // Restating the value is fine.
+        merge(mapperService, fieldMapping(b -> b.field("type", "ip").field("bloom_filter", true)));
+        final Exception e = expectThrows(
+            IllegalArgumentException.class,
+            () -> merge(mapperService, fieldMapping(b -> b.field("type", "ip").field("bloom_filter", false)))
+        );
+        assertThat(e.getMessage(), containsString("Cannot update parameter [bloom_filter] from [true] to [false]"));
+    }
 }

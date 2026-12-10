@@ -370,6 +370,15 @@ public abstract class FieldMapper extends Mapper {
     }
 
     /**
+     * The value of the {@code bloom_filter} mapping parameter, or {@code null} when the mapping does not set it and the index
+     * settings decide whether the field's ColumNAR string column writes Bloom filters.
+     */
+    @Nullable
+    public Boolean columnarBloomFilter() {
+        return null;
+    }
+
+    /**
      * How an internal doc-values field this mapper writes under its own path, such as {@code <field>.input}, is written as a
      * ColumNAR string column, or {@code null} when it is not one. Such a field has no mapper of its own, so its owner answers.
      */
@@ -1502,6 +1511,53 @@ public abstract class FieldMapper extends Mapper {
                 XContentBuilder::field,
                 Objects::toString
             );
+        }
+
+        /**
+         * The {@code bloom_filter} parameter of a field stored as a ColumNAR string column. Unset ({@code null}) leaves the choice to
+         * the index settings; a value wins over them. Only a strict columnar index that supports the filters accepts it.
+         */
+        public static Parameter<Boolean> columnarBloomFilterParam(IndexSettings indexSettings) {
+            return new Parameter<Boolean>(
+                "bloom_filter",
+                false,
+                () -> null,
+                (n, c, o) -> XContentMapValues.nodeBooleanValue(o),
+                (b, n, v) -> b.field(n, v),
+                v -> v == null ? "unset" : v.toString()
+            ).setSerializerCheck((includeDefaults, isConfigured, value) -> value != null)
+                .requiresFeatures(MapperFeatures.COLUMNAR_STRING_FIELD_BLOOM_FILTER_MAPPING_ATTRIBUTE)
+                .addValidator(v -> {
+                    if (v == null) {
+                        return;
+                    }
+                    if (indexSettings.getMode().isStrictColumnar() == false) {
+                        throw new IllegalArgumentException(
+                            "Parameter [bloom_filter] is only supported in a columnar index mode, but the index mode is ["
+                                + indexSettings.getMode()
+                                + "]"
+                        );
+                    }
+                    if (indexSettings.columnarMembershipFilterSupported() == false) {
+                        throw new IllegalArgumentException(
+                            "Parameter [bloom_filter] needs an index created on or after ["
+                                + IndexVersions.COLUMNAR_MEMBERSHIP_FILTER
+                                + "] and the [columnar_membership_filter] feature"
+                        );
+                    }
+                });
+        }
+
+        /**
+         * Rejects a {@code bloom_filter} value on the primary field of the index sort. Its values are in order, so its plain column
+         * is bounded by block and writes no filter.
+         */
+        public static void checkBloomFilterNotOnPrimarySort(Parameter<Boolean> bloomFilter, IndexSettings indexSettings, String fullName) {
+            if (bloomFilter.getValue() != null && indexSettings.getIndexSortConfig().hasPrimarySortOnField(fullName)) {
+                throw new IllegalArgumentException(
+                    "Parameter [bloom_filter] is not supported on [" + fullName + "], the primary index sort field"
+                );
+            }
         }
 
         /**

@@ -46,30 +46,41 @@ public class ColumnarDocValuesFormatSelectorTests extends ESTestCase {
     }
 
     public void testWriteVersionFollowsTheIndexVersionCreated() {
-        final IndexVersion justBefore = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX);
-        assertEquals(FormatVersion.BASELINE, ColumnarDocValuesFormatSelector.writeVersion(justBefore));
+        final IndexVersion beforeSkip = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX);
+        final IndexVersion beforeValuesLength = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_VALUES_LENGTH);
+        final IndexVersion beforeFilter = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER);
+        assertEquals(FormatVersion.BASELINE, ColumnarDocValuesFormatSelector.writeVersion(beforeSkip));
+        assertEquals(
+            FormatVersion.BASELINE,
+            ColumnarDocValuesFormatSelector.writeVersion(
+                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG, beforeSkip)
+            )
+        );
         assertEquals(
             FormatVersion.VERSION_SKIP_INDEX_PLAIN,
             ColumnarDocValuesFormatSelector.writeVersion(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX)
         );
-        final IndexVersion justBeforeValuesLength = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_VALUES_LENGTH);
         assertEquals(
             FormatVersion.VERSION_SKIP_INDEX_PLAIN,
             ColumnarDocValuesFormatSelector.writeVersion(
-                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX, justBeforeValuesLength)
+                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX, beforeValuesLength)
             )
         );
-        assertEquals(FormatVersion.CURRENT, ColumnarDocValuesFormatSelector.writeVersion(IndexVersions.COLUMNAR_VALUES_LENGTH));
+        assertEquals(
+            FormatVersion.VERSION_VALUES_LENGTH,
+            ColumnarDocValuesFormatSelector.writeVersion(IndexVersions.COLUMNAR_VALUES_LENGTH)
+        );
+        assertEquals(
+            FormatVersion.VERSION_VALUES_LENGTH,
+            ColumnarDocValuesFormatSelector.writeVersion(
+                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_VALUES_LENGTH, beforeFilter)
+            )
+        );
+        assertEquals(FormatVersion.CURRENT, ColumnarDocValuesFormatSelector.writeVersion(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER));
         assertEquals(
             FormatVersion.CURRENT,
             ColumnarDocValuesFormatSelector.writeVersion(
-                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_VALUES_LENGTH, IndexVersion.current())
-            )
-        );
-        assertEquals(
-            FormatVersion.BASELINE,
-            ColumnarDocValuesFormatSelector.writeVersion(
-                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG, justBefore)
+                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER, IndexVersion.current())
             )
         );
     }

@@ -1,0 +1,158 @@
+setup:
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: PUT
+          path: /{index}
+          capabilities: [ columnar_index_modes ]
+      cluster_features: ["mapper.columnar_string_field.bloom_filter_mapping_attribute"]
+      reason: "bloom_filter mapping parameter of keyword and ip fields"
+
+---
+"bloom_filter on keyword and ip fields in a columnar index":
+  - do:
+      indices.create:
+        index: test_bloom
+        body:
+          settings:
+            index.mode: columnar
+            number_of_shards: 1
+          mappings:
+            properties:
+              kw_on:
+                type: keyword
+                index: false
+                bloom_filter: true
+              kw_off:
+                type: keyword
+                index: false
+                bloom_filter: false
+              kw_default:
+                type: keyword
+                index: false
+              ip_on:
+                type: ip
+                index: false
+                bloom_filter: true
+              ip_off:
+                type: ip
+                index: false
+                bloom_filter: false
+              ip_default:
+                type: ip
+                index: false
+
+  - do:
+      indices.get_mapping:
+        index: test_bloom
+  - match: { test_bloom.mappings.properties.kw_on.bloom_filter: true }
+  - match: { test_bloom.mappings.properties.kw_off.bloom_filter: false }
+  - is_false: test_bloom.mappings.properties.kw_default.bloom_filter
+  - match: { test_bloom.mappings.properties.ip_on.bloom_filter: true }
+  - match: { test_bloom.mappings.properties.ip_off.bloom_filter: false }
+  - is_false: test_bloom.mappings.properties.ip_default.bloom_filter
+
+  - do:
+      bulk:
+        index: test_bloom
+        refresh: true
+        body:
+          - '{"index": {"_id": "1"}}'
+          - '{"kw_on": "alpha", "kw_off": "alpha", "kw_default": "alpha", "ip_on": "10.0.0.1", "ip_off": "10.0.0.1", "ip_default": "10.0.0.1"}'
+          - '{"index": {"_id": "2"}}'
+          - '{"kw_on": "beta", "kw_off": "beta", "kw_default": "beta", "ip_on": "10.0.0.2", "ip_off": "10.0.0.2", "ip_default": "10.0.0.2"}'
+          - '{"index": {"_id": "3"}}'
+          - '{"kw_on": "gamma", "kw_off": "gamma", "kw_default": "gamma", "ip_on": "192.168.1.3", "ip_off": "192.168.1.3", "ip_default": "192.168.1.3"}'
+  - is_false: errors
+
+  - do:
+      search:
+        index: test_bloom
+        body:
+          query: { term: { kw_on: "beta" } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+
+  - do:
+      search:
+        index: test_bloom
+        body:
+          query: { term: { kw_on: "absent" } }
+  - match: { hits.total.value: 0 }
+
+  - do:
+      search:
+        index: test_bloom
+        body:
+          query: { terms: { kw_on: ["alpha", "gamma", "absent"] } }
+  - match: { hits.total.value: 2 }
+
+  - do:
+      search:
+        index: test_bloom
+        body:
+          query: { term: { ip_on: "10.0.0.2" } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+
+  - do:
+      search:
+        index: test_bloom
+        body:
+          query: { term: { ip_on: "203.0.113.9" } }
+  - match: { hits.total.value: 0 }
+
+  - do:
+      search:
+        index: test_bloom
+        body:
+          query: { terms: { ip_on: ["10.0.0.1", "192.168.1.3", "203.0.113.9"] } }
+  - match: { hits.total.value: 2 }
+
+  # The fields that turn the filter off, or say nothing, answer the same queries.
+  - do:
+      search:
+        index: test_bloom
+        body:
+          query: { bool: { filter: [ { term: { kw_off: "beta" } }, { term: { kw_default: "beta" } }, { term: { ip_off: "10.0.0.2" } }, { term: { ip_default: "10.0.0.2" } } ] } }
+  - match: { hits.total.value: 1 }
+
+---
+"bloom_filter is rejected outside a columnar index mode":
+  - do:
+      catch: /Parameter \[bloom_filter\] is only supported in a columnar index mode/
+      indices.create:
+        index: test_bloom_standard
+        body:
+          mappings:
+            properties:
+              kw:
+                type: keyword
+                bloom_filter: true
+
+  - do:
+      catch: /Parameter \[bloom_filter\] is only supported in a columnar index mode/
+      indices.create:
+        index: test_bloom_standard
+        body:
+          mappings:
+            properties:
+              ip:
+                type: ip
+                bloom_filter: false
+
+---
+"bloom_filter is rejected on the primary index sort field":
+  - do:
+      catch: /Parameter \[bloom_filter\] is not supported on \[kw\], the primary index sort field/
+      indices.create:
+        index: test_bloom_sorted
+        body:
+          settings:
+            index.mode: columnar
+            index.sort.field: kw
+          mappings:
+            properties:
+              kw:
+                type: keyword
+                bloom_filter: true

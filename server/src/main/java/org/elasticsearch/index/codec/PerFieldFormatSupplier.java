@@ -476,6 +476,22 @@ public class PerFieldFormatSupplier {
         }
 
         /**
+         * The Bloom filter choice of the named field: its {@code bloom_filter} mapping parameter, else {@code false} when the field has
+         * an index, which answers its term queries, else {@code null}, which leaves the choice to the index setting.
+         */
+        @Nullable
+        private Boolean bloomFilterOf(final String field) {
+            if (mapperService.mappingLookup().getMapper(field) instanceof FieldMapper fieldMapper) {
+                final Boolean explicit = fieldMapper.columnarBloomFilter();
+                if (explicit != null) {
+                    return explicit;
+                }
+                return fieldMapper.fieldType().indexType().hasDenseIndex() ? Boolean.FALSE : null;
+            }
+            return null;
+        }
+
+        /**
          * How a string column is written, asked once per field by the codec. A field that is not stored as one is
          * never asked, and asking about one fails rather than guessing the options. The primary field of the index sort
          * has its plain column bounded by block, because the sort puts its values in order.
@@ -487,9 +503,11 @@ public class PerFieldFormatSupplier {
                     "field [" + field + "] is written as a ColumNAR string column but its mapper has no string options"
                 );
             }
-            final StringColumnOptions options = mapperService.getIndexSettings().getIndexSortConfig().hasPrimarySortOnField(field)
+            final IndexSettings indexSettings = mapperService.getIndexSettings();
+            // The primary sort field is in order, which its bounds already serve; a filter would not be written for it.
+            final StringColumnOptions options = indexSettings.getIndexSortConfig().hasPrimarySortOnField(field)
                 ? fieldOptions.withPlainSkipIndex(true)
-                : fieldOptions;
+                : fieldOptions.withMembershipFilter(indexSettings.columnarMembershipFilterBitsPerValue(bloomFilterOf(field)));
             if (mapperService.getIndexSettings().getMode() != IndexMode.VECTORDB_COLUMNAR) {
                 return options;
             }

@@ -14,6 +14,8 @@ import org.apache.lucene.search.TwoPhaseIterator;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
+import org.elasticsearch.columnar.membership.Hash64;
+import org.elasticsearch.columnar.membership.MembershipProbe;
 import org.elasticsearch.columnar.substrate.BytesSink;
 import org.elasticsearch.columnar.substrate.ColumnInputs;
 import org.elasticsearch.columnar.substrate.ColumnIterator;
@@ -38,6 +40,9 @@ public final class PlainStringColumnReader extends StringColumnReader {
     private final PlainValues.Reader values;
 
     private final boolean hasNullSlots;
+
+    /** The most terms of a set query that are put to the filters of the chunks, whatever the column holds. */
+    static final int ANY_OF_FILTER_MAX_TERMS = 256;
 
     private final StringColumnMetadata.Plain.Skipper skipper;
 
@@ -76,6 +81,25 @@ public final class PlainStringColumnReader extends StringColumnReader {
             Math.toIntExact(bounds.firstSlot(last)),
             Math.toIntExact(bounds.endSlot(last))
         );
+    }
+
+    /**
+     * Whether a query for {@code termCount} terms is put to the filters. A probe reads a bucket a term in each entry, and
+     * the more terms there are the likelier an entry holds one. Terms that are all held keep about {@code 1 - (1 - 1/e)^n}
+     * of {@code e} entries, so the filters pay while the terms are no more than the entries, which measured about even
+     * at twice that, and are capped where the probes alone cost too much.
+     */
+    private boolean filtersAnyOf(int termCount) {
+        return skipper != null && skipper.kind() == BloomSkip.ID && termCount <= Math.min(skipper.entryCount(), ANY_OF_FILTER_MAX_TERMS);
+    }
+
+    /** Whether the skip region proves that no value matches, which spares a window over the column. */
+    private boolean rulesOut(PlainSkipQuery query) throws IOException {
+        if (skipper == null) {
+            return false;
+        }
+        final PlainSkipKind.Reader bounds = PlainSkipKind.forId(skipper.kind()).newReader(skipper, numValues, skipIndex);
+        return bounds.nextCandidate(0, query) >= bounds.entryCount();
     }
 
     private ColumnIterator presenceWithin(PlainSkipQuery query) throws IOException {
@@ -230,9 +254,11 @@ public final class PlainStringColumnReader extends StringColumnReader {
     protected DocIdSetIterator unorderedMatches(BytesRef prefix, BytesRef exact) throws IOException {
         final BytesRef target = exact != null ? exact : prefix;
         final SlotWindow window = lengthWindow(target.length, exact != null ? target.length : Integer.MAX_VALUE);
-        final ColumnIterator presence = exact != null
-            ? presenceWithin(PlainSkipQuery.range(exact, true, exact, true))
-            : presenceWithin(PlainSkipQuery.prefix(prefix));
+        final PlainSkipQuery query = exact != null ? PlainSkipQuery.term(exact) : PlainSkipQuery.prefix(prefix);
+        if (rulesOut(query)) {
+            return DocIdSetIterator.empty();
+        }
+        final ColumnIterator presence = presenceWithin(query);
         final PlainRangePresence region = presence instanceof PlainRangePresence kept ? kept : null;
         final Slots candidates = slotsHeld(window, presence);
         final boolean settled = target.length == 0;
@@ -376,7 +402,21 @@ public final class PlainStringColumnReader extends StringColumnReader {
 
     @Override
     protected DocIdSetIterator unorderedAnyOfMatches(NavigableSet<BytesRef> terms, Set<BytesRef> membership) throws IOException {
-        final ColumnIterator presence = iterator();
+        final ColumnIterator presence;
+        if (filtersAnyOf(terms.size())) {
+            final long[] hashes = new long[terms.size()];
+            int at = 0;
+            for (BytesRef term : terms) {
+                hashes[at++] = Hash64.ofBytes(term);
+            }
+            final PlainSkipQuery query = PlainSkipQuery.anyOf(MembershipProbe.of(hashes));
+            if (rulesOut(query)) {
+                return DocIdSetIterator.empty();
+            }
+            presence = presenceWithin(query);
+        } else {
+            presence = iterator();
+        }
         final LastSeen lastSeen = new LastSeen();
         return TwoPhaseIterator.asDocIdSetIterator(new TwoPhaseIterator(presence) {
             @Override

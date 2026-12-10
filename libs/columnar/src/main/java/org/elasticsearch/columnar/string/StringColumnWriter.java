@@ -21,6 +21,7 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefBuilder;
 import org.apache.lucene.util.IOSupplier;
 import org.apache.lucene.util.IOUtils;
+import org.elasticsearch.columnar.membership.MembershipFilterBuilder;
 import org.elasticsearch.columnar.numeric.NumericBlockEncoder;
 import org.elasticsearch.columnar.numeric.NumericColumnMetadata;
 import org.elasticsearch.columnar.numeric.NumericColumnWriter;
@@ -183,7 +184,8 @@ public final class StringColumnWriter {
                         directory,
                         context,
                         outputs,
-                        options.enableSkipIndex() ? skipIndex : null
+                        options.enableSkipIndex() ? skipIndex : null,
+                        options.membershipBitsPerValue()
                     ),
                     vocabulary,
                     summaryPolicy,
@@ -206,8 +208,9 @@ public final class StringColumnWriter {
         final PlainValues.Metadata written;
         final SlotAddressing addressing;
         final StringColumnValues values = cursors.get();
+        final boolean filtersChunks = options.enablePlainSkipIndex() == false && options.membershipBitsPerValue() > 0;
         final PlainWritePlan plan = PlainWritePlan.of(
-            options.enablePlainSkipIndex(),
+            options.enablePlainSkipIndex() || filtersChunks,
             skipIndex != null,
             values.streamsValues(),
             values.mayBeSorted()
@@ -232,7 +235,7 @@ public final class StringColumnWriter {
         long nulls = 0;
         long valueAddress = 0;
         final PlainSkipKind.Writer bounds = plan.capturesBounds()
-            ? PlainSkipKind.forWriting().newWriter(directory, context, outputs.data().getName(), numValues)
+            ? plainSkipKind(options, filtersChunks, totals, skipIndex).newWriter(directory, context, outputs.data().getName(), numValues)
             : null;
         final StringColumnMetadata.Plain.Skipper skipper;
         boolean finished = false;
@@ -376,6 +379,26 @@ public final class StringColumnWriter {
     }
 
     /**
+     * The kind a plain column's skip region is written with: bounds of the chunks, which serve a column in term order,
+     * or filters of them, which serve a term query on any other. A filter holds the values a chunk can: as many as its
+     * bounds allow, and no more than the column has.
+     */
+    private static PlainSkipKind plainSkipKind(
+        StringColumnOptions options,
+        boolean filtersChunks,
+        StringColumnValues.Totals totals,
+        IndexOutput skipIndex
+    ) {
+        if (filtersChunks == false) {
+            return PlainSkipKind.forWriting();
+        }
+        final ChunkBounds chunks = options.sizes().plainChunks();
+        final long byBytes = totals.minLength() > 0 ? chunks.targetBytes() / totals.minLength() : Long.MAX_VALUE;
+        final long capacity = Math.min(Math.min(chunks.maxValues(), byBytes) + 1, totals.numValues());
+        return BloomSkip.forWriting(skipIndex, MembershipFilterBuilder.filterBytes(capacity, options.membershipBitsPerValue()), capacity);
+    }
+
+    /**
      * Writes the terms the survey summarised and how often it saw them, so a merge can work out a
      * vocabulary without reading this segment's values again. A column that stayed plain leaves one too:
      * the survey already ran, and the segment it merges into may be worth a dictionary where this one was
@@ -426,7 +449,8 @@ public final class StringColumnWriter {
         Directory directory,
         IOContext context,
         ColumnOutputs outputs,
-        IndexOutput skipIndex
+        IndexOutput skipIndex,
+        int membershipBitsPerValue
     ) throws IOException {
         final int numDocsWithField = totals.numDocsWithField();
         final long numValues = totals.numValues();
@@ -498,6 +522,11 @@ public final class StringColumnWriter {
                 skipIndex == null ? null : SkipIndexCodec.forId(SkipIndexCodec.MULTI_LEVEL_ID),
                 outputs
             );
+            // Escaped values go into Bloom filters in the skip index as they arrive, which lets the ordinal bounds stay
+            // with a column that has escapes: a reader finds the escapes of an interval by its filters.
+            final EscapeFilterWriter escapeFilters = skipIndex != null && membershipBitsPerValue > 0
+                ? new EscapeFilterWriter(skipIndex, membershipBitsPerValue)
+                : null;
             final StringColumnValues values = cursors.get();
             // As in the survey: a column in term order repeats each value, so the ordinal is almost
             // always the one before it. An escaped value still has its bytes staged individually.
@@ -575,6 +604,9 @@ public final class StringColumnWriter {
                         escapeTemp.writeVInt(value.length);
                         escapeTemp.writeBytes(value.bytes, value.offset, value.length);
                         escapes++;
+                        if (escapeFilters != null) {
+                            escapeFilters.add(doc, value);
+                        }
                     } else {
                         if (ordinal < previousOrdinalSeen) {
                             sorted = false;
@@ -587,6 +619,8 @@ public final class StringColumnWriter {
             }
             // One past the end, so the escapes in the last block can be counted like any other.
             ranks.add(escapes);
+            // Before the ordinals' bounds, which are written after everything else the pass puts in the skip index.
+            final EscapeFilters escapeFilterRegion = escapeFilters == null ? null : escapeFilters.finish();
             if (escapeTemp != null) {
                 escapeTemp.close();
                 escapeTemp = null;
@@ -612,8 +646,12 @@ public final class StringColumnWriter {
             }
             // One ordinal a slot, reached by value address: nothing asks the ordinals which document a slot
             // belongs to, and the string column already tables that, so they table nothing themselves.
-            // NOTE: a value that escapes has no ordinal to bound, and a column the reader bisects never scans its ordinals.
-            final boolean skipOrdinals = skipIndex != null && escapes == 0 && (sorted && SlotAddressing.NONE.equals(addressing)) == false;
+            // NOTE: an escaped value has no ordinal of its own, so a column with escapes keeps the bounds only when
+            // filters (membershipBitsPerValue > 0) tell a reader which intervals hold them. A column the reader bisects
+            // never scans its ordinals.
+            final boolean skipOrdinals = skipIndex != null
+                && (escapes == 0 || membershipBitsPerValue > 0)
+                && (sorted && SlotAddressing.NONE.equals(addressing)) == false;
             // Finished before the escapes are replayed: both write the data, and the ordinals' blocks have to
             // be whole before the escapes' chunks follow them.
             final NumericColumnMetadata ordinals = ordinalStream.finish(skipOrdinals, skipIndex);
@@ -635,7 +673,7 @@ public final class StringColumnWriter {
                 escapeRankBlockSize,
                 dictionarySize,
                 sorted
-            );
+            ).withEscapeFilters(skipOrdinals ? escapeFilterRegion : null);
         } finally {
             // Still open only when the pass failed partway; closed before it is deleted either way.
             IOUtils.closeWhileHandlingException(escapeTemp);

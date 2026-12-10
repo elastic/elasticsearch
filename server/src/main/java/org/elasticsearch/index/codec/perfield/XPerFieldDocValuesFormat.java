@@ -340,6 +340,11 @@ public abstract class XPerFieldDocValuesFormat extends DocValuesFormat {
         }
 
         @Override
+        public long bloomFilterBytes(FieldInfo field) throws IOException {
+            return fields.get(field.number) instanceof DocValuesDiskUsage diskUsage ? diskUsage.bloomFilterBytes(field) : 0L;
+        }
+
+        @Override
         public void close() throws IOException {
             IOUtils.close(formats.values());
         }

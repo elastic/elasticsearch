@@ -22,6 +22,7 @@ import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.columnar.ColumnarFormat;
 import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.common.lucene.Lucene;
+import org.elasticsearch.common.network.NetworkAddress;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.index.IndexMode;
@@ -509,12 +510,180 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
         );
         assertEquals(FormatVersion.BASELINE.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG));
         assertEquals(FormatVersion.VERSION_SKIP_INDEX_PLAIN.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX));
-        assertEquals(FormatVersion.CURRENT.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_VALUES_LENGTH));
+        assertEquals(FormatVersion.VERSION_VALUES_LENGTH.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_VALUES_LENGTH));
         assertThat(
             "only the newer index writes the bounds of its primary sort: " + bytes,
             bytes.get(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX),
             greaterThan(bytes.get(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG))
         );
+    }
+
+    public void testTheMembershipFilterSettingWritesFiltersAndKeepsTermQueriesExact() throws IOException {
+        assumeTrue("behind a feature flag", IndexSettings.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled());
+        // Several chunks of the default size, none of them in order.
+        final List<String> values = new ArrayList<>();
+        for (int doc = 0; doc < 40_000; doc++) {
+            values.add("k-" + Long.toHexString(randomLong()) + "-" + doc);
+        }
+        final Map<Boolean, Long> bytes = new LinkedHashMap<>();
+        for (boolean filtered : new boolean[] { false, true }) {
+            final String index = INDEX + "-filtered-" + filtered;
+            final Settings.Builder settings = Settings.builder()
+                .put(columnarSettings(IndexMode.COLUMNAR, true))
+                .put(
+                    IndexMetadata.SETTING_VERSION_CREATED,
+                    IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER, IndexVersion.current())
+                );
+            settings.put(IndexSettings.COLUMNAR_MEMBERSHIP_FILTER_ENABLED_SETTING.getKey(), filtered);
+            indicesAdmin().prepareCreate(index).setSettings(settings.put("index.compound_format", false)).setMapping("""
+                {
+                  "properties": {
+                    "kw": { "type": "keyword", "index": false, "doc_values": { "multi_value": false } }
+                  }
+                }""").get();
+            for (int from = 0; from < values.size(); from += 10_000) {
+                final BulkRequestBuilder bulk = client().prepareBulk();
+                for (int doc = from; doc < from + 10_000; doc++) {
+                    bulk.add(prepareIndex(index).setId(Integer.toString(doc)).setSource("kw", values.get(doc)));
+                }
+                final var response = bulk.get();
+                assertFalse(response.buildFailureMessage(), response.hasFailures());
+                indicesAdmin().prepareRefresh(index).get();
+            }
+            indicesAdmin().prepareForceMerge(index).setMaxNumSegments(1).get();
+            indicesAdmin().prepareRefresh(index).get();
+            assertKeywordFieldUsesColumnarFormat(index);
+            for (int i = 0; i < 10; i++) {
+                assertHitCount(client().prepareSearch(index).setQuery(QueryBuilders.termQuery("kw", randomFrom(values))), 1);
+            }
+            assertHitCount(client().prepareSearch(index).setQuery(QueryBuilders.termQuery("kw", "k-absent")), 0);
+            bytes.put(filtered, skipIndexBytes(index));
+        }
+        assertThat("filters sit in the skip index: " + bytes, bytes.get(true), greaterThan(bytes.get(false) + 10_000));
+    }
+
+    public void testTheBloomFilterMappingParameterWinsOverTheIndexSetting() throws IOException {
+        assumeTrue("behind a feature flag", IndexSettings.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled());
+        final List<String> values = new ArrayList<>();
+        for (int doc = 0; doc < 40_000; doc++) {
+            values.add("k-" + Long.toHexString(randomLong()) + "-" + doc);
+        }
+        // The index setting, then the parameter of field "a" and of field "b"; null leaves it out of the mapping.
+        final Map<String, Object[]> variants = new LinkedHashMap<>();
+        variants.put("both-on-by-default", new Object[] { null, null, null });
+        variants.put("a-off", new Object[] { null, false, null });
+        variants.put("both-off", new Object[] { null, false, false });
+        variants.put("index-off-b-on", new Object[] { false, null, true });
+        variants.put("index-off-both-off", new Object[] { false, null, null });
+        final Map<String, Long> bytes = new LinkedHashMap<>();
+        for (Map.Entry<String, Object[]> variant : variants.entrySet()) {
+            final String index = INDEX + "-bloom-param-" + variant.getKey();
+            final Settings.Builder settings = Settings.builder()
+                .put(columnarSettings(IndexMode.COLUMNAR, true))
+                .put(
+                    IndexMetadata.SETTING_VERSION_CREATED,
+                    IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER, IndexVersion.current())
+                )
+                .put("index.compound_format", false);
+            if (variant.getValue()[0] != null) {
+                settings.put(IndexSettings.COLUMNAR_MEMBERSHIP_FILTER_ENABLED_SETTING.getKey(), (Boolean) variant.getValue()[0]);
+            }
+            final StringBuilder mapping = new StringBuilder("{\"properties\": {");
+            for (int field = 0; field < 2; field++) {
+                final Object choice = variant.getValue()[field + 1];
+                mapping.append(field == 0 ? "" : ",")
+                    .append(field == 0 ? "\"a\"" : "\"b\"")
+                    .append(": { \"type\": \"keyword\", \"index\": false, \"doc_values\": { \"multi_value\": false }")
+                    .append(choice == null ? "" : ", \"bloom_filter\": " + choice)
+                    .append(" }");
+            }
+            mapping.append("}}");
+            indicesAdmin().prepareCreate(index).setSettings(settings).setMapping(mapping.toString()).get();
+            for (int from = 0; from < values.size(); from += 10_000) {
+                final BulkRequestBuilder bulk = client().prepareBulk();
+                for (int doc = from; doc < from + 10_000; doc++) {
+                    bulk.add(prepareIndex(index).setId(Integer.toString(doc)).setSource("a", values.get(doc), "b", values.get(doc)));
+                }
+                final var response = bulk.get();
+                assertFalse(response.buildFailureMessage(), response.hasFailures());
+                indicesAdmin().prepareRefresh(index).get();
+            }
+            indicesAdmin().prepareForceMerge(index).setMaxNumSegments(1).get();
+            indicesAdmin().prepareRefresh(index).get();
+            for (String field : List.of("a", "b")) {
+                for (int i = 0; i < 5; i++) {
+                    assertHitCount(client().prepareSearch(index).setQuery(QueryBuilders.termQuery(field, randomFrom(values))), 1);
+                }
+                assertHitCount(client().prepareSearch(index).setQuery(QueryBuilders.termQuery(field, "k-absent")), 0);
+            }
+            bytes.put(variant.getKey(), skipIndexBytes(index));
+        }
+        final long oneField = bytes.get("a-off");
+        assertEquals(
+            "a field that turns them on writes them under an index that turns them off: " + bytes,
+            oneField,
+            (long) bytes.get("index-off-b-on")
+        );
+        assertThat("a field that turns them off writes none: " + bytes, oneField, greaterThan(bytes.get("both-off") + 10_000));
+        assertThat(
+            "a field that says nothing follows the index: " + bytes,
+            bytes.get("both-on-by-default"),
+            greaterThan(oneField + 10_000)
+        );
+        assertEquals(
+            "fields that say nothing follow an index that turns them off: " + bytes,
+            bytes.get("both-off"),
+            bytes.get("index-off-both-off")
+        );
+    }
+
+    /** An ip field without points is a ColumNAR string column, so it gets the same filters and its term queries skip chunks. */
+    public void testAnIpFieldWithoutPointsWritesFiltersAndKeepsTermQueriesExact() throws IOException {
+        assumeTrue("behind a feature flag", IndexSettings.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled());
+        final List<String> values = new ArrayList<>();
+        for (int doc = 0; doc < 40_000; doc++) {
+            values.add(NetworkAddress.format(randomIp(randomBoolean())));
+        }
+        final Map<Boolean, Long> bytes = new LinkedHashMap<>();
+        for (boolean filtered : new boolean[] { false, true }) {
+            final String index = INDEX + "-ip-filtered-" + filtered;
+            final Settings.Builder settings = Settings.builder()
+                .put(columnarSettings(IndexMode.COLUMNAR, true))
+                .put(
+                    IndexMetadata.SETTING_VERSION_CREATED,
+                    // The filters are the later of the two versions this needs; the ip field came first.
+                    IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER, IndexVersion.current())
+                )
+                .put(IndexSettings.COLUMNAR_MEMBERSHIP_FILTER_ENABLED_SETTING.getKey(), filtered);
+            indicesAdmin().prepareCreate(index).setSettings(settings.put("index.compound_format", false)).setMapping("""
+                {
+                  "properties": {
+                    "ip": { "type": "ip", "index": false, "multi_value": false }
+                  }
+                }""").get();
+            for (int from = 0; from < values.size(); from += 10_000) {
+                final BulkRequestBuilder bulk = client().prepareBulk();
+                for (int doc = from; doc < from + 10_000; doc++) {
+                    bulk.add(prepareIndex(index).setId(Integer.toString(doc)).setSource("ip", values.get(doc)));
+                }
+                final var response = bulk.get();
+                assertFalse(response.buildFailureMessage(), response.hasFailures());
+                indicesAdmin().prepareRefresh(index).get();
+            }
+            indicesAdmin().prepareForceMerge(index).setMaxNumSegments(1).get();
+            indicesAdmin().prepareRefresh(index).get();
+            assertEquals(ColumnarFormat.NAME, docValuesFormat(index, "ip"));
+            for (int i = 0; i < 10; i++) {
+                final String present = randomFrom(values);
+                assertHitCount(
+                    client().prepareSearch(index).setQuery(QueryBuilders.termQuery("ip", present)),
+                    values.stream().filter(present::equals).count()
+                );
+            }
+            assertHitCount(client().prepareSearch(index).setQuery(QueryBuilders.termQuery("ip", "203.0.113.77")), 0);
+            bytes.put(filtered, skipIndexBytes(index));
+        }
+        assertThat("filters sit in the skip index: " + bytes, bytes.get(true), greaterThan(bytes.get(false) + 10_000));
     }
 
     private int columnarFormatVersion(String index) throws IOException {
@@ -940,12 +1109,16 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
 
     /** The doc-values format the {@code kw} field's values were written with in {@code index}. */
     private String keywordDocValuesFormat(String index) throws IOException {
+        return docValuesFormat(index, "kw");
+    }
+
+    private String docValuesFormat(String index, String field) throws IOException {
         final IndexShard shard = getInstanceFromNode(IndicesService.class).indexServiceSafe(resolveIndex(index)).getShard(0);
         try (Engine.Searcher searcher = shard.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
             String format = null;
             boolean found = false;
             for (LeafReaderContext leaf : searcher.getLeafContexts()) {
-                final FieldInfo fieldInfo = leaf.reader().getFieldInfos().fieldInfo("kw");
+                final FieldInfo fieldInfo = leaf.reader().getFieldInfos().fieldInfo(field);
                 if (fieldInfo != null && fieldInfo.getDocValuesType() != DocValuesType.NONE) {
                     final String leafFormat = fieldInfo.getAttribute("PerFieldDocValuesFormat.format");
                     if (found) {

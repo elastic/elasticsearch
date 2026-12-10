@@ -1,0 +1,147 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+package org.elasticsearch.columnar.string;
+
+import org.apache.lucene.index.CorruptIndexException;
+import org.apache.lucene.store.IndexInput;
+import org.apache.lucene.store.RandomAccessInput;
+import org.elasticsearch.columnar.membership.MembershipFilterBuilder;
+
+import java.io.IOException;
+
+/**
+ * Reads the region of {@link BloomSkip}. An entry is ruled out when its filter holds none of the values of a term query.
+ * Entries are in slot order but say nothing about the order of the values, so a query that is no term rules out none.
+ */
+final class BloomSkipReader implements PlainSkipKind.Reader {
+
+    private final RandomAccessInput region;
+    private final int entryCount;
+    private final long numValues;
+    private final int filterBytes;
+    private final long entryBytes;
+
+    BloomSkipReader(StringColumnMetadata.Plain.Skipper skipper, long numValues, IndexInput skipIndex) throws IOException {
+        this.entryCount = skipper.entryCount();
+        this.numValues = numValues;
+        final long room = skipIndex.length() - skipper.dataOffset();
+        if (skipper.dataOffset() < 0 || room < BloomSkip.HEADER_BYTES) {
+            throw new CorruptIndexException("plain skip filters at [" + skipper.dataOffset() + "] are outside the skip index", skipIndex);
+        }
+        this.filterBytes = skipIndex.randomAccessSlice(skipper.dataOffset(), BloomSkip.HEADER_BYTES).readInt(0);
+        if (filterBytes <= 0
+            || filterBytes > MembershipFilterBuilder.MAX_FILTER_BYTES
+            || filterBytes % MembershipFilterBuilder.BUCKET_BYTES != 0) {
+            throw new CorruptIndexException("plain skip filters of [" + filterBytes + "] bytes", skipIndex);
+        }
+        this.entryBytes = BloomSkip.entryBytes(filterBytes);
+        final long length = BloomSkip.HEADER_BYTES + entryCount * entryBytes;
+        if (length > room) {
+            throw new CorruptIndexException(
+                "plain skip filters at [" + skipper.dataOffset() + "] with [" + entryCount + "] entries are outside the skip index",
+                skipIndex
+            );
+        }
+        this.region = skipIndex.randomAccessSlice(skipper.dataOffset(), length);
+    }
+
+    @Override
+    public int entryCount() {
+        return entryCount;
+    }
+
+    @Override
+    public int firstDoc(int entry) throws IOException {
+        checkEntry(entry);
+        final int doc = region.readInt(entryPosition(entry) + BloomSkip.DOC_FIELD);
+        if (doc < 0) {
+            throw corrupt(entry, "the entry starts at the document [" + doc + "]");
+        }
+        return doc;
+    }
+
+    @Override
+    public long firstSlot(int entry) throws IOException {
+        checkEntry(entry);
+        final long slot = region.readLong(entryPosition(entry));
+        if (slot < 0 || slot >= numValues || (entry == 0 && slot != 0)) {
+            throw corrupt(entry, "the first slot is [" + slot + "] of [" + numValues + "]");
+        }
+        return slot;
+    }
+
+    @Override
+    public long endSlot(int entry) throws IOException {
+        final long first = firstSlot(entry);
+        final long end = entry + 1 < entryCount ? firstSlot(entry + 1) : numValues;
+        if (end <= first) {
+            throw corrupt(entry, "the entry ends at the slot [" + end + "] after starting at [" + first + "]");
+        }
+        return end;
+    }
+
+    @Override
+    public int entryOf(long slot) throws IOException {
+        int low = 0;
+        int high = entryCount - 1;
+        while (low < high) {
+            final int middle = (low + high + 1) >>> 1;
+            if (firstSlot(middle) <= slot) {
+                low = middle;
+            } else {
+                high = middle - 1;
+            }
+        }
+        if (slot < firstSlot(low) || slot >= endSlot(low)) {
+            throw corrupt(low, "the slot [" + slot + "] is outside the entry");
+        }
+        return low;
+    }
+
+    @Override
+    public boolean excludes(int entry, PlainSkipQuery query) throws IOException {
+        checkEntry(entry);
+        return query.membership() != null
+            && query.membership().mayContainAny(region, entryPosition(entry) + BloomSkip.ENTRY_HEADER_BYTES, filterBytes) == false;
+    }
+
+    @Override
+    public boolean includes(int entry, PlainSkipQuery query) {
+        return false;
+    }
+
+    @Override
+    public int nextCandidate(int fromEntry, PlainSkipQuery query) throws IOException {
+        int entry = Math.max(fromEntry, 0);
+        while (entry < entryCount && excludes(entry, query)) {
+            entry++;
+        }
+        return entry;
+    }
+
+    @Override
+    public int candidatesEnd(int fromEntry, PlainSkipQuery query) {
+        // The entries have no order, so any entry after this one may hold the term.
+        return entryCount;
+    }
+
+    private void checkEntry(int entry) throws CorruptIndexException {
+        if (entry < 0 || entry >= entryCount) {
+            throw new CorruptIndexException("plain skip entry [" + entry + "] is outside [0, " + entryCount + ")", region.toString());
+        }
+    }
+
+    private long entryPosition(int entry) {
+        return BloomSkip.HEADER_BYTES + entry * entryBytes;
+    }
+
+    private CorruptIndexException corrupt(int entry, String reason) {
+        return new CorruptIndexException("invalid plain skip entry [" + entry + "]: " + reason, region.toString());
+    }
+}

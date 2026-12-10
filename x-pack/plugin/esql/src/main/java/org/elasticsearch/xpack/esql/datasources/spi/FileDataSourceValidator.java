@@ -170,15 +170,14 @@ public class FileDataSourceValidator implements DataSourceValidator {
     private static final Set<String> DATASET_FIELDS_WITHOUT_FORMAT;
 
     /**
-     * Data source setting that asks for the data source's reads to go through the node's disk cache, when the node has one. A
-     * setting of the data source rather than of its storage client, so this validator owns it for every remote type: no query
-     * option can turn it on, and two data sources that differ only in it reach the same objects with the same identity.
+     * Dataset setting that asks for the dataset's reads to go through the node's disk cache, when the node has one. Whether to cache
+     * is a property of the data, not of the connection that reaches it, so it belongs to the dataset; no query option can turn it on.
      */
     public static final String CACHE_SETTING = "cache";
 
-    /** Whether data source settings, stored or as planning passed them on, ask for the cache. */
-    public static boolean cacheRequested(Map<String, ?> datasourceSettings) {
-        Object value = datasourceSettings == null ? null : datasourceSettings.get(CACHE_SETTING);
+    /** Whether the storage configuration planning passed on for a dataset asks for the cache. */
+    public static boolean cacheRequested(Map<String, ?> storageConfig) {
+        Object value = storageConfig == null ? null : storageConfig.get(CACHE_SETTING);
         return Boolean.TRUE.equals(value) || (value instanceof String s && Boolean.parseBoolean(s.trim().toLowerCase(Locale.ROOT)));
     }
 
@@ -501,7 +500,6 @@ public class FileDataSourceValidator implements DataSourceValidator {
                     }
                 }
             }
-            raw.remove(CACHE_SETTING);
             // Same split as PUT-as-update: non-secret stored fields as {@code raw}, secret names as preexisting keys.
             DataSourceConfiguration config = configFactory.apply(raw, existingSecretKeys);
             if (config == null) {
@@ -542,12 +540,6 @@ public class FileDataSourceValidator implements DataSourceValidator {
     @Override
     public Map<String, DataSourceSetting> validateDatasource(Map<String, Object> datasourceSettings, Set<String> existingSecretKeys) {
         Map<String, Object> settings = datasourceSettings == null ? Map.of() : datasourceSettings;
-        Boolean cache = null;
-        if (settings.containsKey(CACHE_SETTING)) {
-            cache = parseCacheSetting(settings.get(CACHE_SETTING));
-            settings = new HashMap<>(settings);
-            settings.remove(CACHE_SETTING);
-        }
         DataSourceConfiguration config = configFactory.apply(settings, existingSecretKeys);
         if (config instanceof FileDataSourceConfiguration fc && fc.isManagedIdentity() && managedIdentityEnabled.getAsBoolean() == false) {
             throw new ValidationException().addValidationError(FileDataSourceConfiguration.MANAGED_IDENTITY_DISABLED_MESSAGE);
@@ -561,26 +553,21 @@ public class FileDataSourceValidator implements DataSourceValidator {
             errors.throwIfValidationErrorsExist();
         }
         warnDeprecatedDatasourceKeys(settings);
-        Map<String, DataSourceSetting> stored = config != null ? config.toStoredSettings() : Map.of();
-        if (cache != null) {
-            stored = new HashMap<>(stored);
-            stored.put(CACHE_SETTING, new DataSourceSetting(cache, false));
-        }
-        return stored;
+        return config != null ? config.toStoredSettings() : Map.of();
     }
 
     private Boolean parseCacheSetting(Object value) {
         return parseCacheSetting(value, DatasetByteCache.FEATURE_FLAG.isEnabled(), supportedSchemes, type);
     }
 
-    /** The {@code cache} setting's value; refused with {@code featureFlag} off, as a setting no data source knows. */
+    /** The {@code cache} setting's value; refused with {@code featureFlag} off, as a setting no dataset knows. */
     static Boolean parseCacheSetting(Object value, boolean featureFlag, Set<String> supportedSchemes, String type) {
         if (featureFlag == false) {
             throw new ValidationException().addValidationError("unknown setting [" + CACHE_SETTING + "]");
         }
         if (supportedSchemes.contains("file")) {
             throw new ValidationException().addValidationError(
-                "setting [" + CACHE_SETTING + "] is not supported by data sources of type [" + type + "]: their files are on local disk"
+                "setting [" + CACHE_SETTING + "] is not supported by datasets of data sources of type [" + type + "]: their files are on local disk"
             );
         }
         if (value instanceof Boolean b) {
@@ -623,6 +610,18 @@ public class FileDataSourceValidator implements DataSourceValidator {
 
         if (datasetSettings == null) {
             datasetSettings = Map.of();
+        }
+
+        // The cache choice is the dataset's own setting whatever the format, so it is taken out before the per-format checks.
+        Boolean cache = null;
+        if (datasetSettings.containsKey(CACHE_SETTING)) {
+            try {
+                cache = parseCacheSetting(datasetSettings.get(CACHE_SETTING));
+            } catch (ValidationException e) {
+                errors.addValidationErrors(e.validationErrors());
+            }
+            datasetSettings = new HashMap<>(datasetSettings);
+            datasetSettings.remove(CACHE_SETTING);
         }
 
         Map<String, Object> settings = datasetSettings;
@@ -800,6 +799,9 @@ public class FileDataSourceValidator implements DataSourceValidator {
         }
 
         errors.throwIfValidationErrorsExist();
+        if (cache != null) {
+            result.put(CACHE_SETTING, cache);
+        }
         // New PUTs that omit schema_resolution store the cluster default (first_file_wins) so GET
         // and a later no-op PUT of that same body see the same map. Re-PUT of a legacy document that
         // still omits the key is a full replace and also stores first_file_wins. Cluster-state

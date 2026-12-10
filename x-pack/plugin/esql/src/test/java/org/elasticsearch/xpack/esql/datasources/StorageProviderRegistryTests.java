@@ -393,7 +393,7 @@ public class StorageProviderRegistryTests extends ESTestCase {
      * storage client is built, and the choice is part of the pooled provider's key, so a caching and a non-caching data source with
      * otherwise identical settings never share a provider.
      */
-    public void testOnlyADataSourceThatAsksIsCached() throws Exception {
+    public void testOnlyADatasetThatAsksIsCached() throws Exception {
         List<Map<String, Object>> seenByFactory = new ArrayList<>();
         try (NodeEnvironment environment = singlePathEnvironment()) {
             ThreadPool threadPool = new TestThreadPool(getTestName(), byteCachePools());
@@ -442,7 +442,7 @@ public class StorageProviderRegistryTests extends ESTestCase {
         }
     }
 
-    /** A data source that asks for the cache on a node without one reads from storage as before. */
+    /** A dataset that asks for the cache on a node without one reads from storage as before. */
     public void testAskingWithoutANodeCacheReadsFromStorage() throws IOException {
         try (StorageProviderRegistry registry = new StorageProviderRegistry(Settings.EMPTY)) {
             registry.registerFactory("stub", recordingFactory(new ArrayList<>()));
@@ -465,7 +465,7 @@ public class StorageProviderRegistryTests extends ESTestCase {
         return new EsqlPlugin().getExecutorBuilders(BYTE_CACHE_ON).toArray(ExecutorBuilder<?>[]::new);
     }
 
-    /** The settings planning passes on for a dataset of a data source with these settings. */
+    /** The storage configuration planning passes on for a dataset: its data source's settings, and its own cache choice. */
     private static Map<String, Object> datasource(Map<String, Object> settings) {
         return Map.of(ExternalSourceResolver.DATASOURCE_CONFIG_KEY, settings);
     }

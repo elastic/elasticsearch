@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.xpack.esql.datasources.spi.FileDataSourceValidator;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.cluster.metadata.AliasMetadata;
 import org.elasticsearch.cluster.metadata.DataSourceReference;
@@ -106,6 +107,42 @@ public class DatasetRewriterTests extends ESTestCase {
             paramValue(out, ExternalSourceResolver.CONFIG_SCHEMA_RESOLUTION),
             equalTo("union_by_name")
         );
+    }
+
+    /** The dataset's cache choice reaches the storage configuration, which the storage registry reads, and not the query options. */
+    public void testDatasetCacheChoiceGoesToTheStorageConfiguration() {
+        for (Map<String, DataSourceSetting> parentSettings : List.of(
+            Map.of("region", new DataSourceSetting("us-east-1", false)),
+            Map.<String, DataSourceSetting>of()
+        )) {
+            DataSource parent = dataSource("s3_parent", parentSettings);
+            Dataset dataset = new Dataset(
+                "logs",
+                new DataSourceReference("s3_parent"),
+                "s3://logs/*.parquet",
+                null,
+                Map.of("format", "parquet", FileDataSourceValidator.CACHE_SETTING, true)
+            );
+            ProjectMetadata project = projectWith(Map.of("s3_parent", parent), Map.of("logs", dataset));
+
+            UnresolvedExternalRelation out = (UnresolvedExternalRelation) rewrite(relationOf("logs"), project);
+
+            assertThat(datasourceParamValue(out, FileDataSourceValidator.CACHE_SETTING), equalTo(true));
+            assertFalse(out.config().containsKey(FileDataSourceValidator.CACHE_SETTING));
+            assertTrue(FileDataSourceValidator.cacheRequested(ExternalSourceResolver.storageConfig(out.config())));
+        }
+    }
+
+    /** A dataset that does not ask for the cache adds nothing to the storage configuration. */
+    public void testDatasetWithoutCacheChoiceLeavesTheStorageConfigurationAlone() {
+        DataSource parent = dataSource("s3_parent", Map.of());
+        Dataset dataset = new Dataset("logs", new DataSourceReference("s3_parent"), "s3://logs/*.parquet", null, Map.of("format", "parquet"));
+        ProjectMetadata project = projectWith(Map.of("s3_parent", parent), Map.of("logs", dataset));
+
+        UnresolvedExternalRelation out = (UnresolvedExternalRelation) rewrite(relationOf("logs"), project);
+
+        assertFalse(out.config().containsKey(ExternalSourceResolver.DATASOURCE_CONFIG_KEY));
+        assertFalse(FileDataSourceValidator.cacheRequested(ExternalSourceResolver.storageConfig(out.config())));
     }
 
     public void testRemovedParquetDatasetSettingsAreStrippedOnRewrite() {

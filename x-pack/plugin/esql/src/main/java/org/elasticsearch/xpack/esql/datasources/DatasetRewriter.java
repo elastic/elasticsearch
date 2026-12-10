@@ -27,6 +27,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceSetting;
+import org.elasticsearch.xpack.esql.datasources.spi.FileDataSourceValidator;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.LinkedIndexPattern;
@@ -767,6 +768,17 @@ public final class DatasetRewriter {
             // region is a dataset-level key; a data-source-level value is never inherited.
             dsSettings.remove("region");
             merged.put(ExternalSourceResolver.DATASOURCE_CONFIG_KEY, dsSettings);
+        }
+        // Whether to read through the node's disk cache is the dataset's choice, but the storage registry is what acts on it, and
+        // it reads the storage configuration. Moving the choice there also keeps it out of the format and query options, where it
+        // would be refused as unknown.
+        Object cache = merged.remove(FileDataSourceValidator.CACHE_SETTING);
+        if (cache != null) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> storage = (Map<String, Object>) merged.get(ExternalSourceResolver.DATASOURCE_CONFIG_KEY);
+            storage = storage == null ? new HashMap<>() : storage;
+            storage.put(FileDataSourceValidator.CACHE_SETTING, cache);
+            merged.put(ExternalSourceResolver.DATASOURCE_CONFIG_KEY, storage);
         }
         // Attach dataset context so operators can annotate classified failures without the full path.
         // Stripped from storageConfig() before reaching any provider; never sent to the object store.

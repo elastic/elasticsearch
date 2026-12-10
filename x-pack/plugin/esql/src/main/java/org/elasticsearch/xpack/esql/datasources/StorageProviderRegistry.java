@@ -287,8 +287,9 @@ public class StorageProviderRegistry implements Closeable {
         // Flatten the _datasource sub-map and decrypt any encrypted secrets here, so every provider
         // construction path gets plaintext credentials regardless of how it assembled its config.
         config = ExternalSourceResolver.storageConfig(config);
-        // Caching is the data source's choice. No provider claims the key, so planning rejects it as a query option and it
-        // reaches here only from a data source's settings; it is taken out so the storage client never sees it.
+        // Caching is the dataset's choice, which planning moves into the storage configuration. No provider claims the key, so
+        // planning rejects it as a query option and it reaches here only from a dataset; it is taken out so the storage client
+        // never sees it.
         boolean cached = FileDataSourceValidator.cacheRequested(config) && readsThroughCache(normalizedScheme);
         if (config != null && config.containsKey(FileDataSourceValidator.CACHE_SETTING)) {
             config = new HashMap<>(config);
@@ -322,7 +323,7 @@ public class StorageProviderRegistry implements Closeable {
         // reuse the same cloud client and connection pool instead of constructing a new one.
         // The cache key uses the stripped config so framework-only keys (e.g. format) don't
         // produce spurious cache misses.
-        // Whether reads go through the cache is part of the key, so a data source that caches never shares a provider with one that
+        // Whether reads go through the cache is part of the key, so a dataset that caches never shares a provider with one that
         // does not.
         Map<String, Object> factoryConfig = storageConfig == null ? Map.of() : storageConfig;
         Map<String, Object> keyConfig = factoryConfig;
@@ -392,7 +393,7 @@ public class StorageProviderRegistry implements Closeable {
     }
 
     /**
-     * Whether a data source that asks for caching reads through the node's cache: only when the node has one with room in it, and never
+     * Whether a dataset that asks for caching reads through the node's cache: only when the node has one with room in it, and never
      * for local files, which are on disk already and whose reads are not conditional on the version the cache key carries.
      */
     private boolean readsThroughCache(String scheme) {

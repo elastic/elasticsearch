@@ -38,6 +38,20 @@ public class EsqlColumnProjectionTests extends ESTestCase {
         assertThat(EsqlColumnProjection.neededColumns(TIME, job), equalTo(List.of(TIME, "doc_count")));
     }
 
+    public void testNeededColumnsShouldKeepTheCategorizationFieldAndSkipTheGeneratedMlCategory() {
+        Detector.Builder detector = new Detector.Builder("count", null);
+        detector.setByFieldName(AnalysisConfig.ML_CATEGORY_FIELD);
+        AnalysisConfig.Builder analysisConfig = new AnalysisConfig.Builder(List.of(detector.build()));
+        analysisConfig.setBucketSpan(TimeValue.timeValueMinutes(5));
+        analysisConfig.setCategorizationFieldName("message");
+        Job.Builder builder = new Job.Builder("job-1");
+        builder.setAnalysisConfig(analysisConfig);
+        builder.setDataDescription(new DataDescription.Builder().setTimeField(TIME));
+
+        // mlcategory is created by the job, so it is never a column of the query output.
+        assertThat(EsqlColumnProjection.neededColumns(TIME, builder.build(new Date())), equalTo(List.of(TIME, "message")));
+    }
+
     public void testOfShouldKeepTheNeededColumnsWhenTheOutputHasMoreAndEveryNeededColumnIsThere() {
         List<String> needed = List.of(TIME, "bytes");
 

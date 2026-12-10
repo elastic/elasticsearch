@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.ml.datafeed.extractor.esql;
 
 import org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.EsqlQueryParam;
+import org.elasticsearch.xpack.core.ml.job.config.AnalysisConfig;
 import org.elasticsearch.xpack.core.ml.job.config.Job;
 
 import java.util.ArrayList;
@@ -38,9 +39,10 @@ record EsqlColumnProjection(List<String> columns) {
         columns = List.copyOf(columns);
     }
 
-    /** The time field, then the analysis fields of the job in sorted order. */
+    /** The time field, then the analysis fields of the job that the query outputs, in sorted order. */
     static List<String> neededColumns(String timeField, Job job) {
         Set<String> analysisFields = new TreeSet<>(job.getAnalysisConfig().analysisFields());
+        analysisFields.removeAll(AnalysisConfig.AUTO_CREATED_FIELDS);
         assert analysisFields.contains(timeField) == false : "job validation rejects the time field as analysis field";
         List<String> needed = new ArrayList<>(analysisFields.size() + 1);
         needed.add(timeField);

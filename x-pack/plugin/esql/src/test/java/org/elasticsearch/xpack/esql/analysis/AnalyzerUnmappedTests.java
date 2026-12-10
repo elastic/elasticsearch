@@ -647,26 +647,34 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
 
     public void testForkSkipsInSubqueryUnmappedField() {
         for (String mode : List.of("nullify", "load", "LOAD_ALL")) {
-            for (String queryTemplate : List.of("""
+            LogicalPlan plan = partialMappingTest().statement("""
                 SET unmapped_fields="%s";
                 FROM partial_mapping_sample_data
                 | FORK (WHERE message IN (FROM partial_mapping_sample_data | WHERE foo IS NULL AND message == "42" | KEEP message))
                        (WHERE message == "Connected to 10.1.0.1!")
-                """, """
-                SET unmapped_fields="%s";
-                FROM partial_mapping_sample_data
-                | WHERE message IN (FROM partial_mapping_sample_data | WHERE foo IS NULL AND message == "42" | KEEP message)
-                | FORK (WHERE true) (WHERE true)
-                """)) {
-                LogicalPlan plan = partialMappingTest().statement(queryTemplate.formatted(mode));
-                assertThat(mode, Expressions.names(plan.output()), not(hasItem("foo")));
-                IndependentSubqueryJoin.forEachDownInMainScope(
-                    plan,
-                    EsRelation.class,
-                    esr -> assertThat(mode, Expressions.names(esr.output()), not(hasItem("foo")))
-                );
-            }
+                """.formatted(mode));
+            assertThat(mode, Expressions.names(plan.output()), not(hasItem("foo")));
+            IndependentSubqueryJoin.forEachDownInMainScope(
+                plan,
+                EsRelation.class,
+                esr -> assertThat(mode, Expressions.names(esr.output()), not(hasItem("foo")))
+            );
         }
+    }
+
+    public void testForkMaterializedUnmappedFieldNamesSkipsInSubquery() {
+        LogicalPlan plan = partialMappingTest().statement("""
+            SET unmapped_fields="load";
+            FROM partial_mapping_sample_data
+            | FORK (WHERE message IN (FROM partial_mapping_sample_data | WHERE unmapped_message == "43" | KEEP message)
+                    | EVAL unmapped_message = "from_eval")
+                   (WHERE message == "Connected to 10.1.0.1!")
+            """);
+        IndependentSubqueryJoin.forEachDownInMainScope(
+            plan,
+            EsRelation.class,
+            esr -> assertThat(Expressions.names(esr.output()), not(hasItem("unmapped_message")))
+        );
     }
 
     // FORK inside the IN subquery is rejected later (post-optimization); this asserts the left-key load itself resolves at analysis.

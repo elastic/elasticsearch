@@ -10,6 +10,7 @@
 package org.elasticsearch.index.mapper;
 
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
+import org.apache.lucene.document.SortedNumericDocValuesField;
 import org.apache.lucene.index.IndexableField;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
@@ -60,7 +61,7 @@ public class DocValuesParameterTests extends MapperServiceTestCase {
     // root field; multi-fields (never in _source) are exempt.
     // -----------------------------------------------------------------------
 
-    public void testColumnarEnabledFalseObjectIsLossy() throws IOException {
+    public void testColumnarEnabledFalseObjectIsForciblyPersisted() throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
         DocumentMapper mapper = createMapperService(settings, mapping(b -> {
             b.startObject("meta");
@@ -74,12 +75,22 @@ public class DocValuesParameterTests extends MapperServiceTestCase {
             b.field("b", 1);
             b.endObject();
         }));
-        // The disabled subtree is dropped (lossy) in columnar: it is neither stored as _ignored_source nor given any
+        // The disabled subtree is not dropped in columnar: it is given a
         // doc values, so columnar never needs the generic source fallback for it.
-        for (org.apache.lucene.index.IndexableField f : doc.rootDoc().getFields()) {
-            assertNotEquals("disabled object stored as _ignored_source: " + f.name(), IgnoredSourceFieldMapper.NAME, f.name());
-            assertFalse("field materialized from disabled subtree: " + f.name(), f.name().startsWith("meta"));
-        }
+        assertEquals(
+            "disable is ignored, the [meta.a] field is stored in doc value",
+            ColumnarBinaryDocValuesField.class,
+            doc.rootDoc().getField("meta.a").getClass()
+        );
+        assertEquals(
+            "disable is ignored, the [meta.b] field is stored in doc value",
+            SortedNumericDocValuesField.class,
+            doc.rootDoc().getField("meta.b").getClass()
+        );
+        assertWarnings(
+            "[enabled: false] is not supported on object [meta] in [columnar] index mode and is ignored; the setting is removed"
+                + " from the mapping"
+        );
     }
 
     public void testColumnarRejectsDocValuesFalseOnRootFieldBeforeNoOpGate() {

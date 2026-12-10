@@ -86,7 +86,11 @@ public class DatasetByteCacheTests extends ESTestCase {
             Settings settings = Settings.builder().put(DatasetByteCache.REGION_SIZE.getKey(), value).build();
             IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> DatasetByteCache.REGION_SIZE.get(settings));
             assertThat(value, e.getCause(), instanceOf(SettingsException.class));
-            assertThat(value, e.getCause().getMessage(), containsString("setting [esql.external.cache.region_size] must be greater than zero"));
+            assertThat(
+                value,
+                e.getCause().getMessage(),
+                containsString("setting [esql.external.cache.region_size] must be greater than zero")
+            );
         }
         Settings settings = Settings.builder().put(DatasetByteCache.REGION_SIZE.getKey(), "64kb").build();
         assertEquals(ByteSizeValue.ofKb(64), DatasetByteCache.REGION_SIZE.get(settings));

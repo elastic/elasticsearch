@@ -711,6 +711,20 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
                     index("ne_rt_cast_c", IndexMode.STANDARD, field("id", "keyword"), field("items", "nested"), field("items.calc", "long"))
                 )
             )
+            .addIndex(
+                "ne_price",
+                resolution(
+                    "ne_price",
+                    index(
+                        "ne_price",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.sku", "keyword"),
+                        field("items.price", "double")
+                    )
+                )
+            )
             .addIndex("ne_ts", resolution("ne_ts", timeSeriesIndex()))
             .addLookupIndex(
                 "ne_lookup",

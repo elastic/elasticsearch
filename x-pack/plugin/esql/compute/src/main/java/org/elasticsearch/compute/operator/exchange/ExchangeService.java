@@ -259,6 +259,18 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     }
 
     /**
+     * Drops a sink that a {@code sourcesFinished} fetch has already finished. Idempotent: a completion listener may have
+     * removed it, and both the reply path and the post-fetch path call this. The failure is null so listeners are not
+     * notified again.
+     */
+    private void unregisterFinishedSink(String exchangeId) {
+        ExchangeSinkHandler current = sinks.get(exchangeId);
+        if (current != null && current.isFinished()) {
+            finishSinkHandler(exchangeId, null);
+        }
+    }
+
+    /**
      * Opens a remote sink handler on the remote node for the given session ID.
      */
     public static void openExchange(
@@ -400,14 +412,14 @@ public final class ExchangeService extends AbstractLifecycleComponent {
                 // window must still see the marker rather than a sink that was never opened.
                 if (request.sourcesFinished()) {
                     rememberSourcesFinished(request.exchangeId());
+                    // Unregister before the reply. RemoteSink.close returns when this response arrives, and the sink
+                    // must already be gone. notifyListeners may complete the listener on another thread after
+                    // fetchPageAsync returns, so the same removal runs again below.
+                    listener = ActionListener.runBefore(listener, () -> unregisterFinishedSink(exchangeId));
                 }
                 sinkHandler.fetchPageAsync(request.sourcesFinished(), listener);
                 if (request.sourcesFinished()) {
-                    ExchangeSinkHandler current = sinks.get(exchangeId);
-                    // Null failure: the buffer is already finished, and onFailure would notify listeners again.
-                    if (current != null && current.isFinished()) {
-                        finishSinkHandler(exchangeId, null);
-                    }
+                    unregisterFinishedSink(exchangeId);
                 }
             }
         }

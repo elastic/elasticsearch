@@ -154,7 +154,8 @@ public class SearchExecutionContext extends QueryRewriteContext {
     private SliceSelection sliceSelection = SliceSelection.UNSPECIFIED;
     private boolean rewriteToNamedQueries = false;
 
-    private final Integer requestSize;
+    @Nullable
+    private Integer requestSize;
     private final MapperMetrics mapperMetrics;
     private final ShardSearchStats shardSearchStats;
     @Nullable
@@ -825,8 +826,23 @@ public class SearchExecutionContext extends QueryRewriteContext {
         return searcher;
     }
 
+    /**
+     * The number of documents the request asks this shard for, or {@code null} if it is not known. Queries that have to pick
+     * how many documents to match, such as a kNN query without an explicit {@code k}, size themselves from it.
+     */
+    @Nullable
     public Integer requestSize() {
         return requestSize;
+    }
+
+    /**
+     * Sets the number of documents the request asks this shard for. A search request knows its size when the context is
+     * created, so it passes it to the constructor. This is for a caller that builds the context without a search source and
+     * learns the size from elsewhere, as ES|QL does from the {@code LIMIT} of the plan it runs on the shard. It must be called
+     * before any query is built with this context.
+     */
+    public void setRequestSize(@Nullable Integer requestSize) {
+        this.requestSize = requestSize;
     }
 
     /**

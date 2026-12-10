@@ -894,7 +894,7 @@ public class DatafeedJobTests extends ESTestCase {
             mockLog.assertAllExpectationsMatched();
         }
 
-        String expectedMessage = "The ES|QL datafeed query for [1970-01-01T00:00:00.100Z, 1970-01-01T00:00:00.200Z) returned "
+        String expectedMessage = "Within [1970-01-01T00:00:00.100Z, 1970-01-01T00:00:00.200Z) at least one ES|QL datafeed query returned "
             + EsqlDataExtractor.INJECTED_ROW_LIMIT
             + " rows, which is its row limit. Rows beyond the limit were not retrieved. "
             + "Add a WHERE filter to reduce the rows per window. "

@@ -105,7 +105,19 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         assertThat(first.rowCount(), equalTo(5_000L));
         // A bucket at the minimum window length is not split, because its rows must come from one query.
         assertThat(esql.reads, contains(new SearchInterval(0, 2 * SPAN), new SearchInterval(0, SPAN), new SearchInterval(SPAN, 2 * SPAN)));
-        assertThat(extractor.getIncompleteSearchInterval().get(), equalTo(new SearchInterval(0, SPAN)));
+        // Both buckets are truncated, so the interval covers both.
+        assertThat(extractor.getIncompleteSearchInterval().get(), equalTo(new SearchInterval(0, 2 * SPAN)));
+    }
+
+    public void testTruncatedWindowsAroundACompleteWindowShouldReportTheCoveringInterval() throws IOException {
+        FakeEsql esql = new FakeEsql((start, end) -> manyRows(start, start == SPAN ? 10 : 5_000));
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 3 * SPAN, 5_000);
+
+        while (extractor.hasNext()) {
+            extractor.next();
+        }
+
+        assertThat(extractor.getIncompleteSearchInterval().get(), equalTo(new SearchInterval(0, 3 * SPAN)));
     }
 
     public void testRawBucketOverRowLimitShouldBeReadInHalves() throws IOException {
@@ -188,6 +200,7 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         Result result = extractor.next();
 
         assertThat(result.data().isPresent(), equalTo(false));
+        assertThat(result.searchInterval(), equalTo(new SearchInterval(0, 2000 * SPAN)));
         assertThat(esql.reads, empty());
         assertThat(extractor.hasNext(), equalTo(false));
     }
@@ -211,7 +224,10 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         EsqlWindowedDataExtractor extractor = extractor(new FakeEsql((start, end) -> List.of(start)), 0, SPAN, 10_000);
         extractor.cancel();
 
-        assertThat(extractor.next().data().isPresent(), equalTo(false));
+        Result result = extractor.next();
+
+        assertThat(result.data().isPresent(), equalTo(false));
+        assertThat(result.searchInterval(), equalTo(new SearchInterval(0, 0)));
     }
 
     public void testFailedReadThrowsAndLeavesNoIncompleteInterval() {

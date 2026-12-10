@@ -91,8 +91,8 @@ public interface DataExtractor {
     }
 
     /**
-     * An interval in which a query was truncated, or empty if none was. The chunked extractor reports the smallest interval covering
-     * every truncated chunk. The ES|QL windowed extractor reports only the first truncated window.
+     * An interval in which a query was truncated, or empty if none was. It is the smallest interval covering every truncated chunk or
+     * window; complete ones between them may fall inside it.
      */
     default Optional<SearchInterval> getIncompleteSearchInterval() {
         return Optional.empty();

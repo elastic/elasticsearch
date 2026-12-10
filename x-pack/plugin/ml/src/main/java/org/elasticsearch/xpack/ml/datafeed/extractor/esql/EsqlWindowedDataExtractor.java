@@ -117,13 +117,17 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
                 emptyWindowsSinceProbe = 0;
             }
             // A window at its minimum length that reaches the row limit is posted in part.
-            if (documents.size() >= rowLimit && incompleteInterval.isEmpty()) {
-                incompleteInterval = Optional.of(window);
+            if (documents.size() >= rowLimit) {
+                // Windows are posted in time order, so the interval grows to the end of the latest truncated window.
+                incompleteInterval = Optional.of(
+                    incompleteInterval.map(first -> new SearchInterval(first.startMs(), window.endMs())).orElse(window)
+                );
             }
             return new EsqlResult(window, toStream(documents), linkedClusterStates, documents.size());
         }
-        // Cancelled: the rows read are dropped, so the result covers no bucket.
-        return new EsqlResult(new SearchInterval(context.start(), context.start()), Optional.empty(), linkedClusterStates, 0);
+        // A cancelled read drops its rows, so it covers no bucket. Otherwise the summary found no rows in the range.
+        SearchInterval covered = new SearchInterval(context.start(), cancelled ? context.start() : context.end());
+        return new EsqlResult(covered, Optional.empty(), linkedClusterStates, 0);
     }
 
     /**
@@ -263,7 +267,7 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
         return linkedClusterStates;
     }
 
-    /** The first window that holds as many rows as one window allows. */
+    /** The smallest interval covering every window that holds as many rows as one window allows. */
     @Override
     public Optional<SearchInterval> getIncompleteSearchInterval() {
         return incompleteInterval;

@@ -122,6 +122,18 @@ public class EsqlWindowPlannerTests extends ESTestCase {
         assertThat(planner.next(), equalTo(new SearchInterval(SPAN, 100 * SPAN)));
     }
 
+    public void testSparseFirstHalfThenDenseSecondHalfShouldKeepTheHalvedLengthInTheNextBucket() {
+        EsqlWindowPlanner planner = new EsqlWindowPlanner(0, 2 * SPAN, SPAN, true, 1000 * SPAN, 1);
+        planner.next();
+        planner.splitCurrent();
+        SearchInterval first = planner.next();
+        planner.onWindowRead(first, 100, 10_000);
+        SearchInterval second = planner.next();
+        planner.onWindowRead(second, 6_000, 10_000);
+        // The dense half shows that a full bucket would reach the limit again.
+        assertThat(planner.next(), equalTo(new SearchInterval(SPAN, SPAN + SPAN / 2)));
+    }
+
     public void testSubBucketWindowShouldEstimateRowsPerBucketFromItsLength() {
         EsqlWindowPlanner planner = new EsqlWindowPlanner(0, 100 * SPAN, SPAN, true, 1000 * SPAN, 1);
         planner.next();

@@ -3446,6 +3446,11 @@ public class DenseVectorFieldMapper extends FieldMapper {
             return bits;
         }
 
+        /**
+         * Whether fields with these options are written with an ASH format rather than OSQ. Both the mapper and
+         * {@code DiskBBQPlugin} choose the format through this method, so that the bits a field is written with and
+         * the bits its queries expect stay in agreement.
+         */
         public boolean usesAshFormat() {
             return quantizationType == QuantizationType.ASH
                 && ASH_QUANTIZATION_FEATURE_FLAG.isEnabled()

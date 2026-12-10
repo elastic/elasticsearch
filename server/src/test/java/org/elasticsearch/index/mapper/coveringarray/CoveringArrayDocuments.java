@@ -86,66 +86,119 @@ final class CoveringArrayDocuments {
         this.type = field.type();
     }
 
-    /** Every value shape that applies to the field's type, each with random contents and a strictly decreasing timestamp. */
-    List<Input> generate() {
-        List<Input> docs = new ArrayList<>();
-        List<Object> v = distinctValues();
-        docs.add(new Input("absent", new LinkedHashMap<>(), outcome(false, true)));
-        docs.add(new Input("null", doc(null), outcome(false, true)));
-        docs.add(new Input("single", doc(v.get(0)), Outcome.INDEXED));
-        // a one-element array carries no shape information, so strict columnar rebuilds it as the scalar
-        docs.add(new Input("single_element_array", doc(listOf(v.get(0))), Outcome.INDEXED));
-        docs.add(new Input("array", doc(listOf(v.get(0), v.get(1), v.get(2))), outcome(true, false)));
-        docs.add(new Input("array_duplicates", doc(listOf(v.get(0), v.get(0), v.get(1))), outcome(true, false)));
-        // nullability=false rejects a null or absent field, not a null element inside an array (see DocumentParserContext)
-        docs.add(new Input("array_with_null", doc(listOf(v.get(0), null, v.get(1))), outcome(true, false)));
-        docs.add(new Input("empty_array", doc(listOf()), outcome(false, true)));
-        docs.add(new Input("nested_array", doc(listOf(listOf(v.get(0)), listOf(v.get(1), v.get(2)))), outcome(true, false)));
-        docs.add(new Input("long_array", doc(longArray(v)), outcome(true, false)));
-        if (edgeValues().isEmpty() == false) {
-            docs.add(new Input("edge", doc(randomFrom(edgeValues())), Outcome.INDEXED));
-        }
-        if (IGNORE_MALFORMED_TYPES.contains(type)) {
-            docs.add(new Input("malformed", doc("not-a-" + type), malformedKept() ? Outcome.INDEXED : Outcome.REJECTED));
-        }
-        if (NUMERIC_TYPES.contains(type) || type.equals("boolean")) {
-            docs.add(new Input("as_string", doc(String.valueOf(v.get(1))), Outcome.INDEXED));
-        }
-        if (type.equals("keyword") || type.equals("text")) {
-            docs.add(new Input("empty_string", doc(""), Outcome.INDEXED));
-        }
-        if (field.inObject()) {
-            // the field repeated across the elements of an object array is one multi-valued field once the object is flattened
-            Map<String, Object> objectArray = new LinkedHashMap<>();
-            objectArray.put(OBJECT, listOf(doc(v.get(0)), doc(v.get(1))));
-            docs.add(new Input("object_array", doc(listOf(v.get(0), v.get(1))), outcome(true, false), objectArray));
-            Map<String, Object> dotted = new LinkedHashMap<>();
-            dotted.put(OBJECT + "." + FIELD, v.get(0));
-            docs.add(new Input("dotted_path", doc(v.get(0)), Outcome.INDEXED, dotted));
-        }
-
-        // the siblings sit next to the field, so the dynamic setting they resolve to decides whether they are accepted
-        boolean rejected = field.siblingDynamic().equals("strict");
-
-        // an unmapped empty object produces no leaf, so the dynamic setting is the only thing that decides whether it is accepted
-        Map<String, Object> withEmptySibling = doc(v.get(2));
-        withEmptySibling.put(EMPTY_OBJECT_SIBLING, new LinkedHashMap<>());
-        docs.add(new Input("unmapped_empty_object_sibling", withEmptySibling, rejected ? Outcome.REJECTED : Outcome.INDEXED));
-
+    /**
+     * Every value shape, in the order {@link #generate()} sends them; the read oracles index them in this order. The parity class has a
+     * test method per shape.
+     */
+    static final List<String> SHAPES = List.of(
+        "absent",
+        "null",
+        "single",
+        "single_element_array",
+        "array",
+        "array_duplicates",
+        "array_with_null",
+        "empty_array",
+        "nested_array",
+        "long_array",
+        "edge",
+        "malformed",
+        "as_string",
+        "empty_string",
+        "object_array",
+        "dotted_path",
+        "unmapped_empty_object_sibling",
         // last, since a dynamically mapped sibling is required under nullability=false and would reject every later document
-        Map<String, Object> withSibling = doc(v.get(2));
-        withSibling.put(SIBLING, randomAlphaOfLength(between(1, 10)));
-        docs.add(new Input("unmapped_sibling", withSibling, rejected ? Outcome.REJECTED : Outcome.INDEXED));
+        "unmapped_sibling"
+    );
 
-        // the logsdb default mapping requires a timestamp in every document
-        for (int i = 0; i < docs.size(); i++) {
-            String timestamp = DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER.formatMillis(TIMESTAMP_BASE - i * 1000L);
-            docs.get(i).source().put(TIMESTAMP, timestamp);
-            if (docs.get(i).json() != null) {
-                docs.get(i).json().put(TIMESTAMP, timestamp);
+    /** Every value shape that applies to the field's type, sharing three random values, each with a strictly decreasing timestamp. */
+    List<Input> generate() {
+        List<Object> v = distinctValues();
+        List<Input> docs = new ArrayList<>();
+        for (String shape : SHAPES) {
+            Input input = input(shape, v);
+            if (input != null) {
+                addTimestamp(input, docs.size());
+                docs.add(input);
             }
         }
         return docs;
+    }
+
+    /** One document of the shape with new random values, or null when the row does not send the shape. */
+    Input generate(String shape) {
+        Input input = input(shape, distinctValues());
+        if (input != null) {
+            addTimestamp(input, 0);
+        }
+        return input;
+    }
+
+    /** The document of the shape built from the three values, or null when the shape does not apply to the field's type or place. */
+    private Input input(String shape, List<Object> v) {
+        // the siblings sit next to the field, so the dynamic setting they resolve to decides whether they are accepted
+        Outcome siblingOutcome = field.siblingDynamic().equals("strict") ? Outcome.REJECTED : Outcome.INDEXED;
+        return switch (shape) {
+            case "absent" -> new Input(shape, new LinkedHashMap<>(), outcome(false, true));
+            case "null" -> new Input(shape, doc(null), outcome(false, true));
+            case "single" -> new Input(shape, doc(v.get(0)), Outcome.INDEXED);
+            // a one-element array carries no shape information, so strict columnar rebuilds it as the scalar
+            case "single_element_array" -> new Input(shape, doc(listOf(v.get(0))), Outcome.INDEXED);
+            case "array" -> new Input(shape, doc(listOf(v.get(0), v.get(1), v.get(2))), outcome(true, false));
+            case "array_duplicates" -> new Input(shape, doc(listOf(v.get(0), v.get(0), v.get(1))), outcome(true, false));
+            // nullability=false rejects a null or absent field, not a null element inside an array (see DocumentParserContext)
+            case "array_with_null" -> new Input(shape, doc(listOf(v.get(0), null, v.get(1))), outcome(true, false));
+            case "empty_array" -> new Input(shape, doc(listOf()), outcome(false, true));
+            case "nested_array" -> new Input(shape, doc(listOf(listOf(v.get(0)), listOf(v.get(1), v.get(2)))), outcome(true, false));
+            case "long_array" -> new Input(shape, doc(longArray(v)), outcome(true, false));
+            case "edge" -> edgeValues().isEmpty() ? null : new Input(shape, doc(randomFrom(edgeValues())), Outcome.INDEXED);
+            case "malformed" -> IGNORE_MALFORMED_TYPES.contains(type)
+                ? new Input(shape, doc("not-a-" + type), malformedKept() ? Outcome.INDEXED : Outcome.REJECTED)
+                : null;
+            case "as_string" -> NUMERIC_TYPES.contains(type) || type.equals("boolean")
+                ? new Input(shape, doc(String.valueOf(v.get(1))), Outcome.INDEXED)
+                : null;
+            case "empty_string" -> type.equals("keyword") || type.equals("text") ? new Input(shape, doc(""), Outcome.INDEXED) : null;
+            case "object_array" -> {
+                if (field.inObject() == false) {
+                    yield null;
+                }
+                // the field repeated across the elements of an object array is one multi-valued field once the object is flattened
+                Map<String, Object> objectArray = new LinkedHashMap<>();
+                objectArray.put(OBJECT, listOf(doc(v.get(0)), doc(v.get(1))));
+                yield new Input(shape, doc(listOf(v.get(0), v.get(1))), outcome(true, false), objectArray);
+            }
+            case "dotted_path" -> {
+                if (field.inObject() == false) {
+                    yield null;
+                }
+                Map<String, Object> dotted = new LinkedHashMap<>();
+                dotted.put(OBJECT + "." + FIELD, v.get(0));
+                yield new Input(shape, doc(v.get(0)), Outcome.INDEXED, dotted);
+            }
+            case "unmapped_empty_object_sibling" -> {
+                // an unmapped empty object produces no leaf, so the dynamic setting is the only thing that decides whether it is accepted
+                Map<String, Object> withEmptySibling = doc(v.get(2));
+                withEmptySibling.put(EMPTY_OBJECT_SIBLING, new LinkedHashMap<>());
+                yield new Input(shape, withEmptySibling, siblingOutcome);
+            }
+            case "unmapped_sibling" -> {
+                Map<String, Object> withSibling = doc(v.get(2));
+                withSibling.put(SIBLING, randomAlphaOfLength(between(1, 10)));
+                yield new Input(shape, withSibling, siblingOutcome);
+            }
+            default -> throw new AssertionError("unknown shape [" + shape + "]");
+        };
+    }
+
+    /** The logsdb default mapping requires a timestamp in every document; a later position gets an earlier timestamp. */
+    private static void addTimestamp(Input input, int position) {
+        String timestamp = DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER.formatMillis(TIMESTAMP_BASE - position * 1000L);
+        input.source().put(TIMESTAMP, timestamp);
+        if (input.json() != null) {
+            input.json().put(TIMESTAMP, timestamp);
+        }
     }
 
     /** The document as sent: the explicit json form when the input has one, else the logical form nested under the sub-object. */

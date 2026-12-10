@@ -73,7 +73,9 @@ public class BlockLoaderCoveringArrayTests extends MapperServiceTestCase {
     public void testBlockLoader() throws Exception {
         // the runner seeds a test from its method name alone, so without this every row would draw the same values
         RandomizedContext.current().runWithPrivateRandomness(randomLong() ^ row.toString().hashCode(), () -> {
-            index.write(createMapperService(index.settings(), index.mapping()), documents, this::check);
+            MapperService mapperService = createMapperService(index.settings(), index.mapping());
+            assertWarnings(index.warnings());
+            index.write(mapperService, documents, this::check);
             return null;
         });
     }

@@ -85,6 +85,29 @@ record CoveringArrayIndex(CoveringArrayField field) {
         return b.build();
     }
 
+    /**
+     * The deprecation warnings parsing the row's mapping gives: strict columnar ignores {@code dynamic: false} and warns once for each
+     * object that sets it (ObjectMapper.TypeParser#ignoreDynamicFalse).
+     */
+    String[] warnings() {
+        Row row = field.row();
+        List<String> objects = new ArrayList<>();
+        if (row.is("root_dynamic", "false")) {
+            objects.add("_doc");
+        }
+        if (row.is("subobject_dynamic", "false")) {
+            objects.add(OBJECT);
+        }
+        return objects.stream()
+            .map(
+                o -> "[dynamic: false] on object ["
+                    + o
+                    + "] is ignored in columnar index modes, because unmapped fields can't be kept in _source. "
+                    + "The [dynamic] setting the object already has, or inherits, applies instead."
+            )
+            .toArray(String[]::new);
+    }
+
     XContentBuilder mapping() throws IOException {
         Row row = field.row();
         XContentBuilder b = XContentFactory.jsonBuilder().startObject().startObject("_doc");

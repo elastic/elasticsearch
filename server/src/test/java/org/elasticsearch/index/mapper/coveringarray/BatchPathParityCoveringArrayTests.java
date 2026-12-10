@@ -20,9 +20,14 @@ import org.elasticsearch.index.mapper.coveringarray.CoveringArrayDocuments.Input
 import org.elasticsearch.test.coveringarray.CoveringArray.Row;
 import org.elasticsearch.xcontent.XContentFactory;
 
+import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
+
+import static java.util.stream.Collectors.joining;
+import static java.util.stream.Collectors.toSet;
 
 /**
  * The batch path parity oracle: the batch (columnar) parse path must write the same Lucene fields as the row parse path for every
@@ -50,6 +55,11 @@ public class BatchPathParityCoveringArrayTests extends AbstractColumnarMapperCom
         "object_array",
         "dotted_path"
     );
+
+    /** A shape in {@code CoveringArrayDocuments.SHAPES} without a test method of its own fails every test. */
+    private static final Set<String> TEST_METHODS = Arrays.stream(BatchPathParityCoveringArrayTests.class.getMethods())
+        .map(Method::getName)
+        .collect(toSet());
 
     @ParametersFactory(argumentFormatting = "%s")
     public static Iterable<Object[]> rows() {
@@ -147,24 +157,26 @@ public class BatchPathParityCoveringArrayTests extends AbstractColumnarMapperCom
      * the others. A shape the row path rejects must be refused or fail on the batch path.
      */
     private void assertShape(String shape) throws Exception {
+        for (String s : CoveringArrayDocuments.SHAPES) {
+            String method = "testBatchPathParity" + Arrays.stream(s.split("_")).map(Strings::capitalize).collect(joining());
+            assertTrue("shape [" + s + "] has no test method [" + method + "]", TEST_METHODS.contains(method));
+        }
         // the runner seeds a test from its method name alone, so without this every row would draw the same values
         long seed = randomLong() ^ row.toString().hashCode();
         RandomizedContext.current().runWithPrivateRandomness(seed, () -> {
             List<Doc> docs = new ArrayList<>();
             int copies = between(2, 5);
             for (int copy = 0; copy < copies; copy++) {
-                for (Input input : documents.generate()) {
-                    if (input.shape().equals(shape)) {
-                        String json = Strings.toString(XContentFactory.jsonBuilder().map(documents.asJson(input)));
-                        docs.add(doc(Integer.toString(copy), copy, json));
-                    }
+                Input input = documents.generate(shape);
+                if (input == null) {
+                    assertTrue("no row sends shape [" + shape + "]", SHAPES_OF_SOME_ROWS.contains(shape));
+                    return null;
                 }
-            }
-            if (docs.isEmpty()) {
-                assertTrue("no row sends shape [" + shape + "]", SHAPES_OF_SOME_ROWS.contains(shape));
-                return null;
+                String json = Strings.toString(XContentFactory.jsonBuilder().map(documents.asJson(input)));
+                docs.add(doc(Integer.toString(copy), copy, json));
             }
             assertColumnarMatchesXContent(index.mapping(), index.settings(), batch(shape, 1L, docs.toArray(Doc[]::new)));
+            assertWarnings(index.warnings());
             return null;
         });
         if (shape.equals("single")) {

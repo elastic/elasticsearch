@@ -57,9 +57,17 @@ record CoveringArrayField(Row row) {
         return inObject() ? OBJECT + "." + FIELD : FIELD;
     }
 
-    /** The dynamic setting an unmapped sibling of the field resolves to: the enclosing object's when it sets one, else the root's. */
+    /**
+     * The dynamic setting an unmapped sibling of the field resolves to: the enclosing object's when it sets one, else the root's. Strict
+     * columnar ignores {@code dynamic: false} as if it were left out (ObjectMapper.TypeParser#ignoreDynamicFalse), so an object with it
+     * takes the root's, and a root with it takes the default, true.
+     */
     String siblingDynamic() {
-        return inObject() && row.is("subobject_dynamic", ABSENT) == false ? row.get("subobject_dynamic") : row.get("root_dynamic");
+        String object = row.get("subobject_dynamic");
+        if (inObject() && object.equals(ABSENT) == false && object.equals("false") == false) {
+            return object;
+        }
+        return row.is("root_dynamic", "false") ? "true" : row.get("root_dynamic");
     }
 
     /** The field parameter when set, else the index setting. */

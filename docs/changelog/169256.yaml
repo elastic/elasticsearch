@@ -1,0 +1,5 @@
+area: Distributed
+issues: []
+pr: 169256
+summary: Clearly store `_id`s terms dictionary in a different set of files
+type: enhancement

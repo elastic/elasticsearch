@@ -70,13 +70,13 @@ public class ReindexFromRemoteCircuitBreakerReleaseIT extends ESSingleNodeTestCa
     }
 
     public void testReindexOfCorpusLargerThanBreakerLimitSucceedsViaPerBatchRelease() throws Exception {
-        reindexLargeCorpusFromRemote();
+        runLargeRemoteReindex();
     }
 
     public void testReindexFromRemoteWithPagesSplitIntoSmallBulksSucceedsAndReleasesTheBreaker() throws Exception {
         updateClusterSettings(Settings.builder().put(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey(), "256kb").build());
         try {
-            reindexLargeCorpusFromRemote();
+            runLargeRemoteReindex();
         } finally {
             updateClusterSettings(Settings.builder().putNull(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey()).build());
         }
@@ -85,7 +85,7 @@ public class ReindexFromRemoteCircuitBreakerReleaseIT extends ESSingleNodeTestCa
         );
     }
 
-    private void reindexLargeCorpusFromRemote() throws Exception {
+    private void runLargeRemoteReindex() throws Exception {
         // 400 × 50 KiB ≈ 20 MiB total source = 4× the 5 MiB REQUEST limit configured in nodeSettings().
         // Batches of 25 (≈ 1.25 MiB source per batch) exceed cluster.reindex.memory_accounting_threshold
         // (1 MiB default) so per-hit accountHit() flushes mid-batch and buildBulk() flushes mid-loop.

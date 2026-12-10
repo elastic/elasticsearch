@@ -455,8 +455,8 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         for (PaginatedHitSource.Hit doc : docs) {
             if (accept(doc)) {
                 RequestWrapper<?> built = copyMetadata(buildRequest(doc), doc);
-                // Never stop on an empty bulk, so a doc bigger than the whole budget goes out in a bulk of its own
-                // (otherwise it'd be first in every bulk and the job would never move on).
+                // A doc bigger than the whole budget still goes out, alone in its own bulk. Otherwise it would never fit,
+                // and the job would never move on.
                 if (bulkRequest.requests().isEmpty() == false && bulkRequest.estimatedSizeInBytes() + sourceBytes(built) > budgetInBytes) {
                     break;
                 }
@@ -657,8 +657,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
             refreshAndFinish(emptyList(), emptyList(), false);
             return;
         }
-        // This runs once per bulk, but a page counts as one batch however many bulks it's split into,
-        // so only count it before any of the page's hits have been taken.
+        // Count the batch only for a page's first bulk, which is when none of its hits have been taken yet.
         if (asyncResponse.remainingHits() == asyncResponse.response().getHits().size()) {
             worker.countBatch();
         }
@@ -833,6 +832,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
 
         if (asyncResponse.hasRemainingHits()) {
             // NB this means the next bulk task will be traced as a child of the current one, but it should really be a sibling
+            // No throttle wait between the bulks of one page, the wait comes after the page's last bulk.
             onPaginatedSearchResponse(System.nanoTime(), 0, asyncResponse);
             return;
         }

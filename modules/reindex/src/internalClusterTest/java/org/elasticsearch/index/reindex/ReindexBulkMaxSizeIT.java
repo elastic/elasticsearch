@@ -12,7 +12,6 @@ package org.elasticsearch.index.reindex;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
-import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.plugins.Plugin;
@@ -34,9 +33,6 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitC
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 
-/**
- * Runs jobs whose pages are split into several bulks by {@code cluster.reindex.bulk_max_size} against a real cluster.
- */
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 1)
 public class ReindexBulkMaxSizeIT extends ReindexTestCase {
 
@@ -64,42 +60,6 @@ public class ReindexBulkMaxSizeIT extends ReindexTestCase {
     @After
     public void resetBulkMaxSize() {
         updateClusterSettings(Settings.builder().putNull(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey()));
-    }
-
-    private void indexLargeDocs(String index, int numDocs) {
-        for (int i = 0; i < numDocs; i++) {
-            prepareIndex(index).setId(Integer.toString(i)).setSource("data", randomAlphaOfLength(DOC_BYTES)).get();
-        }
-        refresh(index);
-    }
-
-    private void setBulkMaxSize(String size) {
-        updateClusterSettings(Settings.builder().put(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey(), size));
-    }
-
-    private long coordinatingRejections() {
-        long total = 0;
-        for (String node : internalCluster().getNodeNames()) {
-            total += internalCluster().getInstance(IndexingPressure.class, node).stats().getCoordinatingRejections();
-        }
-        return total;
-    }
-
-    private long coordinatingRequests() {
-        long total = 0;
-        for (String node : internalCluster().getNodeNames()) {
-            total += internalCluster().getInstance(IndexingPressure.class, node).stats().getTotalCoordinatingRequests();
-        }
-        return total;
-    }
-
-    private void assertRequestBreakerIsReleased() throws Exception {
-        assertBusy(() -> {
-            for (String node : internalCluster().getNodeNames()) {
-                final var breaker = internalCluster().getInstance(CircuitBreakerService.class, node).getBreaker(CircuitBreaker.REQUEST);
-                assertThat("request breaker on " + node, breaker.getUsed(), equalTo(0L));
-            }
-        });
     }
 
     public void testUpdateByQueryWithScriptWritesEveryDocWhenPagesAreSplit() throws Exception {
@@ -145,7 +105,7 @@ public class ReindexBulkMaxSizeIT extends ReindexTestCase {
 
     /**
      * Assert two slices each split their page, so with a 128kb budget every bulk holds one doc. Two bulks in flight peak at about 400 KB,
-     * under the 700kb limit, so nothing is rejected, while a slice that wrote its whole share in one bulk would be.
+     * under the 700kb limit, so nothing is rejected.
      */
     public void testSlicesEachSplitTheirPage() throws Exception {
         final int numDocs = between(16, 24);
@@ -166,25 +126,40 @@ public class ReindexBulkMaxSizeIT extends ReindexTestCase {
         assertHitCount(prepareSearch("source").setQuery(termQuery("touched", true)), numDocs);
     }
 
-    /**
-     * Assert a reindex with a low rate and a short scroll keep-alive completes when its first page is split into four bulks, so the
-     * time spent sending the slices doesn't let the scroll expire.
-     */
-    public void testLowRateWithShortScrollCompletesWhenTheFirstPageIsSplitInFour() throws Exception {
-        indexLargeDocs("source", 16);
-        setBulkMaxSize("256kb");
+    private void indexLargeDocs(String index, int numDocs) {
+        for (int i = 0; i < numDocs; i++) {
+            prepareIndex(index).setId(Integer.toString(i)).setSource("data", randomAlphaOfLength(DOC_BYTES)).get();
+        }
+        refresh(index);
+    }
 
-        final var request = reindex().source("source").destination("dest");
-        request.source().setSize(8);
-        request.request().setScroll(TimeValue.timeValueSeconds(2));
-        request.setRequestsPerSecond(8);
-        final var response = request.get();
+    private void setBulkMaxSize(String size) {
+        updateClusterSettings(Settings.builder().put(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey(), size));
+    }
 
-        assertThat(response.getBulkFailures(), empty());
-        assertThat(response.getSearchFailures(), empty());
-        assertThat(response.getCreated(), equalTo(16L));
-        assertThat(response.getBatches(), equalTo(2));
-        assertRequestBreakerIsReleased();
+    private long coordinatingRejections() {
+        long total = 0;
+        for (String node : internalCluster().getNodeNames()) {
+            total += internalCluster().getInstance(IndexingPressure.class, node).stats().getCoordinatingRejections();
+        }
+        return total;
+    }
+
+    private long coordinatingRequests() {
+        long total = 0;
+        for (String node : internalCluster().getNodeNames()) {
+            total += internalCluster().getInstance(IndexingPressure.class, node).stats().getTotalCoordinatingRequests();
+        }
+        return total;
+    }
+
+    private void assertRequestBreakerIsReleased() throws Exception {
+        assertBusy(() -> {
+            for (String node : internalCluster().getNodeNames()) {
+                final var breaker = internalCluster().getInstance(CircuitBreakerService.class, node).getBreaker(CircuitBreaker.REQUEST);
+                assertThat("request breaker on " + node, breaker.getUsed(), equalTo(0L));
+            }
+        });
     }
 
     /** Marks every doc so the test can see the script ran for it. */

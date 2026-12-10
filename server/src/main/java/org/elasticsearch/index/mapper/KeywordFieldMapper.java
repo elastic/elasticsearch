@@ -120,7 +120,6 @@ import org.elasticsearch.xcontent.XContentString;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -2230,18 +2229,7 @@ public final class KeywordFieldMapper extends FieldMapper {
     }
 
     private IllegalArgumentException largeTermException(BytesRef value) {
-        byte[] prefix = new byte[30];
-        System.arraycopy(value.bytes, value.offset, prefix, 0, 30);
-        return new IllegalArgumentException(
-            "Document contains at least one immense term in field=\""
-                + fieldType().name()
-                + "\" (whose UTF8 encoding is longer than the max length "
-                + maxValueLength
-                + "), all of which were skipped. Please correct the analyzer to not produce such terms."
-                + " The prefix of the first immense term is: '"
-                + Arrays.toString(prefix)
-                + "...'"
-        );
+        return ImmenseTerms.exception(fieldType().name(), maxValueLength, value);
     }
 
     /**

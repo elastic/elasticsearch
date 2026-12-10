@@ -159,6 +159,46 @@ public class AsyncExternalSourceBufferTests extends ESTestCase {
         buffer.finish(true);
     }
 
+    /** STOP marks a running read partial before the buffer completes, so the driver's final status carries it. */
+    public void testStopMarksPartialBeforeCompletion() {
+        AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(1024 * 1024);
+        AtomicBoolean partialAtCompletion = new AtomicBoolean();
+        buffer.addCompletionListener(ActionListener.running(() -> partialAtCompletion.set(buffer.isPartial())));
+
+        assertTrue(buffer.stop());
+        assertTrue(buffer.isFinished());
+        assertTrue(partialAtCompletion.get());
+    }
+
+    /** STOP after the producer finished on its own cuts nothing and leaves the read complete. */
+    public void testStopAfterNaturalFinishIsNotPartial() {
+        AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(1024 * 1024);
+        assertTrue(buffer.finish(false));
+
+        assertFalse(buffer.stop());
+        assertFalse(buffer.isPartial());
+    }
+
+    /** STOP racing natural EOF: exactly one wins, and the read is partial only if STOP won. */
+    public void testStopRacingNaturalFinishIsPartialOnlyIfStopWins() throws Exception {
+        for (int i = 0; i < 100; i++) {
+            AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(1024 * 1024);
+            CyclicBarrier barrier = new CyclicBarrier(2);
+            AtomicBoolean eofWon = new AtomicBoolean();
+            Thread producer = new Thread(() -> {
+                safeAwait(barrier);
+                eofWon.set(buffer.finish(false));
+            });
+            producer.start();
+            safeAwait(barrier);
+            boolean stopWon = buffer.stop();
+            producer.join();
+
+            assertNotEquals(stopWon, eofWon.get());
+            assertEquals(stopWon, buffer.isPartial());
+        }
+    }
+
     public void testWaitForReadyOrFinishedCompletesOnFailure() {
         AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(1024 * 1024);
         SubscribableListener<Void> signal = new SubscribableListener<>();

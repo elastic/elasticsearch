@@ -1721,6 +1721,37 @@ public class BatchBulkIT extends ESIntegTestCase {
         return bulkRequest;
     }
 
+    public void testMalformedStringAfterAFloatVectorFailsOnlyThatItem() {
+        String index = "test-batch-float-vector-malformed";
+        assertAcked(
+            indicesAdmin().prepareCreate(index)
+                .setSettings(
+                    Settings.builder()
+                        .put("index.number_of_shards", 1)
+                        .put("index.number_of_replicas", 0)
+                        .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
+                        .put(IndexSettings.RECOVERY_USE_SYNTHETIC_SOURCE_SETTING.getKey(), true)
+                )
+                .setMapping("""
+                    {"properties":{"v":{"type":"dense_vector","dims":16},"s":{"type":"keyword"}}}""")
+        );
+        ensureGreen(index);
+        String vector = "[" + "0.5,".repeat(15) + "0.5]";
+        BulkRequest bulkRequest = new BulkRequest();
+        for (int i = 0; i < 5; i++) {
+            String s = i == 2 ? "bad\\qescape" : "ok-" + i;
+            bulkRequest.add(
+                new IndexRequest(index).opType(DocWriteRequest.OpType.CREATE)
+                    .source("{\"v\":" + vector + ",\"s\":\"" + s + "\"}", XContentType.JSON)
+            );
+        }
+        BulkItemResponse[] items = client(findCoordinatingNode()).bulk(bulkRequest).actionGet().getItems();
+        for (int i = 0; i < items.length; i++) {
+            assertEquals(items[i].getFailureMessage(), i == 2, items[i].isFailed());
+        }
+        assertThat(items[2].getFailure().getStatus(), equalTo(RestStatus.BAD_REQUEST));
+    }
+
     public void testBatchModeWithParseFailures() throws IOException {
         String index = "test-batch-failures";
         createBatchIndex(index, 2, 1);

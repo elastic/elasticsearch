@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.generator.AllowedGeneratorFailureException;
 import org.elasticsearch.xpack.esql.generator.Column;
 import org.elasticsearch.xpack.esql.generator.EsqlQueryGenerator;
+import org.elasticsearch.xpack.esql.generator.GenerativeFeature;
 import org.elasticsearch.xpack.esql.generator.LookupIdx;
 import org.elasticsearch.xpack.esql.generator.QueryExecuted;
 import org.elasticsearch.xpack.esql.generator.command.CommandGenerator;
@@ -56,7 +57,7 @@ import java.util.regex.Pattern;
  * mapping a field to different shapes, an id collision, a time series index without a timestamp) is skipped and
  * counted; any other failure of the write or the read-back fails the test.
  */
-public abstract class IntoGenerativeRestRunner extends GenerativeRestTest {
+public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestTest {
 
     private static final Logger logger = LogManager.getLogger(IntoGenerativeRestRunner.class);
 
@@ -100,14 +101,17 @@ public abstract class IntoGenerativeRestRunner extends GenerativeRestTest {
         Pattern.compile("timestamp field \\[@timestamp\\] is missing"),
         Pattern.compile("INTO cannot be preceded by an unbounded SORT"),
         Pattern.compile("Field \\[[^]]*\\] .* cannot be used in columnar|doc values|reconstruct"),
-        Pattern.compile("INTO column \\[_id\\] must be of type"),
-        Pattern.compile("INTO currently only supports ROW or local FROM as a source")
+        Pattern.compile("INTO column \\[_id\\] must be of type")
     );
 
     /** A FORK, or a subquery in FROM: the shapes that INTO writes through a merge of branches. */
     private static final Pattern BRANCHING = Pattern.compile("\\|\\s*fork\\b|\\(\\s*from\\b", Pattern.CASE_INSENSITIVE);
 
     private static final Pattern SAMPLES_OR_TRUNCATES = Pattern.compile("\\b(SAMPLE|LIMIT)\\b");
+
+    protected IntoGenerativeRestRunner(GenerativeFeature feature) {
+        super(feature);
+    }
 
     private int targets = 0;
     private int compared = 0;
@@ -120,6 +124,10 @@ public abstract class IntoGenerativeRestRunner extends GenerativeRestTest {
     public void requiresInto() throws IOException {
         assumeFalse("INTO does not support EQL as a source yet", isFeatureEnabled(GenerativeFeature.EQL));
         assumeFalse("INTO does not support external datasets as a source yet", isFeatureEnabled(GenerativeFeature.PARQUET_DATASET));
+        assumeFalse(
+            "the analyzer rejects INTO with unmapped_fields=\"load_all\", which it says is not supported yet",
+            isFeatureEnabled(GenerativeFeature.UNMAPPED_FIELDS_LOAD_ALL)
+        );
         assumeTrue("INTO is behind the esql_into feature flag", RestEsqlTestCase.hasCapabilities(client(), List.of("into_command")));
     }
 
@@ -164,21 +172,11 @@ public abstract class IntoGenerativeRestRunner extends GenerativeRestTest {
         assertTrue("the run compared nothing, so it tested nothing", compared > 0);
     }
 
-    /** Approximation is refused by INTO, and an estimate could not be compared with an exact read-back anyway. */
-    @Override
-    protected CommandGenerator sourceCommand() {
-        return new FromGenerator() {
-            @Override
-            protected String randomQueryApproximationSettings() {
-                return "";
-            }
-        };
-    }
-
     @Override
     protected QueryExecuted runCommand(QueryExecuted prev, CommandGenerator.CommandDescription current) {
         if (prev == null) {
-            deterministic = true;
+            // INTO refuses approximation, and an estimate could not be compared with an exact read-back anyway.
+            deterministic = FromGenerator.hasApproximationSettings(current.commandString()) == false;
         }
         QueryExecuted ref = prev == null
             ? execute(current.commandString(), 0)
@@ -219,8 +217,9 @@ public abstract class IntoGenerativeRestRunner extends GenerativeRestTest {
         if (cmdText.contains("NOW(") || cmdText.contains("RANDOM(") || cmdText.contains("SAMPLE(") || cmdText.contains("SCORE(")) {
             return false;
         }
-        // A FORK holds whole branches in its text, and a branch can sample or truncate rows without a SORT.
-        if ("fork".equals(current.commandName()) && SAMPLES_OR_TRUNCATES.matcher(cmdText).find()) {
+        // A FORK, or a FROM with subqueries, holds whole branches in its text, and a branch can sample or truncate rows without a SORT.
+        boolean holdsBranches = "fork".equals(current.commandName()) || "from".equals(current.commandName());
+        if (holdsBranches && SAMPLES_OR_TRUNCATES.matcher(cmdText).find()) {
             return false;
         }
         // Ties for the first or last value of a group can be broken differently by two runs, and so can the row that CHANGE_POINT
@@ -248,7 +247,7 @@ public abstract class IntoGenerativeRestRunner extends GenerativeRestTest {
         for (Column column : ref.outputSchema()) {
             if (writable(column)) {
                 written.add(column);
-            } else if (droppedByTheAnalyzer(column) == false) {
+            } else {
                 dropped.add(column.name());
             }
         }
@@ -277,9 +276,10 @@ public abstract class IntoGenerativeRestRunner extends GenerativeRestTest {
                     producer.append(i == 0 ? "" : ", ").append('`').append(dropped.get(i).replace("`", "``")).append('`');
                 }
             }
-            // The plain query is capped by the implicit limit; the write is not, so the cap is made explicit. The
-            // determinism gate has already ruled out the case where it bit.
-            producer.append(" | LIMIT 1000");
+            // The plain query is capped by the implicit limit; the write is not, so the cap is made explicit. The determinism gate has
+            // already ruled out the case where it bit. A query with subqueries has no implicit limit and can return more rows.
+            int cap = Math.max(1000, ref.result().size());
+            producer.append(" | LIMIT ").append(cap);
             QueryExecuted into = execute(producer + " | INTO " + target, ref.depth());
             if (into.exception() != null) {
                 String message = into.exception().getMessage();
@@ -316,10 +316,10 @@ public abstract class IntoGenerativeRestRunner extends GenerativeRestTest {
             checkStats(into, ref.result().size(), mode);
 
             boolean hasId = written.stream().anyMatch(c -> c.name().equals("_id"));
-            QueryExecuted back = execute("FROM " + target + (hasId ? " METADATA _id" : "") + " | LIMIT 1000", ref.depth());
+            QueryExecuted back = execute("FROM " + target + (hasId ? " METADATA _id" : "") + " | LIMIT " + cap, ref.depth());
             if (back.exception() != null
                 && back.exception().getMessage().contains("missing references [<no-fields>")
-                && allNull(ref.result())) {
+                && allNull(ref, written)) {
                 // Nothing was mapped, since every value was null, and FROM on an index that holds documents but no
                 // fields trips an ES|QL planner check in every index mode. That has nothing to do with INTO.
                 logger.info("skipping the read-back of field-less [{}] target for {}", mode, ref.query());
@@ -357,10 +357,12 @@ public abstract class IntoGenerativeRestRunner extends GenerativeRestTest {
         return e.getMessage().lines().findFirst().orElse(e.getMessage());
     }
 
-    private static boolean allNull(List<List<Object>> rows) {
-        for (List<Object> row : rows) {
-            for (Object cell : row) {
-                if (cell != null) {
+    /** Whether the columns that were written held only nulls, whatever the columns that were dropped held. */
+    private static boolean allNull(QueryExecuted ref, List<Column> columns) {
+        for (Column column : columns) {
+            int index = indexOf(ref.outputSchema(), column.name());
+            for (List<Object> row : ref.result()) {
+                if (row.get(index) != null) {
                     return false;
                 }
             }
@@ -388,12 +390,10 @@ public abstract class IntoGenerativeRestRunner extends GenerativeRestTest {
         return randomFrom(modes);
     }
 
-    /** INTO drops metadata columns other than {@code _id} and {@code _doc_count} itself, with a warning, so the query need not. */
-    private static boolean droppedByTheAnalyzer(Column column) {
-        return column.name().startsWith("_") && column.name().equals("_id") == false && column.name().equals("_doc_count") == false;
-    }
-
-    /** Metadata columns other than {@code _id} and unsupported types are not written, so they are left out of the comparison. */
+    /**
+     * Columns named like metadata other than {@code _id} (which include {@code _index}, but also the {@code _timeseries} of PROMQL and
+     * the {@code _sequence} of EQL) and unsupported types are not written, so the query drops them and the comparison leaves them out.
+     */
     private static boolean writable(Column column) {
         if (column.name().equals("_id")) {
             return true;
@@ -445,12 +445,28 @@ public abstract class IntoGenerativeRestRunner extends GenerativeRestTest {
             }
         }
 
-        // Rows restricted to the written columns, in that order; a column the target never mapped only ever held nulls.
-        int[] refIndex = new int[written.size()];
-        int[] backIndex = new int[written.size()];
-        List<Column> compareSchema = new ArrayList<>(written.size());
-        for (int i = 0; i < written.size(); i++) {
-            Column column = written.get(i);
+        // A row without an id gets one from the destination, so the ids cannot be compared row by row: each id that the query set has
+        // to be read back, and the other columns are compared without them.
+        List<Column> compared = written;
+        int refId = indexOf(ref.outputSchema(), "_id");
+        if (refId >= 0 && ref.result().stream().anyMatch(row -> row.get(refId) == null)) {
+            int backId = indexOf(backSchema, "_id");
+            Set<Object> readBackIds = new HashSet<>();
+            back.result().forEach(row -> readBackIds.add(row.get(backId)));
+            for (List<Object> row : ref.result()) {
+                if (row.get(refId) != null && readBackIds.contains(row.get(refId)) == false) {
+                    fail("the id [" + row.get(refId) + "] was set by the query but is not in the target" + context);
+                }
+            }
+            compared = written.stream().filter(c -> c.name().equals("_id") == false).toList();
+        }
+
+        // Rows restricted to the compared columns, in that order; a column the target never mapped only ever held nulls.
+        int[] refIndex = new int[compared.size()];
+        int[] backIndex = new int[compared.size()];
+        List<Column> compareSchema = new ArrayList<>(compared.size());
+        for (int i = 0; i < compared.size(); i++) {
+            Column column = compared.get(i);
             refIndex[i] = indexOf(ref.outputSchema(), column.name());
             backIndex[i] = indexOf(backSchema, column.name());
             // A double column whose rows hold enough values (32 in the vectordb modes, 128 elsewhere) is dynamically

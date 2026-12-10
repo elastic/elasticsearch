@@ -820,7 +820,7 @@ public class PerFieldMapperCodecTests extends ESTestCase {
     ).withSingleValued(true);
 
     public void testColumnarUsedForIdInColumnarMode() throws IOException {
-        for (IndexMode mode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+        for (IndexMode mode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR, IndexMode.VECTORDB_COLUMNAR)) {
             final IndexVersion version = IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_ID_FIELD, IndexVersion.current());
             final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(mode, version);
             assertThat("mode=" + mode, supplier.getDocValuesFormatForField("_id"), instanceOf(ColumNARDocValuesFormat.class));
@@ -943,17 +943,28 @@ public class PerFieldMapperCodecTests extends ESTestCase {
      * columns around it are written in.
      */
     public void testVectorDbColumnarIdDocValuesFormat() throws IOException {
-        final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(
-            IndexMode.VECTORDB_COLUMNAR,
-            randomColumnarEligibleIndexVersion()
+        final IndexVersion beforeColumnarId = IndexVersionUtils.randomVersionBetween(
+            IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_ID_FIELD)
         );
-        final DocValuesFormat idFormat = supplier.getDocValuesFormatForField(IdFieldMapper.NAME);
-        final DocValuesFormat otherFormat = supplier.getDocValuesFormatForField("size");
+        final PerFieldFormatSupplier oldSupplier = createColumnarFormatSupplier(IndexMode.VECTORDB_COLUMNAR, beforeColumnarId);
+        final DocValuesFormat oldIdFormat = oldSupplier.getDocValuesFormatForField(IdFieldMapper.NAME);
+        final DocValuesFormat oldOtherFormat = oldSupplier.getDocValuesFormatForField("size");
 
-        assertNotSame("_id is written by its own instance", idFormat, otherFormat);
-        assertThat("but by the same format, so one reader serves both", idFormat.getName(), equalTo(otherFormat.getName()));
-        assertThat(((ES819TSDBDocValuesFormat) idFormat).binaryBlockCountThreshold(), equalTo(128));
-        assertThat(((ES819TSDBDocValuesFormat) otherFormat).binaryBlockCountThreshold(), equalTo(8096));
+        assertNotSame("_id is written by its own instance", oldIdFormat, oldOtherFormat);
+        assertThat("but by the same format, so one reader serves both", oldIdFormat.getName(), equalTo(oldOtherFormat.getName()));
+        assertThat(((ES819TSDBDocValuesFormat) oldIdFormat).binaryBlockCountThreshold(), equalTo(128));
+        assertThat(((ES819TSDBDocValuesFormat) oldOtherFormat).binaryBlockCountThreshold(), equalTo(8096));
+    }
+
+    public void testVectorDbColumnarIdUsesSmallChunks() throws IOException {
+        final IndexVersion version = IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_ID_FIELD, IndexVersion.current());
+        final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(IndexMode.VECTORDB_COLUMNAR, version);
+        assertThat(supplier.getDocValuesFormatForField(IdFieldMapper.NAME), instanceOf(ColumNARDocValuesFormat.class));
+        final StringColumnOptions options = supplier.columnarFields().stringOptions(IdFieldMapper.NAME, ColumnarFieldType.STRING);
+        assertEquals(DictionaryPolicy.NONE, options.dictionary());
+        assertThat(options.sizes().plainChunks(), equalTo(new ChunkBounds(32 * 1024, 128)));
+        assertThat(options.sizes().escapeChunks(), equalTo(new ChunkBounds(32 * 1024, 128)));
     }
 
     /**

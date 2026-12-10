@@ -264,7 +264,7 @@ public class ComputeService {
         return hasExternalSource(coordinatorPlan) ? datasetLoad(projectId, coordinatorPlan) : null;
     }
 
-    private static boolean hasExternalSource(PhysicalPlan plan) {
+    static boolean hasExternalSource(PhysicalPlan plan) {
         return plan.anyMatch(
             p -> p instanceof ExternalSourceExec
                 || (p instanceof FragmentExec f && f.fragment().anyMatch(ExternalRelation.class::isInstance))

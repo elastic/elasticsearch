@@ -262,6 +262,7 @@ public class EsqlSearchLoadIT extends AbstractExternalDataSourceIT {
         ThreadPool dataPool = internalCluster().getInstance(ThreadPool.class, dataNode);
         ThreadPool coordPool = internalCluster().getInstance(ThreadPool.class, coordinator);
         var dataWorkers = (TaskExecutionTimeTrackingEsThreadPoolExecutor) dataPool.executor(EsqlPlugin.computePool());
+        var dataIo = (TaskExecutionTimeTrackingEsThreadPoolExecutor) dataPool.executor(EsqlPlugin.externalBlobStorePool());
         var coordWorkers = (TaskExecutionTimeTrackingEsThreadPoolExecutor) coordPool.executor(EsqlPlugin.computePool());
         var coordIo = (TaskExecutionTimeTrackingEsThreadPoolExecutor) coordPool.executor(EsqlPlugin.externalBlobStorePool());
 
@@ -273,6 +274,7 @@ public class EsqlSearchLoadIT extends AbstractExternalDataSourceIT {
         assertThat(coordWorkers.getAttributedTaskExecutionTime() - coordBeforeRow, equalTo(0L));
 
         long dataAttributedBefore = dataWorkers.getAttributedTaskExecutionTime();
+        long dataIoAttributedBefore = dataIo.getAttributedTaskExecutionTime();
         long coordAttributedBefore = coordWorkers.getAttributedTaskExecutionTime();
         long coordIoAttributedBefore = coordIo.getAttributedTaskExecutionTime();
 
@@ -287,6 +289,7 @@ public class EsqlSearchLoadIT extends AbstractExternalDataSourceIT {
             assertThat(coordIo.getAttributedTaskExecutionTime() - coordIoAttributedBefore, greaterThan(0L));
         });
         assertThat(dataWorkers.getAttributedTaskExecutionTime() - dataAttributedBefore, equalTo(0L));
+        assertThat(dataIo.getAttributedTaskExecutionTime() - dataIoAttributedBefore, equalTo(0L));
     }
 
     /**

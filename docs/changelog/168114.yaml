@@ -1,0 +1,5 @@
+area: Aggregations
+issues: [ 166396 ]
+pr: 168114
+summary: Add circuit breaker accounting for aggregation allocated bitsets
+type: enhancement

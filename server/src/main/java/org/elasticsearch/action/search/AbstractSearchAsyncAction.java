@@ -947,7 +947,7 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
     /**
      * Releases the search context of a shard result once the search has failed.
      */
-    private void releaseSearchContext(SearchPhaseResult entry, @Nullable Exception failure) {
+    void releaseSearchContext(SearchPhaseResult entry, @Nullable Exception failure) {
         // Do not release search contexts that are part of the point in time
         if (entry.getContextId() != null && isPartOfPointInTime(entry.getContextId()) == false) {
             try {

@@ -48,6 +48,11 @@ public class S3StorageProviderFailureTests extends ESTestCase {
     private static final StoragePath PATH = StoragePath.of("s3://test-bucket/data/file.parquet");
     private static final StoragePath PREFIX = StoragePath.of("s3://test-bucket/data");
 
+    public void testNullConfigurationNamesTheMissingAuthSettings() {
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> new S3StorageProvider((S3Configuration) null));
+        assertEquals(S3Configuration.UNRESOLVED_AUTH_MESSAGE, e.getMessage());
+    }
+
     public void testExistsTypesEveryRetryableStatus() {
         for (int status : new int[] { 429, 500, 502, 503, 504 }) {
             S3Client client = mock(S3Client.class);

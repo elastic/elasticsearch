@@ -9,8 +9,10 @@
 
 package org.elasticsearch.search.scheduling;
 
+import org.elasticsearch.action.search.SearchTask;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
+import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -32,6 +34,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
@@ -809,6 +812,57 @@ public class QuerySchedulerTests extends ESTestCase {
         } finally {
             terminate(threadPool);
         }
+    }
+
+    /**
+     * The admission slot ends with the coordination part. A task still queued keeps the query tracked, and the next
+     * query can take the slot.
+     */
+    public void testClosingCoordinationReleasesTheSlotWhileATaskIsQueued() {
+        scheduler.setMaxInFlightQueries(1);
+        TaskId queryId = queryId("q");
+        QueryScheduler.QueryPart coordination = scheduler.admit(queryId, searchTask(1));
+        scheduler.newExecutor(queryId, pool, List.of(new QueryScheduler.Shard("s", (waited, now) -> {}, () -> true))).execute(() -> {});
+        coordination.close();
+        coordination.close();
+        assertThat(scheduler.coordinatingQueries(), equalTo(0));
+        assertThat(scheduler.queries(), equalTo(1));
+        try (var next = scheduler.admit(queryId("next"), searchTask(2))) {
+            assertThat(scheduler.coordinatingQueries(), equalTo(1));
+        }
+        assertThat(scheduler.coordinatingQueries(), equalTo(0));
+        pool.runNext();
+        assertThat(scheduler.queries(), equalTo(0));
+        assertThat(scheduler.coordinatingQueries(), equalTo(0));
+    }
+
+    /**
+     * Memory left after the coordination part closes no longer holds the slot. It still counts toward the memory limit.
+     */
+    public void testClosingCoordinationReleasesTheSlotWhileMemoryRemains() {
+        scheduler.setMaxQueryMemoryPercent(1);
+        long limit = (long) (JvmInfo.jvmInfo().getMem().getHeapMax().getBytes() * 0.01d);
+        QueryScheduler.QueryPart coordination = scheduler.admit(queryId("q"), searchTask(1));
+        coordination.breaker().addWithoutBreaking(limit);
+        coordination.close();
+        assertThat(scheduler.coordinatingQueries(), equalTo(0));
+        assertThat(scheduler.queries(), equalTo(1));
+        EsRejectedExecutionException rejected = expectThrows(
+            EsRejectedExecutionException.class,
+            () -> scheduler.admit(queryId("next"), searchTask(2))
+        );
+        assertThat(rejected.getMessage(), containsString("query memory [" + limit + "], limit [" + limit + "]"));
+        assertThat(scheduler.coordinatingQueries(), equalTo(0));
+        coordination.breaker().addWithoutBreaking(-limit);
+        assertThat(scheduler.queries(), equalTo(0));
+        try (var next = scheduler.admit(queryId("next"), searchTask(2))) {
+            assertThat(scheduler.coordinatingQueries(), equalTo(1));
+        }
+        assertThat(scheduler.coordinatingQueries(), equalTo(0));
+    }
+
+    private static SearchTask searchTask(long id) {
+        return new SearchTask(id, "transport", "indices:data/read/search", () -> "", TaskId.EMPTY_TASK_ID, Map.of());
     }
 
     private QueryScheduler.QueryExecutor executor(String query, Executor pool, Waits... shards) {

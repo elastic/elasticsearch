@@ -11,6 +11,7 @@ package org.elasticsearch.cluster;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.LayeredMap;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
@@ -25,6 +26,8 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.sameInstance;
 
 public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInfo> {
 
@@ -39,6 +42,16 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
             clusterInfo.getEstimatedShardHeapUsage(new ShardId(new Index(randomIndexName(), "_na_"), randomNonNegativeInt())),
             equalTo(defaultHeapUsage)
         );
+    }
+
+    public void testShardSizesAreCopiedUnlessLayered() {
+        final var layered = LayeredMap.of(Map.of("a", 1L)).with("b", 2L);
+        assertThat(ClusterInfo.builder().shardSizes(layered).build().shardSizes, sameInstance(layered));
+
+        final var plain = new HashMap<>(layered);
+        final var copied = ClusterInfo.builder().shardSizes(plain).build().shardSizes;
+        assertThat(copied, not(sameInstance(plain)));
+        assertThat(copied, equalTo(plain));
     }
 
     public void testCacheUsageFieldsAreTransportVersionGated() throws Exception {

@@ -663,18 +663,20 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     public void testForkMaterializedUnmappedFieldNamesSkipsInSubquery() {
-        LogicalPlan plan = partialMappingTest().statement("""
-            SET unmapped_fields="load";
-            FROM partial_mapping_sample_data
-            | FORK (WHERE message IN (FROM partial_mapping_sample_data | WHERE unmapped_message == "43" | KEEP message)
-                    | EVAL unmapped_message = "from_eval")
-                   (WHERE message == "Connected to 10.1.0.1!")
-            """);
-        IndependentSubqueryJoin.forEachDownInMainScope(
-            plan,
-            EsRelation.class,
-            esr -> assertThat(Expressions.names(esr.output()), not(hasItem("unmapped_message")))
-        );
+        for (String mode : List.of("nullify", "load")) {
+            LogicalPlan plan = partialMappingTest().statement(Strings.format("""
+                SET unmapped_fields="%s";
+                FROM partial_mapping_sample_data
+                | FORK (WHERE message IN (FROM partial_mapping_sample_data | WHERE unmapped_message == "43" | KEEP message)
+                        | EVAL unmapped_message = "from_eval")
+                       (WHERE message == "Connected to 10.1.0.1!")
+                """, mode));
+            IndependentSubqueryJoin.forEachDownInMainScope(
+                plan,
+                EsRelation.class,
+                esr -> assertThat(mode, Expressions.names(esr.output()), not(hasItem("unmapped_message")))
+            );
+        }
     }
 
     // FORK inside the IN subquery is rejected later (post-optimization); this asserts the left-key load itself resolves at analysis.

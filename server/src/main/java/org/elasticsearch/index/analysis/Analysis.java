@@ -76,6 +76,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 import static java.util.Map.entry;
 
@@ -357,7 +358,7 @@ public class Analysis {
         final Path path = env.configDir().resolve(wordListPath);
 
         try {
-            return loadWordList(path, removeComments);
+            return loadWordList(path, settingPath, removeComments);
         } catch (CharacterCodingException ex) {
             String message = Strings.format(
                 "Unsupported character encoding detected while reading %s: %s - files must be UTF-8 encoded",
@@ -436,11 +437,62 @@ public class Analysis {
         return Collections.unmodifiableList(deduplicatedList);
     }
 
-    private static List<String> loadWordList(Path path, boolean removeComments) throws IOException {
+    /**
+     * The opening boundary of a PEM block that is never an analysis resource, in any of its forms.
+     */
+    private static final Pattern DISALLOWED_PEM_BOUNDARY = Pattern.compile("-----BEGIN [A-Z0-9 ]*PRIVATE KEY");
+
+    /**
+     * Analysis components read files that are named in index settings and in search requests, so the name is chosen by a user who
+     * may hold very few privileges. Some files that live in the config directory next to genuine analysis resources are never
+     * analysis resources, so they are refused outright instead of being handed to a parser.
+     * <p>
+     * The whole content is checked rather than only its start, because such a file may carry arbitrary text ahead of the block
+     * that identifies it. Components that read a file from the config directory themselves, rather than through
+     * {@link #getWordList} or {@link #getReaderFromFile}, must call this on the content they read before they parse it.
+     *
+     * @param content the content of the file, or any part of it such as a single line
+     * @param setting the name of the setting the file was named in, for the error message
+     * @param path the resolved path of the file, for the error message
+     * @throws IllegalArgumentException if the content is not that of an analysis resource
+     */
+    public static void validateResourceContent(CharSequence content, String setting, Path path) {
+        if (DISALLOWED_PEM_BOUNDARY.matcher(content).find()) {
+            // The message deliberately names the file only, and says nothing about its content
+            throw new IllegalArgumentException(
+                Strings.format("Refusing to read file %s: %s because it is not a valid analysis resource", setting, path)
+            );
+        }
+    }
+
+    /**
+     * As {@link #validateResourceContent(CharSequence, String, Path)}, for a component that reads the file as raw bytes, such
+     * as an XML file that declares its own encoding. The bytes are not decoded as UTF-8, so a file in another encoding is never
+     * refused because it fails to decode.
+     */
+    public static void validateResourceContent(byte[] content, String setting, Path path) {
+        // ISO-8859-1 maps every byte to one char, so the ASCII boundary matches whatever encoding the file uses
+        validateResourceContent(new String(content, StandardCharsets.ISO_8859_1), setting, path);
+    }
+
+    /**
+     * Reads the whole file and validates each of its lines.
+     */
+    private static void validateResourceContent(Path path, String setting) throws IOException {
+        try (BufferedReader br = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                validateResourceContent(line, setting, path);
+            }
+        }
+    }
+
+    private static List<String> loadWordList(Path path, String setting, boolean removeComments) throws IOException {
         final List<String> result = new ArrayList<>();
         try (BufferedReader br = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
             String word;
             while ((word = br.readLine()) != null) {
+                validateResourceContent(word, setting, path);
                 if (Strings.hasText(word) == false) {
                     continue;
                 }
@@ -463,6 +515,8 @@ public class Analysis {
         }
         final Path path = env.configDir().resolve(filePath);
         try {
+            // The caller consumes the reader as a stream, so the file is checked in a pass of its own before any of it is handed out
+            validateResourceContent(path, settingPrefix + "_path");
             return Files.newBufferedReader(path, StandardCharsets.UTF_8);
         } catch (CharacterCodingException ex) {
             String message = String.format(

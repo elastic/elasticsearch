@@ -37,6 +37,7 @@ import org.elasticsearch.index.analysis.NamedAnalyzer;
 import org.elasticsearch.index.mapper.SourceFieldMapper.Mode;
 import org.elasticsearch.script.Script;
 import org.elasticsearch.script.ScriptType;
+import org.elasticsearch.search.lookup.FieldValues;
 import org.elasticsearch.search.lookup.SearchLookup;
 import org.elasticsearch.search.lookup.SourceFilter;
 import org.elasticsearch.sourcebatch.ArrayReader;
@@ -296,25 +297,8 @@ public abstract class FieldMapper extends Mapper {
         }
         // The mode and legacy-version gates are data-field concerns only: metadata mappers (_id, _seq_no,
         // _routing, etc.) must support the columnar path in any index mode that the shard batch mapper runs.
-        if (isMetadataFieldMapper() == false) {
-            if (indexSettings.getMode().isStrictColumnar() == false && indexSettings.getMode().isTsdb() == false) {
-                return false;
-            }
-            if (indexSettings.getIndexVersionCreated().isLegacyIndexVersion()) {
-                return false;
-            }
-            // Outside strict-columnar modes (which reject the setting), the row path copies every value of a field under
-            // synthetic_source_keep: all, scalars included, into _ignored_source, as it does for a field with no synthetic source of its
-            // own (SYNTHETIC_FALLBACK). The batch path writes neither, so such a field must stay on the row path. A keyword field whose
-            // normalizer keeps the original value reports FALLBACK, and this is the check that refuses it; copy_to and scripts are
-            // refused above.
-            if (indexSettings.getMode().isStrictColumnar() == false
-                && FallbackPostMapper.capturesScalarValues(
-                    syntheticSourceMode() == SyntheticSourceMode.FALLBACK,
-                    FallbackPostMapper.effectiveKeepMode(sourceKeepMode(), indexSettings)
-                )) {
-                return false;
-            }
+        if (isMetadataFieldMapper() == false && passesColumnarDataFieldGates(indexSettings) == false) {
+            return false;
         }
         if (doSupportsColumnarParse(indexSettings, relativePaths) == false) {
             return false;
@@ -333,6 +317,78 @@ public abstract class FieldMapper extends Mapper {
             }
         }
         return true;
+    }
+
+    /**
+     * The index mode, index version and synthetic source conditions that every data field (not a metadata field) must meet to be
+     * mapped by the batch path, whether its values come from the source or from an index-time script.
+     */
+    private boolean passesColumnarDataFieldGates(IndexSettings indexSettings) {
+        if (indexSettings.getMode().isStrictColumnar() == false && indexSettings.getMode().isTsdb() == false) {
+            return false;
+        }
+        if (indexSettings.getIndexVersionCreated().isLegacyIndexVersion()) {
+            return false;
+        }
+        // Outside strict-columnar modes (which reject the setting), the row path copies every value of a field under
+        // synthetic_source_keep: all, scalars included, into _ignored_source, as it does for a field with no synthetic source of its
+        // own (SYNTHETIC_FALLBACK). The batch path writes neither, so such a field must stay on the row path. A keyword field whose
+        // normalizer keeps the original value reports FALLBACK, and this is the check that refuses it; copy_to and scripts are
+        // refused by the callers.
+        return indexSettings.getMode().isStrictColumnar()
+            || FallbackPostMapper.capturesScalarValues(
+                syntheticSourceMode() == SyntheticSourceMode.FALLBACK,
+                FallbackPostMapper.effectiveKeepMode(sourceKeepMode(), indexSettings)
+            ) == false;
+    }
+
+    /**
+     * Whether the batch path can compute the values of this field with its index-time script, a chunk at a time, instead of the row
+     * path running the script for each document (see {@code BatchIndexTimeScripts}). {@code false} for a field without a script.
+     *
+     * <p>A scripted field never has a column in the source: the row path refuses a value for it, and {@link #supportsColumnarParse}
+     * refuses the same column, so the batch falls back to the row path to report that.
+     *
+     * <p>The fields refused here either need the per-document state that only the row path keeps, or enforce settings that the row
+     * path never enforces for the values of a script, so that the batch path would not produce the same documents:
+     * <ul>
+     *   <li>a dimension, whose value goes into the routing hash and the {@code _tsid};</li>
+     *   <li>a field without doc values, which the row path records in {@code _field_names};</li>
+     *   <li>{@code nullability=false} and {@code multi_value=false}, which the row path enforces for source values only.</li>
+     * </ul>
+     *
+     * <p>Only the strict-columnar index modes take it. A time-series index could, as its non-dimension fields map like any other,
+     * but its documents are not covered by tests of scripts yet. A script field never has {@code copy_to} or multi-fields, which the
+     * mapping rejects.
+     */
+    final boolean supportsColumnarScript(IndexSettings indexSettings) {
+        return hasScript()
+            && indexTimeScriptValues() != null
+            && isMetadataFieldMapper() == false
+            && indexSettings.getMode().isStrictColumnar()
+            && passesColumnarDataFieldGates(indexSettings)
+            && fieldType().isDimension() == false
+            && fieldType().hasDocValues()
+            && isNullable()
+            && shouldEnforceSingleValueBatch() == false
+            && doSupportsColumnarScript(indexSettings);
+    }
+
+    /**
+     * The mapper-specific part of {@link #supportsColumnarScript(IndexSettings)}. A mapper that takes the values of its script as a
+     * column in {@link #doMapColumnBatch(BatchMappingContext, EscfColumn, ColumnOrigin)} says so here, and returns the script's
+     * values from {@link #indexTimeScriptValues()}.
+     */
+    protected boolean doSupportsColumnarScript(IndexSettings indexSettings) {
+        return false;
+    }
+
+    /**
+     * The values that this field's index-time script computes for a document, for the mappers that
+     * {@link #doSupportsColumnarScript support} running it on the batch path; {@code null} for any other.
+     */
+    protected FieldValues<?> indexTimeScriptValues() {
+        return null;
     }
 
     /**
@@ -512,6 +568,45 @@ public abstract class FieldMapper extends Mapper {
         throw new UnsupportedOperationException(
             "mapColumnBatch not implemented for mapper [" + typeName() + "] on field [" + fullPath() + "]"
         );
+    }
+
+    /**
+     * Where the values of a column that a mapper maps come from. A value of the source is checked and recorded as it was written
+     * ({@link #mapColumnBatch}), for instance as the positions of the elements of an array. The values that a script computes
+     * ({@link #mapScriptColumnBatch}) are indexed one by one, as the row path's {@code indexScriptValues} does, and nothing of the
+     * source applies to them.
+     */
+    protected enum ColumnOrigin {
+        SOURCE,
+        SCRIPT
+    }
+
+    /**
+     * Maps a column of source values, or of the values of a script, for all documents of the batch. A mapper that takes the values of
+     * its script overrides this and implements {@link #doMapColumnBatch(BatchMappingContext, EscfColumn)} through it with
+     * {@link ColumnOrigin#SOURCE}.
+     */
+    protected void doMapColumnBatch(BatchMappingContext ctx, EscfColumn column, ColumnOrigin origin) {
+        if (origin != ColumnOrigin.SOURCE) {
+            throw new UnsupportedOperationException(
+                "mapScriptColumnBatch not implemented for mapper [" + typeName() + "] on field [" + fullPath() + "]"
+            );
+        }
+        doMapColumnBatch(ctx, column);
+    }
+
+    /**
+     * Maps the values that this field's index-time script computed for every document of the batch, as a column of the type that the
+     * script emits, in the way that the row path indexes them with {@code indexScriptValues}. Unlike {@link #mapColumnBatch}, it
+     * applies none of the checks of source values: the row path applies them in {@code parse}, which a script's values do not go
+     * through. Only called for a field that {@link #supportsColumnarScript supports} it.
+     *
+     * @param ctx    the batch mapping context; receives output columns via {@code addColumn}
+     * @param column the values of the script, one document per row; a document the script gave no value is absent
+     */
+    final void mapScriptColumnBatch(BatchMappingContext ctx, EscfColumn column) {
+        assert hasScript() : "[" + fullPath() + "] has no script";
+        doMapColumnBatch(ctx, column, ColumnOrigin.SCRIPT);
     }
 
     /**

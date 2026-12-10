@@ -101,7 +101,7 @@ public final class FrozenEngine extends ReadOnlyEngine {
             throw new UncheckedIOException(e);
         } finally {
             if (success == false) {
-                closeNoLock("failed on construction", new CountDownLatch(1));
+                closeOnFailedConstruction();
             }
         }
     }

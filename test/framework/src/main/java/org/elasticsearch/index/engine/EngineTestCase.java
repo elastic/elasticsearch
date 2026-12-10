@@ -1824,7 +1824,7 @@ public abstract class EngineTestCase extends ESTestCase {
      * never closed, since the caller never gets hold of the engine to close it. Uses its own store, so callers may close the default
      * {@link #engine} and {@link #store} first.
      */
-    protected void assertReleasesResourcesWhenFailingToReadSegments(EngineFactory engineFactory) throws IOException {
+    protected void assertReleasesResourcesWhenFailingToReadSegments(Function<EngineConfig, Engine> engineFactory) throws IOException {
         final AtomicBoolean failSegmentReads = new AtomicBoolean(false);
         final boolean failOnClose = randomBoolean();
         final Directory directory = new FilterDirectory(newDirectory()) {
@@ -1872,13 +1872,13 @@ public abstract class EngineTestCase extends ESTestCase {
             assertThat(store.refCount(), equalTo(1));
 
             failSegmentReads.set(true);
-            final UncheckedIOException e = expectThrows(UncheckedIOException.class, () -> engineFactory.newReadWriteEngine(config));
+            final UncheckedIOException e = expectThrows(UncheckedIOException.class, () -> engineFactory.apply(config));
             assertThat(e.getCause().getMessage(), containsString(failOnClose ? "simulated failure to close" : "simulated failure to read"));
             assertThat("store reference leaked by the failed engine", store.refCount(), equalTo(1));
 
             // the index writer lock must have been released as well
             failSegmentReads.set(false);
-            try (Engine readOnlyEngine = engineFactory.newReadWriteEngine(config)) {
+            try (Engine readOnlyEngine = engineFactory.apply(config)) {
                 assertThat(readOnlyEngine.docStats().getCount(), greaterThanOrEqualTo(1L));
             }
             assertThat(store.refCount(), equalTo(1));

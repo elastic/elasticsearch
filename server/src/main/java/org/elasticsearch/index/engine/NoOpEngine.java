@@ -17,7 +17,6 @@ import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SegmentReader;
 import org.apache.lucene.store.Directory;
 import org.elasticsearch.common.lucene.Lucene;
-import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.seqno.SeqNoStats;
 import org.elasticsearch.index.seqno.SequenceNumbers;
@@ -80,9 +79,7 @@ public final class NoOpEngine extends ReadOnlyEngine {
             throw new UncheckedIOException(e);
         } finally {
             if (success == false) {
-                // release the store reference, index writer lock and reader manager acquired by the ReadOnlyEngine constructor, since
-                // the caller never gets hold of this engine to close it
-                IOUtils.closeWhileHandlingException(this);
+                closeOnFailedConstruction();
             }
         }
     }

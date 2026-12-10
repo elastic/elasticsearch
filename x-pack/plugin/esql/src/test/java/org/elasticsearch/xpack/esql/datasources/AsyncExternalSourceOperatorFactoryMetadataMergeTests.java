@@ -49,6 +49,7 @@ import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.Executor;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumns;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -97,7 +98,7 @@ public class AsyncExternalSourceOperatorFactoryMetadataMergeTests extends ESTest
             "value",
             new EsField("value", DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
         );
-        ExternalSchema fileSchema = new ExternalSchema(List.of(value));
+        ExternalSchema fileSchema = new ExternalSchema(datasetColumns(List.of(value)));
         for (boolean metadata : List.of(false, true)) {
             Attribute index = metadata
                 ? new ExternalMetadataAttribute(Source.EMPTY, "_index", DataType.KEYWORD)

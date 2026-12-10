@@ -43,6 +43,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumns;
 import static org.elasticsearch.xpack.esql.core.tree.Source.EMPTY;
 
 public class ComputeServiceSplitListingTests extends ESTestCase {
@@ -169,12 +170,20 @@ public class ComputeServiceSplitListingTests extends ESTestCase {
 
     private static ExternalRelation relation(FileList fileList, Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap) {
         List<Attribute> output = List.of(attr());
-        SourceMetadata metadata = new SimpleSourceMetadata(output, "parquet", "s3://bucket/data/*.parquet", null, null, Map.of(), Map.of());
+        SourceMetadata metadata = new SimpleSourceMetadata(
+            datasetColumns(output),
+            "parquet",
+            "s3://bucket/data/*.parquet",
+            null,
+            null,
+            Map.of(),
+            Map.of()
+        );
         return new ExternalRelation(EMPTY, "s3://bucket/data/*.parquet", metadata, output, fileList, schemaMap);
     }
 
     private static Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap(StoragePath path) {
-        return Map.of(path, new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(List.of(attr())), null, null));
+        return Map.of(path, new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(datasetColumns(List.of(attr()))), null, null));
     }
 
     private static Attribute attr() {

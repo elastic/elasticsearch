@@ -28,8 +28,8 @@ import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.externalResolutionFor;
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 
 /**
  * Golden tests for filter and sort pushdown to Lucene.
@@ -449,9 +449,9 @@ public class PushdownGoldenTests extends UnmappedGoldenTestCase {
     /** Pre-resolved {@code emp_no}/{@code name}/{@code salary} schema for the {@code golden_salaries} external dataset. */
     private static ExternalSourceResolution salariesExternalSourceResolution() {
         List<Attribute> schema = List.of(
-            referenceAttribute("emp_no", DataType.INTEGER),
-            referenceAttribute("name", DataType.KEYWORD),
-            referenceAttribute("salary", DataType.DOUBLE)
+            datasetColumn("emp_no", DataType.INTEGER, false),
+            datasetColumn("name", DataType.KEYWORD, false),
+            datasetColumn("salary", DataType.DOUBLE, false)
         );
         ExternalSourceMetadata metadata = new ExternalSourceMetadata() {
             @Override

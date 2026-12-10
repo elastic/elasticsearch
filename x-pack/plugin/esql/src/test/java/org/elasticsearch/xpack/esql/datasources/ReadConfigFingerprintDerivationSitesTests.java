@@ -10,8 +10,6 @@ package org.elasticsearch.xpack.esql.datasources;
 import org.elasticsearch.core.PathUtils;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.cache.ReadConfigFingerprint;
 import org.elasticsearch.xpack.esql.datasources.cache.SchemaCacheEntry;
@@ -30,6 +28,7 @@ import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 
@@ -278,8 +277,8 @@ public class ReadConfigFingerprintDerivationSitesTests extends ESTestCase {
         );
     }
 
-    private static ReferenceAttribute attr(String name, DataType type) {
-        return new ReferenceAttribute(Source.EMPTY, null, name, type);
+    private static Attribute attr(String name, DataType type) {
+        return datasetColumn(name, type, false);
     }
 
     private record Census(Map<String, Integer> found, List<String> staticImports) {}

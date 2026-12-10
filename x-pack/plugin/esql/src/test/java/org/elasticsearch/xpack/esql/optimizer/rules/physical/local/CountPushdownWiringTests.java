@@ -58,6 +58,7 @@ import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.alias;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumns;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 
 /**
@@ -457,10 +458,11 @@ public class CountPushdownWiringTests extends ESTestCase {
     // ---- helpers ----
 
     private static SourceMetadata stubMetadata(List<Attribute> attrs, Map<String, Object> sourceMetadata) {
+        List<Attribute> columns = datasetColumns(attrs);
         return new SourceMetadata() {
             @Override
             public List<Attribute> schema() {
-                return attrs;
+                return columns;
             }
 
             @Override
@@ -521,10 +523,11 @@ public class CountPushdownWiringTests extends ESTestCase {
         Map<String, Object> sourceMetadata = new HashMap<>();
         sourceMetadata.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 99_000L);
 
+        List<Attribute> columns = datasetColumns(attrs);
         SourceMetadata metadata = new SourceMetadata() {
             @Override
             public List<Attribute> schema() {
-                return attrs;
+                return columns;
             }
 
             @Override

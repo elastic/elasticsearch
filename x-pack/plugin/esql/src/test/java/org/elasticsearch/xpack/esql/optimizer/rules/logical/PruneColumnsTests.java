@@ -71,6 +71,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.asLimit;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.assumeHighlightImplicitQueryAndFieldsEnabled;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.containsIgnoringIds;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumns;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.fieldNames;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.soleHighlight;
 import static org.elasticsearch.xpack.esql.core.tree.Source.EMPTY;
@@ -2720,10 +2721,11 @@ public class PruneColumnsTests extends AbstractLogicalPlanOptimizerTests {
     }
 
     private static ExternalRelation externalRelation(List<Attribute> attributes) {
+        List<Attribute> columns = datasetColumns(attributes);
         SourceMetadata metadata = new SourceMetadata() {
             @Override
             public List<Attribute> schema() {
-                return attributes;
+                return columns;
             }
 
             @Override

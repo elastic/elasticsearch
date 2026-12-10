@@ -38,6 +38,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumns;
 
 /**
  * Pins that {@link AbstractInSubqueryJoin#inlineData} output is a guarded ancestor of the Hive
@@ -158,7 +159,7 @@ public class InlinedSubqueryGuardedRelationsTests extends ESTestCase {
     private static ExternalRelation hiveRelation() {
         List<Attribute> output = List.of(fieldAttr("year", DataType.INTEGER), fieldAttr("month", DataType.INTEGER));
         SimpleSourceMetadata metadata = new SimpleSourceMetadata(
-            output,
+            datasetColumns(output),
             "parquet",
             "s3://bucket/data/*.parquet",
             null,

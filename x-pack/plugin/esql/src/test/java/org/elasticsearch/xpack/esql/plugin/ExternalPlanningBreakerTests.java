@@ -119,6 +119,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.alias;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumns;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.greaterThan;
@@ -337,7 +339,7 @@ public class ExternalPlanningBreakerTests extends ESTestCase {
         String glob = "s3://bucket/data/*.parquet";
         String file1 = "s3://bucket/data/f1.parquet";
         String file2 = "s3://bucket/data/f2.parquet";
-        List<Attribute> schema = List.of(referenceAttribute("id", DataType.INTEGER));
+        List<Attribute> schema = List.of(datasetColumn("id", DataType.INTEGER, false));
         Map<String, List<Attribute>> schemas = Map.of(file1, schema, file2, schema);
         Map<String, List<StorageEntry>> listings = Map.of(
             "s3://bucket/data/",
@@ -713,10 +715,11 @@ public class ExternalPlanningBreakerTests extends ESTestCase {
 
     private static ExternalRelation relation(FileList files, Map<String, Object> stats) {
         List<Attribute> attrs = List.of(referenceAttribute("x", DataType.INTEGER));
+        List<Attribute> columns = datasetColumns(attrs);
         SourceMetadata metadata = new SourceMetadata() {
             @Override
             public List<Attribute> schema() {
-                return attrs;
+                return columns;
             }
 
             @Override

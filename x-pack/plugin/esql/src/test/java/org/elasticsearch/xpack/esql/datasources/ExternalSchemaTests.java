@@ -16,8 +16,12 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 public class ExternalSchemaTests extends ESTestCase {
 
@@ -62,7 +66,7 @@ public class ExternalSchemaTests extends ESTestCase {
 
     public void testConstructorDefensiveCopy() {
         // Mutating the input list after construction must not affect the schema.
-        java.util.List<Attribute> mutable = new java.util.ArrayList<>();
+        List<Attribute> mutable = new ArrayList<>();
         mutable.add(attr("name"));
         mutable.add(attr("age"));
         ExternalSchema s = new ExternalSchema(mutable);
@@ -203,10 +207,10 @@ public class ExternalSchemaTests extends ESTestCase {
     }
 
     private static ExternalSchema schema(String... names) {
-        return new ExternalSchema(java.util.Arrays.stream(names).<Attribute>map(ExternalSchemaTests::attr).toList());
+        return new ExternalSchema(Arrays.stream(names).<Attribute>map(ExternalSchemaTests::attr).toList());
     }
 
     private static Attribute attr(String name) {
-        return new ReferenceAttribute(Source.EMPTY, null, name, DataType.KEYWORD, Nullability.TRUE, null, false);
+        return datasetColumn(name, DataType.KEYWORD, true);
     }
 }

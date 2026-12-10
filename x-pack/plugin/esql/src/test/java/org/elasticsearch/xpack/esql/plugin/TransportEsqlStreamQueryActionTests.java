@@ -62,6 +62,7 @@ import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumns;
 import static org.hamcrest.Matchers.equalTo;
 
 public class TransportEsqlStreamQueryActionTests extends ESTestCase {
@@ -485,7 +486,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
         ReferenceAttribute col = new ReferenceAttribute(Source.EMPTY, "data_col", DataType.KEYWORD);
         List<Attribute> output = List.of(col);
         String path = "s3://bucket/data.parquet";
-        SimpleSourceMetadata metadata = new SimpleSourceMetadata(output, "test", path);
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(datasetColumns(output), "test", path);
         ExternalRelation relation = new ExternalRelation(Source.EMPTY, path, metadata, output, FileList.UNRESOLVED, Map.of(), "ds");
         FragmentExec plan = new FragmentExec(relation);
         Set<String> names = TransportEsqlStreamQueryAction.collectIndexNames(plan);

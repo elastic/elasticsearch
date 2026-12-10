@@ -37,9 +37,9 @@ import java.util.function.Function;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.configuration;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.externalResolutionFor;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.logicalOptimizerContext;
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.rewriteDatasetsUnsecured;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.hamcrest.Matchers.containsString;
@@ -664,9 +664,9 @@ public class LogicalPlanOptimizerSubqueryTests extends AbstractLogicalPlanOptimi
 
     private static ExternalSourceMetadata heavySchema(String resource) {
         List<Attribute> schema = List.of(
-            referenceAttribute("emp_no", DataType.INTEGER),
-            referenceAttribute("salary", DataType.INTEGER),
-            referenceAttribute("dept", DataType.INTEGER)
+            datasetColumn("emp_no", DataType.INTEGER, false),
+            datasetColumn("salary", DataType.INTEGER, false),
+            datasetColumn("dept", DataType.INTEGER, false)
         );
         return new ExternalSourceMetadata() {
             @Override

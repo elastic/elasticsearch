@@ -32,6 +32,8 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumns;
+
 /**
  * Tests for ExternalRelation and ExternalSourceExec FileList threading.
  * Verifies that FileList is correctly threaded through constructors, toPhysicalExec(),
@@ -291,7 +293,7 @@ public class ExternalRelationTests extends ESTestCase {
             new SecureString("S3CR3T_DO_NOT_LEAK_SecureString".toCharArray())
         );
         SimpleSourceMetadata secretMetadata = new SimpleSourceMetadata(
-            createAttributes(),
+            datasetColumns(createAttributes()),
             "parquet",
             "s3://bucket/data.parquet",
             null,
@@ -317,7 +319,7 @@ public class ExternalRelationTests extends ESTestCase {
         // Inline EXTERNAL path: plain String values in config (foldOptionLiterals produces plain strings).
         var config = Map.<String, Object>of("secret_key", "PLAINTEXT_DO_NOT_LEAK_String");
         SimpleSourceMetadata secretMetadata = new SimpleSourceMetadata(
-            createAttributes(),
+            datasetColumns(createAttributes()),
             "parquet",
             "s3://bucket/data.parquet",
             null,
@@ -426,10 +428,11 @@ public class ExternalRelationTests extends ESTestCase {
     }
 
     private static SourceMetadata createMetadataWithSchema(List<Attribute> schema, Map<String, Object> sourceMetadata) {
+        List<Attribute> columns = datasetColumns(schema);
         return new SourceMetadata() {
             @Override
             public List<Attribute> schema() {
-                return schema;
+                return columns;
             }
 
             @Override
@@ -489,10 +492,11 @@ public class ExternalRelationTests extends ESTestCase {
     }
 
     private static SourceMetadata createMetadata() {
+        List<Attribute> columns = datasetColumns(createAttributes());
         return new SourceMetadata() {
             @Override
             public List<Attribute> schema() {
-                return createAttributes();
+                return columns;
             }
 
             @Override

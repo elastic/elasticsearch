@@ -27,6 +27,8 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+
 public class SchemaCacheEntryTests extends ESTestCase {
 
     public void testFromSourceMetadataPreservesIdentityFields() {
@@ -232,7 +234,7 @@ public class SchemaCacheEntryTests extends ESTestCase {
     }
 
     private static Attribute attr(String name, DataType type) {
-        return new ReferenceAttribute(Source.EMPTY, null, name, type, null, null, false);
+        return datasetColumn(name, type, false);
     }
 
     private static SourceMetadata meta(

@@ -19,6 +19,8 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Gre
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+
 public class PhysicalNamesTests extends ESTestCase {
 
     private static final Map<String, String> RENAMES = Map.of("id", "emp_no", "when", "ts");
@@ -48,7 +50,7 @@ public class PhysicalNamesTests extends ESTestCase {
     }
 
     public void testTranslateSchemaRenamesAndPreservesType() {
-        List<Attribute> logical = List.of(ref("id", DataType.LONG), ref("dept", DataType.KEYWORD));
+        List<Attribute> logical = List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("dept", DataType.KEYWORD, false));
         List<Attribute> physical = PhysicalNames.translateSchema(logical, RENAMES);
         assertEquals("emp_no", physical.get(0).name());
         assertEquals(DataType.LONG, physical.get(0).dataType());

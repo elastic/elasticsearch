@@ -14,8 +14,6 @@ import org.elasticsearch.cluster.metadata.DatasetMapping.Mappings;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 
@@ -23,6 +21,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -35,8 +34,8 @@ public class DeclaredSchemaResolverTests extends ESTestCase {
         return new DatasetMapping(new Mappings(Dynamic.TRUE, props));
     }
 
-    private static ReferenceAttribute attr(String name, DataType type) {
-        return new ReferenceAttribute(Source.EMPTY, null, name, type);
+    private static Attribute attr(String name, DataType type) {
+        return datasetColumn(name, type, false);
     }
 
     public void testDeclaredWidthOverCapIsRefused() {

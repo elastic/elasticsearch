@@ -35,9 +35,6 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvFormatReader;
@@ -107,6 +104,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntConsumer;
 import java.util.zip.GZIPOutputStream;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
@@ -256,9 +255,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         int parallelism
     ) throws Exception {
         InputStream stream = new ByteArrayInputStream(buildContent(500).getBytes(StandardCharsets.UTF_8));
-        List<Attribute> pinned = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)
-        );
+        List<Attribute> pinned = List.of(datasetColumn("line", DataType.KEYWORD, true));
         ExecutorService executor = Executors.newFixedThreadPool(6);
         try (
             CloseableIterator<Page> iter = StreamingParallelParsingCoordinator.parallelRead(
@@ -2015,9 +2012,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
         private static final long MTIME = 1_700_000_000_000L;
 
-        private static final List<Attribute> SCHEMA = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)
-        );
+        private static final List<Attribute> SCHEMA = List.of(datasetColumn("line", DataType.KEYWORD, true));
 
         private final LineFormatReader delegate;
         private final String path;
@@ -5113,7 +5108,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
             2,
             executor,
             ErrorPolicy.STRICT,
-            List.of(new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)),
+            List.of(datasetColumn("line", DataType.KEYWORD, true)),
             0L,
             SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
             null,
@@ -6172,9 +6167,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         @Override
         public SourceMetadata metadata(StorageObject object) {
             metadataCalls.incrementAndGet();
-            List<Attribute> schema = List.of(
-                new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)
-            );
+            List<Attribute> schema = List.of(datasetColumn("line", DataType.KEYWORD, true));
             return new SimpleSourceMetadata(schema, formatName(), object.path().toString());
         }
 
@@ -6491,7 +6484,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         public SourceMetadata metadata(StorageObject object) {
             List<Attribute> schema = new ArrayList<>(columns);
             for (int c = 0; c < columns; c++) {
-                schema.add(new ReferenceAttribute(Source.EMPTY, null, name(c), DataType.KEYWORD, Nullability.TRUE, null, false));
+                schema.add(datasetColumn(name(c), DataType.KEYWORD, true));
             }
             return new SimpleSourceMetadata(schema, formatName(), object.path().toString());
         }
@@ -6580,9 +6573,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
         @Override
         public SourceMetadata metadata(StorageObject object) {
-            List<Attribute> schema = List.of(
-                new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)
-            );
+            List<Attribute> schema = List.of(datasetColumn("line", DataType.KEYWORD, true));
             return new SimpleSourceMetadata(schema, formatName(), object.path().toString());
         }
 
@@ -6776,11 +6767,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         public SourceMetadata metadata(StorageObject object) {
             // Return a non-null schema so the coordinator's first-chunk inference does not
             // mask the injected parser failure being tested here.
-            return new SimpleSourceMetadata(
-                List.of(new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)),
-                formatName(),
-                object.path().toString()
-            );
+            return new SimpleSourceMetadata(List.of(datasetColumn("line", DataType.KEYWORD, true)), formatName(), object.path().toString());
         }
 
         @Override
@@ -6869,9 +6856,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
         @Override
         public SourceMetadata metadata(StorageObject object) {
-            List<Attribute> schema = List.of(
-                new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)
-            );
+            List<Attribute> schema = List.of(datasetColumn("line", DataType.KEYWORD, true));
             return new SimpleSourceMetadata(schema, formatName(), object.path().toString());
         }
 

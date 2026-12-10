@@ -587,6 +587,7 @@ public class TestAnalyzer {
 
     /** A resolved source over {@code schema} and {@code fileSet}, reporting {@code path} as its location. */
     private static ExternalSourceResolution.ResolvedSource source(String path, List<Attribute> schema, FileList fileSet) {
+        List<Attribute> columns = EsqlTestUtils.datasetColumns(schema);
         var metadata = new ExternalSourceMetadata() {
             @Override
             public String location() {
@@ -595,7 +596,7 @@ public class TestAnalyzer {
 
             @Override
             public List<Attribute> schema() {
-                return schema;
+                return columns;
             }
 
             @Override

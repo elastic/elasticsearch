@@ -152,6 +152,7 @@ import java.util.function.UnaryOperator;
 import java.util.stream.IntStream;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
@@ -8277,7 +8278,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
     // ===== Helpers =====
 
     private static Attribute attr(String name, DataType type) {
-        return new ReferenceAttribute(Source.EMPTY, null, name, type);
+        return datasetColumn(name, type, false);
     }
 
     /**
@@ -12196,7 +12197,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
      */
     public void testDuplicateListingPathFoldsOncePerPosition() {
         StoragePath path = StoragePath.of("file:///tmp/hits.csv");
-        List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG, Nullability.TRUE, null, false));
+        List<Attribute> schema = List.of(datasetColumn("id", DataType.LONG, true));
         Map<String, Object> flat = new HashMap<>();
         flat.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 10L);
 

@@ -37,8 +37,6 @@ import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
 import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ParallelParsingCoordinator;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
@@ -74,6 +72,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 public class NdJsonPageIteratorTests extends ESTestCase {
 
@@ -1222,10 +1222,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
             """;
         var object = new BytesStorageObject("file:///nums.ndjson", ok.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "n", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "m", DataType.LONG)
-        );
+        List<Attribute> schema = List.of(datasetColumn("n", DataType.LONG, false), datasetColumn("m", DataType.LONG, false));
         try (
             var iterator = reader.read(
                 object,
@@ -1248,7 +1245,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
         }
         String fraction = "{\"m\": \"1.9\"}\n";
         var bad = new BytesStorageObject("file:///frac.ndjson", fraction.getBytes(StandardCharsets.UTF_8));
-        List<Attribute> mOnly = List.of(new ReferenceAttribute(Source.EMPTY, null, "m", DataType.LONG));
+        List<Attribute> mOnly = List.of(datasetColumn("m", DataType.LONG, false));
         expectThrows(Exception.class, () -> {
             try (
                 var iterator = reader.read(
@@ -1274,7 +1271,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
         String ndjson = "{\"n\": \"notanumber\"}\n";
         var object = new BytesStorageObject("file:///bad.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
-        List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "n", DataType.LONG));
+        List<Attribute> schema = List.of(datasetColumn("n", DataType.LONG, false));
         try (
             var iterator = reader.read(
                 object,
@@ -1311,7 +1308,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
             """;
         var object = new BytesStorageObject("file:///bad.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
-        List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "n", DataType.LONG));
+        List<Attribute> schema = List.of(datasetColumn("n", DataType.LONG, false));
         ErrorPolicy nullField = new ErrorPolicy(ErrorPolicy.Mode.NULL_FIELD, 100, 0.0, false);
         try (
             var iterator = reader.read(
@@ -1339,7 +1336,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
             """;
         var object = new BytesStorageObject("file:///nf.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
-        List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "d", DataType.DOUBLE));
+        List<Attribute> schema = List.of(datasetColumn("d", DataType.DOUBLE, false));
         try (
             var iterator = reader.read(
                 object,
@@ -1366,7 +1363,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
         String ndjson = "{\"ts\": 20260101}\n";
         var object = new BytesStorageObject("file:///dt.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory).withDeclaredDateFormats(Map.of("ts", "yyyyMMdd"));
-        List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "ts", DataType.DATETIME));
+        List<Attribute> schema = List.of(datasetColumn("ts", DataType.DATETIME, false));
         try (
             var iterator = reader.read(
                 object,
@@ -1419,7 +1416,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
         String ndjson = "{\"n\": true}\n";
         var object = new BytesStorageObject("file:///xkind.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
-        List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "n", DataType.LONG));
+        List<Attribute> schema = List.of(datasetColumn("n", DataType.LONG, false));
         try (
             var iterator = reader.read(
                 object,
@@ -1452,7 +1449,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
             """;
         var object = new BytesStorageObject("file:///bad.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
-        List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "n", DataType.LONG));
+        List<Attribute> schema = List.of(datasetColumn("n", DataType.LONG, false));
         ErrorPolicy skipRow = new ErrorPolicy(10, true);
         try (
             var iterator = reader.read(
@@ -1483,7 +1480,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
             """;
         var object = new BytesStorageObject("file:///arr.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
-        List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "vals", DataType.LONG));
+        List<Attribute> schema = List.of(datasetColumn("vals", DataType.LONG, false));
         ErrorPolicy skipRow = new ErrorPolicy(10, true);
         try (
             var iterator = reader.read(
@@ -1514,10 +1511,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
             """;
         var object = new BytesStorageObject("file:///flat-shape.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "event", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "user", DataType.KEYWORD)
-        );
+        List<Attribute> schema = List.of(datasetColumn("event", DataType.LONG, false), datasetColumn("user", DataType.KEYWORD, false));
         try (
             var iterator = reader.read(
                 object,
@@ -1580,10 +1574,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
             """;
         var object = new BytesStorageObject("file:///budget.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "a", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "b", DataType.LONG)
-        );
+        List<Attribute> schema = List.of(datasetColumn("a", DataType.LONG, false), datasetColumn("b", DataType.LONG, false));
         ErrorPolicy skipRowBudgetOne = new ErrorPolicy(1, true); // max_errors=1, skip_row
         try (
             var iterator = reader.read(
@@ -1671,7 +1662,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
         String ndjson = "{\"t\": \"hello\"}\n";
         var object = new BytesStorageObject("file:///text.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
-        List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "t", DataType.TEXT));
+        List<Attribute> schema = List.of(datasetColumn("t", DataType.TEXT, false));
         try (
             var iterator = reader.read(
                 object,
@@ -1692,7 +1683,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
 
     public void testDeclaredIpColumnReadsValidIpAndBadFailsUnderStrict() throws IOException {
         var reader = new NdJsonFormatReader(null, blockFactory);
-        List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "addr", DataType.IP));
+        List<Attribute> schema = List.of(datasetColumn("addr", DataType.IP, false));
 
         // A valid IP string parses to the encoded InetAddressPoint form (matching CsvFormatReader.tryParseIp).
         String good = "{\"addr\": \"192.168.1.1\"}\n";

@@ -101,6 +101,7 @@ import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.predicate.regex.RLikePattern;
 import org.elasticsearch.xpack.esql.core.expression.predicate.regex.WildcardPattern;
@@ -111,6 +112,7 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.datasources.DatasetRewriter;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSpec;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
@@ -359,6 +361,16 @@ public final class EsqlTestUtils {
             value = BytesRefs.toBytesRef(value);
         }
         return new Literal(source, value, dataType);
+    }
+
+    /** One column of a dataset's schema: a name, a type and whether it can be null. */
+    public static Attribute datasetColumn(String name, DataType type, boolean nullable) {
+        return new ReferenceAttribute(Source.EMPTY, null, name, type, nullable ? Nullability.TRUE : Nullability.FALSE, null, false);
+    }
+
+    /** One {@link #datasetColumn} per attribute, with the field {@link ExternalSchema#fieldsOf} makes for it. */
+    public static List<Attribute> datasetColumns(List<? extends Attribute> attributes) {
+        return ExternalSchema.fieldsOf(attributes).stream().map(f -> datasetColumn(f.name(), f.dataType(), f.nullable())).toList();
     }
 
     public static ReferenceAttribute referenceAttribute(String name, DataType type) {

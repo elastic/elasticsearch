@@ -66,6 +66,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumns;
+
 public class SplitDiscoveryPhaseTests extends ESTestCase {
 
     private static final Source SRC = Source.EMPTY;
@@ -434,7 +436,7 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
     private static ExternalRelation externalRelation() {
         List<Attribute> output = List.of(fieldAttr("year", DataType.INTEGER), fieldAttr("month", DataType.INTEGER));
         SimpleSourceMetadata metadata = new SimpleSourceMetadata(
-            output,
+            datasetColumns(output),
             "parquet",
             "s3://bucket/data/*.parquet",
             null,

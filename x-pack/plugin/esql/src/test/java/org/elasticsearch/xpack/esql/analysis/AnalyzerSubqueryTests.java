@@ -73,9 +73,9 @@ import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.externalResolutionFor;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.loadMapping;
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.rewriteDatasetsUnsecured;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.elasticsearch.xpack.esql.core.type.DataType.BOOLEAN;
@@ -2068,9 +2068,9 @@ public class AnalyzerSubqueryTests extends AnalyzerTestCase {
     /** A resolved external source named {@code emp_no}/{@code name}/{@code salary} with the given salary type. */
     private static ExternalSourceResolution.ResolvedSource externalSource(String path, DataType salaryType) {
         List<Attribute> schema = List.of(
-            referenceAttribute("emp_no", INTEGER),
-            referenceAttribute("name", KEYWORD),
-            referenceAttribute("salary", salaryType)
+            datasetColumn("emp_no", INTEGER, false),
+            datasetColumn("name", KEYWORD, false),
+            datasetColumn("salary", salaryType, false)
         );
         ExternalSourceMetadata metadata = new ExternalSourceMetadata() {
             @Override

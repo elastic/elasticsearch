@@ -35,8 +35,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.externalResolutionFor;
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 
 /**
  * Pins what every request-filter shape translates to, for every field type, as the analyzed plan with the translated
@@ -329,7 +329,7 @@ public class RequestFilterGoldenTests extends GoldenTestCase {
     }
 
     private static ExternalSourceResolution externalSourceResolution() {
-        List<Attribute> schema = COLUMNS.stream().<Attribute>map(c -> referenceAttribute(c.name(), c.type())).toList();
+        List<Attribute> schema = COLUMNS.stream().map(c -> datasetColumn(c.name(), c.type(), false)).toList();
         ExternalSourceMetadata metadata = new ExternalSourceMetadata() {
             @Override
             public String location() {

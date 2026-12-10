@@ -64,6 +64,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumns;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
@@ -452,7 +453,9 @@ public class AsyncExternalSourceOperatorFactoryDeferredExtractionTests extends E
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(
             path,
             new SchemaReconciliation.FileSchemaInfo(
-                new ExternalSchema(List.of(field("a", DataType.INTEGER), field("b", DataType.INTEGER), field("c", DataType.INTEGER))),
+                new ExternalSchema(
+                    datasetColumns(List.of(field("a", DataType.INTEGER), field("b", DataType.INTEGER), field("c", DataType.INTEGER)))
+                ),
                 new ColumnMapping(new int[] { 2, 1, 0 }, null),
                 null
             )
@@ -896,7 +899,7 @@ public class AsyncExternalSourceOperatorFactoryDeferredExtractionTests extends E
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(
             path,
             new SchemaReconciliation.FileSchemaInfo(
-                new ExternalSchema(List.of(field("b", DataType.INTEGER), field("a", DataType.INTEGER))),
+                new ExternalSchema(datasetColumns(List.of(field("b", DataType.INTEGER), field("a", DataType.INTEGER)))),
                 new ColumnMapping(new int[] { 1, 0 }, null),
                 null
             )

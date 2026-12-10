@@ -94,6 +94,7 @@ import java.util.function.IntSupplier;
 
 import static org.elasticsearch.cluster.node.DiscoveryNodeRole.INDEX_ROLE;
 import static org.elasticsearch.cluster.node.DiscoveryNodeRole.SEARCH_ROLE;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumns;
 
 public class ExternalDistributionTests extends ESTestCase {
 
@@ -980,7 +981,7 @@ public class ExternalDistributionTests extends ESTestCase {
             new FieldAttribute(SRC, "name", new EsField("name", DataType.KEYWORD, Map.of(), false, EsField.TimeSeriesFieldType.NONE))
         );
         SimpleSourceMetadata metadata = new SimpleSourceMetadata(
-            output,
+            datasetColumns(output),
             "parquet",
             "s3://bucket/data/*.parquet",
             null,
@@ -1161,7 +1162,7 @@ public class ExternalDistributionTests extends ESTestCase {
         List<Attribute> output = List.of(
             new FieldAttribute(SRC, "name", new EsField("name", DataType.KEYWORD, Map.of(), false, EsField.TimeSeriesFieldType.NONE))
         );
-        SimpleSourceMetadata metadata = new SimpleSourceMetadata(output, "parquet", "s3://bucket/data/*.parquet");
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(datasetColumns(output), "parquet", "s3://bucket/data/*.parquet");
         return new ExternalRelation(SRC, "s3://bucket/data/*.parquet", metadata, output, null, Map.of());
     }
 
@@ -1169,7 +1170,7 @@ public class ExternalDistributionTests extends ESTestCase {
         List<Attribute> output = List.of(
             new FieldAttribute(SRC, "name", new EsField("name", DataType.KEYWORD, Map.of(), false, EsField.TimeSeriesFieldType.NONE))
         );
-        SimpleSourceMetadata metadata = new SimpleSourceMetadata(output, "parquet", "s3://bucket/data/*.parquet");
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(datasetColumns(output), "parquet", "s3://bucket/data/*.parquet");
         return new ExternalRelation(SRC, "s3://bucket/data/*.parquet", metadata, output, null, Map.of(), datasetName);
     }
 
@@ -1186,7 +1187,7 @@ public class ExternalDistributionTests extends ESTestCase {
             new FieldAttribute(SRC, "salary", new EsField("salary", DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE)),
             new FieldAttribute(SRC, "age", new EsField("age", DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE))
         );
-        SimpleSourceMetadata metadata = new SimpleSourceMetadata(output, "parquet", "s3://bucket/data/*.parquet");
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(datasetColumns(output), "parquet", "s3://bucket/data/*.parquet");
         return new ExternalRelation(SRC, "s3://bucket/data/*.parquet", metadata, output, null, Map.of());
     }
 

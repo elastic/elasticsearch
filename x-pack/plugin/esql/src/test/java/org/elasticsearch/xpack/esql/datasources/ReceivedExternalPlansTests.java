@@ -32,6 +32,7 @@ import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumns;
 import static org.hamcrest.Matchers.is;
 
 /**
@@ -92,7 +93,7 @@ public class ReceivedExternalPlansTests extends ESTestCase {
 
     private static ExternalRelation relation(String datasetName) {
         List<Attribute> output = output();
-        SimpleSourceMetadata metadata = new SimpleSourceMetadata(output, "parquet", "s3://bucket/data/*.parquet");
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(datasetColumns(output), "parquet", "s3://bucket/data/*.parquet");
         return new ExternalRelation(SRC, "s3://bucket/data/*.parquet", metadata, output, FileList.UNRESOLVED, Map.of(), datasetName);
     }
 }

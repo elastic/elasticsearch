@@ -28,8 +28,8 @@ import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.externalResolutionFor;
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 
 /**
  * Golden (characterization) snapshot of the optimized logical plan for a derived external grouping, which
@@ -77,9 +77,9 @@ public class PruneRedundantAggregateGroupingsGoldenTests extends GoldenTestCase 
 
     private static ExternalSourceResolution externalSourceResolution() {
         List<Attribute> schema = List.of(
-            referenceAttribute("ClientIP", DataType.INTEGER),
-            referenceAttribute("OtherIP", DataType.INTEGER),
-            referenceAttribute("URL", DataType.KEYWORD)
+            datasetColumn("ClientIP", DataType.INTEGER, false),
+            datasetColumn("OtherIP", DataType.INTEGER, false),
+            datasetColumn("URL", DataType.KEYWORD, false)
         );
         ExternalSourceMetadata metadata = new ExternalSourceMetadata() {
             @Override

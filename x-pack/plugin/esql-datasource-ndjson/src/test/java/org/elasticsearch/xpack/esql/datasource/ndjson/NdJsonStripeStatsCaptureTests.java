@@ -21,9 +21,6 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.cache.DatasetIdentity;
@@ -57,6 +54,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.greaterThan;
 
 /**
@@ -254,7 +252,7 @@ public class NdJsonStripeStatsCaptureTests extends ESTestCase {
     }
 
     private static Attribute keywordCol(String name) {
-        return new ReferenceAttribute(Source.EMPTY, null, name, DataType.KEYWORD, Nullability.TRUE, null, false);
+        return datasetColumn(name, DataType.KEYWORD, true);
     }
 
     /**
@@ -510,7 +508,7 @@ public class NdJsonStripeStatsCaptureTests extends ESTestCase {
     }
 
     private static Attribute longCol(String name) {
-        return new ReferenceAttribute(Source.EMPTY, null, name, DataType.LONG, Nullability.TRUE, null, false);
+        return datasetColumn(name, DataType.LONG, true);
     }
 
     // {"a":N,"b":100+N}\n — two LONG fields, fixed structure.
@@ -621,7 +619,7 @@ public class NdJsonStripeStatsCaptureTests extends ESTestCase {
             .build();
         try (ExternalSourceCacheService service = new ExternalSourceCacheService(settings)) {
             SchemaCacheKey key = SchemaCacheKey.build(path, mtime, testIdentity(), false);
-            List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "a", DataType.LONG, Nullability.TRUE, null, false));
+            List<Attribute> schema = List.of(datasetColumn("a", DataType.LONG, true));
             service.getOrComputeSchema(
                 key,
                 k -> SchemaCacheEntry.from(schema, "ndjson", path, Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, fingerprint), Map.of())

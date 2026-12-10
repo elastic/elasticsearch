@@ -36,6 +36,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumns;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -66,7 +67,7 @@ public class FilterRewriterTests extends ESTestCase {
 
     private static ExternalRelation relation(String name, Attribute... attrs) {
         List<Attribute> output = List.of(attrs);
-        SourceMetadata metadata = new SimpleSourceMetadata(output, "test", "file:///" + name + ".csv");
+        SourceMetadata metadata = new SimpleSourceMetadata(datasetColumns(output), "test", "file:///" + name + ".csv");
         return new ExternalRelation(Source.EMPTY, "file:///" + name + ".csv", metadata, output, FileList.UNRESOLVED, Map.of(), name);
     }
 

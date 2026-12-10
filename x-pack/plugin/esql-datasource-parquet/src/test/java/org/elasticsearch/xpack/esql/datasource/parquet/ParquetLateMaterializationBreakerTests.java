@@ -53,6 +53,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 /**
  * Reproduces the production failure seen when a node reads Parquet under circuit-breaker
@@ -327,7 +328,7 @@ public class ParquetLateMaterializationBreakerTests extends ESTestCase {
         ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withDeclaredTypeColumns(
             Set.of("num")
         ).withPushedFilter(new ParquetPushedExpressions(List.of(like)));
-        List<Attribute> plannerTypes = List.of(url, new ReferenceAttribute(Source.EMPTY, "num", DataType.LONG));
+        List<Attribute> plannerTypes = List.of(datasetColumn("url", DataType.KEYWORD, false), datasetColumn("num", DataType.LONG, false));
         try (
             CloseableIterator<Page> pages = reader.readRange(
                 storageObject(parquetData),

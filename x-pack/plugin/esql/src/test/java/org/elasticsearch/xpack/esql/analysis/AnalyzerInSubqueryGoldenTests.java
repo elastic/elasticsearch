@@ -30,8 +30,8 @@ import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.externalResolutionFor;
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 
 /**
  * Golden tests for the analyzed plans produced by IN / NOT IN subquery scenarios.
@@ -1285,9 +1285,9 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     /** A resolved external source named {@code emp_no}/{@code name}/{@code salary} with the given salary type. */
     private static ExternalSourceResolution.ResolvedSource externalSource(String path, DataType salaryType) {
         List<Attribute> schema = List.of(
-            referenceAttribute("emp_no", DataType.INTEGER),
-            referenceAttribute("name", DataType.KEYWORD),
-            referenceAttribute("salary", salaryType)
+            datasetColumn("emp_no", DataType.INTEGER, false),
+            datasetColumn("name", DataType.KEYWORD, false),
+            datasetColumn("salary", salaryType, false)
         );
         ExternalSourceMetadata metadata = new ExternalSourceMetadata() {
             @Override

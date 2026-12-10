@@ -43,6 +43,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumns;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
@@ -61,7 +62,7 @@ public class PlanToXContentTests extends ESTestCase {
         ExternalRelation relation = new ExternalRelation(
             Source.EMPTY,
             EXTERNAL_PATH,
-            new SimpleSourceMetadata(output, "parquet", EXTERNAL_PATH),
+            new SimpleSourceMetadata(datasetColumns(output), "parquet", EXTERNAL_PATH),
             output,
             FileList.UNRESOLVED,
             Map.of(),

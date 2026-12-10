@@ -14,6 +14,8 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStatsCapture;
@@ -35,6 +37,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentMap;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 /**
  * Capture-on-close gate for CSV. The close hook publishes a flat {@code _stats.*} contribution to the
@@ -284,15 +288,8 @@ public class CsvStatsCaptureTests extends ESTestCase {
         assertEquals("and the counts survive", 2L, SplitStats.of(narrowed).rowCount());
     }
 
-    private static org.elasticsearch.xpack.esql.core.expression.Attribute attr(
-        String name,
-        org.elasticsearch.xpack.esql.core.type.DataType type
-    ) {
-        return new org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute(
-            org.elasticsearch.xpack.esql.core.tree.Source.EMPTY,
-            name,
-            type
-        );
+    private static Attribute attr(String name, DataType type) {
+        return datasetColumn(name, type, false);
     }
 
     /** Binds a capture sink, drains the reader to EOF, returns the single contribution for the path (or null). */

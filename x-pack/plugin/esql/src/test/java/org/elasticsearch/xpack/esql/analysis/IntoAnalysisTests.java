@@ -39,6 +39,7 @@ import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.analyzer;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumns;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -132,7 +133,7 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
         Attribute year = new ReferenceAttribute(Source.EMPTY, "year", DataType.INTEGER);
         List<Attribute> output = List.of(year);
         String location = "s3://bucket/data.parquet";
-        var metadata = new SimpleSourceMetadata(output, "parquet", location, null, null, Map.of(), Map.of());
+        var metadata = new SimpleSourceMetadata(datasetColumns(output), "parquet", location, null, null, Map.of(), Map.of());
         var external = new ExternalRelation(Source.EMPTY, location, metadata, output, FileList.UNRESOLVED, Map.of());
         Failures failures = new Failures();
         new Into(Source.EMPTY, external, "dst", IntoOptions.DEFAULT).postAnalysisVerification(failures);

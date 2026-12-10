@@ -12,9 +12,6 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.network.InetAddresses;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
@@ -25,6 +22,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.ConcurrentMap;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
@@ -316,6 +314,6 @@ public class TextFormatStatsTests extends ESTestCase {
     }
 
     private static Attribute attribute(String name, DataType type) {
-        return new ReferenceAttribute(Source.EMPTY, null, name, type, Nullability.TRUE, null, false);
+        return datasetColumn(name, type, true);
     }
 }

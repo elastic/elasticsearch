@@ -16,8 +16,6 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
@@ -26,6 +24,8 @@ import org.junit.Before;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 /**
  * When the planner has bound a read schema for a file, that schema decides each column's type — not
@@ -117,6 +117,6 @@ public class NdJsonBoundSchemaPrecedenceTests extends ESTestCase {
     }
 
     private static Attribute ref(String name, DataType type) {
-        return new ReferenceAttribute(Source.EMPTY, name, type);
+        return datasetColumn(name, type, false);
     }
 }

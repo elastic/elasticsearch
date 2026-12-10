@@ -13,8 +13,6 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.cache.ReadConfigFingerprint;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
@@ -24,6 +22,8 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 /**
  * The resolved read configuration is DERIVED on both sides rather than shipped: the coordinator computes it while resolving, and the
@@ -95,6 +95,6 @@ public class ReadConfigSymmetryTests extends ESTestCase {
     }
 
     private static Attribute attr(String name, DataType type) {
-        return new ReferenceAttribute(Source.EMPTY, name, type);
+        return datasetColumn(name, type, false);
     }
 }

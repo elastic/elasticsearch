@@ -10,14 +10,13 @@ package org.elasticsearch.xpack.esql.datasources.cache;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 /**
  * The per-column min/max/null-count fold the cache serves. It had no suite of its own -- it was reached only
@@ -33,7 +32,7 @@ import java.util.Map;
 public class ColumnStatsAccumulatorTests extends ESTestCase {
 
     private static Attribute attr(String name, DataType type) {
-        return new ReferenceAttribute(Source.EMPTY, null, name, type, Nullability.TRUE, null, false);
+        return datasetColumn(name, type, true);
     }
 
     public void testMultivalueListFoldsEveryElement() {

@@ -94,6 +94,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntPredicate;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumns;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 
@@ -519,7 +520,11 @@ public class ParquetOpenRequestCountTests extends ESTestCase {
     ) throws IOException {
         CountingStorage storage = new CountingStorage(file, asyncIo, tripwire);
         ParquetFormatReader base = new ParquetFormatReader(blockFactory, true).withIoWatermark(new ParquetIoWatermark(1024L * 1024 * 1024));
-        FormatReadContext context = FormatReadContext.builder().projectedColumns(projection).readSchema(schema).batchSize(64).build();
+        FormatReadContext context = FormatReadContext.builder()
+            .projectedColumns(projection)
+            .readSchema(datasetColumns(schema))
+            .batchSize(64)
+            .build();
         try (CloseableIterator<Page> prime = base.read(storage, context)) {
             drain(prime, null);
         }
@@ -528,7 +533,7 @@ public class ParquetOpenRequestCountTests extends ESTestCase {
         ParquetReaderCounters counters = new ParquetReaderCounters();
         FormatReadContext filteredContext = FormatReadContext.builder()
             .projectedColumns(projection)
-            .readSchema(schema)
+            .readSchema(datasetColumns(schema))
             .batchSize(64)
             .readCounters(counters)
             .build();

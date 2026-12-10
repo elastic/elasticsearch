@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumns;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.is;
 
@@ -52,7 +53,7 @@ public class LookupFromIndexExternalSourceIT extends AbstractEsqlIntegTestCase {
         ExternalRelation relation = new ExternalRelation(
             Source.EMPTY,
             "s3://attacker/whatever/*.parquet",
-            new SimpleSourceMetadata(output, "parquet", "s3://attacker/whatever/*.parquet"),
+            new SimpleSourceMetadata(datasetColumns(output), "parquet", "s3://attacker/whatever/*.parquet"),
             output,
             FileList.UNRESOLVED,
             Map.of(),

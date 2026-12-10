@@ -27,6 +27,7 @@ import org.elasticsearch.xpack.esql.telemetry.PlanTelemetry;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumns;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 
@@ -40,7 +41,7 @@ public class ExternalRelationTelemetryTests extends ESTestCase {
     private static ExternalRelation relation(String location, String format) {
         Attribute year = new ReferenceAttribute(Source.EMPTY, "year", DataType.INTEGER);
         List<Attribute> output = List.of(year);
-        SimpleSourceMetadata metadata = new SimpleSourceMetadata(output, format, location, null, null, Map.of(), Map.of());
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(datasetColumns(output), format, location, null, null, Map.of(), Map.of());
         return new ExternalRelation(Source.EMPTY, location, metadata, output, FileList.UNRESOLVED, Map.of());
     }
 

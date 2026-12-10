@@ -165,6 +165,7 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.elasticsearch.xpack.esql.optimizer.rules.physical.local.SplitFilterClassifier.SplitMatch.AMBIGUOUS;
 import static org.elasticsearch.xpack.esql.optimizer.rules.physical.local.SplitFilterClassifier.SplitMatch.MATCH;
 import static org.elasticsearch.xpack.esql.optimizer.rules.physical.local.SplitFilterClassifier.classifyExpression;
@@ -4486,7 +4487,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             return List.of(parses, fails);
         });
 
-        List<Attribute> asDatetime = List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME));
+        List<Attribute> asDatetime = List.of(datasetColumn("ts", DataType.DATETIME, false));
         byte[] expected = null;
         for (int read = 0; read < 200; read++) {
             ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory).withBaselinePath()
@@ -4795,7 +4796,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
     private void assertInferredTemporalReads(byte[] data, String column, DataType expectedType, long... expected) throws Exception {
         StorageObject so = createStorageObject(data);
         assertEquals(expectedType, new ParquetFormatReader(blockFactory).metadata(so).schema().get(0).dataType());
-        List<Attribute> inferred = List.of(new ReferenceAttribute(Source.EMPTY, column, expectedType));
+        List<Attribute> inferred = List.of(datasetColumn(column, expectedType, false));
         for (String decoder : List.of("pageReader", "rowAtATime")) {
             ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
             if (decoder.equals("rowAtATime")) {
@@ -4826,7 +4827,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         throws Exception {
         StorageObject so = createStorageObject(data);
         assertEquals(expectedType, new ParquetFormatReader(blockFactory).metadata(so).schema().get(0).dataType());
-        List<Attribute> inferred = List.of(new ReferenceAttribute(Source.EMPTY, column, expectedType));
+        List<Attribute> inferred = List.of(datasetColumn(column, expectedType, false));
         for (String decoder : List.of("pageReader", "rowAtATime")) {
             ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
             if (decoder.equals("rowAtATime")) {
@@ -5820,8 +5821,8 @@ public class ParquetFormatReaderTests extends ESTestCase {
     public void testBuildColumnInfosBindsStructNestedList() {
         MessageType schema = squadAnswersSchema();
         List<Attribute> attributes = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "answers.text", DataType.KEYWORD, Nullability.TRUE, null, false),
-            new ReferenceAttribute(Source.EMPTY, null, "answers.answer_start", DataType.INTEGER, Nullability.TRUE, null, false)
+            datasetColumn("answers.text", DataType.KEYWORD, true),
+            datasetColumn("answers.answer_start", DataType.INTEGER, true)
         );
         ColumnInfo[] infos = ParquetFormatReader.buildColumnInfos(schema, attributes);
         assertNotNull("answers.text must bind to a descriptor", infos[0]);
@@ -6361,7 +6362,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         });
         StorageObject storageObject = createStorageObject(parquetData);
         ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
-        List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG));
+        List<Attribute> plannerTypes = List.of(datasetColumn("x", DataType.LONG, false));
         try (
             CloseableIterator<Page> iterator = reader.readRange(
                 storageObject,
@@ -6388,7 +6389,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         });
         StorageObject storageObject = createStorageObject(parquetData);
         ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
-        List<Attribute> plannerSchema = List.of(new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG));
+        List<Attribute> plannerSchema = List.of(datasetColumn("x", DataType.LONG, false));
         try (
             CloseableIterator<Page> iterator = reader.read(
                 storageObject,
@@ -6418,7 +6419,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         });
         StorageObject storageObject = createStorageObject(parquetData);
         ParquetFormatReader r = new ParquetFormatReader(blockFactory);
-        List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "x", DataType.KEYWORD));
+        List<Attribute> plannerTypes = List.of(datasetColumn("x", DataType.KEYWORD, false));
         try (
             CloseableIterator<Page> it = r.readRange(
                 storageObject,
@@ -6442,7 +6443,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             return List.of(g);
         });
         StorageObject storageObject = createStorageObject(parquetData, "s3://b/mismatch1.parquet");
-        List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "x", DataType.KEYWORD));
+        List<Attribute> plannerTypes = List.of(datasetColumn("x", DataType.KEYWORD, false));
         ParquetFormatReader reader = declaredReader("x");
         try (
             CloseableIterator<Page> iterator = reader.readRange(
@@ -6504,10 +6505,10 @@ public class ParquetFormatReaderTests extends ESTestCase {
         });
         StorageObject storageObject = createStorageObject(parquetData);
         List<Attribute> plannerTypes = List.of(
-            new ReferenceAttribute(Source.EMPTY, "s_long", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, "s_double", DataType.DOUBLE),
-            new ReferenceAttribute(Source.EMPTY, "s_bool", DataType.BOOLEAN),
-            new ReferenceAttribute(Source.EMPTY, "s_ip", DataType.IP)
+            datasetColumn("s_long", DataType.LONG, false),
+            datasetColumn("s_double", DataType.DOUBLE, false),
+            datasetColumn("s_bool", DataType.BOOLEAN, false),
+            datasetColumn("s_ip", DataType.IP, false)
         );
         ParquetFormatReader r = declaredReader("s_long", "s_double", "s_bool", "s_ip");
         try (
@@ -6550,7 +6551,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             return List.of(ok, bad);
         });
         StorageObject storageObject = createStorageObject(parquetData);
-        List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG));
+        List<Attribute> plannerTypes = List.of(datasetColumn("x", DataType.LONG, false));
         ParquetFormatReader r = declaredReader("x");
         try (
             CloseableIterator<Page> it = r.readRange(
@@ -6586,7 +6587,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             b.add("x", 1000.0d);
             return List.of(a, b);
         });
-        List<Attribute> asLong = List.of(new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG));
+        List<Attribute> asLong = List.of(datasetColumn("x", DataType.LONG, false));
         try (
             CloseableIterator<Page> it = declaredReader("x").readRange(
                 createStorageObject(wholeData),
@@ -6633,7 +6634,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
                 return List.of(g);
             }
         );
-        List<Attribute> asInt = List.of(new ReferenceAttribute(Source.EMPTY, "x", DataType.INTEGER));
+        List<Attribute> asInt = List.of(datasetColumn("x", DataType.INTEGER, false));
         try (
             CloseableIterator<Page> it = declaredReader("x").readRange(
                 createStorageObject(bigData),
@@ -6663,7 +6664,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             b.add("x", "-7");
             return List.of(a, b);
         });
-        List<Attribute> asInt = List.of(new ReferenceAttribute(Source.EMPTY, "x", DataType.INTEGER));
+        List<Attribute> asInt = List.of(datasetColumn("x", DataType.INTEGER, false));
         try (
             CloseableIterator<Page> it = declaredReader("x").readRange(
                 createStorageObject(parquetData),
@@ -6693,7 +6694,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             return List.of(g);
         });
         StorageObject storageObject = createStorageObject(parquetData);
-        List<Attribute> asKeyword = List.of(new ReferenceAttribute(Source.EMPTY, "u", DataType.KEYWORD));
+        List<Attribute> asKeyword = List.of(datasetColumn("u", DataType.KEYWORD, false));
         try (
             CloseableIterator<Page> it = declaredReader("u").readRange(
                 storageObject,
@@ -6703,7 +6704,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             BytesRefBlock k = (BytesRefBlock) it.next().getBlock(0);
             assertEquals("18446744073709551615", k.getBytesRef(0, new BytesRef()).utf8ToString());
         }
-        List<Attribute> asDouble = List.of(new ReferenceAttribute(Source.EMPTY, "u", DataType.DOUBLE));
+        List<Attribute> asDouble = List.of(datasetColumn("u", DataType.DOUBLE, false));
         try (
             CloseableIterator<Page> it = declaredReader("u").readRange(
                 storageObject,
@@ -6732,7 +6733,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             return List.of(g);
         });
         StorageObject storageObject = createStorageObject(parquetData);
-        List<Attribute> asKeyword = List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.KEYWORD));
+        List<Attribute> asKeyword = List.of(datasetColumn("ts", DataType.KEYWORD, false));
         try (
             CloseableIterator<Page> it = declaredReader("ts").readRange(
                 storageObject,
@@ -6742,7 +6743,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             BytesRefBlock k = (BytesRefBlock) it.next().getBlock(0);
             assertEquals("2024-01-01T00:00:00.000Z", k.getBytesRef(0, new BytesRef()).utf8ToString());
         }
-        List<Attribute> asLong = List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.LONG));
+        List<Attribute> asLong = List.of(datasetColumn("ts", DataType.LONG, false));
         try (
             CloseableIterator<Page> it = declaredReader("ts").readRange(
                 storageObject,
@@ -6770,7 +6771,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             return List.of(g);
         });
         StorageObject storageObject = createStorageObject(parquetData);
-        List<Attribute> asDatetime = List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME));
+        List<Attribute> asDatetime = List.of(datasetColumn("ts", DataType.DATETIME, false));
 
         ParquetFormatReader withFormat = (ParquetFormatReader) declaredReader("ts").withDeclaredDateFormats(Map.of("ts", "epoch_second"));
         try (
@@ -6965,7 +6966,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
      */
     private void assertListDatetimeReads(byte[] parquetData, String column, boolean declared, long... expectedMillis) throws Exception {
         StorageObject storageObject = createStorageObject(parquetData);
-        List<Attribute> asDatetime = List.of(new ReferenceAttribute(Source.EMPTY, column, DataType.DATETIME));
+        List<Attribute> asDatetime = List.of(datasetColumn(column, DataType.DATETIME, false));
         for (boolean optimized : List.of(true, false)) {
             ParquetFormatReader base = new ParquetFormatReader(blockFactory, optimized);
             ParquetFormatReader r = declared ? (ParquetFormatReader) base.withDeclaredTypeColumns(Set.of(column)) : base;
@@ -7001,7 +7002,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
      */
     private void assertDeclaredDatetimeReads(byte[] parquetData, String column, long... expectedMillis) throws Exception {
         StorageObject storageObject = createStorageObject(parquetData);
-        List<Attribute> asDatetime = List.of(new ReferenceAttribute(Source.EMPTY, column, DataType.DATETIME));
+        List<Attribute> asDatetime = List.of(datasetColumn(column, DataType.DATETIME, false));
         for (String decoder : List.of("pageReader", "rowAtATime")) {
             ParquetFormatReader base = new ParquetFormatReader(blockFactory);
             ParquetFormatReader r = (ParquetFormatReader) (decoder.equals("rowAtATime") ? base.withBaselinePath() : base)
@@ -7068,7 +7069,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             c.add("d", Double.NEGATIVE_INFINITY);
             return List.of(a, b, c);
         });
-        List<Attribute> asDouble = List.of(new ReferenceAttribute(Source.EMPTY, "d", DataType.DOUBLE));
+        List<Attribute> asDouble = List.of(datasetColumn("d", DataType.DOUBLE, false));
         try (
             CloseableIterator<Page> it = declaredReader("d").readRange(
                 createStorageObject(parquetData),
@@ -7098,7 +7099,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             return List.of(ok, bad);
         });
         StorageObject storageObject = createStorageObject(parquetData);
-        List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG));
+        List<Attribute> plannerTypes = List.of(datasetColumn("x", DataType.LONG, false));
         ParquetFormatReader r = declaredReader("x");
         try (
             CloseableIterator<Page> it = r.readRange(
@@ -7133,7 +7134,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             ok2.add("x", "43");
             return List.of(ok1, bad, ok2);
         });
-        List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG));
+        List<Attribute> plannerTypes = List.of(datasetColumn("x", DataType.LONG, false));
         for (ParquetFormatReader r : List.of(declaredReader("x"), declaredReader("x").withBaselinePath())) {
             try (
                 CloseableIterator<Page> it = r.readRange(
@@ -7183,10 +7184,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             r2.add("tag", "c");
             return List.of(r0, r1, r2);
         });
-        List<Attribute> plannerTypes = List.of(
-            new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, "tag", DataType.KEYWORD)
-        );
+        List<Attribute> plannerTypes = List.of(datasetColumn("x", DataType.LONG, false), datasetColumn("tag", DataType.KEYWORD, false));
         for (ParquetFormatReader r : List.of(declaredReader("x"), declaredReader("x").withBaselinePath())) {
             try (
                 CloseableIterator<Page> it = r.readRange(
@@ -7225,7 +7223,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             bad2.add("x", "also-nope");
             return List.of(bad1, bad2);
         });
-        List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG));
+        List<Attribute> plannerTypes = List.of(datasetColumn("x", DataType.LONG, false));
         for (ParquetFormatReader r : List.of(declaredReader("x"), declaredReader("x").withBaselinePath())) {
             try (
                 CloseableIterator<Page> it = r.readRange(
@@ -7285,10 +7283,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             new WildcardPattern("keep*")
         );
         ParquetFormatReader reader = declaredReader("x").withPushedFilter(new ParquetPushedExpressions(List.of(like)));
-        List<Attribute> plannerTypes = List.of(
-            new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, "tag", DataType.KEYWORD)
-        );
+        List<Attribute> plannerTypes = List.of(datasetColumn("x", DataType.LONG, false), datasetColumn("tag", DataType.KEYWORD, false));
         int total = 0;
         try (
             CloseableIterator<Page> it = reader.readRange(
@@ -7378,7 +7373,10 @@ public class ParquetFormatReaderTests extends ESTestCase {
         ReferenceAttribute keep = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
         Expression keepEqualsOne = new Equals(Source.EMPTY, keep, new Literal(Source.EMPTY, 1L, DataType.LONG), null);
         ParquetFormatReader reader = declaredReader("vals").withPushedFilter(new ParquetPushedExpressions(List.of(keepEqualsOne)));
-        List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "vals", DataType.DATETIME), keep);
+        List<Attribute> plannerTypes = List.of(
+            datasetColumn("vals", DataType.DATETIME, false),
+            datasetColumn("keep", DataType.LONG, false)
+        );
         try (
             CloseableIterator<Page> it = reader.readRange(
                 createStorageObject(parquetData),
@@ -7425,7 +7423,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         ReferenceAttribute keep = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
         Expression keepEqualsOne = new Equals(Source.EMPTY, keep, new Literal(Source.EMPTY, 1L, DataType.LONG), null);
         ParquetFormatReader reader = declaredReader("x").withPushedFilter(new ParquetPushedExpressions(List.of(keepEqualsOne)));
-        List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG), keep);
+        List<Attribute> plannerTypes = List.of(datasetColumn("x", DataType.LONG, false), datasetColumn("keep", DataType.LONG, false));
         List<Long> values = new ArrayList<>();
         try (
             CloseableIterator<Page> it = reader.readRange(
@@ -7467,7 +7465,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             ok2.add("x", "4");
             return List.of(ok, bad1, bad2, ok2);
         });
-        List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG));
+        List<Attribute> plannerTypes = List.of(datasetColumn("x", DataType.LONG, false));
         ErrorPolicy budget = new ErrorPolicy(1L, false);
         for (ParquetFormatReader r : List.of(declaredReader("x"), declaredReader("x").withBaselinePath())) {
             try (
@@ -7520,7 +7518,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             ok2.add("x", "43");
             return List.of(bad, ok1, ok2);
         });
-        List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG));
+        List<Attribute> plannerTypes = List.of(datasetColumn("x", DataType.LONG, false));
         for (ParquetFormatReader r : List.of(declaredReader("x"), declaredReader("x").withBaselinePath())) {
             List<Long> got = new ArrayList<>();
             try (
@@ -7574,7 +7572,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             list2.addGroup("list").append("element", Binary.fromString("45"));
             return List.of(ok1, bad, ok2);
         });
-        List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG));
+        List<Attribute> plannerTypes = List.of(datasetColumn("x", DataType.LONG, false));
         for (ParquetFormatReader r : List.of(declaredReader("x"), declaredReader("x").withBaselinePath())) {
             try (
                 CloseableIterator<Page> it = r.readRange(
@@ -7611,7 +7609,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         });
         StorageObject storageObject = createStorageObject(parquetData);
         ParquetFormatReader r = new ParquetFormatReader(blockFactory);
-        List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "x", DataType.DOUBLE));
+        List<Attribute> plannerTypes = List.of(datasetColumn("x", DataType.DOUBLE, false));
         try (
             CloseableIterator<Page> it = r.readRange(
                 storageObject,
@@ -7637,7 +7635,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             return List.of(a, b);
         });
         StorageObject storageObject = createStorageObject(parquetData);
-        List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "x", DataType.INTEGER));
+        List<Attribute> plannerTypes = List.of(datasetColumn("x", DataType.INTEGER, false));
         ParquetFormatReader r = declaredReader("x");
         try (
             CloseableIterator<Page> it = r.readRange(
@@ -7675,7 +7673,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         });
         StorageObject storageObject = createStorageObject(parquetData);
         ParquetFormatReader r = new ParquetFormatReader(blockFactory); // PLAIN reader: no declaredTypeColumns => inferred
-        List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "x", DataType.INTEGER));
+        List<Attribute> plannerTypes = List.of(datasetColumn("x", DataType.INTEGER, false));
         try (
             CloseableIterator<Page> it = r.readRange(
                 storageObject,
@@ -7726,8 +7724,8 @@ public class ParquetFormatReaderTests extends ESTestCase {
             return List.of(a, b);
         });
         List<Attribute> plannerTypes = List.of(
-            new ReferenceAttribute(Source.EMPTY, "flag", DataType.BOOLEAN),
-            new ReferenceAttribute(Source.EMPTY, "id", DataType.INTEGER)
+            datasetColumn("flag", DataType.BOOLEAN, false),
+            datasetColumn("id", DataType.INTEGER, false)
         );
         String location = StoragePath.of("s3://bucket/drift.parquet").objectName();
 
@@ -7857,8 +7855,8 @@ public class ParquetFormatReaderTests extends ESTestCase {
         long firstGroupRows = firstGroup.getRowCount();
         long rangeEnd = firstGroup.getStartingPos() + firstGroup.getCompressedSize();
         List<Attribute> plannerTypes = List.of(
-            new ReferenceAttribute(Source.EMPTY, "flag", DataType.BOOLEAN),
-            new ReferenceAttribute(Source.EMPTY, "id", DataType.INTEGER)
+            datasetColumn("flag", DataType.BOOLEAN, false),
+            datasetColumn("id", DataType.INTEGER, false)
         );
         ParquetFormatReader r = declaredReader("flag");
 
@@ -7923,7 +7921,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         // PageColumnReader and the baseline row-at-a-time reader.
         int distinctBad = SkipWarnings.MAX_ADDED_WARNINGS + 5;
         byte[] data = badDatetimeTokenFixture(0, distinctBad);
-        List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME));
+        List<Attribute> plannerTypes = List.of(datasetColumn("ts", DataType.DATETIME, false));
         for (ParquetFormatReader reader : List.of(declaredReader("ts"), declaredReader("ts").withBaselinePath())) {
             List<String> sink = new ArrayList<>();
             StorageObject storageObject = createStorageObject(data);
@@ -7977,7 +7975,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         // (bytesBlockToDatetimeMillis) and the baseline row-at-a-time readDatetimeColumn — which
         // previously hard-failed the read while the deferred extractor warned+nulled the same cell.
         byte[] parquetData = stringDatetimeFixture();
-        List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME));
+        List<Attribute> plannerTypes = List.of(datasetColumn("ts", DataType.DATETIME, false));
         for (ParquetFormatReader r : List.of(declaredReader("ts"), declaredReader("ts").withBaselinePath())) {
             StorageObject storageObject = createStorageObject(parquetData);
             try (
@@ -8004,7 +8002,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         // error_mode: fail_fast on the FUSED string->datetime arm aborts the read — identical to
         // castBlock's strict contract and to the text readers' parse failure under fail_fast.
         byte[] parquetData = stringDatetimeFixture();
-        List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME));
+        List<Attribute> plannerTypes = List.of(datasetColumn("ts", DataType.DATETIME, false));
         for (ParquetFormatReader r : List.of(declaredReader("ts"), declaredReader("ts").withBaselinePath())) {
             StorageObject storageObject = createStorageObject(parquetData);
             try (
@@ -8041,7 +8039,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             list.addGroup("list").append("element", token + 1);
             return List.of(g);
         });
-        List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "vals", DataType.DATETIME));
+        List<Attribute> plannerTypes = List.of(datasetColumn("vals", DataType.DATETIME, false));
         StorageObject storageObject = createStorageObject(parquetData);
 
         ParquetFormatReader withFormat = (ParquetFormatReader) declaredReader("vals").withDeclaredDateFormats(
@@ -8094,7 +8092,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             list2.addGroup("list").append("element", "2000-10-10T20:55:38Z");
             return List.of(g1, g2);
         });
-        List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "vals", DataType.DATETIME));
+        List<Attribute> plannerTypes = List.of(datasetColumn("vals", DataType.DATETIME, false));
         StorageObject storageObject = createStorageObject(parquetData);
         ParquetFormatReader r = declaredReader("vals");
         try (
@@ -8395,7 +8393,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             list.addGroup("list"); // null element
             return List.of(g);
         });
-        List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "vals", DataType.INTEGER));
+        List<Attribute> plannerTypes = List.of(datasetColumn("vals", DataType.INTEGER, false));
         try (
             CloseableIterator<Page> it = declaredReader("vals").readRange(
                 createStorageObject(parquetData),
@@ -8425,7 +8423,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             list.addGroup("list"); // null element
             return List.of(g);
         });
-        List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "vals", DataType.DATETIME));
+        List<Attribute> plannerTypes = List.of(datasetColumn("vals", DataType.DATETIME, false));
         try (
             CloseableIterator<Page> it = declaredReader("vals").readRange(
                 createStorageObject(parquetData),
@@ -8694,7 +8692,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
      */
     private List<Object> cellsOnEveryRoute(StorageObject storageObject, int length, DataType to, ErrorPolicy policy, String pair)
         throws Exception {
-        List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "x", to));
+        List<Attribute> plannerTypes = List.of(datasetColumn("x", to, false));
         List<Object> perRoute = new ArrayList<>();
         for (String decoder : List.of("pageReader", "rowAtATime")) {
             ParquetFormatReader engine = decoder.equals("rowAtATime")
@@ -8827,7 +8825,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             return List.of(g1, g2);
         });
         StorageObject storageObject = createStorageObject(parquetData, "memory://defused_list_int64.parquet");
-        List<Attribute> asInteger = List.of(new ReferenceAttribute(Source.EMPTY, "v", DataType.INTEGER));
+        List<Attribute> asInteger = List.of(datasetColumn("v", DataType.INTEGER, false));
 
         List<List<Integer>> perRoute = new ArrayList<>();
         for (String decoder : List.of("pageReader", "rowAtATime")) {
@@ -9038,7 +9036,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
                         shape.writer().accept(g, "x");
                         return List.of(g);
                     });
-                    List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "x", to));
+                    List<Attribute> plannerTypes = List.of(datasetColumn("x", to, false));
                     // Per-shape location, for the footer-cache reason given on the agreement guard above.
                     StorageObject storageObject = createStorageObject(
                         parquetData,
@@ -9085,7 +9083,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         });
         StorageObject storageObject = createStorageObject(parquetData);
         ParquetFormatReader r = new ParquetFormatReader(blockFactory);
-        List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "x", DataType.DOUBLE));
+        List<Attribute> plannerTypes = List.of(datasetColumn("x", DataType.DOUBLE, false));
         try (
             CloseableIterator<Page> it = r.readRange(
                 storageObject,
@@ -9112,7 +9110,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         });
         StorageObject storageObject = createStorageObject(parquetData, "s3://bucket/warn.parquet");
         ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
-        List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "x", DataType.IP));
+        List<Attribute> plannerTypes = List.of(datasetColumn("x", DataType.IP, false));
         try (
             CloseableIterator<Page> iterator = reader.readRange(
                 storageObject,
@@ -9155,7 +9153,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         });
         StorageObject storageObject = createStorageObject(parquetData, "s3://bucket/warn.parquet");
         ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
-        List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "x", DataType.KEYWORD));
+        List<Attribute> plannerTypes = List.of(datasetColumn("x", DataType.KEYWORD, false));
         List<String> sunk = new ArrayList<>();
 
         try (
@@ -13091,7 +13089,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             return List.of(g);
         });
         StorageObject storageObject = createStorageObject(parquetData);
-        List<Attribute> asDatetime = List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME));
+        List<Attribute> asDatetime = List.of(datasetColumn("ts", DataType.DATETIME, false));
         for (String decoder : List.of("pageReader", "rowAtATime")) {
             ParquetFormatReader base = new ParquetFormatReader(blockFactory);
             ParquetFormatReader r = (ParquetFormatReader) (decoder.equals("rowAtATime") ? base.withBaselinePath() : base)
@@ -13154,7 +13152,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         });
         StorageObject storageObject = createStorageObject(parquetData, "memory://declared_micros_with_format.parquet");
         ParquetFormatReader formatted = (ParquetFormatReader) declaredReader("ts").withDeclaredDateFormats(Map.of("ts", "epoch_second"));
-        List<Attribute> asDatetime = List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME));
+        List<Attribute> asDatetime = List.of(datasetColumn("ts", DataType.DATETIME, false));
         long[] expected = { -14_831_769_600_000L, 32_503_680_000_000L };
         for (String decoder : List.of("pageReader", "rowAtATime")) {
             ParquetFormatReader r = decoder.equals("rowAtATime") ? formatted.withBaselinePath() : formatted;
@@ -13216,7 +13214,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             return List.of(early, late);
         });
         StorageObject storageObject = createStorageObject(parquetData);
-        List<Attribute> asDatetime = List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME));
+        List<Attribute> asDatetime = List.of(datasetColumn("ts", DataType.DATETIME, false));
         for (String decoder : List.of("pageReader", "rowAtATime")) {
             ParquetFormatReader base = new ParquetFormatReader(blockFactory);
             ParquetFormatReader r = (ParquetFormatReader) (decoder.equals("rowAtATime") ? base.withBaselinePath() : base)
@@ -13425,7 +13423,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
      */
     private void assertListTemporalReads(byte[] parquetData, String column, DataType elementType, long... expected) throws Exception {
         StorageObject storageObject = createStorageObject(parquetData);
-        List<Attribute> inferred = List.of(new ReferenceAttribute(Source.EMPTY, column, elementType));
+        List<Attribute> inferred = List.of(datasetColumn(column, elementType, false));
         for (boolean optimized : List.of(true, false)) {
             try (
                 CloseableIterator<Page> it = new ParquetFormatReader(blockFactory, optimized).readRange(
@@ -13458,7 +13456,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
      */
     private void assertListLongReads(byte[] parquetData, String column, long... expected) throws Exception {
         StorageObject storageObject = createStorageObject(parquetData);
-        List<Attribute> asLong = List.of(new ReferenceAttribute(Source.EMPTY, column, DataType.LONG));
+        List<Attribute> asLong = List.of(datasetColumn(column, DataType.LONG, false));
         for (boolean optimized : List.of(true, false)) {
             ParquetFormatReader r = new ParquetFormatReader(blockFactory, optimized);
             try (
@@ -13504,7 +13502,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             return List.of(g);
         });
         StorageObject storageObject = createStorageObject(parquetData);
-        List<Attribute> asDatetime = List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME));
+        List<Attribute> asDatetime = List.of(datasetColumn("ts", DataType.DATETIME, false));
         for (boolean optimized : List.of(true, false)) {
             ParquetFormatReader r = (ParquetFormatReader) new ParquetFormatReader(blockFactory, optimized).withDeclaredTypeColumns(
                 Set.of("ts")
@@ -13541,7 +13539,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             return List.of(g);
         });
         StorageObject storageObject = createStorageObject(parquetData);
-        List<Attribute> asDatetime = List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME));
+        List<Attribute> asDatetime = List.of(datasetColumn("ts", DataType.DATETIME, false));
         for (String decoder : List.of("pageReader", "rowAtATime")) {
             ParquetFormatReader base = new ParquetFormatReader(blockFactory);
             ParquetFormatReader r = (ParquetFormatReader) (decoder.equals("rowAtATime") ? base.withBaselinePath() : base)
@@ -13961,7 +13959,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         StorageObject storageObject = createStorageObject(parquetData, "memory://declared_format_deferred.parquet");
         ParquetFormatReader reader = (ParquetFormatReader) declaredReader("ts").withDeclaredDateFormats(Map.of("ts", "epoch_second"));
         // eager, for the oracle
-        List<Attribute> asDatetime = List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME));
+        List<Attribute> asDatetime = List.of(datasetColumn("ts", DataType.DATETIME, false));
         long eager;
         try (
             CloseableIterator<Page> it = reader.readRange(
@@ -14013,7 +14011,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         });
         StorageObject storageObject = createStorageObject(parquetData, "memory://defused_long_format_deferred.parquet");
         ParquetFormatReader reader = (ParquetFormatReader) declaredReader("ts").withDeclaredDateFormats(Map.of("ts", "epoch_second"));
-        List<Attribute> asDatetime = List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME));
+        List<Attribute> asDatetime = List.of(datasetColumn("ts", DataType.DATETIME, false));
         // The eager scan is the oracle: it has always defused this pair.
         long eager;
         try (
@@ -14144,7 +14142,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         });
         StorageObject storageObject = createStorageObject(parquetData, "memory://inferred_date_nanos.parquet");
         ParquetFormatReader reader = new ParquetFormatReader(blockFactory); // NOT declared: inferred planner type
-        List<Attribute> asDatetime = List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME));
+        List<Attribute> asDatetime = List.of(datasetColumn("ts", DataType.DATETIME, false));
         Object eager;
         try (
             CloseableIterator<Page> it = reader.readRange(
@@ -14254,7 +14252,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         });
         StorageObject storageObject = createStorageObject(parquetData, "memory://micros_list_declared.parquet");
         ParquetFormatReader reader = declaredReader("ts");
-        List<Attribute> asDatetime = List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME));
+        List<Attribute> asDatetime = List.of(datasetColumn("ts", DataType.DATETIME, false));
         try (
             CloseableIterator<Page> it = reader.readRange(
                 storageObject,
@@ -14296,7 +14294,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         });
         StorageObject storageObject = createStorageObject(parquetData, "memory://inferred_bare_int64.parquet");
         ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
-        List<Attribute> asDatetime = List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME));
+        List<Attribute> asDatetime = List.of(datasetColumn("ts", DataType.DATETIME, false));
         Object eager;
         try (
             CloseableIterator<Page> it = reader.readRange(

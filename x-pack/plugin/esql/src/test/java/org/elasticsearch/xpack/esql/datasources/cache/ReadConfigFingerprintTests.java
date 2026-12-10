@@ -9,8 +9,6 @@ package org.elasticsearch.xpack.esql.datasources.cache;
 
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.SchemaProvenance;
@@ -18,6 +16,8 @@ import org.elasticsearch.xpack.esql.datasources.SchemaProvenance;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 /**
  * The resolved read configuration must split exactly the reads that produce different rows or values, and no others. Splitting too
@@ -135,7 +135,7 @@ public class ReadConfigFingerprintTests extends ESTestCase {
     }
 
     private static Attribute attr(String name, DataType type) {
-        return new ReferenceAttribute(Source.EMPTY, name, type);
+        return datasetColumn(name, type, false);
     }
 
     private static DeclaredReadSpec spec(Map<String, String> renames, Map<String, String> dateFormats, SchemaProvenance provenance) {

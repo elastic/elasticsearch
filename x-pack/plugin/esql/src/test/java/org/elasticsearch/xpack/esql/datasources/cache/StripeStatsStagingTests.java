@@ -14,9 +14,6 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
@@ -32,6 +29,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.concurrent.ConcurrentMap;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 /**
  * What a read stages for a stripe its chunks each saw part of. A chunk is cut on buffer fill, never on the
@@ -50,8 +49,8 @@ public class StripeStatsStagingTests extends ESTestCase {
     private static final long IDENTITY_STRIPE = 1024L;
 
     private static final List<Attribute> SCHEMA = List.of(
-        new ReferenceAttribute(Source.EMPTY, null, "n", DataType.LONG, Nullability.TRUE, null, false),
-        new ReferenceAttribute(Source.EMPTY, null, "k", DataType.KEYWORD, Nullability.TRUE, null, false)
+        datasetColumn("n", DataType.LONG, true),
+        datasetColumn("k", DataType.KEYWORD, true)
     );
 
     /** One record of the fixture file: where it starts, and its two column values. */

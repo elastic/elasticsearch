@@ -230,6 +230,7 @@ import java.util.stream.LongStream;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumns;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.greaterThanOf;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.nestedAnalyzer;
 import static org.hamcrest.Matchers.arrayContaining;
@@ -3412,7 +3413,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
                 Map.of(),
                 Map.of(),
                 null,
-                List.of(tsFileDatetime, id)
+                datasetColumns(List.of(tsFileDatetime, id))
             ),
             FileSplit.withReadSchema(
                 "file",
@@ -3423,7 +3424,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
                 Map.of(),
                 Map.of(),
                 null,
-                List.of(tsFileDateNanos, id)
+                datasetColumns(List.of(tsFileDateNanos, id))
             )
         );
 
@@ -3501,7 +3502,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
                 Map.of(),
                 Map.of(),
                 null,
-                List.of(tsFileDateNanos, id)
+                datasetColumns(List.of(tsFileDateNanos, id))
             ),
             FileSplit.withReadSchema(
                 "file",
@@ -3512,7 +3513,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
                 Map.of(),
                 Map.of(),
                 null,
-                List.of(tsFileDateNanos, id)
+                datasetColumns(List.of(tsFileDateNanos, id))
             )
         );
         TopNOperator.TopNOperatorFactory uniformMultiFactory = as(

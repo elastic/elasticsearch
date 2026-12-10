@@ -16,8 +16,6 @@ import org.elasticsearch.test.EnumSerializationTestUtils;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
@@ -33,6 +31,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
@@ -211,8 +210,8 @@ public class SchemaReconciliationTests extends ESTestCase {
     }
 
     public void testStrictNullabilityTolerated() {
-        List<Attribute> schema1 = List.of(attrNullable("id", DataType.INTEGER, Nullability.TRUE));
-        List<Attribute> schema2 = List.of(attrNullable("id", DataType.INTEGER, Nullability.FALSE));
+        List<Attribute> schema1 = List.of(datasetColumn("id", DataType.INTEGER, true));
+        List<Attribute> schema2 = List.of(datasetColumn("id", DataType.INTEGER, false));
 
         StoragePath f1 = path("s3://b/f1.parquet");
         StoragePath f2 = path("s3://b/f2.parquet");
@@ -1596,11 +1595,7 @@ public class SchemaReconciliationTests extends ESTestCase {
     }
 
     private static Attribute attr(String name, DataType type) {
-        return new ReferenceAttribute(Source.EMPTY, null, name, type);
-    }
-
-    private static Attribute attrNullable(String name, DataType type, Nullability nullability) {
-        return new ReferenceAttribute(Source.EMPTY, null, name, type, nullability, null, false);
+        return datasetColumn(name, type, false);
     }
 
     private static StoragePath path(String s) {
@@ -1689,7 +1684,7 @@ public class SchemaReconciliationTests extends ESTestCase {
      * one every file is pinned to — which is the opposite of what those modes promise.
      */
     public void testFilesTheResolverNeverListedAreReadUnderTheDatasetsSchema() {
-        ExternalSchema anchor = new ExternalSchema(List.of(new ReferenceAttribute(Source.EMPTY, "v", DataType.LONG)));
+        ExternalSchema anchor = new ExternalSchema(List.of(datasetColumn("v", DataType.LONG, false)));
         ColumnMapping mapping = new ColumnMapping(new int[] { 0 }, null);
         StoragePath resolved = StoragePath.of("s3://b/a.parquet");
         StoragePath discovered = StoragePath.of("s3://b/b.parquet");
@@ -1718,7 +1713,7 @@ public class SchemaReconciliationTests extends ESTestCase {
 
     /** Every file already keyed: the map is the answer, untouched. */
     public void testACompleteSchemaMapIsLeftAlone() {
-        ExternalSchema anchor = new ExternalSchema(List.of(new ReferenceAttribute(Source.EMPTY, "v", DataType.LONG)));
+        ExternalSchema anchor = new ExternalSchema(List.of(datasetColumn("v", DataType.LONG, false)));
         StoragePath only = StoragePath.of("s3://b/a.parquet");
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> known = Map.of(
             only,
@@ -1752,17 +1747,9 @@ public class SchemaReconciliationTests extends ESTestCase {
         StoragePath second = StoragePath.of("s3://b/b.parquet");
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> perFile = Map.of(
             first,
-            new SchemaReconciliation.FileSchemaInfo(
-                new ExternalSchema(List.of(new ReferenceAttribute(Source.EMPTY, "v", DataType.LONG))),
-                null,
-                null
-            ),
+            new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(List.of(datasetColumn("v", DataType.LONG, false))), null, null),
             second,
-            new SchemaReconciliation.FileSchemaInfo(
-                new ExternalSchema(List.of(new ReferenceAttribute(Source.EMPTY, "w", DataType.KEYWORD))),
-                null,
-                null
-            )
+            new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(List.of(datasetColumn("w", DataType.KEYWORD, false))), null, null)
         );
 
         IllegalStateException e = expectThrows(

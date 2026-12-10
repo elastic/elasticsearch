@@ -61,8 +61,9 @@ import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumns;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getFieldAttribute;
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 import static org.elasticsearch.xpack.esql.core.tree.Source.EMPTY;
 import static org.elasticsearch.xpack.esql.core.type.DataType.INTEGER;
 import static org.elasticsearch.xpack.esql.optimizer.LocalLogicalPlanOptimizerTests.relation;
@@ -1353,7 +1354,7 @@ public class HeterogeneousFromOptimizerTests extends AbstractLogicalPlanOptimize
 
             @Override
             public List<Attribute> schema() {
-                return List.of(referenceAttribute("emp_no", INTEGER), referenceAttribute("salary", INTEGER));
+                return List.of(datasetColumn("emp_no", INTEGER, false), datasetColumn("salary", INTEGER, false));
             }
 
             @Override
@@ -1403,10 +1404,11 @@ public class HeterogeneousFromOptimizerTests extends AbstractLogicalPlanOptimize
     }
 
     private static ExternalRelation externalRelation(List<Attribute> attributes) {
+        List<Attribute> columns = datasetColumns(attributes);
         SourceMetadata metadata = new SourceMetadata() {
             @Override
             public List<Attribute> schema() {
-                return attributes;
+                return columns;
             }
 
             @Override

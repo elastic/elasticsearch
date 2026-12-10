@@ -85,6 +85,7 @@ import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThan;
@@ -251,7 +252,7 @@ public class ParquetPreWarmReleaseTests extends ESTestCase {
         byte[] file = parquetFile(57_344, 512 * 1024);
         ParquetIoWatermark watermark = new ParquetIoWatermark(1024L * 1024 * 1024);
         CountingAsyncStorage storage = new CountingAsyncStorage(file, asyncIo);
-        ReferenceAttribute category = keyword("category");
+        Attribute category = datasetColumn("category", DataType.KEYWORD, false);
         long rangeEnd = ParquetFormatReader.DEFAULT_ROW_GROUP_MACRO_SPLIT_TARGET_BYTES;
         long used;
         try (
@@ -812,10 +813,10 @@ public class ParquetPreWarmReleaseTests extends ESTestCase {
         ParquetReaderCounters counters,
         boolean extraPredicate
     ) throws IOException {
-        ReferenceAttribute category = keyword("category");
+        Attribute category = datasetColumn("category", DataType.KEYWORD, false);
         List<Attribute> schema = new ArrayList<>();
         for (String name : projection) {
-            schema.add(name.equals("id") ? new ReferenceAttribute(Source.EMPTY, "id", DataType.INTEGER) : category);
+            schema.add(name.equals("id") ? datasetColumn("id", DataType.INTEGER, false) : category);
         }
         var builder = FormatReadContext.builder().projectedColumns(projection).readSchema(schema).batchSize(64);
         if (counters != null) {

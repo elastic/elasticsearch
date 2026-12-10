@@ -79,6 +79,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntPredicate;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.lessThan;
@@ -324,7 +325,7 @@ public class ParquetRowGroupFilterPreWarmGateTests extends ESTestCase {
         if (pushed != null) {
             reader = reader.withPushedFilter(new ParquetPushedExpressions(List.of(pushed)));
         }
-        List<Attribute> schema = List.of(valueAttribute(), new ReferenceAttribute(Source.EMPTY, "id", DataType.INTEGER));
+        List<Attribute> schema = List.of(datasetColumn("value", DataType.DOUBLE, false), datasetColumn("id", DataType.INTEGER, false));
         FormatReadContext context = FormatReadContext.builder()
             .projectedColumns(PROJECTION)
             .readSchema(schema)

@@ -31,7 +31,9 @@ final class FieldCapsCache {
 
     /**
      * @param nestedRuntimeFields whether the cluster reports runtime fields named under nested objects, which changes the response
-     *                            without changing the index, see {@link FieldCapabilities#nestedRuntimeFieldsVisible}
+     *                            without changing the index, see {@link FieldCapabilities#nestedRuntimeFieldsVisible}. A
+     *                            response is cached under the decision its mapping hash records, since the node that built it
+     *                            may not have applied the coordinator's cluster state yet.
      */
     record Key(
         String indexUUID,
@@ -76,7 +78,9 @@ final class FieldCapsCache {
                 resp.getMappingVersion(),
                 key.fields(),
                 key.filters(),
-                key.nestedRuntimeFields()
+                resp.getIndexMappingHash() == null
+                    ? key.nestedRuntimeFields()
+                    : FieldCapabilitiesFetcher.keepsNestedRuntimeFields(resp.getIndexMappingHash())
             );
             entries[responseKey.slot()] = new Entry(responseKey, resp);
         }

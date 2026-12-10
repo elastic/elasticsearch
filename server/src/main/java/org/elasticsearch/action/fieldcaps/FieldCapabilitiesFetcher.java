@@ -377,7 +377,15 @@ class FieldCapabilitiesFetcher {
      * Ends the dedup hash of a response that keeps runtime fields named under nested objects, so the coordinator does not share it
      * with the response of a cluster that leaves them out, see {@link FieldCapabilities#nestedRuntimeFieldsVisible}.
      */
-    private static final String NESTED_RUNTIME_FIELDS_HASH_SUFFIX = "+nested-runtime-fields";
+    static final String NESTED_RUNTIME_FIELDS_HASH_SUFFIX = "+nested-runtime-fields";
+
+    /**
+     * Whether the node that built the response with this {@link #mappingDedupHash} kept runtime fields named under nested objects,
+     * which it decides from its own cluster state.
+     */
+    static boolean keepsNestedRuntimeFields(String indexMappingHash) {
+        return indexMappingHash.endsWith(NESTED_RUNTIME_FIELDS_HASH_SUFFIX);
+    }
 
     /**
      * Indices with the same key share one response. Besides the mapping, the key includes the settings that change the response

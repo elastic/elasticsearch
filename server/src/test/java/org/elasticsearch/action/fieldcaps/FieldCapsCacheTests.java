@@ -63,10 +63,47 @@ public class FieldCapsCacheTests extends ESTestCase {
         assertNull(cache.get(oldKey));
     }
 
+    public void testUsesResponseNestedRuntimeFieldsDecision() {
+        FieldCapsCache cache = new FieldCapsCache();
+        boolean keyDecision = randomBoolean();
+        FieldCapsCache.Key key = new FieldCapsCache.Key(
+            "uuid",
+            2,
+            3,
+            new String[] { "items.calc" },
+            new String[] { "-nested" },
+            keyDecision
+        );
+        FieldCapabilitiesIndexResponse response = response(mappingHash(keyDecision == false), 2, 3);
+        cache.put(key, response);
+
+        assertNull(cache.get(key));
+        assertSame(response, cache.get(new FieldCapsCache.Key("uuid", 2, 3, key.fields(), key.filters(), keyDecision == false)));
+    }
+
+    public void testKeepsKeyNestedRuntimeFieldsDecisionWhenResponseAgrees() {
+        FieldCapsCache cache = new FieldCapsCache();
+        boolean decision = randomBoolean();
+        FieldCapsCache.Key key = new FieldCapsCache.Key("uuid", 2, 3, new String[] { "items.calc" }, new String[] { "-nested" }, decision);
+        FieldCapabilitiesIndexResponse response = response(mappingHash(decision), 2, 3);
+        cache.put(key, response);
+
+        assertSame(response, cache.get(key));
+        assertNull(cache.get(new FieldCapsCache.Key("uuid", 2, 3, key.fields(), key.filters(), decision == false)));
+    }
+
+    private static String mappingHash(boolean keepsNestedRuntimeFields) {
+        return "sha" + (keepsNestedRuntimeFields ? FieldCapabilitiesFetcher.NESTED_RUNTIME_FIELDS_HASH_SUFFIX : "");
+    }
+
     private static FieldCapabilitiesIndexResponse response(long settingsVersion, long mappingVersion) {
+        return response(null, settingsVersion, mappingVersion);
+    }
+
+    private static FieldCapabilitiesIndexResponse response(String indexMappingHash, long settingsVersion, long mappingVersion) {
         return new FieldCapabilitiesIndexResponse(
             "index",
-            null,
+            indexMappingHash,
             Map.of(),
             true,
             IndexMode.STANDARD,

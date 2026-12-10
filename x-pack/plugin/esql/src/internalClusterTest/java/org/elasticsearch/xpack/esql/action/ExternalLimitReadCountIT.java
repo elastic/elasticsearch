@@ -391,11 +391,16 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
      * {@link #testWhereLimitDenseAfterPage1ListsExactPages}. {@code WHERE | STATS} stays eager.
      */
     public void testWhereLimitPushedAndUnpushedPredicatesPage() throws Exception {
-        String dataset = registerCsvActionDataset("where_push_unpush", 8, 10, f -> f >= 2);
+        RegisteredDataset limitDataset = registerCsvActionDatasetWithLocation("where_push_unpush", 8, 10, f -> f >= 2);
         String coordinator = internalCluster().getNodeNames()[0];
-        warmSchemaAndPageListings(coordinator, dataset);
+        warmSchemaAndPageListings(coordinator, limitDataset.name());
 
-        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE TO_LOWER(action) == \"reject\" | LIMIT 10")) {
+        try (
+            EsqlQueryResponse response = query(
+                coordinator,
+                "FROM " + limitDataset.name() + " | WHERE TO_LOWER(action) == \"reject\" | LIMIT 10"
+            )
+        ) {
             List<List<Object>> rows = getValuesList(response);
             assertThat(rows.size(), equalTo(10));
             for (List<Object> row : rows) {
@@ -404,19 +409,45 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         }
         assertThat(
             "unpushed WHERE | LIMIT pages through the matching page plus at most one prefetch",
-            CountingStorageProvider.listingPages(),
+            CountingStorageProvider.listingPagesForPrefix(limitDataset.location()),
             both(greaterThanOrEqualTo(2L)).and(lessThanOrEqualTo(3L))
         );
 
-        CountingStorageProvider.reset();
-        CountingStorageProvider.listPageSize(2);
-        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE action == \"REJECT\" | STATS c = COUNT(*)")) {
+        // Verify a follow-up STATS on the same dataset still scans every file after a partial paged LIMIT.
+        try (
+            EsqlQueryResponse response = query(
+                coordinator,
+                "FROM " + limitDataset.name() + " | WHERE action == \"REJECT\" | STATS c = COUNT(*)"
+            )
+        ) {
             List<List<Object>> rows = getValuesList(response);
             assertThat(rows.size(), equalTo(1));
             assertThat(rows.get(0).get(0), equalTo(60L));
         }
-        assertThat("WHERE | STATS is not limit-only, so listing stays eager", CountingStorageProvider.listingPages(), equalTo(0L));
-        assertThat("WHERE | STATS must still scan every file", CountingStorageProvider.pathsRead().size(), equalTo(8));
+
+        // Separate dataset so an in-flight prefetch from the LIMIT query cannot increment this query's page count.
+        RegisteredDataset statsDataset = registerCsvActionDatasetWithLocation("where_stats_eager", 8, 10, f -> f >= 2);
+        warmSchemaAndPageListings(coordinator, statsDataset.name());
+        try (
+            EsqlQueryResponse response = query(
+                coordinator,
+                "FROM " + statsDataset.name() + " | WHERE action == \"REJECT\" | STATS c = COUNT(*)"
+            )
+        ) {
+            List<List<Object>> rows = getValuesList(response);
+            assertThat(rows.size(), equalTo(1));
+            assertThat(rows.get(0).get(0), equalTo(60L));
+        }
+        assertThat(
+            "WHERE | STATS is not limit-only, so listing stays eager",
+            CountingStorageProvider.listingPagesForPrefix(statsDataset.location()),
+            equalTo(0L)
+        );
+        assertThat(
+            "WHERE | STATS must still scan every file",
+            CountingStorageProvider.pathsReadForPrefix(statsDataset.location()).size(),
+            equalTo(8)
+        );
     }
 
     /**
@@ -704,6 +735,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
     }
 
     private void warmSchemaAndPageListings(String coordinator, String dataset) {
+        CountingStorageProvider.reset();
         query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(2);
@@ -818,7 +850,14 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         return registerDataset(name, glob, Map.of("format", "csv", "schema_resolution", "first_file_wins"));
     }
 
+    private record RegisteredDataset(String name, String location) {}
+
     private String registerCsvActionDataset(String name, int fileCount, int rowsPerFile, IntPredicate matchingFile) throws IOException {
+        return registerCsvActionDatasetWithLocation(name, fileCount, rowsPerFile, matchingFile).name();
+    }
+
+    private RegisteredDataset registerCsvActionDatasetWithLocation(String name, int fileCount, int rowsPerFile, IntPredicate matchingFile)
+        throws IOException {
         Path dir = createTempDir();
         for (int f = 0; f < fileCount; f++) {
             boolean reject = matchingFile.test(f);
@@ -829,8 +868,10 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
             }
             Files.writeString(dir.resolve(String.format(Locale.ROOT, "part-%04d.csv", f)), sb.toString(), StandardCharsets.UTF_8);
         }
-        String glob = CountingStorageProvider.location(dir) + "/*.csv";
-        return registerDataset(name, glob, Map.of("format", "csv", "schema_resolution", "first_file_wins"));
+        String location = CountingStorageProvider.location(dir);
+        String glob = location + "/*.csv";
+        String registered = registerDataset(name, glob, Map.of("format", "csv", "schema_resolution", "first_file_wins"));
+        return new RegisteredDataset(registered, location);
     }
 
     private String registerHiveStarCsv(String name, int years, int filesPerYear, int rowsPerFile) throws IOException {

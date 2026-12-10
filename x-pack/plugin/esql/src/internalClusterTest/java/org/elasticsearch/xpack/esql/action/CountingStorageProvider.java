@@ -33,6 +33,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Collectors;
 
 /**
  * A local-filesystem storage provider that counts what a query asks of the store: how many times it lists, how
@@ -62,6 +63,8 @@ public final class CountingStorageProvider implements StorageProvider {
     private static final AtomicLong LIST_OBJECT_CALLS = new AtomicLong();
     /** One increment per {@code listObjectsPage} call. */
     private static final AtomicLong LIST_PAGE_CALLS = new AtomicLong();
+    /** Per-prefix {@code listObjectsPage} counts, isolating assertions from late background prefetches of other datasets. */
+    private static final ConcurrentHashMap<String, AtomicLong> LIST_PAGE_CALLS_BY_PREFIX = new ConcurrentHashMap<>();
     /** Keys handed out across every pass — the drain's {@code listed} counter, observed from the store side. */
     private static final AtomicLong KEYS_VISITED = new AtomicLong();
     /**
@@ -91,6 +94,7 @@ public final class CountingStorageProvider implements StorageProvider {
     public static void reset() {
         LIST_OBJECT_CALLS.set(0);
         LIST_PAGE_CALLS.set(0);
+        LIST_PAGE_CALLS_BY_PREFIX.clear();
         LIST_CHILDREN_CALLS.set(0);
         KEYS_VISITED.set(0);
         PATHS_READ.clear();
@@ -102,6 +106,18 @@ public final class CountingStorageProvider implements StorageProvider {
 
     public static long listingPages() {
         return LIST_PAGE_CALLS.get();
+    }
+
+    /** {@link #listObjectsPage} calls whose prefix falls under {@code locationPrefix}. */
+    public static long listingPagesForPrefix(String locationPrefix) {
+        String normalized = normalizePrefix(locationPrefix);
+        long total = 0;
+        for (var entry : LIST_PAGE_CALLS_BY_PREFIX.entrySet()) {
+            if (normalizePrefix(entry.getKey()).startsWith(normalized)) {
+                total += entry.getValue().get();
+            }
+        }
+        return total;
     }
 
     public static void listPageSize(int pageSize) {
@@ -141,6 +157,16 @@ public final class CountingStorageProvider implements StorageProvider {
     /** The objects a query opened, as paths, so a failure can name the files it should not have touched. */
     public static Set<String> pathsRead() {
         return Set.copyOf(PATHS_READ);
+    }
+
+    /** Subset of {@link #pathsRead()} under {@code locationPrefix}. */
+    public static Set<String> pathsReadForPrefix(String locationPrefix) {
+        String normalized = normalizePrefix(locationPrefix);
+        return PATHS_READ.stream().filter(p -> p.startsWith(normalized)).collect(Collectors.toUnmodifiableSet());
+    }
+
+    private static String normalizePrefix(String locationPrefix) {
+        return locationPrefix.endsWith("/") ? locationPrefix : locationPrefix + "/";
     }
 
     /**
@@ -218,6 +244,7 @@ public final class CountingStorageProvider implements StorageProvider {
         throws IOException {
         LIST_OBJECT_CALLS.incrementAndGet();
         LIST_PAGE_CALLS.incrementAndGet();
+        LIST_PAGE_CALLS_BY_PREFIX.computeIfAbsent(prefix.toString(), ignored -> new AtomicLong()).incrementAndGet();
         if (FAIL_ON_RESUME.get() && token != null) {
             throw new IOException("invalid listing token");
         }

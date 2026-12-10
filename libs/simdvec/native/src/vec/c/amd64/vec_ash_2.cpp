@@ -19,8 +19,9 @@
 // FastScan over a block of 32 vectors. A 64-byte load holds two pairs (lanes 0-1: pair p for vectors 0-15 and
 // 16-31; lanes 2-3: pair p + 1), so the tables of the two pairs are shuffled into the matching lanes. The accumulation is the
 // tier 1 one, on twice the width; lanes 0 + 2 and 1 + 3 are folded at each flush. Per two pairs a vector's even/odd byte sums
-// grow by at most 2 * 254, so 128 iterations (256 pairs) keep the folded sums below 65536.
-EXPORT void vec_ash_fastscan_bulk_2(const int8_t* codes, const int8_t* tables, const int32_t pairs, const int32_t count, f32_t* results) {
+// grow by at most 2 * 254, so 128 iterations (256 pairs) keep the folded sums below 65536. The raw scores of all 32 vectors
+// are written to results, however many vectors the block holds.
+EXPORT void vec_ash_fastscan_bulk_2(const int8_t* codes, const int8_t* tables, const int32_t pairs, f32_t* results) {
     const uint8_t* c8 = (const uint8_t*)codes;
     const uint8_t* t8 = (const uint8_t*)tables;
     const __m512i mask = _mm512_set1_epi8(0x0F);
@@ -67,18 +68,13 @@ EXPORT void vec_ash_fastscan_bulk_2(const int8_t* codes, const int8_t* tables, c
         acc32[2] = _mm256_add_epi32(acc32[2], _mm256_cvtepu16_epi32(_mm256_castsi256_si128(o256)));
         acc32[3] = _mm256_add_epi32(acc32[3], _mm256_cvtepu16_epi32(_mm256_extracti128_si256(o256, 1)));
     }
-    int32_t sums[32];
-    for (int k = 0; k < 4; k++) {
-        _mm256_storeu_si256((__m256i*)(sums + 8 * k), acc32[k]);
-    }
-    f32_t all[32];
-    for (int k = 0; k < 8; k++) {
-        all[2 * k] = (f32_t)sums[k];
-        all[16 + 2 * k] = (f32_t)sums[8 + k];
-        all[2 * k + 1] = (f32_t)sums[16 + k];
-        all[16 + 2 * k + 1] = (f32_t)sums[24 + k];
-    }
-    std::copy_n(all, count, results);
+    // permute the even and odd vectors back into vector order
+    const __m512i evens = _mm512_inserti64x4(_mm512_castsi256_si512(acc32[0]), acc32[1], 1);
+    const __m512i odds = _mm512_inserti64x4(_mm512_castsi256_si512(acc32[2]), acc32[3], 1);
+    const __m512i first = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+    const __m512i second = _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
+    _mm512_storeu_ps(results, _mm512_cvtepi32_ps(_mm512_permutex2var_epi32(evens, first, odds)));
+    _mm512_storeu_ps(results + 16, _mm512_cvtepi32_ps(_mm512_permutex2var_epi32(evens, second, odds)));
 }
 
 // int4 rows x int8 query with VPDPBUSD: a 64-byte load is a whole chunk of 128 dimensions, its low nibbles against query

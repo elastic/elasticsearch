@@ -49,7 +49,7 @@ steps:
             diskType: hyperdisk-balanced
             buildDirectory: /dev/shm/bk
             preemptible: true
-            spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,us-east1-b,us-east1-c,us-west1-a,us-west1-b,us-west1-c'
+            spotZones: 'asia-south2-a,asia-south2-b,asia-south2-c,us-east1-c,us-west1-b,us-west1-c'
           matrix:
             setup:
               PART: ["1", "2", "3", "4", "5", "6"]

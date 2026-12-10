@@ -137,7 +137,12 @@ public class DatasetRewriterTests extends ESTestCase {
     public void testDataSourceCacheSettingIsNotInherited() {
         DataSource parent = dataSource(
             "s3_parent",
-            Map.of("region", new DataSourceSetting("us-east-1", false), FileDataSourceValidator.CACHE_SETTING, new DataSourceSetting(true, false))
+            Map.of(
+                "region",
+                new DataSourceSetting("us-east-1", false),
+                FileDataSourceValidator.CACHE_SETTING,
+                new DataSourceSetting(true, false)
+            )
         );
         Dataset dataset = new Dataset(
             "logs",

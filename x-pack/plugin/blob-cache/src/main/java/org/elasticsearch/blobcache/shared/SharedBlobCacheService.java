@@ -489,13 +489,7 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
     ) {
         this.threadPool = threadPool;
         this.ioExecutor = ioExecutor;
-        long totalFsSize;
-        try {
-            totalFsSize = FsProbe.getTotal(Environment.getFileStore(environment.nodeDataPaths()[0]));
-        } catch (IOException e) {
-            throw new IllegalStateException("unable to probe size of filesystem [" + environment.nodeDataPaths()[0] + "]");
-        }
-        this.cacheSize = calculateCacheSize(settings, totalFsSize);
+        this.cacheSize = calculateCacheSize(settings, totalFsSize(environment));
         final int regionSize = Math.toIntExact(SHARED_CACHE_REGION_SIZE_SETTING.get(settings).getBytes());
         this.numRegions = Math.toIntExact(cacheSize / regionSize);
         if (Assertions.ENABLED) {
@@ -540,6 +534,15 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
             ByteSizeValue.ofBytes(regionSize),
             numRegions
         );
+    }
+
+    /** The total size of the filesystem of the node's data path, which a cache size given as a share of the disk is a share of. */
+    public static long totalFsSize(NodeEnvironment environment) {
+        try {
+            return FsProbe.getTotal(Environment.getFileStore(environment.nodeDataPaths()[0]));
+        } catch (IOException e) {
+            throw new IllegalStateException("unable to probe size of filesystem [" + environment.nodeDataPaths()[0] + "]");
+        }
     }
 
     public static long calculateCacheSize(Settings settings, long totalFsSize) {

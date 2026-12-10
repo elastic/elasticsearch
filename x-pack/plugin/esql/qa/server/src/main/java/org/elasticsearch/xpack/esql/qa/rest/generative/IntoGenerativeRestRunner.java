@@ -34,16 +34,16 @@ import org.junit.Before;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Collections;
-import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.ToIntFunction;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 /**
@@ -115,6 +115,15 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
     /** A FORK, or a subquery in FROM: the shapes that INTO writes through a merge of branches. */
     private static final Pattern BRANCHING = Pattern.compile("\\|\\s*fork\\b|\\(\\s*from\\b", Pattern.CASE_INSENSITIVE);
 
+    /**
+     * Calls whose result differs from one run to the next: random draws and the clock, and, because two runs can break ties for the
+     * first or last value of a group differently, {@code FIRST} and {@code LAST}.
+     */
+    private static final List<String> NONDETERMINISTIC_CALLS = List.of("NOW(", "RANDOM(", "SAMPLE(", "SCORE(", "FIRST(", "LAST(");
+
+    /** Commands that sample, or that label the row of a tie in their sort key ({@code CHANGE_POINT}) differently from one run to the next. */
+    private static final Set<String> NONDETERMINISTIC_COMMANDS = Set.of("sample", "change_point");
+
     private static final Pattern SAMPLES_OR_TRUNCATES = Pattern.compile("\\b(SAMPLE|LIMIT)\\b", Pattern.CASE_INSENSITIVE);
 
     protected IntoGenerativeRestRunner(GenerativeFeature feature) {
@@ -147,28 +156,7 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
         Set<String> viewNames = CsvTestsDataLoader.VIEW_CONFIGS.keySet();
         CommandGenerator.QuerySchema mappingInfo = new CommandGenerator.QuerySchema(indices, lookupIndices, policies, viewNames);
 
-        for (int i = 0; i < INTO_ITERATIONS; i++) {
-            var exec = executor();
-            try {
-                EsqlQueryGenerator.generatePipeline(
-                    MAX_DEPTH,
-                    sourceCommand(),
-                    mappingInfo,
-                    exec,
-                    requiresTimeSeries(),
-                    this,
-                    rootGenerationContext()
-                );
-            } catch (Exception e) {
-                if (e instanceof AllowedGeneratorFailureException == false && isAllowedError(e.getMessage()) == false) {
-                    String previousQuery = exec.previousResult == null ? null : exec.previousResult.query();
-                    throw new AssertionError(
-                        "Generative tests, error generating new command\n" + failureReport(previousQuery, e.getMessage()),
-                        e
-                    );
-                }
-            }
-        }
+        IntStream.range(0, INTO_ITERATIONS).forEach(i -> generatePipeline(mappingInfo));
         logger.info(
             "INTO generative run: compared [{}] steps, [{}] of them with a FORK or a subquery, skipped [{}] nondeterministic and [{}] "
                 + "refused by the destination",
@@ -180,12 +168,33 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
         assertTrue("the run compared nothing, so it tested nothing", compared > 0);
     }
 
+    private void generatePipeline(CommandGenerator.QuerySchema mappingInfo) {
+        var exec = executor();
+        try {
+            EsqlQueryGenerator.generatePipeline(
+                MAX_DEPTH,
+                sourceCommand(),
+                mappingInfo,
+                exec,
+                requiresTimeSeries(),
+                this,
+                rootGenerationContext()
+            );
+        } catch (Exception e) {
+            if (e instanceof AllowedGeneratorFailureException == false && isAllowedError(e.getMessage()) == false) {
+                String previousQuery = exec.previousResult == null ? null : exec.previousResult.query();
+                throw new AssertionError(
+                    "Generative tests, error generating new command\n" + failureReport(previousQuery, e.getMessage()),
+                    e
+                );
+            }
+        }
+    }
+
     @Override
     protected QueryExecuted runCommand(QueryExecuted prev, CommandGenerator.CommandDescription current) {
-        if (prev == null) {
-            // INTO refuses approximation, and an estimate could not be compared with an exact read-back anyway.
-            deterministic = FromGenerator.hasApproximationSettings(current.commandString()) == false;
-        }
+        // INTO refuses approximation, and an estimate could not be compared with an exact read-back anyway.
+        deterministic = prev == null ? FromGenerator.hasApproximationSettings(current.commandString()) == false : deterministic;
         QueryExecuted ref = prev == null
             ? execute(current.commandString(), 0)
             : execute(prev.query() + current.commandString(), prev.depth());
@@ -218,49 +227,28 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
         QueryExecuted refResult,
         QueryExecuted prevRef
     ) {
-        if (currentGate == false) {
-            return false;
-        }
         String cmdText = current.commandString().toUpperCase(Locale.ROOT);
-        if (cmdText.contains("NOW(") || cmdText.contains("RANDOM(") || cmdText.contains("SAMPLE(") || cmdText.contains("SCORE(")) {
-            return false;
-        }
+        String commandName = current.commandName();
         // A FORK, or a FROM with subqueries, holds whole branches in its text, and a branch can sample or truncate rows without a SORT.
-        boolean holdsBranches = "fork".equals(current.commandName()) || "from".equals(current.commandName());
-        if (holdsBranches && SAMPLES_OR_TRUNCATES.matcher(cmdText).find()) {
-            return false;
-        }
-        // Ties for the first or last value of a group can be broken differently by two runs, and so can the row that CHANGE_POINT
-        // labels when its sort key has ties.
-        if (cmdText.contains("FIRST(")
-            || cmdText.contains("LAST(")
-            || "sample".equals(current.commandName())
-            || "change_point".equals(current.commandName())) {
-            return false;
-        }
-        boolean truncates = "limit".equals(current.commandName()) || "limit_by".equals(current.commandName());
-        if (truncates
+        boolean branchesSampleOrTruncate = Set.of("fork", "from").contains(commandName) && SAMPLES_OR_TRUNCATES.matcher(cmdText).find();
+        boolean truncatedRows = Set.of("limit", "limit_by").contains(commandName)
             && prevRef != null
             && prevRef.result() != null
             && refResult.result() != null
-            && refResult.result().size() < prevRef.result().size()) {
-            return false;
-        }
-        // The implicit LIMIT 1000 may have kept an arbitrary 1000 rows.
-        return refResult.result() == null || refResult.result().size() != 1000;
+            && refResult.result().size() < prevRef.result().size();
+        return currentGate
+            && NONDETERMINISTIC_CALLS.stream().noneMatch(cmdText::contains)
+            && NONDETERMINISTIC_COMMANDS.contains(commandName) == false
+            && branchesSampleOrTruncate == false
+            && truncatedRows == false
+            // The implicit LIMIT 1000 may have kept an arbitrary 1000 rows.
+            && (refResult.result() == null || refResult.result().size() != 1000);
     }
 
     /** Writes the rows of {@code ref} to a fresh target and checks the statistics row and what is read back. */
     private void roundTrip(CommandGenerator.CommandDescription current, QueryExecuted ref) throws IOException {
-        List<Column> written = new ArrayList<>();
-        List<String> dropped = new ArrayList<>();
-        for (Column column : ref.outputSchema()) {
-            if (writable(column)) {
-                written.add(column);
-            } else {
-                dropped.add(column.name());
-            }
-        }
+        Map<Boolean, List<Column>> byWritable = ref.outputSchema().stream().collect(Collectors.partitioningBy(c -> writable(c)));
+        List<Column> written = byWritable.get(true);
         if (written.isEmpty()) {
             return;
         }
@@ -270,13 +258,11 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
             {"dynamic": true, "date_detection": false, "numeric_detection": false}
             """);
         try {
-            StringBuilder producer = new StringBuilder(ref.query());
-            if (dropped.isEmpty() == false) {
-                producer.append(" | DROP ");
-                for (int i = 0; i < dropped.size(); i++) {
-                    producer.append(i == 0 ? "" : ", ").append('`').append(dropped.get(i).replace("`", "``")).append('`');
-                }
-            }
+            String dropColumns = byWritable.get(false)
+                .stream()
+                .map(c -> "`" + c.name().replace("`", "``") + "`")
+                .collect(Collectors.joining(", "));
+            String producer = ref.query() + (dropColumns.isEmpty() ? "" : " | DROP " + dropColumns);
             QueryExecuted into = execute(producer + " | INTO " + target, ref.depth());
             if (into.exception() != null) {
                 String message = into.exception().getMessage();
@@ -296,7 +282,7 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
             long totalWritten = ((Number) into.result().get(0).get(0)).longValue();
             if (totalWritten != ref.result().size()) {
                 // Tell INTO apart from the plain query: does the producer alone return the rows?
-                QueryExecuted withoutInto = execute(producer.toString(), ref.depth());
+                QueryExecuted withoutInto = execute(producer, ref.depth());
                 throw new AssertionError(
                     Strings.format(
                         "INTO wrote [%d] rows, the plain query returned [%d], and the same query without INTO returned [%s]\n"
@@ -386,11 +372,7 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
     /** A random mode for the target; the ones that need a {@code @timestamp} only when the rows have one. */
     private static IndexMode randomMode(List<Column> written) {
         boolean hasTimestamp = written.stream().anyMatch(c -> c.name().equals("@timestamp") && dataType(c) == DataType.DATETIME);
-        List<IndexMode> modes = new ArrayList<>(MODES);
-        if (hasTimestamp) {
-            modes.addAll(TIMESTAMP_MODES);
-        }
-        return randomFrom(modes);
+        return randomFrom(hasTimestamp ? Stream.concat(MODES.stream(), TIMESTAMP_MODES.stream()).toList() : MODES);
     }
 
     /**
@@ -445,72 +427,64 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
         );
 
         Set<String> writtenNames = written.stream().map(Column::name).collect(Collectors.toSet());
-        for (Column column : backSchema) {
-            String name = column.name();
-            if (writtenNames.contains(name) == false
-                && (name.endsWith(".keyword") && writtenNames.contains(name.substring(0, name.length() - 8))) == false) {
-                fail(Strings.format("the target holds a column [%s] that was never written%s", name, context));
-            }
-        }
+        backSchema.stream()
+            .map(Column::name)
+            .filter(name -> writtenNames.contains(name) == false)
+            // Dynamic mapping adds a keyword multi-field to every string.
+            .filter(name -> (name.endsWith(".keyword") && writtenNames.contains(name.substring(0, name.length() - 8))) == false)
+            .findFirst()
+            .ifPresent(name -> fail(Strings.format("the target holds a column [%s] that was never written%s", name, context)));
 
         // A row without an ID gets one from the destination, so the IDs cannot be compared row by row: each ID that the query set has
         // to be read back, and the other columns are compared without them.
-        List<Column> compared = written;
         int refId = indexOf(ref.outputSchema(), IdFieldMapper.NAME);
-        if (refId >= 0 && ref.result().stream().anyMatch(row -> row.get(refId) == null)) {
+        boolean idsAreGenerated = refId >= 0 && ref.result().stream().anyMatch(row -> row.get(refId) == null);
+        if (idsAreGenerated) {
             int backId = indexOf(backSchema, IdFieldMapper.NAME);
-            Set<Object> readBackIds = new HashSet<>();
-            back.result().forEach(row -> readBackIds.add(row.get(backId)));
-            for (List<Object> row : ref.result()) {
-                if (row.get(refId) != null && readBackIds.contains(row.get(refId)) == false) {
-                    fail(Strings.format("the ID [%s] was set by the query but is not in the target%s", row.get(refId), context));
-                }
-            }
-            compared = written.stream().filter(c -> c.name().equals(IdFieldMapper.NAME) == false).toList();
+            Set<Object> readBackIds = back.result().stream().map(row -> row.get(backId)).collect(Collectors.toSet());
+            ref.result()
+                .stream()
+                .map(row -> row.get(refId))
+                .filter(id -> id != null && readBackIds.contains(id) == false)
+                .findFirst()
+                .ifPresent(id -> fail(Strings.format("the ID [%s] was set by the query but is not in the target%s", id, context)));
         }
+        List<Column> compared = idsAreGenerated
+            ? written.stream().filter(c -> c.name().equals(IdFieldMapper.NAME) == false).toList()
+            : written;
 
         // Rows restricted to the compared columns, in that order; a column the target never mapped only ever held nulls.
-        int[] refIndex = new int[compared.size()];
-        int[] backIndex = new int[compared.size()];
-        List<DataType> compareTypes = new ArrayList<>(compared.size());
-        List<Column> compareSchema = new ArrayList<>(compared.size());
-        for (int i = 0; i < compared.size(); i++) {
-            Column column = compared.get(i);
-            refIndex[i] = indexOf(ref.outputSchema(), column.name());
-            backIndex[i] = indexOf(backSchema, column.name());
+        List<ComparedColumn> columns = compared.stream().map(column -> {
+            int backIndex = indexOf(backSchema, column.name());
             // A double column whose rows hold enough values (32 in the vectordb modes, 128 elsewhere) is dynamically
             // mapped as a dense_vector, which quantizes what it stores; such a column is compared by presence only.
-            boolean mappedAsVector = backIndex[i] >= 0 && dataType(backSchema.get(backIndex[i])) == DataType.DENSE_VECTOR;
+            boolean mappedAsVector = backIndex >= 0 && dataType(backSchema.get(backIndex)) == DataType.DENSE_VECTOR;
             DataType type = compareType(mappedAsVector ? DataType.DENSE_VECTOR : dataType(column));
-            compareTypes.add(type);
-            compareSchema.add(new Column(column.name(), type.typeName().toLowerCase(Locale.ROOT), column.originalTypes()));
-            if (backIndex[i] < 0) {
-                for (List<Object> row : ref.result()) {
-                    if (row.get(refIndex[i]) != null) {
-                        fail(Strings.format("column [%s] was written but is missing from the target%s", column.name(), context));
-                    }
-                }
-            }
-        }
-        List<List<Object>> refRows = project(ref.result(), refIndex, compareTypes, true);
-        List<List<Object>> backRows = project(back.result(), backIndex, compareTypes, false);
+            return new ComparedColumn(column, indexOf(ref.outputSchema(), column.name()), backIndex, type);
+        }).toList();
+        List<Column> compareSchema = columns.stream().map(ComparedColumn::asCompareColumn).toList();
+        columns.stream()
+            .filter(c -> c.backIndex() < 0)
+            .filter(c -> ref.result().stream().anyMatch(row -> row.get(c.refIndex()) != null))
+            .findFirst()
+            .ifPresent(c -> fail(Strings.format("column [%s] was written but is missing from the target%s", c.column().name(), context)));
+        List<List<Object>> refRows = project(ref.result(), columns, ComparedColumn::refIndex, true);
+        List<List<Object>> backRows = project(back.result(), columns, ComparedColumn::backIndex, false);
         assertEquals("row count read back" + context, refRows.size(), backRows.size());
 
         List<List<String>> refCells = CrossIndexModeGenerativeRestRunner.toCanonicalCells(refRows, compareSchema);
         List<List<String>> backCells = CrossIndexModeGenerativeRestRunner.toCanonicalCells(backRows, compareSchema);
-        List<String> refCanon = new ArrayList<>(refCells.size());
-        List<String> backCanon = new ArrayList<>(backCells.size());
-        refCells.forEach(cells -> refCanon.add(String.join(" | ", cells)));
-        backCells.forEach(cells -> backCanon.add(String.join(" | ", cells)));
-        Collections.sort(refCanon);
-        Collections.sort(backCanon);
+        List<String> refCanon = refCells.stream().map(cells -> String.join(" | ", cells)).sorted().toList();
+        List<String> backCanon = backCells.stream().map(cells -> String.join(" | ", cells)).sorted().toList();
         if (refCanon.equals(backCanon)
             || CrossIndexModeGenerativeRestRunner.rowsMatchWithinRoundingTolerance(refCells, backCells, compareSchema)) {
             return;
         }
-        for (int row = 0; row < refCanon.size(); row++) {
-            if (refCanon.get(row).equals(backCanon.get(row)) == false) {
-                fail(
+        IntStream.range(0, refCanon.size())
+            .filter(row -> refCanon.get(row).equals(backCanon.get(row)) == false)
+            .findFirst()
+            .ifPresent(
+                row -> fail(
                     Strings.format(
                         "INTO round trip divergence at sorted row %d in [%s]:\n  written:   %s\n  read back: %s\n  columns: %s%s",
                         row,
@@ -520,32 +494,41 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
                         compareSchema.stream().map(c -> c.name() + ":" + c.type()).toList(),
                         context
                     )
-                );
-            }
+                )
+            );
+    }
+
+    /**
+     * A written column that is compared: where it is in the plain query's result and in the read-back (-1 if the target never mapped
+     * it, so it only ever held nulls), and the type its values are compared as.
+     */
+    private record ComparedColumn(Column column, int refIndex, int backIndex, DataType type) {
+        Column asCompareColumn() {
+            return new Column(column.name(), type.typeName().toLowerCase(Locale.ROOT), column.originalTypes());
         }
     }
 
     /** Picks the compared columns out of each row; on the reference side, doubles are narrowed to the float they were mapped as. */
-    private static List<List<Object>> project(List<List<Object>> rows, int[] indices, List<DataType> types, boolean reference) {
-        List<List<Object>> projected = new ArrayList<>(rows.size());
-        for (List<Object> row : rows) {
-            List<Object> cells = new ArrayList<>(indices.length);
-            for (int i = 0; i < indices.length; i++) {
-                Object value = indices[i] < 0 ? null : row.get(indices[i]);
-                if (value instanceof List<?> values) {
-                    // Strings come back from a keyword, which keeps one copy of each value; and a one-element list is
-                    // the same document as a scalar once indexed.
-                    List<Object> kept = new ArrayList<>(types.get(i) == DataType.KEYWORD ? new LinkedHashSet<>(values) : values);
-                    value = kept.size() == 1 ? kept.get(0) : kept;
-                }
-                if (reference && types.get(i) == DataType.DOUBLE) {
-                    value = narrowToFloat(value);
-                }
-                cells.add(value);
-            }
-            projected.add(cells);
+    private static List<List<Object>> project(
+        List<List<Object>> rows,
+        List<ComparedColumn> columns,
+        ToIntFunction<ComparedColumn> position,
+        boolean reference
+    ) {
+        return rows.stream()
+            .map(row -> columns.stream().map(c -> cell(row, position.applyAsInt(c), c.type(), reference)).toList())
+            .toList();
+    }
+
+    private static Object cell(List<Object> row, int index, DataType type, boolean reference) {
+        Object value = index < 0 ? null : row.get(index);
+        if (value instanceof List<?> values) {
+            // Strings come back from a keyword, which keeps one copy of each value; and a one-element list is
+            // the same document as a scalar once indexed.
+            List<Object> kept = new ArrayList<>(type == DataType.KEYWORD ? new LinkedHashSet<>(values) : values);
+            value = kept.size() == 1 ? kept.get(0) : kept;
         }
-        return projected;
+        return reference && type == DataType.DOUBLE ? narrowToFloat(value) : value;
     }
 
     /**

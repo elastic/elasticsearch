@@ -14,6 +14,7 @@ import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.util.Bits;
+import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader.PostingListBounds;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader.PostingVisitor;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader.QueryQuantizerResult;
 import org.elasticsearch.search.vectors.BulkKnnCollector;
@@ -37,42 +38,19 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class IVFSegmentScan {
 
     /**
-     * What a search needs before it visits a posting list. The budget is in posting list entries.
-     * @param order the posting lists a scan's parts take, best first: every list the budget can reach, and for a filtered
-     *              search those it is expected to go on to. None for a search on its own.
-     * @param remainingCentroidIterator the posting lists after those, best first
+     * What any search of a segment needs before it visits a posting list. The budget is in posting list entries.
+     * @param centroidOrder the segment's posting lists, best centroid first
      */
-    record PostingsScanPlan(
-        PostingMetadata[] order,
-        CentroidIterator remainingCentroidIterator,
-        long budget,
-        int numVectors,
-        float percentFiltered,
-        Bits acceptBits
-    ) {
-        /** The posting lists from the {@code from}-th of the order on: the rest of the order, then the remaining ones. */
-        CentroidIterator postingsFrom(int from) {
-            return new CentroidIterator() {
-                private int next = from;
+    record SegmentSearchPlan(CentroidIterator centroidOrder, long budget, int numVectors, float percentFiltered, Bits acceptBits) {}
 
-                @Override
-                public boolean hasNext() {
-                    return next < order.length || remainingCentroidIterator.hasNext();
-                }
-
-                @Override
-                public PostingMetadata nextPosting() throws IOException {
-                    return next < order.length ? order[next++] : remainingCentroidIterator.nextPosting();
-                }
-            };
-        }
-    }
-
-    private static final PostingsScanPlan NOTHING_TO_SEARCH = new PostingsScanPlan(new PostingMetadata[0], null, 0, 0, 0f, null);
+    private static final PostingMetadata[] NO_LISTS = new PostingMetadata[0];
 
     private final int parts;
     private final ConcurrentMap<Integer, QueryQuantizerResult> quantizedQueryCache = new ConcurrentHashMap<>();
-    private volatile PostingsScanPlan plan; // set before the parts start
+    // set once, before the parts start
+    private volatile SegmentSearchPlan plan; // null if the segment has nothing to search
+    private volatile PostingMetadata[] order; // the posting lists the parts take, best first; null until planned
+    private volatile PostingListBounds bounds; // what the order was listed by
 
     private final AtomicInteger nextList = new AtomicInteger(); // the place in the order of the next list to take
     private final AtomicLong budgetUsed = new AtomicLong(); // entries of the lists taken within the budget
@@ -99,20 +77,32 @@ public final class IVFSegmentScan {
     }
 
     /**
-     * Sets the search's plan, once, before the parts start: {@code IVFVectorsReader#planSharedScan}. Null if the segment has
-     * nothing to search.
+     * Plans the scan, once, before the parts start ({@code IVFVectorsReader#planSegmentScan}): they take posting lists from
+     * {@code order}, then the rest of the plan's centroid order. The first list each part takes is prefetched here.
+     * @param bounds the fewest entries a list holds, by its length, that the order was listed by: checked as the parts read lists
      */
-    void plan(PostingsScanPlan plan) {
-        assert this.plan == null : "a scan is planned once";
-        this.plan = plan == null ? NOTHING_TO_SEARCH : plan;
+    void plan(SegmentSearchPlan plan, PostingMetadata[] order, PostingListBounds bounds, IndexInput postingLists) throws IOException {
+        assert this.order == null : "a scan is planned once";
+        for (int list = 0; list < Math.min(parts, order.length); list++) {
+            postingLists.prefetch(order[list].offset(), order[list].length());
+        }
+        this.plan = plan;
+        this.bounds = bounds;
+        this.order = order; // last: a part that reads it sees the plan
+    }
+
+    /** Plans the scan of a segment with nothing to search: its parts return at once. */
+    void nothingToSearch() {
+        assert this.order == null : "a scan is planned once";
+        this.order = NO_LISTS;
     }
 
     /** The plan the parts search by, or null if the segment has nothing to search. */
-    PostingsScanPlan plan() {
-        if (plan == null) {
+    SegmentSearchPlan plan() {
+        if (order == null) {
             throw new IllegalStateException("a part of a scan started before the scan was planned");
         }
-        return plan == NOTHING_TO_SEARCH ? null : plan;
+        return plan;
     }
 
     /** After the search: the collector holding the segment's hits, or null if no part visited anything. */
@@ -159,7 +149,7 @@ public final class IVFSegmentScan {
      */
     private int takeNextList() {
         int list = nextList.getAndIncrement();
-        return list < plan.order().length ? list : -1;
+        return list < order.length ? list : -1;
     }
 
     /**
@@ -175,11 +165,14 @@ public final class IVFSegmentScan {
      * Returns the list's entries.
      */
     private long startList(int list, PostingVisitor visitor, IndexInput postingLists) throws IOException {
-        PostingMetadata[] order = plan.order();
         if (list + parts < order.length) {
             postingLists.prefetch(order[list + parts].offset(), order[list + parts].length());
         }
-        return visitor.resetPostingsScorer(order[list]);
+        long entries = visitor.resetPostingsScorer(order[list]);
+        // a list with fewer entries than its bounds say would leave the order short of the budget: only slower, so asserted here
+        assert entries >= bounds.fewestEntries(order[list].length())
+            : "a posting list of [" + order[list].length() + "] bytes holds [" + entries + "] entries, fewer than its format's bounds";
+        return entries;
     }
 
     private void scoreList(PostingVisitor visitor, KnnCollector collector) throws IOException {
@@ -195,10 +188,28 @@ public final class IVFSegmentScan {
      */
     private void finish(PostingVisitor visitor, IndexInput postingLists, KnnCollector collector) throws IOException {
         gatherHitsInto(collector);
-        int firstNotTaken = Math.min(nextList.get(), plan.order().length);
+        int firstNotTaken = Math.min(nextList.get(), order.length);
         // alone from here, so one posting list ahead is prefetched, as in a search on its own
-        CentroidIterator postings = new PrefetchingCentroidIterator(plan.postingsFrom(firstNotTaken), postingLists);
+        CentroidIterator postings = new PrefetchingCentroidIterator(postingsFrom(firstNotTaken), postingLists);
         visitPostingLists(postings, plan, visitor, collector, budgetUsed.get(), docsScored.get());
+    }
+
+    /** The posting lists from the {@code from}-th of the order on: the rest of the order, then the rest of the centroid order. */
+    private CentroidIterator postingsFrom(int from) {
+        CentroidIterator rest = plan.centroidOrder();
+        return new CentroidIterator() {
+            private int next = from;
+
+            @Override
+            public boolean hasNext() {
+                return next < order.length || rest.hasNext();
+            }
+
+            @Override
+            public PostingMetadata nextPosting() throws IOException {
+                return next < order.length ? order[next++] : rest.nextPosting();
+            }
+        };
     }
 
     /**
@@ -207,7 +218,7 @@ public final class IVFSegmentScan {
      */
     static void visitPostingLists(
         CentroidIterator postings,
-        PostingsScanPlan plan,
+        SegmentSearchPlan plan,
         PostingVisitor visitor,
         KnnCollector collector,
         long budgetUsed,
@@ -234,7 +245,7 @@ public final class IVFSegmentScan {
      * goes on until it scored twice the filter's share of the {@code budgetUsed} entries it used before, at most half of them,
      * and at least k.
      */
-    private static boolean filteredSearchGoesOn(PostingsScanPlan plan, long budgetUsed, long scored, int k) {
+    private static boolean filteredSearchGoesOn(SegmentSearchPlan plan, long budgetUsed, long scored, int k) {
         float unfilteredRatioVisited = (float) budgetUsed / plan.numVectors();
         int filteredVectors = (int) Math.ceil(plan.numVectors() * plan.percentFiltered());
         float expectedScored = Math.min(2 * filteredVectors * unfilteredRatioVisited, budgetUsed / 2f);

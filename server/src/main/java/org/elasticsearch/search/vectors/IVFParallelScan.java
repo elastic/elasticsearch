@@ -121,10 +121,10 @@ final class IVFParallelScan {
      * {@link ThreadConfinedArena}: the plan outlives this call, and the parts read it on their own threads.
      */
     private void planSplitLeaf(Leaf leaf) throws IOException {
-        leaf.partSearch = query.partSearch(leaf.input.ctx(), filterWeight, leaf.input.usePrecondition());
+        leaf.segmentPartSearch = query.segmentPartSearch(leaf.input.ctx(), filterWeight, leaf.input.usePrecondition());
         AbstractMaxScoreKnnCollector collector = newPartCollector(leaf);
         if (collector != null) {
-            leaf.partSearch.plan().accept(collector);
+            leaf.segmentPartSearch.plan().accept(collector);
         }
     }
 
@@ -221,7 +221,7 @@ final class IVFParallelScan {
         ThreadConfinedArena.withConfinedArena(() -> {
             AbstractMaxScoreKnnCollector collector = newPartCollector(leaf);
             if (collector != null) {
-                leaf.partSearch.search().accept(collector);
+                leaf.segmentPartSearch.search().accept(collector);
             }
             return null;
         });
@@ -234,7 +234,7 @@ final class IVFParallelScan {
     private AbstractMaxScoreKnnCollector newPartCollector(Leaf leaf) throws IOException {
         LeafInput input = leaf.input;
         IVFKnnSearchStrategy strategy = input.collectorManager()
-            .newPartSearchStrategy(visitRatio, query.numCands, query.k, leaf.partSearch.searchesQueryVector(), leaf.ivfSegmentScan);
+            .newPartSearchStrategy(visitRatio, query.numCands, query.k, leaf.ivfSegmentScan);
         AbstractMaxScoreKnnCollector collector = input.collectorManager().newCollector(Integer.MAX_VALUE, strategy, input.ctx());
         if (collector != null) {
             strategy.setCollector(collector);
@@ -247,7 +247,8 @@ final class IVFParallelScan {
         private final long estimatedVectorsToScore;
         private final int parts;
         private final IVFSegmentScan ivfSegmentScan; // shared by the leaf's parts; null unless the leaf is split
-        private AbstractIVFKnnVectorQuery.PartSearch partSearch; // set while planning; the parts start after invokeAll returns
+        private AbstractIVFKnnVectorQuery.SegmentPartSearch segmentPartSearch; // set while planning; the parts start after invokeAll
+                                                                               // returns
         private TopDocs wholeLeafHits; // read after invokeAll returns
 
         Leaf(LeafInput input, long estimatedVectorsToScore, int parts) {

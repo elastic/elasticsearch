@@ -169,12 +169,13 @@ public class IVFParallelScanTests extends ESTestCase {
                 CountDownLatch partsStarted = new CountDownLatch(2);
                 IVFKnnFloatVectorQuery query = new IVFKnnFloatVectorQuery("v", randomVector(dims), 10, 10, null, 0.5f, resolver()) {
                     @Override
-                    PartSearch partSearch(LeafReaderContext ctx, Weight filterWeight, boolean usePrecondition) throws IOException {
-                        PartSearch partSearch = super.partSearch(ctx, filterWeight, usePrecondition);
-                        return new PartSearch(partSearch.searchesQueryVector(), partSearch.plan(), collector -> {
+                    SegmentPartSearch segmentPartSearch(LeafReaderContext ctx, Weight filterWeight, boolean usePrecondition)
+                        throws IOException {
+                        SegmentPartSearch segmentPartSearch = super.segmentPartSearch(ctx, filterWeight, usePrecondition);
+                        return new SegmentPartSearch(segmentPartSearch.plan(), collector -> {
                             partsStarted.countDown();
                             awaitBothParts(partsStarted);
-                            partSearch.search().accept(collector);
+                            segmentPartSearch.search().accept(collector);
                         });
                     }
 
@@ -356,29 +357,20 @@ public class IVFParallelScanTests extends ESTestCase {
         }
     }
 
-    /** A part gets the query's transform cache only if its leaf is searched with the query's own vector. */
-    public void testPartsGetTheTransformCacheOfTheirLeaf() throws IOException {
+    /** The parts of a split leaf share the query's transform cache. */
+    public void testPartsGetTheTransformCacheOfTheQuery() throws IOException {
         int dims = randomIntBetween(8, 32);
         try (Directory dir = newDirectory()) {
             indexLeaves(dir, dims, vectorsToSplit(0.5f), 300);
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
-                for (boolean copiesQuery : new boolean[] { false, true }) {
-                    RecordingQuery query = new RecordingQuery(randomVector(dims), true) {
-                        @Override
-                        protected float[] segmentQuery(LeafReaderContext context, boolean usePrecondition) throws IOException {
-                            float[] segmentQuery = super.segmentQuery(context, usePrecondition);
-                            return copiesQuery ? segmentQuery.clone() : segmentQuery;
-                        }
-                    };
-                    assertEquals(10, searchWith(reader, true, query).scoreDocs.length);
-                    QueryTransformCache ofTheQuery = query.leaves.get(0).cache;
-                    assertNotSame("a query has a cache of its own", QueryTransformCache.NONE, ofTheQuery);
-                    List<QueryTransformCache> ofTheParts = query.leaves.get(0).cachesOfParts;
-                    assertFalse("the big leaf is split", ofTheParts.isEmpty());
-                    QueryTransformCache expected = copiesQuery ? QueryTransformCache.NONE : ofTheQuery;
-                    for (QueryTransformCache ofAPart : ofTheParts) {
-                        assertSame("copies the query vector: " + copiesQuery, expected, ofAPart);
-                    }
+                RecordingQuery query = new RecordingQuery(randomVector(dims), true);
+                assertEquals(10, searchWith(reader, true, query).scoreDocs.length);
+                QueryTransformCache ofTheQuery = query.leaves.get(0).cache;
+                assertNotSame("a query has a cache of its own", QueryTransformCache.NONE, ofTheQuery);
+                List<QueryTransformCache> ofTheParts = query.leaves.get(0).cachesOfParts;
+                assertFalse("the big leaf is split", ofTheParts.isEmpty());
+                for (QueryTransformCache ofAPart : ofTheParts) {
+                    assertSame(ofTheQuery, ofAPart);
                 }
             }
         }

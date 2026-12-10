@@ -172,15 +172,15 @@ public class IVFKnnByteVectorQuery extends AbstractIVFKnnVectorQuery {
     }
 
     @Override
-    PartSearch partSearch(LeafReaderContext ctx, Weight filterWeight, boolean usePrecondition) throws IOException {
+    SegmentPartSearch segmentPartSearch(LeafReaderContext ctx, Weight filterWeight, boolean usePrecondition) throws IOException {
         byte[] leafQuery = segmentQuery(ctx, usePrecondition);
         IVFVectorsReader<?> postingLists = postingListsReader(ctx.reader(), field);
         SetOnce<AcceptDocs> planned = new SetOnce<>(); // the plan's, which the parts reuse if there is a filter
-        return new PartSearch(leafQuery == query, collector -> {
+        return new SegmentPartSearch(collector -> {
             AcceptDocs acceptDocs = leafAcceptDocs(ctx, filterWeight);
             if (acceptDocs != null) {
                 planned.set(acceptDocs);
-                postingLists.planSharedScan(field, leafQuery, collector, acceptDocs);
+                postingLists.planSegmentScan(field, leafQuery, collector, acceptDocs);
             }
         }, collector -> {
             AcceptDocs acceptDocs = filterWeight == null ? leafAcceptDocs(ctx, null) : planned.get();

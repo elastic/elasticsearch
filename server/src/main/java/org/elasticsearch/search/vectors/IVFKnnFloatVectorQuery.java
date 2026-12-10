@@ -169,18 +169,20 @@ public class IVFKnnFloatVectorQuery extends AbstractIVFKnnVectorQuery {
     }
 
     @Override
-    PartSearch partSearch(LeafReaderContext ctx, Weight filterWeight, boolean usePrecondition) throws IOException {
+    SegmentPartSearch segmentPartSearch(LeafReaderContext ctx, Weight filterWeight, boolean usePrecondition) throws IOException {
         float[] leafQuery = segmentQuery(ctx, usePrecondition);
-        IVFVectorsReader<?> postingLists = postingListsReader(ctx.reader(), field);
-        SetOnce<AcceptDocs> planned = new SetOnce<>(); // the plan's, which the parts reuse if there is a filter
-        return new PartSearch(leafQuery == query, collector -> {
+        IVFVectorsReader<?> postingListsReader = postingListsReader(ctx.reader(), field);
+        SetOnce<AcceptDocs> plannedFilterDocs = new SetOnce<>();
+        return new SegmentPartSearch(collector -> {
             AcceptDocs acceptDocs = leafAcceptDocs(ctx, filterWeight);
             if (acceptDocs != null) {
-                planned.set(acceptDocs);
-                postingLists.planSharedScan(field, leafQuery, collector, acceptDocs);
+                plannedFilterDocs.set(acceptDocs);
+                if (postingListsReader != null) {
+                    postingListsReader.planSegmentScan(field, leafQuery, collector, acceptDocs);
+                }
             }
         }, collector -> {
-            AcceptDocs acceptDocs = filterWeight == null ? leafAcceptDocs(ctx, null) : planned.get();
+            AcceptDocs acceptDocs = filterWeight == null ? leafAcceptDocs(ctx, null) : plannedFilterDocs.get();
             if (acceptDocs != null) {
                 ctx.reader().searchNearestVectors(field, leafQuery, collector, acceptDocs);
             }

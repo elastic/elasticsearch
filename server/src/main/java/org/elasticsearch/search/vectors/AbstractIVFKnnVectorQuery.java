@@ -371,10 +371,9 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
 
     /**
      * How to search a leaf's parts: {@code plan} plans the scan they share, once, before they start, and visits no posting list;
-     * {@code search} runs one part. Each takes a collector of its own, whose search strategy holds the scan. The parts get the
-     * query's transform cache only if the leaf is searched with the query's own vector.
+     * {@code search} runs one part. Each takes a collector of its own, whose search strategy holds the scan.
      */
-    record PartSearch(boolean searchesQueryVector, IOConsumer<KnnCollector> plan, IOConsumer<KnnCollector> search) {}
+    record SegmentPartSearch(IOConsumer<KnnCollector> plan, IOConsumer<KnnCollector> search) {}
 
     /**
      * Works out the search of a leaf's parts, once. A filter is read once, by the plan, and the parts reuse its accepted docs,
@@ -382,7 +381,7 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
      * their own thread: Lucene's test readers check that live docs are read by the thread that acquired them. Only called when
      * {@link #canSplitLeaves()}, for a leaf with posting lists ({@link #postingListsReader}).
      */
-    PartSearch partSearch(LeafReaderContext ctx, Weight filterWeight, boolean usePrecondition) throws IOException {
+    SegmentPartSearch segmentPartSearch(LeafReaderContext ctx, Weight filterWeight, boolean usePrecondition) throws IOException {
         throw new UnsupportedOperationException();
     }
 
@@ -584,21 +583,10 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
         }
 
         /** As {@link #newSearchStrategy}, for one part of the leaf's search: with the scan its parts share. */
-        IVFKnnSearchStrategy newPartSearchStrategy(
-            float visitRatio,
-            int numCands,
-            int queryK,
-            boolean searchesQueryVector,
-            IVFSegmentScan scan
-        ) {
-            return new IVFKnnSearchStrategy(
-                visitRatio,
-                numCands,
-                queryK,
-                sharedScore,
-                searchesQueryVector ? queryTransformCache : QueryTransformCache.NONE,
-                scan
-            );
+        IVFKnnSearchStrategy newPartSearchStrategy(float visitRatio, int numCands, int queryK, IVFSegmentScan scan) {
+            // always the query's cache: only ASH reads it, and an ASH segment is never preconditioned, so it searches with the
+            // query's own vector
+            return new IVFKnnSearchStrategy(visitRatio, numCands, queryK, sharedScore, queryTransformCache, scan);
         }
 
         @Override

@@ -35,6 +35,7 @@ import org.elasticsearch.index.codec.vectors.GenericFlatVectorReaders;
 import org.elasticsearch.index.codec.vectors.OptimizedScalarQuantizer;
 import org.elasticsearch.index.codec.vectors.cluster.ClusteringFloatVectorValues;
 import org.elasticsearch.index.codec.vectors.cluster.ClusteringVectorValues;
+import org.elasticsearch.index.codec.vectors.diskbbq.IVFSegmentScan.SegmentSearchPlan;
 import org.elasticsearch.search.vectors.ESAcceptDocs;
 import org.elasticsearch.search.vectors.IVFKnnSearchStrategy;
 import org.elasticsearch.search.vectors.QueryTransformCache;
@@ -406,7 +407,7 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
         if (hasIvfStructure(field)) {
             doSearch(field, new QueryTarget.FloatQuery(target, QueryTransformCache.NONE), knnCollector, acceptDocs);
         } else {
-            assert sharedScan(knnCollector) == null : "only a search of posting lists can be split into parts";
+            assert segmentScan(knnCollector) == null : "only a search of posting lists can be split into parts";
             getReaderForField(field).search(field, target, knnCollector, acceptDocs);
         }
     }
@@ -416,7 +417,7 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
         if (hasIvfStructure(field)) {
             doSearch(field, new QueryTarget.ByteQuery(target, QueryTransformCache.NONE), knnCollector, acceptDocs);
         } else {
-            assert sharedScan(knnCollector) == null : "only a search of posting lists can be split into parts";
+            assert segmentScan(knnCollector) == null : "only a search of posting lists can be split into parts";
             // No IVF structure — byte fields on legacy codecs (which skip byte IVF indexing) fall
             // through here. Inline brute-force matches main's behavior and is required for CheckIndex
             // compatibility (delegating to getReaderForField().search() fails CheckIndex validation).
@@ -437,20 +438,33 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
      * posting list: called once, before the parts start, so that they find the posting lists they take listed. Only for a
      * field with posting lists ({@link #hasIvfStructure}).
      */
-    public final void planSharedScan(String field, float[] target, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
-        planSharedScan(field, new QueryTarget.FloatQuery(target, QueryTransformCache.NONE), knnCollector, acceptDocs);
+    public final void planSegmentScan(String field, float[] target, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
+        planSegmentScan(field, new QueryTarget.FloatQuery(target, QueryTransformCache.NONE), knnCollector, acceptDocs);
     }
 
-    /** As {@link #planSharedScan(String, float[], KnnCollector, AcceptDocs)}, for a byte query. */
-    public final void planSharedScan(String field, byte[] target, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
-        planSharedScan(field, new QueryTarget.ByteQuery(target, QueryTransformCache.NONE), knnCollector, acceptDocs);
+    /** As {@link #planSegmentScan(String, float[], KnnCollector, AcceptDocs)}, for a byte query. */
+    public final void planSegmentScan(String field, byte[] target, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
+        planSegmentScan(field, new QueryTarget.ByteQuery(target, QueryTransformCache.NONE), knnCollector, acceptDocs);
     }
 
-    private void planSharedScan(String field, QueryTarget target, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
-        final IVFSegmentScan scan = sharedScan(knnCollector);
-        assert scan != null && hasIvfStructure(field) : "only a search of posting lists split into parts is planned ahead";
+    private void planSegmentScan(String field, QueryTarget target, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
+        final IVFSegmentScan segmentScan = segmentScan(knnCollector);
+        assert segmentScan != null && hasIvfStructure(field) : "only a search of posting lists split into parts is planned ahead";
         final FieldQuery<E> query = fieldQuery(field, target, knnCollector, acceptDocs);
-        scan.plan(query == null ? null : planScan(query, knnCollector, acceptDocs, scan));
+        assert query != null : "a field with posting lists has vectors";
+        final SegmentSearchPlan plan = planSearch(query, knnCollector, acceptDocs);
+        if (plan == null) {
+            segmentScan.nothingToSearch();
+            return;
+        }
+        // Only one thread can advance the centroid order. So that no part waits for another, the lists they take are listed here.
+        // A filtered search goes on past its budget, and its parts with it: the lists it may go on to are listed too.
+        final long budget = plan.budget();
+        final long listed = plan.acceptBits() == null
+            ? budget
+            : filteredContinuationBudget(budget, plan.percentFiltered(), knnCollector.k());
+        final PostingListBounds bounds = postingListBounds(query.fieldInfo(), query.entry());
+        segmentScan.plan(plan, postingOrder(plan.centroidOrder(), listed, bounds), bounds, query.entry().postingListSlice(ivfClusters));
     }
 
     /** A query of the segment's field: what planning a search and visiting posting lists both need. */
@@ -508,21 +522,37 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
         if (query == null) {
             return;
         }
-        final IVFSegmentScan scan = sharedScan(knnCollector);
-        // a search on its own plans from zero; a part finds the plan made before the parts started (planSharedScan)
-        final IVFSegmentScan.PostingsScanPlan plan = scan == null ? planScan(query, knnCollector, acceptDocs, null) : scan.plan();
+        final IVFSegmentScan scan = segmentScan(knnCollector);
+        if (scan == null) {
+            searchAlone(query, knnCollector, acceptDocs);
+        } else {
+            searchPart(query, scan, knnCollector, acceptDocs);
+        }
+    }
+
+    /** A search on its own: it walks the centroid order as it visits, one posting list prefetched ahead of the one it scores. */
+    private void searchAlone(FieldQuery<E> query, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
+        final SegmentSearchPlan plan = planSearch(query, knnCollector, acceptDocs);
+        if (plan == null) {
+            return; // no vectors in this segment / slice
+        }
+        // TODO we may want to prefetch more, with a limit so we don't prefetch many lists we won't end up scoring
+        CentroidIterator postings = new PrefetchingCentroidIterator(plan.centroidOrder(), query.entry().postingListSlice(ivfClusters));
+        PostingVisitor visitor = postingVisitor(query, plan.acceptBits());
+        IVFSegmentScan.visitPostingLists(postings, plan, visitor, knnCollector, 0, 0);
+    }
+
+    /** One part of a search split into parts: it takes posting lists from the order planned before they started. */
+    private void searchPart(FieldQuery<E> query, IVFSegmentScan scan, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
+        final SegmentSearchPlan plan = scan.plan();
         if (plan == null) {
             return; // no vectors in this segment / slice
         }
         // own live docs per part (Lucene's test readers check that the acquiring thread reads them); a filter's are shared
         Bits visitorBits = acceptDocs instanceof ESAcceptDocs.BitsAcceptDocs ? acceptDocs.bits() : plan.acceptBits();
         PostingVisitor visitor = postingVisitor(query, visitorBits);
-        if (scan == null) {
-            IVFSegmentScan.visitPostingLists(plan.remainingCentroidIterator(), plan, visitor, knnCollector, 0, 0);
-        } else {
-            visitor.setQuantizedQueryCache(scan.quantizedQueryCache());
-            scan.search(visitor, query.entry().postingListSlice(ivfClusters), knnCollector);
-        }
+        visitor.setQuantizedQueryCache(scan.quantizedQueryCache());
+        scan.search(visitor, query.entry().postingListSlice(ivfClusters), knnCollector);
     }
 
     private PostingVisitor postingVisitor(FieldQuery<E> query, Bits acceptBits) throws IOException {
@@ -544,21 +574,12 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
     }
 
     /** The scan this search shares with other parts of the same segment's search, or null if it searches alone. */
-    private static IVFSegmentScan sharedScan(KnnCollector knnCollector) {
+    private static IVFSegmentScan segmentScan(KnnCollector knnCollector) {
         return knnCollector.getSearchStrategy() instanceof IVFKnnSearchStrategy ivfStrategy ? ivfStrategy.getSegmentScan() : null;
     }
 
-    /**
-     * What a search needs before visiting postings. Null if the segment (or slice) has no vectors.
-     * @param scan the scan the search's parts share, which take their posting lists from an order listed here. Null for a
-     *             search on its own.
-     */
-    private IVFSegmentScan.PostingsScanPlan planScan(
-        FieldQuery<E> query,
-        KnnCollector knnCollector,
-        AcceptDocs acceptDocs,
-        IVFSegmentScan scan
-    ) throws IOException {
+    /** What any search of the segment needs before it visits a posting list. Null if the segment (or slice) has no vectors. */
+    private SegmentSearchPlan planSearch(FieldQuery<E> query, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
         final E entry = query.entry();
         final KnnVectorValues values = query.values();
         final ESAcceptDocs esAcceptDocs = query.esAcceptDocs();
@@ -597,43 +618,21 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
             visitRatio
         );
         long budget = maxVectorsToVisit(entry, visitRatio, numVectors);
-        IndexInput postingLists = entry.postingListSlice(ivfClusters);
-        if (scan == null) {
-            // A search on its own advances the centroid order as it goes, and prefetches one posting list ahead of the one it
-            // scores. TODO we may want to prefetch more, with a limit so we don't prefetch many lists we won't end up scoring
-            CentroidIterator postings = new PrefetchingCentroidIterator(centroidOrder, postingLists);
-            return new IVFSegmentScan.PostingsScanPlan(
-                new PostingMetadata[0],
-                postings,
-                budget,
-                numVectors,
-                percentFiltered,
-                acceptDocs.bits()
-            );
-        }
-        // Only one thread can advance the centroid order. So that no part of a scan waits for another, the lists they take are
-        // listed here, and the first of them prefetched: one per part, each part's next list being on its way while it scores.
-        // A filtered search goes on past its budget, and its parts with it: the lists it may go on to are listed too.
-        PostingListBounds bounds = postingListBounds(query.fieldInfo(), entry);
-        long listed = acceptDocs.bits() == null ? budget : filteredContinuationBudget(budget, percentFiltered, knnCollector.k());
-        PostingMetadata[] order = postingOrder(centroidOrder, listed, bounds);
-        for (int i = 0; i < Math.min(scan.parts(), order.length); i++) {
-            postingLists.prefetch(order[i].offset(), order[i].length());
-        }
-        return new IVFSegmentScan.PostingsScanPlan(order, centroidOrder, budget, numVectors, percentFiltered, acceptDocs.bits());
+        return new SegmentSearchPlan(centroidOrder, budget, numVectors, percentFiltered, acceptDocs.bits());
     }
 
     /**
-     * How many entries a filtered search is expected to visit. Past its budget it goes on until it scored twice the filter's
-     * share of the budget, at most half of it and at least k: about twice the budget at the filter's share. A quarter more is
-     * listed for its parts to take, and never more than four times the budget.
+     * How many entries a filtered search is expected to visit, if the filter's matches are spread evenly over the posting lists.
+     * Past its budget it goes on until it scored twice the filter's share of the budget, at most half of it and at least k docs;
+     * an entry it visits scores {@code percentFiltered} of a doc. Its parts take lists up to these entries.
      */
     static long filteredContinuationBudget(long budget, float percentFiltered, int k) {
         if (percentFiltered <= 0f) {
             return budget;
         }
-        double expectedScored = Math.max(Math.min(2.0 * budget * percentFiltered, budget / 2.0), k);
-        return Math.clamp((long) Math.ceil(1.25 * expectedScored / percentFiltered), budget, 4 * budget);
+        // the docs it scores over the docs an entry scores: min(2 budget pf, budget / 2) / pf, and at least k / pf
+        double entries = Math.max(Math.min(2.0 * budget, budget / (2.0 * percentFiltered)), k / (double) percentFiltered);
+        return Math.max(budget, (long) Math.ceil(entries));
     }
 
     /**

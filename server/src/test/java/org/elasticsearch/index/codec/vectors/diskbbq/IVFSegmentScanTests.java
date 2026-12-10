@@ -11,18 +11,22 @@ package org.elasticsearch.index.codec.vectors.diskbbq;
 
 import org.apache.lucene.search.KnnCollector;
 import org.apache.lucene.search.TopKnnCollector;
+import org.apache.lucene.store.ByteBuffersDataInput;
 import org.apache.lucene.store.ByteBuffersDirectory;
+import org.apache.lucene.store.ByteBuffersIndexInput;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FilterIndexInput;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.Bits;
-import org.elasticsearch.index.codec.vectors.diskbbq.IVFSegmentScan.PostingsScanPlan;
+import org.elasticsearch.index.codec.vectors.diskbbq.IVFSegmentScan.SegmentSearchPlan;
+import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader.PostingListBounds;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader.PostingVisitor;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -45,10 +49,12 @@ public class IVFSegmentScanTests extends ESTestCase {
 
     private static final int ENTRIES_PER_LIST = 10;
     private static final int LIST_BYTES = 100;
+    private static final PostingListBounds BOUNDS = new PostingListBounds(LIST_BYTES / ENTRIES_PER_LIST, 0); // as the lists are
 
     /**
-     * Parts run one after another visit the posting lists a search on its own does. Taking a list, a part asks for the one as
-     * many parts ahead, if the order has it, before it reads the list's size; the last part, going on alone, asks for one ahead.
+     * Parts run one after another visit the posting lists a search on its own does. Planning asks for the first list of each part.
+     * Taking a list, a part asks for the one as many parts ahead, if the order has it, before it reads the list's size; the last
+     * part, going on alone, asks for one ahead.
      */
     public void testPartsPrefetchAListEachAheadWithinTheOrder() throws Exception {
         int parts = randomIntBetween(2, 6);
@@ -56,10 +62,11 @@ public class IVFSegmentScanTests extends ESTestCase {
         int listed = randomIntBetween(taken, taken + 2 * parts);
         long budget = (long) taken * ENTRIES_PER_LIST - 5;
         IVFSegmentScan scan = new IVFSegmentScan(parts);
-        scan.plan(new PostingsScanPlan(lists(listed), iteratorOf(), budget, listed * ENTRIES_PER_LIST, 1f, null));
         List<String> events = new ArrayList<>();
+        plan(scan, new SegmentSearchPlan(iteratorOf(), budget, listed * ENTRIES_PER_LIST, 1f, null), lists(listed), events);
         runInTurn(scan, () -> new ListsOfTenEntries(events), events, 1);
 
+        assertEquals(firstLists(Math.min(parts, listed)), listsIn(events, "first prefetch"));
         assertEquals(firstLists(taken), listsIn(events, "visit"));
         Set<Long> expectedPrefetched = new HashSet<>();
         for (long list = parts; list < Math.min(taken + parts, listed); list++) {
@@ -92,7 +99,7 @@ public class IVFSegmentScanTests extends ESTestCase {
 
             int listed = randomIntBetween(10, 40);
             IVFSegmentScan scan = new IVFSegmentScan(randomIntBetween(2, 4));
-            scan.plan(filteredPlan(Arrays.copyOf(all, listed), Arrays.copyOfRange(all, listed, all.length)));
+            plan(scan, filteredPlan(Arrays.copyOfRange(all, listed, all.length)), Arrays.copyOf(all, listed), new ArrayList<>());
             Set<Long> inParts = new HashSet<>();
             runInTurn(scan, () -> new FilteredListsOfTwoHits(inParts, null), new ArrayList<>(), k);
             assertEquals("k " + k + ", " + listed + " lists planned", alone, inParts);
@@ -108,7 +115,7 @@ public class IVFSegmentScanTests extends ESTestCase {
         Set<Long> alone = aloneVisits(all, 1); // one hit: a part that visited a list is full
         int parts = 3;
         IVFSegmentScan scan = new IVFSegmentScan(parts);
-        scan.plan(filteredPlan(Arrays.copyOf(all, 35), Arrays.copyOfRange(all, 35, all.length)));
+        plan(scan, filteredPlan(Arrays.copyOfRange(all, 35, all.length)), Arrays.copyOf(all, 35), new ArrayList<>());
         Set<Long> inParts = ConcurrentHashMap.newKeySet();
         CountDownLatch twoPastTheBudget = new CountDownLatch(2);
         ExecutorService threads = Executors.newFixedThreadPool(parts);
@@ -134,7 +141,7 @@ public class IVFSegmentScanTests extends ESTestCase {
     public void testAStalledPartHoldsUpNoOther() throws Exception {
         IVFSegmentScan scan = new IVFSegmentScan(2);
         PostingMetadata[] order = lists(40); // the budget is 10 lists, and past it a search on its own visits 25
-        scan.plan(filteredPlan(order, new PostingMetadata[0]));
+        plan(scan, filteredPlan(new PostingMetadata[0]), order, new ArrayList<>());
         IOException failure = new IOException("simulated I/O failure");
         StallingVisitor stalling = new StallingVisitor(failure);
         ExecutorService threads = Executors.newFixedThreadPool(2);
@@ -164,15 +171,8 @@ public class IVFSegmentScanTests extends ESTestCase {
     /** The lists a filtered search visits on its own, with a collector of k hits. */
     private static Set<Long> aloneVisits(PostingMetadata[] all, int k) throws IOException {
         Set<Long> visited = new HashSet<>();
-        PostingsScanPlan plan = filteredPlan(new PostingMetadata[0], all);
-        IVFSegmentScan.visitPostingLists(
-            plan.remainingCentroidIterator(),
-            plan,
-            new FilteredListsOfTwoHits(visited, null),
-            collector(k),
-            0,
-            0
-        );
+        SegmentSearchPlan plan = filteredPlan(all);
+        IVFSegmentScan.visitPostingLists(plan.centroidOrder(), plan, new FilteredListsOfTwoHits(visited, null), collector(k), 0, 0);
         return visited;
     }
 
@@ -180,8 +180,19 @@ public class IVFSegmentScanTests extends ESTestCase {
      * A budget of 10 lists, and a filter that passes a quarter of 600 vectors: past the budget, a search goes on until it scored
      * half the entries it used.
      */
-    private static PostingsScanPlan filteredPlan(PostingMetadata[] order, PostingMetadata[] remaining) {
-        return new PostingsScanPlan(order, iteratorOf(remaining), 100, 600, 0.25f, new Bits.MatchAllBits(600));
+    private static SegmentSearchPlan filteredPlan(PostingMetadata[] centroidOrder) {
+        return new SegmentSearchPlan(iteratorOf(centroidOrder), 100, 600, 0.25f, new Bits.MatchAllBits(600));
+    }
+
+    /** Plans the scan with that order. It asks for the first list of each part through a view that logs "first prefetch". */
+    private static void plan(IVFSegmentScan scan, SegmentSearchPlan plan, PostingMetadata[] order, List<String> events) throws IOException {
+        IndexInput postingLists = new ByteBuffersIndexInput(new ByteBuffersDataInput(List.of(ByteBuffer.allocate(1))), "lists");
+        scan.plan(plan, order, BOUNDS, new FilterIndexInput("logging", postingLists) {
+            @Override
+            public void prefetch(long offset, long length) {
+                events.add("first prefetch " + offset / LIST_BYTES);
+            }
+        });
     }
 
     /** Runs the scan's parts one after another, each prefetching through a view of the posting lists that logs it. */

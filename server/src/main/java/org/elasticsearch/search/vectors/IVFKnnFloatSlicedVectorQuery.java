@@ -113,12 +113,11 @@ public class IVFKnnFloatSlicedVectorQuery extends IVFKnnFloatVectorQuery {
     }
 
     @Override
-    PartSearch partSearch(LeafReaderContext ctx, Weight filterWeight, boolean usePrecondition) throws IOException {
+    SegmentPartSearch segmentPartSearch(LeafReaderContext ctx, Weight filterWeight, boolean usePrecondition) throws IOException {
         final float[] leafQuery = segmentQuery(ctx, usePrecondition);
         final IVFVectorsReader<?> postingLists = postingListsReader(ctx.reader(), field);
         final SetOnce<AcceptDocs> planned = new SetOnce<>(); // the plan's, which the parts reuse if there is a filter
-        return new PartSearch(
-            leafQuery == query,
+        return new SegmentPartSearch(
             collector -> IVFSlicedSearchHelper.searchOnlySlice(
                 ctx,
                 filterWeight,
@@ -128,7 +127,7 @@ public class IVFKnnFloatSlicedVectorQuery extends IVFKnnFloatVectorQuery {
                 sliceKeys,
                 (context, f, c, acceptDocs) -> {
                     planned.set(acceptDocs);
-                    postingLists.planSharedScan(f, leafQuery, c, acceptDocs);
+                    postingLists.planSegmentScan(f, leafQuery, c, acceptDocs);
                 }
             ),
             collector -> {

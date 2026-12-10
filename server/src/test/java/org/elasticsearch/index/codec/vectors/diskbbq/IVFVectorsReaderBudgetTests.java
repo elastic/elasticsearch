@@ -69,17 +69,17 @@ public class IVFVectorsReaderBudgetTests extends ESTestCase {
 
     /**
      * A filtered search goes on past its budget until it scored twice the filter's share of the budget, at most half the budget
-     * and at least k docs. Its parts take lists past the budget too: the entries it is expected to visit are listed, a quarter
-     * more, at least the budget and at most four times it.
+     * and at least k docs. Its parts take lists past the budget too: the entries it is expected to visit, if the filter's matches
+     * are spread evenly, and at least the budget.
      */
     public void testAFilteredSearchListsTheEntriesItIsExpectedToVisit() {
         assertEquals(1_000, IVFVectorsReader.filteredContinuationBudget(1_000, 0f, 10)); // nothing passes the filter
-        assertEquals(2_500, IVFVectorsReader.filteredContinuationBudget(1_000, 0.1f, 10)); // 200 docs scored at 10%: 2,000 entries
-        assertEquals(2_500, IVFVectorsReader.filteredContinuationBudget(1_000, 0.25f, 10)); // half the budget: 500 docs, 2,000 entries
-        assertEquals(1_250, IVFVectorsReader.filteredContinuationBudget(1_000, 0.5f, 10)); // 500 docs at 50%: 1,000 entries
+        assertEquals(2_000, IVFVectorsReader.filteredContinuationBudget(1_000, 0.1f, 10)); // 200 docs scored at 10%: 2,000 entries
+        assertEquals(2_000, IVFVectorsReader.filteredContinuationBudget(1_000, 0.25f, 10)); // half the budget: 500 docs, 2,000 entries
+        assertEquals(1_250, IVFVectorsReader.filteredContinuationBudget(1_000, 0.4f, 10)); // half the budget at 40%: 1,250 entries
         assertEquals(1_000, IVFVectorsReader.filteredContinuationBudget(1_000, 1f, 10)); // within the budget: at least the budget
-        assertEquals(25_000, IVFVectorsReader.filteredContinuationBudget(10_000, 0.001f, 10)); // 20 docs at 0.1%: 20,000 entries
-        assertEquals(4_000, IVFVectorsReader.filteredContinuationBudget(1_000, 0.001f, 100)); // k docs at 0.1%: at most 4x
+        assertEquals(20_000, IVFVectorsReader.filteredContinuationBudget(10_000, 0.001f, 10)); // 20 docs at 0.1%: 20,000 entries
+        assertEquals(100_000, IVFVectorsReader.filteredContinuationBudget(1_000, 0.001f, 100)); // k docs at 0.1%: 100,000 entries
     }
 
     /**

@@ -315,7 +315,8 @@ public class IVFSegmentScanConcurrencyTests extends ESTestCase {
         void plan(IVFSegmentScan scan) throws Exception {
             KnnCollector collector = collectors(scan, 1).get(0);
             threads.submit(() -> {
-                AbstractIVFKnnVectorQuery.postingListsReader(leaf, FIELD).planSharedScan(FIELD, query, collector, acceptDocs(leaf, accept));
+                AbstractIVFKnnVectorQuery.postingListsReader(leaf, FIELD)
+                    .planSegmentScan(FIELD, query, collector, acceptDocs(leaf, accept));
                 return null;
             }).get(30, TimeUnit.SECONDS);
         }

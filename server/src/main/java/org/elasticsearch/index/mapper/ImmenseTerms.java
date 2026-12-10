@@ -24,8 +24,7 @@ public final class ImmenseTerms {
 
     private ImmenseTerms() {}
 
-    /** Returns the error for {@code term}, which is longer than {@code limit} bytes. */
-    public static IllegalArgumentException exception(String field, int limit, BytesRef term) {
+    private static IllegalArgumentException exception(String field, int limit, BytesRef term) {
         byte[] prefix = new byte[Math.min(30, term.length)];
         System.arraycopy(term.bytes, term.offset, prefix, 0, prefix.length);
         return new IllegalArgumentException(
@@ -42,8 +41,13 @@ public final class ImmenseTerms {
 
     /** Throws if {@code term} is too long to be indexed. */
     public static void checkTerm(String field, BytesRef term) {
-        if (term.length > IndexWriter.MAX_TERM_LENGTH) {
-            throw exception(field, IndexWriter.MAX_TERM_LENGTH, term);
+        checkTerm(field, term, IndexWriter.MAX_TERM_LENGTH);
+    }
+
+    /** Throws if {@code term} is longer than {@code limit} bytes. */
+    public static void checkTerm(String field, BytesRef term, int limit) {
+        if (term.length > limit) {
+            throw exception(field, limit, term);
         }
     }
 }

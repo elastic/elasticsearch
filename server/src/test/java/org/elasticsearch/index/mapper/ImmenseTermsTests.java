@@ -29,8 +29,12 @@ public class ImmenseTermsTests extends ESTestCase {
         assertThat(e.getMessage(), containsString("immense term in field=\"f\""));
     }
 
-    public void testExceptionHandlesShortTerm() {
-        IllegalArgumentException e = ImmenseTerms.exception("f", 5, new BytesRef("abc"));
+    public void testConfigurableLimit() {
+        ImmenseTerms.checkTerm("f", new BytesRef("abcde"), 5);
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> ImmenseTerms.checkTerm("f", new BytesRef("abcdef"), 5)
+        );
         assertThat(e.getMessage(), containsString("longer than the max length 5"));
     }
 }

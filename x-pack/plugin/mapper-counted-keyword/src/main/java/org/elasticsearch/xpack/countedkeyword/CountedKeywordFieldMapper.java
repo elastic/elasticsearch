@@ -34,7 +34,6 @@ import org.elasticsearch.index.mapper.BinaryFieldMapper;
 import org.elasticsearch.index.mapper.CustomDocValuesField;
 import org.elasticsearch.index.mapper.DocumentParserContext;
 import org.elasticsearch.index.mapper.FieldMapper;
-import org.elasticsearch.index.mapper.ImmenseTerms;
 import org.elasticsearch.index.mapper.IndexType;
 import org.elasticsearch.index.mapper.KeywordFieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
@@ -443,15 +442,8 @@ public class CountedKeywordFieldMapper extends FieldMapper {
             return;
         }
 
-        final List<BytesRef> terms = new ArrayList<>(values.size());
         for (String value : values.keySet()) {
-            final BytesRef term = new BytesRef(value);
-            // Reject before anything is added to the document.
-            ImmenseTerms.checkTerm(fullPath(), term);
-            terms.add(term);
-        }
-        for (BytesRef term : terms) {
-            context.doc().add(new KeywordFieldMapper.KeywordField(fullPath(), term, fieldType));
+            context.doc().add(new KeywordFieldMapper.KeywordField(fullPath(), new BytesRef(value), fieldType));
         }
         CountsBinaryDocValuesField field = (CountsBinaryDocValuesField) context.doc().getByKey(countFieldMapper.fieldType().name());
         if (field == null) {

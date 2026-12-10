@@ -179,6 +179,12 @@ public final class KeywordFieldMapper extends FieldMapper {
 
         public KeywordField(String field, BytesRef term, FieldType ft) {
             super(field, term, ft);
+            // Lucene only limits the length of indexed terms and of sorted doc values, not of stored fields or binary doc values.
+            if (ft.indexOptions() != IndexOptions.NONE
+                || ft.docValuesType() == DocValuesType.SORTED
+                || ft.docValuesType() == DocValuesType.SORTED_SET) {
+                ImmenseTerms.checkTerm(field, term);
+            }
         }
 
         @Override
@@ -1991,9 +1997,7 @@ public final class KeywordFieldMapper extends FieldMapper {
                     binaryValue = normalizeValue(binaryValue, normalized);
                 }
 
-                if (binaryValue.length > maxValueLength) {
-                    throw largeTermException(binaryValue);
-                }
+                ImmenseTerms.checkTerm(fieldType().name(), binaryValue, maxValueLength);
 
                 if (terms != null) {
                     terms.setString(currentDoc, binaryValue);
@@ -2167,9 +2171,7 @@ public final class KeywordFieldMapper extends FieldMapper {
                 if (normalized != null) {
                     binaryValue = normalizeValue(binaryValue, normalized);
                 }
-                if (binaryValue.length > maxValueLength) {
-                    throw largeTermException(binaryValue);
-                }
+                ImmenseTerms.checkTerm(fieldType().name(), binaryValue, maxValueLength);
 
                 elementsThisDoc++;
                 valuesProduced = true;
@@ -2226,10 +2228,6 @@ public final class KeywordFieldMapper extends FieldMapper {
                 }
             }
         }
-    }
-
-    private IllegalArgumentException largeTermException(BytesRef value) {
-        return ImmenseTerms.exception(fieldType().name(), maxValueLength, value);
     }
 
     /**
@@ -2372,9 +2370,7 @@ public final class KeywordFieldMapper extends FieldMapper {
         // workload, which in turn leads to slower merges, as these will potentially have to fall back to MergeStrategy.DOC instead of
         // MergeStrategy.BULK. To avoid this, we do a preflight check here before indexing the document into Lucene. Other values have no
         // Lucene limit, so in columnar index modes they are checked against the non-indexed field limit from the index settings instead.
-        if (binaryValue.length > maxValueLength) {
-            throw largeTermException(binaryValue);
-        }
+        ImmenseTerms.checkTerm(fieldType().name(), binaryValue, maxValueLength);
 
         if (fieldType().usesBinaryDocValues()) {
             // KeywordField is built with a FieldType that omits Lucene doc values; binary values are accumulated on a parallel field.

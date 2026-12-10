@@ -535,6 +535,7 @@ public class ComputeService {
                         clusterService.localNode(),
                         formatReaderRegistry
                     ),
+                    ExternalDistributionStrategy.hasReducingOperator(plan),
                     ioExecutor,
                     ActionListener.wrap(result -> {
                         try {
@@ -543,8 +544,10 @@ public class ComputeService {
                                 coalesceSplits(stampReducingContinuations(plan, result.plan()), () -> externalCoalesceFloor(configuration))
                             );
                         } catch (TaskCancelledException e) {
+                            SplitDiscoveryPhase.closeContinuations(result.plan());
                             l.onFailure(e);
                         } catch (Exception e) {
+                            SplitDiscoveryPhase.closeContinuations(result.plan());
                             LOGGER.warn("split discovery failed for external source", e);
                             l.onFailure(e);
                         }
@@ -1384,6 +1387,7 @@ public class ComputeService {
         try {
             chargeRelationFileCount(work.guarded().relation(), run);
         } catch (Exception e) {
+            closeSettledContinuations(settled);
             listener.onFailure(e);
             return;
         }
@@ -1400,6 +1404,7 @@ public class ComputeService {
                 plannedFor,
                 work.guarded().filteredLimit(),
                 pagedListing,
+                reducingScan,
                 ioExecutor,
                 ActionListener.wrap(result -> {
                     try {
@@ -1411,6 +1416,8 @@ public class ComputeService {
                         }
                         recordExternalScanStats(execInfo, result);
                     } catch (Exception e) {
+                        SplitDiscoveryPhase.closeContinuations(result.plan());
+                        closeSettledContinuations(settled);
                         listener.onFailure(e);
                         return;
                     }
@@ -1433,10 +1440,22 @@ public class ComputeService {
                     try {
                         ioExecutor.execute(next);
                     } catch (EsRejectedExecutionException e) {
+                        closeSettledContinuations(settled);
                         listener.onFailure(e);
                     }
-                }, listener::onFailure)
+                }, e -> {
+                    closeSettledContinuations(settled);
+                    listener.onFailure(e);
+                })
             );
+        }
+    }
+
+    private static void closeSettledContinuations(Map<FragmentExec, List<SettledListing>> settled) {
+        for (List<SettledListing> entries : settled.values()) {
+            for (SettledListing entry : entries) {
+                SplitDiscoveryPhase.closeContinuation(entry.listingContinuation());
+            }
         }
     }
 
@@ -1720,6 +1739,7 @@ public class ComputeService {
         // preserve the empty context into runCompute. Same pattern as ExternalSourceResolver.
         ActionListener<CollectedSplits> afterDiscovery = restoreContextOnCompletion(ActionListener.wrap(collected -> {
             if (completeIfStopped(execInfo, collected.plan(), configuration, exchangeSinkSupplier, releasing)) {
+                SplitDiscoveryPhase.closeContinuations(collected.plan());
                 return;
             }
             // The discovery clock stops here: a wait for a worker below is not object-store time.
@@ -1743,7 +1763,10 @@ public class ComputeService {
                     placement,
                     maxResultSize
                 ),
-                releasing
+                ActionListener.wrap(ignored -> {}, e -> {
+                    SplitDiscoveryPhase.closeContinuations(collected.plan());
+                    releasing.onFailure(e);
+                })
             );
             final UnaryOperator<DiscoveryNodes> ready = externalWorkerReadiness::readyNodes;
             if (collected.splits().isEmpty()
@@ -1765,7 +1788,10 @@ public class ComputeService {
                 () -> allExternalWorkersJoining(clusterService.state().nodes(), ready) == false,
                 rootTask,
                 "distributing [" + collected.splits().size() + "] external splits, session [" + sessionId + "]",
-                ActionListener.wrap(ignored -> runAfterDiscovery.accept(System.nanoTime() - discoveryEnd), releasing::onFailure)
+                ActionListener.wrap(ignored -> runAfterDiscovery.accept(System.nanoTime() - discoveryEnd), e -> {
+                    SplitDiscoveryPhase.closeContinuations(collected.plan());
+                    releasing.onFailure(e);
+                })
             );
         }, releasing::onFailure), threadPool.getThreadContext());
         // Skip-path: no footer/probe scheduling. SEARCH inbound stays inline (sync-fast).
@@ -1808,7 +1834,18 @@ public class ComputeService {
             run,
             plannedFor,
             afterDiscovery.delegateFailureAndWrap(
-                (l, splitPlan) -> collectExternalSplitsAsync(splitPlan, configuration, execInfo, isCancelled, run, plannedFor, l)
+                (l, splitPlan) -> collectExternalSplitsAsync(
+                    splitPlan,
+                    configuration,
+                    execInfo,
+                    isCancelled,
+                    run,
+                    plannedFor,
+                    ActionListener.wrap(l::onResponse, e -> {
+                        SplitDiscoveryPhase.closeContinuations(splitPlan);
+                        l.onFailure(e);
+                    })
+                )
             )
         );
     }
@@ -1889,6 +1926,7 @@ public class ComputeService {
                 execInfo.queryProfile().addSplitDiscoveryNanos(System.nanoTime() - splitDiscoveryStart);
             }
         } catch (Exception e) {
+            SplitDiscoveryPhase.closeContinuations(collected.plan());
             listener.onFailure(e);
             return;
         }
@@ -2727,10 +2765,9 @@ public class ComputeService {
                 hookExecInfo = asyncTask.executionInfo();
                 registeredStopHooks = new ArrayList<>(drivers.size());
                 for (Driver d : drivers) {
-                    BooleanSupplier hook = d::runStopHooks;
-                    hookExecInfo.addStopHook(hook);
-                    registeredStopHooks.add(hook);
+                    registeredStopHooks.add(d::runStopHooks);
                 }
+                hookExecInfo.addStopHooks(registeredStopHooks);
             } else {
                 hookExecInfo = null;
                 registeredStopHooks = null;

@@ -3965,8 +3965,8 @@ public class LocalExecutionPlanner {
      * <p>
      *     The fetch builds a reader for each field on every page, and decodes the compressed block that holds the rows again. That cost
      *     does not depend on how many rows are in the page. {@code max(MIN_TARGET_PAGE_SIZE, TARGET_PAGE_SIZE / estimatedRowSize)} gives
-     *     the minimum of 32 rows for a few hundred fields, so most of the time goes into rebuilding readers. A page with at least one row for
-     *     each fetched field keeps that cost small compared with the work on the values.
+     *     the minimum of 32 rows for a few hundred fields, so most of the time goes into rebuilding readers. A page with at least one
+     *     row for each fetched field keeps that cost small compared with the work on the values.
      * </p>
      * <p>
      *     The size never goes below {@code pageSize}. It is capped at {@link #MAX_WIDE_FETCH_PAGE_ROWS} rows, and at

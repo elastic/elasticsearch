@@ -185,4 +185,4 @@ $$$time-series-poll-interval$$$
 :   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Enables past time series index creation, effectively extending the write time window of a time series data stream in the past. Defaults to `false`.
 
 `data_stream.past_tsdb_index_creation_enabled` {applies_to}`serverless: deprecated` {applies_to}`stack: ga 9.5` {applies_to}`stack: deprecated 9.7`
-:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Deprecated in favor of `data_streams.past_tsdb_index_creation_enabled`, which it is used as a fallback for.
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Enables past time series index creation, effectively extending the write time window of a time series data stream in the past. Defaults to `false`. Deprecated in favor of `data_streams.past_tsdb_index_creation_enabled`.

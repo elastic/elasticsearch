@@ -149,8 +149,7 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
      * @param shardSearchLoads the search load per shard, for an allocation decider
      * @param searchCopyDemands the search demand of a specific search copy, keyed by node and shard
      * @param nodeSearchCapacities the search capacity of each node, keyed by node id
-     * @param perShardDemands the total search demand for a shard (ie the sum of the search load in the primaries + replicas)
-     *                       keyed by shard id
+     * @param perShardDemands the sum of the search load of all search copies of the shard, keyed by shard id
      */
     public ClusterInfo(
         Map<String, DiskUsage> leastAvailableSpaceUsage,

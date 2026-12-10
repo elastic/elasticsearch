@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.analysis.rules;
 
-import org.elasticsearch.action.fieldcaps.FieldCapabilities;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
 import org.elasticsearch.xpack.esql.common.Failure;
@@ -88,8 +87,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             if (nested == null) {
                 return p;
             }
-            if (context.minimumVersion().supports(NestedPredicate.VERSION) == false
-                || context.minimumVersion().supports(FieldCapabilities.FIELD_CAPS_RUNTIME_FIELD) == false) {
+            if (context.minimumVersion().supports(NestedPredicate.VERSION) == false) {
                 throw error(nested, "NESTED_ANY requires all nodes to support nested predicates");
             }
             if (p instanceof Filter == false && p instanceof Eval == false) {

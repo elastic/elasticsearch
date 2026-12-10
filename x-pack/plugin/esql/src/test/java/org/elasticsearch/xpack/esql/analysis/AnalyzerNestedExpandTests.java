@@ -550,11 +550,11 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         }
     }
 
-    public void testNodeThatDoesNotReportRuntimeFields() {
+    public void testNodeThatDoesNotReportRuntimeFieldsStillExpands() {
         TransportVersion beforeRuntimeFields = TransportVersionUtils.getPreviousVersion(FieldCapabilities.FIELD_CAPS_RUNTIME_FIELD);
         assumeTrue("the nested expansion is older than runtime fields in field caps", beforeRuntimeFields.supports(NestedExpand.VERSION));
-        nestedAnalyzer().minimumTransportVersion(beforeRuntimeFields)
-            .error("FROM ne_rt | NESTED_EXPAND items", equalTo("1:28: NESTED_EXPAND requires all nodes to support nested expansion"));
+        NestedExpand expand = expand(nestedAnalyzer().minimumTransportVersion(beforeRuntimeFields).query("FROM ne | NESTED_EXPAND items"));
+        assertThat(expand.bound(), is(true));
     }
 
     public void testOlderNode() {
@@ -571,12 +571,11 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         );
     }
 
-    /** The same analyzer, on nodes new enough to report runtime fields in field caps. {@code NESTED_EXPAND} requires that. */
     private TestAnalyzer nestedAnalyzer() {
-        return nestedAnalyzer(minimumVersionAtLeast(FieldCapabilities.FIELD_CAPS_RUNTIME_FIELD));
+        return nestedAnalyzer(minimumVersionAtLeast(NestedExpand.VERSION));
     }
 
-    /** An analyzer over the indices this class describes. The transport version is the one the caller asked for. */
+    /** An analyzer over the indices this class describes. */
     public static TestAnalyzer nestedAnalyzer(TransportVersion minimumVersion) {
         return EsqlTestUtils.analyzer()
             .addIndex("ne", resolution("ne", nestedIndex()))

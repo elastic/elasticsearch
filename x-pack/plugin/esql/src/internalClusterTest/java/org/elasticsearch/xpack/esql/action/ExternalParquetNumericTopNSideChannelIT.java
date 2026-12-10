@@ -212,9 +212,10 @@ public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDat
     }
 
     public void testStatsByLimitSingleSplitCollapsedPathSkipsRowGroups() throws Exception {
-        // Use wide un-dictionary-encoded grp strings so the 10 MiB AsyncExternalSourceBuffer fills
-        // mid-file and parks the producer while the driver runs TopNPreFilterOperator and publishes
-        // the threshold, causing later row groups in the single whole-file split to be skipped.
+        // Use wide un-dictionary-encoded grp strings so the 2.5 MiB (10 * TARGET_PAGE_SIZE)
+        // AsyncExternalSourceBuffer fills mid-file and parks the producer while the driver runs
+        // TopNPreFilterOperator and publishes the threshold, causing later row groups in the
+        // single whole-file split to be skipped.
         int totalRows = 2_500;
         String grpSuffix = "_" + "x".repeat(8_000);
         Path file = createTempDir().resolve("single_collapsed_stats.parquet");
@@ -442,11 +443,15 @@ public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDat
     public void testStatsByLimitMultiFileSkipsExternalSplitsAndRowGroups() throws Exception {
         Path dir = createTempDir();
         // Keep total leaf splits (< 32) below SplitCoalescer.COALESCING_THRESHOLD so driver profiles
-        // report uncoalesced splitsTotal > splitsProcessed directly.
+        // report uncoalesced splitsTotal > splitsProcessed directly, and use wide
+        // un-dictionary-encoded grp strings so the data (~24 MiB) overflows the 2.5 MiB
+        // AsyncExternalSourceBuffer and deterministically parks the producer before remaining
+        // splits are claimed.
         int fileCount = 10;
         int rowsPerFile = 300;
         int totalRows = fileCount * rowsPerFile;
-        writeShuffledMultiFileStatsDataset(dir, fileCount, rowsPerFile);
+        String grpSuffix = "_" + "x".repeat(8_000);
+        writeShuffledMultiFileStatsDataset(dir, fileCount, rowsPerFile, grpSuffix, false);
 
         String dataset = registerDataset("multi_stats_asc_sc", StoragePath.fileUri(dir) + "/*.parquet", Map.of());
         QueryPragmas boundedPragmas = canUseQueryPragmas()
@@ -461,7 +466,7 @@ public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDat
             boundedRequest.pragmas(boundedPragmas).acceptedPragmaRisks(true);
         }
         try (var response = run(boundedRequest, LONG_TIMEOUT)) {
-            assertAscStatsTop10(getValuesList(response));
+            assertAscStatsTop10(getValuesList(response), grpSuffix);
             assertNotNull("profile must be present", response.profile());
             ProfileStats stats = extractProfileStats(response.profile().drivers());
             assertThat("expected positive splitsProcessed", stats.splitsProcessed(), greaterThan(0));
@@ -485,7 +490,7 @@ public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDat
 
         // Also run with default parallel drivers and assert exact counts.
         try (var response = run(syncEsqlQueryRequest(query), LONG_TIMEOUT)) {
-            assertAscStatsTop10(getValuesList(response));
+            assertAscStatsTop10(getValuesList(response), grpSuffix);
         }
     }
 
@@ -495,7 +500,8 @@ public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDat
         int rowsPerFile = 300;
         int totalRows = fileCount * rowsPerFile;
         long maxId = 10L + (totalRows - 1 - 350) / 10;
-        writeShuffledMultiFileStatsDataset(dir, fileCount, rowsPerFile);
+        String grpSuffix = "_" + "x".repeat(8_000);
+        writeShuffledMultiFileStatsDataset(dir, fileCount, rowsPerFile, grpSuffix, false);
 
         String dataset = registerDataset("multi_stats_desc_sc", StoragePath.fileUri(dir) + "/*.parquet", Map.of());
         QueryPragmas boundedPragmas = canUseQueryPragmas()
@@ -516,7 +522,7 @@ public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDat
                 long expectedId = maxId - i;
                 assertEquals(10L, ((Number) rows.get(i).get(0)).longValue());
                 assertEquals(expectedId, ((Number) rows.get(i).get(1)).longValue());
-                String expectedGrp = expectedId % 4 == 0 ? null : "g_" + expectedId;
+                String expectedGrp = expectedId % 4 == 0 ? null : "g_" + expectedId + grpSuffix;
                 assertEquals(expectedGrp, rows.get(i).get(2) == null ? null : bytesRefToString(rows.get(i).get(2)));
             }
             assertNotNull("profile must be present", response.profile());
@@ -600,20 +606,21 @@ public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDat
         return rows;
     }
 
-    private static void assertAscStatsTop10(List<List<Object>> rows) {
+    private static void assertAscStatsTop10(List<List<Object>> rows, String grpSuffix) {
         assertEquals(10, rows.size());
         for (int i = 0; i < 9; i++) {
             assertEquals(20L, ((Number) rows.get(i).get(0)).longValue());
             assertEquals((long) i, ((Number) rows.get(i).get(1)).longValue());
-            String expectedGrp = i == 3 ? null : "g_" + i;
+            String expectedGrp = i == 3 ? null : "g_" + i + grpSuffix;
             assertEquals(expectedGrp, rows.get(i).get(2) == null ? null : bytesRefToString(rows.get(i).get(2)));
         }
         assertEquals(150L, ((Number) rows.get(9).get(0)).longValue());
         assertEquals(9L, ((Number) rows.get(9).get(1)).longValue());
-        assertEquals("g_9", bytesRefToString(rows.get(9).get(2)));
+        assertEquals("g_9" + grpSuffix, bytesRefToString(rows.get(9).get(2)));
     }
 
-    private void writeShuffledMultiFileStatsDataset(Path dir, int fileCount, int rowsPerFile) throws IOException {
+    private void writeShuffledMultiFileStatsDataset(Path dir, int fileCount, int rowsPerFile, String grpSuffix, boolean dictionaryEncoding)
+        throws IOException {
         int[] order = new int[fileCount];
         for (int i = 0; i < fileCount; i++) {
             order[i] = i;
@@ -631,7 +638,7 @@ public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDat
                 512L,
                 start,
                 start + rowsPerFile,
-                true,
+                dictionaryEncoding,
                 row -> {
                     if (row < 20) {
                         return null;
@@ -646,17 +653,17 @@ public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDat
                 },
                 row -> {
                     if (row < 20) {
-                        return row % 2 == 0 ? null : "g_null";
+                        return row % 2 == 0 ? null : "g_null" + grpSuffix;
                     }
                     if (row < 200) {
                         long id = (row - 20) / 20;
-                        return id == 3 ? null : "g_" + id;
+                        return id == 3 ? null : "g_" + id + grpSuffix;
                     }
                     if (row < 350) {
-                        return "g_9";
+                        return "g_9" + grpSuffix;
                     }
                     long id = 10L + (row - 350) / 10;
-                    return id % 4 == 0 ? null : "g_" + id;
+                    return id % 4 == 0 ? null : "g_" + id + grpSuffix;
                 }
             );
         }

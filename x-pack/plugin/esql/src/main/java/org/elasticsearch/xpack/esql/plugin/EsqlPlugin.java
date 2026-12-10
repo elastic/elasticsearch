@@ -38,6 +38,7 @@ import org.elasticsearch.compute.operator.AggregationOperator;
 import org.elasticsearch.compute.operator.AsyncOperator;
 import org.elasticsearch.compute.operator.ComputeExecutor;
 import org.elasticsearch.compute.operator.DriverStatus;
+import org.elasticsearch.compute.operator.EvalOperator;
 import org.elasticsearch.compute.operator.GroupedLimitOperator;
 import org.elasticsearch.compute.operator.HashAggregationOperator;
 import org.elasticsearch.compute.operator.LimitOperator;
@@ -65,6 +66,7 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.node.PluginComponentBinding;
+import org.elasticsearch.node.ResponseCollectorService;
 import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.plugins.ExtensiblePlugin;
 import org.elasticsearch.plugins.Plugin;
@@ -299,6 +301,19 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
     public static final Setting<Boolean> QUERY_ALLOW_PARTIAL_RESULTS = Setting.boolSetting(
         "esql.query.allow_partial_results",
         true,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /**
+     * Bounds how long a sender waits for newer routing after every currently eligible copy has failed as unavailable.
+     * Zero turns the wait off. A shard whose copies have all failed is then resolved again at once on the current routing: untried
+     * copies first, relocation targets included, then the active copies, leaving out a node that could not be reached for the shard.
+     */
+    public static final Setting<TimeValue> SHARD_ROUTING_WAIT_TIMEOUT = Setting.timeSetting(
+        "esql.query.shard_routing_wait_timeout",
+        TimeValue.timeValueSeconds(30),
+        TimeValue.ZERO,
         Setting.Property.NodeScope,
         Setting.Property.Dynamic
     );
@@ -736,6 +751,10 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 blockFactoryProvider.blockFactory()
             ),
             new ComputeExecutor(services.threadPool().executor(ESQL_WORKER_THREAD_POOL_NAME), services.threadPool().getThreadContext()),
+            new ReplicaSelectionStats(
+                new ResponseCollectorService(services.clusterService()),
+                services.threadPool().executor(ESQL_WORKER_THREAD_POOL_NAME)
+            ),
             blockFactoryProvider,
             dataSourceModule,
             dataSourceCredentials,
@@ -796,6 +815,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 AnalyzerSettings.QUERY_TIMESERIES_RESULT_TRUNCATION_DEFAULT_SIZE,
                 AnalyzerSettings.QUERY_TIMESERIES_RESULT_TRUNCATION_MAX_SIZE,
                 QUERY_ALLOW_PARTIAL_RESULTS,
+                SHARD_ROUTING_WAIT_TIMEOUT,
                 LOOKUP_JOIN_STREAMING,
                 FLATTENED_ENABLED,
                 ESQL_QUERYLOG_THRESHOLD_TRACE_SETTING,
@@ -863,42 +883,48 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
 
     @Override
     public List<ActionHandler> getActions() {
-        return List.of(
-            new ActionHandler(EsqlQueryAction.INSTANCE, TransportEsqlQueryAction.class),
-            new ActionHandler(EsqlStreamQueryAction.INSTANCE, TransportEsqlStreamQueryAction.class),
-            new ActionHandler(EsqlStreamGetResultAction.INSTANCE, TransportEsqlStreamGetResultsAction.class),
-            new ActionHandler(EsqlStreamDeleteAction.INSTANCE, TransportEsqlStreamDeleteAction.class),
-            new ActionHandler(EsqlAsyncGetResultAction.INSTANCE, TransportEsqlAsyncGetResultsAction.class),
-            new ActionHandler(EsqlStatsAction.INSTANCE, TransportEsqlStatsAction.class),
-            new ActionHandler(XPackUsageFeatureAction.ESQL, EsqlUsageTransportAction.class),
-            new ActionHandler(XPackInfoFeatureAction.ESQL, EsqlInfoTransportAction.class),
-            new ActionHandler(EsqlResolveFieldsAction.TYPE, EsqlResolveFieldsAction.class),
-            new ActionHandler(EsqlSearchShardsAction.TYPE, EsqlSearchShardsAction.class),
-            new ActionHandler(TransportTsidPrefixHistogramAction.TYPE, TransportTsidPrefixHistogramAction.class),
-            new ActionHandler(EsqlAsyncStopAction.INSTANCE, TransportEsqlAsyncStopAction.class),
-            new ActionHandler(EsqlListQueriesAction.INSTANCE, TransportEsqlListQueriesAction.class),
-            new ActionHandler(EsqlGetQueryAction.INSTANCE, TransportEsqlGetQueryAction.class),
-            new ActionHandler(PutViewAction.INSTANCE, TransportPutViewAction.class),
-            new ActionHandler(ValidateViewAction.INSTANCE, TransportValidateViewAction.class),
-            new ActionHandler(DeleteViewAction.INSTANCE, TransportDeleteViewAction.class),
-            new ActionHandler(EsqlResolveViewAction.TYPE, EsqlResolveViewAction.class),
-            new ActionHandler(GetViewAction.INSTANCE, TransportGetViewAction.class),
-            new ActionHandler(EsqlResolveDatasetAction.TYPE, EsqlResolveDatasetAction.class),
-            new ActionHandler(EsqlIntoDestinationAction.TYPE, EsqlIntoDestinationAction.class),
-            new ActionHandler(EsqlIntoReplaceDestinationAction.TYPE, EsqlIntoReplaceDestinationAction.class),
-            new ActionHandler(PutDataSourceAction.INSTANCE, TransportPutDataSourceAction.class),
-            new ActionHandler(GetDataSourceAction.INSTANCE, TransportGetDataSourceAction.class),
-            new ActionHandler(DeleteDataSourceAction.INSTANCE, TransportDeleteDataSourceAction.class),
-            new ActionHandler(TestDataSourceConnectionAction.INSTANCE, TransportTestDataSourceConnectionAction.class),
-            new ActionHandler(TestDataSourceNodeAction.TYPE, TestDataSourceNodeAction.TransportAction.class),
-            new ActionHandler(OpenDataSourceAction.INSTANCE, TransportOpenDataSourceAction.class),
-            new ActionHandler(CloseDataSourceAction.INSTANCE, TransportCloseDataSourceAction.class),
-            new ActionHandler(PutDatasetAction.INSTANCE, TransportPutDatasetAction.class),
-            new ActionHandler(GetDatasetAction.INSTANCE, TransportGetDatasetAction.class),
-            new ActionHandler(DeleteDatasetAction.INSTANCE, TransportDeleteDatasetAction.class),
-            new ActionHandler(OpenDatasetAction.INSTANCE, TransportOpenDatasetAction.class),
-            new ActionHandler(CloseDatasetAction.INSTANCE, TransportCloseDatasetAction.class)
+        List<ActionHandler> actions = new ArrayList<>(
+            List.of(
+                new ActionHandler(EsqlQueryAction.INSTANCE, TransportEsqlQueryAction.class),
+                new ActionHandler(EsqlStreamQueryAction.INSTANCE, TransportEsqlStreamQueryAction.class),
+                new ActionHandler(EsqlStreamGetResultAction.INSTANCE, TransportEsqlStreamGetResultsAction.class),
+                new ActionHandler(EsqlStreamDeleteAction.INSTANCE, TransportEsqlStreamDeleteAction.class),
+                new ActionHandler(EsqlAsyncGetResultAction.INSTANCE, TransportEsqlAsyncGetResultsAction.class),
+                new ActionHandler(EsqlStatsAction.INSTANCE, TransportEsqlStatsAction.class),
+                new ActionHandler(XPackUsageFeatureAction.ESQL, EsqlUsageTransportAction.class),
+                new ActionHandler(XPackInfoFeatureAction.ESQL, EsqlInfoTransportAction.class),
+                new ActionHandler(EsqlResolveFieldsAction.TYPE, EsqlResolveFieldsAction.class),
+                new ActionHandler(EsqlSearchShardsAction.TYPE, EsqlSearchShardsAction.class),
+                new ActionHandler(TransportTsidPrefixHistogramAction.TYPE, TransportTsidPrefixHistogramAction.class),
+                new ActionHandler(EsqlAsyncStopAction.INSTANCE, TransportEsqlAsyncStopAction.class),
+                new ActionHandler(EsqlListQueriesAction.INSTANCE, TransportEsqlListQueriesAction.class),
+                new ActionHandler(EsqlGetQueryAction.INSTANCE, TransportEsqlGetQueryAction.class),
+                new ActionHandler(PutViewAction.INSTANCE, TransportPutViewAction.class),
+                new ActionHandler(ValidateViewAction.INSTANCE, TransportValidateViewAction.class),
+                new ActionHandler(DeleteViewAction.INSTANCE, TransportDeleteViewAction.class),
+                new ActionHandler(EsqlResolveViewAction.TYPE, EsqlResolveViewAction.class),
+                new ActionHandler(GetViewAction.INSTANCE, TransportGetViewAction.class),
+                new ActionHandler(EsqlResolveDatasetAction.TYPE, EsqlResolveDatasetAction.class),
+                new ActionHandler(EsqlIntoDestinationAction.TYPE, EsqlIntoDestinationAction.class),
+                new ActionHandler(EsqlIntoReplaceDestinationAction.TYPE, EsqlIntoReplaceDestinationAction.class),
+                new ActionHandler(PutDataSourceAction.INSTANCE, TransportPutDataSourceAction.class),
+                new ActionHandler(GetDataSourceAction.INSTANCE, TransportGetDataSourceAction.class),
+                new ActionHandler(DeleteDataSourceAction.INSTANCE, TransportDeleteDataSourceAction.class),
+                new ActionHandler(TestDataSourceConnectionAction.INSTANCE, TransportTestDataSourceConnectionAction.class),
+                new ActionHandler(TestDataSourceNodeAction.TYPE, TestDataSourceNodeAction.TransportAction.class),
+                new ActionHandler(OpenDataSourceAction.INSTANCE, TransportOpenDataSourceAction.class),
+                new ActionHandler(CloseDataSourceAction.INSTANCE, TransportCloseDataSourceAction.class),
+                new ActionHandler(PutDatasetAction.INSTANCE, TransportPutDatasetAction.class),
+                new ActionHandler(GetDatasetAction.INSTANCE, TransportGetDatasetAction.class),
+                new ActionHandler(DeleteDatasetAction.INSTANCE, TransportDeleteDatasetAction.class),
+                new ActionHandler(OpenDatasetAction.INSTANCE, TransportOpenDatasetAction.class),
+                new ActionHandler(CloseDatasetAction.INSTANCE, TransportCloseDatasetAction.class)
+            )
         );
+        if (EsqlStreamResultsIndexDescriptor.FEATURE_FLAG.isEnabled()) {
+            actions.add(new ActionHandler(TransportReadStreamPagesAction.TYPE, TransportReadStreamPagesAction.class));
+        }
+        return actions;
     }
 
     /**
@@ -1001,6 +1027,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         List<NamedWriteableRegistry.Entry> entries = new ArrayList<>();
         entries.add(DriverStatus.ENTRY);
         entries.add(AbstractPageMappingOperator.Status.ENTRY);
+        entries.add(EvalOperator.PerEvaluatorStatus.ENTRY);
         entries.add(FetchDocsSourceOperator.Status.ENTRY);
         entries.add(FetchOperator.Status.ENTRY);
         entries.add(AbstractPageMappingToIteratorOperator.Status.ENTRY);

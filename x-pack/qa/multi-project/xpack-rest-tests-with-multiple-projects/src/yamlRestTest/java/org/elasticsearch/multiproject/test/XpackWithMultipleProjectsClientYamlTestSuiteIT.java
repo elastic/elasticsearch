@@ -56,6 +56,9 @@ public class XpackWithMultipleProjectsClientYamlTestSuiteIT extends MultipleProj
         .configFile("testnode.crt", Resource.fromClasspath("/org/elasticsearch/xpack/security/transport/ssl/certs/simple/testnode.crt"))
         .configFile("service_tokens", Resource.fromClasspath("service_tokens"))
         .user(USER, PASS)
+        // A user with index privileges only, see downsample-with-security/10_basic.yml
+        .rolesFile(Resource.fromClasspath("roles.yml"))
+        .user("downsample_limited_user", "limited-password", "downsample_limited_role", false)
         .feature(FeatureFlag.TIME_SERIES_MODE)
         .systemProperty("es.queryable_built_in_roles_enabled", () -> {
             final String enabled = System.getProperty("es.queryable_built_in_roles_enabled");

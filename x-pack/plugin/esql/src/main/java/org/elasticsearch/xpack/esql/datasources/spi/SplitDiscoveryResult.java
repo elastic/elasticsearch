@@ -55,14 +55,16 @@ public record SplitDiscoveryResult(
     // Record-boundary probe GETs this discovery actually issued (strided probes plus quoted proven-walk
     // opens). Zero when the provider does not probe, or when nothing was truncated to count. Not the
     // pre-truncation stride grid.
-    int splitDiscoveryProbes
+    int splitDiscoveryProbes,
+    // Token and counters for the next listing page. Null when listing is finished or was eager.
+    @Nullable ListingResume resume
 ) {
 
     public static final SplitDiscoveryResult EMPTY = new SplitDiscoveryResult(List.of(), 0, false, 0L);
 
     /** As the full form, for a provider that reads the file set it was handed. */
     public SplitDiscoveryResult(List<ExternalSplit> splits, int filesScanned, boolean exhaustivelyPruned, long cpuNanos) {
-        this(splits, filesScanned, exhaustivelyPruned, cpuNanos, null, null, List.of(), 0);
+        this(splits, filesScanned, exhaustivelyPruned, cpuNanos, null, null, List.of(), 0, null);
     }
 
     /** As the full form, for a provider that discovered its own files and has nothing to warn about. */
@@ -74,7 +76,7 @@ public record SplitDiscoveryResult(
         @Nullable FileList fileSet,
         @Nullable Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap
     ) {
-        this(splits, filesScanned, exhaustivelyPruned, cpuNanos, fileSet, schemaMap, List.of(), 0);
+        this(splits, filesScanned, exhaustivelyPruned, cpuNanos, fileSet, schemaMap, List.of(), 0, null);
     }
 
     /** As the full form, with warnings and no probe accounting. */
@@ -87,7 +89,36 @@ public record SplitDiscoveryResult(
         @Nullable Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap,
         List<String> warnings
     ) {
-        this(splits, filesScanned, exhaustivelyPruned, cpuNanos, fileSet, schemaMap, warnings, 0);
+        this(splits, filesScanned, exhaustivelyPruned, cpuNanos, fileSet, schemaMap, warnings, 0, null);
+    }
+
+    /** As the full form, with probe accounting and no resume. */
+    public SplitDiscoveryResult(
+        List<ExternalSplit> splits,
+        int filesScanned,
+        boolean exhaustivelyPruned,
+        long cpuNanos,
+        @Nullable FileList fileSet,
+        @Nullable Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap,
+        List<String> warnings,
+        int splitDiscoveryProbes
+    ) {
+        this(splits, filesScanned, exhaustivelyPruned, cpuNanos, fileSet, schemaMap, warnings, splitDiscoveryProbes, null);
+    }
+
+    /** Same result with a listing resume for the next page. */
+    public SplitDiscoveryResult withResume(@Nullable ListingResume newResume) {
+        return new SplitDiscoveryResult(
+            splits,
+            filesScanned,
+            exhaustivelyPruned,
+            cpuNanos,
+            fileSet,
+            schemaMap,
+            warnings,
+            splitDiscoveryProbes,
+            newResume
+        );
     }
 
     public SplitDiscoveryResult {

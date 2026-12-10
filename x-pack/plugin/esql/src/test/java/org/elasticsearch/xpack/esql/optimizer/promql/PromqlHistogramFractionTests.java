@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.optimizer.promql;
 
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
@@ -19,6 +20,7 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import java.util.ArrayList;
 import java.util.List;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 
@@ -64,6 +66,34 @@ public class PromqlHistogramFractionTests extends AbstractPromqlPlanOptimizerTes
         assertThat(collectFractions(translated), hasSize(0));
         assertThat(fractions, hasSize(1));
         assertThat(outputColumns(translated), equalTo(List.of("result", "step", MetadataAttribute.TIMESERIES)));
+    }
+
+    /**
+     * A reduction or a {@code without} over raw series keeps their labels in the label container. With the label container
+     * functions the buckets regroup by it without {@code le}; where a node does not know them the shape is rejected.
+     */
+    public void testClassicHistogramFractionOverReductionOrWithout() {
+        for (String buckets : List.of(
+            "topk(3, request_duration_seconds_bucket)",
+            "bottomk(3, request_duration_seconds_bucket)",
+            "limitk(3, request_duration_seconds_bucket)",
+            "limit_ratio(0.5, request_duration_seconds_bucket)",
+            "topk without (le) (2, request_duration_seconds_bucket)",
+            "sum without (instance) (request_duration_seconds_bucket)"
+        )) {
+            String query = "PROMQL index=prom_hist step=1m result=(histogram_fraction(0.5, 1.5, " + buckets + "))";
+            if (containerFunctions() == false) {
+                var e = expectThrows(VerificationException.class, () -> planClassic(query, false));
+                assertThat(
+                    e.getMessage(),
+                    containsString("histogram_fraction over topk, bottomk, limitk, limit_ratio or a WITHOUT aggregate is not supported")
+                );
+                continue;
+            }
+            LogicalPlan translated = planClassic(query, false);
+            assertThat(query, collectFractions(translated), hasSize(1));
+            assertThat(query, outputColumns(translated), equalTo(List.of("result", "step", MetadataAttribute.TIMESERIES)));
+        }
     }
 
     private LogicalPlan planClassic(String query, boolean optimize) {

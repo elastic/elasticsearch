@@ -28,18 +28,24 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
+import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
+import org.elasticsearch.xpack.esql.datasources.PartitionMetadata;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
 import org.elasticsearch.xpack.esql.datasources.TextAggregatePushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
 import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
+import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
+import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Max;
@@ -101,6 +107,26 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
         assertNotNull(page);
         assertEquals(1, page.getPositionCount());
         assertEquals(1000L, as(page.getBlock(0), LongBlock.class).getLong(0));
+    }
+
+    /**
+     * Page-1 stats would fold {@code COUNT(*)} to 1000. A listing continuation means later pages
+     * exist, so the fold must refuse rather than return the page-1 count.
+     */
+    public void testNotPushedWithListingContinuation() {
+        ExternalSourceExec ext = externalSource(statsMetadata(1000L, null, null, null)).withListingContinuation(listingContinuation());
+        var agg = aggregateExec(ext, countStarAlias());
+        PhysicalPlan result = applyRule(agg);
+        as(result, AggregateExec.class);
+        assertSame(agg, result);
+    }
+
+    public void testNotPushedWithListingContinuationInInitialMode() {
+        ExternalSourceExec ext = externalSource(statsMetadata(1000L, null, null, null)).withListingContinuation(listingContinuation());
+        var agg = aggregateExec(AggregatorMode.INITIAL, ext, countStarAlias());
+        PhysicalPlan result = applyRule(agg);
+        as(result, AggregateExec.class);
+        assertSame(agg, result);
     }
 
     public void testCountFieldPushedDown() {
@@ -293,6 +319,19 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
 
         LocalSourceExec local = as(applyRule(agg), LocalSourceExec.class);
         assertEquals(600L, as(local.supplier().get().getBlock(0), LongBlock.class).getLong(0));
+    }
+
+    public void testNotPushedWithListingContinuationOnMultiSplit() {
+        ExternalSourceExec ext = externalSourceWithSplits(
+            Map.of(),
+            buildSplitStats(100L, null, null, null),
+            buildSplitStats(200L, null, null, null),
+            buildSplitStats(300L, null, null, null)
+        ).withListingContinuation(listingContinuation());
+        var agg = aggregateExec(ext, countStarAlias());
+        PhysicalPlan result = applyRule(agg);
+        as(result, AggregateExec.class);
+        assertSame(agg, result);
     }
 
     public void testNotPushedWithMixedStatsAndNoStats() {
@@ -736,6 +775,17 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
         SplitStats a = buildSplitStatsWithMinMax("age", 30, 50, 500L, 0L);
         SplitStats b = buildSplitStatsWithMinMax("age", 60, 80, 200L, 0L);
         ExternalSourceExec ext = externalSourceWithSplits(Map.of(), a, b).withPushedLimit(50);
+        var agg = coveringCount(ext, greaterThanOf(AGE, of(20)));
+        PhysicalPlan result = applyRule(agg);
+        as(result, AggregateExec.class);
+        assertNull(matchInitialPage(result));
+        assertEquals(2, remainingSplits(result).size());
+    }
+
+    public void testCoveringMatchPlusListingContinuationStaysAggregateExec() {
+        SplitStats a = buildSplitStatsWithMinMax("age", 30, 50, 500L, 0L);
+        SplitStats b = buildSplitStatsWithMinMax("age", 60, 80, 200L, 0L);
+        ExternalSourceExec ext = externalSourceWithSplits(Map.of(), a, b).withListingContinuation(listingContinuation());
         var agg = coveringCount(ext, greaterThanOf(AGE, of(20)));
         PhysicalPlan result = applyRule(agg);
         as(result, AggregateExec.class);
@@ -1236,6 +1286,17 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
 
     private static Alias countStarAlias() {
         return alias("c", new Count(Source.EMPTY, Literal.keyword(Source.EMPTY, "*")));
+    }
+
+    private static ListingContinuation listingContinuation() {
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "parquet", "file:///test.parquet"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        return new ListingContinuation(seed, new ListingResume("tok-1", 0, 0));
     }
 
     private static Alias countFieldAlias(ReferenceAttribute field) {

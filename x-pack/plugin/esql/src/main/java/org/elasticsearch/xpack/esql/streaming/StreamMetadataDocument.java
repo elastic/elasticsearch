@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.streaming;
 
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xcontent.ToXContent;
@@ -86,7 +87,11 @@ final class StreamMetadataDocument {
         return source.endObject();
     }
 
+    @Nullable
     static StreamMetadata fromSource(Map<String, Object> source) throws IOException {
+        if ((source.get(PAGE_SEQ_FIELD) instanceof Number seq && seq.longValue() == METADATA_PAGE_SEQ) == false) {
+            return null;
+        }
         StreamMetadata.StreamCompletionInfo completion = null;
         if (source.containsKey(STREAM_PARTIAL)) {
             completion = new StreamMetadata.StreamCompletionInfo(

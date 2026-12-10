@@ -263,9 +263,11 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
 
     /** What {@code --tests Class.method -Dtests.iters=N} does for a test without parameters. */
     public void testSelectingAMethodWorksWithIterations() throws Exception {
-        ESRandomizedRunner runner = withIterations(3, () -> new ESRandomizedRunner(PlainFixture.class, VINTAGE_SELECTING_FILTER_PREFIX));
-
-        runner.filter(new VintageLikeSelectingFilter("testOne"));
+        ESRandomizedRunner runner = withIterations(3, () -> {
+            ESRandomizedRunner r = new ESRandomizedRunner(PlainFixture.class, VINTAGE_SELECTING_FILTER_PREFIX);
+            r.filter(new VintageLikeSelectingFilter("testOne"));
+            return r;
+        });
 
         assertThat(leafNames(runner.getDescription()), containsInAnyOrder("testOne"));
         assertThat(runner.getDescription().getChildren().size(), equalTo(3));
@@ -273,12 +275,11 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
 
     /** The same for one variant of a parameterized test: the other variants of the method must not run. */
     public void testSelectingAMethodOfAParameterizedClassWorksWithIterations() throws Exception {
-        ESRandomizedRunner runner = withIterations(
-            3,
-            () -> new ESRandomizedRunner(ParameterizedFixture.class, VINTAGE_SELECTING_FILTER_PREFIX)
-        );
-
-        runner.filter(new VintageLikeSelectingFilter("testOne {p=a}"));
+        ESRandomizedRunner runner = withIterations(3, () -> {
+            ESRandomizedRunner r = new ESRandomizedRunner(ParameterizedFixture.class, VINTAGE_SELECTING_FILTER_PREFIX);
+            r.filter(new VintageLikeSelectingFilter("testOne {p=a}"));
+            return r;
+        });
 
         assertThat(leafNames(runner.getDescription()), containsInAnyOrder("testOne {p=a}"));
         assertThat(runner.getDescription().getChildren().size(), equalTo(3));
@@ -373,7 +374,7 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
             }
         });
 
-        runner.run(notifier);
+        runWithIterations(1, runner, notifier);
 
         Map<String, Long> discovered = countByName(root.getChildren());
         List<Description> failed = failures.stream().map(Failure::getDescription).toList();
@@ -441,7 +442,7 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
         RunNotifier notifier = new RunNotifier();
         notifier.addListener(events);
 
-        runner.run(notifier);
+        runWithIterations(3, runner, notifier);
 
         // 3 methods, 2 variants each, 3 iterations
         assertThat(root.getChildren().size(), equalTo(18));
@@ -468,7 +469,7 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
         RunNotifier notifier = new RunNotifier();
         notifier.addListener(events);
 
-        runner.run(notifier);
+        runWithIterations(1, runner, notifier);
 
         assertThat(events.started.size(), equalTo(6));
         assertThat(new HashSet<>(events.started), equalTo(new HashSet<>(runner.getDescription().getChildren())));
@@ -520,7 +521,7 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
         CancellingNotifier notifier = new CancellingNotifier(2);
 
         try {
-            runner.run(notifier);
+            runWithIterations(3, runner, notifier);
         } catch (StoppedByUserException ignored) {
             // may propagate out of the run, as it does out of a plain RandomizedRunner
         }
@@ -534,7 +535,7 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
     public void testReproduceLineIsPrintedOnceForEveryFailedTest() throws Exception {
         ESRandomizedRunner runner = runnerWithoutIterations(FailingFixture.class, VINTAGE_LIKE_FILTER_PREFIX);
 
-        String printed = captureStandardError(() -> runner.run(new RunNotifier()));
+        String printed = captureStandardError(() -> runWithIterations(1, runner, new RunNotifier()));
 
         // testFails has two variants
         assertThat(countOccurrences(printed, "REPRODUCE WITH:"), equalTo(2));
@@ -546,7 +547,7 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
     public void testReproduceLineOfAnIterationHasItsSeed() throws Exception {
         ESRandomizedRunner runner = withIterations(2, () -> new ESRandomizedRunner(FailingFixture.class, VINTAGE_LIKE_FILTER_PREFIX));
 
-        String printed = captureStandardError(() -> runner.run(new RunNotifier()));
+        String printed = captureStandardError(() -> runWithIterations(2, runner, new RunNotifier()));
 
         // 2 variants, 2 iterations
         assertThat(countOccurrences(printed, "REPRODUCE WITH:"), equalTo(4));
@@ -705,7 +706,7 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
         assertThat(List.copyOf(RECORDED_ORDER), equalTo(plainOrder));
     }
 
-    private static List<Failure> runAndCollectFailures(Runner runner) {
+    private static List<Failure> runAndCollectFailures(Runner runner) throws Exception {
         RecordedEvents events = new RecordedEvents();
         List<Failure> failures = new ArrayList<>();
         RunNotifier notifier = new RunNotifier();
@@ -716,7 +717,7 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
                 failures.add(failure);
             }
         });
-        runner.run(notifier);
+        runWithIterations(1, runner, notifier);
         return failures;
     }
 
@@ -747,7 +748,7 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
         RunNotifier notifier = new RunNotifier();
         notifier.addListener(events);
 
-        runner.run(notifier);
+        runWithIterations(3, runner, notifier);
 
         assertThat(LISTENED_NAMES.size(), equalTo(3));
         for (String name : LISTENED_NAMES) {
@@ -846,6 +847,14 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
     }
 
     private static final String VINTAGE_SELECTING_FILTER_PREFIX = ESRandomizedRunnerTests.class.getName() + "$VintageLikeSelecting";
+
+    /** The runner creates its {@link RandomizedRunner} again to run, which reads {@code tests.iters} again. */
+    private static void runWithIterations(int iters, Runner runner, RunNotifier notifier) throws Exception {
+        withIterations(iters, () -> {
+            runner.run(notifier);
+            return null;
+        });
+    }
 
     @SuppressForbidden(reason = "tests.iters is read from the system properties when a runner is created")
     private static <T> T withIterations(int iters, ThrowingSupplier<T> body) throws Exception {

@@ -1,0 +1,34 @@
+[
+  { "name": "gp", "type": "binary", "nullable": true,
+    "metadata": {
+      "elastic:type": "geo_point",
+      "ARROW:extension:name": "geoarrow.wkb",
+      "ARROW:extension:metadata": "{\"crs\":\"OGC:CRS84\",\"crs_type\":\"authority_code\"}"
+    },
+    "geojson": [{"type": "Point", "coordinates": [90, 45]}, null, {"type": "Point", "coordinates": [-90, -45]}],
+    "values": [{"base64": "AQEAAAAAAAAAAIBWQAAAAAAAgEZA"}, null, {"base64": "AQEAAAAAAAAAAIBWwAAAAAAAgEbA"}] },
+  { "name": "gs", "type": "binary", "nullable": true,
+    "metadata": {
+      "elastic:type": "geo_shape",
+      "ARROW:extension:name": "geoarrow.wkb",
+      "ARROW:extension:metadata": "{\"crs\":\"OGC:CRS84\",\"crs_type\":\"authority_code\"}"
+    },
+    "geojson": [{"type": "LineString", "coordinates": [[0, 0], [90, 45]]}, null, {"type": "LineString", "coordinates": [[-90, -45], [0, 0]]}],
+    "values": [
+      {"base64": "AQIAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgFZAAAAAAACARkA="},
+      null,
+      {"base64": "AQIAAAACAAAAAAAAAACAVsAAAAAAAIBGwAAAAAAAAAAAAAAAAAAAAAA="}
+    ] },
+  { "name": "cp", "type": "binary", "nullable": true,
+    "metadata": {"elastic:type": "cartesian_point", "ARROW:extension:name": "geoarrow.wkb"},
+    "geojson": [{"type": "Point", "coordinates": [1.5, 2.5]}, null, {"type": "Point", "coordinates": [-1.5, 0.5]}],
+    "values": [{"base64": "AQEAAAAAAAAAAAD4PwAAAAAAAARA"}, null, {"base64": "AQEAAAAAAAAAAAD4vwAAAAAAAOA/"}] },
+  { "name": "cs", "type": "binary", "nullable": true,
+    "metadata": {"elastic:type": "cartesian_shape", "ARROW:extension:name": "geoarrow.wkb"},
+    "geojson": [{"type": "LineString", "coordinates": [[0, 0], [1.5, 2.5]]}, null, {"type": "LineString", "coordinates": [[-1.5, 0.5], [0, 0]]}],
+    "values": [
+      {"base64": "AQIAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPg/AAAAAAAABEA="},
+      null,
+      {"base64": "AQIAAAACAAAAAAAAAAAA+L8AAAAAAADgPwAAAAAAAAAAAAAAAAAAAAA="}
+    ] }
+]

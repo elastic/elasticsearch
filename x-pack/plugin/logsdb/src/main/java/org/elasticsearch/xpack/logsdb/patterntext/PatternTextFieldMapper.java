@@ -389,7 +389,7 @@ public class PatternTextFieldMapper extends FieldMapper {
      *
      * @throws IllegalArgumentException if it does not
      */
-    private static void validateTemplateId(BytesRef id) {
+    static void validateTemplateId(BytesRef id) {
         boolean valid = id.length == TEMPLATE_ID_LENGTH;
         for (int i = 0; valid && i < id.length; i++) {
             valid = IS_BASE64URL[id.bytes[id.offset + i] & 0xFF];
@@ -512,7 +512,7 @@ public class PatternTextFieldMapper extends FieldMapper {
      * Presents the message of a pre-parsed value to multi-fields as if it were the string value. Multi-field mappers only read
      * the current text and never advance the parser, which this parser disallows.
      */
-    private static class PreParsedMessageParser extends FilterXContentParserWrapper {
+    static class PreParsedMessageParser extends FilterXContentParserWrapper {
         private final String message;
 
         PreParsedMessageParser(XContentParser innerParser, String message) {

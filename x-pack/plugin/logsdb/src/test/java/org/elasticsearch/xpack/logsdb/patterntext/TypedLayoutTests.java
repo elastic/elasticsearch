@@ -48,7 +48,7 @@ public class TypedLayoutTests extends ESTestCase {
         assertEquals(NO_ARG, layout.timestampArg());
     }
 
-    public void testInexactNumbersOverflow() {
+    public void testNonCanonicalNumbersGoToSlots() {
         String message = "retry 007 of +3 at 010.0.0.1 took 1.50";
         TypedLayout layout = layout(
             message,
@@ -63,11 +63,11 @@ public class TypedLayoutTests extends ESTestCase {
             span(34, 4, 'F')
         );
         assertEquals("retry %I of %I at %4 took %F", layout.template().utf8ToString());
-        assertEquals(NO_ARG, layout.slotArg(Kind.LONG, 0));
-        assertEquals(NO_ARG, layout.slotArg(Kind.LONG, 1));
-        assertEquals(NO_ARG, layout.slotArg(Kind.IP, 0));
-        assertEquals(NO_ARG, layout.slotArg(Kind.DOUBLE, 0));
-        assertEquals(overflow(0, "007", 1, "+3", 2, "010.0.0.1", 3, "1.50"), layout.overflow());
+        assertEquals(0, layout.slotArg(Kind.LONG, 0));
+        assertEquals(1, layout.slotArg(Kind.LONG, 1));
+        assertEquals(2, layout.slotArg(Kind.IP, 0));
+        assertEquals(3, layout.slotArg(Kind.DOUBLE, 0));
+        assertEquals(0, layout.overflow().length);
     }
 
     public void testExtremeLongs() {
@@ -125,11 +125,11 @@ public class TypedLayoutTests extends ESTestCase {
         assertEquals(overflow(2, "3"), layout.overflow());
     }
 
-    public void testInexactArgumentKeepsItsSlotNumbering() {
-        TypedLayout layout = layout("01 2", TWO_SLOTS_EACH, 100, false, 0, false, span(0, 2, 'I'), span(3, 1, 'I'));
-        assertEquals(NO_ARG, layout.slotArg(Kind.LONG, 0));
-        assertEquals(1, layout.slotArg(Kind.LONG, 1));
-        assertEquals(overflow(0, "01"), layout.overflow());
+    public void testOverflowArgumentKeepsItsSlotNumbering() {
+        TypedLayout layout = layout("abcdef ab", TWO_SLOTS_EACH, 3, false, 0, false, span(0, 6, 'A'), span(7, 2, 'A'));
+        assertEquals(NO_ARG, layout.slotArg(Kind.TEXT, 0));
+        assertEquals(1, layout.slotArg(Kind.TEXT, 1));
+        assertEquals(overflow(0, "abcdef"), layout.overflow());
     }
 
     public void testLongTextOverflows() {
@@ -152,6 +152,7 @@ public class TypedLayoutTests extends ESTestCase {
             times(nanos, nanos)
         );
         assertEquals(0, layout.timestampArg());
+        assertEquals("a %t %T", layout.template().utf8ToString());
         assertEquals(456_789, layout.subMillis());
         assertEquals(NO_ARG, layout.slotArg(Kind.TIME, 0));
         assertEquals(1, layout.slotArg(Kind.TIME, 1));
@@ -161,9 +162,11 @@ public class TypedLayoutTests extends ESTestCase {
         long nanos = 1_796_889_300_123_456_789L;
         TypedLayout matching = layout("a t1", TWO_SLOTS_EACH, 100, true, nanos, true, new int[] { 2, 2, 'T' }, times(nanos));
         assertEquals(0, matching.timestampArg());
+        assertEquals("a %n", matching.template().utf8ToString());
         assertEquals(0, matching.subMillis());
         TypedLayout different = layout("a t1", TWO_SLOTS_EACH, 100, true, nanos + 1, true, new int[] { 2, 2, 'T' }, times(nanos));
         assertEquals(NO_ARG, different.timestampArg());
+        assertEquals("a %T", different.template().utf8ToString());
         assertEquals(0, different.slotArg(Kind.TIME, 0));
     }
 
@@ -189,6 +192,12 @@ public class TypedLayoutTests extends ESTestCase {
         assertEquals(999_999, layout.subMillis());
     }
 
+    public void testTimeBefore1970Overflows() {
+        TypedLayout layout = layout("a t1", TWO_SLOTS_EACH, 100, false, 0, false, new int[] { 2, 2, 'T' }, times(-1L));
+        assertEquals(NO_ARG, layout.slotArg(Kind.TIME, 0));
+        assertEquals(overflow(0, "t1"), layout.overflow());
+    }
+
     public void testNoTimestampKeepsTimeInSlot() {
         long nanos = 1_796_889_300_000_000_000L;
         TypedLayout layout = layout("a t1", TWO_SLOTS_EACH, 100, false, nanos / 1_000_000, false, new int[] { 2, 2, 'T' }, times(nanos));
@@ -197,9 +206,9 @@ public class TypedLayoutTests extends ESTestCase {
     }
 
     public void testReuseClearsPreviousMessage() {
-        TypedLayout layout = new TypedLayout(TWO_SLOTS_EACH, 100);
-        lay(layout, "01 x", false, 0, false, encodeSpans(span(0, 2, 'I'), span(3, 1, 'A')), "AA==");
-        assertEquals(overflow(0, "01"), layout.overflow());
+        TypedLayout layout = new TypedLayout(TWO_SLOTS_EACH, 1);
+        lay(layout, "0 xy", false, 0, false, encodeSpans(span(0, 1, 'I'), span(2, 2, 'A')), "AA==");
+        assertEquals(overflow(1, "xy"), layout.overflow());
         lay(layout, "7", false, 0, false, encodeSpans(span(0, 1, 'I')), "Dg==");
         assertEquals("%I", layout.template().utf8ToString());
         assertEquals(0, layout.overflow().length);

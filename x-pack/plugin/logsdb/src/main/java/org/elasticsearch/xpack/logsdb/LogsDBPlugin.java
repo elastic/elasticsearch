@@ -23,13 +23,14 @@ import org.elasticsearch.xpack.core.action.XPackInfoFeatureAction;
 import org.elasticsearch.xpack.core.action.XPackUsageFeatureAction;
 import org.elasticsearch.xpack.logsdb.patterntext.PatternTextFieldMapper;
 import org.elasticsearch.xpack.logsdb.patterntext.PatternTextFieldType;
+import org.elasticsearch.xpack.logsdb.patterntext.TypedPatternTextFieldMapper;
+import org.elasticsearch.xpack.logsdb.patterntext.TypedPatternTextFieldType;
 
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 
-import static java.util.Collections.singletonMap;
 import static org.elasticsearch.xpack.logsdb.LogsdbLicenseService.FALLBACK_SETTING;
 
 public class LogsDBPlugin extends Plugin implements ActionPlugin, MapperPlugin {
@@ -141,7 +142,12 @@ public class LogsDBPlugin extends Plugin implements ActionPlugin, MapperPlugin {
 
     @Override
     public Map<String, Mapper.TypeParser> getMappers() {
-        return singletonMap(PatternTextFieldType.CONTENT_TYPE, PatternTextFieldMapper.PARSER);
+        return Map.of(
+            PatternTextFieldType.CONTENT_TYPE,
+            PatternTextFieldMapper.PARSER,
+            TypedPatternTextFieldType.CONTENT_TYPE,
+            TypedPatternTextFieldMapper.PARSER
+        );
     }
 
     protected XPackLicenseState getLicenseState() {

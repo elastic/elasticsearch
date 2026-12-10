@@ -1246,11 +1246,13 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
         assertSame(agg, applyRule(agg));
     }
 
-    public void testMinOfPartitionColumnDoesNotFold() {
+    /** The partition fold only builds INITIAL pages; SINGLE (never planned over an external source) stays on the scan. */
+    public void testMinOfPartitionColumnInSingleModeDoesNotFold() {
         ExternalSourceExec ext = partitionedSource(
             partitionedSplit(0, buildSplitStatsWithMinMax("age", 10, 20, 100L, 0L), Map.of("date", "2026-12-01"))
         );
         AggregateExec agg = aggregateExec(
+            AggregatorMode.SINGLE,
             new FilterExec(Source.EMPTY, ext, dateEquals("2026-12-01")),
             alias("mn", new Min(Source.EMPTY, DATE))
         );

@@ -72,7 +72,9 @@ import java.util.Set;
  * <p>
  * The page is the data-node INITIAL intermediate state, built by the real aggregator so
  * {@code COUNT_DISTINCT} merges as a sketch and {@code MIN}/{@code MAX} use the scan's ordering.
- * Returns null to leave the scan in place.
+ * Returns null to leave the scan in place. {@link AggregatorMode#SINGLE} is left to the scan on
+ * purpose: an aggregate over an external source is always INITIAL in the data-node fragment
+ * ({@code LocalMapper}).
  */
 final class PartitionAggregateFold {
 

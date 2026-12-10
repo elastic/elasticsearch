@@ -84,10 +84,9 @@ final class PartitionFilterClassification {
     }
 
     /**
-     * @return {@code null} when the fold must abort (the data side was consulted and {@code stats} is missing).
-     *         A partition MATCH that has no stats is AMBIGUOUS: that split is scanned, and its siblings still fold.
+     * A split with no row count to fold (the data side needs absent stats, or a partition MATCH has no
+     * footer) is AMBIGUOUS: that split is scanned, and its siblings still fold.
      */
-    @Nullable
     static SplitMatch classify(
         Expression filter,
         @Nullable SplitStats stats,
@@ -96,17 +95,10 @@ final class PartitionFilterClassification {
         boolean implicitNullsForAbsentColumn,
         @Nullable IdentityHashMap<Expression, ByteRunAutomaton> regexAutomata
     ) {
-        Outcome outcome = walk(filter, stats, partitionValues, partitionColumns, implicitNullsForAbsentColumn, regexAutomata);
-        // No row count to fold: the data side was consulted and this split has no stats, or the
-        // partition side matched but the footer is missing. Scan this split; sibling folds stand.
-        if (outcome == Outcome.ABORT || (outcome == Outcome.MATCH && stats == null)) {
-            return SplitMatch.AMBIGUOUS;
-        }
-        return switch (outcome) {
-            case MATCH -> SplitMatch.MATCH;
+        return switch (walk(filter, stats, partitionValues, partitionColumns, implicitNullsForAbsentColumn, regexAutomata)) {
+            case MATCH -> stats == null ? SplitMatch.AMBIGUOUS : SplitMatch.MATCH;
             case MISS -> SplitMatch.MISS;
-            case AMBIGUOUS -> SplitMatch.AMBIGUOUS;
-            case ABORT -> null;
+            case AMBIGUOUS, ABORT -> SplitMatch.AMBIGUOUS;
         };
     }
 
@@ -167,11 +159,7 @@ final class PartitionFilterClassification {
             return Outcome.AMBIGUOUS;
         }
         if (expr instanceof Not not) {
-            Outcome child = walk(not.field(), stats, partitionValues, partitionColumns, implicitNullsForAbsentColumn, regexAutomata);
-            if (child == Outcome.ABORT) {
-                return Outcome.ABORT;
-            }
-            return switch (child) {
+            return switch (walk(not.field(), stats, partitionValues, partitionColumns, implicitNullsForAbsentColumn, regexAutomata)) {
                 case MATCH -> Outcome.MISS;
                 case MISS, AMBIGUOUS -> Outcome.AMBIGUOUS;
                 case ABORT -> Outcome.ABORT;

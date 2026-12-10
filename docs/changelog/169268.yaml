@@ -1,0 +1,5 @@
+area: Reindex
+issues: []
+pr: 169268
+summary: Finish no-scroll reindex jobs after the last page
+type: bug

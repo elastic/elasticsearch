@@ -66,6 +66,7 @@ import static org.hamcrest.Matchers.startsWith;
  *     and nested {@code events} with {@code start}.</li>
  *     <li>{@code ne_orders}: only {@code id}.</li>
  *     <li>{@code ne_lookup}: a lookup index with {@code id} and nested {@code items}.</li>
+ *     <li>{@code ne_lookup_rt}: a lookup index with {@code id} and a runtime {@code long} {@code items.qty}.</li>
  *     <li>{@code ne_conflict}: two indices, one maps {@code items.sub} as an object and the other as nested.</li>
  *     <li>{@code ne_rt}: nested {@code items} with {@code sku}, and a runtime {@code long} {@code items.calc}.</li>
  *     <li>{@code ne_rt_mix}: two indices, one defines {@code items.calc} as a runtime field and the other maps it as a child of
@@ -731,6 +732,18 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
                 resolution(
                     "ne_lookup",
                     index("ne_lookup", IndexMode.LOOKUP, field("id", "keyword"), field("items", "nested"), field("items.qty", "long"))
+                )
+            )
+            .addLookupIndex(
+                "ne_lookup_rt",
+                resolution(
+                    "ne_lookup_rt",
+                    index(
+                        "ne_lookup_rt",
+                        IndexMode.LOOKUP,
+                        field("id", "keyword"),
+                        new IndexFieldCapabilitiesBuilder("items.qty", "long").isRuntimeField(true).build()
+                    )
                 )
             )
             .addLookupIndex(

@@ -28,9 +28,11 @@ import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
@@ -145,27 +147,38 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     private static void rejectRuntimeFields(NestedAny nested, Reads reads, Schema schema, LogicalPlan input) {
         for (Attribute attribute : reads.children().values()) {
             String name = publicName(schemaOf((FieldAttribute) attribute, schema.byName()));
-            if (runtimeParent(input, name) != null) {
+            if (isRuntimeFieldOfTheRows(input, name)) {
                 throw error(nested, "NESTED_ANY cannot read [" + name + "]: it is a runtime field in some indices");
             }
         }
     }
 
     /**
-     * The parent column of {@code name}, present when an index defines that nested name as a runtime field. A column of a
-     * LOOKUP JOIN index is not one, as its documents are not the rows being read.
+     * Whether an index whose documents are the rows read defines {@code name} as a runtime field. This looks at the indices
+     * rather than at the columns that reach the predicate, so dropping or renaming the runtime field's column does not hide it.
+     * A LOOKUP JOIN index is not one of them.
      */
-    private static FieldAttribute runtimeParent(LogicalPlan input, String name) {
-        for (Attribute attribute : input.output()) {
-            if (attribute instanceof FieldAttribute field
-                && field.synthetic() == false
-                && field.field() instanceof NestedScopeField == false
-                && field.name().equals(name)
-                && NestedRowChecks.fromLookupIndex(input, field.id()) == false) {
-                return field;
+    private static boolean isRuntimeFieldOfTheRows(LogicalPlan plan, String name) {
+        if (plan instanceof LookupJoin join) {
+            return isRuntimeFieldOfTheRows(join.left(), name);
+        }
+        if (plan instanceof EsRelation relation) {
+            for (Attribute attribute : relation.output()) {
+                if (attribute instanceof FieldAttribute field
+                    && field.synthetic() == false
+                    && field.field() instanceof NestedScopeField == false
+                    && field.name().equals(name)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        for (LogicalPlan child : plan.children()) {
+            if (isRuntimeFieldOfTheRows(child, name)) {
+                return true;
             }
         }
-        return null;
+        return false;
     }
 
     /**

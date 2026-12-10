@@ -453,6 +453,21 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         }
     }
 
+    public void testNameThatIsARuntimeFieldInSomeIndicesIsRejectedAfterItsColumnIsDroppedOrRenamed() {
+        for (String query : List.of(
+            "FROM ne_rt_mix | DROP items.calc | WHERE NESTED_ANY(items.calc IS NULL) | KEEP id",
+            "FROM ne_rt_mix | DROP items.calc | WHERE NESTED_ANY(items.calc == 1) | KEEP id",
+            "FROM ne_rt_mix | RENAME items.calc AS c | WHERE NESTED_ANY(items.calc == 1) | KEEP id"
+        )) {
+            nestedAnalyzer().error(query, containsString("NESTED_ANY cannot read [items.calc]: it is a runtime field in some indices"));
+        }
+    }
+
+    public void testRuntimeFieldOfALookupIndexDoesNotRejectTheChildOfTheSameName() {
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne | LOOKUP JOIN ne_lookup_rt ON id | WHERE NESTED_ANY(items.qty > 1)");
+        assertThat(predicate(plan).relativePaths(), equalTo(List.of("qty")));
+    }
+
     public void testTwoNamesThatAreRuntimeFieldsInSomeIndicesAreRejected() {
         nestedAnalyzer().error(
             "FROM ne_rt_cross | WHERE NESTED_ANY(items.a == 1 AND items.b == 2) | KEEP id",

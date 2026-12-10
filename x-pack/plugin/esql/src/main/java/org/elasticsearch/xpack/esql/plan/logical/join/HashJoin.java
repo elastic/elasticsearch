@@ -15,6 +15,7 @@ import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -293,9 +294,20 @@ public class HashJoin extends Join implements SortPreserving {
         return output;
     }
 
+    /**
+     * A PromQL vector match builds the join while it translates, before the analyzer resolves the operands. The build side's value
+     * can then be a reference by name only, e.g. over a metric that a downsampled index maps as {@code aggregate_metric_double}.
+     * Such a join is not resolved yet, so the analyzer binds the reference to the build side's column.
+     */
     @Override
     public boolean expressionsResolved() {
-        return true;
+        return hasUnresolvedAttribute(leftFields()) == false
+            && hasUnresolvedAttribute(rightFields()) == false
+            && hasUnresolvedAttribute(addedFields) == false;
+    }
+
+    private static boolean hasUnresolvedAttribute(List<Attribute> fields) {
+        return fields.stream().anyMatch(UnresolvedAttribute.class::isInstance);
     }
 
     /**

@@ -592,6 +592,9 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
 
     /** Renames an attribute or alias in a re-identification pass; other expressions pass through unchanged. */
     private static Expression renamed(Expression e, String from, String to) {
+        if (e instanceof UnresolvedAttribute u && u.name().equals(from)) {
+            return copy(u, to, u.id());
+        }
         if (e instanceof Attribute a && a.name().equals(from)) {
             return a.withName(to);
         }
@@ -603,6 +606,9 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
 
     /** Re-ids a single attribute/alias (leaving other expressions untouched), reusing the shared map for consistency. */
     private static Expression reidExpr(Expression e, Map<NameId, NameId> ids) {
+        if (e instanceof UnresolvedAttribute u) {
+            return copy(u, u.name(), ids.computeIfAbsent(u.id(), k -> new NameId()));
+        }
         if (e instanceof Attribute a) {
             return a.withId(ids.computeIfAbsent(a.id(), k -> new NameId()));
         }
@@ -612,19 +618,29 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         return e;
     }
 
+    /**
+     * An unresolved reference under a new name or id. An operand's value stays unresolved during translation when its
+     * type is not known yet, e.g. a metric mapped as {@code double} in some backing indices and as
+     * {@code aggregate_metric_double} in a downsampled one. {@link UnresolvedAttribute#withName} returns the reference
+     * unchanged, and {@link UnresolvedAttribute#withId} marks the copy as already failed, so the analyzer would never
+     * bind it.
+     */
+    private static UnresolvedAttribute copy(UnresolvedAttribute unresolved, String name, NameId id) {
+        String message = unresolved.customMessage() ? unresolved.unresolvedMessage() : null;
+        return new UnresolvedAttribute(unresolved.source(), unresolved.qualifier(), name, id, message);
+    }
+
     /** Both operands folded into a single plan, with each operand's value bound to the column that now carries it. */
     private record FoldedOperands(LogicalPlan plan, Expression leftValue, Expression rightValue) {}
 
     /**
      * Tracks the columns of one operand renamed while folding both operands into a single plan, and rebinds the
-     * operand's references to them. A reference binds by id once resolved, but by name only while unresolved: the
-     * operand's value stays unresolved until the analyzer has resolved its type, e.g. a metric mapped as {@code double}
-     * in some backing indices and as {@code aggregate_metric_double} in a downsampled one. Both forms are rebound.
+     * operand's references to them. A reference binds by id once resolved, but by name only while unresolved (see
+     * {@link #copy}). Both forms are rebound.
      */
-    private record OperandRenames(Map<NameId, String> byId, Map<String, String> byName) {
-        OperandRenames() {
-            this(new HashMap<>(), new HashMap<>());
-        }
+    private static final class OperandRenames {
+        private final Map<NameId, String> byId = new HashMap<>();
+        private final Map<String, String> byName = new HashMap<>();
 
         void rename(NamedExpression column, String newName) {
             byId.put(column.id(), newName);
@@ -635,8 +651,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             return expression.transformUp(Attribute.class, attribute -> {
                 if (attribute instanceof UnresolvedAttribute unresolved) {
                     String newName = byName.get(unresolved.name());
-                    // UnresolvedAttribute#withName keeps the old name: build the renamed reference instead
-                    return newName == null ? unresolved : new UnresolvedAttribute(unresolved.source(), newName);
+                    return newName == null ? unresolved : copy(unresolved, newName, unresolved.id());
                 }
                 String newName = byId.get(attribute.id());
                 return newName == null ? attribute : attribute.withName(newName);

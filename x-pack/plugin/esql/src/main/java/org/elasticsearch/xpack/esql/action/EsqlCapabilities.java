@@ -5381,6 +5381,13 @@ public class EsqlCapabilities {
          */
         APPROXIMATION_TIME_SERIES(Build.current().isSnapshot()),
 
+        /**
+         * Fix PromQL binary operators between aggregations, vector matching and {@code or} over a metric that a downsampled
+         * backing index maps as {@code aggregate_metric_double}. They failed with "Unknown column".
+         * https://github.com/elastic/elasticsearch/issues/167706
+         */
+        FIX_PROMQL_BINARY_OPERATORS_OVER_DOWNSAMPLED,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

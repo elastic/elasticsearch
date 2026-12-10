@@ -11,6 +11,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -152,6 +153,36 @@ public class HashJoinTests extends ESTestCase {
         assertThat(rebuilt.rightFields(), equalTo(hashJoin.rightFields()));
         assertThat(rebuilt.addedFields(), equalTo(hashJoin.addedFields()));
         assertThat(rebuilt.kind(), is(hashJoin.kind()));
+    }
+
+    public void testResolvedWithResolvedFields() {
+        FieldAttribute leftKey = getFieldAttribute("k", DataType.LONG);
+        FieldAttribute rightKey = getFieldAttribute("k", DataType.LONG);
+        FieldAttribute value = getFieldAttribute("v", DataType.LONG);
+        HashJoin hashJoin = hashJoin(leftKey, rightKey, value, HashJoin.Kind.PROMQL_ONE_TO_ONE);
+        assertThat(hashJoin.expressionsResolved(), is(true));
+        assertThat(hashJoin.resolved(), is(true));
+    }
+
+    /**
+     * A PromQL vector match can add a build-side value the analyzer has not resolved yet, e.g. over a metric that a downsampled
+     * index maps as {@code aggregate_metric_double}. The join must not count as resolved, or the analyzer would never bind it.
+     */
+    public void testUnresolvedAddedFieldLeavesJoinUnresolved() {
+        FieldAttribute leftKey = getFieldAttribute("k", DataType.LONG);
+        FieldAttribute rightKey = getFieldAttribute("k", DataType.LONG);
+        FieldAttribute value = getFieldAttribute("v", DataType.LONG);
+        HashJoin hashJoin = new HashJoin(
+            Source.EMPTY,
+            localRelation(List.of(leftKey)),
+            localRelation(List.of(rightKey, value)),
+            List.of(leftKey),
+            List.of(rightKey),
+            List.of(new UnresolvedAttribute(Source.EMPTY, "v")),
+            HashJoin.Kind.PROMQL_ONE_TO_ONE
+        );
+        assertThat(hashJoin.expressionsResolved(), is(false));
+        assertThat(hashJoin.resolved(), is(false));
     }
 
     private static HashJoin hashJoin(FieldAttribute leftKey, FieldAttribute rightKey, FieldAttribute addedValue, HashJoin.Kind kind) {

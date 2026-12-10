@@ -31,6 +31,8 @@ import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
+import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 
 import java.util.HashMap;
 import java.util.List;
@@ -45,8 +47,8 @@ import static org.hamcrest.Matchers.hasSize;
 /**
  * Binary operators between aggregations over a data stream that holds a downsampled backing index. There every metric
  * is a union of {@code double} (raw backing indices) and {@code aggregate_metric_double} (the downsampled one), which
- * the analyzer only resolves after the PromQL plan is translated. Folding both operands into one aggregate must still
- * bind the operator to each operand's value.
+ * the analyzer only resolves after the PromQL plan is translated. Folding both operands into one aggregate, joining them
+ * for vector matching and merging them for {@code or} must still bind the operator to each operand's value.
  */
 public class PromqlPlanDownsampledBinaryOperatorTests extends AbstractPromqlPlanOptimizerTests {
 
@@ -113,11 +115,67 @@ public class PromqlPlanDownsampledBinaryOperatorTests extends AbstractPromqlPlan
         assertOperand(operands.getLast(), Sum.class, "metric_b", true);
     }
 
-    /**
-     * Plans {@code promql} against a Prometheus remote-write data stream whose first backing index was downsampled: each
-     * metric is {@code double} in the raw backing index and {@code aggregate_metric_double} in the downsampled one.
-     */
+    /** The {@code _prometheus} API names the result column {@code value}, the name each operand's own value column has too. */
+    public void testBinaryAcrossAggregationsIntoValueColumnOverDownsampledIndex() {
+        LogicalPlan plan = planDownsampled("value", "ceil(sum(metric_a)) / sum(metric_b)");
+        assertThat(outputNames(plan), equalTo(List.of("value", "step")));
+        assertThat(countAggregates(singleOuterAggregate(plan), Sum.class), equalTo(2L));
+        List<Expression> operands = resolvedOperands(plan, Div.class);
+        assertOperand(operands.getFirst(), Sum.class, "metric_a", true);
+        assertOperand(operands.getLast(), Sum.class, "metric_b", false);
+    }
+
+    public void testVectorMatchingOnOverDownsampledIndex() {
+        LogicalPlan plan = planDownsampled("max by (hostname) (metric_a) / on (hostname) max by (hostname) (metric_b)");
+        assertThat(outputNames(plan), containsInAnyOrder("result", "step", "hostname"));
+        assertResolvedJoin(plan);
+        List<Expression> operands = resolvedOperands(plan, Div.class);
+        assertOperand(operands.getFirst(), Max.class, "metric_a", false);
+        assertOperand(operands.getLast(), Max.class, "metric_b", false);
+    }
+
+    public void testVectorMatchingGroupLeftOverDownsampledIndex() {
+        LogicalPlan plan = planDownsampled("sum by (hostname, job) (metric_a) / on (hostname) group_left sum by (hostname) (metric_b)");
+        assertThat(outputNames(plan), containsInAnyOrder("result", "step", "hostname", "job"));
+        assertResolvedJoin(plan);
+        List<Expression> operands = resolvedOperands(plan, Div.class);
+        assertOperand(operands.getFirst(), Sum.class, "metric_a", false);
+        assertOperand(operands.getLast(), Sum.class, "metric_b", false);
+    }
+
+    /** Operands over different label sets match like Prometheus does, through a join rather than a shared aggregate. */
+    public void testMismatchedLabelSetsOverDownsampledIndex() {
+        LogicalPlan plan = planDownsampled("sum by (hostname) (metric_a) / sum(metric_b)");
+        assertThat(outputNames(plan), containsInAnyOrder("result", "step", "hostname"));
+        assertResolvedJoin(plan);
+        List<Expression> operands = resolvedOperands(plan, Div.class);
+        assertOperand(operands.getFirst(), Sum.class, "metric_a", false);
+        assertOperand(operands.getLast(), Sum.class, "metric_b", false);
+    }
+
+    public void testOrOverDownsampledIndex() {
+        LogicalPlan plan = planDownsampled("sum(metric_a) or sum(metric_b)");
+        assertThat(outputNames(plan), equalTo(List.of("result", "step")));
+        List<UnionAll> unions = plan.collect(UnionAll.class);
+        assertThat(unions, hasSize(1));
+        UnionAll union = unions.getFirst();
+        Attribute value = union.output().stream().filter(a -> a.name().equals("result")).findFirst().orElseThrow();
+        assertThat(value.dataType(), equalTo(DataType.DOUBLE));
+        assertThat(union.children(), hasSize(2));
+        assertThat(metricsRead(union.children().getFirst()), equalTo(Set.of("metric_a")));
+        assertThat(metricsRead(union.children().getLast()), equalTo(Set.of("metric_b")));
+    }
+
     private LogicalPlan planDownsampled(String promql) {
+        return planDownsampled("result", promql);
+    }
+
+    /**
+     * Plans {@code promql} into {@code column} against a Prometheus remote-write data stream whose first backing index was
+     * downsampled: each metric is {@code double} in the raw backing index and {@code aggregate_metric_double} in the
+     * downsampled one.
+     */
+    private LogicalPlan planDownsampled(String column, String promql) {
         assumeTrue("requires implicit aggregate_metric_double casting", EsqlCapabilities.Cap.AGGREGATE_METRIC_DOUBLE_V0.isEnabled());
         EsField hostname = dimension("hostname");
         EsField job = dimension("job");
@@ -147,7 +205,8 @@ public class PromqlPlanDownsampledBinaryOperatorTests extends AbstractPromqlPlan
             Map.of(),
             Map.of()
         );
-        LogicalPlan analyzed = tsAnalyzer().addIndex(index).query("PROMQL index=" + DATA_STREAM + " step=1m result=(" + promql + ")");
+        LogicalPlan analyzed = tsAnalyzer().addIndex(index)
+            .query("PROMQL index=" + DATA_STREAM + " step=1m " + column + "=(" + promql + ")");
         return logicalOptimizerWithLatestVersion.optimize(analyzed);
     }
 
@@ -168,6 +227,18 @@ public class PromqlPlanDownsampledBinaryOperatorTests extends AbstractPromqlPlan
         List<Aggregate> outer = plan.collect(Aggregate.class).stream().filter(a -> a instanceof TimeSeriesAggregate == false).toList();
         assertThat("both operands should fold into a single outer Aggregate", outer, hasSize(1));
         return outer.getFirst();
+    }
+
+    /**
+     * The operands match through a single join, which carries the build side's value as a resolved column: the physical plan
+     * reads the added fields, not the join's output.
+     */
+    private static void assertResolvedJoin(LogicalPlan plan) {
+        List<HashJoin> joins = plan.collect(HashJoin.class);
+        assertThat(joins, hasSize(1));
+        List<Attribute> added = joins.getFirst().addedFields();
+        assertTrue(added.toString(), added.stream().allMatch(Attribute::resolved));
+        assertTrue(added.toString(), added.stream().anyMatch(a -> a.dataType() == DataType.DOUBLE));
     }
 
     private static long countAggregates(Aggregate aggregate, Class<?> function) {
@@ -199,14 +270,27 @@ public class PromqlPlanDownsampledBinaryOperatorTests extends AbstractPromqlPlan
     /** One side of the operator reads only {@code metric}, through {@code aggregate}, under {@code ceil} or not. */
     private static void assertOperand(Expression operand, Class<?> aggregate, String metric, boolean ceil) {
         Set<String> metrics = new TreeSet<>();
-        operand.forEachDown(FieldAttribute.class, field -> {
-            if (field.fieldName().string().startsWith("metric_")) {
-                metrics.add(field.fieldName().string());
-            }
-        });
+        operand.forEachDown(FieldAttribute.class, field -> addMetric(field, metrics));
         assertThat(operand.toString(), metrics, equalTo(Set.of(metric)));
         assertTrue(operand.toString(), operand.anyMatch(aggregate::isInstance));
         assertThat(operand.toString(), operand.anyMatch(Ceil.class::isInstance), equalTo(ceil));
+    }
+
+    /** The metrics a plan aggregates. Its relation lists every field, so only the aggregates tell which ones it reads. */
+    private static Set<String> metricsRead(LogicalPlan plan) {
+        Set<String> metrics = new TreeSet<>();
+        for (Aggregate aggregate : plan.collect(Aggregate.class)) {
+            for (Expression expression : aggregate.aggregates()) {
+                expression.forEachDown(FieldAttribute.class, field -> addMetric(field, metrics));
+            }
+        }
+        return metrics;
+    }
+
+    private static void addMetric(FieldAttribute field, Set<String> metrics) {
+        if (field.fieldName().string().startsWith("metric_")) {
+            metrics.add(field.fieldName().string());
+        }
     }
 
     private static <T> List<T> binaryOperators(LogicalPlan plan, Class<T> operator) {

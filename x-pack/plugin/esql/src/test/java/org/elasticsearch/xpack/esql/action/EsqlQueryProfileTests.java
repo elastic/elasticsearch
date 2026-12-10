@@ -156,6 +156,38 @@ public class EsqlQueryProfileTests extends AbstractWireSerializingTestCase<EsqlQ
         assertThat(toJson(new EsqlQueryProfile()), containsString("\"planning_cpu_nanos\":0"));
     }
 
+    /**
+     * Like {@code planning_cpu_nanos}, the CPU is one of the four billed CPU components, and its wall time is what it is compared
+     * with: a zero must be told from an absent field.
+     */
+    public void testSplitDiscoveryTimesAreAlwaysEmitted() throws IOException {
+        // a query that reads no external source, or whose split discovery costs nothing (e.g. Parquet answered from the footer)
+        EsqlQueryProfile none = new EsqlQueryProfile();
+        assertEquals(0L, none.splitDiscoveryCpuNanos());
+        assertEquals(0L, none.splitDiscoveryNanos());
+        String zeros = toJson(none);
+        assertThat(zeros, containsString("\"split_discovery_cpu_nanos\":0"));
+        assertThat(zeros, containsString("\"split_discovery_nanos\":0"));
+
+        EsqlQueryProfile withTimes = new EsqlQueryProfile();
+        withTimes.addSplitDiscoveryCpuNanos(12L);
+        withTimes.addSplitDiscoveryNanos(34L);
+        String json = toJson(withTimes);
+        assertThat(json, containsString("\"split_discovery_cpu_nanos\":12"));
+        assertThat(json, containsString("\"split_discovery_nanos\":34"));
+    }
+
+    /** A coordinator that gets the profile of an older node reads 0 for the field, and writes the 0. */
+    public void testSplitDiscoveryCpuNanosNotSentToOlderNodesIsEmittedAsZero() throws IOException {
+        EsqlQueryProfile profile = createTestInstance();
+        TransportVersion older = TransportVersionUtils.randomVersionNotSupporting(
+            TransportVersion.fromName("esql_split_discovery_cpu_nanos")
+        );
+        EsqlQueryProfile copy = copyInstance(profile, older);
+        assertEquals(0L, copy.splitDiscoveryCpuNanos());
+        assertThat(toJson(copy), containsString("\"split_discovery_cpu_nanos\":0"));
+    }
+
     public void testPlanningCpuNanosNotSentToOlderNodes() throws IOException {
         EsqlQueryProfile profile = createTestInstance();
         TransportVersion older = TransportVersionUtils.randomVersionNotSupporting(EsqlQueryProfile.ESQL_PLANNING_CPU_NANOS);

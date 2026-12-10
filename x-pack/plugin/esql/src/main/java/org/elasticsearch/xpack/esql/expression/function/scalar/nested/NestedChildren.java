@@ -7,13 +7,14 @@
 package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 
 import org.apache.lucene.index.IndexReader;
-import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.join.BitSetProducer;
 import org.apache.lucene.util.BitSet;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.lucene.search.Queries;
+import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.DocVector;
+import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.lucene.AlwaysReferencedIndexedByShardId;
@@ -56,8 +57,15 @@ import java.util.stream.IntStream;
  * operator, so each driver needs its own instance.
  */
 public final class NestedChildren implements Releasable {
-    /** Children per page, so a parent with many objects does not need them all in memory at once. */
+    static final String BREAKER_LABEL = "nested_children";
+
+    /** Children {@link #read} gives its consumer in one page. */
     static final int PAGE_SIZE = 1024;
+
+    private static final int MIN_BUFFER_ROWS = 16;
+
+    /** Rows an {@link Expansion} takes between checks for cancellation, as {@link #read} checks once per {@link #PAGE_SIZE} children. */
+    private static final int CANCELLATION_CHECK_ROWS = PAGE_SIZE;
 
     /**
      * One shard's filters selecting parents and the children of this nested field, both {@code null} where it is not mapped.
@@ -68,9 +76,10 @@ public final class NestedChildren implements Releasable {
     public record Factory(IndexedByShardId<Shard> shards, @Nullable ValuesSourceReaderOperator.Factory reader) {
         public NestedChildren get(DriverContext context) {
             if (reader == null) {
-                return new NestedChildren(context, shards, null, 0);
+                return new NestedChildren(context, shards, null, new ElementType[0]);
             }
-            return new NestedChildren(context, shards, (ValuesSourceReaderOperator) reader.get(context), reader.fields().size());
+            ElementType[] types = reader.fields().stream().map(ValuesSourceReaderOperator.FieldInfo::type).toArray(ElementType[]::new);
+            return new NestedChildren(context, shards, (ValuesSourceReaderOperator) reader.get(context), types);
         }
     }
 
@@ -173,7 +182,8 @@ public final class NestedChildren implements Releasable {
         );
         return new Factory(
             shards,
-            // A page of PAGE_SIZE children can still hold more bytes than a page may, so the reader splits it like any other
+            // The reader splits the children of a chunk that hold more bytes than a page may when they are in one segment and their
+            // docs do not decrease. Otherwise it loads the chunk in one page, which still has at most as many rows as the chunk.
             new ValuesSourceReaderOperator.Factory(
                 settings.valuesLoadingJumboSize(),
                 infos,
@@ -218,14 +228,29 @@ public final class NestedChildren implements Releasable {
     private final IndexedByShardId<Shard> shards;
     @Nullable
     private final ValuesSourceReaderOperator reader;
-    /** Block 0 of each loaded page is the parent positions and the child fields follow it. */
-    private final int[] projection;
+    /** The reader still holds children of an expansion that was closed before it read them. */
+    private boolean readerBusy;
+    private final ElementType[] types;
+    /** Block 0 of each page the reader gives is the child documents and the child fields follow it. */
+    private final int[] fieldsProjection;
+    /** Block 0 of each page {@link #read} loads is the parent positions and the child fields follow it. */
+    private final int[] readProjection;
+    @Nullable
+    private Buffers buffers;
+    private boolean expanding;
 
-    private NestedChildren(DriverContext context, IndexedByShardId<Shard> shards, @Nullable ValuesSourceReaderOperator reader, int fields) {
+    private NestedChildren(
+        DriverContext context,
+        IndexedByShardId<Shard> shards,
+        @Nullable ValuesSourceReaderOperator reader,
+        ElementType[] types
+    ) {
         this.context = context;
         this.shards = shards;
         this.reader = reader;
-        this.projection = IntStream.range(1, 2 + fields).toArray();
+        this.types = types;
+        this.fieldsProjection = IntStream.range(1, 1 + types.length).toArray();
+        this.readProjection = IntStream.range(1, 2 + types.length).toArray();
     }
 
     /**
@@ -262,13 +287,11 @@ public final class NestedChildren implements Releasable {
                 if (shard.children() == null || parent == 0) {
                     continue;
                 }
-                LeafReaderContext leaf = shard.reader().leaves().get(segment);
-                BitSet children = shard.children().getBitSet(leaf);
+                BitSet children = childBits(shard, segment);
                 if (children == null) {
                     continue;
                 }
-                int first = shard.parents().getBitSet(leaf).prevSetBit(parent - 1) + 1;
-                int child = children.nextSetBit(first);
+                int child = firstChild(shard, segment, children, parent);
                 while (child < parent && keepReading.test(p)) {
                     shardIds[count] = shardId;
                     segments[count] = segment;
@@ -310,15 +333,7 @@ public final class NestedChildren implements Releasable {
             segmentVector = blockFactory.newIntArrayVector(Arrays.copyOf(segments, count), count);
             docVector = blockFactory.newIntArrayVector(Arrays.copyOf(docs, count), count);
             positionVector = blockFactory.newIntArrayVector(Arrays.copyOf(positions, count), count);
-            // The parent page holds the shards while its children are read. A parent repeated by a join or an expansion
-            // repeats its children.
-            children = new DocVector(
-                AlwaysReferencedIndexedByShardId.INSTANCE,
-                shardVector,
-                segmentVector,
-                docVector,
-                DocVector.config().mayContainDuplicates(mayContainDuplicates)
-            );
+            children = childDocs(shardVector, segmentVector, docVector, mayContainDuplicates);
             shardVector = segmentVector = docVector = null;
             Page input = new Page(children.asBlock(), positionVector.asBlock());
             children = null;
@@ -326,7 +341,7 @@ public final class NestedChildren implements Releasable {
             if (reader == null) {
                 Page counted;
                 try {
-                    counted = input.projectBlocks(projection);
+                    counted = input.projectBlocks(readProjection);
                 } finally {
                     input.releaseBlocks();
                 }
@@ -337,7 +352,7 @@ public final class NestedChildren implements Releasable {
             for (Page out = reader.getOutput(); out != null; out = reader.getOutput()) {
                 Page loaded;
                 try {
-                    loaded = out.projectBlocks(projection);
+                    loaded = out.projectBlocks(readProjection);
                 } finally {
                     out.releaseBlocks();
                 }
@@ -348,6 +363,32 @@ public final class NestedChildren implements Releasable {
         }
     }
 
+    /** The bitset of the child documents in {@code segment} of {@code shard}, or {@code null} when it has none. */
+    @Nullable
+    private static BitSet childBits(Shard shard, int segment) throws IOException {
+        return shard.children().getBitSet(shard.reader().leaves().get(segment));
+    }
+
+    /** The first child document of the parent {@code parentDoc}, or a doc id at or after it when the parent has none. */
+    private static int firstChild(Shard shard, int segment, BitSet children, int parentDoc) throws IOException {
+        int first = shard.parents().getBitSet(shard.reader().leaves().get(segment)).prevSetBit(parentDoc - 1) + 1;
+        return children.nextSetBit(first);
+    }
+
+    /**
+     * The parent page holds the shards while its children are read. A parent repeated by a join or an expansion repeats
+     * its children.
+     */
+    private static DocVector childDocs(IntVector shards, IntVector segments, IntVector docs, boolean mayContainDuplicates) {
+        return new DocVector(
+            AlwaysReferencedIndexedByShardId.INSTANCE,
+            shards,
+            segments,
+            docs,
+            DocVector.config().mayContainDuplicates(mayContainDuplicates)
+        );
+    }
+
     private static void accept(Page page, Consumer<Page> consumer) {
         try {
             consumer.accept(page);
@@ -356,8 +397,378 @@ public final class NestedChildren implements Releasable {
         }
     }
 
+    /**
+     * A page of rows {@link Expansion#next} gives: row {@code i} of the page belongs to the parent at position
+     * {@code positions[offset + i]}. {@code fields} holds a block of {@code count} rows for each child field and is owned
+     * by the caller. {@code positions} is only valid until the next call to {@link Expansion#next}.
+     */
+    record Rows(int[] positions, int offset, int count, Block[] fields) {}
+
+    /**
+     * Expands the parents of {@code parents} into at most {@code maxRows} rows per call, one row per child in parent order,
+     * and one row of nulls for a parent without children. It keeps its place in the parents, so a parent with more
+     * children than {@code maxRows} is read over several calls. Only one expansion is open at a time, and its buffers are
+     * reused by the next one.
+     */
+    Expansion expand(DocVector parents, int maxRows) {
+        parents.ensureAttached("NESTED");
+        if (maxRows < 1) {
+            throw new IllegalArgumentException("maxRows must be positive but was [" + maxRows + "]");
+        }
+        if (expanding) {
+            throw new IllegalStateException("the previous expansion is still open");
+        }
+        if (readerBusy) {
+            throw new IllegalStateException("the previous expansion was closed before the reader gave all its children");
+        }
+        if (buffers == null) {
+            buffers = new Buffers();
+        }
+        expanding = true;
+        return new Expansion(parents, maxRows, buffers);
+    }
+
+    /** The arrays an {@link Expansion} fills, which grow with the rows it takes and stay reserved on the breaker until this is closed. */
+    private final class Buffers implements Releasable {
+        private static final int ARRAYS = 5;
+
+        private long reserved;
+        /** Parent position of each row of the batch. */
+        private int[] rowParents = new int[0];
+        /** Index in {@link #docs} of the child each row of the batch holds, or -1 for the row of a parent without children. */
+        private int[] rowChildren = new int[0];
+        private int[] childShards = new int[0];
+        private int[] childSegments = new int[0];
+        private int[] docs = new int[0];
+
+        int capacity() {
+            return rowParents.length;
+        }
+
+        void grow(int rows) {
+            long replacement = (long) ARRAYS * rows * Integer.BYTES;
+            long replaced = (long) ARRAYS * capacity() * Integer.BYTES;
+            context.breaker().addEstimateBytesAndMaybeBreak(replacement, BREAKER_LABEL);
+            boolean grown = false;
+            try {
+                int[] grownParents = Arrays.copyOf(rowParents, rows);
+                int[] grownChildren = Arrays.copyOf(rowChildren, rows);
+                int[] grownShards = Arrays.copyOf(childShards, rows);
+                int[] grownSegments = Arrays.copyOf(childSegments, rows);
+                int[] grownDocs = Arrays.copyOf(docs, rows);
+                rowParents = grownParents;
+                rowChildren = grownChildren;
+                childShards = grownShards;
+                childSegments = grownSegments;
+                docs = grownDocs;
+                grown = true;
+            } finally {
+                if (grown) {
+                    context.breaker().addWithoutBreaking(-replaced);
+                    reserved += replacement - replaced;
+                } else {
+                    context.breaker().addWithoutBreaking(-replacement);
+                }
+            }
+        }
+
+        @Override
+        public void close() {
+            context.breaker().addWithoutBreaking(-reserved);
+            reserved = 0;
+        }
+    }
+
+    final class Expansion implements Releasable {
+        private DocVector parents;
+        private final int maxRows;
+        private final Buffers buffers;
+        private int[] rowParents;
+        private int[] rowChildren;
+        private int[] childShards;
+        private int[] childSegments;
+        private int[] docs;
+        private int rows;
+        private int children;
+        private int nextRow;
+        private int pendingChildren;
+        private boolean closed;
+
+        private int parent;
+        private boolean entered;
+        @Nullable
+        private BitSet siblings;
+        private int parentDoc;
+        private int nextChild;
+        private int shardId;
+        private int segment;
+
+        private Expansion(DocVector parents, int maxRows, Buffers buffers) {
+            this.parents = parents;
+            this.maxRows = maxRows;
+            this.buffers = buffers;
+            useBuffers();
+        }
+
+        private void useBuffers() {
+            this.rowParents = buffers.rowParents;
+            this.rowChildren = buffers.rowChildren;
+            this.childShards = buffers.childShards;
+            this.childSegments = buffers.childSegments;
+            this.docs = buffers.docs;
+        }
+
+        boolean hasNext() {
+            return closed == false && (nextRow < rows || parent < parents.getPositionCount());
+        }
+
+        /**
+         * The next rows, at most {@code maxRows} of them, fewer when the reader splits the children it loaded into several pages.
+         */
+        Rows next() {
+            context.checkForEarlyTermination();
+            if (nextRow == rows) {
+                fill();
+            }
+            int start = nextRow;
+            if (reader == null) {
+                nextRow = rows;
+                return new Rows(rowParents, start, rows - start, new Block[0]);
+            }
+            if (pendingChildren == 0) {
+                nextRow = rows;
+                return new Rows(rowParents, start, rows - start, nulls(rows - start));
+            }
+            Page loaded = loadNext();
+            try {
+                int available = loaded.getPositionCount();
+                int end = start;
+                for (int taken = 0; end < rows && (rowChildren[end] < 0 || taken < available); end++) {
+                    if (rowChildren[end] >= 0) {
+                        taken++;
+                    }
+                }
+                pendingChildren -= available;
+                nextRow = end;
+                Block[] fields = fields(loaded, start, end);
+                loaded = null;
+                return new Rows(rowParents, start, end - start, fields);
+            } finally {
+                if (loaded != null) {
+                    loaded.releaseBlocks();
+                }
+            }
+        }
+
+        private Block[] nulls(int count) {
+            Block[] nulls = new Block[types.length];
+            try {
+                for (int f = 0; f < nulls.length; f++) {
+                    nulls[f] = context.blockFactory().newConstantNullBlock(count);
+                }
+                Block[] result = nulls;
+                nulls = null;
+                return result;
+            } finally {
+                if (nulls != null) {
+                    Releasables.closeExpectNoException(nulls);
+                }
+            }
+        }
+
+        /** The fields of rows {@code start} to {@code end}, which take their children from {@code loaded} in order. */
+        private Block[] fields(Page loaded, int start, int end) {
+            int count = end - start;
+            if (count == loaded.getPositionCount()) {
+                Block[] blocks = new Block[types.length];
+                for (int f = 0; f < blocks.length; f++) {
+                    blocks[f] = loaded.getBlock(f);
+                    blocks[f].incRef();
+                }
+                loaded.releaseBlocks();
+                return blocks;
+            }
+            Block.Builder[] builders = new Block.Builder[types.length];
+            Block[] blocks = new Block[types.length];
+            try {
+                for (int f = 0; f < builders.length; f++) {
+                    builders[f] = types[f].newBlockBuilder(count, context.blockFactory());
+                }
+                int from = 0;
+                for (int row = start; row < end;) {
+                    if (rowChildren[row] < 0) {
+                        for (Block.Builder builder : builders) {
+                            builder.appendNull();
+                        }
+                        row++;
+                        continue;
+                    }
+                    int run = row;
+                    while (row < end && rowChildren[row] >= 0) {
+                        row++;
+                    }
+                    for (int f = 0; f < builders.length; f++) {
+                        builders[f].copyFrom(loaded.getBlock(f), from, from + row - run);
+                    }
+                    from += row - run;
+                }
+                for (int f = 0; f < blocks.length; f++) {
+                    blocks[f] = builders[f].build();
+                }
+                loaded.releaseBlocks();
+                Block[] result = blocks;
+                blocks = null;
+                return result;
+            } finally {
+                Releasables.closeExpectNoException(builders);
+                if (blocks != null) {
+                    Releasables.closeExpectNoException(blocks);
+                }
+            }
+        }
+
+        private Page loadNext() {
+            Page out = reader.getOutput();
+            if (out == null) {
+                throw new IllegalStateException("the reader gave fewer children than were asked for");
+            }
+            try {
+                return out.projectBlocks(fieldsProjection);
+            } finally {
+                out.releaseBlocks();
+            }
+        }
+
+        /**
+         * Takes the rows of the next {@code maxRows} children and parents without children, and hands the children to the reader.
+         * A parent is split across batches only when it has more than {@code maxRows} children. It then starts a batch of its own, and
+         * the batch holding its last children ends with it, so it never shares a batch with another parent. A runtime field under the
+         * nested path is read from the parent, and the reader keeps that value only while consecutive children share their parent.
+         */
+        private void fill() {
+            boolean resumed = entered;
+            int parentStartRows = 0;
+            int parentStartChildren = 0;
+            rows = 0;
+            children = 0;
+            nextRow = 0;
+            try {
+                while (rows < maxRows && parent < parents.getPositionCount()) {
+                    if (rows > 0 && rows % CANCELLATION_CHECK_ROWS == 0) {
+                        context.checkForEarlyTermination();
+                    }
+                    if (entered == false) {
+                        if (resumed) {
+                            break;
+                        }
+                        enter();
+                        parentStartRows = rows;
+                        parentStartChildren = children;
+                    }
+                    if (rows == rowParents.length) {
+                        buffers.grow(Math.min(maxRows, Math.max(MIN_BUFFER_ROWS, rows * 2)));
+                        useBuffers();
+                    }
+                    rowParents[rows] = parent;
+                    if (siblings == null) {
+                        rowChildren[rows++] = -1;
+                        parent++;
+                        entered = false;
+                        continue;
+                    }
+                    rowChildren[rows++] = children;
+                    childShards[children] = shardId;
+                    childSegments[children] = segment;
+                    docs[children++] = nextChild;
+                    nextChild = siblings.nextSetBit(nextChild + 1);
+                    if (nextChild >= parentDoc) {
+                        parent++;
+                        entered = false;
+                    }
+                }
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            if (entered && parentStartRows > 0) {
+                rows = parentStartRows;
+                children = parentStartChildren;
+                entered = false;
+            }
+            pendingChildren = children;
+            if (reader != null && children > 0) {
+                feed();
+            }
+        }
+
+        /** Finds the first child of the parent at {@link #parent}, if it has one. */
+        private void enter() throws IOException {
+            entered = true;
+            siblings = null;
+            shardId = parents.shards().getInt(parent);
+            segment = parents.segments().getInt(parent);
+            parentDoc = parents.docs().getInt(parent);
+            Shard shard = shards.get(shardId);
+            if (shard.children() == null || parentDoc == 0) {
+                return;
+            }
+            BitSet bits = childBits(shard, segment);
+            if (bits == null) {
+                return;
+            }
+            int child = firstChild(shard, segment, bits, parentDoc);
+            if (child < parentDoc) {
+                siblings = bits;
+                nextChild = child;
+            }
+        }
+
+        private void feed() {
+            BlockFactory blockFactory = context.blockFactory();
+            IntVector shardVector = null;
+            IntVector segmentVector = null;
+            IntVector docVector = null;
+            DocVector childDocs = null;
+            try {
+                shardVector = sameOrArray(childShards);
+                segmentVector = sameOrArray(childSegments);
+                docVector = blockFactory.newIntArrayVector(Arrays.copyOf(docs, children), children);
+                childDocs = childDocs(shardVector, segmentVector, docVector, parents.mayContainDuplicates());
+                shardVector = segmentVector = docVector = null;
+                Page input = new Page(childDocs.asBlock());
+                childDocs = null;
+                reader.addInput(input);
+            } finally {
+                Releasables.closeExpectNoException(shardVector, segmentVector, docVector, childDocs);
+            }
+        }
+
+        /**
+         * The first {@link #children} of {@code values}, as a constant vector when they are all the same. The reader only
+         * splits the children it loads into pages of bounded bytes when their shards and segments are constant and their
+         * docs do not decrease.
+         */
+        private IntVector sameOrArray(int[] values) {
+            for (int i = 1; i < children; i++) {
+                if (values[i] != values[0]) {
+                    return context.blockFactory().newIntArrayVector(Arrays.copyOf(values, children), children);
+                }
+            }
+            return context.blockFactory().newConstantIntVector(values[0], children);
+        }
+
+        @Override
+        public void close() {
+            if (closed == false) {
+                closed = true;
+                expanding = false;
+                parents = null;
+                readerBusy = reader != null && pendingChildren > 0;
+            }
+        }
+    }
+
     @Override
     public void close() {
-        Releasables.close(reader);
+        Releasables.close(buffers, reader);
     }
 }

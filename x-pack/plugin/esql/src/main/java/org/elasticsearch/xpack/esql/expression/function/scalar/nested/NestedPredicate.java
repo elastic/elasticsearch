@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
@@ -30,6 +31,8 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlConfigurationFunction;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.plan.QueryPlan;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
@@ -43,10 +46,10 @@ import java.util.Map;
 import java.util.Objects;
 
 /**
- * A {@link NestedAny} lowered to one boolean per parent. Its only child is the predicate body, whose child fields are loaded
- * from the child documents. The parent {@code _doc} stays on the page through
- * {@link org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LoadNestedFromIndex} rather than as a column the
- * query names.
+ * A {@link NestedAny} lowered to one boolean per parent, {@code null} where no child is {@code true} and one is {@code null}. Its
+ * only child is the predicate body, whose child fields are loaded from the child documents. The parent {@code _doc} stays on the
+ * page through {@link org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LoadNestedFromIndex} rather than as a column
+ * the query names.
  */
 public final class NestedPredicate extends EsqlConfigurationFunction {
     public static final TransportVersion VERSION = TransportVersion.fromName("esql_nested_any");
@@ -64,7 +67,8 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
     /**
      * The nested query this predicate is exactly equivalent to on the shards of the node that plans it, or {@code null}.
      * With it the predicate is evaluated by Lucene, which stops at a parent's first matching child, instead of reading the
-     * children. It is not serialized: each node decides from its own shards.
+     * children. Lucene cannot tell a parent whose children are all {@code false} from one with a {@code null} child, so it is only
+     * set where that makes no difference to the result. It is not serialized: each node decides from its own shards.
      */
     @Nullable
     private final QueryBuilder queryBuilder;
@@ -183,9 +187,17 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
         return DataType.BOOLEAN;
     }
 
+    /**
+     * Never {@code null} only for a body that gives every child exactly one non-{@code null} boolean. A body that is never
+     * {@code null} can still give a child several values, as a boolean list or {@code COALESCE} over a multivalued field does,
+     * and the reduction makes that child unknown.
+     */
     @Override
     public Nullability nullable() {
-        return Nullability.FALSE;
+        boolean oneValuePerChild = body instanceof IsNull
+            || body instanceof IsNotNull
+            || (body instanceof Literal literal && literal.value() instanceof Boolean);
+        return oneValuePerChild ? Nullability.FALSE : Nullability.TRUE;
     }
 
     @Override

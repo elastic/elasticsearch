@@ -32,7 +32,7 @@ public class UnsupportedAttributeTests extends AbstractNamedExpressionSerializat
         UnsupportedEsField field = randomUnsupportedEsField(4);
         String customMessage = randomBoolean() ? null : randomAlphaOfLength(9);
         NameId id = new NameId();
-        return new UnsupportedAttribute(Source.EMPTY, qualifier, name, field, customMessage, id);
+        return new UnsupportedAttribute(Source.EMPTY, qualifier, name, field, customMessage, id, randomBoolean());
     }
 
     @Override
@@ -43,23 +43,29 @@ public class UnsupportedAttributeTests extends AbstractNamedExpressionSerializat
         UnsupportedEsField field = instance.field();
         String customMessage = instance.hasCustomMessage() ? instance.unresolvedMessage() : null;
         NameId id = instance.id();
-        boolean alwaysNull = instance.isAlwaysNull();
-        switch (between(0, 5)) {
+        switch (between(0, 4)) {
             case 0 -> qualifier = randomAlphaOfLength(qualifier == null ? 3 : qualifier.length() + 1);
             case 1 -> name = randomAlphaOfLength(name.length() + 1);
             case 2 -> field = randomValueOtherThan(field, () -> randomUnsupportedEsField(4));
             case 3 -> customMessage = randomValueOtherThan(customMessage, () -> randomBoolean() ? null : randomAlphaOfLength(9));
             case 4 -> id = new NameId();
-            case 5 -> alwaysNull = alwaysNull == false;
         }
-        return new UnsupportedAttribute(source, qualifier, name, field, customMessage, id, alwaysNull);
+        return new UnsupportedAttribute(source, qualifier, name, field, customMessage, id, instance.isAlwaysNull());
     }
 
     public void testSerializationDoesNotCarryAlwaysNull() throws IOException {
         UnsupportedAttribute attribute = randomUnsupportedAttribute().withAlwaysNull(true);
         UnsupportedAttribute copy = copyInstance(attribute);
         assertThat(copy.isAlwaysNull(), is(false));
-        assertThat(copy, equalTo(attribute.withAlwaysNull(false)));
+        assertThat(copy, equalTo(attribute));
+    }
+
+    public void testEqualsAndHashCodeIgnoreAlwaysNull() {
+        UnsupportedAttribute attribute = randomUnsupportedAttribute();
+        UnsupportedAttribute flipped = attribute.withAlwaysNull(attribute.isAlwaysNull() == false);
+        assertThat(flipped.isAlwaysNull(), is(attribute.isAlwaysNull() == false));
+        assertThat(flipped, equalTo(attribute));
+        assertThat(flipped.hashCode(), is(attribute.hashCode()));
     }
 
     public void testCloneHelpersPreserveAlwaysNull() {
@@ -74,7 +80,7 @@ public class UnsupportedAttributeTests extends AbstractNamedExpressionSerializat
         boolean other = attribute.isAlwaysNull() == false;
         UnsupportedAttribute changed = attribute.withAlwaysNull(other);
         assertThat(changed.isAlwaysNull(), is(other));
-        assertThat(changed.withAlwaysNull(attribute.isAlwaysNull()), equalTo(attribute));
+        assertThat(changed.withAlwaysNull(attribute.isAlwaysNull()).isAlwaysNull(), is(attribute.isAlwaysNull()));
         assertThat(attribute.withAlwaysNull(attribute.isAlwaysNull()), is(sameInstance(attribute)));
     }
 

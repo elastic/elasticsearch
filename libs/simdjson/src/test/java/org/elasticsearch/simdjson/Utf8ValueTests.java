@@ -32,13 +32,21 @@ public class Utf8ValueTests extends ESTestCase {
         assertArrayEquals(Arrays.copyOfRange(source, offset, offset + length), Arrays.copyOfRange(dst, dstOffset, dstOffset + length));
     }
 
+    public void testRawValueBoundedRightAfterItsClosingQuoteUnescapesWhileCopying() {
+        assertRawValueUnescapesWhileCopying("");
+    }
+
+    public void testRawValueBoundedPastWhitespaceAfterItsClosingQuoteUnescapesWhileCopying() {
+        assertRawValueUnescapesWhileCopying(" \n\t");
+    }
+
     /** A raw value bounded as the walker bounds it, up to the structural character after the string, whitespace included. */
-    public void testRawValueUnescapesWhileCopying() {
+    private void assertRawValueUnescapesWhileCopying(String whitespace) {
         assumeTrue("raw values are copied by simdjson's string parser", SimdJsonSupport.isSupported());
         StringBuilder expected = new StringBuilder();
         StringBuilder json = new StringBuilder();
         appendRandomStringContent(expected, json);
-        String after = randomFrom("", " ", "\n  ") + randomFrom(",", "}", "]") + randomAlphaOfLength(between(0, 70));
+        String after = whitespace + randomFrom(",", "}", "]") + randomAlphaOfLength(between(0, 70));
         assertNull(
             copyMismatch(
                 expected.toString(),
@@ -51,13 +59,21 @@ public class Utf8ValueTests extends ESTestCase {
         );
     }
 
-    public void testRawValueThrowsOnMalformedEscape() {
+    public void testRawValueThrowsOnUnknownEscape() {
+        assertRawValueThrows("\\q" + randomAlphaOfLength(between(0, 70)));
+    }
+
+    public void testRawValueThrowsOnUnicodeEscapeWithANonHexDigit() {
+        assertRawValueThrows("\\u12G4" + randomAlphaOfLength(between(0, 70)));
+    }
+
+    public void testRawValueThrowsOnUnicodeEscapeCutShortByTheClosingQuote() {
+        assertRawValueThrows("\\u12");
+    }
+
+    private void assertRawValueThrows(String malformedTail) {
         assumeTrue("raw values are copied by simdjson's string parser", SimdJsonSupport.isSupported());
-        String json = randomAlphaOfLength(between(0, 70)) + randomFrom(
-            "\\q" + randomAlphaOfLength(between(0, 70)),
-            "\\u12G4" + randomAlphaOfLength(between(0, 70)),
-            "\\u12" // cut short by the closing quote
-        );
+        String json = randomAlphaOfLength(between(0, 70)) + malformedTail;
         byte[] buffer = ('"' + json + "\",").getBytes(UTF_8);
         Utf8Value value = new RawJsonUtf8Value(buffer, 0, json.length());
         byte[] dst = new byte[value.maxLength() + SimdJsonSupport.DESTINATION_PADDING];

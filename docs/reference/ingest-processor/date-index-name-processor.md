@@ -1,5 +1,8 @@
 ---
 navigation_title: "Date index name"
+applies_to:
+  stack: ga
+  serverless: ga
 mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/date-index-name-processor.html
 ---

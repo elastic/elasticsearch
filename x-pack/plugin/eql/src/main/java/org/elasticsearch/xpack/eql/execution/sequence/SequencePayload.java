@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.eql.execution.sequence;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.search.SearchHit;
+import org.elasticsearch.xpack.eql.action.EqlClusterShards;
 import org.elasticsearch.xpack.eql.action.EqlSearchResponse;
 import org.elasticsearch.xpack.eql.action.EqlSearchResponse.Event;
 import org.elasticsearch.xpack.eql.execution.payload.AbstractPayload;
@@ -26,9 +27,10 @@ class SequencePayload extends AbstractPayload {
         List<List<SearchHit>> docs,
         boolean timedOut,
         TimeValue timeTook,
-        List<ShardSearchFailure> shardFailures
+        List<ShardSearchFailure> shardFailures,
+        List<EqlClusterShards> clusterShards
     ) {
-        super(timedOut, timeTook, shardFailures);
+        super(timedOut, timeTook, shardFailures, clusterShards);
         values = new ArrayList<>(sequences.size());
 
         for (int i = 0; i < sequences.size(); i++) {
@@ -40,7 +42,7 @@ class SequencePayload extends AbstractPayload {
                     events.add(Event.MISSING_EVENT);
                 } else {
                     try {
-                        // Event(SearchHit) retains _source; decRef only releases the hit wrapper.
+                        // Event(SearchHit) owns _source and fetch fields; then release the hit.
                         events.add(new Event(hit));
                     } finally {
                         hit.decRef();

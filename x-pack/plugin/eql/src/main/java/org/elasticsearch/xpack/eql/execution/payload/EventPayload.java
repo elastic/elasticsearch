@@ -11,6 +11,7 @@ import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.SearchHits;
+import org.elasticsearch.xpack.eql.action.EqlClusterShards;
 import org.elasticsearch.xpack.eql.action.EqlSearchResponse.Event;
 
 import java.util.ArrayList;
@@ -21,7 +22,7 @@ public class EventPayload extends AbstractPayload {
     private final List<Event> values;
 
     public EventPayload(SearchResponse response, List<ShardSearchFailure> failures) {
-        super(response.isTimedOut(), response.getTook(), failures);
+        super(response.isTimedOut(), response.getTook(), failures, EqlClusterShards.from(response));
 
         SearchHits hits = response.getHits();
         values = new ArrayList<>(hits.getHits().length);

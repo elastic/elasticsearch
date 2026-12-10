@@ -1,5 +1,8 @@
 ---
 navigation_title: "Set security user"
+applies_to:
+  stack: ga
+  serverless: ga
 mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/ingest-node-set-security-user-processor.html
 ---

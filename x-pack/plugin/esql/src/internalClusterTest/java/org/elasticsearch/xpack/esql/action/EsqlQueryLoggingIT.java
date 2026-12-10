@@ -57,6 +57,9 @@ import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_INDICES;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_PARAMS;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_QUERY;
+import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESOURCES_CPU;
+import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESOURCES_LOAD;
+import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESOURCES_WAIT;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESULT_COUNT;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_SHARDS;
 import static org.elasticsearch.test.ActivityLoggingUtils.assertMessageFailure;
@@ -139,6 +142,16 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
             () -> run(PreparedEsqlQueryRequest.analyzeOnly(parser.parse(failing, new QueryParams(), inferenceSettings), failing))
         );
         assertNull(appender.getLastEventAndReset());
+    }
+
+    /** A request refused before its query has an execution info is logged with just the error. */
+    public void testLoggingRefusedRequest() {
+        String query = "FROM test | LIMIT 1";
+        EsqlQueryRequest request = syncEsqlQueryRequest(query).includeCCSMetadata(true).includeExecutionMetadata(true);
+        expectThrows(VerificationException.class, () -> run(request));
+        var message = getMessageData(appender.getLastEventAndReset());
+        assertMessageFailure(message, EsqlCaptureContext.TYPE, query, VerificationException.class, "include_ccs_metadata");
+        assertThat(message, not(hasKey(EsqlLogProducer.DATASETS_FIELD)));
     }
 
     public void testLoggingParseFailure() {
@@ -411,17 +424,17 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
                 "read_nanos",
                 "read_cpu_nanos",
                 "cpu_nanos",
-                "driver_nanos",
-                "search_load_nanos",
-                "search_cpu_nanos",
-                "search_waiting_nanos" }) {
+                "driver_nanos" }) {
                 String fullKey = EsqlLogProducer.PROFILE_PREFIX + key;
                 assertTrue("Expected rollup field present: " + fullKey, message.containsKey(fullKey));
+            }
+            for (String key : new String[] { QUERY_FIELD_RESOURCES_LOAD, QUERY_FIELD_RESOURCES_CPU, QUERY_FIELD_RESOURCES_WAIT }) {
+                assertTrue("Expected resource field present: " + key, message.containsKey(key));
             }
             assertPlanningAndSplitDiscoveryLogged(message);
             if (hits > 0) {
                 // the drivers that read the shards charged them
-                assertThat(Long.parseLong(message.get(EsqlLogProducer.PROFILE_PREFIX + "search_load_nanos")), greaterThan(0L));
+                assertThat(Long.parseLong(message.get(QUERY_FIELD_RESOURCES_LOAD)), greaterThan(0L));
             }
             assertThat(message.get(QUERY_FIELD_RESULT_COUNT), equalTo(Long.toString(hits)));
             if (filter != null) {
@@ -441,6 +454,14 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
         var message = getMessageData(appender.getLastEventAndReset());
         assertMessageFailure(message, EsqlCaptureContext.TYPE, query, expectedException, expectedMessage);
         assertSettingsLogged(message, query);
+        assertWorkBeforeFailureLogged(message);
+    }
+
+    /** What a query that failed did before it failed. */
+    private static void assertWorkBeforeFailureLogged(Map<String, String> message) {
+        assertThat(message, hasKey(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.PLANNING_CPU));
+        assertThat(message, hasKey(EsqlLogProducer.PROFILE_PREFIX + "cpu_nanos"));
+        assertThat(message, hasKey(EsqlLogProducer.DATASETS_FIELD));
     }
 
     private int setupIndex(String name, String prefix) {
@@ -577,6 +598,7 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
         var message = getMessageData(event);
         assertMessageFailure(message, EsqlCaptureContext.TYPE, query, VerificationException.class, "count(*)");
         assertSettingsLogged(message, query);
+        assertWorkBeforeFailureLogged(message);
     }
 
     private void assertStreamQuery(String query, long expectedHits) throws Exception {
@@ -619,12 +641,12 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
             "bytes_read",
             "read_nanos",
             "cpu_nanos",
-            "driver_nanos",
-            "search_load_nanos",
-            "search_cpu_nanos",
-            "search_waiting_nanos" }) {
+            "driver_nanos" }) {
             String fullKey = EsqlLogProducer.PROFILE_PREFIX + key;
             assertTrue("Expected rollup field present: " + fullKey, message.containsKey(fullKey));
+        }
+        for (String key : new String[] { QUERY_FIELD_RESOURCES_LOAD, QUERY_FIELD_RESOURCES_CPU, QUERY_FIELD_RESOURCES_WAIT }) {
+            assertTrue("Expected resource field present: " + key, message.containsKey(key));
         }
         assertPlanningAndSplitDiscoveryLogged(message);
     }

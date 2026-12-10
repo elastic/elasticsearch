@@ -275,7 +275,7 @@ public class ReindexValidator {
     }
 
     private static boolean routingRequired(IndexMetadata indexMetadata) {
-        return indexMetadata.mapping() != null && indexMetadata.mapping().routingRequired();
+        return indexMetadata.isRoutingRequired();
     }
 
     private IndexMetadata existingDestinationMetadata(IndexRequest destination, String destinationIndex, ProjectMetadata projectMetadata) {

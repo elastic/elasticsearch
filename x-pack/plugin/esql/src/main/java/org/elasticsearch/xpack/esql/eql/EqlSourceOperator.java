@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.eql;
 
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.search.ShardSearchFailure;
@@ -18,8 +19,10 @@ import org.elasticsearch.compute.operator.IsBlockedResult;
 import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Strings;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.eql.EqlClientException;
+import org.elasticsearch.xpack.eql.action.EqlClusterShards;
 import org.elasticsearch.xpack.eql.action.EqlSearchAction;
 import org.elasticsearch.xpack.eql.action.EqlSearchRequest;
 import org.elasticsearch.xpack.eql.action.EqlSearchResponse;
@@ -40,6 +43,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -64,6 +68,7 @@ public class EqlSourceOperator extends SourceOperator {
         List<Attribute> schema,
         Source source,
         boolean warnOnDefaultSize,
+        boolean accumulateShardCounts,
         EsqlExecutionInfo executionInfo
     ) implements SourceOperatorFactory {
         @Override
@@ -83,6 +88,7 @@ public class EqlSourceOperator extends SourceOperator {
                 schema,
                 source,
                 warnOnDefaultSize,
+                accumulateShardCounts,
                 executionInfo
             );
         }
@@ -103,6 +109,7 @@ public class EqlSourceOperator extends SourceOperator {
     private final List<Attribute> schema;
     private final Source source;
     private final boolean warnOnDefaultSize;
+    private final boolean accumulateShardCounts;
     private final EsqlExecutionInfo executionInfo;
 
     private boolean requested;
@@ -113,6 +120,7 @@ public class EqlSourceOperator extends SourceOperator {
     // Guards the close()-vs-response-callback race: Driver.drainAndCloseOperators runs before waitForAsyncActions,
     // so close() can fire while the EQL search is still in flight. Mutations of page/closed are synchronized(this).
     private boolean closed;
+    private final Set<String> recordedClusters = ConcurrentHashMap.newKeySet();
 
     private EqlSourceOperator(
         DriverContext driverContext,
@@ -123,6 +131,7 @@ public class EqlSourceOperator extends SourceOperator {
         List<Attribute> schema,
         Source source,
         boolean warnOnDefaultSize,
+        boolean accumulateShardCounts,
         EsqlExecutionInfo executionInfo
     ) {
         this.driverContext = driverContext;
@@ -133,6 +142,7 @@ public class EqlSourceOperator extends SourceOperator {
         this.schema = schema;
         this.source = source;
         this.warnOnDefaultSize = warnOnDefaultSize;
+        this.accumulateShardCounts = accumulateShardCounts;
         this.executionInfo = executionInfo;
     }
 
@@ -162,14 +172,20 @@ public class EqlSourceOperator extends SourceOperator {
                 recordPartialResults(response);
                 recordClusterResults(response);
                 Page built = EqlPageConverter.toPage(response, mode, schema, driverContext.blockFactory().parent());
+                boolean lostRows;
                 synchronized (this) {
                     if (closed) {
                         // The operator was closed (cancellation / sibling-operator failure) before the response
                         // arrived; release the freshly-built page here or its breaker-accounted blocks leak.
+                        lostRows = built.getPositionCount() > 0 && executionInfo.isStopped();
                         built.releaseBlocks();
                     } else {
                         page = built;
+                        lostRows = false;
                     }
+                }
+                if (lostRows) {
+                    markUndeliveredStopPartial();
                 }
             } catch (Exception e) {
                 failure = e;
@@ -283,6 +299,8 @@ public class EqlSourceOperator extends SourceOperator {
     }
 
     private void recordPartialResults(EqlSearchResponse response) {
+        String unnamedCluster = searchedClusters.size() == 1 ? searchedClusters.iterator().next() : LOCAL_CLUSTER;
+        recordShardCounts(response, unnamedCluster);
         if (response.isTimeout()) {
             executionInfo.markPartial();
         }
@@ -291,13 +309,9 @@ public class EqlSourceOperator extends SourceOperator {
             return;
         }
         executionInfo.markPartial();
-        String unnamedCluster = searchedClusters.size() == 1 ? searchedClusters.iterator().next() : LOCAL_CLUSTER;
         Map<String, List<ShardSearchFailure>> failuresByCluster = new HashMap<>();
         for (ShardSearchFailure failure : failures) {
-            String cluster = failure.shard() == null || failure.shard().getClusterAlias() == null
-                ? unnamedCluster
-                : failure.shard().getClusterAlias();
-            failuresByCluster.computeIfAbsent(cluster, k -> new ArrayList<>()).add(failure);
+            failuresByCluster.computeIfAbsent(failureCluster(failure, unnamedCluster), k -> new ArrayList<>()).add(failure);
         }
         boolean mainPlan = executionInfo.isMainPlan();
         failuresByCluster.forEach((cluster, clusterFailures) -> {
@@ -331,6 +345,91 @@ public class EqlSourceOperator extends SourceOperator {
             builder.setStatus(EsqlExecutionInfo.Cluster.Status.PARTIAL);
         }
         return builder.build();
+    }
+
+    private void recordShardCounts(EqlSearchResponse response, String unnamedCluster) {
+        List<EqlClusterShards> shards = response.clusterShards();
+        if (shards.isEmpty()) {
+            return;
+        }
+        boolean recordCounts = executionInfo.isMainPlan() || executionInfo.isSubqueryJoinSubPlan();
+        TimeValue took = TimeValue.timeValueMillis(response.took());
+        Set<String> withEvents = response.skippedClusters().isEmpty() ? Set.of() : clustersWithEvents(response);
+        for (EqlClusterShards counts : shards) {
+            if (counts.total() == 0 && counts.successful() == 0 && counts.skipped() == 0 && counts.failed() == 0) {
+                continue;
+            }
+            String cluster = counts.clusterAlias();
+            if (executionInfo.getCluster(cluster) == null) {
+                continue;
+            }
+            // Counts taken before a later search skipped the cluster would show it whole, so recordClusterResults settles it instead;
+            // only events it returned before the skip can be lost to a STOP.
+            if (LOCAL_CLUSTER.equals(cluster) == false && response.skippedClusters().containsKey(cluster)) {
+                if (withEvents.contains(cluster)) {
+                    recordedClusters.add(cluster);
+                }
+                continue;
+            }
+            executionInfo.swapCluster(cluster, (alias, current) -> {
+                recordedClusters.add(alias);
+                EsqlExecutionInfo.Cluster.Builder builder = new EsqlExecutionInfo.Cluster.Builder(current);
+                boolean local = RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY.equals(alias);
+                boolean reportsStatus = executionInfo.isMainPlan() || local;
+                if (recordCounts) {
+                    EsqlExecutionInfo.applyShardCounts(
+                        builder,
+                        current,
+                        counts.total(),
+                        counts.successful(),
+                        counts.skipped(),
+                        counts.failed(),
+                        accumulateShardCounts
+                    );
+                    if (reportsStatus) {
+                        boolean failed = counts.failed() > 0
+                            || (current.getFailedShards() != null && current.getFailedShards() > 0)
+                            || current.getFailures().isEmpty() == false;
+                        ComputeService.applyClusterStatusAfterBranch(builder, current, failed, true);
+                    }
+                }
+                if (current.getTook() != null && executionInfo.clusterReportsSearchTook(alias)) {
+                    builder.setTook(TimeValue.timeValueNanos(current.getTook().nanos() + took.nanos()));
+                } else {
+                    builder.setTook(took);
+                }
+                if (counts.failed() > 0
+                    && current.getFailures().isEmpty()
+                    && listedForCluster(response.shardFailures(), alias, unnamedCluster) == false) {
+                    builder.addFailures(
+                        List.of(new ShardSearchFailure(new ElasticsearchException("[" + counts.failed() + "] shards failed")))
+                    );
+                    if (reportsStatus
+                        && (current.getStatus() == EsqlExecutionInfo.Cluster.Status.RUNNING
+                            || current.getStatus() == EsqlExecutionInfo.Cluster.Status.SUCCESSFUL)) {
+                        builder.setStatus(EsqlExecutionInfo.Cluster.Status.PARTIAL);
+                    }
+                }
+                executionInfo.markClusterSearchTook(alias);
+                return builder.build();
+            });
+            if (counts.failed() > 0) {
+                executionInfo.markPartial();
+            }
+        }
+    }
+
+    private static String failureCluster(ShardSearchFailure failure, String unnamedCluster) {
+        return failure.shard() == null || failure.shard().getClusterAlias() == null ? unnamedCluster : failure.shard().getClusterAlias();
+    }
+
+    private static boolean listedForCluster(List<ShardSearchFailure> failures, String clusterAlias, String unnamedCluster) {
+        for (ShardSearchFailure failure : failures) {
+            if (clusterAlias.equals(failureCluster(failure, unnamedCluster))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // EQL lists a shard once per search that lost it, and a FORK runs the search once per branch.
@@ -421,6 +520,18 @@ public class EqlSourceOperator extends SourceOperator {
     }
 
     @Override
+    public boolean tracksDiscardedOutput() {
+        return true;
+    }
+
+    @Override
+    public void outputDiscarded(Page droppedPage) {
+        if (droppedPage.getPositionCount() > 0 && executionInfo.isStopped()) {
+            markUndeliveredStopPartial();
+        }
+    }
+
+    @Override
     public boolean isFinished() {
         // Stay "not finished" while a failure is pending so the driver calls getOutput() and the exception propagates.
         return emitted && failure == null;
@@ -433,12 +544,38 @@ public class EqlSourceOperator extends SourceOperator {
 
     @Override
     public void close() {
+        boolean lostRows;
         synchronized (this) {
             closed = true;
+            lostRows = page != null && page.getPositionCount() > 0 && executionInfo.isStopped();
             if (page != null) {
                 page.releaseBlocks();
                 page = null;
             }
         }
+        if (lostRows) {
+            markUndeliveredStopPartial();
+        }
+    }
+
+    private void markUndeliveredStopPartial() {
+        executionInfo.markPartial();
+        // A transformed page has no cluster provenance; only a single-cluster search can attribute its lost rows.
+        if (recordedClusters.size() != 1) {
+            return;
+        }
+        String cluster = recordedClusters.iterator().next();
+        if (executionInfo.getCluster(cluster) == null) {
+            return;
+        }
+        executionInfo.swapCluster(cluster, (alias, current) -> {
+            boolean local = RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY.equals(alias);
+            if (executionInfo.isMainPlan() == false && local == false) {
+                return current;
+            }
+            EsqlExecutionInfo.Cluster.Builder builder = new EsqlExecutionInfo.Cluster.Builder(current);
+            ComputeService.applyClusterStatusAfterBranch(builder, current, true, true);
+            return builder.build();
+        });
     }
 }

@@ -1478,7 +1478,6 @@ public class StatementParserTests extends AbstractStatementParserTests {
     private static final int DEFAULT_MAX_COMMAND_COUNT = EsqlFlags.ESQL_MAX_COMMAND_COUNT.getDefault(Settings.EMPTY);
 
     public void testDeepSubqueryFailsMaxCommandCount() {
-        assumeTrue("Requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         String pipes = " | where a > 0".repeat(DEFAULT_MAX_COMMAND_COUNT);
         query("from foo, (from bar" + pipes + ")");
         expectThrows(
@@ -1643,13 +1642,35 @@ public class StatementParserTests extends AbstractStatementParserTests {
         expectError("from test | eval y = a" + "::long".repeat(MAX_BINARY_OPERATORS + 1), MAX_BINARY_OPERATORS_ERROR);
     }
 
+    /** The levels of the largest balanced tree that {@link #SMALL_PARENTHESES_COUNT} accepts: 2^3 - 1 = 7 left parentheses. */
+    private static final int SMALL_TREE_LEVELS = 3;
+
+    /** A lowered {@link EsqlFlags#ESQL_MAX_PARENTHESES_COUNT}, which allows 8 left parentheses. */
+    private static final int SMALL_PARENTHESES_COUNT = 16;
+
+    private static final String SMALL_LEFT_PARENTHESES_ERROR = "exceeded the maximum number of left parentheses allowed in an expression ("
+        + SMALL_PARENTHESES_COUNT / 2
+        + ")";
+
     public void testBalancedOperatorTreeFailsMaxLeftParentheses() {
         // Reproduces https://github.com/elastic/esql-planning/issues/2297: shallow parenthesis nesting, but a huge number of operators
         expectError("from test | eval y = " + balancedAdditionTree(17) + " | keep y", MAX_LEFT_PARENTHESES_ERROR);
         // 2^10 - 1 = 1023 parentheses
         expectError("from test | eval y = " + balancedAdditionTree(10), MAX_LEFT_PARENTHESES_ERROR);
-        // 2^8 - 1 = 255 parentheses
-        query("from test | eval y = " + balancedAdditionTree(8) + " | keep y");
+        // A small tree under a lowered limit covers the same boundary as a tree just below the default limit. Parsing a tree of 255
+        // parentheses, as the default limit would allow, makes ANTLR allocate about 1 GB and keep hundreds of MB alive, which is
+        // too much for the heap of the test JVM
+        parseWithParserLimits(
+            "from test | eval y = " + balancedAdditionTree(SMALL_TREE_LEVELS) + " | keep y",
+            MAX_BINARY_OPERATORS,
+            SMALL_PARENTHESES_COUNT
+        );
+        expectParserLimitError(
+            "from test | eval y = " + balancedAdditionTree(SMALL_TREE_LEVELS + 1) + " | keep y",
+            MAX_BINARY_OPERATORS,
+            SMALL_PARENTHESES_COUNT,
+            SMALL_LEFT_PARENTHESES_ERROR
+        );
     }
 
     public void testBalancedFunctionCallTreeFailsMaxLeftParentheses() {
@@ -1693,16 +1714,27 @@ public class StatementParserTests extends AbstractStatementParserTests {
             "from test | stats "
                 + IntStream.range(0, 5 * MAX_BINARY_OPERATORS).mapToObj(i -> "c" + i + " = count(*)").collect(Collectors.joining(", "))
         );
-        // Two big trees in two fields are accepted, the same trees in one expression are not
-        String tree = balancedAdditionTree(8);
-        query("from test | eval x = " + tree + ", y = " + tree);
-        expectError("from test | eval x = " + tree + " + " + tree, MAX_LEFT_PARENTHESES_ERROR);
+        // Two trees in two fields are accepted, the same trees in one expression are not. The limit is lowered so that the trees stay
+        // small, see testBalancedOperatorTreeFailsMaxLeftParentheses
+        String tree = balancedAdditionTree(SMALL_TREE_LEVELS);
+        parseWithParserLimits("from test | eval x = " + tree + ", y = " + tree, MAX_BINARY_OPERATORS, SMALL_PARENTHESES_COUNT);
+        expectParserLimitError(
+            "from test | eval x = " + tree + " + " + tree,
+            MAX_BINARY_OPERATORS,
+            SMALL_PARENTHESES_COUNT,
+            SMALL_LEFT_PARENTHESES_ERROR
+        );
     }
 
     public void testBinaryOperatorCountIsResetByPipe() {
-        String tree = balancedAdditionTree(8);
+        // The limit of the left parentheses is lowered so that the trees stay small, see testBalancedOperatorTreeFailsMaxLeftParentheses
+        String tree = balancedAdditionTree(SMALL_TREE_LEVELS);
         // Each command is below the limit while the statement total is above it
-        query("from test | eval x = " + tree + " | eval y = " + tree + " | eval z = " + tree + " | keep x");
+        parseWithParserLimits(
+            "from test | eval x = " + tree + " | eval y = " + tree + " | eval z = " + tree + " | keep x",
+            MAX_BINARY_OPERATORS,
+            SMALL_PARENTHESES_COUNT
+        );
         String conditions = " and a > 0".repeat(MAX_BINARY_OPERATORS / 4);
         query("from test | where a > 0" + conditions + " | where a > 0" + conditions + " | where a > 0" + conditions);
     }
@@ -1727,7 +1759,8 @@ public class StatementParserTests extends AbstractStatementParserTests {
         List<String> invalidEnds = List.of(" | keep \u00c5", " \"unterminated", " /* unterminated");
         for (String end : invalidEnds) {
             expectError("row x = 0" + " + 0".repeat(MAX_BINARY_OPERATORS + 1) + end, MAX_BINARY_OPERATORS_ERROR);
-            expectError("from test | eval y = " + balancedAdditionTree(17) + end, MAX_LEFT_PARENTHESES_ERROR);
+            // 2^11 - 1 = 2047 parentheses, well over the limit while the lexed tokens stay small
+            expectError("from test | eval y = " + balancedAdditionTree(11) + end, MAX_LEFT_PARENTHESES_ERROR);
             expectError("row x = " + balancedFunctionCallTree(10) + end, MAX_LEFT_PARENTHESES_ERROR);
             expectError(
                 "row x = "

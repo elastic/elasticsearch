@@ -149,7 +149,7 @@ When you run the `elasticsearch-node unsafe-bootstrap` tool it will analyse the 
 Current node cluster state (term, version) pair is (4, 12)
 ```
 
-If you have a choice of nodes on which to run this tool then you should choose one with a term that is as large as possible. If there is more than one node with the same term, pick the one with the largest version. This information identifies the node with the freshest cluster state, which minimizes the quantity of data that might be lost. For example, if the first node reports `(4, 12)` and a second node reports `(5, 3)`, then the second node is preferred since its term is larger. However if the second node reports `(3, 17)` then the first node is preferred since its term is larger. If the second node reports `(4, 10)` then it has the same term as the first node, but has a smaller version, so the first node is preferred.
+If you have a choice of nodes on which to run this tool then you should choose one with a term that is as large as possible. If there is more than one node with the same term, pick the one with the largest version. This information identifies the node with the freshest cluster state, which minimizes the quantity of data that might be lost. For example, if the first node reports `(4, 12)` and a second node reports `(5, 3)`, then the second node is preferred since its term is larger. However if the second node reports `(3, 17)` then the first node is preferred since its term is larger. If the second node reports `(4, 10)` then it has the same term as the first node, but has a smaller version, so the first node is preferred. Never run this tool on nodes which were not master-eligible at the time the cluster failed.
 
 ::::{warning}
 Running this command can lead to arbitrary data loss. Only run this tool if you understand and accept the possible consequences and have exhausted all other possibilities for recovery of your cluster.
@@ -162,7 +162,7 @@ The sequence of operations for using this tool are as follows:
 2. Stop **all** remaining nodes.
 3. Choose one of the remaining master-eligible nodes to become the new elected master as described above.
 4. On this node, run the `elasticsearch-node unsafe-bootstrap` command as shown below. Verify that the tool reported `Master node was successfully bootstrapped`.
-5. Start this node and verify that it is elected as the master node.
+5. Start this node, verify that it is elected as the master node, and that its cluster state is intact.
 6. Run the [`elasticsearch-node detach-cluster` tool](#node-tool-detach-cluster), described below, on every other node in the cluster.
 7. Start all other nodes and verify that each one joins the cluster.
 8. Investigate the data in the cluster to discover if any was lost during this process.

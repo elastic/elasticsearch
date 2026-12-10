@@ -9,6 +9,7 @@
 
 package org.elasticsearch.index.mapper.flattened;
 
+import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.util.BytesRef;
@@ -62,6 +63,11 @@ public class FlattenedUnmappedFieldsTests extends MapperServiceTestCase {
 
     private MapperService columnarService(Settings settings, CheckedConsumer<XContentBuilder, IOException> mapping) throws IOException {
         return createMapperService(settings, dynamicFlattenedMapping(mapping));
+    }
+
+    /** Like {@link #columnarService(CheckedConsumer)}, for an index created at {@code version}. */
+    private MapperService columnarService(IndexVersion version, CheckedConsumer<XContentBuilder, IOException> mapping) throws IOException {
+        return createMapperService(version, columnarSettings(), dynamicFlattenedMapping(mapping));
     }
 
     /** A strict columnar index whose root sets {@code dynamic: flattened}, with {@code mapping} as further root parameters. */
@@ -323,21 +329,38 @@ public class FlattenedUnmappedFieldsTests extends MapperServiceTestCase {
 
     /**
      * The sink never turns off the batch path for the whole index, since every new strict columnar index has one. Whether absorbed leaves
-     * can be batched follows its wrapped flattened mapper, which cannot batch a shape such as the inverted index being enabled through
-     * {@code index.mapping.index_disabled_by_default: false}. The sink never maps a column of its own, so its field-level columnar support
-     * is always {@code false}.
+     * can be batched follows its wrapped flattened mapper, which cannot batch a shape such as root doc values being enabled through
+     * {@code index.mapping.flattened.store_root_doc_values: true}, whatever {@code index.mapping.index_disabled_by_default} says.
+     * The sink never maps a column of its own, so its field-level columnar support is always {@code false}.
      */
     public void testSinkColumnarSupportFollowsDelegate() throws IOException {
-        boolean indexDisabled = randomBoolean();
+        boolean rootDocValues = randomBoolean();
         Settings settings = Settings.builder()
             .put(columnarSettings())
-            .put(IndexSettings.INDEX_DISABLED_BY_DEFAULT.getKey(), indexDisabled)
+            .put(IndexSettings.STORE_FLATTENED_ROOT_DOC_VALUES.getKey(), rootDocValues)
+            .put(IndexSettings.INDEX_DISABLED_BY_DEFAULT.getKey(), randomBoolean())
             .build();
         MapperService mapperService = createMapperService(settings, mapping(b -> {}));
         var sink = (UnmappedSinkFieldMapper) mapperService.mappingLookup().getMapper(FlattenedFieldMapper.UNMAPPED_SINK_NAME);
         assertTrue(sink.supportsColumnarMetadataParse(mapperService.getIndexSettings()));
-        assertEquals(indexDisabled, sink.supportsColumnarAbsorb(mapperService.getIndexSettings()));
+        assertNotEquals(rootDocValues, sink.supportsColumnarAbsorb(mapperService.getIndexSettings()));
         assertFalse(sink.supportsColumnarParse(mapperService.getIndexSettings(), Set.of()));
+    }
+
+    /**
+     * The sink is never indexed, even when {@code index.mapping.index_disabled_by_default: false} turns indexing on for other fields.
+     */
+    public void testSinkNeverIndexed() throws IOException {
+        Settings settings = Settings.builder().put(columnarSettings()).put(IndexSettings.INDEX_DISABLED_BY_DEFAULT.getKey(), false).build();
+        String key = randomAlphaOfLength(5);
+        String value = randomAlphanumericOfLength(6);
+        ParsedDocument doc = columnarService(settings, b -> {}).documentMapper().parse(source(b -> b.field(key, value)));
+        assertTrue(hasKeyedSlot(doc, key + "\0" + value));
+        for (IndexableField field : doc.rootDoc().getFields()) {
+            if (field.name().startsWith(FlattenedFieldMapper.UNMAPPED_SINK_NAME)) {
+                assertEquals(field.name(), IndexOptions.NONE, field.fieldType().indexOptions());
+            }
+        }
     }
 
     /**
@@ -390,13 +413,28 @@ public class FlattenedUnmappedFieldsTests extends MapperServiceTestCase {
         assertTrue(hasKeyedSlot(doc, outer + "." + FlattenedFieldMapper.UNMAPPED_SINK_NAME + "\0" + value));
     }
 
-    /** Arrays keep document order, duplicates and nulls; the sink stores keywords, so numbers and booleans come back as strings. */
+    /** Arrays keep document order and duplicates but not nulls; the sink stores keywords, so numbers and booleans come back as strings. */
     public void testSyntheticSourceKeepsAbsorbedArraysAndStringifiesValues() throws IOException {
         DocumentMapper mapper = columnarService(b -> {}).documentMapper();
         long n = randomLongBetween(0, 1000);
 
         // Keys are written in sorted order: the sink's blob keeps slots in document order across keys, so the harness's re-index of the
         // (key-sorted) synthetic source only reproduces the same blob when the input order is already sorted.
+        String source = syntheticSource(mapper, b -> {
+            b.array("flags", true, false, true);
+            b.nullField("nothing");
+            b.startArray("nums").value(n).value(n).nullValue().value(n + 1).endArray();
+        });
+
+        assertEquals("{\"flags\":[\"true\",\"false\",\"true\"],\"nums\":[\"" + n + "\",\"" + n + "\",\"" + (n + 1) + "\"]}", source);
+    }
+
+    /** An index created before {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS} also keeps the nulls, in their place. */
+    public void testLegacySyntheticSourceKeepsAbsorbedNulls() throws IOException {
+        DocumentMapper mapper = columnarService(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS), b -> {})
+            .documentMapper();
+        long n = randomLongBetween(0, 1000);
+
         String source = syntheticSource(mapper, b -> {
             b.array("flags", true, false, true);
             b.nullField("nothing");
@@ -541,13 +579,18 @@ public class FlattenedUnmappedFieldsTests extends MapperServiceTestCase {
 
     public void testExplicitSubObjectDynamicOverridesAbsorption() throws IOException {
         // A sub-object declared dynamic:false becomes a prefix property resolving to FALSE, so unmapped fields under it are
-        // dropped rather than absorbed; unmapped fields elsewhere still inherit the root's FLATTENED.
-        DocumentMapper mapper = columnarService(b -> {
-            b.startObject("attributes");
-            b.field("dynamic", "false");
-            b.startObject("properties").startObject("host").field("type", "keyword").endObject().endObject();
-            b.endObject();
-        }).documentMapper();
+        // dropped rather than absorbed; unmapped fields elsewhere still inherit the root's FLATTENED. Only indices created before
+        // dynamic:false was ignored honor it.
+        DocumentMapper mapper = createMapperService(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_IGNORES_DYNAMIC_FALSE),
+            columnarSettings(),
+            dynamicFlattenedMapping(b -> {
+                b.startObject("attributes");
+                b.field("dynamic", "false");
+                b.startObject("properties").startObject("host").field("type", "keyword").endObject().endObject();
+                b.endObject();
+            })
+        ).documentMapper();
 
         String top = randomAlphanumericOfLength(5);
         ParsedDocument doc = mapper.parse(source(b -> {

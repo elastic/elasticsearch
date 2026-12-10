@@ -294,9 +294,9 @@ EQL my_remote:logs-endpoint "process where process.name == \"regsvr32.exe\"" WIT
 * **No remote `ENRICH` after the command.** The EQL events arrive on the coordinating node even when the
   pattern targets a remote cluster, so `ENRICH _remote:` after an `EQL` source is rejected. `LOOKUP JOIN`
   and the other `ENRICH` modes use the lookup index or enrich policy of the coordinating cluster.
-* **No shard counts or per-cluster times from the EQL search.** The EQL search reports neither, so under
-  `_clusters` a cluster that only the command searches shows `0` shards and, as its `took`, the time since the
-  query started.
+* **No per-cluster `took` from the EQL search.** Under `_clusters`, a cluster that only the command searches
+  shows the `took` of the EQL searches that reported its shards, added up; a cluster a search skipped, or whose
+  shards no search reported, shows the time since the query started.
 * **Compute derived columns after the command, not inside it.** The EQL predicate matches against the index
   mapping; there is no way to define an {{esql}}-computed field for use inside it. Compute derived columns
   *after* the command with [`EVAL`](/reference/query-languages/esql/commands/eval.md).

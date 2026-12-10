@@ -31,6 +31,7 @@ import org.elasticsearch.xcontent.XContentBuilder;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.Iterator;
@@ -161,6 +162,8 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
      * serialized.
      */
     private final transient Map<String, List<String>> indexExpressionsByCluster = new ConcurrentHashMap<>();
+
+    private final transient Set<String> clustersWithSearchTook = ConcurrentHashMap.newKeySet();
 
     private final EsqlQueryProfile queryProfile;
 
@@ -444,6 +447,14 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         });
     }
 
+    public void markClusterSearchTook(String clusterAlias) {
+        clustersWithSearchTook.add(clusterAlias);
+    }
+
+    public boolean clusterReportsSearchTook(String clusterAlias) {
+        return clustersWithSearchTook.contains(clusterAlias);
+    }
+
     /**
      * The index expressions registered for the cluster through {@link #initCluster}, one per source pattern, or the cluster's
      * joined {@link Cluster#getIndexExpression()} when none were registered on this instance (for example after deserialization).
@@ -484,6 +495,37 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
             }
             return newCluster;
         });
+    }
+
+    /**
+     * Adds {@code incoming} shard counts onto {@code existing} when {@code accumulate} is true (FORK / UNION ALL / FROM-subquery branches
+     * sharing one {@link EsqlExecutionInfo}); otherwise replaces them. Merge branches must add so the query-wide
+     * {@link org.elasticsearch.xpack.esql.plugin.ComputeService#failIfAllShardsFailed} sees every branch's targets, not the last writer.
+     */
+    public static void applyShardCounts(
+        Cluster.Builder builder,
+        Cluster existing,
+        int totalShards,
+        int successfulShards,
+        int skippedShards,
+        int failedShards,
+        boolean accumulate
+    ) {
+        if (accumulate) {
+            builder.setTotalShards(zeroIfNull(existing.getTotalShards()) + totalShards)
+                .setSuccessfulShards(zeroIfNull(existing.getSuccessfulShards()) + successfulShards)
+                .setSkippedShards(zeroIfNull(existing.getSkippedShards()) + skippedShards)
+                .setFailedShards(zeroIfNull(existing.getFailedShards()) + failedShards);
+        } else {
+            builder.setTotalShards(totalShards)
+                .setSuccessfulShards(successfulShards)
+                .setSkippedShards(skippedShards)
+                .setFailedShards(failedShards);
+        }
+    }
+
+    private static int zeroIfNull(Integer value) {
+        return value == null ? 0 : value;
     }
 
     @Override
@@ -613,6 +655,32 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
             // cut is still visible on the response.
             markPartial();
         }
+    }
+
+    /**
+     * Atomically appends a phase's stop hooks so all of its drivers become visible together. If
+     * {@link #markAsStopped()} has already run, every hook is invoked immediately and any cut is
+     * recorded as in {@link #addStopHook(BooleanSupplier)}.
+     */
+    public void addStopHooks(Collection<BooleanSupplier> hooks) {
+        if (hooks.isEmpty()) {
+            return;
+        }
+        stopHooks.addAll(hooks);
+        if (isStopped) {
+            boolean anyCut = false;
+            for (BooleanSupplier hook : hooks) {
+                anyCut |= hook.getAsBoolean();
+            }
+            if (anyCut) {
+                stopCutLiveWork = true;
+                markPartial();
+            }
+        }
+    }
+
+    boolean hasStopHooks() {
+        return stopHooks.isEmpty() == false;
     }
 
     /**

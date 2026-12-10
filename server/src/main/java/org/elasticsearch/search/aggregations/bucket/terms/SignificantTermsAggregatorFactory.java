@@ -408,13 +408,7 @@ public class SignificantTermsAggregatorFactory extends ValuesSourceAggregatorFac
                     null,
                     format,
                     bucketCountThresholds,
-                    TermsAggregatorFactory.gloabalOrdsFilter(
-                        includeExclude,
-                        format,
-                        values,
-                        context.getIndexSettings().getMaxRegexLength(),
-                        context.breaker()
-                    ),
+                    TermsAggregatorFactory.gloabalOrdsFilter(includeExclude, format, values, context),
                     context,
                     parent,
                     remapGlobalOrd,

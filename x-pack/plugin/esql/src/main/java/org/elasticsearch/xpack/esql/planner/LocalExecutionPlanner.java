@@ -515,11 +515,7 @@ public class LocalExecutionPlanner {
         final boolean reducingExternalScan = localPhysicalPlan.anyMatch(
             p -> p instanceof AggregateExec || p instanceof TopNExec || p instanceof TopNByExec || p instanceof LimitByExec
         );
-        final int fetchedFieldCount = localPhysicalPlan.collect(FieldExtractExec.class)
-            .stream()
-            .mapToInt(f -> f.attributesToExtract().size())
-            .max()
-            .orElse(0);
+        final Map<EsQueryExec, Integer> fetchedFieldCounts = fetchedFieldCounts(localPhysicalPlan);
         var context = new LocalExecutionPlannerContext(
             description,
             new ArrayList<>(),
@@ -538,7 +534,7 @@ public class LocalExecutionPlanner {
             singleNodeOptimizations,
             sortBound,
             reducingExternalScan,
-            fetchedFieldCount
+            fetchedFieldCounts
         );
 
         // workaround for https://github.com/elastic/elasticsearch/issues/99782
@@ -3904,7 +3900,7 @@ public class LocalExecutionPlanner {
         boolean singleNodeOptimizations,
         @Nullable SharedSortBound sortBound,
         boolean reducingExternalScan,
-        int fetchedFieldCount
+        Map<EsQueryExec, Integer> fetchedFieldCounts
     ) {
         void addDriverFactory(DriverFactory driverFactory) {
             driverFactories.add(driverFactory);
@@ -3933,11 +3929,24 @@ public class LocalExecutionPlanner {
             } else {
                 int pageSize = Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize);
                 if (node instanceof EsQueryExec) {
-                    pageSize = wideFetchPageSize(pageSize, fetchedFieldCount, estimatedRowSize);
+                    pageSize = wideFetchPageSize(pageSize, fetchedFieldCounts.getOrDefault(node, 0), estimatedRowSize);
                 }
                 return pageSize;
             }
         }
+    }
+
+    /**
+     * The number of fields that are fetched from the pages of each source. A source counts the fields of every {@link FieldExtractExec}
+     * above it, and the largest of them is used. A source that no extract reads from has no entry.
+     */
+    static Map<EsQueryExec, Integer> fetchedFieldCounts(PhysicalPlan plan) {
+        Map<EsQueryExec, Integer> counts = new HashMap<>();
+        plan.forEachDown(FieldExtractExec.class, extract -> {
+            int fields = extract.attributesToExtract().size();
+            extract.forEachDown(EsQueryExec.class, source -> counts.merge(source, fields, Math::max));
+        });
+        return counts;
     }
 
     /**

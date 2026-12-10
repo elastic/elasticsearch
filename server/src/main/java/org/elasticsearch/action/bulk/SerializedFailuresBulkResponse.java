@@ -236,10 +236,14 @@ final class SerializedFailuresBulkResponse extends BulkResponse {
 
     /**
      * Collects the responses to the sub-requests of one incremental bulk request. Each response is reduced to its compact form, and
-     * accounted for, as soon as it is added. The accounting is released either through the response that {@link #build()} returns or,
-     * if there will be no such response, by {@link #close()}.
+     * accounted for, as soon as it is added.
+     * <p>
+     * The accounting is released together with the last reference to this builder. The creator holds the initial reference, anything
+     * that is going to complete the request with the response that {@link #build()} returns, or without one, holds another, and the
+     * response that has been built holds on to that one until it is itself released. So whoever goes last releases the accounting,
+     * without having to know whether a response is going to be built.
      */
-    static final class Builder implements Releasable {
+    static final class Builder extends AbstractRefCounted {
 
         private final IndexingPressure indexingPressure;
         private final List<Part> parts = new ArrayList<>(2);
@@ -248,8 +252,6 @@ final class SerializedFailuresBulkResponse extends BulkResponse {
         private boolean hasFailures = false;
         private long tookInMillis = 0;
         private long ingestTookInMillis = NO_INGEST_TOOK;
-        // set once the reservations have been released, or handed over to a response
-        private boolean done = false;
 
         Builder(IndexingPressure indexingPressure) {
             this.indexingPressure = indexingPressure;
@@ -257,12 +259,21 @@ final class SerializedFailuresBulkResponse extends BulkResponse {
 
         /**
          * Adds the response to the next sub-request. The given response must not be used by the caller afterwards, nor retained, since
-         * retaining it keeps the failures on the heap as objects. A response that is added after {@link #close()} is dropped.
+         * retaining it keeps the failures on the heap as objects. A response that is added after the last reference to this builder
+         * has been released is dropped.
          */
         synchronized void add(BulkResponse response) {
-            if (done) {
+            if (tryIncRef() == false) {
                 return;
             }
+            try {
+                doAdd(response);
+            } finally {
+                decRef();
+            }
+        }
+
+        private void doAdd(BulkResponse response) {
             tookInMillis += response.getTookInMillis();
             if (response.getIngestTookInMillis() != NO_INGEST_TOOK) {
                 if (ingestTookInMillis == NO_INGEST_TOOK) {
@@ -323,35 +334,29 @@ final class SerializedFailuresBulkResponse extends BulkResponse {
         }
 
         /**
-         * Builds the combined response, which takes over the accounting for the serialized failures: the caller must release the
-         * returned response with {@link #decRef()} once it has been passed on.
+         * Builds the combined response, which takes over the caller's reference to this builder and releases it together with its
+         * own last reference: the caller must release the returned response with {@link #decRef()} once it has been passed on.
          */
         synchronized SerializedFailuresBulkResponse build() {
-            assert done == false : "already built or closed";
-            done = true;
-            final List<Releasable> toRelease = List.copyOf(reservations);
-            reservations.clear();
+            assert hasReferences() : "already released";
             return new SerializedFailuresBulkResponse(
                 List.copyOf(parts),
                 itemCount,
                 hasFailures,
                 tookInMillis,
                 ingestTookInMillis,
-                () -> Releasables.close(toRelease)
+                this::decRef
             );
         }
 
         /**
-         * Releases the accounting for the responses added so far, unless a response has been built, which then owns it.
+         * Releases the accounting for the responses that have been added.
          */
         @Override
-        public synchronized void close() {
-            if (done == false) {
-                done = true;
-                parts.clear();
-                Releasables.close(reservations);
-                reservations.clear();
-            }
+        protected synchronized void closeInternal() {
+            parts.clear();
+            Releasables.close(reservations);
+            reservations.clear();
         }
     }
 }

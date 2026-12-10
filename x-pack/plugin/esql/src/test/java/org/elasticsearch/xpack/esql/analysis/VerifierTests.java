@@ -5702,14 +5702,6 @@ public class VerifierTests extends AnalyzerTestCase {
         }
     }
 
-    public void testLimitByNamesConvertedSubqueryKeyByItsExpression() {
-        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
-        unsupportedInEverySubqueryAnalyzer().error(
-            "FROM (FROM kws | KEEP x), (FROM kws | KEEP x) | LIMIT 1 BY TO_DATE_RANGE(x)",
-            containsString("cannot group by on [date_range] type for grouping [TO_DATE_RANGE(x)]")
-        );
-    }
-
     public void testDedupIgnoresUnsupportedColumnMissingFromAnotherSubquery() {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
         assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());

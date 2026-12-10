@@ -557,7 +557,7 @@ c:long
 ;
 
 
-dedupComparesNullifiedUnmappedField
+dedupKeepsRowsThatDifferInAVisibleColumnNextToANullifiedField
 required_capability: dedup_command
 required_capability: optional_fields_nullify_tech_preview
 

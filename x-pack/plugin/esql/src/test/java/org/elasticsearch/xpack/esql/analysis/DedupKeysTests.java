@@ -125,11 +125,13 @@ public class DedupKeysTests extends AnalyzerTestCase {
         assertKeys("SET unmapped_fields=\"load_all\"; FROM test* | KEEP name, unsupported, no_such* | DEDUP", "name", "_unmapped_fields");
     }
 
-    public void testKeysAreTheVisibleColumnsOfTheChildWhenAnUnmappedFieldIsNamedLater() {
+    public void testKeysIncludeUnmappedFieldNamedByALaterCommand() {
         for (String mode : List.of("load", "nullify")) {
             LogicalPlan plan = analyzer().addIndex("test*", mapping(true))
                 .statement("SET unmapped_fields=\"" + mode + "\"; FROM test* | DROP multi_typed | DEDUP | EVAL later = does_not_exist");
-            assertKeysAreVisibleColumnsOfChild(dedupIn(plan));
+            Dedup dedup = dedupIn(plan);
+            assertThat(mode, names(dedup.keys()), containsInAnyOrder("name", "other_name", "does_not_exist"));
+            assertKeysAreVisibleColumnsOfChild(dedup);
         }
     }
 

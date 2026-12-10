@@ -1436,7 +1436,7 @@ DEDUP ignores a field mapped to a supported and an unsupported type:
           query: 'FROM mixed_* | KEEP x | LIMIT 1 BY x'
 
 ---
-DEDUP rejects a column of an unsupported and a null subquery:
+DEDUP over a column of an unsupported and a null subquery:
   - requires:
       test_runner_features: [capabilities, allowed_warnings_regex]
       capabilities:

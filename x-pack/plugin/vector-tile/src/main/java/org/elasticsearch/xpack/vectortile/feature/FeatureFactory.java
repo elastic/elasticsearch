@@ -313,7 +313,13 @@ public class FeatureFactory {
                         return tile.copy();
                     } else if (matrix.isIntersects()) {
                         // clip it (clone envelope as coordinates are copied by reference)
-                        return tile.copy().intersection(geometry);
+                        final org.locationtech.jts.geom.Geometry clipped = tile.copy().intersection(geometry);
+                        if (geometryEnvelope.contains(clipped.getEnvelopeInternal()) == false) {
+                            // JTS can produce wrong results for invalid geometries, e.g. polygons that collapse
+                            // to a line when projected. Return the original and let the simplification process handle it.
+                            return geometry;
+                        }
+                        return clipped;
                     } else {
                         // disjoint
                         assert tile.copy().intersection(geometry).isEmpty();

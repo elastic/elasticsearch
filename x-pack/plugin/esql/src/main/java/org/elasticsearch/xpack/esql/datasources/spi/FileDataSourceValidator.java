@@ -567,7 +567,11 @@ public class FileDataSourceValidator implements DataSourceValidator {
         }
         if (supportedSchemes.contains("file")) {
             throw new ValidationException().addValidationError(
-                "setting [" + CACHE_SETTING + "] is not supported by datasets of data sources of type [" + type + "]: their files are on local disk"
+                "setting ["
+                    + CACHE_SETTING
+                    + "] is not supported by datasets of data sources of type ["
+                    + type
+                    + "]: their files are on local disk"
             );
         }
         if (value instanceof Boolean b) {

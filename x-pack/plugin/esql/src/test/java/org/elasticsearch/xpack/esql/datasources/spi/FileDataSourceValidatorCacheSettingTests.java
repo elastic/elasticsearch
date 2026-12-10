@@ -40,7 +40,7 @@ public class FileDataSourceValidatorCacheSettingTests extends ESTestCase {
         assumeFeatureFlag();
         for (Object value : new Object[] { true, "true", " TRUE ", false, "false" }) {
             Map<String, Object> stored = validateDataset(Set.of("s3"), "s3://bucket/data/*.csv", value);
-            Object expected = value instanceof Boolean ? value : Boolean.valueOf(value.toString().trim().toLowerCase(Locale.ROOT));
+            Object expected = value instanceof Boolean ? value : "true".equals(value.toString().trim().toLowerCase(Locale.ROOT));
             assertEquals(expected, stored.get(FileDataSourceValidator.CACHE_SETTING));
         }
     }
@@ -61,10 +61,7 @@ public class FileDataSourceValidatorCacheSettingTests extends ESTestCase {
 
     public void testRejectedForLocalFiles() {
         assumeFeatureFlag();
-        ValidationException e = expectThrows(
-            ValidationException.class,
-            () -> validateDataset(Set.of("file"), "file:///data/*.csv", true)
-        );
+        ValidationException e = expectThrows(ValidationException.class, () -> validateDataset(Set.of("file"), "file:///data/*.csv", true));
         assertThat(e.getMessage(), containsString("setting [cache] is not supported by datasets of data sources of type [remote]"));
     }
 

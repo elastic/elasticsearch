@@ -153,6 +153,20 @@
                     "views": {
                       "type": "keyword",
                       "ignore_above": 2048
+                    },
+                    "view_settings": {
+                      "type": "flattened",
+                      "ignore_above": 256
+                    },
+                    "time_range_filter": {
+                      "properties": {
+                        "from": {
+                          "type": "date"
+                        },
+                        "to": {
+                          "type": "date"
+                        }
+                      }
                     }
                   }
                 },
@@ -198,20 +212,6 @@
                   "type": "flattened",
                   "preserve_leaf_arrays": "exact",
                   "ignore_above": 32765
-                },
-                "view_settings": {
-                  "type": "flattened",
-                  "ignore_above": 256
-                },
-                "time_range_filter": {
-                  "properties": {
-                    "from": {
-                      "type": "date"
-                    },
-                    "to": {
-                      "type": "date"
-                    }
-                  }
                 },
                 "resources": {
                   "properties": {

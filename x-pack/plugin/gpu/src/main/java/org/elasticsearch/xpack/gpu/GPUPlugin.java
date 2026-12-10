@@ -154,7 +154,8 @@ public class GPUPlugin extends Plugin implements InternalVectorFormatProviderPlu
             elementType,
             mergingExecutorService,
             maxMergingWorkers,
-            quantizerExecutorService) -> {
+            quantizerExecutorService,
+            circuitBreaker) -> {
             if (vectorIndexAndElementTypeSupported(indexOptions.getType(), elementType) == false) {
                 return null;
             }

@@ -42,12 +42,15 @@ import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
+import static org.elasticsearch.test.LambdaMatchers.transformedMatch;
+import static org.hamcrest.Matchers.arrayWithSize;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.in;
@@ -82,7 +85,7 @@ public class ESNextDiskASHSegmentBuildBreakerTests extends ESTestCase {
     }
 
     /** A breaker that refuses any reservation. */
-    private static CircuitBreaker refusingBreaker() {
+    private static CircuitBreaker breakerSaysNo() {
         return segmentBuildBreaker(1);
     }
 
@@ -115,8 +118,8 @@ public class ESNextDiskASHSegmentBuildBreakerTests extends ESTestCase {
         return iwc;
     }
 
-    /** A shard's directory over {@code raw}, wrapped as {@code Store} wraps it, which closing leaves open, to reopen it. */
-    private static Directory shardDirectory(Directory raw) {
+    /** A shard's directory over {@code raw}, but will not close the wrapped directory. */
+    private static Directory keepOpenDirectory(Directory raw) {
         return ShardCodecStateDirectory.wrap(new FilterDirectory(raw) {
             @Override
             public void close() {}
@@ -142,9 +145,7 @@ public class ESNextDiskASHSegmentBuildBreakerTests extends ESTestCase {
     }
 
     private static Set<UUID> ids(List<AshProjectionMatrix.Header> headers) {
-        Set<UUID> ids = new HashSet<>();
-        headers.forEach(header -> ids.add(header.id()));
-        return ids;
+        return headers.stream().map(AshProjectionMatrix.Header::id).collect(Collectors.toSet());
     }
 
     private static void assertSearchable(DirectoryReader reader) throws IOException {
@@ -159,7 +160,7 @@ public class ESNextDiskASHSegmentBuildBreakerTests extends ESTestCase {
                 collector,
                 AcceptDocs.fromLiveDocs(leaf.getLiveDocs(), leaf.maxDoc())
             );
-            assertThat(collector.topDocs().scoreDocs.length, equalTo(Math.min(k, leaf.maxDoc())));
+            assertThat(collector.topDocs().scoreDocs, arrayWithSize(Math.min(k, leaf.maxDoc())));
         }
     }
 
@@ -176,7 +177,7 @@ public class ESNextDiskASHSegmentBuildBreakerTests extends ESTestCase {
     }
 
     public void testFlushUsesTheSeededProjectionWhenTheBreakerRefusesTraining() throws IOException {
-        CircuitBreaker breaker = refusingBreaker();
+        CircuitBreaker breaker = breakerSaysNo();
         try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, writerConfig(breaker))) {
             flush(w, randomIntBetween(500, 1000));
             try (DirectoryReader reader = DirectoryReader.open(w)) {
@@ -190,7 +191,7 @@ public class ESNextDiskASHSegmentBuildBreakerTests extends ESTestCase {
 
     public void testFlushKeepsTheShardsProjectionWhenTheBreakerRefusesToCheckItOrTrainAnother() throws IOException {
         try (Directory raw = newDirectory()) {
-            Directory dir = shardDirectory(raw);
+            Directory dir = keepOpenDirectory(raw);
             UUID shared;
             try (IndexWriter w = new IndexWriter(dir, writerConfig(roomyBreaker()))) {
                 flush(w, SHAREABLE_SAMPLE + randomIntBetween(0, 500));
@@ -201,7 +202,7 @@ public class ESNextDiskASHSegmentBuildBreakerTests extends ESTestCase {
                 }
             }
 
-            CircuitBreaker breaker = refusingBreaker();
+            CircuitBreaker breaker = breakerSaysNo();
             try (IndexWriter w = new IndexWriter(dir, writerConfig(breaker))) {
                 flush(w, randomIntBetween(500, 1000));
                 try (DirectoryReader reader = DirectoryReader.open(w)) {
@@ -218,7 +219,7 @@ public class ESNextDiskASHSegmentBuildBreakerTests extends ESTestCase {
 
     public void testMergeKeepsAnInputProjectionWhenTheBreakerRefusesTraining() throws IOException {
         try (Directory raw = newDirectory()) {
-            Directory dir = shardDirectory(raw);
+            Directory dir = keepOpenDirectory(raw);
             Set<UUID> inputs;
             try (IndexWriter w = new IndexWriter(dir, writerConfig(roomyBreaker()))) {
                 flush(w, SHAREABLE_SAMPLE + randomIntBetween(0, 500));
@@ -226,12 +227,15 @@ public class ESNextDiskASHSegmentBuildBreakerTests extends ESTestCase {
                 try (DirectoryReader reader = DirectoryReader.open(w)) {
                     List<AshProjectionMatrix.Header> headers = projectionHeaders(reader);
                     assertThat(headers, hasSize(2));
-                    headers.forEach(header -> assertThat(header.kind(), equalTo(AshProjectionMatrix.Kind.LEARNED)));
+                    assertThat(
+                        headers,
+                        everyItem(transformedMatch(AshProjectionMatrix.Header::kind, equalTo(AshProjectionMatrix.Kind.LEARNED)))
+                    );
                     inputs = ids(headers);
                 }
             }
 
-            CircuitBreaker breaker = refusingBreaker();
+            CircuitBreaker breaker = breakerSaysNo();
             try (IndexWriter w = new IndexWriter(dir, writerConfig(breaker))) {
                 w.forceMerge(1);
                 try (DirectoryReader reader = DirectoryReader.open(w)) {
@@ -253,13 +257,13 @@ public class ESNextDiskASHSegmentBuildBreakerTests extends ESTestCase {
         int flatVectors = 3 * ESNextDiskASHVectorsFormat.MIN_VECTORS_PER_CLUSTER;
         int perInput = flatVectors / 2 + 4;
         try (Directory raw = newDirectory()) {
-            Directory dir = shardDirectory(raw);
+            Directory dir = keepOpenDirectory(raw);
             try (IndexWriter w = new IndexWriter(dir, writerConfig(roomyBreaker()))) {
                 flush(w, perInput);
                 flush(w, perInput);
             }
 
-            CircuitBreaker breaker = refusingBreaker();
+            CircuitBreaker breaker = breakerSaysNo();
             try (IndexWriter w = new IndexWriter(dir, writerConfig(breaker))) {
                 w.forceMerge(1);
                 try (DirectoryReader reader = DirectoryReader.open(w)) {

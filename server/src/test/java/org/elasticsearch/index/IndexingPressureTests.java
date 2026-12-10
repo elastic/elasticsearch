@@ -390,6 +390,32 @@ public class IndexingPressureTests extends ESTestCase {
         assertEquals(0, indexingPressure.stats().getCurrentCoordinatingBytes());
     }
 
+    public void testRetainedCoordinatingResponseAccounting() {
+        IndexingPressure indexingPressure = new IndexingPressure(settings);
+        // Coordinating limit is 10kb
+        try (IndexingPressure.RetainedCoordinatingResponse retained = indexingPressure.trackCoordinatingResponseRetained()) {
+            assertEquals(0, indexingPressure.stats().getCurrentCoordinatingBytes());
+            retained.add(1024 * 4);
+            retained.add(1024 * 5);
+            assertEquals(1024 * 9, indexingPressure.stats().getCurrentCombinedCoordinatingAndPrimaryBytes());
+            assertEquals(1024 * 9, indexingPressure.stats().getCurrentCoordinatingBytes());
+
+            // retaining a response is never rejected, not even above the limit
+            retained.add(1024 * 3);
+            assertEquals(1024 * 12, indexingPressure.stats().getCurrentCoordinatingBytes());
+            assertEquals(0, indexingPressure.stats().getCoordinatingRejections());
+
+            // but it makes the node reject new operations
+            expectThrows(EsRejectedExecutionException.class, () -> indexingPressure.markCoordinatingOperationStarted(1, 1, false));
+            assertEquals(1, indexingPressure.stats().getCoordinatingRejections());
+        }
+        assertEquals(0, indexingPressure.stats().getCurrentCombinedCoordinatingAndPrimaryBytes());
+        assertEquals(0, indexingPressure.stats().getCurrentCoordinatingBytes());
+        // the totals describe the requests
+        assertEquals(0, indexingPressure.stats().getTotalCoordinatingBytes());
+        assertEquals(0, indexingPressure.stats().getTotalCombinedCoordinatingAndPrimaryBytes());
+    }
+
     public void testCoordinatingExpansionAccounting() {
         IndexingPressure indexingPressure = new IndexingPressure(settings);
         // Coordinating limit is 10kb, primary limit is 12kb, and expansion is checked against the latter

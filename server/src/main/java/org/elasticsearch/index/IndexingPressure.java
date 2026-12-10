@@ -171,19 +171,56 @@ public class IndexingPressure implements IndexingPressureMonitor {
     }
 
     /**
-     * Accounts for the bytes of a response that the coordinating node retains after the operations that produced it have completed,
-     * until the returned {@link Releasable} is closed. The work behind the response is already done, so this never rejects: the bytes
-     * count towards the current coordinating bytes, which makes later operations more likely to be rejected while the response is
-     * still held. They are not counted in the totals, which describe the requests.
+     * Starts accounting for a response that the coordinating node retains after the operations that produced it have completed, and
+     * that grows as more operations complete. See {@link RetainedCoordinatingResponse}.
      */
-    public Releasable markCoordinatingResponseRetained(long bytes) {
-        assert bytes >= 0 : bytes;
-        currentCombinedCoordinatingAndPrimaryBytes.getAndAdd(bytes);
-        currentCoordinatingBytes.getAndAdd(bytes);
-        return wrapReleasable(() -> {
-            currentCombinedCoordinatingAndPrimaryBytes.getAndAdd(-bytes);
-            currentCoordinatingBytes.getAndAdd(-bytes);
-        });
+    public RetainedCoordinatingResponse trackCoordinatingResponseRetained() {
+        return new RetainedCoordinatingResponse();
+    }
+
+    /**
+     * Accounts for the bytes of a response that the coordinating node retains, until it is closed. The work behind the response is
+     * already done, so this never rejects: the bytes count towards the current coordinating bytes, which makes later operations more
+     * likely to be rejected while the response is still held. They are not counted in the totals, which describe the requests.
+     */
+    public final class RetainedCoordinatingResponse implements Releasable {
+
+        private static final long CLOSED_FLAG = Long.MIN_VALUE;
+
+        private final AtomicLong retainedBytes = new AtomicLong(0);
+
+        private RetainedCoordinatingResponse() {}
+
+        /**
+         * Accounts for additional bytes, which are held until this is closed.
+         */
+        public void add(long bytes) {
+            assert bytes >= 0 : bytes;
+            if (retainedBytes.get() == CLOSED_FLAG) {
+                logError("Retaining IndexingPressure memory for a response on a closed tracker");
+                return;
+            }
+            currentCombinedCoordinatingAndPrimaryBytes.getAndAdd(bytes);
+            currentCoordinatingBytes.getAndAdd(bytes);
+            long value = retainedBytes.updateAndGet(current -> current == CLOSED_FLAG ? current : current + bytes);
+            if (value == CLOSED_FLAG) {
+                // Closed concurrently, close did not see this increase so reverting it here
+                currentCombinedCoordinatingAndPrimaryBytes.getAndAdd(-bytes);
+                currentCoordinatingBytes.getAndAdd(-bytes);
+                logError("RetainedCoordinatingResponse has been closed while retaining more memory");
+            }
+        }
+
+        @Override
+        public void close() {
+            long retained = retainedBytes.getAndSet(CLOSED_FLAG);
+            if (retained == CLOSED_FLAG) {
+                logError("RetainedCoordinatingResponse has been closed twice");
+            } else {
+                currentCombinedCoordinatingAndPrimaryBytes.getAndAdd(-retained);
+                currentCoordinatingBytes.getAndAdd(-retained);
+            }
+        }
     }
 
     public Coordinating createCoordinatingOperation(boolean forceExecution) {

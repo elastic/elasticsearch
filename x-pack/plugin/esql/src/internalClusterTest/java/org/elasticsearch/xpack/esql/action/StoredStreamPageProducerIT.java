@@ -806,6 +806,9 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
                 }
             });
             pagesChecked = pages;
+            // Wait until every replica has started. A replica refreshes once when its recovery ends, so a write or a delete that a
+            // test makes without a refresh while the replica still recovers would be visible to a search on it.
+            ensureGreen(INDEX);
             indicesAdmin().prepareRefresh(INDEX).get();
         }
     }

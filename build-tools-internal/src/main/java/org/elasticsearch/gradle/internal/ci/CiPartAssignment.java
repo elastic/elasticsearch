@@ -1,0 +1,90 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+
+package org.elasticsearch.gradle.internal.ci;
+
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.annotation.JsonPropertyOrder;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.Map;
+import java.util.TreeMap;
+
+/**
+ * Which CI part ({@code checkPart1..N}) runs each project's {@code check}.
+ *
+ * <p>The assignment is generated from historical durations by {@link CiPartPlanner} and checked in, so
+ * the placement of every project is reviewable and reproducible. A project it does not list (a new one)
+ * falls back to a stable hash of its path, so the assignment never has to be regenerated for the build
+ * to stay correct - only to stay balanced.
+ *
+ * @param parts    the number of CI parts; part numbers are {@code 1..parts}
+ * @param projects project path to the part that runs its {@code check}
+ */
+@JsonIgnoreProperties(ignoreUnknown = true)
+@JsonPropertyOrder({ "comment", "parts", "projects" })
+public record CiPartAssignment(@JsonProperty("parts") int parts, @JsonProperty("projects") Map<String, Integer> projects) {
+
+    static final String COMMENT =
+        "Generated from config.json and durations.json in this directory, see .ci/test-parts/README.md. Do not edit.";
+
+    private static final ObjectMapper MAPPER = new ObjectMapper().enable(SerializationFeature.INDENT_OUTPUT)
+        .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
+
+    public CiPartAssignment {
+        if (parts < 1) {
+            throw new IllegalArgumentException("parts must be positive but was " + parts);
+        }
+        projects = new TreeMap<>(projects == null ? Map.of() : projects);
+        for (Map.Entry<String, Integer> e : projects.entrySet()) {
+            if (e.getValue() == null || e.getValue() < 1 || e.getValue() > parts) {
+                throw new IllegalArgumentException("[" + e.getKey() + "] is assigned to part " + e.getValue() + " of " + parts);
+            }
+        }
+    }
+
+    @JsonProperty("comment")
+    String comment() {
+        return COMMENT;
+    }
+
+    /** The part running the {@code check} of {@code projectPath}, or a hash-based default for a project the assignment does not list. */
+    public int homePart(String projectPath) {
+        return projects.getOrDefault(projectPath, defaultPart(projectPath));
+    }
+
+    /** Whether the assignment places project {@code projectPath}, rather than leaving it to the hash-based default. */
+    public boolean places(String projectPath) {
+        return projects.containsKey(projectPath);
+    }
+
+    int defaultPart(String key) {
+        return 1 + CiShards.bucket(key, parts);
+    }
+
+    public static CiPartAssignment parse(String json) {
+        try {
+            return MAPPER.readValue(json, CiPartAssignment.class);
+        } catch (IOException e) {
+            throw new UncheckedIOException("Invalid CI part assignment", e);
+        }
+    }
+
+    public String toJson() {
+        try {
+            return MAPPER.writeValueAsString(this) + "\n";
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+}

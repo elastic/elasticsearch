@@ -646,7 +646,7 @@ public class TransportMasterNodeActionTests extends ESTestCase {
         TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
 
         Request request = new Request();
-        final CancellableTask task = (CancellableTask) taskManager.register("type", "internal:testAction", request);
+        final CancellableTask task = registerTask(taskManager, request);
 
         boolean cancelBeforeStart = randomBoolean();
         if (cancelBeforeStart) {
@@ -699,7 +699,7 @@ public class TransportMasterNodeActionTests extends ESTestCase {
         TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
 
         Request request = new Request();
-        final CancellableTask task = (CancellableTask) taskManager.register("type", "internal:testAction", request);
+        final CancellableTask task = registerTask(taskManager, request);
 
         PlainActionFuture<Response> listener = new PlainActionFuture<>();
         ActionTestUtils.execute(new Action("internal:testAction", transportService, clusterService, threadPool) {
@@ -721,7 +721,7 @@ public class TransportMasterNodeActionTests extends ESTestCase {
         TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
 
         Request request = new Request();
-        final CancellableTask task = (CancellableTask) taskManager.register("type", "internal:testAction", request);
+        final CancellableTask task = registerTask(taskManager, request);
 
         // Block all the threads of the executor in which the master operation will be dispatched to
         // ensure that the master operation won't be executed until the threads are released
@@ -881,6 +881,16 @@ public class TransportMasterNodeActionTests extends ESTestCase {
 
         // this should just work, no conflicts
         action.validateForReservedState(okRequest, clusterState);
+    }
+
+    /**
+     * Registers the task in a fresh thread context, as the transport layer does. Registering makes the task the one of the context,
+     * which would otherwise remain in the context of the test thread and fail the creation of the MasterService of the next test.
+     */
+    private static CancellableTask registerTask(TaskManager taskManager, Request request) {
+        try (var ignored = threadPool.getThreadContext().stashContext()) {
+            return (CancellableTask) taskManager.register("type", "internal:testAction", request);
+        }
     }
 
     private Runnable blockAllThreads(String executorName) throws Exception {

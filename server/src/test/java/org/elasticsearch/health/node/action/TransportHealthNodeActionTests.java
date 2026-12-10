@@ -291,7 +291,7 @@ public class TransportHealthNodeActionTests extends ESTestCase {
         setState(clusterService, ClusterStateCreationUtils.state(localNode, remoteNode, remoteNode, allNodes));
 
         PlainActionFuture<Response> listener = new PlainActionFuture<>();
-        final CancellableTask task = (CancellableTask) taskManager.register("type", "internal:testAction", request);
+        final CancellableTask task = registerTask(taskManager, request);
         ActionTestUtils.execute(new Action("internal:testAction", transportService, clusterService, threadPool), task, request, listener);
         assertThat(transportService.getRequestHandler("internal:testAction").canTripCircuitBreaker(), is(false));
 
@@ -330,7 +330,7 @@ public class TransportHealthNodeActionTests extends ESTestCase {
 
     public void testTaskCancellation() {
         Request request = new Request();
-        final CancellableTask task = (CancellableTask) taskManager.register("type", "internal:testAction", request);
+        final CancellableTask task = registerTask(taskManager, request);
 
         PlainActionFuture<Response> listener = new PlainActionFuture<>();
         CountDownLatch countDownLatch = new CountDownLatch(1);
@@ -351,5 +351,15 @@ public class TransportHealthNodeActionTests extends ESTestCase {
         countDownLatch.countDown();
 
         expectThrows(TaskCancelledException.class, listener::actionGet);
+    }
+
+    /**
+     * Registers the task in a fresh thread context, as the transport layer does. Registering makes the task the one of the context,
+     * which would otherwise remain in the context of the test thread and fail the creation of the MasterService of the next test.
+     */
+    private static CancellableTask registerTask(TaskManager taskManager, Request request) {
+        try (var ignored = threadPool.getThreadContext().stashContext()) {
+            return (CancellableTask) taskManager.register("type", "internal:testAction", request);
+        }
     }
 }

@@ -17,13 +17,18 @@ import org.elasticsearch.index.query.RangeQueryBuilder;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.querydsl.query.Query;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
@@ -61,6 +66,7 @@ public class NestedPredicateLuceneTests extends ESTestCase {
     private static final String EQUALS_A = "items.sku == \"a\"";
     private static final String MV_IN_RANGE = "MV_IN_RANGE(items.price, 1.0, 5.0)";
     private static final String UNTRANSLATABLE = "items.qty > LENGTH(items.sku)";
+    private static final String NEVER_NULL = "items.sku IS NOT NULL";
 
     public void testAQueryableChildTranslatesToAnExactNestedQuery() {
         NestedPredicate predicate = predicate(EQUALS_A);
@@ -91,8 +97,22 @@ public class NestedPredicateLuceneTests extends ESTestCase {
         assertThat(PushNestedPredicateToSource.translate(predicate, CHILDREN, stats(queryableAsRead(predicate))), is(nullValue()));
     }
 
-    public void testANegatedExactTranslationIsPushedAsMustNot() {
+    public void testANegatedTranslationOfAPredicateThatCanBeNullIsPushedAsMustNotAndRechecked() {
         NestedPredicate predicate = predicate(EQUALS_A);
+
+        PushNestedPredicateToSource.Pushed pushed = PushNestedPredicateToSource.push(
+            predicate,
+            true,
+            CHILDREN,
+            stats(queryableAsRead(predicate))
+        );
+
+        assertThat(pushed.exact(), is(false));
+        assertIsTheMustNotNestedQueryForSkuA(pushed.query());
+    }
+
+    public void testANegatedTranslationOfAPredicateThatIsNeverNullIsPushedAsMustNotExactly() {
+        NestedPredicate predicate = predicate(NEVER_NULL);
 
         PushNestedPredicateToSource.Pushed pushed = PushNestedPredicateToSource.push(
             predicate,
@@ -103,11 +123,27 @@ public class NestedPredicateLuceneTests extends ESTestCase {
 
         assertThat(pushed.exact(), is(true));
         assertThat(pushed.query(), instanceOf(BoolQueryBuilder.class));
-        BoolQueryBuilder negated = (BoolQueryBuilder) pushed.query();
-        assertThat(negated.mustNot(), hasSize(1));
-        assertIsTheNestedQueryForSkuA(negated.mustNot().getFirst());
-        assertThat(negated.must(), is(empty()));
-        assertThat(negated.filter(), is(empty()));
+        assertThat(((BoolQueryBuilder) pushed.query()).mustNot(), hasSize(1));
+    }
+
+    public void testANegatedConjunctOfAPredicateThatCanBeNullStaysInTheFilterAfterItIsPushed() {
+        NestedPredicate predicate = predicate(EQUALS_A);
+        FilterExec filter = new FilterExec(Source.EMPTY, scan(), new Not(Source.EMPTY, predicate));
+
+        PhysicalPlan planned = new PushNestedPredicateToSource().apply(filter, context(queryableAsRead(predicate)));
+
+        assertThat(planned, instanceOf(FilterExec.class));
+        assertThat(((FilterExec) planned).condition(), equalTo(new Not(Source.EMPTY, predicate)));
+        assertThat(((EsQueryExec) ((FilterExec) planned).child()).query(), instanceOf(BoolQueryBuilder.class));
+    }
+
+    public void testANegatedConjunctOfAPredicateThatIsNeverNullLeavesTheFilter() {
+        NestedPredicate predicate = predicate(NEVER_NULL);
+        FilterExec filter = new FilterExec(Source.EMPTY, scan(), new Not(Source.EMPTY, predicate));
+
+        PhysicalPlan planned = new PushNestedPredicateToSource().apply(filter, context(queryableAsRead(predicate)));
+
+        assertThat(planned, instanceOf(EsQueryExec.class));
     }
 
     public void testAnUnnegatedExactTranslationIsPushedAsTheNestedQuery() {
@@ -167,14 +203,64 @@ public class NestedPredicateLuceneTests extends ESTestCase {
         assertThat(PushNestedPredicateToSource.push(predicate(EQUALS_A), false, CHILDREN, stats(Map.of())), is(nullValue()));
     }
 
-    public void testEvalOfAnExactPredicateIsEvaluatedByLucene() {
-        NestedPredicate predicate = predicate(EQUALS_A);
-        assertEvaluatedByTheNestedQuery(eval(predicate), predicate);
-    }
-
     public void testFilterOfAnExactPredicateIsEvaluatedByLucene() {
         NestedPredicate predicate = predicate(EQUALS_A);
         assertEvaluatedByTheNestedQuery(new FilterExec(Source.EMPTY, source(), predicate), predicate);
+    }
+
+    public void testEvalOfAPredicateThatCanBeNullIsEvaluatedByReadingTheChildren() {
+        NestedPredicate predicate = predicate(EQUALS_A);
+        EvalExec eval = eval(predicate);
+
+        assertThat(new EvaluateNestedPredicateInLucene().apply(eval, context(queryableAsRead(predicate))), equalTo(eval));
+    }
+
+    public void testEvalOfAPredicateThatIsNeverNullIsEvaluatedByLucene() {
+        NestedPredicate predicate = predicate(NEVER_NULL);
+        PhysicalPlan planned = new EvaluateNestedPredicateInLucene().apply(eval(predicate), context(queryableAsRead(predicate)));
+
+        assertThat(only(planned).queryBuilder(), is(notNullValue()));
+    }
+
+    public void testNegatedFilterOfAPredicateThatCanBeNullIsEvaluatedByReadingTheChildren() {
+        NestedPredicate predicate = predicate(EQUALS_A);
+        FilterExec filter = new FilterExec(Source.EMPTY, source(), new Not(Source.EMPTY, predicate));
+
+        assertThat(new EvaluateNestedPredicateInLucene().apply(filter, context(queryableAsRead(predicate))), equalTo(filter));
+    }
+
+    public void testNegatedFilterOfAPredicateThatIsNeverNullIsEvaluatedByLucene() {
+        NestedPredicate predicate = predicate(NEVER_NULL);
+        FilterExec filter = new FilterExec(Source.EMPTY, source(), new Not(Source.EMPTY, predicate));
+
+        assertThat(
+            only(new EvaluateNestedPredicateInLucene().apply(filter, context(queryableAsRead(predicate)))).queryBuilder(),
+            is(notNullValue())
+        );
+    }
+
+    public void testPredicateUnderIsNullInAFilterIsEvaluatedByReadingTheChildren() {
+        NestedPredicate predicate = predicate(EQUALS_A);
+        FilterExec filter = new FilterExec(Source.EMPTY, source(), new IsNull(Source.EMPTY, predicate));
+
+        assertThat(new EvaluateNestedPredicateInLucene().apply(filter, context(queryableAsRead(predicate))), equalTo(filter));
+    }
+
+    public void testPredicateInADisjunctionAndConjunctionOfAFilterIsEvaluatedByLucene() {
+        NestedPredicate predicate = predicate(EQUALS_A);
+        Expression condition = new Or(Source.EMPTY, new And(Source.EMPTY, predicate, Literal.TRUE), Literal.FALSE);
+        FilterExec filter = new FilterExec(Source.EMPTY, source(), condition);
+
+        PhysicalPlan planned = new EvaluateNestedPredicateInLucene().apply(filter, context(queryableAsRead(predicate)));
+
+        assertThat(only(planned).queryBuilder(), is(notNullValue()));
+    }
+
+    public void testPredicateBelowANegatedDisjunctionIsEvaluatedByReadingTheChildren() {
+        NestedPredicate predicate = predicate(EQUALS_A);
+        FilterExec filter = new FilterExec(Source.EMPTY, source(), new Not(Source.EMPTY, new Or(Source.EMPTY, predicate, Literal.FALSE)));
+
+        assertThat(new EvaluateNestedPredicateInLucene().apply(filter, context(queryableAsRead(predicate))), equalTo(filter));
     }
 
     public void testAPredicateTheShardsCannotQueryIsLeftToTheChildren() {
@@ -438,25 +524,21 @@ public class NestedPredicateLuceneTests extends ESTestCase {
         return fields;
     }
 
-    private static EsQueryExec scan() {
-        return new EsQueryExec(
-            Source.EMPTY,
-            "ne",
-            IndexMode.STANDARD,
-            List.of(),
-            null,
-            List.of(),
-            0,
-            List.of(new EsQueryExec.QueryBuilderAndTags(null, List.of()))
-        );
-    }
-
     private static void assertEvaluatedByTheNestedQuery(PhysicalPlan plan, NestedPredicate predicate) {
         PhysicalPlan planned = new EvaluateNestedPredicateInLucene().apply(plan, context(queryableAsRead(predicate)));
 
         NestedPredicate lucene = only(planned);
         assertIsTheNestedQueryForSkuA(lucene.queryBuilder());
         assertThat(lucene, not(equalTo(predicate)));
+    }
+
+    private static void assertIsTheMustNotNestedQueryForSkuA(QueryBuilder query) {
+        assertThat(query, instanceOf(BoolQueryBuilder.class));
+        BoolQueryBuilder negated = (BoolQueryBuilder) query;
+        assertThat(negated.mustNot(), hasSize(1));
+        assertIsTheNestedQueryForSkuA(negated.mustNot().getFirst());
+        assertThat(negated.must(), is(empty()));
+        assertThat(negated.filter(), is(empty()));
     }
 
     private static void assertIsTheNestedQueryForSkuA(QueryBuilder query) {
@@ -481,6 +563,10 @@ public class NestedPredicateLuceneTests extends ESTestCase {
 
     private static EvalExec eval(NestedPredicate predicate) {
         return new EvalExec(Source.EMPTY, source(), List.of(new Alias(Source.EMPTY, "h", predicate)));
+    }
+
+    private static EsQueryExec scan() {
+        return new EsQueryExec(Source.EMPTY, "ne", IndexMode.STANDARD, List.of(), null, null, null, List.of());
     }
 
     private static LocalSourceExec source() {

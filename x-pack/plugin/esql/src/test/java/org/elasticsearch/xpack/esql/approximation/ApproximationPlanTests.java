@@ -20,14 +20,12 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.SampledAggregate;
 
 import java.util.List;
-import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.not;
-import static org.hamcrest.Matchers.nullValue;
 
 public class ApproximationPlanTests extends ApproximationTestCase {
 
@@ -181,42 +179,5 @@ public class ApproximationPlanTests extends ApproximationTestCase {
             .toList();
         assertThat(mainPercentiles, hasSize(1));
         assertThat(mainPercentiles.getFirst().tDigestStateCompression(), equalTo(QuantileStates.DEFAULT_COMPRESSION));
-    }
-
-    public void testColumnMetadata() {
-        LogicalPlan originalPlan = ApproximationTests.getLogicalPlan("FROM test | STATS count=COUNT(), sum=SUM(emp_no)");
-        LogicalPlan approximationPlan = ApproximationPlan.get(
-            originalPlan,
-            ApproximationVerifier.verifyPlanOrThrow(originalPlan, TransportVersion.current()),
-            ApproximationSettings.DEFAULT
-        );
-
-        for (Attribute attr : approximationPlan.output()) {
-            Map<String, Object> metadata = ApproximationPlan.createColumnMetadata(attr);
-            switch (attr.name()) {
-                case "count", "sum":
-                    assertThat(attr.synthetic(), equalTo(false));
-                    assertThat(metadata, nullValue());
-                    break;
-                case "_approximation_confidence_interval(count)":
-                    assertThat(attr.synthetic(), equalTo(true));
-                    assertThat(metadata, equalTo(Map.of("approximation", Map.of("type", "confidence_interval", "column", "count"))));
-                    break;
-                case "_approximation_certified(count)":
-                    assertThat(attr.synthetic(), equalTo(true));
-                    assertThat(metadata, equalTo(Map.of("approximation", Map.of("type", "certified", "column", "count"))));
-                    break;
-                case "_approximation_confidence_interval(sum)":
-                    assertThat(attr.synthetic(), equalTo(true));
-                    assertThat(metadata, equalTo(Map.of("approximation", Map.of("type", "confidence_interval", "column", "sum"))));
-                    break;
-                case "_approximation_certified(sum)":
-                    assertThat(attr.synthetic(), equalTo(true));
-                    assertThat(metadata, equalTo(Map.of("approximation", Map.of("type", "certified", "column", "sum"))));
-                    break;
-                default:
-                    fail("Unexpected attribute: " + attr);
-            }
-        }
     }
 }

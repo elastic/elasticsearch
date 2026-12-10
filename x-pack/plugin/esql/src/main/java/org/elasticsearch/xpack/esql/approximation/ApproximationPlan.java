@@ -111,51 +111,6 @@ public class ApproximationPlan {
     public static final String BUCKET_NAME_PART = "bucket";
 
     /**
-     * Prefix for confidence interval column names in the approximation output.
-     */
-    public static final String CONFIDENCE_INTERVAL_COLUMN_PREFIX = "_approximation_confidence_interval(";
-
-    /**
-     * Prefix for certified column names in the approximation output.
-     */
-    public static final String CERTIFIED_COLUMN_PREFIX = "_approximation_certified(";
-
-    public static boolean isApproximationColumn(String name) {
-        return name.startsWith(CONFIDENCE_INTERVAL_COLUMN_PREFIX) || name.startsWith(CERTIFIED_COLUMN_PREFIX);
-    }
-
-    public static Map<NameId, Map<String, Object>> createColumnMetadata(List<Attribute> attributes) {
-        var resolved = new HashMap<NameId, Map<String, Object>>();
-        for (Attribute attribute : attributes) {
-            var columnMetadata = createColumnMetadata(attribute);
-            if (columnMetadata != null) {
-                resolved.put(attribute.id(), columnMetadata);
-            }
-        }
-        return resolved;
-    }
-
-    /**
-     * Returns the {@code _meta} map for an approximation column, or {@code null}
-     * if the column name does not match an approximation pattern.
-     */
-    static Map<String, Object> createColumnMetadata(Attribute column) {
-        if (column.synthetic() == false) {
-            return null;
-        }
-        String columnName = column.name();
-        if (columnName.startsWith(CONFIDENCE_INTERVAL_COLUMN_PREFIX) && columnName.endsWith(")")) {
-            String sourceColumn = columnName.substring(CONFIDENCE_INTERVAL_COLUMN_PREFIX.length(), columnName.length() - 1);
-            return Map.of("approximation", Map.of("type", "confidence_interval", "column", sourceColumn));
-        }
-        if (columnName.startsWith(CERTIFIED_COLUMN_PREFIX) && columnName.endsWith(")")) {
-            String sourceColumn = columnName.substring(CERTIFIED_COLUMN_PREFIX.length(), columnName.length() - 1);
-            return Map.of("approximation", Map.of("type", "certified", "column", sourceColumn));
-        }
-        return null;
-    }
-
-    /**
      * Reduced t-digest compression used for internal approximation bucket columns.
      * Bucket columns only need rough quantile estimates for BCa bootstrap CI computation,
      * so full compression is unnecessary and wastes significant memory.
@@ -992,7 +947,7 @@ public class ApproximationPlan {
                 confidenceIntervalsAndCertified.add(
                     new Alias(
                         Source.EMPTY,
-                        CONFIDENCE_INTERVAL_COLUMN_PREFIX + output.name() + ")",
+                        ApproximationColumns.confidenceIntervalColumnName(output.name()),
                         new MvSlice(Source.EMPTY, confidenceInterval, Literal.integer(Source.EMPTY, 0), Literal.integer(Source.EMPTY, 1)),
                         null,
                         true
@@ -1001,7 +956,7 @@ public class ApproximationPlan {
                 confidenceIntervalsAndCertified.add(
                     new Alias(
                         Source.EMPTY,
-                        CERTIFIED_COLUMN_PREFIX + output.name() + ")",
+                        ApproximationColumns.certifiedColumnName(output.name()),
                         new GreaterThanOrEqual(
                             Source.EMPTY,
                             new MvSlice(

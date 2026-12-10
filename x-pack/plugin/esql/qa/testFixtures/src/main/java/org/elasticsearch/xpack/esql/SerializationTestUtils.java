@@ -33,13 +33,11 @@ import org.elasticsearch.search.vectors.KnnVectorQueryBuilder;
 import org.elasticsearch.test.EqualsHashCodeTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
-import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.expression.ExpressionWritables;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 import org.elasticsearch.xpack.esql.plan.PlanWritables;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
-import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.querydsl.query.SingleValueQuery;
 import org.elasticsearch.xpack.esql.querydsl.query.TsidPrefixRangeQueryBuilder;
@@ -48,9 +46,7 @@ import org.elasticsearch.xpack.kql.query.KqlQueryBuilder;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Deque;
 import java.util.List;
 
 public class SerializationTestUtils {
@@ -65,14 +61,12 @@ public class SerializationTestUtils {
             in -> in.readNamedWriteable(PhysicalPlan.class),
             configuration
         );
-        var carried = new AlwaysNullCarrier().carryOver(plan, deserPlan);
-        EqualsHashCodeTestUtils.checkEqualsAndHashCode(plan, unused -> carried);
+        EqualsHashCodeTestUtils.checkEqualsAndHashCode(plan, unused -> deserPlan);
     }
 
     public static void assertSerialization(LogicalPlan plan) {
         var deserPlan = serializeDeserialize(plan, PlanStreamOutput::writeNamedWriteable, in -> in.readNamedWriteable(LogicalPlan.class));
-        var carried = new AlwaysNullCarrier().carryOver(plan, deserPlan);
-        EqualsHashCodeTestUtils.checkEqualsAndHashCode(plan, unused -> carried);
+        EqualsHashCodeTestUtils.checkEqualsAndHashCode(plan, unused -> deserPlan);
     }
 
     public static void assertSerialization(Expression expression) {
@@ -159,44 +153,6 @@ public class SerializationTestUtils {
             )
         );
         return new NamedWriteableRegistry(entries);
-    }
-
-    /**
-     * {@link UnsupportedAttribute#isAlwaysNull()} is not serialized, so a deserialized attribute is never marked. This copies the
-     * markers of the original plan onto the deserialized one, attribute by attribute in traversal order, so that the two plans can be
-     * compared for equality.
-     */
-    private static class AlwaysNullCarrier {
-        private final Deque<Boolean> markers = new ArrayDeque<>();
-
-        LogicalPlan carryOver(LogicalPlan original, LogicalPlan deserialized) {
-            record(original);
-            return apply(deserialized);
-        }
-
-        PhysicalPlan carryOver(PhysicalPlan original, PhysicalPlan deserialized) {
-            original.transformExpressionsDown(UnsupportedAttribute.class, this::record);
-            original.forEachDown(FragmentExec.class, fragmentExec -> record(fragmentExec.fragment()));
-            PhysicalPlan marked = deserialized.transformExpressionsDown(UnsupportedAttribute.class, this::apply);
-            return marked.transformDown(FragmentExec.class, fragmentExec -> fragmentExec.withFragment(apply(fragmentExec.fragment())));
-        }
-
-        private void record(LogicalPlan plan) {
-            plan.transformExpressionsDown(UnsupportedAttribute.class, this::record);
-        }
-
-        private UnsupportedAttribute record(UnsupportedAttribute attribute) {
-            markers.add(attribute.isAlwaysNull());
-            return attribute;
-        }
-
-        private LogicalPlan apply(LogicalPlan plan) {
-            return plan.transformExpressionsDown(UnsupportedAttribute.class, this::apply);
-        }
-
-        private UnsupportedAttribute apply(UnsupportedAttribute attribute) {
-            return attribute.withAlwaysNull(markers.remove());
-        }
     }
 
     /**

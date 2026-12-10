@@ -7,20 +7,13 @@
 
 package org.elasticsearch.xpack.esql.expression.function;
 
-import org.elasticsearch.TransportVersion;
-import org.elasticsearch.xpack.esql.EsqlTestUtils;
-import org.elasticsearch.xpack.esql.SerializationTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.expression.AbstractNamedExpressionSerializationTests;
-import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
-import org.elasticsearch.xpack.esql.plan.logical.Project;
-import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 
 import java.io.IOException;
-import java.util.List;
 
 import static org.elasticsearch.xpack.esql.type.EsFieldTestUtils.randomUnsupportedEsField;
 import static org.hamcrest.Matchers.equalTo;
@@ -39,7 +32,7 @@ public class UnsupportedAttributeTests extends AbstractNamedExpressionSerializat
         UnsupportedEsField field = randomUnsupportedEsField(4);
         String customMessage = randomBoolean() ? null : randomAlphaOfLength(9);
         NameId id = new NameId();
-        return new UnsupportedAttribute(Source.EMPTY, qualifier, name, field, customMessage, id, randomBoolean());
+        return new UnsupportedAttribute(Source.EMPTY, qualifier, name, field, customMessage, id);
     }
 
     @Override
@@ -62,26 +55,11 @@ public class UnsupportedAttributeTests extends AbstractNamedExpressionSerializat
         return new UnsupportedAttribute(source, qualifier, name, field, customMessage, id, alwaysNull);
     }
 
-    @Override
-    protected UnsupportedAttribute copyInstance(UnsupportedAttribute instance, TransportVersion version) throws IOException {
-        // UnsupportedAttribute#isAlwaysNull is not serialized, so a deserialized attribute is never marked.
-        // So, we need to manually simulate this situation.
-        UnsupportedAttribute deserializedCopy = super.copyInstance(instance, version);
-        return deserializedCopy.withAlwaysNull(instance.isAlwaysNull());
-    }
-
     public void testSerializationDoesNotCarryAlwaysNull() throws IOException {
         UnsupportedAttribute attribute = randomUnsupportedAttribute().withAlwaysNull(true);
-        UnsupportedAttribute copy = super.copyInstance(attribute, TransportVersion.current());
+        UnsupportedAttribute copy = copyInstance(attribute);
         assertThat(copy.isAlwaysNull(), is(false));
         assertThat(copy, equalTo(attribute.withAlwaysNull(false)));
-    }
-
-    public void testPlansWithAlwaysNullColumnSerializeToEqualPlans() {
-        UnsupportedAttribute marked = randomUnsupportedAttribute().withAlwaysNull(true);
-        LogicalPlan plan = new Project(Source.EMPTY, EsqlTestUtils.relation(), List.of(marked));
-        SerializationTestUtils.assertSerialization(plan);
-        SerializationTestUtils.assertSerialization(new FragmentExec(plan));
     }
 
     public void testCloneHelpersPreserveAlwaysNull() {

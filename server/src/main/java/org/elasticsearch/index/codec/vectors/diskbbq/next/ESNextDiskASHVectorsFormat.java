@@ -122,7 +122,8 @@ public class ESNextDiskASHVectorsFormat extends KnnVectorsFormat {
             null,
             IvfFlushConfigSource.empty(),
             IvfMergeConfigResolver.useCodecDefault(),
-            false
+            false,
+            NoopCircuitBreaker.INSTANCE
         );
     }
 
@@ -140,40 +141,7 @@ public class ESNextDiskASHVectorsFormat extends KnnVectorsFormat {
             sliceField,
             IvfFlushConfigSource.empty(),
             IvfMergeConfigResolver.useCodecDefault(),
-            false
-        );
-    }
-
-    /** As the constructor with a breaker, for callers that do not limit the memory that training a projection takes. */
-    public ESNextDiskASHVectorsFormat(
-        AshConfigResolver ashConfigResolver,
-        int vectorPerCluster,
-        int centroidsPerParentCluster,
-        DenseVectorFieldMapper.ElementType elementType,
-        boolean useDirectIO,
-        ExecutorService mergingExecutorService,
-        int maxMergingWorkers,
-        ExecutorService quantizerExecutorService,
-        int flatVectorThreshold,
-        String sliceField,
-        IvfFlushConfigSource ivfFlushConfigSource,
-        IvfMergeConfigResolver ivfMergeConfigResolver,
-        boolean onDiskMerge
-    ) {
-        this(
-            ashConfigResolver,
-            vectorPerCluster,
-            centroidsPerParentCluster,
-            elementType,
-            useDirectIO,
-            mergingExecutorService,
-            maxMergingWorkers,
-            quantizerExecutorService,
-            flatVectorThreshold,
-            sliceField,
-            ivfFlushConfigSource,
-            ivfMergeConfigResolver,
-            onDiskMerge,
+            false,
             NoopCircuitBreaker.INSTANCE
         );
     }

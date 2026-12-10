@@ -202,8 +202,8 @@ public class StatelessRestoreOverOpenIndexTranslogIT extends AbstractStatelessPl
      * uploaded, lets that upload finish after the restore, then makes the restored primary recover, and verifies that the recovery does
      * not replay the operations in that file.
      * <p>
-     * The restore points the restored shard at the translog file after the last one the node had <em>uploaded</em> when the files were
-     * restored. A file whose upload was in flight at that moment has a higher number, so the start file does not exclude it.
+     * The restore points the restored shard at the next translog file the node will build, so the start file is above every file built
+     * before the restore, including one whose upload was still in flight when the files were restored.
      * <p>
      * The operations are applied to the primary directly, not through a bulk request, because a bulk request whose translog sync fails
      * when the shard closes may be retried against the restored shard, where the operations would rightly be applied.
@@ -276,11 +276,11 @@ public class StatelessRestoreOverOpenIndexTranslogIT extends AbstractStatelessPl
             )
         );
         setNodeRepositoryStrategy(indexNode, StatelessMockRepositoryStrategy.DEFAULT);
-        // Not asserted: whether the start file excludes the late file is what a fix for this is expected to change.
-        logger.info(
-            "--> translog file [{}] was uploaded after the restore, the restored shard recovers from translog file [{}]",
-            lateTranslogFile,
-            startFileOfRestoredShard
+        // The start file must exclude the late file, which was built before the restore. Translog blobs are named by their generation.
+        assertThat(
+            "the start file of the restored shard must be above the translog file that was uploaded after the restore",
+            Long.parseLong(startFileOfRestoredShard),
+            greaterThan(Long.parseLong(lateTranslogFile))
         );
 
         final ShardRouting primaryBeforeRecovery = primaryShardRouting(indexName);

@@ -92,7 +92,7 @@ public final class ForkApproximation implements ApproximationDriver {
             if (branch != null) {
                 Double sampleProbability = branch.processResult(rowCount);
                 if (sampleProbability != null) {
-                    mainPlan = ApproximationPlan.substituteSampleProbabilityInForkBranch(mainPlan, sampleProbability, branchIndex);
+                    mainPlan = SampleProbability.substituteInForkBranch(mainPlan, sampleProbability, branchIndex);
                 }
             }
         }
@@ -138,7 +138,7 @@ public final class ForkApproximation implements ApproximationDriver {
                 };
                 Double sampleProbability = branches.get(branchIndex).processCount(rowCount);
                 if (sampleProbability != null) {
-                    mainPlan = ApproximationPlan.substituteSampleProbabilityInForkBranch(mainPlan, sampleProbability, branchIndex);
+                    mainPlan = SampleProbability.substituteInForkBranch(mainPlan, sampleProbability, branchIndex);
                 }
             }
             page.close();

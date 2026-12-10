@@ -180,7 +180,7 @@ public class Approximation implements ApproximationDriver {
         if (p == null) {
             return mainPlan;
         }
-        return ApproximationPlan.substituteSampleProbability(mainPlan, p);
+        return SampleProbability.substitute(mainPlan, p);
     }
 
     /**

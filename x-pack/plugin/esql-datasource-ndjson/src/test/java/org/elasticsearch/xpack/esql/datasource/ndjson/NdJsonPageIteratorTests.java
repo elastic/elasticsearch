@@ -3607,8 +3607,10 @@ public class NdJsonPageIteratorTests extends ESTestCase {
             }
         }
         assertThat("the oversized record is dropped, the rows around it are emitted", total, Matchers.equalTo(2L));
+        List<String> warnings = drainWarnings();
+        assertThat(warnings, Matchers.hasItem("record exceeds [" + ByteSizeValue.ofBytes(maxRecordBytes) + "]; skipped"));
         assertThat(
-            drainWarnings(),
+            warnings,
             Matchers.not(Matchers.hasItem("record exceeds [" + ByteSizeValue.ofBytes(maxRecordBytes) + "]; results are partial"))
         );
     }

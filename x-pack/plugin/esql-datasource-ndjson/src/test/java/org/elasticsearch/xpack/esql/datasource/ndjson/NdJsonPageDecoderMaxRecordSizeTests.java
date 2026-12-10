@@ -138,6 +138,10 @@ public class NdJsonPageDecoderMaxRecordSizeTests extends ESTestCase {
                 page.releaseBlocks();
             }
             assertFalse("byte-array drop is resumable, not a truncation", decoder.truncated());
+            assertWarnings(
+                "Some rows in [test] cannot be read; skipping them",
+                "record exceeds [" + ByteSizeValue.ofBytes(cap) + "]; skipped"
+            );
             assertNull("stream fully drained", decoder.decodePage());
         }
         assertEquals("dropped row must not count toward rowsEmitted (totalRowCount-- on drop)", 2L, counters.snapshot().rowsEmitted());
@@ -158,6 +162,10 @@ public class NdJsonPageDecoderMaxRecordSizeTests extends ESTestCase {
             }
             assertFalse("a line within the chunk is skipped, not a truncation", decoder.truncated());
             assertTrue("the drop keeps the scan out of the stats cache", decoder.capDropped());
+            assertWarnings(
+                "Some rows in [test] cannot be read; skipping them",
+                "record exceeds [" + ByteSizeValue.ofBytes(cap) + "]; skipped"
+            );
             assertNull("stream fully drained", decoder.decodePage());
         }
         assertEquals("dropped row must not count toward rowsEmitted", 2L, counters.snapshot().rowsEmitted());
@@ -177,6 +185,10 @@ public class NdJsonPageDecoderMaxRecordSizeTests extends ESTestCase {
             }
             assertFalse(decoder.truncated());
             assertTrue(decoder.capDropped());
+            assertWarnings(
+                "Some rows in [test] cannot be read; skipping them",
+                "record exceeds [" + ByteSizeValue.ofBytes(cap) + "]; skipped"
+            );
         }
     }
 

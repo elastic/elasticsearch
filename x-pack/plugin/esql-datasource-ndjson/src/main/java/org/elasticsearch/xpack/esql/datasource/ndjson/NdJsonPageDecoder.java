@@ -1426,9 +1426,8 @@ public class NdJsonPageDecoder implements Closeable {
                         // file offsets — the compaction in the old filter shifted _rowPosition /
                         // _file.record_ref for every row after a skip (issue 965 feedback).
                         totalRowCount--;
-                        // The oversized record is fully buffered (a whole array, or a line-aligned chunk), so drop it and keep decoding.
-                        // The
-                        // dropped record makes the row count external_max_record_size-dependent, so mark the scan
+                        // The oversized record is fully buffered (a whole array, or a line-aligned chunk), so drop it and
+                        // keep decoding. The dropped record makes the row count external_max_record_size-dependent, so mark the scan
                         // uncacheable (the iterator safe-misses on capDropped) — the cap is not fingerprinted.
                         // Track column presence even for dropped records so absent-column warnings reflect
                         // file-level absence, not just committed-record absence (same as the skip_row path).
@@ -1438,6 +1437,7 @@ public class NdJsonPageDecoder implements Closeable {
                             }
                         }
                         capDropped = true;
+                        skipWarnings.add("record exceeds [" + ByteSizeValue.ofBytes(maxRecordBytes) + "]; skipped");
                         continue;
                     }
                 }

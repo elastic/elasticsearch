@@ -837,6 +837,25 @@ public class NdJsonPageDecoder implements Closeable {
                 }
                 long limit = maxRecordBytes == Integer.MAX_VALUE ? Integer.MAX_VALUE - 8 : (long) maxRecordBytes + 3;
                 if (sourceBytes.length >= limit) {
+                    // Blanks around a record do not count towards its size, as in the byte-array decoder and the inferrer.
+                    int start = 0;
+                    while (start < len && (sourceBytes[start] == ' ' || sourceBytes[start] == '\t')) {
+                        start++;
+                    }
+                    if (start > 0) {
+                        chunkBase += start;
+                        System.arraycopy(sourceBytes, start, sourceBytes, 0, len - start);
+                        len -= start;
+                        continue;
+                    }
+                    int end = len;
+                    while (sourceBytes[end - 1] == ' ' || sourceBytes[end - 1] == '\t') {
+                        end--;
+                    }
+                    if (end < len) {
+                        cut = end;
+                        break;
+                    }
                     oversizedLinePending = true;
                     chunkFilled = len;
                     sourceEnd = 0;

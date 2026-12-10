@@ -246,11 +246,9 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
             + "1".repeat(1200)
             + ", \"only_on_bad_line\": true}\n"
             + "{\"name\": \"Jane\", \"age\": 25}\n";
-        // `age` comes back nullable because the abandoned line had already contributed `name` before the
-        // scanner threw, so `age` counts as unseen for that round. That is the pre-existing consequence of a
-        // partially-consumed line and is identical for an ordinary malformed line — the point here is that
+        // The abandoned line is not a row of the read, so it makes no column nullable. The point here is that
         // inference completes at all, and that `only_on_bad_line` never enters the schema.
-        check(ndjson, field("name", DataType.KEYWORD), field("age", DataType.INTEGER, true));
+        check(ndjson, field("name", DataType.KEYWORD), field("age", DataType.INTEGER));
     }
 
     /**
@@ -271,19 +269,25 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
      */
     public void testTwoObjectsOnOneLineContributeNoColumns() throws IOException {
         String ndjson = "{\"a\":1}\n{\"only_first\":1}{\"only_second\":2}\n{\"a\":3}\n";
-        check(ndjson, field("a", DataType.INTEGER, true));
+        check(ndjson, field("a", DataType.INTEGER));
+    }
+
+    /** A rejected line is not a row of the read, so the columns it lacks stay non-nullable. */
+    public void testRejectedLineDoesNotMakeColumnsNullable() throws IOException {
+        String ndjson = "{\"a\":1}\n{\"b\":2} {\"c\":3}\n{\"a\":4}\n";
+        check(ndjson, field("a", DataType.INTEGER));
     }
 
     /** A record followed by anything else on its line is dropped whole, as it is by the slice read. */
     public void testTrailingContentContributesNoColumns() throws IOException {
         String ndjson = "{\"a\":1}\n{\"only_on_bad_line\":1} x\n{\"a\":3}\n";
-        check(ndjson, field("a", DataType.INTEGER, true));
+        check(ndjson, field("a", DataType.INTEGER));
     }
 
     /** A pretty-printed object is not one record per line, so it adds no columns; the record after it does. */
     public void testPrettyPrintedObjectContributesNoColumns() throws IOException {
         String ndjson = "{\"a\":1}\n{\n  \"only_pretty\": 1\n}\n{\"a\":3}\n";
-        check(ndjson, field("a", DataType.INTEGER, true));
+        check(ndjson, field("a", DataType.INTEGER));
     }
 
     /** A wide record that is also mis-framed is dropped like any other, not refused as too wide. */
@@ -438,9 +442,8 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
             + "n".repeat(60_000)
             + "\": 1}\n"
             + "{\"name\": \"Jane\", \"age\": 25}\n";
-        // The bad line contributes no field at all before throwing, so both columns are unseen for that round
-        // and come back nullable — again the pre-existing partially-consumed-line behavior, not a new effect.
-        check(ndjson, field("name", DataType.KEYWORD, true), field("age", DataType.INTEGER, true));
+        // The bad line is not a row of the read, so it makes no column nullable.
+        check(ndjson, field("name", DataType.KEYWORD), field("age", DataType.INTEGER));
     }
 
     public void testNanosecondTimestampInfersDateNanos() throws IOException {
@@ -548,7 +551,7 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
             {"v": 1}
             [1, 2]
             {"v": 2}
-            """, field("v", DataType.INTEGER, true));
+            """, field("v", DataType.INTEGER));
     }
 
     /**

@@ -259,6 +259,34 @@ public class NdJsonPageDecoderMaxRecordSizeTests extends ESTestCase {
         }
     }
 
+    public void testStreamingPaddingAfterRecordDoesNotCountTowardsRecordSize() throws IOException {
+        int cap = 16;
+        for (ErrorPolicy policy : new ErrorPolicy[] { ErrorPolicy.STRICT, ErrorPolicy.LENIENT }) {
+            byte[] data = ndjson(
+                "{\"id\":1}" + " ".repeat(8 * cap),
+                "{\"id\":2}",
+                "\t".repeat(8 * cap) + "{\"id\":3}" + " ".repeat(8 * cap)
+            );
+            try (NdJsonPageDecoder decoder = streamingDecoder(data, policy)) {
+                decoder.setChunkSizeForTesting(8);
+                decoder.setMaxRecordBytes(cap);
+                Page page = decoder.decodePage();
+                assertNotNull(page);
+                try {
+                    assertEquals(policy.toString(), 3, page.getPositionCount());
+                    IntBlock ids = page.getBlock(0);
+                    assertEquals(1, ids.getInt(0));
+                    assertEquals(2, ids.getInt(1));
+                    assertEquals(3, ids.getInt(2));
+                } finally {
+                    page.releaseBlocks();
+                }
+                assertFalse(decoder.truncated());
+                assertFalse(decoder.capDropped());
+            }
+        }
+    }
+
     private NdJsonPageDecoder byteArrayDecoder(byte[] data, ErrorPolicy policy) throws IOException {
         return new NdJsonPageDecoder(
             data,

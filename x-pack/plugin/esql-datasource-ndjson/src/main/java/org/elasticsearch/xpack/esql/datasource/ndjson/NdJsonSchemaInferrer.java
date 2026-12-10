@@ -233,6 +233,7 @@ public class NdJsonSchemaInferrer {
             if (lines.isBlank()) {
                 continue;
             }
+            boolean accepted = false;
             try (JsonParser parser = NdJsonUtils.JSON_FACTORY.createParser(lines.line, 0, lines.length)) {
                 try {
                     parser.nextToken();
@@ -259,6 +260,7 @@ public class NdJsonSchemaInferrer {
                     inferObjectSchema(parser, root);
                     if (parser.nextToken() == null) {
                         lineCount++;
+                        accepted = true;
                     } else {
                         // Another value follows the record on its line. The slice read drops the whole line, so the
                         // sample must not keep the columns of its first record either.
@@ -283,10 +285,12 @@ public class NdJsonSchemaInferrer {
                 }
             }
 
-            // Mark fields we haven't seen in this round as nullable
-            for (int i = 0; i < fields.size(); i++) {
-                if (fieldsSeen.get(i) == false) {
-                    fields.get(i).nullable = true;
+            // Only an accepted line makes the fields it lacks nullable: a rejected line is not a row of the read.
+            if (accepted) {
+                for (int i = 0; i < fields.size(); i++) {
+                    if (fieldsSeen.get(i) == false) {
+                        fields.get(i).nullable = true;
+                    }
                 }
             }
             fieldsSeen.clear();

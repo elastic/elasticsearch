@@ -154,6 +154,40 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         assertEquals("a cached stream and range reads inside it reach no store", 1, store.fetches.get());
     }
 
+    /** A stream that starts inside a region, as a split of a text file does, still makes one request across the regions it spans. */
+    public void testColdStreamStartingInsideARegionIsOneRequest() throws Exception {
+        startCache(EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        FakeStore store = new FakeStore();
+        int size = 4 * REGION_SIZE;
+        byte[] content = store.put("s3://bucket/split.csv", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/split.csv"));
+
+        long start = REGION_SIZE / 2 + 5000;
+        long length = 2 * REGION_SIZE;
+        try (InputStream in = object.newStream(start, length)) {
+            assertArrayEquals(slice(content, start, (int) length), in.readAllBytes());
+        }
+        assertEquals("one request, as without the cache", 1, store.fetches.get());
+        try (InputStream in = object.newStream(start, length)) {
+            assertArrayEquals(slice(content, start, (int) length), in.readAllBytes());
+        }
+        assertEquals("the second stream reached no store", 1, store.fetches.get());
+    }
+
+    /** A fill the retry layer retries allocates a buffer per attempt against one heap reservation, and succeeds. */
+    public void testRetriedAsyncFillAllocatesPerAttempt() throws Exception {
+        startCache(EsExecutors.DIRECT_EXECUTOR_SERVICE, 1024 * 1024);
+        FakeStore store = new FakeStore();
+        byte[] content = store.put("s3://bucket/r.parquet", 2 * REGION_SIZE, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/r.parquet"));
+        store.failedAsyncAttempts.set(2);
+
+        assertArrayEquals(slice(content, 1000, 9000), readAsync(object, 1000, 9000));
+        assertEquals(0L, (long) cache.counters().snapshot().get("fallbacks"));
+        assertArrayEquals(slice(content, 1000, 9000), readAsync(object, 1000, 9000));
+        assertEquals("the second read is a hit", 1, store.fetches.get());
+    }
+
     /** A cold stream whose middle another read already cached reads through that part: one request, as without the cache. */
     public void testColdStreamAroundACachedPartIsOneRequest() throws Exception {
         startCache(EsExecutors.DIRECT_EXECUTOR_SERVICE);
@@ -541,6 +575,8 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         volatile RuntimeException throwOnAsyncStart;
         volatile Runnable onStreamOpened = () -> {};
         volatile Runnable onStreamClosed = () -> {};
+        /** Attempts of async reads to fail as a retried read's earlier attempts do: each allocates and releases a buffer first. */
+        final AtomicInteger failedAsyncAttempts = new AtomicInteger();
         /** Run when a stream has returned its last byte, before the reader goes on. */
         volatile Runnable onStreamDrained = () -> {};
 
@@ -690,6 +726,15 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         ) {
             if (store.throwOnAsyncStart != null) {
                 throw store.throwOnAsyncStart;
+            }
+            if (store.failedAsyncAttempts.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
+                // A failed attempt the retry layer would make before this one: it allocates its buffer and releases it.
+                try {
+                    factory.allocate((int) length).close();
+                } catch (Exception e) {
+                    listener.onFailure(e);
+                    return;
+                }
             }
             if (store.parkAsync) {
                 store.parked.add(failure -> {

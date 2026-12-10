@@ -436,9 +436,10 @@ The following parameters are accepted by `wildcard` fields:
 
 ```{applies_to}
 stack: ga 9.7
+serverless: unavailable
 ```
 
-`wildcard`, `prefix`, `regexp` and `fuzzy` queries on a `wildcard` field compile an automaton when the query is built. A workload that builds the same queries again and again, such as percolating documents against many stored queries, compiles the same patterns over and over. A node can keep the compiled automata in a cache. Each index has a cache of its own, which all `wildcard` fields of the index share on the node. Indices never share automata, so a busy index cannot evict those of another. The cache is off by default: to turn it on, set `wildcard.automaton_cache.max_bytes_limit` on the nodes, then `index.wildcard.automaton_cache.max_bytes` on the indices that should use it (or the node default `wildcard.automaton_cache.max_bytes`).
+`wildcard`, `prefix`, `regexp` and `fuzzy` queries on a `wildcard` field compile an automaton when the query is built. A workload such as percolating documents against many stored queries builds the same queries on every request. A node can keep the compiled automata in a cache. Each index has a cache of its own, which all `wildcard` fields of the index share on the node. Indices never share automata, so a busy index cannot evict those of another. The cache is off by default: to turn it on, set `wildcard.automaton_cache.max_bytes_limit` on the nodes, then `index.wildcard.automaton_cache.max_bytes` on the indices that should use it (or the node default `wildcard.automaton_cache.max_bytes`).
 
 Each index sets its cache with the following [dynamic](/reference/elasticsearch/index-settings/index-modules.md#dynamic-index-settings) index settings. You can change them on an open index, and the cache follows at once: it starts again empty with the new settings, and a `max_bytes` of `0` turns it off.
 
@@ -449,7 +450,7 @@ Each index sets its cache with the following [dynamic](/reference/elasticsearch/
 :   Automata larger than this are not cached. Defaults to the node setting `wildcard.automaton_cache.max_entry_bytes`, which is `2mb`.
 
 `index.wildcard.automaton_cache.expire_after_access`
-:   Automata that were not used for this long are not used again, for example `1d`. Defaults to the node setting `wildcard.automaton_cache.expire_after_access`, which is `-1` and keeps them until the cache needs the space. `0` also turns the expiry off.
+:   How long a cached automaton can go unused, for example `1d`. After that, the next query that needs it compiles it again, and the cache frees its memory the next time the index uses its cache. Defaults to the node setting `wildcard.automaton_cache.expire_after_access`, which is `-1` and keeps automata until the cache needs the space. `0` also turns the expiry off.
 
 The following [static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting) node settings set the defaults of the indices that do not set their own, and a limit. Changing them requires a node restart.
 

@@ -14,6 +14,7 @@ import org.apache.lucene.store.DataOutput;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefBuilder;
 import org.apache.lucene.util.LongValues;
+import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.numeric.LongBlocks;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
 import org.elasticsearch.columnar.substrate.BlockBytesCodec;
@@ -25,6 +26,7 @@ import org.elasticsearch.columnar.substrate.ChunkedBytesReader;
 import org.elasticsearch.columnar.substrate.ChunkedBytesWriter;
 import org.elasticsearch.columnar.substrate.ColumnInputs;
 import org.elasticsearch.columnar.substrate.ColumnOutputs;
+import org.elasticsearch.columnar.substrate.DiskSpans;
 import org.elasticsearch.columnar.substrate.MonotonicReader;
 import org.elasticsearch.columnar.substrate.MonotonicWriter;
 
@@ -82,27 +84,27 @@ final class PlainValues {
             return constantLength >= 0;
         }
 
-        void writeTo(DataOutput out) throws IOException {
+        void writeTo(DataOutput out, FormatVersion formatVersion) throws IOException {
             out.writeVInt(valuesPerBlock);
             out.writeVLong(numValues);
             out.writeVInt(constantLength + 1);
             out.writeVInt(chunkTargetBytes);
-            chunks.writeTo(out);
+            chunks.writeTo(out, formatVersion);
             if (constant() == false) {
                 out.writeVLong(starts.dataOffset());
                 out.writeVLong(starts.dataLength());
                 out.writeVInt(starts.meta().length);
                 out.writeBytes(starts.meta(), 0, starts.meta().length);
-                lengths.writeTo(out);
+                lengths.writeTo(out, formatVersion);
             }
         }
 
-        static Metadata readFrom(DataInput in) throws IOException {
+        static Metadata readFrom(DataInput in, FormatVersion formatVersion) throws IOException {
             final int valuesPerBlock = in.readVInt();
             final long numValues = in.readVLong();
             final int constantLength = in.readVInt() - 1;
             final int chunkTargetBytes = in.readVInt();
-            final ChunkIndexMetadata chunks = ChunkIndexMetadata.readFrom(in);
+            final ChunkIndexMetadata chunks = ChunkIndexMetadata.readFrom(in, formatVersion);
             if (constantLength >= 0) {
                 return new Metadata(valuesPerBlock, numValues, constantLength, chunkTargetBytes, chunks, MonotonicWriter.Table.NONE, null);
             }
@@ -110,7 +112,7 @@ final class PlainValues {
             final long startsLength = in.readVLong();
             final byte[] startsMeta = new byte[in.readVInt()];
             in.readBytes(startsMeta, 0, startsMeta.length);
-            final LongBlocks.Metadata lengths = LongBlocks.Metadata.readFrom(in);
+            final LongBlocks.Metadata lengths = LongBlocks.Metadata.readFrom(in, formatVersion);
             return new Metadata(
                 valuesPerBlock,
                 numValues,
@@ -120,6 +122,15 @@ final class PlainValues {
                 new MonotonicWriter.Table(startsOffset, startsLength, startsMeta),
                 lengths
             );
+        }
+
+        /** Adds the values to {@code spans}: the chunks, the table of starts when the values differ in length, and their lengths. */
+        void addSpans(DiskSpans spans) {
+            chunks.addSpans(spans);
+            if (constant() == false) {
+                spans.add(DiskSpans.File.NAVIGATION, starts);
+                lengths.addSpans(spans, DiskSpans.File.LENGTHS);
+            }
         }
 
         Reader open(ColumnInputs inputs) throws IOException {

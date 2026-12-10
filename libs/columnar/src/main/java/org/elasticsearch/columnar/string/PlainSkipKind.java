@@ -39,6 +39,12 @@ interface PlainSkipKind {
 
     Reader newReader(StringColumnMetadata.Plain.Skipper skipper, long numValues, IndexInput skipIndex) throws IOException;
 
+    /**
+     * The bytes a region of {@code entryCount} entries and {@code payloadLength} payload bytes takes in the skip-index
+     * file. Column metadata records only those two, so each kind accounts for its own header and directory.
+     */
+    long regionLength(int entryCount, long payloadLength);
+
     /** The kind that wrote a region with this id. */
     static PlainSkipKind forId(byte id) {
         return switch (id) {

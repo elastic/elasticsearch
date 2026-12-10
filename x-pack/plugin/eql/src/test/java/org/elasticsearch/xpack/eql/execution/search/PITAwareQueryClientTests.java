@@ -22,6 +22,7 @@ import org.elasticsearch.action.search.SearchContextId;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.action.search.ShardSearchFailure;
+import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -55,14 +56,22 @@ import org.elasticsearch.xpack.eql.execution.sequence.SequenceMatcher;
 import org.elasticsearch.xpack.eql.execution.sequence.TumblingWindow;
 import org.elasticsearch.xpack.eql.expression.function.EqlFunctionRegistry;
 import org.elasticsearch.xpack.eql.optimizer.Optimizer;
+import org.elasticsearch.xpack.eql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.eql.planner.Planner;
+import org.elasticsearch.xpack.eql.querydsl.container.QueryContainer;
 import org.elasticsearch.xpack.eql.session.EqlConfiguration;
 import org.elasticsearch.xpack.eql.session.EqlSession;
 import org.elasticsearch.xpack.eql.session.Payload;
 import org.elasticsearch.xpack.eql.stats.Metrics;
 import org.elasticsearch.xpack.ql.execution.search.extractor.HitExtractor;
+import org.elasticsearch.xpack.ql.expression.FieldAttribute;
 import org.elasticsearch.xpack.ql.index.IndexResolver;
+import org.elasticsearch.xpack.ql.querydsl.container.AttributeSort;
+import org.elasticsearch.xpack.ql.querydsl.container.Sort;
+import org.elasticsearch.xpack.ql.tree.Source;
+import org.elasticsearch.xpack.ql.type.DataTypes;
 import org.elasticsearch.xpack.ql.type.DefaultDataTypeRegistry;
+import org.elasticsearch.xpack.ql.type.EsField;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -84,6 +93,7 @@ import static org.elasticsearch.index.query.QueryBuilders.termQuery;
 import static org.elasticsearch.index.query.QueryBuilders.termsQuery;
 import static org.elasticsearch.xpack.eql.EqlTestUtils.booleanArrayOf;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
 
 public class PITAwareQueryClientTests extends ESTestCase {
 
@@ -141,53 +151,7 @@ public class PITAwareQueryClientTests extends ESTestCase {
                     }
                 }
             };
-            EqlConfiguration eqlConfiguration = new EqlConfiguration(
-                INDICES,
-                INDICES,
-                org.elasticsearch.xpack.ql.util.DateUtils.UTC,
-                "nobody",
-                "cluster",
-                null,
-                emptyMap(),
-                null,
-                TimeValue.timeValueSeconds(30),
-                null,
-                123,
-                1,
-                true,
-                true,
-                null,
-                "",
-                new TaskId("test", 123),
-                new EqlSearchTask(
-                    randomLong(),
-                    "transport",
-                    EqlSearchAction.NAME,
-                    "",
-                    null,
-                    emptyMap(),
-                    emptyMap(),
-                    new AsyncExecutionId("", new TaskId(randomAlphaOfLength(10), 1)),
-                    TimeValue.timeValueDays(5)
-                ),
-                false,
-                null,
-                null,
-                ccsMinimizeRoundtrips
-            );
-            EqlSession eqlSession = new EqlSession(
-                esClient,
-                eqlConfiguration,
-                new IndexResolver(esClient, "cluster", DefaultDataTypeRegistry.INSTANCE, () -> emptySet()),
-                new PreAnalyzer(),
-                new PostAnalyzer(),
-                new EqlFunctionRegistry(),
-                new Verifier(new Metrics()),
-                new Optimizer(),
-                new Planner(),
-                NoopCircuitBreaker.INSTANCE
-            );
-            BasicQueryClient queryClient = new BasicQueryClient(eqlSession);
+            BasicQueryClient queryClient = new BasicQueryClient(basicSession(esClient, ccsMinimizeRoundtrips, true));
             queryClient.query(() -> SearchSourceBuilder.searchSource().query(matchAllQuery()), ActionListener.noop());
             boolean single = captured[0].isCcsMinimizeRoundtrips();
             SearchRequest inner = new SearchRequest("remote1:logs");
@@ -196,6 +160,102 @@ public class PITAwareQueryClientTests extends ESTestCase {
             assertThat(captured[0].isCcsMinimizeRoundtrips(), equalTo(ccsMinimizeRoundtrips));
             return single;
         }
+    }
+
+    public void testFetchHitsLoadsTheSourceOnlyWhenAsked() {
+        Consumer<EqlSession> fetchHits = session -> new BasicQueryClient(session).fetchHits(
+            List.of(List.of(new HitReference("test1", "1"))),
+            ActionListener.noop()
+        );
+        assertTrue(searchLoadsSource(true, fetchHits));
+        assertFalse(searchLoadsSource(false, fetchHits));
+    }
+
+    public void testEventQueryLoadsTheSourceOnlyWhenAsked() {
+        EsField field = new EsField("@timestamp", DataTypes.DATETIME, emptyMap(), true);
+        FieldAttribute timestamp = new FieldAttribute(Source.EMPTY, field.getName(), field);
+        AttributeSort ascending = new AttributeSort(timestamp, Sort.Direction.ASC, Sort.Missing.LAST);
+        QueryContainer sorted = new QueryContainer().addSort(timestamp.name(), ascending);
+        Consumer<EqlSession> eventQuery = session -> new EsQueryExec(Source.EMPTY, List.of(), sorted).execute(
+            session,
+            ActionListener.noop()
+        );
+        assertTrue(searchLoadsSource(true, eventQuery));
+        assertFalse(searchLoadsSource(false, eventQuery));
+    }
+
+    private boolean searchLoadsSource(boolean fetchSource, Consumer<EqlSession> search) {
+        try (var threadPool = createThreadPool()) {
+            List<SearchRequest> captured = new ArrayList<>();
+            NoOpClient esClient = new NoOpClient(threadPool) {
+                @Override
+                protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                    ActionType<Response> action,
+                    Request request,
+                    ActionListener<Response> listener
+                ) {
+                    if (request instanceof MultiSearchRequest multi) {
+                        captured.addAll(multi.requests());
+                    } else if (request instanceof SearchRequest single) {
+                        captured.add(single);
+                    }
+                    listener.onFailure(new IllegalStateException("stop"));
+                }
+            };
+            search.accept(basicSession(esClient, false, fetchSource));
+            assertThat(captured, hasSize(1));
+            return captured.get(0).source().fetchSource().fetchSource();
+        }
+    }
+
+    private static EqlSession basicSession(Client client, boolean ccsMinimizeRoundtrips, boolean fetchSource) {
+        EqlConfiguration eqlConfiguration = new EqlConfiguration(
+            INDICES,
+            INDICES,
+            org.elasticsearch.xpack.ql.util.DateUtils.UTC,
+            "nobody",
+            "cluster",
+            null,
+            emptyMap(),
+            null,
+            TimeValue.timeValueSeconds(30),
+            null,
+            123,
+            1,
+            true,
+            true,
+            null,
+            "",
+            new TaskId("test", 123),
+            new EqlSearchTask(
+                randomLong(),
+                "transport",
+                EqlSearchAction.NAME,
+                "",
+                null,
+                emptyMap(),
+                emptyMap(),
+                new AsyncExecutionId("", new TaskId(randomAlphaOfLength(10), 1)),
+                TimeValue.timeValueDays(5)
+            ),
+            false,
+            null,
+            null,
+            ccsMinimizeRoundtrips,
+            fetchSource
+        );
+        return new EqlSession(
+            client,
+            eqlConfiguration,
+            new IndexResolver(client, "cluster", DefaultDataTypeRegistry.INSTANCE, () -> emptySet()),
+            new PreAnalyzer(),
+            new PostAnalyzer(),
+            new EqlFunctionRegistry(),
+            new Verifier(new Metrics()),
+            new Optimizer(),
+            new Planner(),
+            NoopCircuitBreaker.INSTANCE
+        );
     }
 
     public void testRemoteClustersSkippedByThePitOrASearchAreRecorded() {

@@ -71,4 +71,9 @@ final class ChunkRangeSkip implements PlainSkipKind {
     public Reader newReader(StringColumnMetadata.Plain.Skipper skipper, long numValues, IndexInput skipIndex) throws IOException {
         return new ChunkRangeReader(skipper, numValues, skipIndex);
     }
+
+    @Override
+    public long regionLength(int entryCount, long payloadLength) {
+        return (long) ENTRY_BYTES * entryCount + payloadLength;
+    }
 }

@@ -65,4 +65,9 @@ final class SortedSeparatorsSkip implements PlainSkipKind {
     public Reader newReader(StringColumnMetadata.Plain.Skipper skipper, long numValues, IndexInput skipIndex) throws IOException {
         return new SortedSeparatorsReader(skipper, numValues, skipIndex);
     }
+
+    @Override
+    public long regionLength(int entryCount, long payloadLength) {
+        return HEADER_BYTES + (long) ENTRY_BYTES * entryCount + payloadLength;
+    }
 }

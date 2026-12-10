@@ -1760,24 +1760,10 @@ public class DenseVectorFieldMapper extends FieldMapper {
             ExecutorService mergingExecutorService,
             int numMergeWorkers,
             ExecutorService quantizerExecutorService,
-            @Nullable String sliceField
-        ) {
-            return getVectorsFormat(elementType, mergingExecutorService, numMergeWorkers, quantizerExecutorService);
-        }
-
-        /**
-         * As the overload without a breaker, for formats whose segment building reserves memory on the segment build circuit
-         * breaker; the others ignore it.
-         */
-        KnnVectorsFormat getVectorsFormat(
-            ElementType elementType,
-            ExecutorService mergingExecutorService,
-            int numMergeWorkers,
-            ExecutorService quantizerExecutorService,
             @Nullable String sliceField,
             CircuitBreaker segmentBuildBreaker
         ) {
-            return getVectorsFormat(elementType, mergingExecutorService, numMergeWorkers, quantizerExecutorService, sliceField);
+            return getVectorsFormat(elementType, mergingExecutorService, numMergeWorkers, quantizerExecutorService);
         }
 
         public boolean validate(ElementType elementType, int dim, boolean throwOnError) {
@@ -3169,23 +3155,12 @@ public class DenseVectorFieldMapper extends FieldMapper {
             int numMergeWorkers,
             ExecutorService quantizerExecutorService
         ) {
-            return getVectorsFormat(elementType, mergingExecutorService, numMergeWorkers, quantizerExecutorService, null);
-        }
-
-        @Override
-        KnnVectorsFormat getVectorsFormat(
-            ElementType elementType,
-            ExecutorService mergingExecutorService,
-            int numMergeWorkers,
-            ExecutorService quantizerExecutorService,
-            @Nullable String sliceField
-        ) {
             return getVectorsFormat(
                 elementType,
                 mergingExecutorService,
                 numMergeWorkers,
                 quantizerExecutorService,
-                sliceField,
+                null,
                 NoopCircuitBreaker.INSTANCE
             );
         }
@@ -4772,16 +4747,6 @@ public class DenseVectorFieldMapper extends FieldMapper {
      * @param defaultFormat      the default kNN vectors format to use if no custom format is configured
      * @param indexSettings      the index settings
      * @param threadPool         the thread pool to use for merging, or {@code null} if not available
-     */
-    public KnnVectorsFormat getKnnVectorsFormatForField(
-        KnnVectorsFormat defaultFormat,
-        IndexSettings indexSettings,
-        @Nullable ThreadPool threadPool
-    ) {
-        return getKnnVectorsFormatForField(defaultFormat, indexSettings, threadPool, NoopCircuitBreaker.INSTANCE);
-    }
-
-    /**
      * @param segmentBuildBreaker the breaker the format's flushes and merges reserve the memory of building segment data
      *        structures on, if the format limits it
      */

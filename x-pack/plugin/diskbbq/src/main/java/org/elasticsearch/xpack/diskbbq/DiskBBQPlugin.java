@@ -11,7 +11,6 @@ import org.apache.lucene.codecs.KnnVectorsFormat;
 import org.elasticsearch.Build;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.breaker.CircuitBreaker;
-import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
@@ -63,28 +62,6 @@ public class DiskBBQPlugin extends Plugin implements InternalVectorFormatProvide
                 return indexType != DenseVectorFieldMapper.VectorIndexType.BBQ_DISK
                     || indexVersionCreated.onOrAfter(IndexVersions.DISK_BBQ_LICENSE_ENFORCEMENT) == false
                     || (statelessNode && DISK_BBQ_FEATURE.check(getLicenseState()));
-            }
-
-            @Override
-            public KnnVectorsFormat getKnnVectorsFormat(
-                IndexSettings indexSettings,
-                DenseVectorFieldMapper.DenseVectorIndexOptions options,
-                DenseVectorFieldMapper.VectorSimilarity similarity,
-                DenseVectorFieldMapper.ElementType elementType,
-                ExecutorService mergingExecutorService,
-                int maxMergingWorkers,
-                ExecutorService quantizerExecutorService
-            ) {
-                return getKnnVectorsFormat(
-                    indexSettings,
-                    options,
-                    similarity,
-                    elementType,
-                    mergingExecutorService,
-                    maxMergingWorkers,
-                    quantizerExecutorService,
-                    NoopCircuitBreaker.INSTANCE
-                );
             }
 
             @Override

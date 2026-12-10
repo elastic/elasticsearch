@@ -31,6 +31,7 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Setting;
@@ -3267,26 +3268,26 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
             new DenseVectorTestSettingsBuilder().intraMergeParallelism(false).build()
         );
         // enabled with null tp
-        mapper.getKnnVectorsFormatForField(new ES93HnswVectorsFormat(), enabled, null);
+        mapper.getKnnVectorsFormatForField(new ES93HnswVectorsFormat(), enabled, null, NoopCircuitBreaker.INSTANCE);
         assertEquals(1, testIndexOptions.passedNumMergeWorkers);
         assertNull(testIndexOptions.passedMergingExecutorService);
         // disabled with null tp
-        mapper.getKnnVectorsFormatForField(new ES93HnswVectorsFormat(), disabled, null);
+        mapper.getKnnVectorsFormatForField(new ES93HnswVectorsFormat(), disabled, null, NoopCircuitBreaker.INSTANCE);
         assertEquals(1, testIndexOptions.passedNumMergeWorkers);
         assertNull(testIndexOptions.passedMergingExecutorService);
         // tiny tp, means we don't have extra threads for merging
         try (var tp = new TestThreadPool(getTestName(), Settings.builder().put(NODE_PROCESSORS_SETTING.getKey(), 1).build())) {
-            mapper.getKnnVectorsFormatForField(new ES93HnswVectorsFormat(), enabled, tp);
+            mapper.getKnnVectorsFormatForField(new ES93HnswVectorsFormat(), enabled, tp, NoopCircuitBreaker.INSTANCE);
             assertEquals(1, testIndexOptions.passedNumMergeWorkers);
             assertNull(testIndexOptions.passedMergingExecutorService);
 
-            mapper.getKnnVectorsFormatForField(new ES93HnswVectorsFormat(), disabled, tp);
+            mapper.getKnnVectorsFormatForField(new ES93HnswVectorsFormat(), disabled, tp, NoopCircuitBreaker.INSTANCE);
             assertEquals(1, testIndexOptions.passedNumMergeWorkers);
             assertNull(testIndexOptions.passedMergingExecutorService);
         }
         // big tp
         try (var tp = new TestThreadPool(getTestName(), Settings.builder().put(NODE_PROCESSORS_SETTING.getKey(), 10).build())) {
-            mapper.getKnnVectorsFormatForField(new ES93HnswVectorsFormat(), enabled, tp);
+            mapper.getKnnVectorsFormatForField(new ES93HnswVectorsFormat(), enabled, tp, NoopCircuitBreaker.INSTANCE);
             assertNotNull(testIndexOptions.passedMergingExecutorService);
             assertEquals(10, testIndexOptions.passedNumMergeWorkers);
         }

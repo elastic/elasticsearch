@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.gpu;
 
 import org.apache.lucene.codecs.Codec;
 import org.apache.lucene.codecs.KnnVectorsFormat;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.gpu.CuVSGPUSupport;
@@ -93,7 +94,8 @@ public class GPUDenseVectorFieldMapperTests extends DenseVectorFieldMapperTests 
                 fieldType.getElementType(),
                 null,
                 1,
-                null
+                null,
+                NoopCircuitBreaker.INSTANCE
             );
         assertThat(pluginFormat, instanceOf(ES97GpuHnswBBQVectorsFormat.class));
     }

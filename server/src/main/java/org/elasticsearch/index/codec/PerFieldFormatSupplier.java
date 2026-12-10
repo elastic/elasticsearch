@@ -59,6 +59,7 @@ import org.elasticsearch.threadpool.ThreadPool;
 
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 
@@ -267,16 +268,11 @@ public class PerFieldFormatSupplier {
         return mapperService.getIndexSettings().useTimeSeriesSyntheticId();
     }
 
-    /**
-     * The segment build breaker of the node, which the codec reaches through the {@link BigArrays} it already gets. It does not
-     * limit anything when there is no breaker service, as with {@link BigArrays#NON_RECYCLING_INSTANCE}.
-     */
     private static CircuitBreaker segmentBuildBreaker(BigArrays bigArrays) {
-        if (bigArrays == null || bigArrays.breakerService() == null) {
-            return NoopCircuitBreaker.INSTANCE;
-        }
-        CircuitBreaker breaker = bigArrays.breakerService().getBreaker(CircuitBreaker.SEGMENT_BUILD);
-        return breaker == null ? NoopCircuitBreaker.INSTANCE : breaker;
+        return Optional.ofNullable(bigArrays)
+            .map(BigArrays::breakerService)
+            .map(s -> s.getBreaker(CircuitBreaker.SEGMENT_BUILD))
+            .orElse(NoopCircuitBreaker.INSTANCE);
     }
 
     public KnnVectorsFormat getKnnVectorsFormatForField(String field) {

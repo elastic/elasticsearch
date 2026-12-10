@@ -35,6 +35,7 @@ import org.elasticsearch.simdvec.ESVectorUtil;
 
 import java.io.IOException;
 import java.util.Objects;
+import java.util.Optional;
 
 import static org.elasticsearch.simdvec.ES940OSQVectorsScorer.BULK_SIZE;
 
@@ -100,16 +101,15 @@ public class AshPostingsListWriter {
      */
     public sealed interface ProjectionSource {
         /**
-         * The matrix passed in, or {@code null} if W is trained. It is what the segment is written with, unchanged, when
-         * the circuit breaker refuses the memory that checking or learning W needs, see {@link #buildAndWrite}.
+         * The pre-existing matrix from a previous source.
          */
-        AshProjectionMatrix matrix();
+        Optional<AshProjectionMatrix> existingMatrix();
 
         /** Train W from the segment's vectors. */
         record Train() implements ProjectionSource {
             @Override
-            public AshProjectionMatrix matrix() {
-                return null;
+            public Optional<AshProjectionMatrix> existingMatrix() {
+                return Optional.empty();
             }
         }
 
@@ -118,6 +118,11 @@ public class AshPostingsListWriter {
             public Shared {
                 Objects.requireNonNull(matrix);
             }
+
+            @Override
+            public Optional<AshProjectionMatrix> existingMatrix() {
+                return Optional.of(matrix);
+            }
         }
 
         /** Keep an input segment's matrix if it fits, see {@link AsymmetricHashingQuantizer#reuseIfFits}. */
@@ -125,12 +130,22 @@ public class AshPostingsListWriter {
             public ReuseIfFits {
                 Objects.requireNonNull(matrix);
             }
+
+            @Override
+            public Optional<AshProjectionMatrix> existingMatrix() {
+                return Optional.of(matrix);
+            }
         }
 
         /** Refine an input segment's learned matrix into a new one by a warm start against the segment's vectors. */
         record WarmStart(AshProjectionMatrix matrix) implements ProjectionSource {
             public WarmStart {
                 Objects.requireNonNull(matrix);
+            }
+
+            @Override
+            public Optional<AshProjectionMatrix> existingMatrix() {
+                return Optional.of(matrix);
             }
         }
     }
@@ -212,19 +227,18 @@ public class AshPostingsListWriter {
         } catch (CircuitBreakingException e) {
             // Nothing is allocated or written before the reservation that throws, so the segment can be written as if the
             // projection had been chosen without training
-            AshProjectionMatrix fallback = projectionSource.matrix();
+            Optional<AshProjectionMatrix> fallback = projectionSource.existingMatrix();
             logger.debug(
                 () -> Strings.format(
-                    "ASH projection training for field [%s] refused by circuit breaker [%s], using [%s]",
+                    "ASH projection training for field [%s] refused by circuit breaker [%s], using %s",
                     fieldInfo.name,
                     breaker.getName(),
-                    fallback == null ? "the seeded projection" : "projection " + fallback.id()
+                    fallback.map(m -> "projection " + m.id()).orElse("the seeded projection")
                 ),
                 e
             );
-            trained = fallback == null
-                ? ashQuantizer.seededProjection(originalDim, nDims)
-                : AsymmetricHashingQuantizer.unchangedProjection(fallback);
+            trained = fallback.map(AsymmetricHashingQuantizer::unchangedProjection)
+                .orElseGet(() -> ashQuantizer.seededProjection(originalDim, nDims));
         }
 
         // Store the projection matrix for later serialization. The quantizer reports whether W may be inherited or

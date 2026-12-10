@@ -38,7 +38,8 @@ public class EstimatedHeapUsageMonitor {
      * @param lowWatermarkSetting low watermark setting
      * @param highWatermarkEnabledSetting setting that enables the high watermark
      * @param highWatermarkSetting high watermark setting
-     * @param nodeUsagePercentages extracts the resource usage percentage for each node from cluster information and state
+     * @param nodeUsagePercentages extracts the resource usage percentage from cluster information and state, for each node
+     *                             the corresponding allocation decider applies to
      */
     public record Configuration(
         String description,
@@ -130,15 +131,21 @@ public class EstimatedHeapUsageMonitor {
                 .map(Map.Entry::getKey)
                 .collect(Collectors.toUnmodifiableSet());
 
+            // Reroute when a node newly exceeds the high watermark, and retry on every refresh while a node stays above it.
+            // A node's estimate can dip below the high watermark and come back above it between two refreshes, which would
+            // not count as a new crossing. A reroute can only move shards to a node at or below the low watermark, so only
+            // retry if one exists.
             final var previousHighWatermarkNodeIds = lastKnownNodeIdsExceedingHighWatermark.getAndSet(nodeIdsExceedingHighWatermark);
-            if (previousHighWatermarkNodeIds.containsAll(nodeIdsExceedingHighWatermark) == false) {
+            final boolean anyNodeAtOrBelowLowWatermark = nodeIdsExceedingLowWatermark.size() < usagesByNode.size();
+            if (previousHighWatermarkNodeIds.containsAll(nodeIdsExceedingHighWatermark) == false
+                || (nodeIdsExceedingHighWatermark.isEmpty() == false && anyNodeAtOrBelowLowWatermark)) {
                 if (logger.isDebugEnabled()) {
                     logger.debug(
                         Strings.format(
                             "%s usages exceeded the high watermark [%.2f] for nodes %s, triggering reroute",
                             description,
                             highWatermark.getAsPercent(),
-                            Sets.difference(nodeIdsExceedingHighWatermark, previousHighWatermarkNodeIds)
+                            nodeIdsExceedingHighWatermark
                         )
                     );
                 }

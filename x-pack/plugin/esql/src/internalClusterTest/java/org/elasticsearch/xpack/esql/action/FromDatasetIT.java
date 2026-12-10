@@ -5206,8 +5206,6 @@ public class FromDatasetIT extends AbstractExternalDataSourceIT {
      * What this pins is that such a pair no longer trips an assertion in {@code mergeWholeFileContributions} and
      * the query completes; whether the merge refused the pair or merged it is invisible here, because
      * {@code COUNT(a) == 4} is the scan's own answer and the reconcile only decides what is cached.
-     * On {@code main} the same query never reaches the reconcile, because the data node refuses it first with
-     * {@code external dataset [policy_default] definition changed while the query was planned}.
      */
     public void testTwoErrorPoliciesOverOneFileDoNotTripTheReconcile() throws Exception {
         Path fixture = createTempFile("dataset-two-policies-", ".csv");
@@ -5228,9 +5226,6 @@ public class FromDatasetIT extends AbstractExternalDataSourceIT {
      * <p>
      * {@code COUNT(a) == 2} is uniquely determined. The TSV read of the same bytes finds no tab, so its only column is
      * named {@code a,b} and it contributes no {@code a}. Reading both as CSV would give 4 instead.
-     * <p>
-     * With {@code ExternalSourceSpec} equality narrowed to the path this fails on the data node with
-     * {@code external dataset [two_formats_tsv] definition changed while the query was planned}.
      */
     public void testOneFileReadAsCsvAndAsTsvKeepsEachFormat() throws Exception {
         // Neutral extension: the resolver refuses a .csv file claimed as tsv, which is a different check.
@@ -6293,7 +6288,7 @@ public class FromDatasetIT extends AbstractExternalDataSourceIT {
 
     public void testFromMixedIndexAndDatasetMetadataBindsOnBothHalves() throws Exception {
         // METADATA on a heterogeneous FROM must bind on BOTH branches and strip neither. The plan-global metadata
-        // strip in Analyzer.planWithoutSyntheticAttributes fires only on the legacy EXTERNAL command's nameless leaf
+        // strip in Analyzer.planWithoutSyntheticAttributes fires only on a nameless external leaf
         // (an ExternalRelation whose datasetName() == null — the gate added in #149796); a FROM <dataset> leaf always
         // carries a dataset name and the index leaf is a regular relation, so neither half matches the gate. This
         // asserts that _index and _id both bind on both halves — the index's own value on one, SQL NULL on the other,

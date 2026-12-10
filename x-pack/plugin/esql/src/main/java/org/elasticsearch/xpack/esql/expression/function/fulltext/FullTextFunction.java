@@ -47,6 +47,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
+import org.elasticsearch.xpack.esql.expression.SurrogateExpression;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.FilteredExpression;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.AbstractConvertFunction;
@@ -843,7 +844,8 @@ public abstract class FullTextFunction extends Function
      * {@link Join}s. Follows {@code Project} (renames), {@code Eval} (copies), {@code Aggregate} grouping aliases,
      * {@code MvExpand}, and every branch of a {@code MergePlan} ({@code FORK} / {@code UNION ALL}). Stops at {@code FillNull}
      * and at conversions that change matching semantics (e.g., {@code TO_TEXT} on a {@code keyword} column), since those search
-     * computed values row by row.
+     * computed values row by row. The exception is a {@link #valueChangingConversion} of the searched column itself, which is
+     * followed to the fields under it.
      */
     private void collectSearchedOrigins(LogicalPlan plan, Expression field, List<FieldAttribute> fields, List<Join> subqueryJoins) {
         FieldAttribute direct = fieldAsFieldAttribute(field);
@@ -853,7 +855,30 @@ public abstract class FullTextFunction extends Function
             }
             return;
         }
+        AbstractConvertFunction conversion = valueChangingConversion(field);
+        if (conversion != null) {
+            // fieldAsFieldAttribute searches the field under such a conversion, and the optimizer puts the field there in place of
+            // a rename or a copy of it. Any other column under it, like one that a JOIN on a subquery adds, is searched as converted
+            // values row by row, so the joins met on the way to a field are not collected.
+            collectSearchedOrigins(plan, conversion.field(), conversion.dataType(), fields, new ArrayList<>());
+            return;
+        }
         collectSearchedOrigins(plan, field, null, fields, subqueryJoins);
+    }
+
+    /**
+     * Returns {@code field} as the conversion that the optimizer leaves of it, with a surrogate such as {@code TO_INTEGER}
+     * replaced, when it converts the values to a type other than {@code TEXT}, {@code KEYWORD}, and {@code DENSE_VECTOR}.
+     * {@link #fieldAsFieldAttribute} looks through one such conversion, and searches the field under it. Returns {@code null}
+     * otherwise.
+     */
+    @Nullable
+    private static AbstractConvertFunction valueChangingConversion(Expression field) {
+        Expression substituted = field instanceof SurrogateExpression surrogate ? surrogate.surrogate() : null;
+        return (substituted != null ? substituted : field) instanceof AbstractConvertFunction conversion
+            && conversion.isNoop() == false
+            && AnalyzedTextExpression.valuesAnalyzerOf(conversion) == null
+            && isUnsafeAnalysisConversion(conversion.dataType(), conversion.field()) == false ? conversion : null;
     }
 
     private void collectSearchedOrigins(

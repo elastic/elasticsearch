@@ -235,6 +235,21 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
             );
         }
 
+        // MATCH searches the field under a conversion to a type other than TEXT, KEYWORD, or DENSE_VECTOR, and the optimizer
+        // replaces a renamed or copied column with that field, so the conversion of the alias is a search of the field too.
+        for (String query : List.of(
+            "FROM ne | NESTED_EXPAND items | WHERE MATCH(TO_INTEGER(items.sku), 1) | KEEP id",
+            "FROM ne | NESTED_EXPAND items | RENAME items.sku AS s | WHERE MATCH(TO_INTEGER(s), 1) | KEEP id",
+            "FROM ne | NESTED_EXPAND items | EVAL s = items.sku | WHERE MATCH(TO_INTEGER(s), 1) | KEEP id"
+        )) {
+            nestedAnalyzer().error(
+                query,
+                containsString(
+                    "Full-text matching on expanded nested fields is not supported yet: [MATCH] function cannot operate on [TO_INTEGER("
+                )
+            );
+        }
+
         nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | RENAME items.sku AS s | WHERE MATCH(TO_TEXT(s), \"a\") | KEEP id");
         nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | EVAL s = items.sku | WHERE MATCH(TO_TEXT(s), \"a\") | KEEP id");
         nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | EVAL s = TO_TEXT(items.sku) | WHERE MATCH(s, \"a\") | KEEP id");

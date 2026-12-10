@@ -414,6 +414,9 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
             """, JOIN_LANGUAGES + """
             | WHERE MATCH(TO_INTEGER(language_name), 1)
             """, JOIN_LANGUAGES + """
+            | RENAME language_name AS l
+            | WHERE MATCH(TO_INTEGER(l), 1)
+            """, JOIN_LANGUAGES + """
             | EVAL b = TO_BOOLEAN(language_name)
             | WHERE MATCH(b, true)
             """, JOIN_LANGUAGES + """

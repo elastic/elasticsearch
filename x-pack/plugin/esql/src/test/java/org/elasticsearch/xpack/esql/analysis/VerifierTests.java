@@ -5997,6 +5997,19 @@ public class VerifierTests extends AnalyzerTestCase {
             analyzerWithLanguagesLookup().error(query, containsString(Strings.format(lookupError, "l")));
         }
 
+        // MATCH searches the field under a conversion to a type other than TEXT, KEYWORD, or DENSE_VECTOR, and the optimizer
+        // replaces a renamed or copied column with that field, so the conversion of the alias is a search of the field too.
+        analyzerWithLanguagesLookup().error(
+            lookup + "| WHERE MATCH(TO_INTEGER(language_name), 1)",
+            containsString(Strings.format(lookupError, "TO_INTEGER(language_name)"))
+        );
+        for (String copy : List.of("RENAME language_name AS l", "EVAL l = language_name")) {
+            analyzerWithLanguagesLookup().error(
+                lookup + "| " + copy + " | WHERE MATCH(TO_INTEGER(l), 1)",
+                containsString(Strings.format(lookupError, "TO_INTEGER(l)"))
+            );
+        }
+
         for (String query : List.of(lookup + """
             | KEEP language_name
             | WHERE MATCH(language_name, "English")

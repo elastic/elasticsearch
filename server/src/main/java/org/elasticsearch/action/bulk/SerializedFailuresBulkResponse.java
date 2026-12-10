@@ -66,7 +66,11 @@ final class SerializedFailuresBulkResponse extends BulkResponse {
      *                           failed
      * @param sharedCauses       the exceptions that more than one of the failed items refers to, or {@code null} if there is none
      */
-    private record Part(BulkItemResponse[] items, @Nullable BytesReference serializedFailures, @Nullable BytesReference sharedCauses) {
+    private record SubBulkResponse(
+        BulkItemResponse[] items,
+        @Nullable BytesReference serializedFailures,
+        @Nullable BytesReference sharedCauses
+    ) {
 
         long serializedBytes() {
             return (serializedFailures == null ? 0 : serializedFailures.ramBytesUsed()) + (sharedCauses == null
@@ -158,13 +162,13 @@ final class SerializedFailuresBulkResponse extends BulkResponse {
         return BulkItemResponse.failure(itemId, opType, failure);
     }
 
-    private final List<Part> parts;
+    private final List<SubBulkResponse> bulkResponses;
     private final int itemCount;
     private final boolean hasFailures;
     private final RefCounted refCounted;
 
     private SerializedFailuresBulkResponse(
-        List<Part> parts,
+        List<SubBulkResponse> bulkResponses,
         int itemCount,
         boolean hasFailures,
         long tookInMillis,
@@ -172,7 +176,7 @@ final class SerializedFailuresBulkResponse extends BulkResponse {
         Releasable onLastReferenceReleased
     ) {
         super(NO_ITEMS, tookInMillis, ingestTookInMillis);
-        this.parts = parts;
+        this.bulkResponses = bulkResponses;
         this.itemCount = itemCount;
         this.hasFailures = hasFailures;
         this.refCounted = AbstractRefCounted.of(onLastReferenceReleased::close);
@@ -184,7 +188,7 @@ final class SerializedFailuresBulkResponse extends BulkResponse {
      */
     @Override
     public Iterator<BulkItemResponse> iterator() {
-        return Iterators.flatMap(parts.iterator(), Part::iterator);
+        return Iterators.flatMap(bulkResponses.iterator(), SubBulkResponse::iterator);
     }
 
     /**
@@ -246,7 +250,7 @@ final class SerializedFailuresBulkResponse extends BulkResponse {
     static final class Builder extends AbstractRefCounted {
 
         private final IndexingPressure indexingPressure;
-        private final List<Part> parts = new ArrayList<>(2);
+        private final List<SubBulkResponse> bulkResponses = new ArrayList<>(2);
         private final List<Releasable> reservations = new ArrayList<>(2);
         private int itemCount = 0;
         private boolean hasFailures = false;
@@ -284,26 +288,26 @@ final class SerializedFailuresBulkResponse extends BulkResponse {
             final BulkItemResponse[] items = response.getItems();
             itemCount += items.length;
             if (response.hasFailures() == false) {
-                parts.add(new Part(items, null, null));
+                bulkResponses.add(new SubBulkResponse(items, null, null));
                 return;
             }
             hasFailures = true;
-            final Part part;
+            final SubBulkResponse bulkResponse;
             try {
-                part = serializeFailures(items);
+                bulkResponse = serializeFailures(items);
             } catch (Exception e) {
                 // Not expected, an exception that cannot be serialized is written as a wrapper. The response is still valid as it is, so
                 // prefer keeping it unaccounted for over failing a sub-request that has already been executed.
                 assert false : e;
                 logger.warn("failed to serialize bulk item failures, retaining them as they are", e);
-                parts.add(new Part(items, null, null));
+                bulkResponses.add(new SubBulkResponse(items, null, null));
                 return;
             }
-            reservations.add(indexingPressure.markCoordinatingResponseRetained(part.serializedBytes()));
-            parts.add(part);
+            reservations.add(indexingPressure.markCoordinatingResponseRetained(bulkResponse.serializedBytes()));
+            bulkResponses.add(bulkResponse);
         }
 
-        private static Part serializeFailures(BulkItemResponse[] items) throws IOException {
+        private static SubBulkResponse serializeFailures(BulkItemResponse[] items) throws IOException {
             // The position among the shared causes of each cause that more than one item refers to, and -1 for the other causes.
             final Map<Exception, Integer> causes = new IdentityHashMap<>();
             final List<Exception> sharedCauses = new ArrayList<>();
@@ -326,11 +330,11 @@ final class SerializedFailuresBulkResponse extends BulkResponse {
                 }
             }
             if (sharedCauses.isEmpty()) {
-                return new Part(successes, failures.bytes(), null);
+                return new SubBulkResponse(successes, failures.bytes(), null);
             }
             final BytesStreamOutput shared = new BytesStreamOutput();
             shared.writeCollection(sharedCauses, (o, e) -> ElasticsearchException.writeExceptionWithoutStackTrace(e, o));
-            return new Part(successes, failures.bytes(), shared.bytes());
+            return new SubBulkResponse(successes, failures.bytes(), shared.bytes());
         }
 
         /**
@@ -340,7 +344,7 @@ final class SerializedFailuresBulkResponse extends BulkResponse {
         synchronized SerializedFailuresBulkResponse build() {
             assert hasReferences() : "already released";
             return new SerializedFailuresBulkResponse(
-                List.copyOf(parts),
+                List.copyOf(bulkResponses),
                 itemCount,
                 hasFailures,
                 tookInMillis,
@@ -354,7 +358,7 @@ final class SerializedFailuresBulkResponse extends BulkResponse {
          */
         @Override
         protected synchronized void closeInternal() {
-            parts.clear();
+            bulkResponses.clear();
             Releasables.close(reservations);
             reservations.clear();
         }

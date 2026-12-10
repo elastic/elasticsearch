@@ -16,20 +16,55 @@ import org.apache.parquet.hadoop.example.ExampleParquetWriter;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.compute.aggregation.AggregatorMode;
+import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.LongBlock;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.DriverProfile;
+import org.elasticsearch.compute.operator.PlanProfile;
+import org.elasticsearch.compute.operator.PlanTimeProfile;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.tasks.CancellableTask;
+import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetReaderStatus;
 import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperator;
+import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.expression.Order;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
+import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
+import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
+import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
+import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
+import org.elasticsearch.xpack.esql.plan.physical.TopNPreFilterExec;
+import org.elasticsearch.xpack.esql.planner.AbstractPhysicalOperationProviders;
+import org.elasticsearch.xpack.esql.plugin.ComputeService;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+import org.elasticsearch.xpack.esql.plugin.TransportEsqlQueryAction;
+import org.elasticsearch.xpack.esql.session.Configuration;
+import org.elasticsearch.xpack.esql.session.Result;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -39,8 +74,11 @@ import java.util.function.IntFunction;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.not;
 
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.SUITE, numDataNodes = 1)
 public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDataSourceIT {
@@ -137,67 +175,198 @@ public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDat
         }
     }
 
-    public void testStatsByLimitSingleFileCollapsedPathSkipsRowGroups() throws Exception {
+    public void testStatsByLimitSingleFileCollapsedEsqlShape() throws Exception {
         int totalRows = 2_000;
-        Path file = createTempDir().resolve("single_collapsed_stats.parquet");
-        writeStatsParquetFile(file, 512L, 0, totalRows, i -> {
-            if (i < 20) {
-                return null;
-            }
-            if (i < 83) {
-                return (long) ((i - 20) / 7);
-            }
-            if (i < 153) {
-                return 9L;
-            }
-            return 10L + (i - 153) / 10;
-        }, i -> {
-            if (i < 20) {
-                return i % 2 == 0 ? null : "g_null";
-            }
-            if (i < 83) {
-                long id = (i - 20) / 7;
-                return id == 2 ? null : "g_" + id;
-            }
-            if (i < 153) {
-                return "g_9";
-            }
-            long id = 10L + (i - 153) / 10;
-            return id % 3 == 0 ? null : "g_" + id;
-        });
-
+        Path file = createTempDir().resolve("single_collapsed_esql_stats.parquet");
+        writeSingleStatsParquetFile(file, 64L * 1024 * 1024, totalRows, "", true);
         try {
+            // Note: ParquetFormatReader range-splits files with > 1 row group into >= 2 splits, so
+            // FROM discovery stays uncollapsed whenever rowGroups > 1. A 1-row-group Parquet file
+            // emits 1 split and takes ComputeService's collapsed single-split Exchange-free shape.
             String dataset = registerDataset("single_collapsed_stats_sc", StoragePath.fileUri(file), Map.of());
+            String query = "FROM " + dataset + " | STATS c = COUNT(*) BY id, grp | LIMIT 10";
+            var request = syncEsqlQueryRequest(query).profile(true);
+            try (var response = run(request, LONG_TIMEOUT)) {
+                assertSingleFileStatsTop10(getValuesList(response), "");
+                assertNotNull("profile must be present", response.profile());
+                assertCollapsedSingleSplitPlan(response.profile().plans(), response.profile().drivers());
+                ProfileStats stats = extractProfileStats(response.profile().drivers());
+                assertThat("expected single split", stats.splitsTotal(), equalTo(1));
+                assertThat("expected single split processed", stats.splitsProcessed(), equalTo(1));
+                assertThat("expected single row group", stats.rowGroupsInFile(), equalTo(1L));
+                assertThat("expected positive Parquet reader rows emitted", stats.readerRowsEmitted(), equalTo((long) totalRows));
+                assertThat("expected positive source rows emitted", stats.sourceRowsEmitted(), equalTo((long) totalRows));
+            }
+        } finally {
+            Files.deleteIfExists(file);
+        }
+    }
+
+    public void testStatsByLimitSingleSplitCollapsedPathSkipsRowGroups() throws Exception {
+        // Use wide un-dictionary-encoded grp strings so the 10 MiB AsyncExternalSourceBuffer fills
+        // mid-file and parks the producer while the driver runs TopNPreFilterOperator and publishes
+        // the threshold, causing later row groups in the single whole-file split to be skipped.
+        int totalRows = 2_500;
+        String grpSuffix = "_" + "x".repeat(8_000);
+        Path file = createTempDir().resolve("single_collapsed_stats.parquet");
+        writeSingleStatsParquetFile(file, 512L, totalRows, grpSuffix, false);
+        try {
+            FieldAttribute id = new FieldAttribute(
+                Source.EMPTY,
+                "id",
+                new EsField("id", DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+            );
+            FieldAttribute grp = new FieldAttribute(
+                Source.EMPTY,
+                "grp",
+                new EsField("grp", DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+            );
+            FileSplit wholeFileSplit = FileSplit.withReadSchema(
+                "parquet",
+                StoragePath.ofLocalPath(file),
+                0,
+                Files.size(file),
+                ".parquet",
+                Map.of(),
+                Map.of(),
+                null,
+                List.of(id, grp)
+            );
+            ExternalSourceExec externalSource = new ExternalSourceExec(
+                Source.EMPTY,
+                StoragePath.fileUri(file),
+                "file",
+                List.of(id, grp),
+                Map.of(),
+                Map.of(),
+                null
+            ).withSplits(List.of(wholeFileSplit));
+
+            TopNPreFilterExec preFilter = new TopNPreFilterExec(
+                Source.EMPTY,
+                externalSource,
+                id,
+                new Literal(Source.EMPTY, 10, DataType.INTEGER),
+                true,
+                false
+            );
+            Alias countAlias = new Alias(Source.EMPTY, "c", new Count(Source.EMPTY, Literal.keyword(Source.EMPTY, "*")));
+            List<Attribute> groupings = List.of(id, grp);
+            List<NamedExpression> aggregates = List.of(countAlias, id, grp);
+            List<Attribute> intermediateAttrs = AbstractPhysicalOperationProviders.intermediateAttributes(aggregates, groupings);
+            AggregateExec initialAgg = new AggregateExec(
+                Source.EMPTY,
+                preFilter,
+                groupings,
+                aggregates,
+                AggregatorMode.INITIAL,
+                intermediateAttrs,
+                64
+            );
+            AggregateExec finalAgg = new AggregateExec(
+                Source.EMPTY,
+                initialAgg,
+                groupings,
+                aggregates,
+                AggregatorMode.FINAL,
+                intermediateAttrs,
+                64
+            );
+            TopNExec outerTopN = new TopNExec(
+                Source.EMPTY,
+                finalAgg,
+                List.of(
+                    new Order(Source.EMPTY, id, Order.OrderDirection.ASC, Order.NullsPosition.LAST),
+                    new Order(Source.EMPTY, grp, Order.OrderDirection.ASC, Order.NullsPosition.LAST)
+                ),
+                new Literal(Source.EMPTY, 10, DataType.INTEGER),
+                64
+            );
+
             QueryPragmas boundedPragmas = canUseQueryPragmas()
                 ? new QueryPragmas(
                     Settings.builder().put(QueryPragmas.TASK_CONCURRENCY.getKey(), 1).put(QueryPragmas.PAGE_SIZE.getKey(), 10).build()
                 )
-                : null;
+                : QueryPragmas.EMPTY;
+            Configuration config = new Configuration(
+                Instant.now(),
+                Locale.ROOT,
+                null,
+                "test",
+                boundedPragmas,
+                10_000,
+                1_000,
+                "FROM single_collapsed | STATS c = COUNT(*) BY id, grp | LIMIT 10",
+                true,
+                Map.of(),
+                System.nanoTime(),
+                false,
+                10_000,
+                1_000,
+                ResolvedSettings.EMPTY,
+                Map.of()
+            );
+            EsqlExecutionInfo execInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+            CancellableTask rootTask = new CancellableTask(
+                randomNonNegativeLong(),
+                "direct",
+                "compute",
+                "test",
+                TaskId.EMPTY_TASK_ID,
+                Map.of()
+            );
 
-            String query = "FROM " + dataset + " | STATS c = COUNT(*) BY id, grp | LIMIT 10";
-            var request = syncEsqlQueryRequest(query).profile(true);
-            if (boundedPragmas != null) {
-                request.pragmas(boundedPragmas).acceptedPragmaRisks(true);
-            }
-            try (var response = run(request, LONG_TIMEOUT)) {
-                List<List<Object>> rows = getValuesList(response);
-                assertEquals(10, rows.size());
-                for (int i = 0; i < 9; i++) {
-                    assertEquals(7L, ((Number) rows.get(i).get(0)).longValue());
-                    assertEquals((long) i, ((Number) rows.get(i).get(1)).longValue());
-                    String expectedGrp = i == 2 ? null : "g_" + i;
-                    assertEquals(expectedGrp, rows.get(i).get(2) == null ? null : bytesRefToString(rows.get(i).get(2)));
-                }
-                assertEquals(70L, ((Number) rows.get(9).get(0)).longValue());
-                assertEquals(9L, ((Number) rows.get(9).get(1)).longValue());
-                assertEquals("g_9", bytesRefToString(rows.get(9).get(2)));
-                if (boundedPragmas != null) {
+            String node = internalCluster().getNodeNames()[0];
+            ComputeService computeService = internalCluster().getInstance(TransportEsqlQueryAction.class, node).computeService();
+            ThreadPool threadPool = internalCluster().getInstance(ThreadPool.class, node);
+            PlainActionFuture<Result> future = new PlainActionFuture<>();
+            threadPool.executor(ThreadPool.Names.SEARCH)
+                .execute(
+                    () -> computeService.execute(
+                        "collapsed-" + randomAlphaOfLength(8),
+                        rootTask,
+                        computeService.createFlags(),
+                        outerTopN,
+                        config,
+                        FoldContext.small(),
+                        execInfo,
+                        new PlanTimeProfile(),
+                        null,
+                        future
+                    )
+                );
+
+            Result result = future.actionGet(LONG_TIMEOUT);
+            try {
+                assertSingleFileStatsTop10(extractRows(result.pages()), grpSuffix);
+                var completionInfo = result.completionInfo();
+                assertCollapsedSingleSplitPlan(completionInfo.planProfiles(), completionInfo.driverProfiles());
+                ProfileStats stats = extractProfileStats(completionInfo.driverProfiles());
+                assertThat("expected single whole-file split", stats.splitsTotal(), equalTo(1));
+                assertThat("expected single split processed", stats.splitsProcessed(), equalTo(1));
+                assertThat("expected multiple row groups in single split", stats.rowGroupsInFile(), greaterThan(1L));
+                assertThat("expected positive Parquet reader rows emitted", stats.readerRowsEmitted(), greaterThan(0L));
+                assertThat("expected positive source rows emitted", stats.sourceRowsEmitted(), greaterThan(0L));
+                assertThat("expected positive documentsFound", completionInfo.documentsFound(), greaterThan(0L));
+                if (canUseQueryPragmas()) {
                     assertThat(
-                        "expected row-group skipping on single-file collapsed path",
-                        response.documentsFound(),
+                        "expected Parquet reader row-group skipping on collapsed single-split path",
+                        stats.readerRowsEmitted(),
+                        lessThan((long) totalRows)
+                    );
+                    assertThat(
+                        "expected source rows emitted < total rows on collapsed single-split path",
+                        stats.sourceRowsEmitted(),
+                        lessThan((long) totalRows)
+                    );
+                    assertThat(
+                        "expected documentsFound < total rows on collapsed single-split path",
+                        completionInfo.documentsFound(),
                         lessThan((long) totalRows)
                     );
                 }
+            } finally {
+                Releasables.closeExpectNoException(result.pages());
             }
         } finally {
             Files.deleteIfExists(file);
@@ -206,7 +375,9 @@ public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDat
 
     public void testStatsByLimitMultiFileSkipsExternalSplitsAndRowGroups() throws Exception {
         Path dir = createTempDir();
-        int fileCount = 16;
+        // Keep total leaf splits (< 32) below SplitCoalescer.COALESCING_THRESHOLD so driver profiles
+        // report uncoalesced splitsTotal > splitsProcessed directly.
+        int fileCount = 10;
         int rowsPerFile = 300;
         int totalRows = fileCount * rowsPerFile;
         writeShuffledMultiFileStatsDataset(dir, fileCount, rowsPerFile);
@@ -225,10 +396,23 @@ public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDat
         }
         try (var response = run(boundedRequest, LONG_TIMEOUT)) {
             assertAscStatsTop10(getValuesList(response));
+            assertNotNull("profile must be present", response.profile());
+            ProfileStats stats = extractProfileStats(response.profile().drivers());
+            assertThat("expected positive splitsProcessed", stats.splitsProcessed(), greaterThan(0));
+            assertThat("expected multi-row-group splits across files", stats.splitsTotal(), greaterThan(fileCount));
+            assertThat("expected uncoalesced leaf splits (< 32)", stats.splitsTotal(), lessThan(32));
+            assertThat("expected multiple row groups across opened files", stats.rowGroupsInFile(), greaterThan(1L));
+            assertThat("expected positive Parquet reader rows emitted", stats.readerRowsEmitted(), greaterThan(0L));
+            assertThat("expected positive source rows emitted", stats.sourceRowsEmitted(), greaterThan(0L));
+            assertThat("expected positive documentsFound", response.documentsFound(), greaterThan(0L));
             if (boundedPragmas != null) {
-                ProfileStats stats = extractProfileStats(response);
-                assertThat("expected split-queue threshold pruning", stats.splitsProcessed(), lessThan(fileCount));
+                assertThat(
+                    "expected split-queue threshold pruning (splitsProcessed < splitsTotal)",
+                    stats.splitsProcessed(),
+                    lessThan(stats.splitsTotal())
+                );
                 assertThat("expected Parquet reader rows emitted < total rows", stats.readerRowsEmitted(), lessThan((long) totalRows));
+                assertThat("expected source rows emitted < total rows", stats.sourceRowsEmitted(), lessThan((long) totalRows));
                 assertThat("expected documentsFound < total rows", response.documentsFound(), lessThan((long) totalRows));
             }
         }
@@ -241,9 +425,10 @@ public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDat
 
     public void testStatsBySortDescNullsLastLimitSkipsExternalSplits() throws Exception {
         Path dir = createTempDir();
-        int fileCount = 16;
+        int fileCount = 10;
         int rowsPerFile = 300;
         int totalRows = fileCount * rowsPerFile;
+        long maxId = 10L + (totalRows - 1 - 350) / 10;
         writeShuffledMultiFileStatsDataset(dir, fileCount, rowsPerFile);
 
         String dataset = registerDataset("multi_stats_desc_sc", StoragePath.fileUri(dir) + "/*.parquet", Map.of());
@@ -262,18 +447,91 @@ public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDat
             List<List<Object>> rows = getValuesList(response);
             assertEquals(10, rows.size());
             for (int i = 0; i < 10; i++) {
-                long expectedId = 454L - i;
+                long expectedId = maxId - i;
                 assertEquals(10L, ((Number) rows.get(i).get(0)).longValue());
                 assertEquals(expectedId, ((Number) rows.get(i).get(1)).longValue());
                 String expectedGrp = expectedId % 4 == 0 ? null : "g_" + expectedId;
                 assertEquals(expectedGrp, rows.get(i).get(2) == null ? null : bytesRefToString(rows.get(i).get(2)));
             }
+            assertNotNull("profile must be present", response.profile());
+            ProfileStats stats = extractProfileStats(response.profile().drivers());
+            assertThat("expected positive splitsProcessed", stats.splitsProcessed(), greaterThan(0));
+            assertThat("expected multi-row-group splits across files", stats.splitsTotal(), greaterThan(fileCount));
+            assertThat("expected uncoalesced leaf splits (< 32)", stats.splitsTotal(), lessThan(32));
+            assertThat("expected multiple row groups across opened files", stats.rowGroupsInFile(), greaterThan(1L));
+            assertThat("expected positive Parquet reader rows emitted", stats.readerRowsEmitted(), greaterThan(0L));
+            assertThat("expected positive source rows emitted", stats.sourceRowsEmitted(), greaterThan(0L));
+            assertThat("expected positive documentsFound", response.documentsFound(), greaterThan(0L));
             if (boundedPragmas != null) {
-                ProfileStats stats = extractProfileStats(response);
-                assertThat("expected split-queue threshold pruning", stats.splitsProcessed(), lessThan(fileCount));
+                assertThat(
+                    "expected split-queue threshold pruning (splitsProcessed < splitsTotal)",
+                    stats.splitsProcessed(),
+                    lessThan(stats.splitsTotal())
+                );
+                assertThat("expected Parquet reader rows emitted < total rows", stats.readerRowsEmitted(), lessThan((long) totalRows));
+                assertThat("expected source rows emitted < total rows", stats.sourceRowsEmitted(), lessThan((long) totalRows));
                 assertThat("expected documentsFound < total rows", response.documentsFound(), lessThan((long) totalRows));
             }
         }
+    }
+
+    private void writeSingleStatsParquetFile(Path file, long rowGroupSize, int totalRows, String grpSuffix, boolean dictionaryEncoding)
+        throws IOException {
+        writeStatsParquetFile(file, rowGroupSize, 0, totalRows, dictionaryEncoding, i -> {
+            if (i < 20) {
+                return null;
+            }
+            if (i < 83) {
+                return (long) ((i - 20) / 7);
+            }
+            if (i < 153) {
+                return 9L;
+            }
+            return 10L + (i - 153) / 10;
+        }, i -> {
+            if (i < 20) {
+                return i % 2 == 0 ? null : "g_null" + grpSuffix;
+            }
+            if (i < 83) {
+                long id = (i - 20) / 7;
+                return id == 2 ? null : "g_" + id + grpSuffix;
+            }
+            if (i < 153) {
+                return "g_9" + grpSuffix;
+            }
+            long id = 10L + (i - 153) / 10;
+            return id % 3 == 0 ? null : "g_" + id + grpSuffix;
+        });
+    }
+
+    private static void assertSingleFileStatsTop10(List<List<Object>> rows, String grpSuffix) {
+        assertEquals(10, rows.size());
+        for (int i = 0; i < 9; i++) {
+            assertEquals(7L, ((Number) rows.get(i).get(0)).longValue());
+            assertEquals((long) i, ((Number) rows.get(i).get(1)).longValue());
+            String expectedGrp = i == 2 ? null : "g_" + i + grpSuffix;
+            assertEquals(expectedGrp, rows.get(i).get(2) == null ? null : bytesRefToString(rows.get(i).get(2)));
+        }
+        assertEquals(70L, ((Number) rows.get(9).get(0)).longValue());
+        assertEquals(9L, ((Number) rows.get(9).get(1)).longValue());
+        assertEquals("g_9" + grpSuffix, bytesRefToString(rows.get(9).get(2)));
+    }
+
+    private static List<List<Object>> extractRows(List<Page> pages) {
+        List<List<Object>> rows = new ArrayList<>();
+        for (Page page : pages) {
+            LongBlock countBlock = (LongBlock) page.getBlock(0);
+            LongBlock idBlock = (LongBlock) page.getBlock(1);
+            BytesRefBlock grpBlock = (BytesRefBlock) page.getBlock(2);
+            for (int r = 0; r < page.getPositionCount(); r++) {
+                List<Object> row = new ArrayList<>(3);
+                row.add(countBlock.isNull(r) ? null : countBlock.getLong(countBlock.getFirstValueIndex(r)));
+                row.add(idBlock.isNull(r) ? null : idBlock.getLong(idBlock.getFirstValueIndex(r)));
+                row.add(grpBlock.isNull(r) ? null : grpBlock.getBytesRef(grpBlock.getFirstValueIndex(r), new BytesRef()));
+                rows.add(row);
+            }
+        }
+        return rows;
     }
 
     private static void assertAscStatsTop10(List<List<Object>> rows) {
@@ -307,6 +565,7 @@ public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDat
                 512L,
                 start,
                 start + rowsPerFile,
+                true,
                 row -> {
                     if (row < 20) {
                         return null;
@@ -342,6 +601,7 @@ public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDat
         long rowGroupSize,
         int startInclusive,
         int endExclusive,
+        boolean dictionaryEncoding,
         IntFunction<Long> idForRow,
         IntFunction<String> grpForRow
     ) throws IOException {
@@ -353,6 +613,7 @@ public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDat
                 .withConf(new PlainParquetConfiguration())
                 .withType(schema)
                 .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(dictionaryEncoding)
                 .withRowGroupSize(rowGroupSize)
                 .withPageSize(2 * 1024 * 1024)
                 .build()
@@ -373,27 +634,61 @@ public class ExternalParquetNumericTopNSideChannelIT extends AbstractExternalDat
         Files.write(target, baos.toByteArray());
     }
 
-    private static ProfileStats extractProfileStats(EsqlQueryResponse response) {
+    private static void assertCollapsedSingleSplitPlan(List<PlanProfile> plans, List<DriverProfile> drivers) {
+        assertThat("collapsed single-split query must have a single plan profile, got " + plans, plans.size(), equalTo(1));
+        String planTree = plans.getFirst().planTree();
+        assertThat(planTree, containsString("TopNExec"));
+        assertThat(planTree, containsString("AggregateExec"));
+        assertThat(planTree, containsString("TopNPreFilterExec"));
+        assertThat(planTree, containsString("ExternalSourceExec"));
+        assertThat("collapsed plan must not contain Exchange", planTree, not(containsString("Exchange")));
+        boolean sawPreFilter = false;
+        for (var driver : drivers) {
+            for (var op : driver.operators()) {
+                assertThat("collapsed driver must not contain Exchange operators", op.operator(), not(containsString("Exchange")));
+                if (op.operator().startsWith("TopNPreFilterOperator")) {
+                    sawPreFilter = true;
+                }
+            }
+        }
+        assertTrue("expected TopNPreFilterOperator in collapsed driver profile", sawPreFilter);
+    }
+
+    private static ProfileStats extractProfileStats(List<DriverProfile> drivers) {
+        int externalStatusCount = 0;
+        int parquetStatusCount = 0;
         int splitsProcessed = 0;
+        int splitsTotal = 0;
+        long sourceRowsEmitted = 0L;
         long readerRowsEmitted = 0L;
-        if (response.profile() != null) {
-            for (var driver : response.profile().drivers()) {
-                for (var op : driver.operators()) {
-                    if (op.status() instanceof AsyncExternalSourceOperator.Status extStatus) {
-                        splitsProcessed += extStatus.splitsProcessed();
-                        if (extStatus.formatReader() instanceof ParquetReaderStatus parquetStatus) {
-                            readerRowsEmitted += parquetStatus.rowsEmitted();
-                        } else {
-                            readerRowsEmitted += extStatus.rowsEmitted();
-                        }
+        long rowGroupsInFile = 0L;
+        for (var driver : drivers) {
+            for (var op : driver.operators()) {
+                if (op.status() instanceof AsyncExternalSourceOperator.Status extStatus) {
+                    externalStatusCount++;
+                    splitsProcessed += extStatus.splitsProcessed();
+                    splitsTotal += extStatus.splitsTotal();
+                    sourceRowsEmitted += extStatus.rowsEmitted();
+                    if (extStatus.formatReader() instanceof ParquetReaderStatus parquetStatus) {
+                        parquetStatusCount++;
+                        readerRowsEmitted += parquetStatus.rowsEmitted();
+                        rowGroupsInFile += parquetStatus.rowGroupsInFile();
                     }
                 }
             }
         }
-        return new ProfileStats(splitsProcessed, readerRowsEmitted);
+        assertThat("expected AsyncExternalSourceOperator.Status in driver profiles", externalStatusCount, greaterThan(0));
+        assertThat("expected ParquetReaderStatus in driver profiles", parquetStatusCount, greaterThan(0));
+        return new ProfileStats(splitsProcessed, splitsTotal, sourceRowsEmitted, readerRowsEmitted, rowGroupsInFile);
     }
 
-    private record ProfileStats(int splitsProcessed, long readerRowsEmitted) {}
+    private record ProfileStats(
+        int splitsProcessed,
+        int splitsTotal,
+        long sourceRowsEmitted,
+        long readerRowsEmitted,
+        long rowGroupsInFile
+    ) {}
 
     private QueryResult runTopN(Path file, String order, int limit) throws IOException {
         String dataset = registerDataset("numeric_topn_sc", StoragePath.fileUri(file), Map.of());

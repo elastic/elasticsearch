@@ -1652,7 +1652,11 @@ public class LocalExecutionPlanner {
      * {@link TopNExec}, {@link TopNPreFilterExec}, {@link LimitExec}, {@link ExchangeExec}, etc.)
      * guarantees that no two threshold installers can ever reach the same
      * {@link ExternalSourceExec}. Intentionally excludes {@link DissectExec}, {@link GrokExec},
-     * {@link MvExpandExec}, {@link EnrichExec}, and {@link SampleExec}.
+     * {@link MvExpandExec}, {@link EnrichExec}, {@link SampleExec}, local {@link LimitExec}, and
+     * compound EVAL nodes (such as {@link UriPartsExec}, {@link IpLocationExec},
+     * {@link UserAgentExec}, and {@link RegisteredDomainExec}), so generic TopN queries over an
+     * unchanged source key lose threshold-pruning eligibility when those operators sit in the source
+     * pipeline.
      */
     private static ExternalSourceExec findExternalSourceBelow(PhysicalPlan start) {
         PhysicalPlan p = start;

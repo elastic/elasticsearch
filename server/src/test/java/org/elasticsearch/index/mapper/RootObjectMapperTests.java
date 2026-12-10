@@ -1046,87 +1046,59 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
         }
     }
 
-    public void testEnabledByPrefixSerializationRoundTrip() throws Exception {
-        for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
-            Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-            MapperService mapperService = createMapperService(settings, topMapping(b -> {
-                b.startObject("prefix_properties");
-                b.startObject("attributes").field("enabled", false).endObject();
-                b.startObject("resource").field("enabled", false).endObject();
-                b.endObject();
-            }));
-
-            String mappingJson1 = mapperService.documentMapper().mappingSource().string();
-
-            // Re-parse and re-serialize — must be identical (idempotence)
-            MapperService mapperService2 = createMapperService(settings, mappingJson1);
-            String mappingJson2 = mapperService2.documentMapper().mappingSource().string();
-            assertEquals("prefix_properties.enabled must survive round-trip for " + indexMode, mappingJson1, mappingJson2);
-
-            // The stored mapping must contain prefix_properties with the enabled facet
-            assertThat(mappingJson1, containsString("\"prefix_properties\""));
-            assertThat(mappingJson1, containsString("\"attributes\":{"));
-            assertThat(mappingJson1, containsString("\"enabled\":false"));
-
-            // Re-parsed root must have the enabled entries
-            RootObjectMapper root2 = mapperService2.mappingLookup().getMapping().getRoot();
-            assertEquals(Boolean.FALSE, root2.getPrefixProperties().get("attributes").enabled());
-            assertEquals(Boolean.FALSE, root2.getPrefixProperties().get("resource").enabled());
-        }
+    private static String prefixEnabledWarning(String prefix, IndexMode indexMode) {
+        return String.format(Locale.ROOT, "[enabled: false] is not supported on prefix [{}] in [{}] index mode and is ignored; " +
+            "the setting is removed from the mapping", prefix, indexMode);
     }
 
-    public void testEnabledByPrefixMergeAddsEntry() throws Exception {
+    /** In strict columnar modes {@code prefix_properties.<prefix>.enabled: false} is ignored, so nothing is stored or serialized for it. */
+    public void testEnabledFalseByPrefixIsIgnored() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
             MapperService mapperService = createMapperService(settings, topMapping(b -> {
                 b.startObject("prefix_properties");
                 b.startObject("attributes").field("enabled", false).endObject();
-                b.endObject();
-            }));
-
-            merge(mapperService, topMapping(b -> {
-                b.startObject("prefix_properties");
                 b.startObject("resource").field("enabled", false).endObject();
                 b.endObject();
             }));
+            assertWarnings(prefixEnabledWarning("attributes", indexMode), prefixEnabledWarning("resource", indexMode));
 
             RootObjectMapper root = mapperService.documentMapper().mapping().getRoot();
-            assertEquals(Boolean.FALSE, root.getPrefixProperties().get("attributes").enabled());
-            assertEquals(Boolean.FALSE, root.getPrefixProperties().get("resource").enabled());
+            assertNull(root.getPrefixProperties().get("attributes"));
+            assertNull(root.getPrefixProperties().get("resource"));
+            assertThat(mapperService.documentMapper().mappingSource().string(), not(containsString("prefix_properties")));
+
+            // A merge update is ignored the same way
+            merge(mapperService, topMapping(b -> {
+                b.startObject("prefix_properties");
+                b.startObject("other").field("enabled", false).endObject();
+                b.endObject();
+            }));
+            assertWarnings(prefixEnabledWarning("other", indexMode));
+            assertNull(mapperService.documentMapper().mapping().getRoot().getPrefixProperties().get("other"));
         }
     }
 
-    public void testEnabledAndDynamicCoexistInPrefixProperties() throws Exception {
+    /** An ignored {@code enabled: false} leaves the other facets of the prefix, and other prefixes, untouched. */
+    public void testEnabledFalseByPrefixKeepsOtherFacets() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-            MapperService mapperService = createMapperService(settings, mapping(b -> {
-                b.startObject("attributes");
-                {
-                    b.field("dynamic", "strict");
-                    b.startObject("properties");
-                    b.startObject("host").field("type", "keyword").endObject();
-                    b.endObject();
-                }
-                b.endObject();
-            }));
-            merge(mapperService, topMapping(b -> {
+            MapperService mapperService = createMapperService(settings, topMapping(b -> {
                 b.startObject("prefix_properties");
+                b.startObject("attributes").field("dynamic", "strict").field("enabled", false).endObject();
                 b.startObject("disabled").field("enabled", false).endObject();
                 b.endObject();
             }));
+            assertWarnings(prefixEnabledWarning("attributes", indexMode), prefixEnabledWarning("disabled", indexMode));
 
             String mappingJson = mapperService.documentMapper().mappingSource().string();
-
-            // Round-trip must be identical
             MapperService mapperService2 = createMapperService(settings, mappingJson);
             assertEquals(mappingJson, mapperService2.documentMapper().mappingSource().string());
 
             RootObjectMapper root = mapperService.mappingLookup().getMapping().getRoot();
             assertEquals(ObjectMapper.Dynamic.STRICT, root.getPrefixProperties().get("attributes").dynamic());
-            assertEquals(Boolean.FALSE, root.getPrefixProperties().get("disabled").enabled());
-            // Facets are independent — dynamic prefix has no enabled entry, disabled prefix has no dynamic entry
             assertNull(root.getPrefixProperties().get("attributes").enabled());
-            assertNull(root.getPrefixProperties().get("disabled").dynamic());
+            assertNull(root.getPrefixProperties().get("disabled"));
         }
     }
 

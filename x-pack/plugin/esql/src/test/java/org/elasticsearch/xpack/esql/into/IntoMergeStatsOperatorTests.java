@@ -11,11 +11,14 @@ import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.action.support.DefaultShardOperationFailedException;
 import org.elasticsearch.action.support.broadcast.BroadcastResponse;
 import org.elasticsearch.action.support.broadcast.BroadcastShardOperationFailedException;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.IsBlockedResult;
 import org.elasticsearch.compute.operator.Operator;
@@ -30,12 +33,15 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.RemoteTransportException;
 import org.junit.After;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.IntStream;
 
 import static org.elasticsearch.xpack.esql.into.IntoPageWriter.Factory.Indexing.DISCARD;
 import static org.elasticsearch.xpack.esql.into.IntoPageWriter.Factory.Indexing.INDEX;
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.DEST;
+import static org.elasticsearch.xpack.esql.into.IntoTestUtils.noFailures;
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.stats;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -44,8 +50,8 @@ import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 
 public final class IntoMergeStatsOperatorTests extends ComputeTestCase {
-    private static final IntoOptions REFRESH = new IntoOptions(true);
-    private static final IntoOptions NO_REFRESH = new IntoOptions(false);
+    private static final IntoOptions REFRESH = IntoOptions.builder().refresh(true).build();
+    private static final IntoOptions NO_REFRESH = IntoOptions.builder().refresh(false).build();
 
     private static final String CALLER_HEADER = "x-caller";
 
@@ -63,24 +69,24 @@ public final class IntoMergeStatsOperatorTests extends ComputeTestCase {
         IntoMergeStatsOperator op = operator(IntoOptions.DEFAULT, INDEX);
         op.finish();
         assertTrue(op.canProduceMoreDataWithoutExtraInput());
-        assertThat(stats(op.getOutput()), equalTo(new IntoStats(0L, 0L)));
+        assertThat(stats(op.getOutput()), equalTo(noFailures(0L, 0L)));
         assertTrue(op.isFinished());
     }
 
     public void testMultiplePagesAreSummed() {
         IntoMergeStatsOperator op = operator(NO_REFRESH, INDEX);
-        op.addInput(new IntoStats(3L, 2L).toPage(blockFactory));
-        op.addInput(new IntoStats(5L, 4L).toPage(blockFactory));
-        op.addInput(new IntoStats(1L, 1L).toPage(blockFactory));
+        op.addInput(IntoStats.builder().total(3L).created(2L).updated(1L).build().toPage(blockFactory));
+        op.addInput(IntoStats.builder().total(5L).created(1L).versionConflicts(4L).build().toPage(blockFactory));
+        op.addInput(IntoStats.builder().total(1L).created(1L).build().toPage(blockFactory));
         op.finish();
-        assertThat(stats(op.getOutput()), equalTo(new IntoStats(9L, 7L)));
+        assertThat(stats(op.getOutput()), equalTo(IntoStats.builder().total(9L).created(4L).updated(1L).versionConflicts(4L).build()));
         assertTrue(op.isFinished());
     }
 
     public void testRefreshesDestinationOnceAfterAllWritersFinish() {
         IntoMergeStatsOperator op = operator(REFRESH, INDEX);
-        op.addInput(new IntoStats(3L, 3L).toPage(blockFactory));
-        op.addInput(new IntoStats(2L, 2L).toPage(blockFactory));
+        op.addInput(noFailures(3L, 3L).toPage(blockFactory));
+        op.addInput(noFailures(2L, 2L).toPage(blockFactory));
         assertThat("no refresh while writers may still report", client.refreshes, empty());
 
         op.finish();
@@ -97,35 +103,35 @@ public final class IntoMergeStatsOperatorTests extends ComputeTestCase {
         assertTrue(blocked.listener().isDone());
         assertFalse(driverContext.hasPendingAsyncActions());
         assertThat(op.isBlocked(), sameInstance(Operator.NOT_BLOCKED));
-        assertThat(stats(op.getOutput()), equalTo(new IntoStats(5L, 5L)));
+        assertThat(stats(op.getOutput()), equalTo(noFailures(5L, 5L)));
         assertTrue(op.isFinished());
         assertThat(client.refreshes, empty());
     }
 
     public void testRefreshFalseSkipsRefresh() {
         IntoMergeStatsOperator op = operator(NO_REFRESH, INDEX);
-        op.addInput(new IntoStats(2L, 2L).toPage(blockFactory));
+        op.addInput(noFailures(2L, 2L).toPage(blockFactory));
         op.finish();
         assertThat(op.isBlocked(), sameInstance(Operator.NOT_BLOCKED));
-        assertThat(stats(op.getOutput()), equalTo(new IntoStats(2L, 2L)));
+        assertThat(stats(op.getOutput()), equalTo(noFailures(2L, 2L)));
         assertThat(client.refreshes, empty());
     }
 
-    public void testNothingCreatedSkipsRefresh() {
+    public void testNothingWrittenSkipsRefresh() {
         IntoMergeStatsOperator op = operator(REFRESH, INDEX);
-        op.addInput(new IntoStats(0L, 0L).toPage(blockFactory));
+        op.addInput(noFailures(0L, 0L).toPage(blockFactory));
         op.finish();
         assertThat(op.isBlocked(), sameInstance(Operator.NOT_BLOCKED));
-        assertThat(stats(op.getOutput()), equalTo(new IntoStats(0L, 0L)));
+        assertThat(stats(op.getOutput()), equalTo(noFailures(0L, 0L)));
         assertThat(client.refreshes, empty());
     }
 
     public void testDiscardSkipsRefresh() {
         IntoMergeStatsOperator op = operator(REFRESH, DISCARD);
-        op.addInput(new IntoStats(2L, 2L).toPage(blockFactory));
+        op.addInput(noFailures(2L, 2L).toPage(blockFactory));
         op.finish();
         assertThat(op.isBlocked(), sameInstance(Operator.NOT_BLOCKED));
-        assertThat(stats(op.getOutput()), equalTo(new IntoStats(2L, 2L)));
+        assertThat(stats(op.getOutput()), equalTo(noFailures(2L, 2L)));
         assertThat(client.refreshes, empty());
     }
 
@@ -139,25 +145,25 @@ public final class IntoMergeStatsOperatorTests extends ComputeTestCase {
      */
     public void testRefreshFailureIsAWarningAndTheStatsAreStillEmitted() {
         IntoMergeStatsOperator op = operator(REFRESH, INDEX);
-        op.addInput(new IntoStats(1L, 1L).toPage(blockFactory));
+        op.addInput(noFailures(1L, 1L).toPage(blockFactory));
         op.finish();
         IsBlockedResult blocked = op.isBlocked();
 
         client.failRefresh(new IndexNotFoundException(DEST));
         assertTrue(blocked.listener().isDone());
         assertFalse(driverContext.hasPendingAsyncActions());
-        assertThat(stats(op.getOutput()), equalTo(new IntoStats(1L, 1L)));
+        assertThat(stats(op.getOutput()), equalTo(noFailures(1L, 1L)));
         assertTrue(op.isFinished());
         assertThat(warnings(), equalTo(List.of(FAILED + "no such index [" + DEST + "]")));
     }
 
     public void testForbiddenRefreshWarningExplainsThePrivilege() {
         IntoMergeStatsOperator op = operator(REFRESH, INDEX);
-        op.addInput(new IntoStats(4L, 4L).toPage(blockFactory));
+        op.addInput(noFailures(4L, 4L).toPage(blockFactory));
         op.finish();
 
         client.failRefresh(new ElasticsearchSecurityException("action [indices:admin/refresh] is unauthorized", RestStatus.FORBIDDEN));
-        assertThat(stats(op.getOutput()), equalTo(new IntoStats(4L, 4L)));
+        assertThat(stats(op.getOutput()), equalTo(noFailures(4L, 4L)));
         assertThat(
             warnings(),
             equalTo(
@@ -166,8 +172,7 @@ public final class IntoMergeStatsOperatorTests extends ComputeTestCase {
                         + DEST
                         + "] failed after [4] documents were written, so they may not be searchable yet: "
                         + "action [indices:admin/refresh] is unauthorized"
-                        + " (INTO includes an index refresh that requires the [maintenance] privilege; use \"refresh\": false in future"
-                        + " INTO queries to skip it, since re-running this one writes the documents again)"
+                        + " (INTO includes an index refresh that requires the [maintenance] privilege; use \"refresh\": false to skip it)"
                 )
             )
         );
@@ -175,19 +180,19 @@ public final class IntoMergeStatsOperatorTests extends ComputeTestCase {
 
     public void testShardFailureIsAWarningWithItsUnderlyingMessage() {
         IntoMergeStatsOperator op = operator(REFRESH, INDEX);
-        op.addInput(new IntoStats(1L, 1L).toPage(blockFactory));
+        op.addInput(noFailures(1L, 1L).toPage(blockFactory));
         op.finish();
 
         // The wrapper that broadcast replication puts around a shard failure has no message of its own
         client.answerRefresh(new BroadcastResponse(2, 1, 1, List.of(shardFailure(new IllegalStateException("shard is closed")))));
         assertFalse(driverContext.hasPendingAsyncActions());
-        assertThat(stats(op.getOutput()), equalTo(new IntoStats(1L, 1L)));
+        assertThat(stats(op.getOutput()), equalTo(noFailures(1L, 1L)));
         assertThat(warnings(), equalTo(List.of(FAILED + "shard is closed")));
     }
 
     public void testClosedMemberOfAnAliasIsSkippedOnARetry() {
         IntoMergeStatsOperator op = operator(REFRESH, INDEX);
-        op.addInput(new IntoStats(1L, 1L).toPage(blockFactory));
+        op.addInput(noFailures(1L, 1L).toPage(blockFactory));
         op.finish();
         assertFalse(
             "the first refresh is strict, so a destination the caller may not refresh is refused, not dropped",
@@ -201,7 +206,7 @@ public final class IntoMergeStatsOperatorTests extends ComputeTestCase {
 
         client.answerRefresh();
         assertFalse(driverContext.hasPendingAsyncActions());
-        assertThat(stats(op.getOutput()), equalTo(new IntoStats(1L, 1L)));
+        assertThat(stats(op.getOutput()), equalTo(noFailures(1L, 1L)));
         // It cannot tell which closed member the write went to, or whether one was skipped at all, so the caller is told that it may be
         assertThat(
             warnings(),
@@ -217,7 +222,7 @@ public final class IntoMergeStatsOperatorTests extends ComputeTestCase {
 
     public void testClosedShardDuringTheRefreshIsNotRetried() {
         IntoMergeStatsOperator op = operator(REFRESH, INDEX);
-        op.addInput(new IntoStats(1L, 1L).toPage(blockFactory));
+        op.addInput(noFailures(1L, 1L).toPage(blockFactory));
         op.finish();
 
         // The write index closed after the refresh had resolved its targets. A retry would skip it and refresh nothing.
@@ -225,40 +230,40 @@ public final class IntoMergeStatsOperatorTests extends ComputeTestCase {
         client.answerRefresh(new BroadcastResponse(1, 0, 1, List.of(shardFailure(closed))));
         assertThat(client.refreshes, empty());
         assertFalse(driverContext.hasPendingAsyncActions());
-        assertThat(stats(op.getOutput()), equalTo(new IntoStats(1L, 1L)));
+        assertThat(stats(op.getOutput()), equalTo(noFailures(1L, 1L)));
         assertThat(warnings(), equalTo(List.of(FAILED + "closed")));
     }
 
     public void testRefreshIsOnlyRetriedForAClosedMember() {
         IntoMergeStatsOperator op = operator(REFRESH, INDEX);
-        op.addInput(new IntoStats(1L, 1L).toPage(blockFactory));
+        op.addInput(noFailures(1L, 1L).toPage(blockFactory));
         op.finish();
 
         client.failRefresh(new IndexNotFoundException(DEST));
         assertThat(client.refreshes, empty());
-        assertThat(stats(op.getOutput()), equalTo(new IntoStats(1L, 1L)));
+        assertThat(stats(op.getOutput()), equalTo(noFailures(1L, 1L)));
     }
 
     public void testRefreshThatReachedNoShardIsAWarning() {
         IntoMergeStatsOperator op = operator(REFRESH, INDEX);
-        op.addInput(new IntoStats(1L, 1L).toPage(blockFactory));
+        op.addInput(noFailures(1L, 1L).toPage(blockFactory));
         op.finish();
 
         // The primary was not available, which broadcast replication counts in the total but records as neither a success nor a failure
         client.answerRefresh(new BroadcastResponse(2, 0, 0, List.of()));
         assertFalse(driverContext.hasPendingAsyncActions());
-        assertThat(stats(op.getOutput()), equalTo(new IntoStats(1L, 1L)));
+        assertThat(stats(op.getOutput()), equalTo(noFailures(1L, 1L)));
         assertThat(warnings(), equalTo(List.of(FAILED + "no shard of the destination was refreshed")));
     }
 
     public void testRefreshOfAnUnderReplicatedDestinationSucceeds() {
         IntoMergeStatsOperator op = operator(REFRESH, INDEX);
-        op.addInput(new IntoStats(1L, 1L).toPage(blockFactory));
+        op.addInput(noFailures(1L, 1L).toPage(blockFactory));
         op.finish();
 
         // An unassigned replica is in the total but not among the successes, which is normal on a yellow cluster
         client.answerRefresh(new BroadcastResponse(2, 1, 0, List.of()));
-        assertThat(stats(op.getOutput()), equalTo(new IntoStats(1L, 1L)));
+        assertThat(stats(op.getOutput()), equalTo(noFailures(1L, 1L)));
         assertThat(warnings(), empty());
     }
 
@@ -268,11 +273,11 @@ public final class IntoMergeStatsOperatorTests extends ComputeTestCase {
      */
     public void testWarningDoesNotDiscloseTheRemoteNode() {
         IntoMergeStatsOperator op = operator(REFRESH, INDEX);
-        op.addInput(new IntoStats(1L, 1L).toPage(blockFactory));
+        op.addInput(noFailures(1L, 1L).toPage(blockFactory));
         op.finish();
 
         client.answerRefresh(new BroadcastResponse(1, 0, 1, List.of(shardFailure(remoteBreaker()))));
-        assertThat(stats(op.getOutput()), equalTo(new IntoStats(1L, 1L)));
+        assertThat(stats(op.getOutput()), equalTo(noFailures(1L, 1L)));
         assertThat(warnings(), equalTo(List.of(FAILED + "[parent] Data too large")));
     }
 
@@ -282,7 +287,7 @@ public final class IntoMergeStatsOperatorTests extends ComputeTestCase {
      */
     public void testRefreshFailureAfterTheDriverContextFinishedIsDropped() {
         IntoMergeStatsOperator op = operator(REFRESH, INDEX);
-        op.addInput(new IntoStats(1L, 1L).toPage(blockFactory));
+        op.addInput(noFailures(1L, 1L).toPage(blockFactory));
         op.finish();
 
         driverContext.finish();
@@ -304,7 +309,7 @@ public final class IntoMergeStatsOperatorTests extends ComputeTestCase {
     public void testRefreshRunsWithTheCallersThreadContext() {
         threadPool.getThreadContext().putHeader(CALLER_HEADER, "caller");
         IntoMergeStatsOperator op = operator(REFRESH, INDEX);
-        op.addInput(new IntoStats(1L, 1L).toPage(blockFactory));
+        op.addInput(noFailures(1L, 1L).toPage(blockFactory));
         try (ThreadContext.StoredContext ignored = threadPool.getThreadContext().stashContext()) {
             assertThat(threadPool.getThreadContext().getHeader(CALLER_HEADER), nullValue());
             op.finish();
@@ -315,12 +320,109 @@ public final class IntoMergeStatsOperatorTests extends ComputeTestCase {
 
     public void testFinishTwiceRefreshesOnce() {
         IntoMergeStatsOperator op = operator(REFRESH, INDEX);
-        op.addInput(new IntoStats(1L, 1L).toPage(blockFactory));
+        op.addInput(noFailures(1L, 1L).toPage(blockFactory));
         op.finish();
         op.finish();
         assertThat(client.refreshes, hasSize(1));
         client.answerRefresh();
-        assertThat(stats(op.getOutput()), equalTo(new IntoStats(1L, 1L)));
+        assertThat(stats(op.getOutput()), equalTo(noFailures(1L, 1L)));
+    }
+
+    public void testFailuresAreSummedAndDetailsConcatenatedInArrivalOrder() {
+        IntoMergeStatsOperator op = operator(NO_REFRESH, INDEX);
+        op.addInput(IntoStats.builder().total(4L).created(2L).failures(2L).failureDetails(List.of("a", "b")).build().toPage(blockFactory));
+        op.addInput(noFailures(1L, 1L).toPage(blockFactory));
+        op.addInput(
+            IntoStats.builder().total(5L).created(2L).failures(3L).failureDetails(List.of("c", "d", "e")).build().toPage(blockFactory)
+        );
+        op.finish();
+        assertThat(
+            stats(op.getOutput()),
+            equalTo(IntoStats.builder().total(10L).created(5L).failures(5L).failureDetails(List.of("a", "b", "c", "d", "e")).build())
+        );
+    }
+
+    public void testFailureDetailsAreCappedAfterMerge() {
+        IntoMergeStatsOperator op = operator(NO_REFRESH, INDEX);
+        List<String> first = details("first", 15);
+        List<String> second = details("second", 15);
+        op.addInput(IntoStats.builder().total(15L).failures(15L).failureDetails(first).build().toPage(blockFactory));
+        op.addInput(IntoStats.builder().total(15L).failures(15L).failureDetails(second).build().toPage(blockFactory));
+        op.finish();
+
+        List<String> expected = new ArrayList<>(first);
+        expected.addAll(second.subList(0, IntoStats.MAX_FAILURE_DETAILS - first.size()));
+        assertThat(stats(op.getOutput()), equalTo(IntoStats.builder().total(30L).failures(30L).failureDetails(expected).build()));
+    }
+
+    public void testNoFailureDetailsIsANullValue() {
+        IntoMergeStatsOperator op = operator(NO_REFRESH, INDEX);
+        op.addInput(noFailures(1L, 1L).toPage(blockFactory));
+        op.finish();
+        Page output = op.getOutput();
+        try {
+            BytesRefBlock details = output.getBlock(5);
+            assertTrue(details.isNull(0));
+        } finally {
+            output.releaseBlocks();
+        }
+    }
+
+    public void testKeepGoingRefreshesWhenSomeRowsWereCreated() {
+        IntoMergeStatsOperator op = operator(IntoOptions.builder().refresh(true).keepGoing(true).build(), INDEX);
+        op.addInput(IntoStats.builder().total(3L).created(1L).failures(2L).failureDetails(List.of("a", "b")).build().toPage(blockFactory));
+        op.finish();
+        assertThat(client.refreshes, hasSize(1));
+        assertThat(op.getOutput(), nullValue());
+
+        client.answerRefresh();
+        assertThat(
+            stats(op.getOutput()),
+            equalTo(IntoStats.builder().total(3L).created(1L).failures(2L).failureDetails(List.of("a", "b")).build())
+        );
+        assertTrue(op.isFinished());
+    }
+
+    public void testKeepGoingSkipsRefreshWhenEveryRowWasRefused() {
+        IntoMergeStatsOperator op = operator(IntoOptions.builder().refresh(true).keepGoing(true).build(), INDEX);
+        op.addInput(IntoStats.builder().total(2L).failures(2L).failureDetails(List.of("a", "b")).build().toPage(blockFactory));
+        op.finish();
+        assertThat(op.isBlocked(), sameInstance(Operator.NOT_BLOCKED));
+        assertThat(stats(op.getOutput()), equalTo(IntoStats.builder().total(2L).failures(2L).failureDetails(List.of("a", "b")).build()));
+        assertThat(client.refreshes, empty());
+    }
+
+    public void testOnlyVersionConflictsSkipsRefresh() {
+        IntoMergeStatsOperator op = operator(IntoOptions.builder().refresh(true).collisions(IntoOptions.Collisions.KEEP).build(), INDEX);
+        op.addInput(IntoStats.builder().total(3L).versionConflicts(3L).build().toPage(blockFactory));
+        op.addInput(IntoStats.builder().total(2L).versionConflicts(2L).build().toPage(blockFactory));
+        op.finish();
+        assertThat(op.isBlocked(), sameInstance(Operator.NOT_BLOCKED));
+        assertThat(stats(op.getOutput()), equalTo(IntoStats.builder().total(5L).versionConflicts(5L).build()));
+        assertThat("kept rows changed nothing, so there is nothing to make visible", client.refreshes, empty());
+    }
+
+    public void testOnlyUpdatesRefreshes() {
+        IntoMergeStatsOperator op = operator(IntoOptions.builder().refresh(true).collisions(IntoOptions.Collisions.REPLACE).build(), INDEX);
+        op.addInput(IntoStats.builder().total(2L).updated(2L).build().toPage(blockFactory));
+        op.finish();
+        assertThat("replaced documents must become visible too", client.refreshes, hasSize(1));
+        assertFalse(op.canProduceMoreDataWithoutExtraInput());
+
+        client.answerRefresh();
+        assertThat(stats(op.getOutput()), equalTo(IntoStats.builder().total(2L).updated(2L).build()));
+        assertTrue(op.isFinished());
+    }
+
+    public void testRefreshFailureCountsUpdatedDocumentsAsWritten() {
+        IntoMergeStatsOperator op = operator(IntoOptions.builder().refresh(true).collisions(IntoOptions.Collisions.REPLACE).build(), INDEX);
+        op.addInput(IntoStats.builder().total(3L).created(1L).updated(2L).build().toPage(blockFactory));
+        op.finish();
+
+        client.failRefresh(new IndexNotFoundException(DEST));
+        assertThat(stats(op.getOutput()), equalTo(IntoStats.builder().total(3L).created(1L).updated(2L).build()));
+        String format = "index refresh for INTO [%s] failed after [%d] documents were written, so they may not be searchable yet: %s";
+        assertThat(warnings(), equalTo(List.of(Strings.format(format, DEST, 3, "no such index [" + DEST + "]"))));
     }
 
     /** A shard failure as broadcast replication reports it: wrapped in an exception that has no message of its own. */
@@ -330,5 +432,9 @@ public final class IntoMergeStatsOperatorTests extends ComputeTestCase {
 
     private IntoMergeStatsOperator operator(IntoOptions options, IntoPageWriter.Factory.Indexing indexing) {
         return (IntoMergeStatsOperator) IntoMergeStatsOperator.Factory.create(client, DEST, options, indexing).get(driverContext);
+    }
+
+    private static List<String> details(String prefix, int count) {
+        return IntStream.range(0, count).mapToObj(i -> prefix + "-" + i).toList();
     }
 }

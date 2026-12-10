@@ -411,6 +411,7 @@ public class MetadataRolloverService {
                 createIndexRequest.settings(settingsWithAutoSharding);
             }
 
+            final ComposableIndexTemplate rolloverTemplate = templateForNextBackingIndex(metadata, dataStream, templateV2);
             var createIndexClusterStateRequest = prepareDataStreamCreateIndexRequest(
                 projectState.projectId(),
                 dataStreamName,
@@ -419,7 +420,7 @@ public class MetadataRolloverService {
                 systemDataStreamDescriptor,
                 now
             );
-            createIndexClusterStateRequest.setMatchingTemplate(templateV2);
+            createIndexClusterStateRequest.setMatchingTemplate(rolloverTemplate);
             newState = createIndexService.applyCreateIndexRequest(
                 projectState.cluster(),
                 createIndexClusterStateRequest,
@@ -463,6 +464,29 @@ public class MetadataRolloverService {
         );
 
         return new RolloverResult(newWriteIndexName, isLazyCreation ? NON_EXISTENT_SOURCE : originalWriteIndex.getName(), newState);
+    }
+
+    /**
+     * {@link DataStream#templateForNextBackingIndex}, logging when the result does not follow the template.
+     */
+    private static ComposableIndexTemplate templateForNextBackingIndex(
+        ProjectMetadata metadata,
+        DataStream dataStream,
+        ComposableIndexTemplate template
+    ) {
+        final ComposableIndexTemplate rolloverTemplate = DataStream.templateForNextBackingIndex(metadata, dataStream, template);
+        if (rolloverTemplate != template) {
+            final String key = IndexSettings.SLICE_ENABLED.getKey();
+            logger.info(
+                "rolling over data stream [{}]: keeping [{}] at [{}] instead of [{}] from the index template, to match the current "
+                    + "write index. Create a new data stream to use the template values",
+                dataStream.getName(),
+                key,
+                MetadataIndexTemplateService.resolveSettings(rolloverTemplate, metadata.componentTemplates()).getAsBoolean(key, false),
+                MetadataIndexTemplateService.resolveSettings(template, metadata.componentTemplates()).getAsBoolean(key, false)
+            );
+        }
+        return rolloverTemplate;
     }
 
     /**

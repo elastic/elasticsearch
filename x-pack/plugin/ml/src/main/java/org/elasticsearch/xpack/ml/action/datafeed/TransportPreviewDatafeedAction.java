@@ -55,6 +55,7 @@ import org.elasticsearch.xpack.core.security.SecurityContext;
 import org.elasticsearch.xpack.core.security.cloud.CloudCredential;
 import org.elasticsearch.xpack.core.security.cloud.CloudCredentialManager;
 import org.elasticsearch.xpack.ml.MachineLearningExtensionHolder;
+import org.elasticsearch.xpack.ml.datafeed.DatafeedProjectRoutingDiagnostics;
 import org.elasticsearch.xpack.ml.datafeed.DatafeedSearchTelemetry;
 import org.elasticsearch.xpack.ml.datafeed.DatafeedTimingStatsReporter;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
@@ -226,7 +227,7 @@ public class TransportPreviewDatafeedAction extends HandledTransportAction<Previ
                 // Fake DatafeedTimingStatsReporter that does not have access to results index
                 new DatafeedTimingStatsReporter(new DatafeedTimingStats(datafeedConfig.getJobId()), (ts, refreshPolicy, listener1) -> {}),
                 DatafeedSearchTelemetry.NOOP,
-                responseHeaderPreservingListener.delegateFailure(
+                enrichProjectRoutingFailure(responseHeaderPreservingListener, effectiveDatafeedConfig).delegateFailure(
                     (l, dataExtractorFactory) -> isDateNanos(
                         previewClient,
                         effectiveDatafeedConfig,
@@ -238,6 +239,22 @@ public class TransportPreviewDatafeedAction extends HandledTransportAction<Previ
                 )
             );
         });
+    }
+
+    /** Words a no-matching-project failure as start does. Visible for testing. */
+    static ActionListener<PreviewDatafeedAction.Response> enrichProjectRoutingFailure(
+        ActionListener<PreviewDatafeedAction.Response> listener,
+        DatafeedConfig datafeed
+    ) {
+        return listener.delegateResponse(
+            (l, e) -> l.onFailure(
+                DatafeedProjectRoutingDiagnostics.enrichIfNoMatchingProject(
+                    datafeed.getId(),
+                    e,
+                    DatafeedProjectRoutingDiagnostics.Action.PREVIEW
+                )
+            )
+        );
     }
 
     private void runPreview(
@@ -284,11 +301,11 @@ public class TransportPreviewDatafeedAction extends HandledTransportAction<Previ
             // Raw ES|QL still needs the date_nanos cap; DSL keeps the requested end.
             return datafeed.getEsqlQuery() != null ? Math.min(end, cap) : end;
         }
-        // An aggregating ES|QL datafeed emits one row per grouping-interval bucket, stamped with the bucket start, and the
+        // A bucketed ES|QL datafeed emits one row per DESCRIBE-interval bucket, stamped with the bucket start, and the
         // extractor factory floors the window end so an open bucket is never extracted. A preview is a
         // diagnostic view of the requested range, so round the end up to keep the bucket containing it
         // (otherwise a range that ends or sits inside a single bucket previews as empty even though it has data).
-        long alignedEnd = Intervals.alignToCeil(end, datafeed.getGroupingInterval().millis());
+        long alignedEnd = Intervals.alignToCeil(end, describedBucketMs);
         // alignToCeil overflows (wraps negative) near Long.MAX_VALUE and may exceed the date_nanos max.
         return (alignedEnd < end || alignedEnd > cap) ? cap : alignedEnd;
     }

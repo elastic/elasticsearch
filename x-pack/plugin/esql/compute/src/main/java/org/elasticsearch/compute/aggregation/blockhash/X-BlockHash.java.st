@@ -13,7 +13,7 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.BitArray;
 import org.elasticsearch.common.util.$Hash$Table;
-$if(int)$
+$if(runs)$
 import org.elasticsearch.compute.aggregation.GroupRuns;
 $endif$
 import org.elasticsearch.compute.aggregation.GroupingAggregatorFunction;
@@ -72,7 +72,7 @@ $endif$
      */
     private boolean seenNull;
 
-$if(int)$
+$if(runs)$
     /**
      * Scratch for the runs of the page being added, reused for every page.
      */
@@ -158,7 +158,7 @@ $if(hasVector)$
             }
             return;
         }
-$if(int)$
+$if(runs)$
         if (vector.getPositionCount() > 0) {
             addRuns(vector, addInput);
             return;
@@ -203,7 +203,7 @@ $if(long)$
         }
 $endif$
         int positions = vector.getPositionCount();
-        try (var builder = blockFactory.newIntVectorFixedBuilder(positions)) {
+        try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
             for (int i = 0; i < positions; i++) {
 $if(double)$
                 long v = Double.doubleToLongBits(vector.getDouble(i));
@@ -219,7 +219,7 @@ $endif$
     }
 $endif$
 
-$if(int)$
+$if(runs)$
     /**
      * Path of {@link #add(Page, GroupingAggregatorFunction.AddInput)} for a vector page. Keys often arrive in runs of equal
      * adjacent values: the primary {@code index.sort.field} of the shard, a time series, or just a dominant value. This
@@ -295,7 +295,7 @@ $if(BytesRef)$
     private IntVector addWithPrefetch(BytesRefVector vector, BytesRefSwissHash swiss) {
         int positions = vector.getPositionCount();
         int dummy = 0;
-        try (var builder = blockFactory.newIntVectorFixedBuilder(positions)) {
+        try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
             for (int offset = 0; offset < positions; offset += PREFETCH_BATCH) {
                 int batchSize = Math.min(PREFETCH_BATCH, positions - offset);
                 for (int i = 0; i < batchSize; i++) {
@@ -323,7 +323,7 @@ $if(long)$
     private IntVector addWithPrefetch($Type$Vector vector, LongSwissHash swiss) {
         int positions = vector.getPositionCount();
         int dummy = 0;
-        try (var builder = blockFactory.newIntVectorFixedBuilder(positions)) {
+        try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
             for (int offset = 0; offset < positions; offset += PREFETCH_BATCH) {
                 int batchSize = Math.min(PREFETCH_BATCH, positions - offset);
                 for (int i = 0; i < batchSize; i++) {
@@ -395,7 +395,7 @@ $if(BytesRef)$
             referenced[inputOrds.getInt(p)] = true;
         }
         int[] groupIds = hashReferenced(dictionary, referenced);
-        try (var builder = blockFactory.newIntVectorFixedBuilder(positions)) {
+        try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
             for (int p = 0; p < positions; p++) {
                 builder.appendInt(referencedGroupId(groupIds, inputOrds.getInt(p)));
             }
@@ -411,7 +411,7 @@ $if(BytesRef)$
         BytesRefVector dictionary = inputBlock.getDictionaryVector();
         try (
             IntBlock inputOrds = new MultivalueDedupeInt(inputBlock.getOrdinalsBlock()).dedupeToBlockAdaptive(blockFactory);
-            IntBlock.Builder builder = blockFactory.newIntBlockBuilder(inputOrds.getPositionCount())
+            IntBlock.Builder builder = blockFactory.newIntBlockBuilder(inputOrds.getPositionCount(), true)
         ) {
             boolean[] referenced = new boolean[dictionary.getPositionCount()];
             for (int p = 0; p < inputOrds.getPositionCount(); p++) {
@@ -711,7 +711,7 @@ $elseif(DoubleRange)$
         b.append(", size=").append(ByteSizeValue.ofBytes(hash.ramBytesUsed()));
 $endif$
         b.append(", seenNull=").append(seenNull);
-$if(int)$
+$if(runs)$
         if (runPages + rowByRowPages > 0) {
             b.append(", runPages=").append(runPages).append(", rowByRowPages=").append(rowByRowPages);
         }

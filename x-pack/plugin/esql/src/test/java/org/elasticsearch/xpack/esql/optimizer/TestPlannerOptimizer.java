@@ -14,7 +14,6 @@ import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
-import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.physical.EstimatesRowSize;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
@@ -22,10 +21,9 @@ import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.esql.planner.mapper.Mapper;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.session.Configuration;
+import org.elasticsearch.xpack.esql.session.SubPlans;
 import org.elasticsearch.xpack.esql.session.Versioned;
 import org.elasticsearch.xpack.esql.stats.SearchStats;
-
-import java.util.HashSet;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.logicalOptimizerContext;
@@ -66,7 +64,7 @@ public class TestPlannerOptimizer {
      * The optimized logical plan of the query, before the mapper turns it into a physical plan.
      */
     public LogicalPlan logicalPlan(String query) {
-        return logicalOptimizer.optimize(analyzer.analyze(TEST_PARSER.parseQuery(query)));
+        return logicalOptimizer.optimize(analyzer.analyze(TEST_PARSER.parseQuery(query, false)));
     }
 
     public PhysicalPlan plan(String query) {
@@ -102,8 +100,8 @@ public class TestPlannerOptimizer {
      * Plans the right side of the first {@code INLINE STATS}, which runs as its own plan before the main one.
      */
     public PhysicalPlan planFirstInlineSubPlan(String query, SearchStats stats, Analyzer analyzer) {
-        LogicalPlan logical = logicalOptimizer.optimize(analyzer.analyze(TEST_PARSER.parseQuery(query)));
-        LogicalPlan subPlan = InlineJoin.firstSubPlan(logical, new HashSet<>()).stubReplacedSubPlan();
+        LogicalPlan logical = logicalOptimizer.optimize(analyzer.analyze(TEST_PARSER.parseQuery(query, false)));
+        LogicalPlan subPlan = SubPlans.of(logical).next().plan();
         return optimizedPlan(mapper.map(new Versioned<>(subPlan, analyzer.context().minimumVersion())), stats);
     }
 
@@ -141,7 +139,7 @@ public class TestPlannerOptimizer {
         var optimizer = analyzer.context().minimumVersion().equals(this.analyzer.context().minimumVersion())
             ? logicalOptimizer
             : new LogicalPlanOptimizer(logicalOptimizerContext(config, FoldContext.small(), analyzer.context().minimumVersion()));
-        LogicalPlan logical = optimizer.optimize(analyzer.analyze(TEST_PARSER.parseQuery(query)));
+        LogicalPlan logical = optimizer.optimize(analyzer.analyze(TEST_PARSER.parseQuery(query, false)));
         // System.out.println("Logical\n" + logical);
         return mapper.map(new Versioned<>(logical, analyzer.context().minimumVersion()));
     }

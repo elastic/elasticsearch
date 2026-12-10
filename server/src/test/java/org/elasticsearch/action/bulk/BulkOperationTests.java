@@ -61,7 +61,9 @@ import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.core.Tuple;
 import org.elasticsearch.escf.EscfBatch;
+import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
@@ -75,8 +77,12 @@ import org.elasticsearch.node.NodeClosedException;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.telemetry.InstrumentType;
+import org.elasticsearch.telemetry.Measurement;
+import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.RandomObjects;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.test.client.NoOpNodeClient;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -91,6 +97,7 @@ import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -112,6 +119,7 @@ import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.CoreMatchers.notNullValue;
 import static org.hamcrest.CoreMatchers.sameInstance;
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.emptyArray;
 import static org.hamcrest.Matchers.greaterThan;
@@ -277,6 +285,8 @@ public class BulkOperationTests extends ESTestCase {
     };
 
     private TestThreadPool threadPool;
+    private final RecordingMeterRegistry meterRegistry = new RecordingMeterRegistry();
+    private final TimeSeriesRoutingMetrics timeSeriesRoutingMetrics = new TimeSeriesRoutingMetrics(meterRegistry);
 
     @Before
     public void setupThreadpool() {
@@ -298,65 +308,85 @@ public class BulkOperationTests extends ESTestCase {
     /**
      * A document whose {@code @timestamp} falls outside all backing index time ranges of a TSDB data stream with a failure store enabled
      * should be redirected to the failure store during pre-routing, exercising the {@code catch (DataStream.TimestampError)} path in
-     * {@code groupRequestsByShards}.
+     * {@code groupRequestsByShards}. Out-of-bounds timestamps are counted even when the documents are redirected successfully.
      */
     public void testTsdbTimestampErrorDuringRoutingRedirectsToFailureStore() throws Exception {
-        Instant start = Instant.parse("2020-01-01T00:00:00Z");
-        Instant end = Instant.parse("2021-01-01T00:00:00Z");
+        assertTsdbTimestampRoutingMetrics(true);
+    }
+
+    public void testTsdbTimestampErrorDuringRoutingWithFailureStoreDisabled() throws Exception {
+        assertTsdbTimestampRoutingMetrics(false);
+    }
+
+    private void assertTsdbTimestampRoutingMetrics(boolean failureStoreEnabled) throws Exception {
+        Instant firstStart = Instant.parse("2020-01-01T00:00:00Z");
+        Instant firstEnd = Instant.parse("2021-01-01T00:00:00Z");
+        Instant secondStart = Instant.parse("2022-01-01T00:00:00Z");
+        Instant secondEnd = Instant.parse("2023-01-01T00:00:00Z");
         String tsdbStreamName = "my_tsdb_stream";
 
-        IndexMetadata tsdbBackingIndex = DataStreamTestHelper.createIndexMetadata(
-            DataStream.getDefaultBackingIndexName(tsdbStreamName, 1, start.toEpochMilli()),
-            true,
-            Settings.builder()
-                .put(IndexSettings.MODE.getKey(), IndexMode.TIME_SERIES)
-                .put("index.routing_path", "uid")
-                .put(IndexSettings.TIME_SERIES_START_TIME.getKey(), DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER.format(start))
-                .put(IndexSettings.TIME_SERIES_END_TIME.getKey(), DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER.format(end))
-                .build(),
-            0
+        ProjectMetadata project = DataStreamTestHelper.getProjectWithDataStream(
+            projectId,
+            tsdbStreamName,
+            List.of(Tuple.tuple(firstStart, firstEnd), Tuple.tuple(secondStart, secondEnd))
         );
         IndexMetadata tsdbFailureStore = DataStreamTestHelper.createFailureStore(tsdbStreamName, 1, millis).numberOfShards(1).build();
 
-        DataStream tsdbDataStream = DataStream.builder(tsdbStreamName, List.of(tsdbBackingIndex.getIndex()))
-            .setGeneration(1)
-            .setIndexMode(IndexMode.TIME_SERIES)
-            .setDataStreamOptions(DataStreamOptions.FAILURE_STORE_ENABLED)
+        DataStream tsdbDataStream = project.dataStreams()
+            .get(tsdbStreamName)
+            .copy()
+            .setDataStreamOptions(failureStoreEnabled ? DataStreamOptions.FAILURE_STORE_ENABLED : DataStreamOptions.FAILURE_STORE_DISABLED)
             .setFailureIndices(DataStream.DataStreamIndices.failureIndicesBuilder(List.of(tsdbFailureStore.getIndex())).build())
             .build();
 
         ClusterState tsdbState = ClusterState.builder(ClusterName.DEFAULT)
-            .putProjectMetadata(
-                ProjectMetadata.builder(projectId)
-                    .indices(
-                        Map.of(
-                            tsdbBackingIndex.getIndex().getName(),
-                            tsdbBackingIndex,
-                            tsdbFailureStore.getIndex().getName(),
-                            tsdbFailureStore
-                        )
-                    )
-                    .dataStreams(Map.of(tsdbStreamName, tsdbDataStream), Map.of())
-                    .build()
-            )
+            .putProjectMetadata(ProjectMetadata.builder(project).put(tsdbFailureStore, false).put(tsdbDataStream))
             .build();
 
-        // The @timestamp value is outside the backing index time range [2020, 2021), so getConcreteWriteIndex
-        // throws DataStream.TimestampError, which should be caught and redirect the document to the failure store.
-        BulkRequest bulkRequest = new BulkRequest();
-        bulkRequest.add(
-            new IndexRequest(tsdbStreamName).opType(DocWriteRequest.OpType.CREATE).source(Map.of("@timestamp", "2025-01-01T00:00:00Z"))
+        List<String> timestamps = List.of(
+            secondEnd.toString(),
+            "2100-01-01T00:00:00Z",
+            "2019-01-01T00:00:00Z",
+            firstEnd.toString(),
+            "invalid"
         );
+        BulkRequest bulkRequest = new BulkRequest();
+        for (String timestamp : timestamps) {
+            bulkRequest.add(new IndexRequest(tsdbStreamName).opType(DocWriteRequest.OpType.CREATE).source(Map.of("@timestamp", timestamp)));
+        }
 
-        NodeClient client = getNodeClient(acceptAllShardWrites());
+        NodeClient client = getNodeClient((request, listener) -> {
+            for (BulkItemRequest item : request.items()) {
+                Map<?, ?> error = (Map<?, ?>) ((IndexRequest) item.request()).sourceAsMap().get("error");
+                assertThat(error.get("type"), equalTo("timestamp_error"));
+            }
+            acceptAllShardWrites().accept(request, listener);
+        });
         BulkResponse response = safeAwait(l -> newBulkOperation(client, bulkRequest, tsdbState, mockObserver(tsdbState), l).run());
 
-        assertThat(response.hasFailures(), is(false));
-        BulkItemResponse redirectedItem = Arrays.stream(response.getItems())
-            .filter(item -> item.getIndex().equals(tsdbFailureStore.getIndex().getName()))
-            .findFirst()
-            .orElseThrow(() -> new AssertionError("Could not find item redirected to the failure store"));
-        assertThat(redirectedItem.getFailureStoreStatus(), equalTo(IndexDocFailureStoreStatus.USED));
+        assertThat(response.hasFailures(), is(failureStoreEnabled == false));
+        assertThat(response.getItems().length, equalTo(timestamps.size()));
+        String expectedIndex = failureStoreEnabled ? tsdbFailureStore.getIndex().getName() : tsdbStreamName;
+        IndexDocFailureStoreStatus expectedStatus = failureStoreEnabled
+            ? IndexDocFailureStoreStatus.USED
+            : IndexDocFailureStoreStatus.NOT_ENABLED;
+        for (BulkItemResponse item : response.getItems()) {
+            assertThat(item.getIndex(), equalTo(expectedIndex));
+            assertThat(item.getFailureStoreStatus(), equalTo(expectedStatus));
+            if (failureStoreEnabled == false) {
+                assertThat(ElasticsearchException.getExceptionName(item.getFailure().getCause()), equalTo("timestamp_error"));
+            }
+        }
+        String reason = "es_data_stream_timestamp_out_of_bounds_reason";
+        assertThat(
+            meterRegistry.getRecorder().getMeasurements(InstrumentType.LONG_COUNTER, TimeSeriesRoutingMetrics.TIMESTAMP_OUT_OF_BOUNDS),
+            contains(
+                new Measurement(1L, Map.of(reason, "beyond_end_time_in_past"), false),
+                new Measurement(1L, Map.of(reason, "beyond_end_time_in_future"), false),
+                new Measurement(1L, Map.of(reason, "before_earliest_range"), false),
+                new Measurement(1L, Map.of(reason, "between_ranges"), false)
+            )
+        );
     }
 
     /**
@@ -446,6 +476,69 @@ public class BulkOperationTests extends ESTestCase {
         BatchResult result = runBatchBulk(scenario, clusterState);
         assertThat(scenario.toString(), result.batchShards(), equalTo(dispatchedShards(scenario)));
         assertExpectedBatchItems(scenario, result.response());
+    }
+
+    /**
+     * The coordinating node keeps the elements of a mapped float vector in 4-byte FLOAT children only once every node reads them:
+     * while a node of an older transport version that does support batch indexing is in the cluster, the shard batch keeps them in
+     * 8-byte DOUBLE children.
+     */
+    public void testFloatVectorElementsNeedEveryNode() {
+        assumeTrue("batch indexing requires the batch_indexing feature flag", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
+        IndexMetadata vectorIndex = IndexMetadata.builder("vector_index")
+            .settings(
+                settings(IndexVersion.current()).put(IndexSettings.BATCH_INDEXING.getKey(), true)
+                    .put(IndexSettings.INDEX_MAPPING_EXCLUDE_SOURCE_VECTORS_SETTING.getKey(), true)
+            )
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .putMapping("""
+                {"_doc":{"properties":{"vec":{"type":"dense_vector","dims":3}}}}""")
+            .build();
+        BatchIndexingEnabled batchEnabled = new BatchIndexingEnabled(
+            ClusterSettings.createBuiltInClusterSettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), true).build())
+        );
+        for (boolean everyNodeReadsFloats : new boolean[] { true, false }) {
+            TransportVersion otherNode = everyNodeReadsFloats
+                ? TransportVersion.current()
+                : TransportVersionUtils.getPreviousVersion(BulkBatchEncoders.ESCF_FLOAT_ARRAY_COLUMN);
+            assertTrue(otherNode.supports(BulkShardRequest.BULK_SHARD_ESCF_BATCH));
+            ClusterState state = ClusterState.builder(ClusterName.DEFAULT)
+                .putCompatibilityVersions("node", TransportVersion.current(), Map.of())
+                .putCompatibilityVersions("other-node", otherNode, Map.of())
+                .putProjectMetadata(ProjectMetadata.builder(projectId).put(vectorIndex, false).build())
+                .build();
+            BulkRequest bulkRequest = new BulkRequest();
+            bulkRequest.add(new IndexRequest("vector_index").id("1").source("{\"vec\":[0.1,0.2,0.3]}", XContentType.JSON));
+            List<Byte> elementKinds = Collections.synchronizedList(new ArrayList<>());
+            NodeClient client = getNodeClient((request, listener) -> {
+                assertNotNull("the bulk is batch-indexed", request.getBulkShardBatch());
+                EscfBatch batch = (EscfBatch) request.getBulkShardBatch().getBatch();
+                for (int c = 0; c < batch.schema().leafCount(); c++) {
+                    if (batch.schema().getFullPath(c).equals("vec")) {
+                        elementKinds.add(batch.column(c).leafValueKind());
+                    }
+                }
+                acceptAllShardWrites().accept(request, listener);
+            });
+            BulkResponse response = safeAwait(
+                l -> newBulkOperation(
+                    state,
+                    client,
+                    bulkRequest,
+                    new AtomicArray<>(bulkRequest.numberOfActions()),
+                    mockObserver(state),
+                    l,
+                    new FailureStoreDocumentConverter(),
+                    DataStreamFailureStoreSettings.create(ClusterSettings.createBuiltInClusterSettings()),
+                    true,
+                    batchEnabled
+                ).run()
+            );
+            assertFalse(response.hasFailures());
+            byte expected = everyNodeReadsFloats ? EscfColumnKind.FLOAT : EscfColumnKind.DOUBLE;
+            assertEquals("every node reads floats: " + everyNodeReadsFloats, List.of(expected), elementKinds);
+        }
     }
 
     /** A pre-built batch is scattered into per-shard batches, and both it and the shard batches are released. */
@@ -1982,6 +2075,7 @@ public class BulkOperationTests extends ESTestCase {
             observer,
             failureStoreDocumentConverter,
             FailureStoreMetrics.NOOP,
+            timeSeriesRoutingMetrics,
             dataStreamFailureStoreSettings,
             failureStoreNodeFeatureEnabled,
             batchIndexingEnabled,

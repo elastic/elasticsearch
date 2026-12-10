@@ -116,7 +116,7 @@ public class SliceKeyFieldMapper extends MetadataFieldMapper {
     private static final IndexableFieldType SLICE_KEY_DV_TYPE = SortedDocValuesField.indexedField("", new BytesRef()).fieldType();
 
     @Override
-    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<String> relativeKeys) {
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
         return true;
     }
 

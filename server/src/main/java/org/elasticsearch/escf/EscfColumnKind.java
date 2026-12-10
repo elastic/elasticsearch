@@ -18,6 +18,7 @@ import org.elasticsearch.sourcebatch.SourceValueType;
  * LONG/DOUBLE:   values[docCount * 8]
  * BOOL:          value_bitset
  * STRING/BINARY: offsets[(docCount+1) * 4] | bytes
+ * FLOAT:         values[docCount * 4]   (only as the child of an ARRAY)
  * ARRAY:         offsets[(docCount+1) * 4] (per-row element ranges) | child_kind(1) | child_values
  * UNION:         type_vec[docCount] | offsets[(docCount+1) * 4] | dense_values
  * </pre>
@@ -59,6 +60,13 @@ public final class EscfColumnKind {
      */
     public static final byte UNION = 0x07;
 
+    /**
+     * All values are {@code float}s, stored as their raw 32-bit IEEE 754 bits. Only the element (child) column of an
+     * {@link #ARRAY} has this kind: the encoder writes it for the arrays of fields whose elements it parses straight to
+     * float, such as {@code float} {@code dense_vector}s, which take half the bytes they would as {@link #DOUBLE}s.
+     */
+    public static final byte FLOAT = 0x08;
+
     private EscfColumnKind() {}
 
     /** Returns a debug name for the given kind byte. */
@@ -71,6 +79,7 @@ public final class EscfColumnKind {
             case BINARY -> "BINARY";
             case ARRAY -> "ARRAY";
             case UNION -> "UNION";
+            case FLOAT -> "FLOAT";
             default -> "UNKNOWN(0x" + Integer.toHexString(kind & 0xFF) + ")";
         };
     }

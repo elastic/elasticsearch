@@ -1,6 +1,6 @@
-ExchangeSinkExec[[total{r}#0, created{r}#1],false]
+ExchangeSinkExec[[total{r}#0, created{r}#1, updated{r}#2, version_conflicts{r}#3, failures{r}#4, failure_details{r}#5],false]
 \_FragmentExec[filter=null, estimatedRowSize=0, reducer=[], fragment=[<>
-Project[[total{r}#0, created{r}#1]]
+Project[[total{r}#0, created{r}#1, updated{r}#2, version_conflicts{r}#3, failures{r}#4, failure_details{r}#5]]
 \_Into[dst]
-  \_Project[[emp_no{f}#2]]
-    \_EsRelation[employees][avg_worked_seconds{f}#3, birth_date{f}#4, emp_no{f}#2, first_name{f}#5, gender{f}#6, height{f}#7, height.float{f}#8, height.half_float{f}#9, height.scaled_float{f}#10, hire_date{f}#11, is_rehired{f}#12, job_positions{f}#13, languages{f}#14, languages.byte{f}#15, languages.long{f}#16, languages.short{f}#17, last_name{f}#18, salary{f}#19, salary_change{f}#20, salary_change.int{f}#21, salary_change.keyword{f}#22, salary_change.long{f}#23, still_hired{f}#24]<>]]
+  \_Project[[emp_no{f}#6]]
+    \_EsRelation[employees][avg_worked_seconds{f}#7, birth_date{f}#8, emp_no{f}#6, first_name{f}#9, gender{f}#10, height{f}#11, height.float{f}#12, height.half_float{f}#13, height.scaled_float{f}#14, hire_date{f}#15, is_rehired{f}#16, job_positions{f}#17, languages{f}#18, languages.byte{f}#19, languages.long{f}#20, languages.short{f}#21, last_name{f}#22, salary{f}#23, salary_change{f}#24, salary_change.int{f}#25, salary_change.keyword{f}#26, salary_change.long{f}#27, still_hired{f}#28]<>]]

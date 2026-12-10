@@ -336,10 +336,10 @@ public class DatafeedRunner {
                         if (endTime == null) {
                             holder.problemTracker.reportEmptyDataCount();
                             next = e.nextDelayInMsSinceEpoch;
-                        } else {
-                            // Notify that a lookback-only run found no data
+                        } else if (holder.isRunning() && holder.isIsolated() == false) {
+                            // A run stopped or isolated before it posted a record never finished, so it says nothing about the data.
                             String lookbackNoDataMsg = Messages.getMessage(Messages.JOB_AUDIT_DATAFEED_LOOKBACK_NO_DATA);
-                            logger.warn("[{}] {}", holder.datafeedJob.getJobId(), lookbackNoDataMsg);
+                            logger.info("[{}] {}", holder.datafeedJob.getJobId(), lookbackNoDataMsg);
                             auditor.warning(holder.datafeedJob.getJobId(), lookbackNoDataMsg);
                         }
                     } catch (Exception e) {

@@ -101,7 +101,7 @@ public final class ReshardSearchFilters implements Closeable {
         RoutingFunction routingFunction = RoutingFunction.moduloNumberOfShards(numberOfShardsUsedInPIT);
         IndexRouting customRouting = IndexRouting.reshardingCustom(currentIndexMetadata, routingFunction, relocatedReshardingMetadata);
 
-        boolean routingRequired = currentIndexMetadata.mapping() == null ? false : currentIndexMetadata.mapping().routingRequired();
+        boolean routingRequired = currentIndexMetadata.isRoutingRequired();
         var shardSplittingQuery = new ShardSplittingQuery(
             currentIndexMetadata.getIndex(),
             shardId.id(),

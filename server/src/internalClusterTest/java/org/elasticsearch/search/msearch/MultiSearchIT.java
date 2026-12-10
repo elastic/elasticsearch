@@ -264,8 +264,8 @@ public class MultiSearchIT extends ESIntegTestCase {
 
         String index = "msearch-charged-once-it";
         int numDocs = 20;
-        // A single shard is searched in one round trip, whose hits the coordinating node does not charge.
-        createIndex(index, Settings.builder().put("number_of_shards", between(2, 3)).put("number_of_replicas", 0).build());
+        // One shard runs the query and fetch together, whose hits the coordinating node charges as for several shards.
+        createIndex(index, Settings.builder().put("number_of_shards", between(1, 3)).put("number_of_replicas", 0).build());
         List<IndexRequestBuilder> indexRequests = new ArrayList<>(numDocs);
         for (int i = 0; i < numDocs; i++) {
             indexRequests.add(prepareIndex(index).setId(Integer.toString(i)).setSource("payload", "x".repeat(50_000)));
@@ -311,7 +311,7 @@ public class MultiSearchIT extends ESIntegTestCase {
         int numGroups = 4;
         int docsPerGroup = 5;
         assertAcked(
-            prepareCreate(index).setSettings(Settings.builder().put("number_of_shards", between(2, 3)).put("number_of_replicas", 0))
+            prepareCreate(index).setSettings(Settings.builder().put("number_of_shards", between(1, 3)).put("number_of_replicas", 0))
                 .setMapping("group", "type=keyword")
         );
         List<IndexRequestBuilder> indexRequests = new ArrayList<>(numGroups * docsPerGroup);
@@ -341,7 +341,7 @@ public class MultiSearchIT extends ESIntegTestCase {
         int numDocs = 20;
         assertAcked(prepareCreate(targetIndex).setMapping("key", "type=keyword"));
         assertAcked(
-            prepareCreate(index).setSettings(Settings.builder().put("number_of_shards", between(2, 3)).put("number_of_replicas", 0))
+            prepareCreate(index).setSettings(Settings.builder().put("number_of_shards", between(1, 3)).put("number_of_replicas", 0))
                 .setMapping(Strings.format("""
                     {
                       "properties": { "key": { "type": "keyword" } },
@@ -619,7 +619,7 @@ public class MultiSearchIT extends ESIntegTestCase {
         assertThat(ex.getMessage(), Matchers.is("[routing] and [_slice] cannot be combined in the same _msearch request"));
     }
 
-    public void testSliceEnabledIndexDefaultsToAllAndRejectsRoutingInExecution() throws Exception {
+    public void testSliceEnabledIndexRequiresSliceAndRejectsRoutingInExecution() throws Exception {
         assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         createIndex("slice-enabled", Settings.builder().put("index.slice.enabled", true).put("number_of_shards", 1).build());
         ensureGreen("slice-enabled");
@@ -636,7 +636,11 @@ public class MultiSearchIT extends ESIntegTestCase {
         );
         assertResponse(client().multiSearch(request), response -> {
             assertThat(response.getResponses().length, equalTo(2));
-            assertFalse(response.getResponses()[0].isFailure());
+            assertTrue(response.getResponses()[0].isFailure());
+            assertThat(
+                response.getResponses()[0].getFailure().getMessage(),
+                containsString("[_slice] is required when [index.slice.enabled] is true")
+            );
             assertTrue(response.getResponses()[1].isFailure());
             assertThat(
                 response.getResponses()[1].getFailure().getMessage(),

@@ -193,16 +193,124 @@ fi
 
         then:
         result.exitCode == 0
-        result.output.contains('Problems report artifact: build/problems-status.json')
+        result.output.contains('Problems report artifact: build/problems-status-server-precommit.json')
+        result.output.contains('Problems report artifact: build/problems-status-check-part1.json')
 
         and:
         def agentLog = new File(sandbox, 'workspace/buildkite-agent.log').text
-        agentLog.contains('artifact upload build/problems-status.json')
-        agentLog.contains('annotate --context ctx-gradle-isolated-projects-validation --style info')
+        agentLog.contains('artifact upload build/problems-status-server-precommit.json')
+        agentLog.contains('artifact upload build/problems-status-check-part1.json')
+        agentLog.contains('annotate --context ctx-gradle-isolated-projects-validation-server-precommit --style info')
+        agentLog.contains('annotate --context ctx-gradle-isolated-projects-validation-check-part1 --style info')
 
         and:
         def annotation = new File(sandbox, 'workspace/buildkite-annotation.md').text
-        annotation.contains('<a href="artifact://build/problems-status.json">build/problems-status.json</a>')
+        annotation.contains('<a href="artifact://build/problems-status-server-precommit.json">build/problems-status-server-precommit.json</a>')
+        annotation.contains('<a href="artifact://build/problems-status-check-part1.json">build/problems-status-check-part1.json</a>')
+    }
+
+    def "validates :server:precommit and a dry run of checkPart1 with isolated projects"() {
+        given:
+        def sandbox = createSandbox(reportingViolations(2, 2))
+
+        when:
+        def result = runValidationScript(sandbox)
+
+        then:
+        result.exitCode == 0
+        def invocations = new File(sandbox, 'workspace/run-gradle.log').readLines()
+        invocations == [
+            '--isolated-projects -Dorg.gradle.isolated-projects.diagnostics=true :server:precommit',
+            '--isolated-projects -Dorg.gradle.isolated-projects.diagnostics=true checkPart1 --dry-run'
+        ]
+
+        and: 'each run keeps its own copy of the report, which the next run would overwrite'
+        new File(sandbox, 'workspace/build/problems-status-server-precommit.json').text.contains('"count" : 2')
+        new File(sandbox, 'workspace/build/problems-status-check-part1.json').text.contains('"count" : 2')
+    }
+
+    def "fails when the part task exceeds its threshold even if :server:precommit is within its own"() {
+        given:
+        def sandbox = createSandbox(reportingViolations(2, 701))
+
+        when:
+        def result = runValidationScript(sandbox)
+
+        then:
+        result.exitCode == 1
+        result.output.contains('Isolated projects validation violations: 2')
+        result.output.contains('Isolated projects validation violations: 701')
+        result.output.contains('Allowed threshold: 550')
+        result.output.contains('Allowed threshold: 700')
+        result.output.contains('Isolated projects violations are within threshold')
+        result.output.contains('Isolated projects violations exceed threshold')
+    }
+
+    def "fails when :server:precommit exceeds its threshold even if the part task is within its own"() {
+        given:
+        def sandbox = createSandbox(reportingViolations(551, 600))
+
+        when:
+        def result = runValidationScript(sandbox)
+
+        then:
+        result.exitCode == 1
+        result.output.contains('Isolated projects validation violations: 551')
+        result.output.contains('Isolated projects validation violations: 600')
+        result.output.contains('Isolated projects violations are within threshold')
+        result.output.contains('Isolated projects violations exceed threshold')
+    }
+
+    def "thresholds can be overridden separately"() {
+        given:
+        def sandbox = createSandbox(reportingViolations(10, 20))
+
+        when:
+        def result = runValidationScript(
+            sandbox,
+            [GRADLE_ISOLATED_PROJECTS_MAX_VIOLATIONS: '10', GRADLE_ISOLATED_PROJECTS_PART_TASK_MAX_VIOLATIONS: '19']
+        )
+
+        then:
+        result.exitCode == 1
+        result.output.contains('Allowed threshold: 10')
+        result.output.contains('Allowed threshold: 19')
+        result.output.contains('Isolated projects violations are within threshold')
+        result.output.contains('Isolated projects violations exceed threshold')
+    }
+
+    /**
+     * A {@code run-gradle.sh} stub that logs its arguments and writes a problems report with
+     * {@code precommitCount} violations for the {@code :server:precommit} run and {@code partTaskCount}
+     * for the {@code checkPart1} run.
+     */
+    private static String reportingViolations(int precommitCount, int partTaskCount) {
+        return '''
+#!/bin/bash
+set -euo pipefail
+echo "$*" >> "${WORKSPACE}/run-gradle.log"
+count=PRECOMMIT_COUNT
+if [[ " $* " == *" checkPart1 "* ]]; then
+  count=PART_TASK_COUNT
+fi
+mkdir -p "${WORKSPACE}/build"
+cat > "${WORKSPACE}/build/problems-status.json" <<EOF
+{
+  "totalProblems" : $count,
+  "severities" : [
+    { "severity" : "ERROR", "count" : $count }
+  ],
+  "problems" : [
+    {
+      "id" : "Gradle:Isolated Projects:Cross-project model access",
+      "displayName" : "Cross-project model access",
+      "severity" : "ERROR",
+      "count" : $count
+    }
+  ]
+}
+EOF
+'''.replace('PRECOMMIT_COUNT', String.valueOf(precommitCount)).replace('PART_TASK_COUNT', String.valueOf(partTaskCount))
     }
 
     private RunResult runValidationScript(File sandbox, Map<String, String> env = [:]) {

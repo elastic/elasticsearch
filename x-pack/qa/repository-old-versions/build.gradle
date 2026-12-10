@@ -6,9 +6,7 @@
  */
 
 import org.elasticsearch.gradle.Version
-import org.elasticsearch.gradle.testclusters.StandaloneRestIntegTestTask
 
-apply plugin: 'elasticsearch.internal-testclusters'
 apply plugin: 'elasticsearch.internal-yaml-rest-test'
 
 dependencies {
@@ -39,7 +37,7 @@ for (String versionString : ['5.0.0', '5.6.16', '6.0.0', '6.8.20']) {
   String versionNoDots = version.toString().replace('.', '_')
   String repoLocation = "${buildDir}/cluster/shared/repo/${versionNoDots}"
 
-  tasks.register("yamlRestTest#${versionNoDots}", StandaloneRestIntegTestTask) {
+  restTests.register("yamlRestTest#${versionNoDots}") {
     testClassesDirs = sourceSets.yamlRestTest.output.classesDirs
     classpath = sourceSets.yamlRestTest.runtimeClasspath
     usesDefaultDistribution("Tests use x-pack security, searchable snapshots, and source-only repository features")

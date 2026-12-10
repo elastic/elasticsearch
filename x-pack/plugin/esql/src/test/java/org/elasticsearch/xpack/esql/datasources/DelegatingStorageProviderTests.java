@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObjectMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider.ListingPage;
 
 import java.io.IOException;
 import java.lang.reflect.Method;
@@ -88,6 +89,7 @@ public class DelegatingStorageProviderTests extends ESTestCase {
         forwarding.newObject(path, 1L, Instant.EPOCH);
         forwarding.listObjects(path, false);
         forwarding.listObjects(path, "part-", false);
+        forwarding.listObjectsPage(path, "part-", false, "tok-1");
         forwarding.listChildren(path, 1);
         forwarding.exists(path);
         forwarding.objectMetadata(path);
@@ -103,6 +105,7 @@ public class DelegatingStorageProviderTests extends ESTestCase {
                 "newObject/3",
                 "listObjects",
                 "listObjects/3[part-]",
+                "listObjectsPage[part-|tok-1]",
                 "listChildren",
                 "exists",
                 "objectMetadata",
@@ -137,6 +140,12 @@ public class DelegatingStorageProviderTests extends ESTestCase {
      * decorator what owning the delegate means. Two of them hold a provider borrowed from a pool and have to return
      * it, and an inherited forward would have closed one under the queries still holding it.
      */
+    /** The interface default is "no paging"; a stub that does not override it must return null. */
+    public void testDefaultListObjectsPageReturnsNull() throws Exception {
+        StorageProvider stub = new StubProvider() {};
+        assertNull(stub.listObjectsPage(StoragePath.of("s3://bucket/dir"), "part-", true, null));
+    }
+
     public void testCloseIsAbstractRatherThanForwarded() throws Exception {
         assertTrue(
             "close() must stay abstract on the base",
@@ -181,6 +190,17 @@ public class DelegatingStorageProviderTests extends ESTestCase {
         public StorageIterator listObjects(StoragePath prefix, String namePrefix, boolean recursive) {
             seen.add("listObjects/3[" + namePrefix + "]");
             return null;
+        }
+
+        /**
+         * Records the name prefix and token, not just the call. The base could satisfy the
+         * declaration gate and still inherit the interface default, which returns null and
+         * disables paging — a cost, not a wrong answer, so nothing else at this level would notice.
+         */
+        @Override
+        public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, String token) {
+            seen.add("listObjectsPage[" + namePrefix + "|" + token + "]");
+            return new ListingPage(List.of(), null);
         }
 
         @Override

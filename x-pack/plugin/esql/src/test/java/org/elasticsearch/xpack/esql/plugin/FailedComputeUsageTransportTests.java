@@ -60,6 +60,7 @@ public class FailedComputeUsageTransportTests extends ESTestCase {
             2,
             3,
             4_000,
+            0,
             50,
             6,
             70,

@@ -573,7 +573,6 @@ public class InSubqueryParserTests extends AbstractStatementParserTests {
      * \_UnresolvedRelation[main_index]
      */
     public void testWhereInSubqueryWithNestedFromSubquery() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         String query = """
             FROM main_index
             | WHERE x IN (FROM sub1, (FROM sub2) | KEEP a)
@@ -637,7 +636,6 @@ public class InSubqueryParserTests extends AbstractStatementParserTests {
      * \_Subquery[Keep[Filter[InSubquery[?x, Keep[UnresolvedRelation[sub2]]]][UnresolvedRelation[sub1]]]]
      */
     public void testFromSubqueryWithWhereInSubqueryInside() {
-        assumeTrue("Requires FROM subquery support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         String query = """
             FROM main,
                  (FROM sub1 | WHERE x IN (FROM sub2 | KEEP a) | KEEP x)
@@ -723,7 +721,6 @@ public class InSubqueryParserTests extends AbstractStatementParserTests {
      * \_UnresolvedRelation[main_index]
      */
     public void testWhereInSubqueryWithDoubleParam() {
-        assumeTrue("double parameters markers for identifiers", EsqlCapabilities.Cap.DOUBLE_PARAMETER_MARKERS_FOR_IDENTIFIERS.isEnabled());
         boolean negated = randomBoolean();
         String notClause = negated ? "NOT " : "";
         Map<String, QueryParam> params = Map.ofEntries(
@@ -1542,10 +1539,6 @@ public class InSubqueryParserTests extends AbstractStatementParserTests {
      * relating the left index and the lookup index.
      */
     public void testLookupJoinOnRejectsInSubquery() {
-        assumeTrue(
-            "requires LOOKUP JOIN ON boolean expression capability",
-            EsqlCapabilities.Cap.LOOKUP_JOIN_ON_BOOLEAN_EXPRESSION.isEnabled()
-        );
         boolean negated = randomBoolean();
         String notClause = negated ? "NOT " : "";
         String query = "FROM main_index | LOOKUP JOIN lookup_index ON x " + notClause + "IN (FROM sub_index)";

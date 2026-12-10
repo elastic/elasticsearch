@@ -14,9 +14,11 @@ import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.support.ActionFilter;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.ActionTestUtils;
+import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.cluster.ClusterName;
@@ -51,6 +53,7 @@ import org.elasticsearch.search.fetch.subphase.highlight.HighlightField;
 import org.elasticsearch.search.profile.SearchProfileResults;
 import org.elasticsearch.search.suggest.SortBy;
 import org.elasticsearch.search.suggest.Suggest;
+import org.elasticsearch.search.suggest.completion.CompletionSuggestion;
 import org.elasticsearch.search.suggest.term.TermSuggestion;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
@@ -584,6 +587,89 @@ public class TransportMultiSearchActionTests extends ESTestCase {
         );
     }
 
+    public void testEstimateSuggestLeavesOutCompletionOptionHitsCoveredByTheFetchCharge() throws Exception {
+        Suggest suggest = completionSuggestWithOptionHit(5120);
+        SearchHit optionHit = suggest.collectCompletionOptionHits(false).getFirst();
+
+        SearchResponse uncharged = SearchResponseUtils.response(SearchHits.EMPTY_WITH_TOTAL_HITS).suggest(suggest).build();
+        SearchResponse charged = responseWithCoordinatorFetchCharge(suggest, SearchResponse.Clusters.EMPTY);
+        SearchResponse withoutSuggest = SearchResponseUtils.response(SearchHits.EMPTY_WITH_TOTAL_HITS).build();
+        try {
+            long hitBytes;
+            try (CountingStreamOutput out = new CountingStreamOutput()) {
+                out.setTransportVersion(TransportVersion.current());
+                optionHit.writeTo(out);
+                hitBytes = out.position();
+            }
+            long unchargedBytes = TransportMultiSearchAction.estimateActualBytes(uncharged);
+            long chargedBytes = TransportMultiSearchAction.estimateActualBytes(charged);
+            // The fetch charge covers the option hit, so only the rest of the suggestion is counted.
+            assertThat(unchargedBytes - chargedBytes, equalTo(TransportMultiSearchAction.SERIALISED_BYTES_HEAP_OVERHEAD_FACTOR * hitBytes));
+            assertThat(chargedBytes, greaterThan(TransportMultiSearchAction.estimateActualBytes(withoutSuggest)));
+        } finally {
+            uncharged.decRef();
+            charged.decRef();
+            withoutSuggest.decRef();
+        }
+    }
+
+    public void testEstimateSuggestCountsCompletionOptionHitsWhenCrossClusterMinimizesRoundtrips() throws Exception {
+        // The charge of a cross-cluster search that minimizes roundtrips covers only its top-level hits.
+        assertCrossClusterOptionHitsCounted(true);
+    }
+
+    public void testEstimateSuggestLeavesOutCompletionOptionHitsWhenCrossClusterRunsTheFetchPhase() throws Exception {
+        // Without minimizing roundtrips, this node runs the fetch phase, whose charge covers the option hits.
+        assertCrossClusterOptionHitsCounted(false);
+    }
+
+    private static void assertCrossClusterOptionHitsCounted(boolean ccsMinimizeRoundtrips) throws Exception {
+        Suggest suggest = completionSuggestWithOptionHit(5120);
+        SearchResponse.Clusters clusters = new SearchResponse.Clusters(
+            null,
+            Map.of("remote", new OriginalIndices(new String[] { "index" }, IndicesOptions.strictExpandOpen())),
+            ccsMinimizeRoundtrips,
+            alias -> false
+        );
+        SearchResponse uncharged = SearchResponseUtils.response(SearchHits.EMPTY_WITH_TOTAL_HITS)
+            .suggest(suggest)
+            .clusters(clusters)
+            .build();
+        SearchResponse charged = responseWithCoordinatorFetchCharge(suggest, clusters);
+        try {
+            long hitBytes;
+            try (CountingStreamOutput out = new CountingStreamOutput()) {
+                out.setTransportVersion(TransportVersion.current());
+                suggest.collectCompletionOptionHits(false).getFirst().writeTo(out);
+                hitBytes = out.position();
+            }
+            long leftOut = ccsMinimizeRoundtrips ? 0L : TransportMultiSearchAction.SERIALISED_BYTES_HEAP_OVERHEAD_FACTOR * hitBytes;
+            assertThat(
+                TransportMultiSearchAction.estimateActualBytes(uncharged) - TransportMultiSearchAction.estimateActualBytes(charged),
+                equalTo(leftOut)
+            );
+        } finally {
+            uncharged.decRef();
+            charged.decRef();
+        }
+    }
+
+    public void testEstimateSuggestWithoutCompletionOptionsIsTheSameWhenCharged() {
+        // Suggest sorts the list in-place, so it must be mutable.
+        Suggest suggest = new Suggest(new ArrayList<>(List.of(new TermSuggestion("my-suggest", 5, SortBy.SCORE))));
+        SearchResponse uncharged = SearchResponseUtils.response(SearchHits.EMPTY_WITH_TOTAL_HITS).suggest(suggest).build();
+        SearchResponse charged = responseWithCoordinatorFetchCharge(suggest, SearchResponse.Clusters.EMPTY);
+        try {
+            assertThat(
+                TransportMultiSearchAction.estimateActualBytes(charged),
+                equalTo(TransportMultiSearchAction.estimateActualBytes(uncharged))
+            );
+        } finally {
+            uncharged.decRef();
+            charged.decRef();
+        }
+    }
+
     public void testEstimateSuggest() throws Exception {
         TermSuggestion termSuggestion = new TermSuggestion("my-suggest", 5, SortBy.SCORE);
         // Suggest sorts the list in-place, so it must be mutable.
@@ -966,12 +1052,32 @@ public class TransportMultiSearchActionTests extends ESTestCase {
         return response;
     }
 
+    /**
+     * A completion suggestion with one option whose hit has a source of {@code sourceLength} bytes.
+     */
+    private static Suggest completionSuggestWithOptionHit(int sourceLength) {
+        SearchHit optionHit = SearchHit.unpooled(0, "id");
+        optionHit.sourceRef(new BytesArray(new byte[sourceLength]));
+        CompletionSuggestion.Entry.Option option = new CompletionSuggestion.Entry.Option(0, new Text("suggested"), 1f, Map.of());
+        option.setHit(optionHit);
+        CompletionSuggestion.Entry entry = new CompletionSuggestion.Entry(new Text("sug"), 0, 3);
+        entry.addOption(option);
+        CompletionSuggestion completionSuggestion = new CompletionSuggestion("my-completion", 5, false);
+        completionSuggestion.addTerm(entry);
+        // Suggest sorts the list in-place, so it must be mutable.
+        return new Suggest(new ArrayList<>(List.of(completionSuggestion)));
+    }
+
     private static SearchResponse responseWithCoordinatorFetchCharge(SearchHit... hits) {
+        return responseWithCoordinatorFetchCharge(null, SearchResponse.Clusters.EMPTY, hits);
+    }
+
+    private static SearchResponse responseWithCoordinatorFetchCharge(Suggest suggest, SearchResponse.Clusters clusters, SearchHit... hits) {
         SearchHits searchHits = new SearchHits(hits, new TotalHits(hits.length, TotalHits.Relation.EQUAL_TO), 1f);
-        SearchResponseSections sections = new SearchResponseSections(searchHits, null, null, false, null, null, 1, null);
+        SearchResponseSections sections = new SearchResponseSections(searchHits, null, suggest, false, null, null, 1, null);
         sections.adoptCoordinatorFetchCharge(() -> {});
         try {
-            return new SearchResponse(sections, null, 1, 1, 0, 0, List.of(), List.of(), SearchResponse.Clusters.EMPTY, null, null, null);
+            return new SearchResponse(sections, null, 1, 1, 0, 0, List.of(), List.of(), clusters, null, null, null);
         } finally {
             sections.close();
         }

@@ -10,6 +10,7 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.esql.capabilities.PostAnalysisPlanVerificationAware;
 import org.elasticsearch.xpack.esql.capabilities.PostAnalysisVerificationAware;
@@ -17,13 +18,15 @@ import org.elasticsearch.xpack.esql.capabilities.TelemetryAware;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
-import org.elasticsearch.xpack.esql.core.tree.Node.NodeStringFormat;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.into.IntoOptions;
 import org.elasticsearch.xpack.esql.into.IntoStats;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
+import org.elasticsearch.xpack.esql.plan.logical.show.ShowInfo;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
@@ -38,8 +41,9 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
 /**
  * Terminal command that writes the query's rows into {@link #destination()}.
  * It is a {@link PipelineBreaker} so the mapper ends the data-node fragment at the write and
- * wraps it in a coordinator-side MERGE_STATS node. {@link #output()} is the one-row {@code [total, created]}
- * result returned to the caller.
+ * wraps it in a coordinator-side MERGE_STATS node. {@link #output()} is the one-row {@link IntoStats}
+ * result returned to the caller. {@link #options()} are the {@code WITH} options, applied by every node that writes or merges.
+ * Below a FORK or a subquery the merge runs on the coordinator, so the write does too.
  */
 public class Into extends UnaryPlan
     implements
@@ -47,12 +51,21 @@ public class Into extends UnaryPlan
         PipelineBreaker,
         PostAnalysisPlanVerificationAware,
         PostAnalysisVerificationAware {
-    public static final String UNSUPPORTED_SOURCE = "INTO currently only supports ROW or local FROM as a source, without FORK";
+    public static final String UNSUPPORTED_SOURCE = "INTO currently only supports ROW, SHOW or local FROM or TS as a source";
     public static final String UNBOUNDED_SORT = "INTO cannot be preceded by an unbounded SORT [{}], since indices are not sorted: "
         + "add a LIMIT after the SORT, or remove the SORT";
 
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(LogicalPlan.class, "Into", Into::new);
+    public static final String INVALID_TYPE_MSG_FORMAT = "INTO column [{}] must be of type [keyword] or [text], found [{}]";
 
+    /** {@code NULL} is an all-null {@code _id} column, which leaves every id to the destination. */
+    private static final Set<DataType> ID_TYPES = Set.of(DataType.KEYWORD, DataType.TEXT, DataType.NULL);
+
+    /**
+     * Remote sources are rejected because the write runs in the data-node fragment, which would execute on the remote cluster's nodes
+     * and write there. Supporting them needs a coordinator-side write for data that exists only on the remote cluster, so INTO accepts
+     * local sources only until every path for reading from a remote cluster supports that.
+     */
     private static final Set<String> LOCAL_ONLY = Set.of(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
 
     private final String destination;
@@ -71,7 +84,7 @@ public class Into extends UnaryPlan
     }
 
     /**
-     * Reads the output too, rather than minting new {@code [total, created]} attributes: the coordinator plan built around this
+     * Reads the output too, rather than minting new {@link IntoStats} attributes: the coordinator plan built around this
      * node refers to them by id.
      */
     private Into(StreamInput in) throws IOException {
@@ -116,6 +129,10 @@ public class Into extends UnaryPlan
         return true;
     }
 
+    public Into withDestination(String newDestination) {
+        return new Into(source(), child(), newDestination, options, output);
+    }
+
     @Override
     public Into replaceChild(LogicalPlan newChild) {
         return new Into(source(), newChild, destination, options, output);
@@ -144,14 +161,22 @@ public class Into extends UnaryPlan
     }
 
     private static boolean unsupportedSource(LogicalPlan child) {
-        return child.anyMatch(p -> p instanceof MergePlan || (p instanceof LeafPlan && isSupportedSource(p) == false));
+        return child.anyMatch(p -> p instanceof LeafPlan && isSupportedSource(p) == false);
+    }
+
+    /** An explicit list, so that a source added later is not allowed by default without a test. */
+    private static boolean isSupportedSource(LogicalPlan leaf) {
+        return leaf instanceof Row || leaf instanceof ShowInfo
+        // Analysis generates it, for example when a PROMQL expression is constant, so it is not a source the user named.
+            || leaf instanceof LocalRelation
+            || (leaf instanceof EsRelation relation && LOCAL_ONLY.containsAll(relation.originalIndices().keySet()));
     }
 
     @Override
     public void postAnalysisVerification(Failures failures) {
-        // TODO: before INTO leaves snapshot, gate Into on a minimum TransportVersion in Verifier for mixed-version clusters.
-        // That gating must also cover the wire format: the new options field of Into and IntoExec is written without a
-        // TransportVersion check.
+        // TODO: before INTO leaves snapshot, gate on a minimum TransportVersion in Verifier for mixed-version clusters. This must cover
+        // the wire changes that are currently ungated: the options field of Into and IntoExec, and the four-column IntoStats page
+        // that the write phase sends to the merge phase.
         // RejectUnsupportedIntoSource already saw the original producer. DESCRIBE has since replaced it with a LocalRelation.
         if (unsupportedSource(child())) {
             failures.add(fail(this, UNSUPPORTED_SOURCE));
@@ -160,13 +185,18 @@ public class Into extends UnaryPlan
         if (sort != null) {
             failures.add(fail(this, UNBOUNDED_SORT, sort.sourceText()));
         }
+        for (Attribute column : child().output()) {
+            if (column.name().equals(IdFieldMapper.NAME) && ID_TYPES.contains(column.dataType()) == false) {
+                failures.add(fail(column, INVALID_TYPE_MSG_FORMAT, IdFieldMapper.NAME, column.dataType().typeName()));
+            }
+        }
     }
 
     /**
      * The SORT that reaches this INTO without a LIMIT after it, which the optimizer could not turn into a TopN. It walks through the
-     * commands that keep the order of the rows like {@code PruneRedundantOrderBy} does, and stops at an aggregation, which makes a SORT
-     * before it redundant. This is checked here, as the generic check for an unbounded SORT runs after optimization, says it is
-     * "not supported yet", and an index will never keep the order it is written in.
+     * commands that keep the order of the rows like {@code PruneRedundantOrderBy} does, and into the branches of a FORK or a subquery, and
+     * stops at an aggregation, which makes a SORT before it redundant. This is checked here, as the generic check for an unbounded SORT
+     * runs after optimization, says it is "not supported yet", and an index will never keep the order it is written in.
      */
     @Nullable
     private static OrderBy unboundedSort(LogicalPlan child) {
@@ -177,18 +207,13 @@ public class Into extends UnaryPlan
             if (plan instanceof OrderBy sort) {
                 return sort;
             }
-            if (plan instanceof SortAgnostic && plan instanceof Aggregate == false) {
+            // A branch of a FORK is only bounded by the limit that is pushed down from the root, and INTO adds none. A subquery branch
+            // would silently get the maximum result size as its limit, which would drop rows from the write.
+            if (plan instanceof MergePlan || (plan instanceof SortAgnostic && plan instanceof Aggregate == false)) {
                 plan.children().forEach(toCheck::push);
             }
         }
         return null;
-    }
-
-    private static boolean isSupportedSource(LogicalPlan leaf) {
-        return leaf instanceof Row
-            || (leaf instanceof EsRelation relation
-                && relation.indexMode().isTsdb() == false
-                && LOCAL_ONLY.containsAll(relation.originalIndices().keySet()));
     }
 
     @Override

@@ -11,6 +11,7 @@ package org.elasticsearch.index;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.cluster.routing.Murmur3HashFunction;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.util.ByteUtils;
@@ -33,6 +34,9 @@ public final class SliceIndexing {
     public static final String FIELD_NAME = "_slice";
     public static final FeatureFlag SLICE_FEATURE_FLAG = new FeatureFlag("slice_indexing");
     public static final TransportVersion SLICE_MISSING_EXCEPTION_VERSION = TransportVersion.fromName("slice_missing_exception");
+    public static final TransportVersion SEARCH_SLICE_MISSING_EXCEPTION_VERSION = TransportVersion.fromName(
+        "search_slice_missing_exception"
+    );
     public static final TransportVersion REINDEX_DEST_ROUTING_PROVENANCE_VERSION = TransportVersion.fromName(
         "reindex_dest_routing_provenance"
     );
@@ -193,7 +197,7 @@ public final class SliceIndexing {
      * Parses and validates slice routing for search APIs.
      * <p>
      * Slice is encoded in the path as {@code /{index}/{_slice}/_search}, or supplied as the {@code _slice} parameter. The value may
-     * be a single slice or a comma-separated list (for example {@code tenant-a,tenant-b}). To search every slice, omit the slice.
+     * be a single slice or a comma-separated list (for example {@code tenant-a,tenant-b}). A search of a slice-enabled index must give one.
      *
      * @param sliceSupported whether the calling handler supports slices, i.e. registers {@code {_slice}} path segment routes.
      *                       Handlers that do not (for example plugin routes such as {@code /{prefix}/{index}/_search}) never
@@ -224,7 +228,12 @@ public final class SliceIndexing {
         for (String sliceValue : slices) {
             validateUserSliceValue(sliceValue);
         }
-        return new ParsedRouting(String.join(",", slices), true);
+        return new ParsedRouting(normalizeSearchSlice(pathSlice), true);
+    }
+
+    /** A list of slices as it is kept as routing: without the empty entries a trailing comma leaves. Does not validate. */
+    public static String normalizeSearchSlice(String slices) {
+        return String.join(",", Strings.splitStringByCommaToArray(slices));
     }
 
     /**
@@ -314,9 +323,10 @@ public final class SliceIndexing {
 
     /**
      * Validates request-level slice/routing requirements and resolves effective routing for search-style APIs.
-     * When {@code anySliceEnabled} is true and no {@code _slice} parameter was provided, routing is left unrestricted,
-     * covering all slices. A {@code _slice} is accepted even when no targeted index is slice-enabled: indices without slices
-     * hold no document of any slice, so they match nothing.
+     * When {@code anySliceEnabled} is true, a {@code _slice} parameter is required. A {@code _slice} is accepted even when no
+     * targeted index is slice-enabled: indices without slices hold no document of any slice, so they match nothing.
+     * <p>
+     * A request with {@code routingFromSlice} and no routing reads every slice. Only internal readers such as reindex set that.
      */
     public static String validateAndResolveSliceRoutingRequirement(
         boolean anySliceEnabled,
@@ -339,6 +349,10 @@ public final class SliceIndexing {
         }
         if (routingFromSlice) {
             return requestedSlice;
+        }
+        if (anySliceEnabled) {
+            // The error names no index: an expression can expand to indices the caller did not name.
+            throw new SearchSliceMissingException(requestDescription);
         }
         return routing;
     }

@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStatsCapture;
@@ -69,6 +70,27 @@ public class NdJsonStatsCaptureTests extends ESTestCase {
         assertNotNull("clean whole-file drain must publish a contribution", c);
         assertFalse("a whole-file read is not a partial chunk", c.containsKey(ExternalStats.PARTIAL_CHUNK_KEY));
         assertEquals(3L, SplitStats.of(c).rowCount());
+    }
+
+    /**
+     * The same five-byte extremum publishes at the default and is withheld at four.
+     */
+    public void testTheWidthSettingReachesTheWholeFilePublish() throws Exception {
+        String body = "{\"a\":1,\"k\":\"alpha\"}\n{\"a\":2,\"k\":\"bravo\"}\n";
+
+        Map<String, Object> atDefault = capture(obj(body), FormatReadContext.builder().batchSize(10).build());
+        assertNotNull("the default publishes a contribution", atDefault);
+        assertEquals(
+            "a five-byte extremum publishes under the default",
+            new BytesRef("alpha"),
+            SourceStatisticsSerializer.extractColumnMin(atDefault, "k")
+        );
+
+        Map<String, Object> narrowed = capture(obj(body), FormatReadContext.builder().batchSize(10).statsMaxExtremumBytes(4).build());
+        assertNotNull("the narrowed read still publishes", narrowed);
+        assertNull("four bytes withholds it", SourceStatisticsSerializer.extractColumnMin(narrowed, "k"));
+        assertNull("four bytes withholds it", SourceStatisticsSerializer.extractColumnMax(narrowed, "k"));
+        assertEquals("and the counts survive", 2L, SplitStats.of(narrowed).rowCount());
     }
 
     public void testCloseWithoutFullDrainPublishesNothing() throws Exception {
@@ -342,7 +364,9 @@ public class NdJsonStatsCaptureTests extends ESTestCase {
 
             @Override
             public InputStream newStream(long position, long length) {
-                throw new UnsupportedOperationException("Range reads not needed");
+                int pos = (int) position;
+                int n = (int) Math.min(length, Math.max(0, bytes.length - pos));
+                return new ByteArrayInputStream(bytes, Math.min(pos, bytes.length), n);
             }
 
             @Override

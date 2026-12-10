@@ -64,6 +64,21 @@ $$$request-breaker-overhead$$$
 :   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) A constant that all request estimations are multiplied with to determine a final estimation. Defaults to `1`.
 
 
+## Segment build circuit breaker [segment-build-circuit-breaker]
+
+The segment build circuit breaker allows Elasticsearch to limit the memory that flushes and merges use while they build segment data structures, for example the working arrays that vector quantizer training needs. When a flush or merge cannot reserve this memory, it uses a cheaper strategy instead of failing. For example, an ASH vector field reuses an existing projection matrix instead of training a new one.
+
+$$$segment-build-breaker-limit$$$
+
+`indices.breaker.segment_build.limit`
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Limit for the segment build breaker, defaults to 25% of JVM heap.
+
+$$$segment-build-breaker-overhead$$$
+
+`indices.breaker.segment_build.overhead`
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) A constant that all segment build estimations are multiplied with to determine a final estimation. Defaults to `1`.
+
+
 ## In flight requests circuit breaker [in-flight-circuit-breaker]
 
 The in flight requests circuit breaker allows Elasticsearch to limit the memory usage of all currently active incoming requests on transport or HTTP level from exceeding a certain amount of memory on a node. The memory usage is based on the content length of the request itself. This circuit breaker also considers that memory is not only needed for representing the raw request but also as a structured object which is reflected by default overhead.

@@ -103,6 +103,26 @@ public class HierarchyCircuitBreakerService extends CircuitBreakerService {
         Property.NodeScope
     );
 
+    public static final Setting<ByteSizeValue> SEGMENT_BUILD_CIRCUIT_BREAKER_LIMIT_SETTING = Setting.memorySizeSetting(
+        "indices.breaker.segment_build.limit",
+        "25%",
+        Property.Dynamic,
+        Property.NodeScope
+    );
+    public static final Setting<Double> SEGMENT_BUILD_CIRCUIT_BREAKER_OVERHEAD_SETTING = Setting.doubleSetting(
+        "indices.breaker.segment_build.overhead",
+        1.0d,
+        0.0d,
+        Property.Dynamic,
+        Property.NodeScope
+    );
+    public static final Setting<CircuitBreaker.Type> SEGMENT_BUILD_CIRCUIT_BREAKER_TYPE_SETTING = new Setting<>(
+        "indices.breaker.segment_build.type",
+        "memory",
+        CircuitBreaker.Type::parseValue,
+        Property.NodeScope
+    );
+
     public static final Setting<ByteSizeValue> REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING = Setting.memorySizeSetting(
         "indices.breaker.request.limit",
         "60%",
@@ -212,6 +232,19 @@ public class HierarchyCircuitBreakerService extends CircuitBreakerService {
                 )
             )
         );
+        childCircuitBreakers.put(
+            CircuitBreaker.SEGMENT_BUILD,
+            validateAndCreateBreaker(
+                metrics,
+                new BreakerSettings(
+                    CircuitBreaker.SEGMENT_BUILD,
+                    SEGMENT_BUILD_CIRCUIT_BREAKER_LIMIT_SETTING.get(settings).getBytes(),
+                    SEGMENT_BUILD_CIRCUIT_BREAKER_OVERHEAD_SETTING.get(settings),
+                    SEGMENT_BUILD_CIRCUIT_BREAKER_TYPE_SETTING.get(settings),
+                    CircuitBreaker.Durability.TRANSIENT
+                )
+            )
+        );
         for (BreakerSettings breakerSettings : customBreakers) {
             if (childCircuitBreakers.containsKey(breakerSettings.getName())) {
                 throw new IllegalArgumentException(
@@ -253,6 +286,11 @@ public class HierarchyCircuitBreakerService extends CircuitBreakerService {
             REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING,
             REQUEST_CIRCUIT_BREAKER_OVERHEAD_SETTING,
             (limit, overhead) -> updateCircuitBreakerSettings(CircuitBreaker.REQUEST, limit, overhead)
+        );
+        clusterSettings.addSettingsUpdateConsumer(
+            SEGMENT_BUILD_CIRCUIT_BREAKER_LIMIT_SETTING,
+            SEGMENT_BUILD_CIRCUIT_BREAKER_OVERHEAD_SETTING,
+            (limit, overhead) -> updateCircuitBreakerSettings(CircuitBreaker.SEGMENT_BUILD, limit, overhead)
         );
         clusterSettings.addAffixUpdateConsumer(
             CIRCUIT_BREAKER_LIMIT_SETTING,

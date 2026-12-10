@@ -10,6 +10,8 @@ package org.elasticsearch.xpack.diskbbq;
 import org.apache.lucene.codecs.KnnVectorsFormat;
 import org.elasticsearch.Build;
 import org.elasticsearch.cluster.node.DiscoveryNode;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
@@ -73,6 +75,29 @@ public class DiskBBQPlugin extends Plugin implements InternalVectorFormatProvide
                 int maxMergingWorkers,
                 ExecutorService quantizerExecutorService
             ) {
+                return getKnnVectorsFormat(
+                    indexSettings,
+                    options,
+                    similarity,
+                    elementType,
+                    mergingExecutorService,
+                    maxMergingWorkers,
+                    quantizerExecutorService,
+                    NoopCircuitBreaker.INSTANCE
+                );
+            }
+
+            @Override
+            public KnnVectorsFormat getKnnVectorsFormat(
+                IndexSettings indexSettings,
+                DenseVectorFieldMapper.DenseVectorIndexOptions options,
+                DenseVectorFieldMapper.VectorSimilarity similarity,
+                DenseVectorFieldMapper.ElementType elementType,
+                ExecutorService mergingExecutorService,
+                int maxMergingWorkers,
+                ExecutorService quantizerExecutorService,
+                CircuitBreaker segmentBuildBreaker
+            ) {
                 if (options instanceof DenseVectorFieldMapper.BBQIVFIndexOptions diskbbq) {
                     if (indexSettings.getIndexVersionCreated().onOrAfter(IndexVersions.DISK_BBQ_LICENSE_ENFORCEMENT)
                         && DISK_BBQ_FEATURE.check(getLicenseState()) == false) {
@@ -105,7 +130,8 @@ public class DiskBBQPlugin extends Plugin implements InternalVectorFormatProvide
                                 sliceField,
                                 IvfFlushConfigSource.empty(),
                                 IvfMergeConfigResolver.useCodecDefault(),
-                                onDiskMerge
+                                onDiskMerge,
+                                segmentBuildBreaker
                             );
                         }
                         IvfMergeConfigResolver mergeConfigResolver = diskbbq.autoCalibrate()

@@ -21,6 +21,8 @@ import org.elasticsearch.columnar.numeric.NumericPipeline;
 import org.elasticsearch.columnar.numeric.NumericPipelineTemplate;
 import org.elasticsearch.columnar.string.StringColumnOptions;
 import org.elasticsearch.columnar.substrate.ChunkBounds;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexMode;
@@ -98,6 +100,8 @@ public class PerFieldFormatSupplier {
 
     private final MapperService mapperService;
     private final ThreadPool threadPool;
+    // limits the memory that flushes and merges use to build segment data structures, such as training vector quantizers
+    private final CircuitBreaker segmentBuildBreaker;
 
     private final PostingsFormat defaultPostingsFormat;
     private final TSDBSyntheticIdPostingsFormat syntheticIdPostingsFormat;
@@ -114,6 +118,7 @@ public class PerFieldFormatSupplier {
         this.mapperService = mapperService;
         this.bloomFilterPostingsFormat = new ES87BloomFilterPostingsFormat(bigArrays, this::internalGetPostingsFormatForField);
         this.threadPool = threadPool;
+        this.segmentBuildBreaker = segmentBuildBreaker(bigArrays);
         this.defaultPostingsFormat = getDefaultPostingsFormat(mapperService);
         this.knnVectorsFormat = getDefaultKnnVectorsFormat(mapperService, threadPool);
         this.syntheticIdPostingsFormat = new TSDBSyntheticIdPostingsFormat();
@@ -262,11 +267,28 @@ public class PerFieldFormatSupplier {
         return mapperService.getIndexSettings().useTimeSeriesSyntheticId();
     }
 
+    /**
+     * The segment build breaker of the node, which the codec reaches through the {@link BigArrays} it already gets. It does not
+     * limit anything when there is no breaker service, as with {@link BigArrays#NON_RECYCLING_INSTANCE}.
+     */
+    private static CircuitBreaker segmentBuildBreaker(BigArrays bigArrays) {
+        if (bigArrays == null || bigArrays.breakerService() == null) {
+            return NoopCircuitBreaker.INSTANCE;
+        }
+        CircuitBreaker breaker = bigArrays.breakerService().getBreaker(CircuitBreaker.SEGMENT_BUILD);
+        return breaker == null ? NoopCircuitBreaker.INSTANCE : breaker;
+    }
+
     public KnnVectorsFormat getKnnVectorsFormatForField(String field) {
         if (mapperService != null) {
             Mapper mapper = mapperService.mappingLookup().getMapper(field);
             if (mapper instanceof DenseVectorFieldMapper vectorMapper) {
-                return vectorMapper.getKnnVectorsFormatForField(knnVectorsFormat, mapperService.getIndexSettings(), threadPool);
+                return vectorMapper.getKnnVectorsFormatForField(
+                    knnVectorsFormat,
+                    mapperService.getIndexSettings(),
+                    threadPool,
+                    segmentBuildBreaker
+                );
             }
         }
         return knnVectorsFormat;

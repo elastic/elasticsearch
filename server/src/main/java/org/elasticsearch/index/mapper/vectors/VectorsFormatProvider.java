@@ -10,6 +10,7 @@
 package org.elasticsearch.index.mapper.vectors;
 
 import org.apache.lucene.codecs.KnnVectorsFormat;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 
@@ -40,6 +41,33 @@ public interface VectorsFormatProvider {
         int maxMergingWorkers,
         ExecutorService quantizerExecutorService
     );
+
+    /**
+     * As {@link #getKnnVectorsFormat(IndexSettings, DenseVectorFieldMapper.DenseVectorIndexOptions,
+     * DenseVectorFieldMapper.VectorSimilarity, DenseVectorFieldMapper.ElementType, ExecutorService, int, ExecutorService)}, for
+     * formats whose flushes and merges reserve the memory of building segment data structures on
+     * {@code segmentBuildBreaker}. The default ignores the breaker.
+     */
+    default KnnVectorsFormat getKnnVectorsFormat(
+        IndexSettings indexSettings,
+        DenseVectorFieldMapper.DenseVectorIndexOptions indexOptions,
+        DenseVectorFieldMapper.VectorSimilarity similarity,
+        DenseVectorFieldMapper.ElementType elementType,
+        ExecutorService mergingExecutorService,
+        int maxMergingWorkers,
+        ExecutorService quantizerExecutorService,
+        CircuitBreaker segmentBuildBreaker
+    ) {
+        return getKnnVectorsFormat(
+            indexSettings,
+            indexOptions,
+            similarity,
+            elementType,
+            mergingExecutorService,
+            maxMergingWorkers,
+            quantizerExecutorService
+        );
+    }
 
     /**
      * Returns whether a particular vector index type is allowed (e.g. by licensing) for an index created on the given version.

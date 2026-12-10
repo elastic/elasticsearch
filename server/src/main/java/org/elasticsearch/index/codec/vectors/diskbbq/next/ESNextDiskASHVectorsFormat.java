@@ -15,6 +15,8 @@ import org.apache.lucene.codecs.KnnVectorsWriter;
 import org.apache.lucene.index.SegmentReadState;
 import org.apache.lucene.index.SegmentWriteState;
 import org.apache.lucene.search.TaskExecutor;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.index.codec.vectors.DirectIOCapableFlatVectorsFormat;
 import org.elasticsearch.index.codec.vectors.diskbbq.AshConfigResolver;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfFlushConfigSource;
@@ -27,6 +29,7 @@ import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 
 import java.io.IOException;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 
 /**
@@ -99,6 +102,7 @@ public class ESNextDiskASHVectorsFormat extends KnnVectorsFormat {
     private final String sliceField;
     private final IvfFlushConfigSource ivfFlushConfigSource;
     private final IvfMergeConfigResolver ivfMergeConfigResolver;
+    private final CircuitBreaker segmentBuildBreaker;
 
     /**
      * No-arg constructor for SPI. Segments describe their own configuration, so this only matters for writing, where it
@@ -140,10 +144,7 @@ public class ESNextDiskASHVectorsFormat extends KnnVectorsFormat {
         );
     }
 
-    /**
-     * @param ashConfigResolver supplies the ASH configuration for each field from its vector dimension
-     * @param onDiskMerge whether merges use direct I/O for the raw vectors (the field's {@code on_disk_merge} option)
-     */
+    /** As the constructor with a breaker, for callers that do not limit the memory that training a projection takes. */
     public ESNextDiskASHVectorsFormat(
         AshConfigResolver ashConfigResolver,
         int vectorPerCluster,
@@ -158,6 +159,46 @@ public class ESNextDiskASHVectorsFormat extends KnnVectorsFormat {
         IvfFlushConfigSource ivfFlushConfigSource,
         IvfMergeConfigResolver ivfMergeConfigResolver,
         boolean onDiskMerge
+    ) {
+        this(
+            ashConfigResolver,
+            vectorPerCluster,
+            centroidsPerParentCluster,
+            elementType,
+            useDirectIO,
+            mergingExecutorService,
+            maxMergingWorkers,
+            quantizerExecutorService,
+            flatVectorThreshold,
+            sliceField,
+            ivfFlushConfigSource,
+            ivfMergeConfigResolver,
+            onDiskMerge,
+            NoopCircuitBreaker.INSTANCE
+        );
+    }
+
+    /**
+     * @param ashConfigResolver supplies the ASH configuration for each field from its vector dimension
+     * @param onDiskMerge whether merges use direct I/O for the raw vectors (the field's {@code on_disk_merge} option)
+     * @param segmentBuildBreaker the breaker that flushes and merges reserve the memory of training a projection on; when it
+     *        refuses, they write the segment with a projection that needs no training instead
+     */
+    public ESNextDiskASHVectorsFormat(
+        AshConfigResolver ashConfigResolver,
+        int vectorPerCluster,
+        int centroidsPerParentCluster,
+        DenseVectorFieldMapper.ElementType elementType,
+        boolean useDirectIO,
+        ExecutorService mergingExecutorService,
+        int maxMergingWorkers,
+        ExecutorService quantizerExecutorService,
+        int flatVectorThreshold,
+        String sliceField,
+        IvfFlushConfigSource ivfFlushConfigSource,
+        IvfMergeConfigResolver ivfMergeConfigResolver,
+        boolean onDiskMerge,
+        CircuitBreaker segmentBuildBreaker
     ) {
         super(NAME);
         if (vectorPerCluster < MIN_VECTORS_PER_CLUSTER || vectorPerCluster > MAX_VECTORS_PER_CLUSTER) {
@@ -202,6 +243,7 @@ public class ESNextDiskASHVectorsFormat extends KnnVectorsFormat {
         this.sliceField = sliceField;
         this.ivfFlushConfigSource = ivfFlushConfigSource;
         this.ivfMergeConfigResolver = ivfMergeConfigResolver;
+        this.segmentBuildBreaker = Objects.requireNonNull(segmentBuildBreaker);
     }
 
     @Override
@@ -222,7 +264,8 @@ public class ESNextDiskASHVectorsFormat extends KnnVectorsFormat {
             sliceField,
             ivfFlushConfigSource,
             ivfMergeConfigResolver,
-            ashConfigResolver
+            ashConfigResolver,
+            segmentBuildBreaker
         );
     }
 

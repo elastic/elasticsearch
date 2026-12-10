@@ -43,6 +43,12 @@ public interface CircuitBreaker {
      * on the network layer.
      */
     String IN_FLIGHT_REQUESTS = "inflight_requests";
+    /**
+     * The segment build breaker tracks memory used while flushes and merges build segment data structures, such as the
+     * working arrays of vector quantizer training. The amounts added to this breaker are released when the flush or
+     * merge finishes the step that needed them. Codecs that hit the limit degrade to a cheaper strategy instead of failing.
+     */
+    String SEGMENT_BUILD = "segment_build";
 
     enum Type {
         // A regular or ChildMemoryCircuitBreaker

@@ -95,6 +95,7 @@ groups:
         description: |
           Sets how long an {{esql}} query waits for newer shard routing after every currently eligible copy of a shard has failed as unavailable. The wait applies each time that happens for a shard, not to the query as a whole. If newer routing supplies a copy that also fails, the shard can wait again. This is a dynamic cluster setting. Allowed values are `0` or greater. `0` turns the wait off, and the shard is retried immediately on the current routing.
         datatype: time value
+        type: dynamic
         default: 30s
         applies_to:
           stack: ga 9.7

@@ -251,16 +251,20 @@ public class ComputeService {
         public void charge(long nanos, long cpuNanos, long finishNanos) {}
     }
 
+    /**
+     * Resolved load targets for a single compute execution.
+     *
+     * @param driverTarget inner target passed to {@link Driver#loadTarget}, charged by compute drivers
+     * @param parallelWorkerTarget target wrapping the parallel-worker executor, charged by parallel operator workers
+     * @param waitingLoad query load charged while compute tasks wait in the scheduler
+     * @param externalCompute context routing external source producer and file-read I/O charges
+     */
     record ComputeLoadTargets(
         @Nullable TaskLoadAttribution.Target driverTarget,
         @Nullable TaskLoadAttribution.Target parallelWorkerTarget,
         @Nullable QueryLoad waitingLoad,
         LocalExecutionPlanner.ExternalComputeContext externalCompute
     ) {}
-
-    static boolean isSingleDescription(@Nullable String description) {
-        return "single".equals(description) || (description != null && description.endsWith(".single"));
-    }
 
     static ComputeLoadTargets computeLoadTargets(
         String description,
@@ -271,6 +275,7 @@ public class ComputeService {
         return computeLoadTargets(description, queryId, computeLoad, queryLoad, DatasetLoad::new);
     }
 
+    /** Test seam allowing tests to supply a recording target factory per dataset. */
     static ComputeLoadTargets computeLoadTargets(
         String description,
         @Nullable TaskId queryId,
@@ -281,7 +286,7 @@ public class ComputeService {
         if (computeLoad == null) {
             return new ComputeLoadTargets(null, null, null, new LocalExecutionPlanner.ExternalComputeContext(queryId, null, null));
         }
-        if (isSingleDescription(description) && computeLoad instanceof DatasetLoad datasetLoad) {
+        if (DATA_DESCRIPTION.equals(description) == false && computeLoad instanceof DatasetLoad datasetLoad) {
             TaskLoadAttribution.Target coordinatorWorkerTarget = queryLoad.charging(CoordinatorLoad.INSTANCE);
             TaskLoadAttribution.Target fallback = queryLoad.charging(
                 datasetTargetFactory.apply(datasetLoad.projectId(), datasetLoad.datasets())

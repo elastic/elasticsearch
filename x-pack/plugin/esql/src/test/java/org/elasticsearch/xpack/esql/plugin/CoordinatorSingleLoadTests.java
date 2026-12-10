@@ -191,12 +191,12 @@ public class CoordinatorSingleLoadTests extends ESTestCase {
         }
     }
 
-    public void testQualifiedSingleDescriptionRoutesCoordinatorOffDataset() {
+    public void testNonDataDatasetLoadRoutesCoordinatorOffDatasetRegardlessOfLabel() {
         QueryLoad queryLoad = new QueryLoad();
         DatasetLoad computeLoad = new DatasetLoad(ProjectId.DEFAULT, Set.of("ds_a"));
         Map<Set<String>, RecordingTarget> datasetTargets = new HashMap<>();
         ComputeLoadTargets targets = ComputeService.computeLoadTargets(
-            "sub0.single",
+            "sub0.coord",
             new TaskId("coord-node", 7),
             computeLoad,
             queryLoad,
@@ -226,6 +226,8 @@ public class CoordinatorSingleLoadTests extends ESTestCase {
         assertThat(dataTargets.driverTarget(), sameInstance(dataDatasetLoad));
         assertThat(dataTargets.waitingLoad(), sameInstance(dataQueryLoad));
         assertThat(dataTargets.externalCompute().loadFor("ds_a"), notNullValue());
+        dataTargets.parallelWorkerTarget().charge(250L, 100L, System.nanoTime());
+        assertThat(dataQueryLoad.snapshot().loadNanos(), equalTo(250L));
 
         QueryLoad reduceQueryLoad = new QueryLoad();
         RecordingTarget reduceTarget = new RecordingTarget();

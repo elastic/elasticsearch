@@ -96,6 +96,21 @@ class EsqlQaFixturesPluginFuncTest extends AbstractGradleInternalPluginFuncTest 
         file('build/resources/javaRestTest/iceberg-fixtures/standalone/employees.csv.gz').exists()
     }
 
+    def "fails with a clear message when generatorProject is not set"() {
+        given:
+        buildFile << """
+            esqlQaFixtures {
+              generatorProject = null
+            }
+        """
+
+        when:
+        def result = gradleRunner('generateCompressedTextFixtures').buildAndFail()
+
+        then:
+        result.output.contains('esqlQaFixtures.generatorProject must be set in :')
+    }
+
     def "compressed text fixtures are up-to-date when inputs have not changed"() {
         when:
         gradleRunner('processCsvSpecTestResources').build()

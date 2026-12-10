@@ -11,6 +11,7 @@ package org.elasticsearch.gradle.internal.esql;
 
 import org.elasticsearch.gradle.internal.precommit.ForbiddenPatternsTask;
 import org.gradle.api.Action;
+import org.gradle.api.GradleException;
 import org.gradle.api.NamedDomainObjectProvider;
 import org.gradle.api.Plugin;
 import org.gradle.api.Project;
@@ -189,9 +190,13 @@ public class EsqlQaFixturesPlugin implements Plugin<Project> {
             c.getAttributes().attribute(Bundling.BUNDLING_ATTRIBUTE, objects.named(Bundling.class, Bundling.EXTERNAL));
             c.getDependencies()
                 .addLater(
-                    generatorProject.map(
-                        path -> project.getDependencies().project(Map.of("path", path, "configuration", generatorConfiguration))
-                    )
+                    // Dependency#addLater silently drops a provider without a value, which would leave the classpath empty and fail
+                    // later with a ClassNotFoundException, so an unset generatorProject has to fail here instead.
+                    generatorProject.orElse(project.provider(() -> {
+                        throw new GradleException(
+                            "esqlQaFixtures.generatorProject must be set in " + project.getPath() + " to use the ES|QL fixture generators"
+                        );
+                    })).map(path -> project.getDependencies().project(Map.of("path", path, "configuration", generatorConfiguration)))
                 );
         });
         return project.files(configuration);

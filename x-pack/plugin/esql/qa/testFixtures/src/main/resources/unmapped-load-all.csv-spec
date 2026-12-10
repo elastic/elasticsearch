@@ -9148,3 +9148,17 @@ c:long | unmapped_message:keyword
 1      | DISCONNECTED FROM 10.1.0.3
 3      | DISCONNECTION ERROR
 ;
+
+typoOfMappedFieldWarnsUnderLoadAll
+required_capability: optional_fields_load_all_single_source_column
+required_capability: unmapped_fields_typo_warning
+
+SET unmapped_fields="LOAD_ALL"\;
+FROM employees
+| WHERE fist_name == "Georgi"
+| KEEP emp_no, first_name
+;
+warning:Field [fist_name] is not mapped and is loaded from _source as KEYWORD; did you mean [first_name]?
+
+emp_no:integer | first_name:keyword
+;

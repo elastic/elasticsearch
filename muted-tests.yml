@@ -673,3 +673,7 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testDeleteIsOneDeleteThenOneRoutedBulk
   issue: https://github.com/elastic/elasticsearch/issues/169509
+- class: org.elasticsearch.xpack.esql.usage.UsageReportingSmokeTests
+  tasks:
+  - :x-pack:plugin:esql-usage-reporting:test
+  issue: https://github.com/elastic/elasticsearch/issues/169512

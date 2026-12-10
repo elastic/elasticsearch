@@ -321,22 +321,30 @@ public class DownsampleConfig implements NamedWriteable, ToXContentObject {
      * the provided index was already downsampled, we'll use the original source index (of the
      * current provided downsample index) as the base index name.
      */
-    public static String generateDownsampleIndexName(
-        String prefix,
-        IndexMetadata sourceIndexMetadata,
-        DateHistogramInterval fixedInterval
-    ) {
+    public static String generateDownsampleIndexName(IndexMetadata sourceIndexMetadata, DateHistogramInterval fixedInterval) {
+        return DOWNSAMPLED_INDEX_PREFIX + fixedInterval + "-" + baseIndexName(sourceIndexMetadata);
+    }
+
+    /**
+     * Checks that {@code targetIndexName} has the shape of a name generated for downsampling {@code sourceIndexMetadata}:
+     * - it starts with {@link #DOWNSAMPLED_INDEX_PREFIX} and
+     * - contains the base name of the source, which is the name of the original index when the source is itself a downsample index.
+     */
+    public static boolean isGeneratedDownsampleIndexName(String targetIndexName, IndexMetadata sourceIndexMetadata) {
+        return targetIndexName != null
+            && targetIndexName.startsWith(DOWNSAMPLED_INDEX_PREFIX)
+            && targetIndexName.endsWith(baseIndexName(sourceIndexMetadata));
+    }
+
+    private static String baseIndexName(IndexMetadata sourceIndexMetadata) {
         String downsampleOriginName = IndexMetadata.INDEX_DOWNSAMPLE_ORIGIN_NAME.get(sourceIndexMetadata.getSettings());
-        String sourceIndexName;
         if (Strings.hasText(downsampleOriginName)) {
-            sourceIndexName = downsampleOriginName;
+            return downsampleOriginName;
         } else if (Strings.hasText(IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_NAME.get(sourceIndexMetadata.getSettings()))) {
             // bwc for downsample indices created pre 8.10 which didn't configure the origin
-            sourceIndexName = IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_NAME.get(sourceIndexMetadata.getSettings());
-        } else {
-            sourceIndexName = sourceIndexMetadata.getIndex().getName();
+            return IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_NAME.get(sourceIndexMetadata.getSettings());
         }
-        return prefix + fixedInterval + "-" + sourceIndexName;
+        return sourceIndexMetadata.getIndex().getName();
     }
 
     public enum SamplingMethod implements Writeable {

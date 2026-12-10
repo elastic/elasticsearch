@@ -168,8 +168,6 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
         Setting.Property.NodeScope
     );
 
-    public static final String DOWNSAMPLED_INDEX_PREFIX = "downsample-";
-
     public static final int DEFAULT_MAX_DOWNSAMPLING_INDICES_IN_PROGRESS_PER_DATA_STREAM = 10;
 
     public static final Setting<Integer> DATA_STREAM_MAX_DOWNSAMPLING_INDICES_IN_PROGRESS_SETTING = Setting.intSetting(
@@ -867,11 +865,7 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
         Index sourceIndex = backingIndex.getIndex();
         for (DataStreamLifecycle.DownsamplingRound round : downsamplingRounds) {
             // the downsample index name for each round is deterministic
-            String downsampleIndexName = DownsampleConfig.generateDownsampleIndexName(
-                DOWNSAMPLED_INDEX_PREFIX,
-                backingIndex,
-                round.fixedInterval()
-            );
+            String downsampleIndexName = DownsampleConfig.generateDownsampleIndexName(backingIndex, round.fixedInterval());
             IndexMetadata targetDownsampleIndexMeta = project.index(downsampleIndexName);
             boolean targetDownsampleIndexExists = targetDownsampleIndexMeta != null;
             boolean roundInProgress = targetDownsampleIndexExists

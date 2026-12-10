@@ -1,0 +1,5 @@
+area: Stats
+issues: []
+pr: 169598
+summary: Count immense term failures separately in indexing stats
+type: enhancement

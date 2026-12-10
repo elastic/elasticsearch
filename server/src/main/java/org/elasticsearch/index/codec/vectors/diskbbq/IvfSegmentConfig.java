@@ -70,7 +70,7 @@ public record IvfSegmentConfig(
         int trainingIterations,
         int trainingFactor
     ) implements QuantConfig {
-        private static final Set<Integer> SUPPORTED_BITS_PER_DIM = Set.of(1, 2, 3, 4, 8);
+        private static final Set<Integer> SUPPORTED_BITS_PER_DIM = Set.of(1, 2, 3, 4);
 
         public static final float DEFAULT_PROJECTED_DIMS_FRACTION = 0.5f;
         public static final int DEFAULT_MAX_PROJECTED_DIMS = 1024;

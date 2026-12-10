@@ -207,7 +207,13 @@ public class SearchContextStats implements SearchStats {
      */
     public static boolean isExtractableMappedField(SearchExecutionContext context, String field) {
         return context.isMappedField(field)
-            && (isNestedSubfield(context, field) == false || context.getFieldType(field) instanceof AbstractScriptFieldType<?>);
+            && (isNestedSubfield(context, field) == false
+                || (context.getFieldType(field) instanceof AbstractScriptFieldType<?> && readsNestedRuntimeFields(context)));
+    }
+
+    /** Whether {@code context} reads a runtime field named under a nested object, see {@link EsqlSearchExecutionContext}. */
+    public static boolean readsNestedRuntimeFields(SearchExecutionContext context) {
+        return context instanceof EsqlSearchExecutionContext esql ? esql.readsNestedRuntimeFields() : true;
     }
 
     private static boolean isNestedSubfield(SearchExecutionContext context, String field) {

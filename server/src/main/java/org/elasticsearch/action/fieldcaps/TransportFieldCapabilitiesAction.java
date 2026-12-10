@@ -1056,7 +1056,7 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
                     indicesService,
                     request.includeEmptyFields(),
                     request.includeTimeSeriesStats(),
-                    clusterService.state().getMinTransportVersion().supports(FieldCapabilities.FIELD_CAPS_RUNTIME_FIELD)
+                    FieldCapabilities.nestedRuntimeFieldsVisible(clusterService.state())
                 );
                 Predicate<String> fieldNameFilter;
                 try {

@@ -138,7 +138,9 @@ public class TestPlannerOptimizer {
      * The physical plan the mapper builds, before the physical optimizer has run any rule on it.
      */
     PhysicalPlan physicalPlan(String query, Analyzer analyzer) {
-        var optimizer = analyzer.context().minimumVersion().equals(this.analyzer.context().minimumVersion())
+        // The stored optimizer may run at a different version than the stored analyzer, so a version match does not mean the
+        // stored optimizer suits another analyzer. Reuse it only for the analyzer it was built with.
+        var optimizer = analyzer == this.analyzer
             ? logicalOptimizer
             : new LogicalPlanOptimizer(logicalOptimizerContext(config, FoldContext.small(), analyzer.context().minimumVersion()));
         LogicalPlan logical = optimizer.optimize(analyzer.analyze(TEST_PARSER.parseQuery(query, false)));

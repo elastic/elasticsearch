@@ -645,3 +645,7 @@ tests:
   - :x-pack:plugin:security:qa:multi-cluster:javaRestTest
   method: testEsqlRcs2UnavailableRemoteScenarios
   issue: https://github.com/elastic/elasticsearch/issues/169374
+- class: org.elasticsearch.repositories.hdfs.SecureHaHdfsFailoverTestSuiteIT
+  tasks:
+  - :plugins:repository-hdfs:javaRestTestHdfs2
+  issue: https://github.com/elastic/elasticsearch/issues/169526

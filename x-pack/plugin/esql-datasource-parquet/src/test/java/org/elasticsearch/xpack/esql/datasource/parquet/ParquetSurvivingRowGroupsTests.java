@@ -42,6 +42,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.time.Instant;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.NavigableMap;
 import java.util.Set;
@@ -207,6 +208,51 @@ public class ParquetSurvivingRowGroupsTests extends ESTestCase {
             boolean[] seeded = survivingWithPreWarm(reader, blocks, filter, absent, predicateColumns, nothingPreWarmed, statsSurvivors);
             assertArrayEquals(unseeded, seeded);
             assertArrayEquals("without bloom the statistics survivors are the survivors", statsSurvivors, seeded);
+        }
+    }
+
+    /**
+     * Bloom pages pre-warmed for only some statistics survivors: those get BLOOMFILTER and are
+     * dropped, the others stay survivors. The seeded pass must split them like the unseeded pass.
+     */
+    public void testSeededPassSplitsSurvivorsByBloomPreWarm() throws IOException {
+        byte[] file = writeFile(true);
+        try (ParquetFileReader reader = open(file)) {
+            List<BlockMetaData> blocks = reader.getRowGroups();
+            Set<String> predicateColumns = Set.of("id");
+            NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> preWarmed = new TreeMap<>(
+                PreloadedRowGroupMetadata.preload(reader, new InMemoryStorageObject(file), predicateColumns, breaker).preWarmedChunks()
+            );
+
+            FilterPredicate absentInEveryRange = FilterApi.in(
+                FilterApi.longColumn("id"),
+                new HashSet<>(List.of(1L, RANGE_STRIDE + 1, 2 * RANGE_STRIDE + 1, 3 * RANGE_STRIDE + 1))
+            );
+            FilterCompat.Filter filter = FilterCompat.get(absentInEveryRange);
+            boolean[] statsSurvivors = statisticsSurvivors(reader, blocks, filter);
+            int notPreWarmed = 0;
+            int survivorOrdinal = 0;
+            for (int i = 0; i < blocks.size(); i++) {
+                if (statsSurvivors[i] && survivorOrdinal++ % 2 == 1) {
+                    preWarmed.remove(preWarmed.floorKey(blocks.get(i).getColumns().get(0).getBloomFilterOffset()));
+                    notPreWarmed++;
+                }
+            }
+            assertTrue("fixture must leave some survivors without pre-warmed bloom pages", notPreWarmed > 0);
+            assertTrue("fixture must leave some survivors with pre-warmed bloom pages", notPreWarmed < countTrue(statsSurvivors));
+
+            boolean[] unseeded = survivingWithPreWarm(reader, blocks, filter, absentInEveryRange, predicateColumns, preWarmed, null);
+            boolean[] seeded = survivingWithPreWarm(
+                reader,
+                blocks,
+                filter,
+                absentInEveryRange,
+                predicateColumns,
+                preWarmed,
+                statsSurvivors
+            );
+            assertArrayEquals(unseeded, seeded);
+            assertEquals("only survivors without pre-warmed bloom pages remain", notPreWarmed, countTrue(seeded));
         }
     }
 

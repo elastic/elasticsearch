@@ -11,6 +11,7 @@ package org.elasticsearch.profiler.spans;
 
 import one.profiler.Recording;
 
+import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.tasks.TaskManager;
 
@@ -28,13 +29,24 @@ import java.util.List;
  */
 public class TaskProfilerSpansPlugin extends Plugin {
 
+    /**
+     * For now, enable the feature only on snapshot builds.
+     * While we don't expect a measurable overhead if no profiler is attached, this is just to be safe.
+     */
+    public static final FeatureFlag TASK_PROFILER_SPANS_FEATURE_FLAG = new FeatureFlag("task_profiler_spans");
+
     public TaskProfilerSpansPlugin() {
-        // async-profiler binds to the Recording class when it attaches, but only if the class is already initialized
-        Recording.state();
+        if (TASK_PROFILER_SPANS_FEATURE_FLAG.isEnabled()) {
+            // async-profiler binds to the Recording class when it attaches, but only if the class is already initialized
+            Recording.state();
+        }
     }
 
     @Override
     public Collection<?> createComponents(PluginServices services) {
+        if (TASK_PROFILER_SPANS_FEATURE_FLAG.isEnabled() == false) {
+            return List.of();
+        }
         TaskManager taskManager = services.taskManager();
         TaskSpanRecorder recorder = new TaskSpanRecorder(taskManager.getNodeId(), taskManager::getTask);
         services.threadPool().getThreadContext().setTaskContextListener(recorder);

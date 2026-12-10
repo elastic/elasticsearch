@@ -187,10 +187,10 @@ public class EsqlDataExtractor implements DataExtractor {
 
         QueryBuilder requestFilter = buildRequestFilter();
 
-        String orderedQuery = EsqlDataExtractorQueryUtils.buildOrderedQuery(context.esqlQuery());
+        String orderedQuery = EsqlDataExtractorQueryUtils.buildOrderedQuery(context.esqlQuery(), context.projection());
 
         long startMs = client.threadPool().relativeTimeInMillis();
-        try (EsqlQueryResponse response = runQueryWithSingleRetry(orderedQuery, requestFilter, timeFieldParam())) {
+        try (EsqlQueryResponse response = runQueryWithSingleRetry(orderedQuery, requestFilter, extractionParams())) {
             long durationMs = client.threadPool().relativeTimeInMillis() - startMs;
             timingStatsReporter.reportSearchDuration(TimeValue.timeValueMillis(durationMs));
             Optional<InputStream> data = Optional.empty();
@@ -231,6 +231,12 @@ public class EsqlDataExtractor implements DataExtractor {
         return execute(
             EsqlQueryExecutor.newRequest(client, orderedQuery, requestFilter, params, context.projectRouting(), ExecutionMetadata.CCS_ONLY)
         );
+    }
+
+    private List<EsqlQueryParam> extractionParams() {
+        List<EsqlQueryParam> params = new ArrayList<>(timeFieldParam());
+        params.addAll(context.projection().keepParams());
+        return params;
     }
 
     private List<EsqlQueryParam> timeFieldParam() {

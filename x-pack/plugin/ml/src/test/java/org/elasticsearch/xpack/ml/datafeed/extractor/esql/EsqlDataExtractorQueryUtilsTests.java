@@ -12,6 +12,8 @@ import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.query.RangeQueryBuilder;
 import org.elasticsearch.test.ESTestCase;
 
+import java.util.List;
+
 import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -37,13 +39,26 @@ public class EsqlDataExtractorQueryUtilsTests extends ESTestCase {
             "FROM logs-* | SORT value DESC | LIMIT 20",
             "FROM logs-* | WHERE id IN (FROM other-logs | LIMIT 3 | KEEP id)",
             "FROM logs-* // no user limit" }) {
-            assertThat(EsqlDataExtractorQueryUtils.buildOrderedQuery(query), equalTo(query + "\n| SORT ??timeField ASC\n| LIMIT 10000"));
+            assertThat(
+                EsqlDataExtractorQueryUtils.buildOrderedQuery(query, EsqlColumnProjection.NONE),
+                equalTo(query + "\n| SORT ??timeField ASC\n| LIMIT 10000")
+            );
         }
+    }
+
+    public void testOrderedQueryWithProjectionShouldKeepTheColumnsBeforeTheTimeSortAndCap() {
+        EsqlColumnProjection projection = new EsqlColumnProjection(List.of("@timestamp", "bytes"));
+
+        assertThat(
+            EsqlDataExtractorQueryUtils.buildOrderedQuery("FROM logs-* // user comment", projection),
+            equalTo("FROM logs-* // user comment\n| KEEP ??keepColumn0, ??keepColumn1\n| SORT ??timeField ASC\n| LIMIT 10000")
+        );
     }
 
     public void testInjectedCapShouldFollowTimeSortSoTheEarliestRowsSurviveTruncation() {
         String ordered = EsqlDataExtractorQueryUtils.buildOrderedQuery(
-            "FROM logs-* | STATS c = COUNT(*) BY bucket = BUCKET(@timestamp, 1h)"
+            "FROM logs-* | STATS c = COUNT(*) BY bucket = BUCKET(@timestamp, 1h)",
+            EsqlColumnProjection.NONE
         );
 
         int sortIdx = ordered.indexOf("| SORT ??timeField ASC");

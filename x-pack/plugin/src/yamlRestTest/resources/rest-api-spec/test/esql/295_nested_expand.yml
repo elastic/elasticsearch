@@ -1401,16 +1401,24 @@ setup:
           - { "id": "rk", "parent_text": "5", "items": [ { "qty": 1 }, { "qty": 2 } ] }
           - { "index": { "_index": "ne_mix_long", "_id": "1" } }
           - { "id": "l", "items": [ { "v": 9 } ] }
+  # A name of two types does not stop an expansion that does not use it
   - do:
-      catch: '/NESTED_EXPAND cannot read \[items.v\]: it is a runtime field of type \[long\] in some indices and a field of nested \[items\] of type \[keyword\] in others/'
       esql.query:
         body:
-          query: 'FROM ne_mix_runtime_long, ne_mix_keyword | NESTED_EXPAND items | KEEP id'
+          query: 'FROM ne_mix_runtime_long, ne_mix_keyword | NESTED_EXPAND items | KEEP id | SORT id | LIMIT 10'
+  - match: { values: [["k"], ["k"], ["rl"], ["rl"]] }
   - do:
-      catch: '/NESTED_EXPAND cannot read \[items.v\]: it is a runtime field of type \[keyword\] in some indices and a field of nested \[items\] of type \[long\] in others/'
       esql.query:
         body:
-          query: 'FROM ne_mix_runtime_keyword, ne_mix_long | NESTED_EXPAND items | KEEP id'
+          query: 'FROM ne_mix_runtime_keyword, ne_mix_long | NESTED_EXPAND items | KEEP id | SORT id | LIMIT 10'
+  - match: { values: [["l"], ["rk"], ["rk"]] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_mix_runtime_long, ne_mix_keyword | NESTED_EXPAND items | KEEP id, items.v | SORT id | LIMIT 10'
+  - match: { columns.1.name: items.v }
+  - match: { columns.1.type: unsupported }
+  - match: { values: [["k", null], ["k", null], ["rl", null], ["rl", null]] }
   - do:
       catch: '/NESTED_EXPAND cannot read \[items.v\]: it is a runtime field of type \[long\] in some indices and a field of nested \[items\] of type \[keyword\] in others/'
       esql.query:

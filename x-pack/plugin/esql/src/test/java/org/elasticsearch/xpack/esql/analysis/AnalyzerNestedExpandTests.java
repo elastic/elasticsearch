@@ -496,24 +496,30 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         assertThat(evals, is(empty()));
     }
 
-    public void testRuntimeFieldInOneIndexAndChildOfAnotherTypeInAnotherIsAnError() {
-        nestedAnalyzer().error(
-            "FROM ne_rt_types | NESTED_EXPAND items",
-            equalTo(
-                "1:34: NESTED_EXPAND cannot read [items.calc]: it is a runtime field of type [long] in some indices and a field of "
-                    + "nested [items] of type [keyword] in others"
-            )
-        );
+    public void testRuntimeFieldInOneIndexAndChildOfAnotherTypeInAnotherDoesNotStopAnExpansionThatDoesNotUseIt() {
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne_rt_types | NESTED_EXPAND items | KEEP id");
+        assertThat(names(plan.output()), contains("id"));
     }
 
-    public void testRuntimeFieldInOneIndexAndChildOfAnotherTypeInAnotherIsAnErrorEvenWhenCast() {
-        nestedAnalyzer().error(
-            "FROM ne_rt_types | NESTED_EXPAND items | EVAL s = TO_STRING(items.calc) | KEEP s",
-            equalTo(
-                "1:34: NESTED_EXPAND cannot read [items.calc]: it is a runtime field of type [long] in some indices and a field of "
-                    + "nested [items] of type [keyword] in others"
-            )
-        );
+    public void testRuntimeFieldInOneIndexAndChildOfAnotherTypeInAnotherIsKeptAsUnsupported() {
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne_rt_types | NESTED_EXPAND items | KEEP id, items.calc");
+        assertThat(names(plan.output()), contains("id", "items.calc"));
+        assertThat(types(plan.output()), contains(DataType.KEYWORD, DataType.UNSUPPORTED));
+    }
+
+    public void testRuntimeFieldInOneIndexAndChildOfAnotherTypeInAnotherIsAnErrorWhenUsed() {
+        for (String query : List.of(
+            "FROM ne_rt_types | NESTED_EXPAND items | WHERE items.calc == \"a\" | KEEP id",
+            "FROM ne_rt_types | NESTED_EXPAND items | EVAL s = TO_STRING(items.calc) | KEEP s"
+        )) {
+            nestedAnalyzer().error(
+                query,
+                containsString(
+                    "NESTED_EXPAND cannot read [items.calc]: it is a runtime field of type [long] in some indices and a field of "
+                        + "nested [items] of type [keyword] in others"
+                )
+            );
+        }
     }
 
     public void testRuntimeFieldInOneIndexAndChildInAnotherIsTheOrdinaryColumnWithoutTheExpansion() {

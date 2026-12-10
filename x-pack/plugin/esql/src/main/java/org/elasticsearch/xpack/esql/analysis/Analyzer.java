@@ -2121,23 +2121,24 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     ((NestedScopeField) child.field()).leaf(),
                     false
                 );
-                expanded.add(expandedChild);
                 paths.add(relative);
                 FieldAttribute parentField = runtimeParents.get(childName);
+                if (parentField != null && parentField.dataType() != expandedChild.dataType()) {
+                    // The name has two types, so it is unsupported: the expansion does not stop, and using the name is an error
+                    String message = Strings.format(
+                        "NESTED_EXPAND cannot read [%s]: it is a runtime field of type [%s] in some indices and a field of "
+                            + "nested [%s] of type [%s] in others",
+                        childName,
+                        parentField.dataType().typeName(),
+                        path,
+                        expandedChild.dataType().typeName()
+                    );
+                    List<String> types = List.of(parentField.dataType().typeName(), expandedChild.dataType().typeName());
+                    expanded.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
+                    continue;
+                }
+                expanded.add(expandedChild);
                 if (parentField != null) {
-                    if (parentField.dataType() != expandedChild.dataType()) {
-                        throw nestedExpandError(
-                            target,
-                            Strings.format(
-                                "NESTED_EXPAND cannot read [%s]: it is a runtime field of type [%s] in some indices and a field of "
-                                    + "nested [%s] of type [%s] in others",
-                                childName,
-                                parentField.dataType().typeName(),
-                                path,
-                                expandedChild.dataType().typeName()
-                            )
-                        );
-                    }
                     Alias parentValue = new Alias(expand.source(), parentValueName(takenNames, childName), parentField, null, true);
                     parentValues.add(parentValue);
                     merged.add(

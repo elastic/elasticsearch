@@ -184,10 +184,17 @@ public class NestedExpandRuntimeFieldIT extends AbstractEsqlIntegTestCase {
         );
     }
 
-    public void testRuntimeFieldInOneIndexAndChildOfAnotherTypeInAnotherIsAnError() {
+    public void testRuntimeFieldInOneIndexAndChildOfAnotherTypeInAnotherIsAnErrorOnlyWhenUsed() {
         createIndex("rt", RUNTIME_FROM_SOURCE, false);
         createIndex("kw", CHILD.replace("\"calc\": { \"type\": \"long\" }", "\"calc\": { \"type\": \"keyword\" }"), false);
-        VerificationException e = expectThrows(VerificationException.class, () -> run("FROM rt, kw | NESTED_EXPAND items").close());
+        assertRows(
+            "FROM rt, kw | NESTED_EXPAND items | KEEP id, items.qty | SORT items.qty",
+            List.of(List.of("a", 1L), List.of("a", 1L), List.of("a", 2L), List.of("a", 2L))
+        );
+        VerificationException e = expectThrows(
+            VerificationException.class,
+            () -> run("FROM rt, kw | NESTED_EXPAND items | EVAL c = TO_STRING(items.calc) | KEEP c").close()
+        );
         assertThat(
             e.getMessage(),
             containsString(

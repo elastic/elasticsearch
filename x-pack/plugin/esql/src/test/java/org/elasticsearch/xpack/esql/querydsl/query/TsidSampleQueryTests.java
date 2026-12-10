@@ -14,10 +14,16 @@ import org.apache.lucene.document.StoredField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.StoredFields;
+import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.ScoreDoc;
+import org.apache.lucene.search.ScoreMode;
+import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
+import org.apache.lucene.search.Weight;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.util.TestUtil;
 import org.apache.lucene.util.BytesRef;
@@ -32,6 +38,7 @@ import org.elasticsearch.test.EqualsHashCodeTestUtils;
 import org.elasticsearch.xpack.esql.expression.function.scalar.approximate.TsidHash;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -106,6 +113,34 @@ public class TsidSampleQueryTests extends ESTestCase {
         long seed = randomLong();
         try (Directory directory = index(new IndexWriterConfig(), docTsids, randomBoolean())) {
             assertThat(matchingIds(directory, new TsidSampleQuery(probability, seed)), equalTo(expectedIds(docTsids, probability, seed)));
+        }
+    }
+
+    /**
+     * Builds several scorers for each segment from one weight, some at the same time, like ES|QL does for the slices of
+     * a segment, and when a driver resumes on another thread. They share the sampled ordinals of the segment, and each
+     * scorer matches the same docs.
+     */
+    public void testScorersOfSameSegment() throws IOException {
+        List<BytesRef> docTsids = randomDocTsids();
+        double probability = randomDouble();
+        long seed = randomLong();
+        Set<Integer> expected = expectedIds(docTsids, probability, seed);
+        try (
+            Directory directory = index(sortedConfig(), docTsids, randomBoolean());
+            DirectoryReader reader = DirectoryReader.open(directory)
+        ) {
+            IndexSearcher searcher = newSearcher(reader);
+            Weight weight = searcher.createWeight(new TsidSampleQuery(probability, seed), ScoreMode.COMPLETE_NO_SCORES, 1);
+            startInParallel(between(2, 4), task -> {
+                try {
+                    for (int i = 0; i < 3; i++) {
+                        assertThat(matchingIds(searcher, weight), equalTo(expected));
+                    }
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            });
         }
     }
 
@@ -201,6 +236,25 @@ public class TsidSampleQueryTests extends ESTestCase {
             }
             return ids;
         }
+    }
+
+    /**
+     * Returns the stored {@code id} of each doc that the weight matches, building a new scorer for each segment.
+     */
+    private static Set<Integer> matchingIds(IndexSearcher searcher, Weight weight) throws IOException {
+        StoredFields storedFields = searcher.getIndexReader().storedFields();
+        Set<Integer> ids = new HashSet<>();
+        for (LeafReaderContext leaf : searcher.getIndexReader().leaves()) {
+            ScorerSupplier scorerSupplier = weight.scorerSupplier(leaf);
+            if (scorerSupplier == null) {
+                continue;
+            }
+            DocIdSetIterator docs = scorerSupplier.get(Long.MAX_VALUE).iterator();
+            for (int doc = docs.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = docs.nextDoc()) {
+                ids.add(storedFields.document(leaf.docBase + doc).getField("id").numericValue().intValue());
+            }
+        }
+        return ids;
     }
 
     /**

@@ -32,7 +32,9 @@ import org.elasticsearch.index.mapper.TimeSeriesIdFieldMapper;
 import org.elasticsearch.xpack.esql.expression.function.scalar.approximate.TsidHash;
 
 import java.io.IOException;
+import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Matches the docs of the time series in a sample of whole time series: those whose {@code _tsid} hashes to less than the
@@ -64,6 +66,12 @@ public final class TsidSampleQuery extends Query {
     @Override
     public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) {
         return new ConstantScoreWeight(this, boost) {
+            /**
+             * The sampled ordinals of each segment. Several scorers can be built for one segment: one per slice of it,
+             * and again when an ES|QL driver resumes on another thread. Each segment is only hashed once.
+             */
+            private final Map<LeafReaderContext, SegmentSample> segmentSamples = new ConcurrentHashMap<>();
+
             @Override
             public ScorerSupplier scorerSupplier(LeafReaderContext context) throws IOException {
                 LeafReader reader = context.reader();
@@ -71,7 +79,7 @@ public final class TsidSampleQuery extends Query {
                 if (tsids == null) {
                     return null;
                 }
-                FixedBitSet sampled = sampledOrds(tsids);
+                FixedBitSet sampled = segmentSamples.computeIfAbsent(context, c -> new SegmentSample()).sampledOrds(tsids);
                 if (sampled == null) {
                     return null;
                 }
@@ -114,10 +122,33 @@ public final class TsidSampleQuery extends Query {
     }
 
     /**
-     * Returns the ordinals of the sampled time series in the segment, or {@code null} if there are none.
+     * The sampled ordinals of a segment, computed by the first scorer built for the segment, and reused by the others.
+     */
+    private final class SegmentSample {
+        private boolean computed;
+        @Nullable
+        private FixedBitSet sampled;
+
+        /**
+         * Returns the ordinals of the sampled time series in the segment, or {@code null} if there are none. Scorers of
+         * the segment built at the same time wait for the first one to hash the {@code _tsid}s.
+         */
+        @Nullable
+        synchronized FixedBitSet sampledOrds(SortedDocValues tsids) throws IOException {
+            if (computed == false) {
+                sampled = hashOrds(tsids);
+                computed = true;
+            }
+            return sampled;
+        }
+    }
+
+    /**
+     * Hashes the {@code _tsid}s of the segment, and returns the ordinals of the sampled time series, or {@code null} if
+     * there are none.
      */
     @Nullable
-    private FixedBitSet sampledOrds(SortedDocValues tsids) throws IOException {
+    private FixedBitSet hashOrds(SortedDocValues tsids) throws IOException {
         int valueCount = tsids.getValueCount();
         if (valueCount == 0) {
             return null;

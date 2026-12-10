@@ -32,6 +32,8 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcke
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
@@ -212,17 +214,27 @@ public class SubPlanResultLimitIT extends AbstractPausableIntegTestCase {
 
         updateClusterSettings(Settings.builder().put(PlannerSettings.INTERMEDIATE_LOCAL_RELATION_MAX_SIZE.getKey(), "3mb"));
 
-        String[] subqueries = {
-            "FROM text_lookup | KEEP k, t0, t1, t2, t3",
-            "FROM text_lookup | KEEP k, t0, t1, t2, t0.keyword, t1.keyword, t2.keyword",
-            "FROM text_lookup | KEEP k, t0, t1, t2, t3, t4, t5, t0.keyword, t1.keyword, t2.keyword, t3.keyword, t4.keyword, t5.keyword" };
-        for (String subquery : subqueries) {
-            String query = "FROM text_left | LEFT OUTER JOIN (" + subquery + ") ON k";
+        record SubqueryCase(String subquery, int expectedColumns) {}
+        List<SubqueryCase> cases = List.of(
+            new SubqueryCase("FROM text_lookup | KEEP k, t0, t1, t2, t3", 5),
+            new SubqueryCase("FROM text_lookup | KEEP k, t0, t1, t2, t0.keyword, t1.keyword, t2.keyword", 7),
+            new SubqueryCase(
+                "FROM text_lookup | KEEP k, t0, t1, t2, t3, t4, t5, t0.keyword, t1.keyword, t2.keyword, t3.keyword, t4.keyword, t5.keyword",
+                13
+            )
+        );
+        for (SubqueryCase testCase : cases) {
+            String query = "FROM text_left | LEFT OUTER JOIN (" + testCase.subquery() + ") ON k";
             try (
                 EsqlQueryResponse response = localClient.execute(EsqlQueryAction.INSTANCE, syncEsqlQueryRequest(query))
                     .actionGet(60, TimeUnit.SECONDS)
             ) {
-                assertThat(subquery, getValuesList(response), hasSize(1));
+                List<List<Object>> rows = getValuesList(response);
+                assertThat(testCase.subquery(), rows, hasSize(1));
+                List<Object> row = rows.getFirst();
+                assertThat(testCase.subquery(), row, hasSize(testCase.expectedColumns()));
+                assertThat(testCase.subquery(), row.getFirst(), equalTo("key_0"));
+                assertThat(testCase.subquery(), row.subList(1, row.size()), everyItem(equalTo("val 00000 rep 0")));
             }
         }
     }

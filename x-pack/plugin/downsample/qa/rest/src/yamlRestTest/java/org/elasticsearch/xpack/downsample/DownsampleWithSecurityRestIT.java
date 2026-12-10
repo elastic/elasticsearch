@@ -15,6 +15,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
 import org.elasticsearch.test.cluster.local.distribution.DistributionType;
+import org.elasticsearch.test.cluster.util.resource.Resource;
 import org.elasticsearch.test.rest.yaml.ClientYamlTestCandidate;
 import org.elasticsearch.test.rest.yaml.ESClientYamlSuiteTestCase;
 import org.junit.ClassRule;
@@ -30,6 +31,11 @@ public class DownsampleWithSecurityRestIT extends ESClientYamlSuiteTestCase {
         .setting("xpack.license.self_generated.type", "trial")
         .setting("xpack.security.enabled", "true")
         .user(USERNAME, PASSWORD)
+        .rolesFile(Resource.fromClasspath("roles.yml"))
+        // A user that manages a source it cannot read, see downsample-with-security/10_basic.yml
+        .user("downsample_unreadable_source_user", "unreadable-password", "downsample_unreadable_source_role", false)
+        // A user with the same privileges on a data stream and on the targets, see downsample-with-security/10_basic.yml
+        .user("downsample_data_stream_user", "data-stream-password", "downsample_data_stream_role", false)
         .build();
 
     @Override

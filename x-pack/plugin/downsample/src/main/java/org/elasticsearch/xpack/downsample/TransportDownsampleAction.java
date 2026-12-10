@@ -60,6 +60,7 @@ import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.TimeSeriesParams;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.IndicesService;
+import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.persistent.PersistentTaskParams;
 import org.elasticsearch.persistent.PersistentTasksCustomMetadata;
@@ -115,6 +116,7 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
     private final IndexScopedSettings indexScopedSettings;
     private final PersistentTasksService persistentTasksService;
     private final DownsampleMetrics downsampleMetrics;
+    private final SystemIndices systemIndices;
     private final Supplier<Long> nowSupplier;
 
     private static final Set<String> FORBIDDEN_SETTINGS = Set.of(
@@ -153,7 +155,8 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
         ActionFilters actionFilters,
         IndexScopedSettings indexScopedSettings,
         PersistentTasksService persistentTasksService,
-        DownsampleMetrics downsampleMetrics
+        DownsampleMetrics downsampleMetrics,
+        SystemIndices systemIndices
     ) {
         this(
             new OriginSettingClient(client, ClientHelper.ROLLUP_ORIGIN),
@@ -166,6 +169,7 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
             indexScopedSettings,
             persistentTasksService,
             downsampleMetrics,
+            systemIndices,
             clusterService.createTaskQueue("downsample", Priority.URGENT, STATE_UPDATE_TASK_EXECUTOR),
             () -> client.threadPool().relativeTimeInMillis()
         );
@@ -183,6 +187,7 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
         IndexScopedSettings indexScopedSettings,
         PersistentTasksService persistentTasksService,
         DownsampleMetrics downsampleMetrics,
+        SystemIndices systemIndices,
         MasterServiceTaskQueue<DownsampleClusterStateUpdateTask> taskQueue,
         Supplier<Long> nowSupplier
     ) {
@@ -202,6 +207,7 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
         this.taskQueue = taskQueue;
         this.persistentTasksService = persistentTasksService;
         this.downsampleMetrics = downsampleMetrics;
+        this.systemIndices = systemIndices;
         this.nowSupplier = nowSupplier;
     }
 
@@ -237,6 +243,20 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
         String sourceIndexName = request.getSourceIndex();
         IndexNameExpressionResolver.assertExpressionHasNullOrDataSelector(sourceIndexName);
         IndexNameExpressionResolver.assertExpressionHasNullOrDataSelector(request.getTargetIndex());
+        // The target index is created without going through the create index API, which is what protects the names of system indices
+        // and system data streams. So we validate it here.
+        if (systemIndices.isSystemName(request.getTargetIndex())) {
+            recordInvalidConfigurationMetrics(startTime);
+            listener.onFailure(
+                new IllegalArgumentException(
+                    "Downsampling into ["
+                        + request.getTargetIndex()
+                        + "] is not allowed, because the name is reserved for system indices and system data streams."
+                        + " Choose a different target name."
+                )
+            );
+            return;
+        }
         final IndicesAccessControl indicesAccessControl = threadPool.getThreadContext()
             .getTransient(AuthorizationServiceField.INDICES_PERMISSIONS_KEY);
         if (indicesAccessControl != null) {

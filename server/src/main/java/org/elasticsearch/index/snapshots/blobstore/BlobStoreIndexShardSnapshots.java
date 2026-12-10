@@ -9,9 +9,11 @@
 
 package org.elasticsearch.index.snapshots.blobstore;
 
+import org.elasticsearch.ElasticsearchParseException;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.common.xcontent.XContentParserUtils;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.snapshots.blobstore.BlobStoreIndexShardSnapshot.FileInfo;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.store.StoreFileMetadata;
@@ -39,15 +41,41 @@ import java.util.stream.Collectors;
  * <p>
  * This class is used to find shard files that were already snapshotted and clear out shard files that are no longer referenced by any
  * snapshots of the shard.
+ * <p>
+ * This class keeps each file info once, even when several snapshots list it, and tells file infos apart by name and offset. An uploaded
+ * file info has a name of its own. The file infos in one copied blob all have the blob's name, so only their offsets tell them apart. See
+ * {@link FileInfo} for copied file infos.
  */
 public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, ToXContentFragment {
 
     public static final BlobStoreIndexShardSnapshots EMPTY = new BlobStoreIndexShardSnapshots(Map.of(), List.of());
 
-    private final List<SnapshotFiles> shardSnapshots;
-    private final Map<String, FileInfo> files;
+    /**
+     * The key of a file info in the {@code files} map: its name, plus its offset if it is a copied file info.
+     *
+     * @param name   the {@link FileInfo#name()} of the file info
+     * @param offset the {@link FileInfo#offset()} of a copied file info, or {@code null} for an uploaded file info
+     */
+    private record FileKey(String name, @Nullable Long offset) {
 
-    private BlobStoreIndexShardSnapshots(Map<String, FileInfo> files, List<SnapshotFiles> shardSnapshots) {
+        static FileKey of(FileInfo fileInfo) {
+            return new FileKey(fileInfo.name(), fileInfo.isCopied() ? fileInfo.offset() : null);
+        }
+
+        /**
+         * Used in error messages about a damaged shard generation. A key without an offset prints as just the name, as these messages did
+         * before file infos had offsets.
+         */
+        @Override
+        public String toString() {
+            return offset == null ? name : name + " at offset " + offset;
+        }
+    }
+
+    private final List<SnapshotFiles> shardSnapshots;
+    private final Map<FileKey, FileInfo> files;
+
+    private BlobStoreIndexShardSnapshots(Map<FileKey, FileInfo> files, List<SnapshotFiles> shardSnapshots) {
         this.shardSnapshots = List.copyOf(shardSnapshots);
         this.files = files;
         assert assertFilesMatchSnapshots();
@@ -63,14 +91,14 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
         }
         final var survivingSnapshotNames = retainedSnapshots.stream().map(SnapshotId::getName).collect(Collectors.toSet());
         final ArrayList<SnapshotFiles> updatedSnapshots = new ArrayList<>(survivingSnapshotNames.size());
-        Map<String, FileInfo> newFiles = new HashMap<>();
+        Map<FileKey, FileInfo> newFiles = new HashMap<>();
         for (SnapshotFiles snapshot : shardSnapshots) {
             if (survivingSnapshotNames.contains(snapshot.snapshot()) == false) {
                 continue;
             }
             updatedSnapshots.add(snapshot);
             for (FileInfo fileInfo : snapshot.indexFiles()) {
-                FileInfo oldFile = newFiles.put(fileInfo.name(), fileInfo);
+                FileInfo oldFile = newFiles.put(FileKey.of(fileInfo), fileInfo);
                 assert oldFile == null || oldFile.isSame(fileInfo);
             }
         }
@@ -82,14 +110,15 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
      * ({@link SnapshotFiles}).
      */
     public BlobStoreIndexShardSnapshots withAddedSnapshot(SnapshotFiles snapshotFiles) {
-        Map<String, FileInfo> updatedFiles = null;
+        Map<FileKey, FileInfo> updatedFiles = null;
         for (FileInfo fileInfo : snapshotFiles.indexFiles()) {
-            final FileInfo known = files.get(fileInfo.name());
+            final FileKey key = FileKey.of(fileInfo);
+            final FileInfo known = files.get(key);
             if (known == null) {
                 if (updatedFiles == null) {
                     updatedFiles = new HashMap<>(files);
                 }
-                updatedFiles.put(fileInfo.name(), fileInfo);
+                updatedFiles.put(key, fileInfo);
             } else {
                 assert fileInfo.isSame(known);
             }
@@ -182,14 +211,35 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
         return new FilesForSnapshot(reusableFiles, remainingFilesByName.values());
     }
 
+    // Maps the name of each copied blob to one of the copied file infos in that blob. findNameFile builds this map the first time it needs
+    // it, because only snapshot deletion calls findNameFile. It is empty when there are no copied file infos.
+    private volatile Map<String, FileInfo> copiedFilesByName;
+
     /**
-     * Finds reference to a snapshotted file by its snapshot name
+     * Finds a file info by its blob name ({@link FileInfo#name()}), not by its Lucene file name. Several copied file infos can share a blob
+     * name, and then this method returns any one of them. That is enough for snapshot deletion, which only needs to know whether a
+     * remaining snapshot still uses the blob.
      *
-     * @param name file name
+     * @param name blob name, as in {@link FileInfo#name()}
      * @return file info or null if file is not present in any of snapshots
      */
     public FileInfo findNameFile(String name) {
-        return files.get(name);
+        final FileInfo uploaded = files.get(new FileKey(name, null));
+        if (uploaded != null) {
+            return uploaded;
+        }
+        var byName = copiedFilesByName;
+        if (byName == null) {
+            byName = new HashMap<>();
+            for (FileInfo fileInfo : files.values()) {
+                if (fileInfo.isCopied()) {
+                    byName.putIfAbsent(fileInfo.name(), fileInfo);
+                }
+            }
+            // most shards have no copied file infos, so store the shared empty map instead of an empty HashMap for every shard
+            copiedFilesByName = byName.isEmpty() ? Map.of() : byName;
+        }
+        return byName.get(name);
     }
 
     @Override
@@ -201,6 +251,8 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
         static final String FILES = "files";
         static final String SNAPSHOTS = "snapshots";
         static final String SHARD_STATE_ID = "shard_state_id";
+        static final String NAME = "name";
+        static final String OFFSET = "offset";
     }
 
     /**
@@ -254,13 +306,24 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
      * }
      * </code>
      * </pre>
+     * Each snapshot's list refers to its file infos by name, as in the example above. A copied file info shares its name with the other
+     * file infos in its copied blob, so the list refers to it by an object with its name and offset. One list can hold both kinds of entry.
+     * A shard with no copied file infos is written exactly as in the example above, so older versions can still read it. Here is a list
+     * with one uploaded file info and two copied file infos from the same copied blob:
+     * <pre>
+     * <code>
+     *         "snapshot_3": {
+     *             "files": ["__0", {"name": "__7", "offset": 900}, {"name": "__7", "offset": 5000}]
+     *         }
+     * </code>
+     * </pre>
      */
     @Override
     public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
         // First we list all blobs with their file infos:
         builder.startArray(Fields.FILES);
-        for (Map.Entry<String, FileInfo> entry : files.entrySet()) {
-            FileInfo.toXContent(entry.getValue(), builder, params);
+        for (FileInfo fileInfo : files.values()) {
+            FileInfo.toXContent(fileInfo, builder, params);
         }
         builder.endArray();
         // Then we list all snapshots with list of all blobs that are used by the snapshot
@@ -282,7 +345,14 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
             builder.startObject(snapshotName);
             builder.startArray(Fields.FILES);
             for (FileInfo fileInfo : snapshot.indexFiles()) {
-                builder.value(fileInfo.name());
+                if (fileInfo.isCopied()) {
+                    builder.startObject();
+                    builder.field(Fields.NAME, fileInfo.name());
+                    builder.field(Fields.OFFSET, fileInfo.offset());
+                    builder.endObject();
+                } else {
+                    builder.value(fileInfo.name());
+                }
             }
             builder.endArray();
             if (snapshot.shardStateIdentifier() != null) {
@@ -303,10 +373,10 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
     // assert that every file in `files` is referenced by at least one snapshot and vice versa (i.e., there's no file that is
     // referenced by a snapshot that is not in `files`)
     private boolean assertFilesMatchSnapshots() {
-        final Set<String> referenced = new HashSet<>();
+        final Set<FileKey> referenced = new HashSet<>();
         for (SnapshotFiles snapshot : shardSnapshots) {
             for (FileInfo fileInfo : snapshot.indexFiles()) {
-                referenced.add(fileInfo.name());
+                referenced.add(FileKey.of(fileInfo));
             }
         }
         assert referenced.equals(files.keySet()) : "files " + files.keySet() + " do not match snapshot references " + referenced;
@@ -318,15 +388,19 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
         if (token == null) { // New parser
             token = parser.nextToken();
         }
-        record SnapshotFileNames(String snapshotName, List<String> fileNames) {}
-        List<SnapshotFileNames> snapshotsAndFiles = new ArrayList<>();
+        record SnapshotFileKeys(String snapshotName, List<FileKey> fileKeys) {}
+        List<SnapshotFileKeys> snapshotsAndFiles = new ArrayList<>();
         Map<String, String> historyUUIDs = new HashMap<>();
-        Map<String, FileInfo> files = new HashMap<>();
+        Map<FileKey, FileInfo> files = new HashMap<>();
 
-        // every snapshot lists the names of all its files and most of them are shared with other snapshots of the same shard,
-        // so we deduplicate the names to avoid having separate copies of the same `String` file name
+        // Most snapshots of a shard list the same files. Keep one FileKey object per file and one String per blob name, so that all
+        // snapshots share them, and the copied file infos of one copied blob share one String for its name.
         final Map<String, String> internedFileNames = new HashMap<>();
-        final UnaryOperator<String> fileNameDeduplicator = name -> internedFileNames.computeIfAbsent(name, Function.identity());
+        final Map<FileKey, FileKey> internedFileKeys = new HashMap<>();
+        final UnaryOperator<FileKey> fileKeyDeduplicator = key -> internedFileKeys.computeIfAbsent(
+            key,
+            k -> new FileKey(internedFileNames.computeIfAbsent(k.name(), Function.identity()), k.offset())
+        );
 
         XContentParserUtils.ensureExpectedToken(XContentParser.Token.START_OBJECT, token, parser);
         String currentFieldName;
@@ -339,7 +413,7 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
                     }
                     while (parser.nextToken() != XContentParser.Token.END_ARRAY) {
                         FileInfo fileInfo = FileInfo.fromXContent(parser);
-                        files.put(fileNameDeduplicator.apply(fileInfo.name()), fileInfo);
+                        files.put(fileKeyDeduplicator.apply(FileKey.of(fileInfo)), fileInfo);
                     }
                 }
                 case START_OBJECT -> {
@@ -354,9 +428,9 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
                             if (Fields.FILES.equals(currentFieldName)) {
                                 if (token == XContentParser.Token.START_ARRAY) {
                                     snapshotsAndFiles.add(
-                                        new SnapshotFileNames(
+                                        new SnapshotFileKeys(
                                             snapshot,
-                                            XContentParserUtils.parseList(parser, p -> fileNameDeduplicator.apply(p.text()))
+                                            XContentParserUtils.parseList(parser, p -> fileKeyDeduplicator.apply(parseFileKey(p)))
                                         )
                                     );
                                 }
@@ -371,9 +445,9 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
         }
 
         List<SnapshotFiles> snapshots = new ArrayList<>(snapshotsAndFiles.size());
-        for (SnapshotFileNames entry : snapshotsAndFiles) {
+        for (SnapshotFileKeys entry : snapshotsAndFiles) {
             List<FileInfo> fileInfosBuilder = new ArrayList<>();
-            for (String file : entry.fileNames()) {
+            for (FileKey file : entry.fileKeys()) {
                 FileInfo fileInfo = files.get(file);
                 if (fileInfo == null) {
                     // could happen in production if the repo contents are corrupted
@@ -381,8 +455,10 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
                     assert INTEGRITY_ASSERTIONS_ENABLED == false : exception;
                     throw exception;
                 }
-                // all snapshots that list a file share the same `String` for its name
-                assert file == internedFileNames.get(file) : "file name [" + file + "] not deduplicated";
+                // Check that keys and names are shared, as set up above: every snapshot that lists a file info uses the same FileKey
+                // object, and keys with the same name use the same String object.
+                assert file == internedFileKeys.get(file) : "file key [" + file + "] not deduplicated";
+                assert file.name() == internedFileNames.get(file.name()) : "file name [" + file.name() + "] not deduplicated";
                 fileInfosBuilder.add(fileInfo);
             }
             snapshots.add(
@@ -396,4 +472,36 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
         return new BlobStoreIndexShardSnapshots(files, snapshots);
     }
 
+    /**
+     * Parses one entry of a snapshot's list of files: a plain string with the name of an uploaded file info, or an object with the name and
+     * offset of a copied file info. The parser must be positioned on the entry.
+     */
+    private static FileKey parseFileKey(XContentParser parser) throws IOException {
+        if (parser.currentToken().isValue()) {
+            return new FileKey(parser.text(), null);
+        }
+        XContentParserUtils.ensureExpectedToken(XContentParser.Token.START_OBJECT, parser.currentToken(), parser);
+        String name = null;
+        Long offset = null;
+        String currentFieldName;
+        while ((currentFieldName = parser.nextFieldName()) != null) {
+            final XContentParser.Token token = parser.nextToken();
+            if (token.isValue() == false) {
+                XContentParserUtils.throwUnknownToken(token, parser);
+            }
+            switch (currentFieldName) {
+                case Fields.NAME -> name = parser.text();
+                case Fields.OFFSET -> offset = parser.longValue();
+                default -> XContentParserUtils.throwUnknownField(currentFieldName, parser);
+            }
+        }
+        if (name == null || offset == null) {
+            throw new ElasticsearchParseException(
+                "a file reference with an offset needs both a name and an offset, got name [" + name + "] and offset [" + offset + "]"
+            );
+        } else if (offset < 0) {
+            throw new ElasticsearchParseException("invalid offset [" + offset + "] for file [" + name + "]");
+        }
+        return new FileKey(name, offset);
+    }
 }

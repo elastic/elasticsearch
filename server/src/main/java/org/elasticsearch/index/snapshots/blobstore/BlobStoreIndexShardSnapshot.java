@@ -11,6 +11,7 @@ package org.elasticsearch.index.snapshots.blobstore;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ElasticsearchParseException;
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -31,6 +32,7 @@ import java.util.Objects;
 import java.util.stream.IntStream;
 
 import static org.elasticsearch.index.store.StoreFileMetadata.UNAVAILABLE_WRITER_UUID;
+import static org.elasticsearch.repositories.blobstore.BlobStoreRepository.UPLOADED_DATA_BLOB_PREFIX;
 
 /**
  * Shard snapshot metadata
@@ -38,10 +40,32 @@ import static org.elasticsearch.index.store.StoreFileMetadata.UNAVAILABLE_WRITER
 public class BlobStoreIndexShardSnapshot implements ToXContentFragment {
 
     /**
-     * Information about snapshotted file
+     * Describes one Lucene file in a shard snapshot, and where its bytes are in the repository.
+     * <p>
+     * There are two kinds of file info:
+     * <ul>
+     *     <li>An uploaded file info has blobs of its own. Usually the file is one blob, called {@link #name()}. If the file info has a
+     *     part size and the file is longer than that, the file is split into blobs called {@code name.part0}, {@code name.part1} and so
+     *     on. {@link #partName} returns the blob name of each part. Very small files, such as {@code segments_N}, are the exception:
+     *     they have no blob, and their bytes are kept in the file info itself. Older versions of Elasticsearch can only read uploaded
+     *     file infos.</li>
+     *     <li>A copied file info is a range of bytes inside a larger blob that it shares with other file infos. That blob is called a
+     *     copied blob, because the object store copies it whole instead of Elasticsearch uploading each file. {@link #name()} is the
+     *     name of the copied blob, and the file is the {@link #length()} bytes starting at {@link #offset()}. All the files in one
+     *     copied blob have the same name, so the offset is what tells them apart. A copied blob can also hold bytes that belong to
+     *     none of its file infos.</li>
+     * </ul>
+     * Use {@link #isCopied()}, not the name, to tell the two kinds apart.
      */
     public static final class FileInfo implements Writeable {
         public static final String SERIALIZE_WRITER_UUID = "serialize_writer_uuid";
+
+        /**
+         * The first transport version that can send a file info's offset to another node. A node on this version can receive an offset, but
+         * that does not mean it can read copied file infos. Copied file infos must only be created once every node in the cluster can read
+         * them. That needs its own check: this version alone is not enough.
+         */
+        public static final TransportVersion SNAPSHOT_FILE_INFO_OFFSET = TransportVersion.fromName("snapshot_file_info_offset");
 
         private final String name;
         @Nullable
@@ -49,6 +73,8 @@ public class BlobStoreIndexShardSnapshot implements ToXContentFragment {
         private final long partBytes;
         private final int numberOfParts;
         private final StoreFileMetadata metadata;
+        @Nullable // set only for a copied file info
+        private final Long offset;
 
         /**
          * Constructs a new instance of file info
@@ -58,8 +84,58 @@ public class BlobStoreIndexShardSnapshot implements ToXContentFragment {
          * @param partSize     size of the single chunk
          */
         public FileInfo(String name, StoreFileMetadata metadata, @Nullable ByteSizeValue partSize) {
+            this(name, metadata, partSize, null);
+        }
+
+        /**
+         * Creates a copied file info. Its Lucene file is the {@code metadata.length()} bytes that start at {@code offset} in the copied
+         * blob called {@code name}. This is a factory method rather than a constructor, so that a call cannot be mistaken for one that
+         * passes a part size.
+         * <p>
+         * The name must start with {@code __} and must not contain {@code .part}. Snapshot deletion decides from a blob's name whether to
+         * delete it, and a copied blob with any other name could be deleted while snapshots still use it:
+         * <ul>
+         *     <li>Deletion only checks whether a snapshot still uses a blob if the blob's name starts with {@code __}. Some blobs with
+         *     other names, such as those starting with {@code index-}, are deleted without that check.</li>
+         *     <li>Before it looks for the file infos that use a {@code __} blob, deletion cuts the name at the first {@code .part},
+         *     because that is how the parts of an uploaded file are named (see {@link #canonicalName}). A copied blob called
+         *     {@code __x.part1} would be looked up as {@code __x}, match nothing, and be deleted.</li>
+         * </ul>
+         * Only this method checks the name. A file info that is read from the repository or from another node is not checked, so that
+         * the stored format does not depend on how blobs are named.
+         *
+         * @param name     name of the copied blob in the shard's folder. Other copied file infos may have the same name.
+         * @param metadata the Lucene file's metadata. Its length is the length of the range.
+         * @param offset   where the Lucene file starts in the copied blob
+         * @throws IllegalArgumentException if the name does not start with {@code __} or contains {@code .part}, or if the offset is
+         *                                  negative or the range would end after {@link Long#MAX_VALUE}
+         */
+        public static FileInfo inCopiedBlob(String name, StoreFileMetadata metadata, long offset) {
+            if (name.startsWith(UPLOADED_DATA_BLOB_PREFIX) == false || canonicalName(name).equals(name) == false) {
+                throw new IllegalArgumentException(
+                    "copied blob name ["
+                        + name
+                        + "] must start with ["
+                        + UPLOADED_DATA_BLOB_PREFIX
+                        + "] and must not contain [.part], or snapshot deletion could remove the blob while snapshots use it"
+                );
+            }
+            return new FileInfo(name, metadata, null, offset);
+        }
+
+        private FileInfo(String name, StoreFileMetadata metadata, @Nullable ByteSizeValue partSize, @Nullable Long offset) {
             this.name = Objects.requireNonNull(name);
             this.metadata = metadata;
+            if (offset != null) {
+                if (partSize != null) {
+                    throw new IllegalArgumentException("file [" + name + "] at offset [" + offset + "] cannot have a part size");
+                } else if (offset < 0 || offset > Long.MAX_VALUE - metadata.length()) {
+                    throw new IllegalArgumentException(
+                        "invalid offset [" + offset + "] for file [" + name + "] of length [" + metadata.length() + "]"
+                    );
+                }
+            }
+            this.offset = offset;
 
             long partBytes = Long.MAX_VALUE;
             if (partSize != null && partSize.getBytes() > 0) {
@@ -82,7 +158,12 @@ public class BlobStoreIndexShardSnapshot implements ToXContentFragment {
         }
 
         public FileInfo(StreamInput in) throws IOException {
-            this(in.readString(), new StoreFileMetadata(in), in.readOptionalWriteable(ByteSizeValue::readFrom));
+            this(
+                in.readString(),
+                new StoreFileMetadata(in),
+                in.readOptionalWriteable(ByteSizeValue::readFrom),
+                in.getTransportVersion().supports(SNAPSHOT_FILE_INFO_OFFSET) ? in.readOptionalVLong() : null
+            );
         }
 
         @Override
@@ -90,6 +171,16 @@ public class BlobStoreIndexShardSnapshot implements ToXContentFragment {
             out.writeString(name);
             metadata.writeTo(out);
             out.writeOptionalWriteable(partSize);
+            if (out.getTransportVersion().supports(SNAPSHOT_FILE_INFO_OFFSET)) {
+                out.writeOptionalVLong(offset);
+            } else if (offset != null) {
+                // A node on an older transport version cannot receive the offset, and would read the Lucene file from byte 0 of the copied
+                // blob. So refuse to send the file info. Callers must not create copied file infos until every node can read them, so this
+                // should not happen.
+                throw new IllegalStateException(
+                    "cannot send file [" + name + "] at offset [" + offset + "] to a node that does not know offsets"
+                );
+            }
         }
 
         /**
@@ -108,6 +199,13 @@ public class BlobStoreIndexShardSnapshot implements ToXContentFragment {
          * @return part name
          */
         public String partName(int part) {
+            if (offset != null) {
+                // A copied file info has no part blobs. Throw, so that a caller that does not know about copies fails instead of reading
+                // the copied blob from byte 0.
+                throw new IllegalStateException(
+                    "file [" + name + "] has no part blobs, it is a byte range at offset [" + offset + "] of a copied blob"
+                );
+            }
             if (numberOfParts > 1) {
                 return name + ".part" + part;
             } else {
@@ -201,6 +299,23 @@ public class BlobStoreIndexShardSnapshot implements ToXContentFragment {
         }
 
         /**
+         * Returns true if this is a copied file info, which means it has an offset. See the class Javadoc.
+         */
+        public boolean isCopied() {
+            return offset != null;
+        }
+
+        /**
+         * Returns where the Lucene file starts in its copied blob. Throws {@link IllegalStateException} if this is not a copied file info.
+         */
+        public long offset() {
+            if (offset == null) {
+                throw new IllegalStateException("file [" + name + "] is not in a copied blob and has no offset");
+            }
+            return offset;
+        }
+
+        /**
          * Checks if a file in a store is the same file
          *
          * @param md file in a store
@@ -214,7 +329,8 @@ public class BlobStoreIndexShardSnapshot implements ToXContentFragment {
          * Checks if a file in a store is the same file
          *
          * @param fileInfo file in a store
-         * @return true if file in a store this this file have the same checksum and length
+         * @return true if both file infos have the same blob name, part size and offset, and describe the same Lucene file with the same
+         *         checksum and length
          */
         public boolean isSame(FileInfo fileInfo) {
             if (numberOfParts != fileInfo.numberOfParts) {
@@ -235,6 +351,11 @@ public class BlobStoreIndexShardSnapshot implements ToXContentFragment {
                     return false;
                 }
             }
+            // The file infos in one copied blob share its name, so two file infos that differ only in their offset are different files. The
+            // assertions in BlobStoreIndexShardSnapshots, and SnapshotFiles#isSame when a snapshot clone is retried, rely on this.
+            if (Objects.equals(offset, fileInfo.offset) == false) {
+                return false;
+            }
             return metadata.isSame(fileInfo.metadata);
         }
 
@@ -246,6 +367,7 @@ public class BlobStoreIndexShardSnapshot implements ToXContentFragment {
         static final String WRITTEN_BY = "written_by";
         static final String META_HASH = "meta_hash";
         static final String WRITER_UUID = "writer_uuid";
+        static final String OFFSET = "offset";
 
         /**
          * Serializes file info into JSON
@@ -280,6 +402,12 @@ public class BlobStoreIndexShardSnapshot implements ToXContentFragment {
                 builder.field(WRITER_UUID, writerUuid.bytes, writerUuid.offset, writerUuid.length);
             }
 
+            // Always write the offset when there is one. Without it, a copied file info would read as an uploaded one, and a restore
+            // would read its copied blob from byte 0.
+            if (file.offset != null) {
+                builder.field(OFFSET, file.offset);
+            }
+
             builder.endObject();
         }
 
@@ -299,6 +427,7 @@ public class BlobStoreIndexShardSnapshot implements ToXContentFragment {
             String writtenBy = null;
             BytesRef metaHash = new BytesRef();
             BytesRef writerUuid = UNAVAILABLE_WRITER_UUID;
+            Long offset = null;
             XContentParserUtils.ensureExpectedToken(token, XContentParser.Token.START_OBJECT, parser);
             String currentFieldName;
             while ((currentFieldName = parser.nextFieldName()) != null) {
@@ -326,6 +455,7 @@ public class BlobStoreIndexShardSnapshot implements ToXContentFragment {
                             throw new ElasticsearchParseException("invalid (empty) writer uuid");
                         }
                     }
+                    case OFFSET -> offset = parser.longValue();
                     default -> XContentParserUtils.throwUnknownField(currentFieldName, parser);
                 }
             }
@@ -348,7 +478,21 @@ public class BlobStoreIndexShardSnapshot implements ToXContentFragment {
             } catch (Exception e) {
                 throw new ElasticsearchParseException("invalid written_by [" + writtenBy + "]");
             }
-            return new FileInfo(name, new StoreFileMetadata(physicalName, length, checksum, writtenBy, metaHash, writerUuid), partSize);
+            // Check the offset as the constructor does, but throw a parse error. The offset must be a valid position, and a copied file
+            // info cannot also have a part size, because it is one range of bytes.
+            if (offset != null) {
+                if (offset < 0 || offset > Long.MAX_VALUE - length) {
+                    throw new ElasticsearchParseException("invalid offset [" + offset + "] for file [" + name + "]");
+                } else if (partSize != null) {
+                    throw new ElasticsearchParseException("file [" + name + "] at offset [" + offset + "] cannot have a part size");
+                }
+            }
+            return new FileInfo(
+                name,
+                new StoreFileMetadata(physicalName, length, checksum, writtenBy, metaHash, writerUuid),
+                partSize,
+                offset
+            );
         }
 
         @Override
@@ -363,6 +507,7 @@ public class BlobStoreIndexShardSnapshot implements ToXContentFragment {
                 + partBytes
                 + ", metadata: "
                 + metadata
+                + (offset == null ? "" : ", offset: " + offset)
                 + "]";
         }
     }

@@ -20,6 +20,23 @@ pay          | integer      | salary        | renamed        | null
 double_pay   | integer      | null          | computed       | null
 ;
 
+describeDatasetThroughFork
+required_capability: dataset_in_from_command
+required_capability: describe_command
+required_capability: fork_v9
+dataset: employees_no_mv: "{{employees_no_mv}}"
+
+FROM employees_no_mv
+| FORK (WHERE true) (WHERE true)
+| KEEP emp_no, first_name
+| DESCRIBE
+| KEEP name, field, origin;
+
+name:keyword | field:keyword | origin:keyword
+emp_no       | emp_no        | dataset
+first_name   | first_name    | dataset
+;
+
 describeDatasetFileMetadata
 required_capability: dataset_in_from_command
 required_capability: describe_command

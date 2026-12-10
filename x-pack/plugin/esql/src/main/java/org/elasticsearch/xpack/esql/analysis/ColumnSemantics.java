@@ -99,7 +99,8 @@ public final class ColumnSemantics {
                 columns.put(attribute.id(), attribute);
             }
         });
-        followAliases(plan, columns, (a, b) -> a.equals(b) ? a : null);
+        // Like FieldSemantics#merge: branches agree when they read the same column, whatever their ids.
+        followAliases(plan, columns, (a, b) -> a.name().equals(b.name()) ? a : null);
         return columns;
     }
 

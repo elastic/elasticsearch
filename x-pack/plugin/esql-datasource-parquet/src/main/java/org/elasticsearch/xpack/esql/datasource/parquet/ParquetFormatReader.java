@@ -3519,7 +3519,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             externalIoThreads,
             dictUseful,
             bloomUseful,
-            dictionaryColumns
+            dictionaryColumns,
+            statsSurvivors
         );
         boolean metadataHandedOff = false;
         try {

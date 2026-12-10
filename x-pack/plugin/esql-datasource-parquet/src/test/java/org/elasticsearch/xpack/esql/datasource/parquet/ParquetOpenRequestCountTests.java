@@ -168,10 +168,9 @@ public class ParquetOpenRequestCountTests extends ESTestCase {
     }
 
     /**
-     * All-MISS: no dictionary or bloom preload. Page-index GETs may still fire
-     * ({@code elastic/esql-planning#2852}).
+     * All-MISS: no dictionary, bloom, page-index or data GET once the footer is cached.
      */
-    public void testAllMissFileIssuesNoDictBloomPreloadGet() throws Exception {
+    public void testAllMissFileIssuesNoGetAfterFooter() throws Exception {
         byte[] file = vpcFile();
         // Eq on dict-encoded action would be dictionary-useful if STATISTICS admitted the group.
         OpenResult result = open(
@@ -186,6 +185,7 @@ public class ParquetOpenRequestCountTests extends ESTestCase {
         assertEquals(result.status().rowGroupsTotal(), result.status().rowGroupsDictionaryFilterSkipped());
         assertEquals(0L, result.syncGets());
         assertNoDictBloomOnlyGets(result, "all-MISS must not pre-warm dictionary or bloom pages");
+        assertEquals("all-MISS must not fetch page indexes or data " + describeRanges(result.asyncRanges()), 0, result.getsAfterDrain());
     }
 
     /**

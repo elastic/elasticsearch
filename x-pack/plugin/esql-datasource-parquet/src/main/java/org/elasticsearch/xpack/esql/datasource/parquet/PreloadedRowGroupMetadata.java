@@ -384,17 +384,6 @@ final class PreloadedRowGroupMetadata implements Releasable {
         );
     }
 
-    /**
-     * Same as the no-mask preload, with per-row-group flags for dictionary and bloom pre-warm.
-     * A {@code null} mask means every row group (today's behaviour). A {@code false} bit skips
-     * dictionary / bloom ranges for that group; ColumnIndex and OffsetIndex ranges are unchanged
-     * (skipping page-index GETs for STATISTICS-MISS groups is a follow-up).
-     *
-     * @param dictUseful  per-row-group dictionary pre-warm, or {@code null} for every group
-     * @param bloomUseful per-row-group bloom pre-warm, or {@code null} for every group
-     * @param dictionaryColumns per-row-group columns whose dictionary pages are fetched, or
-     *                          {@code null} for every predicate column. An empty set fetches none.
-     */
     static PreloadedRowGroupMetadata preload(
         ParquetFileReader reader,
         StorageObject storageObject,
@@ -410,6 +399,56 @@ final class PreloadedRowGroupMetadata implements Releasable {
         @Nullable boolean[] dictUseful,
         @Nullable boolean[] bloomUseful,
         @Nullable List<Set<String>> dictionaryColumns
+    ) {
+        return preload(
+            reader,
+            storageObject,
+            predicateColumnPaths,
+            columnIndexPaths,
+            offsetIndexPaths,
+            offsetIndexRowGroupLimit,
+            breaker,
+            ioWatermark,
+            footerBytes,
+            coalescedJoinTimeoutMs,
+            externalIoThreads,
+            dictUseful,
+            bloomUseful,
+            dictionaryColumns,
+            null
+        );
+    }
+
+    /**
+     * Same as the no-mask preload, with per-row-group flags for dictionary and bloom pre-warm
+     * and for the page indexes. A {@code null} mask means every row group (today's behaviour).
+     * A {@code false} bit in {@code dictUseful} / {@code bloomUseful} skips dictionary / bloom
+     * ranges for that group. A {@code false} bit in {@code rowGroupSurvives} skips every range for
+     * that group, ColumnIndex and OffsetIndex included: the group was already dropped by
+     * STATISTICS, so nothing reads its page indexes.
+     *
+     * @param dictUseful  per-row-group dictionary pre-warm, or {@code null} for every group
+     * @param bloomUseful per-row-group bloom pre-warm, or {@code null} for every group
+     * @param dictionaryColumns per-row-group columns whose dictionary pages are fetched, or
+     *                          {@code null} for every predicate column. An empty set fetches none.
+     * @param rowGroupSurvives per-row-group STATISTICS survivors, or {@code null} for every group
+     */
+    static PreloadedRowGroupMetadata preload(
+        ParquetFileReader reader,
+        StorageObject storageObject,
+        Set<String> predicateColumnPaths,
+        Set<String> columnIndexPaths,
+        Set<String> offsetIndexPaths,
+        int offsetIndexRowGroupLimit,
+        CircuitBreaker breaker,
+        @Nullable ParquetIoWatermark ioWatermark,
+        @Nullable FooterByteCache footerBytes,
+        long coalescedJoinTimeoutMs,
+        int externalIoThreads,
+        @Nullable boolean[] dictUseful,
+        @Nullable boolean[] bloomUseful,
+        @Nullable List<Set<String>> dictionaryColumns,
+        @Nullable boolean[] rowGroupSurvives
     ) {
         List<BlockMetaData> rowGroups = reader.getRowGroups();
         if (rowGroups.isEmpty()) {
@@ -433,7 +472,8 @@ final class PreloadedRowGroupMetadata implements Releasable {
                     externalIoThreads,
                     dictUseful,
                     bloomUseful,
-                    dictionaryColumns
+                    dictionaryColumns,
+                    rowGroupSurvives
                 );
             } catch (ElasticsearchTimeoutException e) {
                 throw e;
@@ -441,7 +481,7 @@ final class PreloadedRowGroupMetadata implements Releasable {
                 logger.debug("Coalesced metadata preload failed, falling back to sequential: {}", e.getMessage());
             }
         }
-        return preloadSequential(reader, rowGroups, columnIndexPaths, offsetIndexPaths, offsetIndexRowGroupLimit);
+        return preloadSequential(reader, rowGroups, columnIndexPaths, offsetIndexPaths, offsetIndexRowGroupLimit, rowGroupSurvives);
     }
 
     /**
@@ -488,13 +528,17 @@ final class PreloadedRowGroupMetadata implements Releasable {
         int externalIoThreads,
         @Nullable boolean[] dictUseful,
         @Nullable boolean[] bloomUseful,
-        @Nullable List<Set<String>> dictionaryColumns
+        @Nullable List<Set<String>> dictionaryColumns,
+        @Nullable boolean[] rowGroupSurvives
     ) {
         List<CoalescedRangeReader.ByteRange> ranges = new ArrayList<>();
         List<RangeMeta> rangeMetas = new ArrayList<>();
 
         boolean fetchPreWarm = predicateColumnPaths != null && predicateColumnPaths.isEmpty() == false;
         for (int rgIdx = 0; rgIdx < rowGroups.size(); rgIdx++) {
+            if (maskAllows(rowGroupSurvives, rgIdx) == false) {
+                continue;
+            }
             BlockMetaData block = rowGroups.get(rgIdx);
             boolean dictForRg = maskAllows(dictUseful, rgIdx);
             boolean bloomForRg = maskAllows(bloomUseful, rgIdx);
@@ -774,8 +818,8 @@ final class PreloadedRowGroupMetadata implements Releasable {
 
     /**
      * {@code true} when {@code mask} is {@code null} (today: preload every row group) or
-     * {@code mask[rgIdx]} is {@code true}. A {@code false} bit skips dictionary / bloom ranges
-     * for that group; index ranges are decided separately.
+     * {@code mask[rgIdx]} is {@code true}. A {@code false} bit skips the ranges that mask governs
+     * for that group.
      */
     private static boolean maskAllows(@Nullable boolean[] mask, int rgIdx) {
         return mask == null || mask[rgIdx];
@@ -945,19 +989,24 @@ final class PreloadedRowGroupMetadata implements Releasable {
      *
      * <p>Does not fetch dictionary pages or bloom filters. {@code computeSurvivingRowGroups} then
      * drops those levels because {@code preWarmedChunks} is empty, so the unhappy path cannot
-     * reintroduce dict/bloom GETs. Masks are unused here for that reason.
+     * reintroduce dict/bloom GETs. Only {@code rowGroupSurvives} is honoured here, so a group
+     * STATISTICS already dropped does not get its page indexes read either.
      */
     private static PreloadedRowGroupMetadata preloadSequential(
         ParquetFileReader reader,
         List<BlockMetaData> rowGroups,
         Set<String> columnIndexPaths,
         Set<String> offsetIndexPaths,
-        int offsetIndexRowGroupLimit
+        int offsetIndexRowGroupLimit,
+        @Nullable boolean[] rowGroupSurvives
     ) {
         Map<String, ColumnIndex> columnIndexes = new HashMap<>();
         Map<String, OffsetIndex> offsetIndexes = new HashMap<>();
 
         for (int rgIdx = 0; rgIdx < rowGroups.size(); rgIdx++) {
+            if (maskAllows(rowGroupSurvives, rgIdx) == false) {
+                continue;
+            }
             BlockMetaData block = rowGroups.get(rgIdx);
             for (ColumnChunkMetaData col : block.getColumns()) {
                 String path = col.getPath().toDotString();

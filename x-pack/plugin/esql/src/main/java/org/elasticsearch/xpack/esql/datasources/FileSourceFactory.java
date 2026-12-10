@@ -19,6 +19,8 @@ import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.util.Check;
@@ -43,6 +45,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.ListingHint;
 import org.elasticsearch.xpack.esql.datasources.spi.QueryAdmission;
+import org.elasticsearch.xpack.esql.datasources.spi.RelatedFileReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorFactoryProvider;
@@ -79,6 +82,7 @@ import java.util.function.Supplier;
  */
 final class FileSourceFactory implements ExternalSourceFactory {
 
+    private static final Logger logger = LogManager.getLogger(FileSourceFactory.class);
     private static final DeprecationLogger deprecationLogger = DeprecationLogger.getLogger(FileSourceFactory.class);
 
     static final String CONFIG_FORMAT = "format";
@@ -701,6 +705,19 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     onClose = lease == null ? budgeted : () -> IOUtils.close(budgeted, lease);
                 }
 
+                if (format instanceof RelatedFileReader related) {
+                    StorageProvider readStorage = storage;
+                    format = related.withRelatedObjects((child, knownLength) -> {
+                        localFileAccess.check(child);
+                        if (DatasetConfigResolver.isWithin(child, path) == false) {
+                            throw new IOException("Related object is outside the dataset resource");
+                        }
+                        StorageObject object = knownLength >= 0 ? readStorage.newObject(child, knownLength) : readStorage.newObject(child);
+                        attachStorageMetrics(object);
+                        return object;
+                    });
+                }
+
                 // Read/parse pool: the dedicated esql_external_io pool (blocking opens + parser workers), falling back to
                 // the compute pool when no distinct file-read pool is wired. The producer/drain loop runs on the compute
                 // pool (context.executor(), esql_worker) instead — see AsyncExternalSourceOperatorFactory — so a full
@@ -889,6 +906,14 @@ final class FileSourceFactory implements ExternalSourceFactory {
     /** Metadata/config for one listed object: dataset reader plus this object's wrap. */
     private FormatReader readerForListedObject(String location, String objectName, Map<String, Object> config) {
         return formatRegistry.readerForListedObject(location, objectName, config);
+    }
+
+    private void attachStorageMetrics(StorageObject object) {
+        try {
+            object.attachMetrics(externalSourceMetrics, object.path().scheme());
+        } catch (Exception e) {
+            logger.trace(() -> "telemetry: attachMetrics failed for " + object, e);
+        }
     }
 
     private static String datasetResource(SourceOperatorContext context) {

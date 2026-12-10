@@ -75,6 +75,12 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
     /** Size of a stream's refill buffer. */
     static final int STREAM_BUFFER_SIZE = 256 * 1024;
 
+    /**
+     * The first refill of a stream reads this much, and each refill after doubles it up to {@link #STREAM_BUFFER_SIZE}: a reader that
+     * stops after a few kilobytes, as a record-boundary probe does, fetches a few kilobytes, as it would without the cache.
+     */
+    static final int FIRST_STREAM_CHUNK = 16 * 1024;
+
     private final StorageObject delegate;
     private final ByteCachedStorageProvider provider;
     private final DatasetByteCache cache;
@@ -722,14 +728,15 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
     // === streams ===
 
     /**
-     * A stream over a span of the object that refills a heap buffer from the cache. The first refill in a region claims the rest of the
-     * region inside the span as one gap, and every gap is filled from one {@link FillSource} kept for the stream's life, so a cold
-     * stream makes the one request it would have made without the cache.
+     * A stream over a span of the object that refills a heap buffer from the cache. Each refill fills only what it hands back, from one
+     * {@link FillSource} kept for the stream's life, so a cold stream makes the one request it would have made without the cache and
+     * fetches only what its reader reads.
      */
     private final class CachedStream extends InputStream {
         private final ByteCacheKey key;
         private final long end;
         private final ByteBuffer buffer = ByteBuffer.allocate(STREAM_BUFFER_SIZE).limit(0);
+        private int chunk = FIRST_STREAM_CHUNK;
         private final Waits waitsOfThisStream = new Waits();
         private final FillSource source;
         private long position;
@@ -805,12 +812,11 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
         private boolean refill() throws IOException {
             long regionSize = cache.service().getRegionSize();
             long regionEnd = (position / regionSize + 1) * regionSize;
-            long readEnd = Math.min(Math.min(position + buffer.capacity(), regionEnd), end);
+            long readEnd = Math.min(Math.min(position + chunk, regionEnd), end);
+            // Only what this refill hands back is fetched, widened to whole pages, never the rest of the region: a reader that stops
+            // early has fetched what it read.
             long writeStart = BlobCacheUtils.roundDownToAlignedSize(position, SharedBytes.PAGE_SIZE);
-            long writeEnd = Math.min(
-                Math.min(regionEnd, BlobCacheUtils.roundUpToAlignedSize(end, SharedBytes.PAGE_SIZE)),
-                key.fileLength()
-            );
+            long writeEnd = Math.min(BlobCacheUtils.roundUpToAlignedSize(readEnd, SharedBytes.PAGE_SIZE), key.fileLength());
             buffer.clear();
             if (source.spent()) {
                 // This stream's one request could not go on and cannot be opened again: the rest of the span is read without the
@@ -832,6 +838,7 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
                 buffer.flip();
                 position += n;
                 refilled = true;
+                chunk = Math.min(chunk * 2, buffer.capacity());
                 return true;
             } catch (CacheUnavailableException e) {
                 buffer.limit(0);

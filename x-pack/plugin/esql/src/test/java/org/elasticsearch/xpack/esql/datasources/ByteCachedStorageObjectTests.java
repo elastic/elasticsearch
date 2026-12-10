@@ -13,6 +13,7 @@ import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.blobcache.BlobCacheMetrics;
 import org.elasticsearch.blobcache.shared.DefaultEvictionPolicy;
 import org.elasticsearch.blobcache.shared.SharedBlobCacheService;
+import org.elasticsearch.blobcache.shared.SharedBytes;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
@@ -47,9 +48,11 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.elasticsearch.node.Node.NODE_NAME_SETTING;
 
 /**
@@ -187,6 +190,29 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         assertEquals("the fill's heap reservation is released once, after its last buffer", 0L, cache.fillHeapInUse());
         assertArrayEquals(slice(content, 1000, 9000), readAsync(object, 1000, 9000));
         assertEquals("the second read is a hit", 1, store.fetches.get());
+    }
+
+    /**
+     * A reader that stops after a few kilobytes of a long cold stream, as a record-boundary probe does, fetches a few kilobytes, not the
+     * rest of the region.
+     */
+    public void testColdStreamReadBrieflyFetchesWhatItReads() throws Exception {
+        startCache(EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        FakeStore store = new FakeStore();
+        int size = 4 * REGION_SIZE;
+        byte[] content = store.put("s3://bucket/probe.csv", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/probe.csv"));
+
+        long start = 1000;
+        try (InputStream in = object.newStream(start, size - start)) {
+            assertArrayEquals(slice(content, start, 8192), in.readNBytes(8192));
+        }
+        assertEquals(1, store.fetches.get());
+        assertThat(
+            "a probe-sized read fetches its first chunk, widened to whole pages",
+            store.bytesRead.get(),
+            lessThanOrEqualTo((long) ByteCachedStorageObject.FIRST_STREAM_CHUNK + 2 * SharedBytes.PAGE_SIZE)
+        );
     }
 
     /** A cold stream whose middle another read already cached reads through that part: one request, as without the cache. */
@@ -528,7 +554,11 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
             assertArrayEquals(slice(content, 0, 100), in.readNBytes(100));
             assertEquals("the first refill fetched the first region", 1, store.fetches.get());
             InputStream bypass = ResumeBypassingStorageObject.withoutResume(object, in);
-            assertArrayEquals(slice(content, 100, REGION_SIZE - 100), bypass.readAllBytes());
+            assertArrayEquals(
+                "the first refill holds its first chunk",
+                slice(content, 100, ByteCachedStorageObject.FIRST_STREAM_CHUNK - 100),
+                bypass.readAllBytes()
+            );
             assertEquals("the bypass reached no store", 1, store.fetches.get());
         }
     }
@@ -567,6 +597,8 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         final Map<String, byte[]> contents = new ConcurrentHashMap<>();
         final Map<String, String> versions = new ConcurrentHashMap<>();
         final AtomicInteger fetches = new AtomicInteger();
+        /** The bytes readers took from the store's streams. */
+        final AtomicLong bytesRead = new AtomicLong();
         final List<Consumer<Exception>> parked = new CopyOnWriteArrayList<>();
         final CountDownLatch streamParked = new CountDownLatch(1);
         volatile boolean parkAsync;
@@ -704,6 +736,9 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
                 @Override
                 public synchronized int read(byte[] b, int off, int len) {
                     int n = super.read(b, off, len);
+                    if (n > 0) {
+                        store.bytesRead.addAndGet(n);
+                    }
                     if (n > 0 && available() == 0) {
                         store.onStreamDrained.run();
                     }

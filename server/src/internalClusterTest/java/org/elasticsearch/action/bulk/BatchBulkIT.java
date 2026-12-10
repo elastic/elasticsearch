@@ -4988,7 +4988,8 @@ public class BatchBulkIT extends ESIntegTestCase {
             final Map<String, Object> expected = new LinkedHashMap<>(sourceOf(sequential, id));
             if (id.equals("too_big_for_long")) {
                 // The encoder holds a number too large for a long as a string, so the batch and the fallback row path give it back as
-                // text where the JSON gives a number. Until the encoder tells the two apart, the value is compared by its digits.
+                // text where the JSON gives a number. Until the encoder tells the two apart
+                // (https://github.com/elastic/elasticsearch/issues/169525), the value is compared by its digits.
                 expected.computeIfPresent("n_long", (field, value) -> value.toString());
             }
             assertThat("_source of [" + id + "]", sourceOf(batched, id), equalTo(expected));

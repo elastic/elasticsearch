@@ -232,7 +232,7 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
      * {@code TransportShardBulkAction} parses a batch that falls back: each document in place from its row of the batch, with
      * {@code SourceRowXContentParser}, instead of from its JSON bytes. Use it where the two parses differ, so that the batch path is
      * held to what a fallback of the same documents indexes. The known differences are that a number too large for a long is a string
-     * in a row, and that a floating point number is a double however the mapper reads it.
+     * in a row (https://github.com/elastic/elasticsearch/issues/169525), and that a floating point number is a double however the mapper reads it.
      */
     protected final void assertColumnarMatchesRowPath(
         XContentBuilder mapping,

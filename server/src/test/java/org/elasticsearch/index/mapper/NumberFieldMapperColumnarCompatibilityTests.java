@@ -907,7 +907,8 @@ public class NumberFieldMapperColumnarCompatibilityTests extends AbstractColumna
 
     /**
      * A number too large for a long is a string in the column, as is a quoted one, so the batch treats the two alike, as the fallback
-     * row path does. The JSON path would keep the number as a number in synthetic source; the encoder cannot yet tell the two apart.
+     * row path does. The JSON path would keep the number as a number in synthetic source; the encoder cannot yet tell the two apart
+     * (https://github.com/elastic/elasticsearch/issues/169525).
      */
     public void testLongField_ignoreMalformedBigIntegerToken() throws IOException {
         assertColumnarMatchesRowPath(

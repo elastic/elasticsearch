@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
@@ -117,6 +118,71 @@ public class ProfilePhaseIT extends AbstractEsqlIntegTestCase {
         }
         assertThat(phases.indexOf(approximationPhases.getLast()), lessThan(phases.indexOf("subplan-0")));
         assertThat(phases, hasSize(approximationPhases.size() + 2));
+    }
+
+    /**
+     * The same subquery in two filters runs in one phase, and both filters get its result. The second one would have been
+     * {@code subplan-1}.
+     */
+    public void testSameSubqueryRunsInOnePhase() {
+        createIndex();
+        String query = """
+            FROM emps
+            | WHERE id IN (FROM emps | WHERE id < 5 | KEEP id)
+            | WHERE lang NOT IN (FROM emps | WHERE id < 5 | KEEP id)
+            | KEEP id
+            | SORT id
+            """;
+        assertThat(phases(profile(query)), contains("subplan-0", "main"));
+        // lang is id % 3, so only the multiple of 3 has a lang that is not one of the ids below 5
+        try (EsqlQueryResponse response = run(EsqlQueryRequest.syncEsqlQueryRequest(query))) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of(3))));
+        }
+    }
+
+    /**
+     * Subqueries that differ each run in a phase of their own.
+     */
+    public void testDifferentSubqueriesRunInTheirOwnPhases() {
+        createIndex();
+        EsqlQueryResponse.Profile profile = profile("""
+            FROM emps
+            | WHERE id IN (FROM emps | WHERE id < 5 | KEEP id)
+            | WHERE lang NOT IN (FROM emps | WHERE id < 6 | KEEP id)
+            | KEEP id
+            """);
+        assertThat(phases(profile), contains("subplan-0", "subplan-1", "main"));
+    }
+
+    /**
+     * The branches of a {@code FORK} that filter on the same subquery share its result.
+     */
+    public void testSameSubqueryInForkBranchesRunsInOnePhase() {
+        createIndex();
+        String query = """
+            FROM emps
+            | FORK (WHERE id IN (FROM emps | WHERE id < 5 | KEEP id))
+                   (WHERE id NOT IN (FROM emps | WHERE id < 5 | KEEP id) | EVAL lang = -1)
+            | STATS c = COUNT(*) BY lang
+            | SORT lang
+            """;
+        assertThat(phases(profile(query)), contains("subplan-0", "main"));
+        try (EsqlQueryResponse response = run(EsqlQueryRequest.syncEsqlQueryRequest(query))) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of(6L, -1), List.of(1L, 0), List.of(2L, 1), List.of(1L, 2))));
+        }
+    }
+
+    /**
+     * The phases of the drivers, in the order the phases ran.
+     */
+    private static List<String> phases(EsqlQueryResponse.Profile profile) {
+        List<String> phases = new ArrayList<>();
+        for (DriverProfile driver : profile.drivers()) {
+            if (phases.contains(driver.phase()) == false) {
+                phases.add(driver.phase());
+            }
+        }
+        return phases;
     }
 
     private void createIndex() {

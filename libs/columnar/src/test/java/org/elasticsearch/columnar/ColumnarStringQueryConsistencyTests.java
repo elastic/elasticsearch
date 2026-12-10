@@ -146,7 +146,11 @@ public class ColumnarStringQueryConsistencyTests extends ESTestCase {
             final int slots = multiValued && random().nextInt(4) == 0 ? between(0, 3) : 1;
             docs[d] = new String[slots];
             for (int s = 0; s < slots; s++) {
-                docs[d][s] = nulls && random().nextInt(6) == 0 ? null : s == 0 ? current : randomFrom(VOCABULARY);
+                if (nulls && random().nextInt(6) == 0) {
+                    docs[d][s] = null;
+                } else {
+                    docs[d][s] = s == 0 ? current : randomFrom(VOCABULARY);
+                }
             }
         }
         final DictionaryPolicy policy = randomFrom(DictionaryPolicy.NONE, new DictionaryPolicy(512 * 1024, 0.5, 0.2));

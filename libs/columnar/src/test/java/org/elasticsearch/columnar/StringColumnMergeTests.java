@@ -133,9 +133,13 @@ public class StringColumnMergeTests extends ESTestCase {
                 };
                 // A slot count that varies with the shape, so the merge meets multi-valued documents beside
                 // single-valued ones under every layout above.
-                values[d] = d % 7 != 2 ? new String[] { value }
-                    : nulls ? new String[] { value, value + "-b", null }
-                    : new String[] { value, value + "-b" };
+                if (d % 7 != 2) {
+                    values[d] = new String[] { value };
+                } else if (nulls) {
+                    values[d] = new String[] { value, value + "-b", null };
+                } else {
+                    values[d] = new String[] { value, value + "-b" };
+                }
             }
             return values;
         });
@@ -292,9 +296,13 @@ public class StringColumnMergeTests extends ESTestCase {
         final int numDocs = 300;
         final String[][] values = new String[numDocs][];
         for (int d = 0; d < numDocs; d++) {
-            values[d] = d % 5 == 0
-                ? new String[] { "distinct-" + d, nulls ? null : "second-" + d }
-                : new String[] { "value-" + d + "-" + randomAlphaOfLength(8) };
+            if (d % 5 != 0) {
+                values[d] = new String[] { "value-" + d + "-" + randomAlphaOfLength(8) };
+            } else if (nulls) {
+                values[d] = new String[] { "distinct-" + d, null };
+            } else {
+                values[d] = new String[] { "distinct-" + d, "second-" + d };
+            }
         }
         final FieldType type = columnarBinaryFieldType();
         try (Directory real = newDirectory()) {

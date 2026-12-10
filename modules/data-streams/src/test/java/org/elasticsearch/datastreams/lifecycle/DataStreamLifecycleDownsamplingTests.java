@@ -50,7 +50,6 @@ import static org.elasticsearch.cluster.metadata.IndexMetadata.DownsampleTaskSta
 import static org.elasticsearch.datastreams.DataStreamsPlugin.LIFECYCLE_CUSTOM_INDEX_METADATA_KEY;
 import static org.elasticsearch.datastreams.lifecycle.DataStreamLifecycleFixtures.createDataStream;
 import static org.elasticsearch.datastreams.lifecycle.DataStreamLifecycleService.DEFAULT_MAX_DOWNSAMPLING_INDICES_IN_PROGRESS_PER_DATA_STREAM;
-import static org.elasticsearch.datastreams.lifecycle.DataStreamLifecycleService.DOWNSAMPLED_INDEX_PREFIX;
 import static org.elasticsearch.datastreams.lifecycle.DataStreamLifecycleService.FORCE_MERGE_COMPLETED_TIMESTAMP_METADATA_KEY;
 import static org.elasticsearch.datastreams.lifecycle.DataStreamLifecycleService.ONE_HUNDRED_MB;
 import static org.elasticsearch.datastreams.lifecycle.DataStreamLifecycleService.TARGET_MERGE_FACTOR_VALUE;
@@ -145,7 +144,6 @@ public class DataStreamLifecycleDownsamplingTests extends DataStreamLifecycleSer
         assertThat(clientSeenRequests.get(1), instanceOf(DownsampleAction.Request.class));
 
         String downsampleIndexName = DownsampleConfig.generateDownsampleIndexName(
-            DOWNSAMPLED_INDEX_PREFIX,
             state.metadata().getProject(projectId).index(firstGenIndex),
             new DateHistogramInterval("5m")
         );
@@ -271,7 +269,6 @@ public class DataStreamLifecycleDownsamplingTests extends DataStreamLifecycleSer
 
         // add another index to the cluster state that clashes with the expected downsample index name for the configured round
         String downsampleIndexName = DownsampleConfig.generateDownsampleIndexName(
-            DOWNSAMPLED_INDEX_PREFIX,
             state.metadata().getProject(projectId).index(firstGenIndexName),
             new DateHistogramInterval("5m")
         );
@@ -520,7 +517,6 @@ public class DataStreamLifecycleDownsamplingTests extends DataStreamLifecycleSer
         // Add downsample index with STARTED status (simulating an in-progress task with no persistent task entry,
         // e.g. after a master failover)
         String downsampleIndexName = DownsampleConfig.generateDownsampleIndexName(
-            DOWNSAMPLED_INDEX_PREFIX,
             initialProject.index(backingIndex),
             new DateHistogramInterval("5m")
         );
@@ -587,11 +583,7 @@ public class DataStreamLifecycleDownsamplingTests extends DataStreamLifecycleSer
         ClusterBlocks.Builder blocks = ClusterBlocks.builder();
         markReadOnlyAndForceMerged(updatedProjectBuilder, blocks, projectId, initialProject.index(backingIndex));
 
-        String downsampleIndexName = DownsampleConfig.generateDownsampleIndexName(
-            DOWNSAMPLED_INDEX_PREFIX,
-            initialProject.index(backingIndex),
-            interval
-        );
+        String downsampleIndexName = DownsampleConfig.generateDownsampleIndexName(initialProject.index(backingIndex), interval);
         updatedProjectBuilder.put(
             IndexMetadata.builder(downsampleIndexName)
                 .settings(
@@ -653,7 +645,6 @@ public class DataStreamLifecycleDownsamplingTests extends DataStreamLifecycleSer
 
         // Add downsample index with SUCCESS status (complete, not yet in the data stream)
         String downsampleIndexName = DownsampleConfig.generateDownsampleIndexName(
-            DOWNSAMPLED_INDEX_PREFIX,
             initialProject.index(backingIndex),
             new DateHistogramInterval("5m")
         );

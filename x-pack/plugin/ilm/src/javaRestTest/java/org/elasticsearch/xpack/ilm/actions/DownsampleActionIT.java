@@ -708,7 +708,7 @@ public class DownsampleActionIT extends IlmESRestTestCase {
 
         // Create the downsample index of an unrelated index, using the name that ILM will generate for our index
         String otherIndex = "other-" + randomAlphaOfLength(10).toLowerCase(Locale.ROOT);
-        String targetIndex = DownsampleAction.DOWNSAMPLED_INDEX_PREFIX + fixedInterval + "-" + index;
+        String targetIndex = DownsampleConfig.DOWNSAMPLED_INDEX_PREFIX + fixedInterval + "-" + index;
         createIndex(otherIndex, "alias-other-" + randomAlphaOfLength(5), null, true);
         index(client(), otherIndex, true, null, "@timestamp", "2020-01-01T05:10:00Z", "volume", 11.0, "metricset", randomAlphaOfLength(5));
         assertOK(client().performRequest(new Request("PUT", "/" + otherIndex + "/_block/write")));
@@ -762,7 +762,7 @@ public class DownsampleActionIT extends IlmESRestTestCase {
     public static String getRollupIndexName(RestClient client, String originalIndexName, DateHistogramInterval fixedInterval)
         throws IOException {
         String endpoint = "/"
-            + DownsampleAction.DOWNSAMPLED_INDEX_PREFIX
+            + DownsampleConfig.DOWNSAMPLED_INDEX_PREFIX
             + fixedInterval
             + "-"
             + originalIndexName

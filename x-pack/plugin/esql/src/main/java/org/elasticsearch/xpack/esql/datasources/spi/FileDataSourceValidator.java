@@ -178,7 +178,7 @@ public class FileDataSourceValidator implements DataSourceValidator {
     /** Whether the storage configuration planning passed on for a dataset asks for the cache. */
     public static boolean cacheRequested(Map<String, ?> storageConfig) {
         Object value = storageConfig == null ? null : storageConfig.get(CACHE_SETTING);
-        return Boolean.TRUE.equals(value) || (value instanceof String s && Boolean.parseBoolean(s.trim().toLowerCase(Locale.ROOT)));
+        return Boolean.TRUE.equals(value) || (value instanceof String s && "true".equals(s.trim().toLowerCase(Locale.ROOT)));
     }
 
     static {
@@ -576,7 +576,7 @@ public class FileDataSourceValidator implements DataSourceValidator {
         if (value instanceof String s) {
             String normalized = s.trim().toLowerCase(Locale.ROOT);
             if (normalized.equals("true") || normalized.equals("false")) {
-                return Boolean.valueOf(normalized);
+                return normalized.equals("true");
             }
         }
         throw new ValidationException().addValidationError(

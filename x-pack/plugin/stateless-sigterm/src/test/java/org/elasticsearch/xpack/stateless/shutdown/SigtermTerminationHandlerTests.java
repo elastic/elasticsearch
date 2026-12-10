@@ -87,8 +87,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 public class SigtermTerminationHandlerTests extends ESTestCase {
-    private static final TimeValue DEFAULT_LINGERING_NODE_WARN_THRESHOLD = StatelessSigtermPlugin.LINGERING_NODE_WARN_THRESHOLD_SETTING
-        .getDefault(Settings.EMPTY);
+    private static final TimeValue DEFAULT_LINGERING_NODE_WARN_THRESHOLD = LingeringNodeWatchdog.WARN_THRESHOLD_SETTING.getDefault(
+        Settings.EMPTY
+    );
 
     ThreadPool threadPool;
 
@@ -106,8 +107,15 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
      * Production runs the lingering node warning on its own timer thread. Tests run it on a thread pool instead, so that it uses
      * deterministic time or is dropped when the test terminates the pool, and no thread outlives the test.
      */
-    private static BiConsumer<Runnable, TimeValue> watchdogOn(ThreadPool pool) {
-        return (command, delay) -> pool.schedule(command, delay, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+    private static LingeringNodeWatchdog watchdogOn(ThreadPool pool) {
+        return watchdogOn(pool, DEFAULT_LINGERING_NODE_WARN_THRESHOLD);
+    }
+
+    private static LingeringNodeWatchdog watchdogOn(ThreadPool pool, TimeValue warnThreshold) {
+        return new LingeringNodeWatchdog(
+            warnThreshold,
+            (command, delay) -> pool.schedule(command, delay, EsExecutors.DIRECT_EXECUTOR_SERVICE)
+        );
     }
 
     @TestLogging(
@@ -189,8 +197,7 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
                 timeout,
                 nodeId,
                 new SigtermShutdownMetrics(meterRegistry),
-                watchdogOn(threadPool),
-                DEFAULT_LINGERING_NODE_WARN_THRESHOLD
+                watchdogOn(threadPool)
             ).handleTermination();
 
             mockLog.assertAllExpectationsMatched();
@@ -228,8 +235,7 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
             timeout,
             nodeId,
             new SigtermShutdownMetrics(meterRegistry),
-            watchdogOn(threadPool),
-            DEFAULT_LINGERING_NODE_WARN_THRESHOLD
+            watchdogOn(threadPool)
         ).handleTermination();
         assertThat(outcome, equalTo(TerminationHandler.Outcome.NOT_READY));
 
@@ -275,8 +281,7 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
             timeout,
             nodeId,
             new SigtermShutdownMetrics(meterRegistry),
-            watchdogOn(threadPool),
-            DEFAULT_LINGERING_NODE_WARN_THRESHOLD
+            watchdogOn(threadPool)
         ).handleTermination();
         assertThat(outcome, equalTo(TerminationHandler.Outcome.NOT_READY));
 
@@ -362,8 +367,7 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
             timeout,
             nodeId,
             new SigtermShutdownMetrics(meterRegistry),
-            watchdogOn(threadPool),
-            DEFAULT_LINGERING_NODE_WARN_THRESHOLD
+            watchdogOn(threadPool)
         );
 
         // handleTermination blocks on a latch while deferred polls are scheduled. Drive the queue from this thread.
@@ -470,15 +474,14 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
             timeout,
             nodeId,
             new SigtermShutdownMetrics(new RecordingMeterRegistry()),
-            watchdogOn(watchdogQueue.getThreadPool()),
-            lingeringThreshold
+            watchdogOn(watchdogQueue.getThreadPool(), lingeringThreshold)
         );
 
-        try (var mockLog = MockLog.capture(SigtermTerminationHandler.class)) {
+        try (var mockLog = MockLog.capture(LingeringNodeWatchdog.class)) {
             mockLog.addExpectation(
                 new MockLog.PatternSeenEventExpectation(
                     "lingering node warning with last status",
-                    SigtermTerminationHandler.class.getCanonicalName(),
+                    LingeringNodeWatchdog.class.getCanonicalName(),
                     Level.WARN,
                     "(?s).*node \\["
                         + nodeId
@@ -522,7 +525,7 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
         final var ranOn = new AtomicReference<Thread>();
         final var ran = new CountDownLatch(1);
 
-        SigtermTerminationHandler.runOnOwnTimer(threadName, () -> {
+        LingeringNodeWatchdog.runOnOwnTimer(threadName, () -> {
             ranOn.set(Thread.currentThread());
             ran.countDown();
         }, TimeValue.timeValueMillis(randomIntBetween(0, 100)));
@@ -586,8 +589,7 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
                 timeout,
                 nodeId,
                 new SigtermShutdownMetrics(meterRegistry),
-                watchdogOn(testThreadPool),
-                DEFAULT_LINGERING_NODE_WARN_THRESHOLD
+                watchdogOn(testThreadPool)
             ).handleTermination();
             assertThat(outcome, equalTo(TerminationHandler.Outcome.NOT_READY));
 
@@ -637,8 +639,7 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
             timeout,
             nodeId,
             SigtermShutdownMetrics.NOOP,
-            watchdogOn(threadPool),
-            DEFAULT_LINGERING_NODE_WARN_THRESHOLD
+            watchdogOn(threadPool)
         ).handleTermination();
 
         assertThat(outcome, equalTo(TerminationHandler.Outcome.NOT_READY));
@@ -704,8 +705,7 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
                 timeout,
                 nodeId,
                 new SigtermShutdownMetrics(meterRegistry),
-                watchdogOn(threadPool),
-                DEFAULT_LINGERING_NODE_WARN_THRESHOLD
+                watchdogOn(threadPool)
             ).handleTermination();
 
             mockLog.assertAllExpectationsMatched();
@@ -751,8 +751,7 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
             timeout,
             nodeId,
             SigtermShutdownMetrics.NOOP,
-            watchdogOn(threadPool),
-            DEFAULT_LINGERING_NODE_WARN_THRESHOLD
+            watchdogOn(threadPool)
         ).handleTermination();
 
         assertThat(outcome, equalTo(TerminationHandler.Outcome.NOT_READY));
@@ -779,8 +778,7 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
             TimeValue.timeValueHours(1),
             randomAlphaOfLength(10),
             SigtermShutdownMetrics.NOOP,
-            watchdogOn(threadPool),
-            DEFAULT_LINGERING_NODE_WARN_THRESHOLD
+            watchdogOn(threadPool)
         );
         final var thrown = new AtomicReference<RuntimeException>();
         final var interruptedAtEnd = new AtomicBoolean();
@@ -1048,8 +1046,7 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
             null,
             "local-node",
             SigtermShutdownMetrics.NOOP,
-            watchdogOn(threadPool),
-            DEFAULT_LINGERING_NODE_WARN_THRESHOLD
+            watchdogOn(threadPool)
         );
         handler.blockTermination();
     }
@@ -1148,8 +1145,7 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
                 timeout,
                 nodeId,
                 new SigtermShutdownMetrics(meterRegistry),
-                watchdogOn(threadPool),
-                DEFAULT_LINGERING_NODE_WARN_THRESHOLD
+                watchdogOn(threadPool)
             );
             assertThat(handler.handleTermination(), equalTo(TerminationHandler.Outcome.READY));
 

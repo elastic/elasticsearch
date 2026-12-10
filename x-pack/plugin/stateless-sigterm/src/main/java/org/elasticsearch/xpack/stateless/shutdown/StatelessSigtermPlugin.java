@@ -10,7 +10,6 @@ package org.elasticsearch.xpack.stateless.shutdown;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.Setting;
-import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.node.internal.TerminationHandler;
@@ -49,16 +48,6 @@ public class StatelessSigtermPlugin extends ShutdownPlugin {
         Setting.Property.NodeScope
     );
 
-    /**
-     * How long a node may keep running after its shard migration completed before it logs a warning. Once the shard migration is
-     * complete we would expect the node to shutdown soon, so each such warning needs investigating.
-     */
-    public static final Setting<TimeValue> LINGERING_NODE_WARN_THRESHOLD_SETTING = Setting.positiveTimeSetting(
-        "stateless.sigterm.lingering_node_warn_threshold",
-        new TimeValue(5, TimeUnit.MINUTES),
-        Setting.Property.NodeScope
-    );
-
     @Override
     public Collection<?> createComponents(PluginServices services) {
         ClusterService clusterService = services.clusterService();
@@ -72,12 +61,7 @@ public class StatelessSigtermPlugin extends ShutdownPlugin {
             TIMEOUT_SETTING.get(clusterService.getSettings()),
             services.nodeEnvironment().nodeId(),
             new SigtermShutdownMetrics(services.telemetryProvider().getMeterRegistry()),
-            (command, delay) -> SigtermTerminationHandler.runOnOwnTimer(
-                EsExecutors.threadName(clusterService.getSettings(), "sigterm_lingering_node_watchdog"),
-                command,
-                delay
-            ),
-            LINGERING_NODE_WARN_THRESHOLD_SETTING.get(clusterService.getSettings())
+            LingeringNodeWatchdog.create(clusterService.getSettings())
         );
 
         NodeSeenService nodeSeenService = new NodeSeenService(clusterService);
@@ -99,7 +83,7 @@ public class StatelessSigtermPlugin extends ShutdownPlugin {
 
     @Override
     public List<Setting<?>> getSettings() {
-        return List.of(TIMEOUT_SETTING, POLL_INTERVAL_SETTING, LINGERING_NODE_WARN_THRESHOLD_SETTING);
+        return List.of(TIMEOUT_SETTING, POLL_INTERVAL_SETTING, LingeringNodeWatchdog.WARN_THRESHOLD_SETTING);
     }
 
     TerminationHandler getTerminationHandler() {

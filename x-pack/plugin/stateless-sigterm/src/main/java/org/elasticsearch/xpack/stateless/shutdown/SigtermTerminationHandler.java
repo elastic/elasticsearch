@@ -43,15 +43,12 @@ import org.elasticsearch.xpack.shutdown.SingleNodeShutdownStatus;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
-import java.util.Timer;
-import java.util.TimerTask;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.BiConsumer;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -79,14 +76,10 @@ public class SigtermTerminationHandler implements TerminationHandler {
     private final TimeValue timeout;
     private final String nodeId;
     private final SigtermShutdownMetrics metrics;
-    private final BiConsumer<Runnable, TimeValue> lingeringNodeWatchdog;
-    private final TimeValue lingeringNodeWarnThreshold;
+    private final LingeringNodeWatchdog lingeringNodeWatchdog;
 
     /**
-     * @param lingeringNodeWatchdog      runs the lingering node warning once, after the given delay. It must outlive {@code threadPool},
-     *                                   because the node shuts down its thread pool before the process stops, and the shutdown may hang
-     *                                   after that
-     * @param lingeringNodeWarnThreshold how long this node may keep running after its shard migration completed before it logs a warning
+     * @param lingeringNodeWatchdog warns if this node keeps running for too long after its shard migration completed
      */
     public SigtermTerminationHandler(
         Client client,
@@ -97,8 +90,7 @@ public class SigtermTerminationHandler implements TerminationHandler {
         TimeValue timeout,
         String nodeId,
         SigtermShutdownMetrics metrics,
-        BiConsumer<Runnable, TimeValue> lingeringNodeWatchdog,
-        TimeValue lingeringNodeWarnThreshold
+        LingeringNodeWatchdog lingeringNodeWatchdog
     ) {
         this.client = new OriginSettingClient(client, ClientHelper.STACK_ORIGIN);
         this.threadPool = threadPool;
@@ -109,7 +101,6 @@ public class SigtermTerminationHandler implements TerminationHandler {
         this.nodeId = nodeId;
         this.metrics = metrics;
         this.lingeringNodeWatchdog = lingeringNodeWatchdog;
-        this.lingeringNodeWarnThreshold = lingeringNodeWarnThreshold;
     }
 
     /**
@@ -481,51 +472,6 @@ public class SigtermTerminationHandler implements TerminationHandler {
         return request;
     }
 
-    /**
-     * Once the shard migration is complete we would expect the node to shutdown soon. If it is still running after
-     * {@link #lingeringNodeWarnThreshold}, something is holding it up and each such case needs investigating. The task is not
-     * cancelled when the handler returns, since the hang may be in the rest of the shutdown, including after the node thread pool has
-     * shut down. So it runs on {@link #lingeringNodeWatchdog} and not on the node thread pool. It cannot delay the process exit: the
-     * watchdog thread is a daemon, and the warning only samples threads for a bounded time.
-     */
-    private void scheduleLingeringNodeWarning(AtomicReference<SingleNodeShutdownStatus> lastStatus) {
-        lingeringNodeWatchdog.accept(() -> {
-            logger.warn(
-                new ESLogMessage(
-                    "node [{}] is still running [{}] after its shard migration for shutdown completed, last polled shutdown status [{}]",
-                    nodeId,
-                    lingeringNodeWarnThreshold,
-                    lastStatus.get()
-                ).withFields(Map.of("elasticsearch.shutdown.lingering", true))
-            );
-            HotThreads.logLocalHotThreads(
-                logger,
-                Level.WARN,
-                "hot threads of node still running after shutdown shard migration completed",
-                ReferenceDocs.LOGGING
-            );
-        }, lingeringNodeWarnThreshold);
-    }
-
-    /**
-     * Runs {@code command} once after {@code delay} on a new daemon {@link Timer} thread. The timer is not tied to the node lifecycle,
-     * so it still runs after the node thread pool and the plugins have closed. A daemon thread does not block the process exit, and the
-     * timer stops its thread once the command has run.
-     */
-    static void runOnOwnTimer(String threadName, Runnable command, TimeValue delay) {
-        final var timer = new Timer(threadName, true);
-        timer.schedule(new TimerTask() {
-            @Override
-            public void run() {
-                try {
-                    command.run();
-                } finally {
-                    timer.cancel();
-                }
-            }
-        }, delay.millis());
-    }
-
     private void pollStatusAndLoop(
         int poll,
         CountDownLatch latch,
@@ -549,7 +495,7 @@ public class SigtermTerminationHandler implements TerminationHandler {
             lastStatus.set(status);
             if (status.migrationStatus().getStatus() == SingleNodeShutdownMetadata.Status.COMPLETE) {
                 if (migrationCompleteMillis.compareAndSet(UNSET, threadPool.rawRelativeTimeInMillis())) {
-                    scheduleLingeringNodeWarning(lastStatus);
+                    lingeringNodeWatchdog.start(nodeId, lastStatus::get);
                 }
             }
             if (status.overallStatus().equals(SingleNodeShutdownMetadata.Status.COMPLETE)) {

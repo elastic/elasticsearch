@@ -267,7 +267,7 @@ public abstract class MetadataStateFormat<T> {
             }
 
             writeStateToFirstLocation(state, directories.get(0).v1(), directories.get(0).v2(), tmpFileName, fsync);
-            // stateless only skips the fsync is for single location.
+            // only skip the fsync on calls for a single location
             assert fsync || locations.length == 1;
             if (locations.length > 1) {
                 copyStateToExtraLocations(directories, tmpFileName);

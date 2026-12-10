@@ -15,17 +15,36 @@ import org.gradle.api.services.BuildServiceParameters;
 import java.util.regex.Pattern;
 
 /**
- * Limits how many test tasks that start Elasticsearch clusters (REST, cluster, spec and BWC tests) a CI part job runs at
- * once, through the service's {@code maxParallelUsages}. Unlimited, a part started up to 16 of them on a 16-core
- * agent, each with a test JVM and one or more nodes; cluster start-up then took minutes instead of seconds and the
- * tests ran far longer than their usual durations. Plain unit test tasks are not limited.
+ * Limits test tasks that start Elasticsearch clusters (REST, cluster, spec and BWC tests) in a CI part job, through the
+ * {@code maxParallelUsages} of instances of this service. Plain unit test tasks are not limited.
+ *
+ * <p>Every test JVM (fork) holds one of the build's worker leases ({@code --max-workers}) for as long as it runs. A REST
+ * test task defaults to half the workers in forks, so a few long cluster test tasks could hold every lease, and unit
+ * tests and Worker API actions (testing conventions, for one) of other projects then waited many minutes for a lease
+ * with nothing of theirs running. A limit on the number of such tasks does not prevent that, so where the assignment
+ * has a fork budget ({@link CiPartAssignment#forkBudget()}) the limit is on their forks: layer {@code i} of the budget
+ * (the service named {@link #layerName(int) layerName(i)}) is used by every such task with at least {@code i} forks, so a
+ * task with {@code f} forks takes one usage of each of layers 1 to {@code f}, and the forks held at once never exceed the
+ * sum of the layers' capacities. Gradle acquires all of a task's services together before it starts, so the layers
+ * cannot deadlock. Without a budget, the single service {@link #FLAT_NAME} limits how many such tasks run at once.
  */
 public abstract class CiHeavyTestThrottle implements BuildService<BuildServiceParameters.None> {
 
     private static final Pattern BWC_TASK_NAME = Pattern.compile("^v(\\d+\\.\\d+\\.\\d+|\\{V\\})#");
 
-    /** Overrides how many heavy test tasks run at once; 0 turns the limit off. */
+    /**
+     * Overrides the limit: a positive value limits heavy test tasks by count to that many at once (the fork budget does
+     * not apply), and 0 turns every limit off.
+     */
     public static final String MAX_PARALLEL_PROPERTY = "tests.ci.maxParallelHeavyTests";
+
+    /** The service that limits heavy test tasks by count, without a fork budget. */
+    public static final String FLAT_NAME = "ciHeavyTestThrottle";
+
+    /** The name of layer {@code layer} (1-based) of the fork budget. */
+    public static String layerName(int layer) {
+        return "ciHeavyTestForks" + layer;
+    }
 
     /**
      * Whether test task {@code taskName} starts a cluster (or, for internal cluster tests, several nodes in-process). BWC

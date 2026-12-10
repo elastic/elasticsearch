@@ -2,13 +2,23 @@ import { writeFileSync } from "fs";
 import { resolve } from "path";
 import { parseArgs } from "util";
 
-import { buildDurations, formatDurations, versionedTaskRows } from "./durations.ts";
-import { fetchClient, taskRows, type JobSelection } from "./stats.ts";
+import {
+  buildDurations,
+  formatDurations,
+  measuresFixedCost,
+  testSeconds,
+  versionedExecutions,
+  versionedItemSums,
+  versionedLeaseRows,
+  versionedTaskRows,
+  versionKey,
+} from "./durations.ts";
+import { executionRows, fetchClient, jobItemSums, leaseRows, taskRows, type JobSelection } from "./stats.ts";
 import { SUITES } from "./suites.ts";
 
 // Writes a suite's .ci/test-parts durations.json from the last --days of its pull request CI jobs, for the CI part
 // planner to turn into an assignment. Needs CI_STATS_URL and CI_STATS_API_KEY (a read-only key for the CI stats
-// cluster's gradle-tasks index).
+// cluster's gradle-tasks and gradle-tests indices).
 //
 //   node .buildkite/scripts/ci-parts/export.ts --suite check|bc-upgrade|esql-release|bwc [--days 14] [--builds 197107,197162]
 //
@@ -49,6 +59,22 @@ const client = fetchClient(env("CI_STATS_URL"), env("CI_STATS_API_KEY"));
 const rawTasks = await taskRows(client, jobs);
 const tasks = suite.versioned ? versionedTaskRows(rawTasks) : rawTasks;
 
+// the stats hold real task paths; for the BWC suite, a key stands for one path per version
+const keyOf = suite.versioned ? versionKey : (path: string): string => path;
+const pathsOf = (keys: string[]): string[] => {
+  const wanted = new Set(keys);
+  return [...new Set(rawTasks.map((t) => t.path))].filter((path) => wanted.has(keyOf(path)));
+};
+// the planner's lease model balances lease time, so every test task needs it; fixed costs only mean something for
+// cluster tests (measuresFixedCost)
+const testTasks = [...testSeconds(tasks).keys()];
+const clusterTasks = testTasks.filter(measuresFixedCost);
+const [rawExecutions, rawClassSums, rawLeases] = await Promise.all([
+  executionRows(client, jobs, pathsOf(clusterTasks)),
+  jobItemSums(client, jobs, pathsOf(clusterTasks)),
+  leaseRows(client, jobs, pathsOf(testTasks)),
+]);
+
 const today = new Date().toISOString().substring(0, 10);
 const durations = buildDurations({
   source:
@@ -58,10 +84,16 @@ const durations = buildDurations({
     `, retried jobs left out; exported by .buildkite/scripts/ci-parts/export.ts`,
   projectWork: suite.projectWork,
   taskRows: tasks,
+  lease: {
+    executions: suite.versioned ? versionedExecutions(rawExecutions) : rawExecutions,
+    itemSums: suite.versioned ? versionedItemSums(rawClassSums) : rawClassSums,
+    leaseRows: suite.versioned ? versionedLeaseRows(rawLeases) : rawLeases,
+  },
 });
 const out = resolve(dir, "durations.json");
 writeFileSync(out, formatDurations(durations));
 console.log(
-  `Wrote ${out}: ${Object.keys(durations.tests).length} test tasks, ${Object.keys(durations.projects).length} projects ` +
+  `Wrote ${out}: ${Object.keys(durations.tests).length} test tasks, ${Object.keys(durations.projects).length} projects, ` +
+    `${Object.keys(durations.overheads ?? {}).length} measured fixed costs, lease times for ${Object.keys(durations.leases ?? {}).length} tasks ` +
     `(from ${rawTasks.length} task paths)`
 );

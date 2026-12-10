@@ -7,8 +7,8 @@ Running every part runs exactly what `check` runs.
 
 | File | Edited by | Content |
 |---|---|---|
-| `config.json` | hand | part count, effective workers per job, whether the part jobs run a project's tasks in parallel (`parallelProjectTasks`, true when they use the configuration cache), `heavyTestLimit` (cluster test tasks a part runs at once, see below), and optionally `placeWithoutDurations` (projects to place at 0 s although `durations.json` has none of their work) |
-| `durations.json` | export script | measured only: median executed duration (s) of each test task, and of each project's non-test tasks (without compilation and jars) |
+| `config.json` | hand | part count, effective workers per job, whether the part jobs run a project's tasks in parallel (`parallelProjectTasks`, true when they use the configuration cache), `heavyTestLimit` (cluster test tasks a part runs at once, see below), the lease model's `leases`, `forkBudget` and `forkTargetSeconds` (see below), and optionally `placeWithoutDurations` (projects to place at 0 s although `durations.json` has none of their work) |
+| `durations.json` | export script | measured only: median executed duration (s) of each test task, of each project's non-test tasks (without compilation and jars), the fixed cost of one execution of a cluster test task (`overheads`), and for every test task its lease time per build (`leases`: summed top-level class durations) and class count (`classes`) |
 | `assignment.json` | `./gradlew generateCiPartAssignment` | the generated project to part assignment; do not edit |
 
 The planner places projects longest first on the part where they finish earliest, assuming a part runs `workers` tasks at
@@ -18,10 +18,28 @@ Projects missing from `assignment.json` (for example ones added since it was gen
 hash of their path, so the assignment only needs regenerating to keep the parts balanced, never to keep them correct. The
 part job that runs such a project logs a warning naming it.
 
-When part tasks are requested, test tasks that start clusters (REST, cluster and spec tests) share a throttle, by default
-half the Gradle workers (8 on PR part agents, 4 on BWC part agents); `-Dtests.ci.maxParallelHeavyTests=N` overrides it
-and 0 turns it off. `heavyTestLimit` in `config.json` tells the planner that limit; `CiHeavyTestThrottleTests` checks
-that the two match.
+When part tasks are requested, test tasks that start clusters (REST, cluster and spec tests) are throttled. Without a
+fork budget they share one throttle by count, by default half the Gradle workers (8 on PR part agents, 4 on BWC part
+agents); `heavyTestLimit` in `config.json` tells the planner that limit, and `CiHeavyTestThrottleTests` checks that the
+two match. `-Dtests.ci.maxParallelHeavyTests=N` limits them by count to N in any case, and 0 turns every limit off.
+
+### Lease model and fork budget
+
+Every test JVM (fork) holds one of the job's Gradle worker leases (`--max-workers`) while it runs, so a part's real
+capacity is its leases, not its task count: a REST task with 8 forks for 10 minutes holds up to 80 lease-minutes. With
+`leases` in `config.json` (the leases a part keeps busy on average, calibrated from CI: 16 workers at about 75%), the
+planner counts each test task's lease time (`leases` in `durations.json`) instead of its duration.
+
+With a `forkBudget` as well, the planner gives each cluster test task one fork per `forkTargetSeconds` of lease time,
+up to the budget's length and the task's class count, or one fork when its duration is at least 90% of its lease time
+(its build script already runs it serially), as `forks` in `assignment.json`; the part jobs run it with that many forks.
+The planner models such a task as taking its lease time over its forks plus its fixed cost (`overheads`), and a
+one-fork task at least its measured duration. The budget's entries are the capacities of layers 1..N: a task with f
+forks takes one usage of each of layers 1..f (`CiHeavyTestThrottle`), so cluster test tasks never hold more forks at
+once than the budget's sum. A layer with room for one task makes the tasks that use it take turns, and the planner
+counts that too. That leaves the other leases to unit tests and Worker API actions, which otherwise waited minutes for
+a lease. A build script that sets `maxParallelForks` itself still wins; the part job warns when that is more than the
+task's reserved forks. Builds that do not request part tasks keep the build's own fork counts and limits.
 
 When the part count changes, every pipeline that runs `checkPartN` must list all parts;
 `.buildkite/scripts/ci-parts.test.ts` checks that.
@@ -87,7 +105,7 @@ the exporter never measures; the planner places them at 0 s, so no run warns tha
 
 ## Refreshing
 
-1. Export durations from the CI stats cluster with a read-only key for its `gradle-tasks` index:
+1. Export durations from the CI stats cluster with a read-only key for its `gradle-tasks` and `gradle-tests` indices:
    ```bash
    CI_STATS_URL=... CI_STATS_API_KEY=... node .buildkite/scripts/ci-parts/export.ts --suite check
    ```

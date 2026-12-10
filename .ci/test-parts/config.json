@@ -2,5 +2,8 @@
   "parts": 10,
   "workers": 13,
   "parallelProjectTasks": true,
-  "heavyTestLimit": 8
+  "heavyTestLimit": 8,
+  "leases": 12,
+  "forkBudget": [7, 2, 1, 1, 1],
+  "forkTargetSeconds": 900
 }

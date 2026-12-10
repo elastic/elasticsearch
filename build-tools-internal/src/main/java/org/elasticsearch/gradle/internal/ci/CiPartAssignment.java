@@ -34,13 +34,21 @@ import java.util.TreeMap;
  * @param projects project path to the part that runs its {@code check}
  * @param roots    for a suite whose projects do not all share one root task, the projects in the suite, each with the
  *                 names of the tasks its home part runs; copied from the planner config
+ * @param forks    test tasks that start clusters to the test JVMs each runs at once in CI parts, sized by the planner to
+ *                 the task's work; see {@link CiHeavyTestThrottle}
+ * @param forkBudget how many test tasks that start clusters may run at once with at least 1, 2, 3... forks: the
+ *                 capacity of each layer of {@link CiHeavyTestThrottle}'s fork budget, whose sum bounds the forks such
+ *                 tasks hold at once; copied from the planner config. Empty leaves those tasks' forks alone and limits
+ *                 them by count only
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
-@JsonPropertyOrder({ "comment", "parts", "projects", "roots" })
+@JsonPropertyOrder({ "comment", "parts", "projects", "roots", "forkBudget", "forks" })
 public record CiPartAssignment(
     @JsonProperty("parts") int parts,
     @JsonProperty("projects") Map<String, Integer> projects,
-    @JsonProperty("roots") @JsonInclude(JsonInclude.Include.NON_EMPTY) Map<String, List<String>> roots
+    @JsonProperty("roots") @JsonInclude(JsonInclude.Include.NON_EMPTY) Map<String, List<String>> roots,
+    @JsonProperty("forks") @JsonInclude(JsonInclude.Include.NON_EMPTY) Map<String, Integer> forks,
+    @JsonProperty("forkBudget") @JsonInclude(JsonInclude.Include.NON_EMPTY) List<Integer> forkBudget
 ) {
 
     static final String COMMENT =
@@ -55,6 +63,23 @@ public record CiPartAssignment(
         }
         projects = new TreeMap<>(projects == null ? Map.of() : projects);
         roots = new TreeMap<>(roots == null ? Map.of() : roots);
+        forks = new TreeMap<>(forks == null ? Map.of() : forks);
+        forkBudget = List.copyOf(forkBudget == null ? List.of() : forkBudget);
+        for (Integer capacity : forkBudget) {
+            if (capacity == null || capacity < 1) {
+                throw new IllegalArgumentException("every layer of the fork budget needs a positive capacity but was " + forkBudget);
+            }
+        }
+        if (forks.isEmpty() == false && forkBudget.isEmpty()) {
+            throw new IllegalArgumentException("forks need a fork budget");
+        }
+        for (Map.Entry<String, Integer> e : forks.entrySet()) {
+            if (e.getValue() == null || e.getValue() < 1 || e.getValue() > forkBudget.size()) {
+                throw new IllegalArgumentException(
+                    "[" + e.getKey() + "] has " + e.getValue() + " forks; the fork budget allows 1 to " + forkBudget.size()
+                );
+            }
+        }
         for (Map.Entry<String, Integer> e : projects.entrySet()) {
             if (e.getValue() == null || e.getValue() < 1 || e.getValue() > parts) {
                 throw new IllegalArgumentException("[" + e.getKey() + "] is assigned to part " + e.getValue() + " of " + parts);
@@ -62,8 +87,21 @@ public record CiPartAssignment(
         }
     }
 
+    public CiPartAssignment(int parts, Map<String, Integer> projects, Map<String, List<String>> roots) {
+        this(parts, projects, roots, Map.of(), List.of());
+    }
+
     public CiPartAssignment(int parts, Map<String, Integer> projects) {
         this(parts, projects, Map.of());
+    }
+
+    /**
+     * The test JVMs test task {@code taskKey} (an assignment key) runs at once in CI parts. A task that starts clusters
+     * and that the assignment does not size (a new one) gets one, the least weight in the fork budget. Only meaningful
+     * with a {@link #forkBudget()}.
+     */
+    public int forksOf(String taskKey) {
+        return forks.getOrDefault(taskKey, 1);
     }
 
     /**

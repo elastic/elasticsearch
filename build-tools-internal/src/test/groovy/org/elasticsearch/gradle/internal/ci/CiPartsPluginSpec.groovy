@@ -16,6 +16,7 @@ import org.elasticsearch.gradle.internal.info.BuildParameterExtension
 import org.elasticsearch.gradle.internal.info.BuildParameterService
 import org.elasticsearch.gradle.internal.util.ParamsUtils
 import org.gradle.api.Project
+import org.gradle.api.internal.TaskInternal
 import org.gradle.api.plugins.JavaPlugin
 import org.gradle.api.tasks.testing.Test
 import org.gradle.language.base.plugins.LifecycleBasePlugin
@@ -308,6 +309,68 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
         CiPartsPlugin.requestedParts(CHECK, ["checkPart1", "v9.1.0#bwcTestPart2"]) == [1] as Set
     }
 
+    def "without a fork budget, test tasks that start clusters share one throttle by count"() {
+        given:
+        project.gradle.startParameter.taskNames = ["checkPart1"]
+        project.tasks.register("yamlRestTest", Test)
+        project.tasks.register("test2", Test)
+
+        when:
+        applyPlugin(project)
+
+        then:
+        services("yamlRestTest") == [CiHeavyTestThrottle.FLAT_NAME] as Set
+        services("internalClusterTest") == [CiHeavyTestThrottle.FLAT_NAME] as Set
+        services("test2").isEmpty()
+    }
+
+    def "with a fork budget, a test task that starts clusters uses one layer per fork the assignment gives it"() {
+        given:
+        writeAssignmentWithForkBudget()
+        project.tasks.register("yamlRestTest", Test)
+        project.gradle.startParameter.taskNames = ["checkPart1"]
+
+        when:
+        applyPlugin(project)
+
+        then:
+        services("yamlRestTest") == [CiHeavyTestThrottle.layerName(1), CiHeavyTestThrottle.layerName(2), CiHeavyTestThrottle.layerName(3)] as Set
+        // not in the assignment's forks: the least weight
+        services("internalClusterTest") == [CiHeavyTestThrottle.layerName(1)] as Set
+        project.gradle.sharedServices.registrations.getByName(CiHeavyTestThrottle.layerName(1)).maxParallelUsages.get() == 4
+        project.gradle.sharedServices.registrations.getByName(CiHeavyTestThrottle.layerName(3)).maxParallelUsages.get() == 1
+    }
+
+    def "a positive override limits test tasks that start clusters by count, even with a fork budget"() {
+        given:
+        writeAssignmentWithForkBudget()
+        project.tasks.register("yamlRestTest", Test)
+        System.setProperty(CiHeavyTestThrottle.MAX_PARALLEL_PROPERTY, "3")
+        project.gradle.startParameter.taskNames = ["checkPart1"]
+
+        when:
+        applyPlugin(project)
+
+        then:
+        services("yamlRestTest") == [CiHeavyTestThrottle.FLAT_NAME] as Set
+        project.gradle.sharedServices.registrations.getByName(CiHeavyTestThrottle.FLAT_NAME).maxParallelUsages.get() == 3
+
+        cleanup:
+        System.clearProperty(CiHeavyTestThrottle.MAX_PARALLEL_PROPERTY)
+    }
+
+    def "test tasks are not throttled when no part task is requested"() {
+        given:
+        writeAssignmentWithForkBudget()
+        project.tasks.register("yamlRestTest", Test)
+
+        when:
+        applyPlugin(project)
+
+        then:
+        services("yamlRestTest").isEmpty()
+    }
+
     def "part tasks of two suites cannot be requested in one build"() {
         given:
         project.gradle.startParameter.taskNames = ["checkPart1", "bcUpgradeTestPart1"]
@@ -324,6 +387,21 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
     private static void applyPlugin(Project p) {
         CiPartsSettingsPlugin.configureProject(p, [":", ":lib"] as Set)
         p.pluginManager.apply(LifecycleBasePlugin)
+    }
+
+    private void writeAssignmentWithForkBudget() {
+        new File(workspace, CHECK.assignmentFile()).text = new CiPartAssignment(
+            3,
+            [(":lib"): 1],
+            [:],
+            [(":lib:yamlRestTest"): 3],
+            [4, 2, 1]
+        ).toJson()
+    }
+
+    private Set<String> services(String taskName) {
+        def task = project.tasks.getByName(taskName) as TaskInternal
+        return task.requiredServices.elements.collect { it.name } as Set
     }
 
     private void registerBwcTasks(String version) {

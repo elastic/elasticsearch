@@ -68,8 +68,9 @@ public class CiHeavyTestThrottleTests {
     }
 
     /**
-     * The planner models the throttle with a suite's {@code heavyTestLimit}, which has to be the throttle's default limit
-     * on the agents of the suite's part jobs.
+     * Without a fork budget the planner models the throttle with a suite's {@code heavyTestLimit}, which has to be the
+     * throttle's default limit on the agents of the suite's part jobs. Checked for suites with a fork budget too, which
+     * fall back to it when the budget is removed.
      */
     @Test
     public void testConfiguredHeavyTestLimitsMatchTheThrottle() throws IOException {

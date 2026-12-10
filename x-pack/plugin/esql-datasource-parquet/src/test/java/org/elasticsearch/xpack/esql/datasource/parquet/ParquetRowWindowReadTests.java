@@ -10,6 +10,8 @@ package org.elasticsearch.xpack.esql.datasource.parquet;
 import org.apache.parquet.conf.PlainParquetConfiguration;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.SimpleGroupFactory;
+import org.apache.parquet.filter2.compat.FilterCompat;
+import org.apache.parquet.filter2.predicate.FilterApi;
 import org.apache.parquet.hadoop.ParquetWriter;
 import org.apache.parquet.hadoop.example.ExampleParquetWriter;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
@@ -73,8 +75,10 @@ public class ParquetRowWindowReadTests extends ESTestCase {
     public void testWindowsConcatenateToTheFullRead() throws Exception {
         byte[] data = writeIds();
         StorageObject object = memory(data, false);
-        assertWindows(new ParquetFormatReader(blockFactory), object, data.length);
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        assertWindows(reader, object, data.length);
         assertWindows(new ParquetFormatReader(blockFactory).withBaselinePath(), object, data.length);
+        assertThat(readIds(reader, object, data.length, -1, -1).size(), equalTo(ROWS));
     }
 
     public void testFilteredWindowsConcatenateToTheFilteredRead() throws Exception {
@@ -89,6 +93,20 @@ public class ParquetRowWindowReadTests extends ESTestCase {
         windows.addAll(readIds(reader, object, data.length, CUT, ROWS));
         assertThat(windows, equalTo(full));
         assertThat(windows.size(), equalTo(50));
+    }
+
+    /**
+     * A parquet-mr predicate can leave several page ranges inside a window. Concatenating the
+     * windows must still equal the unwindowed read on both the standard path and the baseline.
+     */
+    public void testPredicateWindowsConcatenateToThePredicateRead() throws Exception {
+        byte[] data = writeIds();
+        StorageObject object = memory(data, false);
+        var filter = FilterCompat.get(
+            FilterApi.or(FilterApi.lt(FilterApi.longColumn("id"), 10L), FilterApi.gtEq(FilterApi.longColumn("id"), 180L))
+        );
+        assertWindows(new ParquetFormatReader(blockFactory).withPushedFilter(filter), object, data.length);
+        assertWindows(new ParquetFormatReader(blockFactory, false).withPushedFilter(filter), object, data.length);
     }
 
     public void testCachedSingleGroupRowCountRefusesRemote() throws Exception {
@@ -106,7 +124,7 @@ public class ParquetRowWindowReadTests extends ESTestCase {
         windows.addAll(readIds(reader, object, length, 0, CUT));
         windows.addAll(readIds(reader, object, length, CUT, ROWS));
         assertThat(windows, equalTo(full));
-        assertThat(full.size(), equalTo(ROWS));
+        assertThat(full.isEmpty(), equalTo(false));
     }
 
     private List<Long> readIds(ParquetFormatReader reader, StorageObject object, int length, long start, long end) throws IOException {

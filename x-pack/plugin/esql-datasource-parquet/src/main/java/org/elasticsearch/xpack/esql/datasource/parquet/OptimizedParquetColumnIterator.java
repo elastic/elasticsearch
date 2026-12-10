@@ -2278,7 +2278,10 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 );
                 sourceOrigin = -1;
                 sourceSpan = 0;
-                if (window != null && buildRowRanges != null && buildRowRanges.rangeCount() == 1) {
+                // A window is a partition: skip to its first selected row even when page pruning left
+                // several ranges inside it. PageColumnReader only drops whole pages, so an unset origin
+                // would emit the prefix of the first kept page (the previous window's tail).
+                if (window != null && buildRowRanges != null) {
                     sourceOrigin = buildRowRanges.rangeStart(0);
                     sourceSpan = buildRowRanges.selectedRowCount();
                     rowsRemainingInGroup = sourceSpan;

@@ -5157,17 +5157,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             rowsRemainingInGroup = rowGroup.getRowCount();
             sourceOrigin = -1;
             sourceSpan = 0;
-            RowRanges windowRanges = null;
-            if (rowWindowStart >= 0 && hasListColumns == false) {
-                long groupRows = rowGroup.getRowCount();
-                long start = Math.min(Math.max(rowWindowStart, 0), groupRows);
-                long end = Math.min(Math.max(rowWindowEnd, 0), groupRows);
-                if (start < end && start <= Integer.MAX_VALUE) {
-                    windowRanges = RowRanges.of(start, end, groupRows);
-                    sourceOrigin = start;
-                    sourceSpan = end - start;
-                    rowsRemainingInGroup = sourceSpan;
-                }
+            RowRanges windowRanges = clipToRowWindow();
+            if (rowsRemainingInGroup == 0) {
+                return false;
             }
 
             if (hasRecordFilter == false) {
@@ -5266,6 +5258,53 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 validateListColumnsExhausted();
             }
             return rowsRemainingInGroup > 0;
+        }
+
+        /**
+         * Clips this group to the split window in physical row coordinates. A page-index filtered
+         * store reports the selected count from {@link PageReadStore#getRowCount()}, so clipping
+         * against that would skip a prefix of the selected sequence, not of the row group.
+         */
+        @Nullable
+        private RowRanges clipToRowWindow() {
+            if (rowWindowStart < 0 || hasListColumns) {
+                return null;
+            }
+            var indexes = rowGroup.getRowIndexes();
+            if (indexes.isPresent()) {
+                int skip = 0;
+                int keep = 0;
+                var it = indexes.get();
+                while (it.hasNext()) {
+                    long physical = it.nextLong();
+                    if (physical < rowWindowStart) {
+                        skip++;
+                    } else if (physical < rowWindowEnd) {
+                        keep++;
+                    } else {
+                        break;
+                    }
+                }
+                if (keep > 0) {
+                    sourceOrigin = skip;
+                    sourceSpan = keep;
+                    rowsRemainingInGroup = keep;
+                } else {
+                    rowsRemainingInGroup = 0;
+                }
+                return null;
+            }
+            long groupRows = rowGroup.getRowCount();
+            long start = Math.min(Math.max(rowWindowStart, 0), groupRows);
+            long end = Math.min(Math.max(rowWindowEnd, 0), groupRows);
+            if (start >= end || start > Integer.MAX_VALUE) {
+                rowsRemainingInGroup = 0;
+                return null;
+            }
+            sourceOrigin = start;
+            sourceSpan = end - start;
+            rowsRemainingInGroup = sourceSpan;
+            return RowRanges.of(start, end, groupRows);
         }
 
         @Override

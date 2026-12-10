@@ -96,6 +96,8 @@ import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.datasources.ExternalMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSpec;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
+import org.elasticsearch.xpack.esql.datasources.SchemaAttributeBridge;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.eql.EqlPageConverter;
 import org.elasticsearch.xpack.esql.expression.NamedExpressions;
 import org.elasticsearch.xpack.esql.expression.Order;
@@ -791,6 +793,20 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         return list;
     }
 
+    /**
+     * The attributes a query plans with for a dataset's columns, one per field, in order: the dataset counterpart of
+     * {@link #mappingAsAttributes}. Each call makes new attributes with ids of their own, so two relations over one dataset
+     * do not share ids, as two relations over one index do not.
+     */
+    public static List<Attribute> datasetFieldsAsAttributes(Source source, List<DatasetField> fields) {
+        List<Attribute> attributes = new ArrayList<>(fields.size());
+        for (DatasetField field : fields) {
+            Nullability nullability = field.nullable() ? Nullability.TRUE : Nullability.FALSE;
+            attributes.add(new ReferenceAttribute(source, null, field.name(), field.dataType(), nullability, null, false));
+        }
+        return attributes;
+    }
+
     private static FieldAttribute fieldAttribute(Source source, String parentName, String name, EsField field, boolean synthetic) {
         if (field instanceof UnsupportedEsField uef) {
             return new UnsupportedAttribute(source, name, uef);
@@ -1127,7 +1143,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
 
             var metadata = resolvedSource.metadata();
-            MetadataBindResult bindResult = bindMetadataFields(plan, metadata.schema(), context);
+            List<Attribute> schema = datasetFieldsAsAttributes(plan.source(), SchemaAttributeBridge.fields(metadata.schema()));
+            MetadataBindResult bindResult = bindMetadataFields(plan, schema, context);
             ExternalRelation relation = new ExternalRelation(
                 plan.source(),
                 tablePath,

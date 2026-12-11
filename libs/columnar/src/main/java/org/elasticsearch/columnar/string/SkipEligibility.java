@@ -18,8 +18,9 @@ import java.util.Arrays;
  *
  * <p>The rule scores the bounds, then compares the score with thresholds. The score is the share of chunks that a value
  * of the column cannot be ruled out of, averaged over sampled values. A lower score means the bounds rule out more
- * chunks, and one minus it is the share a query for a stored value skips. The sampled values come from entries taken at
- * a fixed stride, one from each, drawn by {@link ProbeSampler}, so the same column always gets the same answer.
+ * chunks, and one minus it is the share a query for a stored value skips. The sampled values come from entries spread
+ * over the column, one from each, drawn by {@link ProbeSampler}. Each is compared with at most
+ * {@link #MAX_SCORED_ENTRIES} entries, also spread over the column. The same column always gets the same answer.
  *
  * <p>A column with {@code minEntriesToKeep} or more entries is kept or rejected. A column with fewer entries, but at
  * least {@code minEntriesToReject}, is rejected when its score reaches {@code minScoreToReject}. Otherwise nothing is
@@ -43,8 +44,14 @@ public record SkipEligibility(
     /** The fewest sampled values a score can be averaged over. */
     public static final int MIN_SAMPLE_SIZE = 1;
 
-    /** The largest sample size that can be set. Every sampled value is compared with every entry. */
+    /** The largest sample size that can be set. Every sampled value is compared with every scored entry. */
     public static final int MAX_SAMPLE_SIZE = 4096;
+
+    /** The most entries a sampled value is compared with, so that the cost of a score does not grow with the column. */
+    static final int MAX_SCORED_ENTRIES = 1024;
+
+    /** Successive multiples of it, taken modulo one, spread evenly without repeating. */
+    private static final double GOLDEN_RATIO_FRACTION = 0.6180339887498949;
 
     /** The sample size and thresholds that a writer uses unless it is told otherwise. */
     public static final SkipEligibility DEFAULT = new SkipEligibility(256, 8, 0.75, 4, 0.9);
@@ -145,16 +152,18 @@ public record SkipEligibility(
      * scores one.
      */
     double score(byte[][] lowers, byte[][] uppers, byte[][] probes, int entries) {
-        final int stride = Math.max(1, Math.ceilDiv(entries, sampleSize));
+        final int draws = Math.min(entries, sampleSize);
+        final int scored = Math.min(entries, MAX_SCORED_ENTRIES);
         long containing = 0;
         long drawn = 0;
-        for (int p = 0; p < entries; p += stride) {
-            final byte[] probe = probes[p];
+        for (int p = 0; p < draws; p++) {
+            final byte[] probe = probes[sampled(p, draws, entries, 0.0)];
             if (probe == null) {
                 continue;
             }
             drawn++;
-            for (int e = 0; e < entries; e++) {
+            for (int s = 0; s < scored; s++) {
+                final int e = sampled(s, scored, entries, 0.5);
                 if (lowers[e] != null
                     && Arrays.compareUnsigned(lowers[e], probe) <= 0
                     && (uppers[e] == null || Arrays.compareUnsigned(probe, uppers[e]) <= 0)) {
@@ -162,6 +171,19 @@ public record SkipEligibility(
                 }
             }
         }
-        return drawn == 0 ? 1.0 : (double) containing / ((double) drawn * entries);
+        return drawn == 0 ? 1.0 : (double) containing / ((double) drawn * scored);
+    }
+
+    /**
+     * Returns the {@code sample}-th of {@code samples} entries spread over {@code entries}. The entries are cut into
+     * {@code samples} runs of about equal length and one is taken from each, all of them when there are as many samples
+     * as entries. The place within a run varies from run to run, so that data that repeats with the length of a run is
+     * not always read at the same point of it. {@code shift} gives two samples of the same column different places.
+     */
+    static int sampled(int sample, int samples, int entries, double shift) {
+        final long start = (long) sample * entries / samples;
+        final long length = (long) (sample + 1) * entries / samples - start;
+        final double place = (sample * GOLDEN_RATIO_FRACTION + shift) % 1.0;
+        return (int) (start + (long) (place * length));
     }
 }

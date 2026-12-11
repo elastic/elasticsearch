@@ -64,18 +64,31 @@ public class SkipEligibilityTests extends ESTestCase {
         assertEquals(10.0 / 16, new SkipEligibility(4, 8, 0.75, 4, 0.9).score(lowers, uppers, probes, 4), 0);
     }
 
-    public void testTheScoreNeverDrawsMoreValuesThanTheSampleSize() {
-        final int sampleSize = between(2, 100);
-        final int entries = 2 * sampleSize - 1;
+    public void testASampleTakesOneEntryFromEachRunOfTheColumn() {
+        final int entries = between(1, 100_000);
+        final int samples = between(1, entries);
+        final double shift = randomFrom(0.0, 0.5);
+        for (int sample = 0; sample < samples; sample++) {
+            final long start = (long) sample * entries / samples;
+            final long end = (long) (sample + 1) * entries / samples;
+            final int entry = SkipEligibility.sampled(sample, samples, entries, shift);
+            assertTrue("sample " + sample + " took " + entry + " outside [" + start + ", " + end + ")", entry >= start && entry < end);
+        }
+    }
+
+    public void testDataThatRepeatsWithTheLengthOfARunIsNotReadAtOnePointOfIt() {
+        final int period = 8;
+        final int entries = period * SkipEligibility.MAX_SCORED_ENTRIES;
         final byte[][] lowers = new byte[entries][];
         final byte[][] uppers = new byte[entries][];
         final byte[][] probes = new byte[entries][];
         for (int e = 0; e < entries; e++) {
-            lowers[e] = bytes(e, "a");
-            uppers[e] = bytes(e, "c");
-            probes[e] = e % 2 == 0 ? bytes(e, "b") : bytes(e, "z");
+            final boolean wide = e % period == 0;
+            lowers[e] = wide ? bytes(0, "a") : bytes(e, "a");
+            uppers[e] = wide ? bytes(entries, "z") : bytes(e, "c");
+            probes[e] = bytes(e, "b");
         }
-        assertEquals(1.0 / entries, new SkipEligibility(sampleSize, 8, 0.75, 4, 0.9).score(lowers, uppers, probes, entries), 1e-12);
+        assertEquals(1.0 / period, SkipEligibility.DEFAULT.score(lowers, uppers, probes, entries), 0.05);
     }
 
     public void testTheSampleReachesTheEndOfTheColumn() {
@@ -85,9 +98,9 @@ public class SkipEligibilityTests extends ESTestCase {
         final byte[][] uppers = new byte[entries][];
         final byte[][] probes = new byte[entries][];
         for (int e = 0; e < entries; e++) {
-            lowers[e] = bytes(e, "a");
-            uppers[e] = bytes(e, "c");
-            probes[e] = e < entries - 2 * Math.ceilDiv(entries, sampleSize) ? bytes(e, "z") : bytes(e, "b");
+            lowers[e] = bytes(0, "a");
+            uppers[e] = bytes(0, "c");
+            probes[e] = e < entries - 2 * Math.ceilDiv(entries, sampleSize) ? bytes(0, "z") : bytes(0, "b");
         }
         assertTrue(new SkipEligibility(sampleSize, 8, 0.75, 4, 0.9).score(lowers, uppers, probes, entries) > 0);
     }

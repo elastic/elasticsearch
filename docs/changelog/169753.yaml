@@ -1,5 +1,0 @@
-pr: 169753
-summary: Refactor SageMaker OpenAI text embedding settings to use `ObjectParser`
-area: Inference
-type: enhancement
-issues: []

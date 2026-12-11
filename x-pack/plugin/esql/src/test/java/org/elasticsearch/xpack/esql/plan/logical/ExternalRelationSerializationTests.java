@@ -9,8 +9,11 @@ package org.elasticsearch.xpack.esql.plan.logical;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.test.TransportVersionUtils;
+import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 
@@ -21,6 +24,7 @@ import java.util.Map;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.not;
 
 public class ExternalRelationSerializationTests extends AbstractLogicalPlanSerializationTests<ExternalRelation> {
 
@@ -118,6 +122,41 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
             fullSchema,
             roundTripped.metadata().schema()
         );
+    }
+
+    /**
+     * An analyzed relation plans with attributes built from the schema's fields, so its {@code output} and its
+     * {@code metadata.schema()} describe the same columns through different attributes and {@link ExternalRelation#writeTo}
+     * writes both lists in full. Both must read back with the names, types and nullability they were written with.
+     */
+    public void testAnalyzedOutputAndSchemaRoundTrip() throws IOException {
+        List<Attribute> schema = randomFieldAttributes(1, 5, false);
+        List<Attribute> output = Analyzer.datasetFieldsAsAttributes(Source.EMPTY, ExternalSchema.fieldsOf(schema));
+        for (int i = 0; i < schema.size(); i++) {
+            assertThat(output.get(i).id(), not(equalTo(schema.get(i).id())));
+        }
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(schema, "parquet", "s3://bucket/x.parquet", null, null, Map.of(), Map.of());
+        ExternalRelation original = new ExternalRelation(
+            randomSource(),
+            metadata.location(),
+            metadata,
+            output,
+            FileList.UNRESOLVED,
+            Map.of()
+        );
+
+        ExternalRelation roundTripped = copyInstance(original, TransportVersion.current());
+
+        assertThat(columns(roundTripped.output()), equalTo(columns(output)));
+        assertThat(columns(roundTripped.metadata().schema()), equalTo(columns(schema)));
+        assertThat(
+            roundTripped.output().stream().map(a -> a.name() + ":" + a.dataType()).toList(),
+            equalTo(roundTripped.metadata().schema().stream().map(a -> a.name() + ":" + a.dataType()).toList())
+        );
+    }
+
+    private static List<String> columns(List<Attribute> attributes) {
+        return attributes.stream().map(a -> a.name() + ":" + a.dataType() + ":" + a.nullable()).toList();
     }
 
     /** The declared read-instructions ride the wire on a node supporting {@code dataset_declared_schema}. */

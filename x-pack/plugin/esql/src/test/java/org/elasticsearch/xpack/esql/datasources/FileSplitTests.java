@@ -306,7 +306,7 @@ public class FileSplitTests extends ESTestCase {
         StreamInput in = out.bytes().streamInput();
         in.setTransportVersion(TransportVersion.current());
         FileSplit deserialized = new FileSplit(in);
-        assertEquals(List.of("a", "b", "c"), deserialized.readSchema().stream().map(f -> f.name()).toList());
+        assertEquals(List.of("a", "b", "c"), deserialized.readSchema().stream().map(Attribute::name).toList());
         assertEquals(expected, wireHex(deserialized));
     }
 

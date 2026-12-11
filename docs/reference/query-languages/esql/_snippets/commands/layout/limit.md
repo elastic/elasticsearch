@@ -51,7 +51,7 @@ but settings such as `synthetic_source_keep: all` can preserve the original
 representation. Documents that differ only in key order can therefore
 still form distinct groups.
 
-{applies_to}`serverless: preview` {applies_to}`stack: preview 9.6+` To remove
+{applies_to}`{"stack": "preview =9.6, ga 9.7+", "serverless": "ga"}` To remove
 duplicate rows, use [`DEDUP`](/reference/query-languages/esql/commands/dedup.md)
 instead. It is equivalent to `LIMIT 1 BY` for every column in scope, without having
 to list the columns.

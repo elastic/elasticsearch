@@ -13,6 +13,7 @@ import org.elasticsearch.action.fieldcaps.IndexFieldCapabilities;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.mapper.TimeSeriesParams;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 
 import java.util.List;
@@ -148,6 +149,41 @@ public class FieldSemanticsTests extends ESTestCase {
 
         FieldSemantics other = of(caps("duration", "double", false, null, Map.of("unit", "ms")));
         assertThat("branches that read different fields have none", FieldSemantics.merge(ms, other), nullValue());
+    }
+
+    public void testMergesAcrossBranchesOfOneOrigin() {
+        FieldSemantics mapped = of(caps("bytes", "long", false, null, Map.of()));
+        FieldSemantics dataset = FieldSemantics.from("bytes", DataType.LONG);
+        assertThat(mapped.origin(), equalTo(FieldSemantics.Origin.MAPPED));
+        assertThat(dataset.origin(), equalTo(FieldSemantics.Origin.DATASET));
+        assertThat("an index field and a dataset column of one name have none", FieldSemantics.merge(mapped, dataset), nullValue());
+        assertThat(FieldSemantics.merge(dataset, FieldSemantics.from("bytes", DataType.LONG)), equalTo(dataset));
+    }
+
+    /**
+     * A dataset column has the role an index field of its type has, since a dataset schema declares no role.
+     */
+    public void testDatasetColumnHasTheRoleOfAnIndexFieldOfItsType() {
+        record Case(String field, String fieldCapsType, DataType type, FieldSemantics.Role role) {}
+        for (Case c : List.of(
+            new Case("@timestamp", "date", DataType.DATETIME, FieldSemantics.Role.TIME),
+            new Case("@timestamp", "date_nanos", DataType.DATE_NANOS, FieldSemantics.Role.TIME),
+            new Case("created", "date", DataType.DATETIME, FieldSemantics.Role.ATTRIBUTE),
+            new Case("host", "keyword", DataType.KEYWORD, FieldSemantics.Role.ATTRIBUTE),
+            new Case("bytes", "long", DataType.LONG, FieldSemantics.Role.NUMERIC),
+            new Case("count", "integer", DataType.INTEGER, FieldSemantics.Role.NUMERIC),
+            new Case("message", "text", DataType.TEXT, FieldSemantics.Role.TEXT),
+            new Case("client.ip", "ip", DataType.IP, FieldSemantics.Role.ATTRIBUTE),
+            new Case("ok", "boolean", DataType.BOOLEAN, FieldSemantics.Role.ATTRIBUTE),
+            new Case("latency", "double", DataType.DOUBLE, FieldSemantics.Role.NUMERIC)
+        )) {
+            FieldSemantics mapped = of(caps(c.field(), c.fieldCapsType(), false, null, Map.of()));
+            FieldSemantics dataset = FieldSemantics.from(c.field(), c.type());
+            assertThat(c.toString(), mapped.role(), equalTo(c.role()));
+            assertThat(c.toString(), dataset.role(), equalTo(c.role()));
+        }
+        assertThat(FieldSemantics.from("x", DataType.UNSUPPORTED).role(), equalTo(FieldSemantics.Role.OTHER));
+        assertThat(FieldSemantics.from("x", DataType.NULL).role(), equalTo(FieldSemantics.Role.OTHER));
     }
 
     public void testOnlyBuiltWhenNeeded() {

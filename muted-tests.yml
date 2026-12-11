@@ -450,16 +450,6 @@ tests:
   - :modules:data-streams:internalClusterTest
   method: testIndexingGettingAndSearching
   issue: https://github.com/elastic/elasticsearch/issues/167611
-- class: org.elasticsearch.xpack.stateless.snapshots.StatelessSnapshotResiliencyTests
-  tasks:
-  - :x-pack:plugin:stateless:test
-  method: testSnapshotPrimaryRelocations
-  issue: https://github.com/elastic/elasticsearch/issues/167619
-- class: org.elasticsearch.xpack.stateless.snapshots.StatelessSnapshotResiliencyWithReadFromObjectStoreTests
-  tasks:
-  - :x-pack:plugin:stateless:test
-  method: testSnapshotPrimaryRelocations
-  issue: https://github.com/elastic/elasticsearch/issues/167626
 - class: org.elasticsearch.xpack.stateless.commits.UploadQueueControllerServiceIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -537,11 +527,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testDeleteRemovesMetadataAndPages
   issue: https://github.com/elastic/elasticsearch/issues/168915
-- class: org.elasticsearch.index.codec.vectors.cluster.ByteHierarchicalKMeansTests
-  tasks:
-  - :server:test
-  method: testHKmeans
-  issue: https://github.com/elastic/elasticsearch/issues/168917
 - class: org.elasticsearch.get.MultiGetCircuitBreakerIT
   tasks:
   - :server:internalClusterTest

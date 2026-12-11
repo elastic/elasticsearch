@@ -34,11 +34,11 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executor;
 
 /** Exercises the ordering and lifetime of claims independently of repository I/O. */
-public class RepositoryDataCacheTests extends ESTestCase {
+public class RepositoryDataMasterServiceCacheTests extends ESTestCase {
     private static final RepositoryMetadata REPOSITORY_METADATA = new RepositoryMetadata("repo", "test", Settings.EMPTY);
 
     private ClusterState currentState;
-    private final RepositoryDataCache cache = new RepositoryDataCache(() -> currentState);
+    private final RepositoryDataMasterServiceCache cache = new RepositoryDataMasterServiceCache(() -> currentState);
     private SubscribableListener<RepositoryData> load = new SubscribableListener<>();
 
     // Only data loading is relevant here; use the restore-only test repository to avoid unrelated snapshot/shard machinery.
@@ -79,11 +79,11 @@ public class RepositoryDataCacheTests extends ESTestCase {
             .build();
     }
 
-    private SubscribableListener<RepositoryDataCache.Reference> acquire(ClusterState state) {
+    private SubscribableListener<RepositoryDataMasterServiceCache.Reference> acquire(ClusterState state) {
         return acquire(repository, state);
     }
 
-    private SubscribableListener<RepositoryDataCache.Reference> acquire(Repository sourceRepository, ClusterState state) {
+    private SubscribableListener<RepositoryDataMasterServiceCache.Reference> acquire(Repository sourceRepository, ClusterState state) {
         currentState = state;
         return SubscribableListener.newForked(l -> cache.acquire(sourceRepository, EsExecutors.DIRECT_EXECUTOR_SERVICE, l));
     }
@@ -92,7 +92,7 @@ public class RepositoryDataCacheTests extends ESTestCase {
         return RepositoriesMetadata.get(state.metadata().getProject(ProjectId.DEFAULT)).repository("repo");
     }
 
-    private RepositoryData available(RepositoryDataCache.Reference reference, ClusterState state) {
+    private RepositoryData available(RepositoryDataMasterServiceCache.Reference reference, ClusterState state) {
         return reference.getIfAvailable(repositoryMetadata(state));
     }
 

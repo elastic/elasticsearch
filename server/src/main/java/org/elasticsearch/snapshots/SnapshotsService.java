@@ -84,7 +84,7 @@ import org.elasticsearch.repositories.ProjectRepo;
 import org.elasticsearch.repositories.RepositoriesService;
 import org.elasticsearch.repositories.Repository;
 import org.elasticsearch.repositories.RepositoryData;
-import org.elasticsearch.repositories.RepositoryDataCache;
+import org.elasticsearch.repositories.RepositoryDataMasterServiceCache;
 import org.elasticsearch.repositories.RepositoryException;
 import org.elasticsearch.repositories.RepositoryShardId;
 import org.elasticsearch.repositories.ShardGeneration;
@@ -167,7 +167,7 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
     /// Set of repositories currently running a [RepositoryData] write task (either a snapshot finalization or a snapshot delete).
     private final Set<ProjectRepo> repositoriesRunningRepositoryDataWriteTasks = Collections.synchronizedSet(new HashSet<>());
 
-    private final RepositoryDataCache repositoryDataCache;
+    private final RepositoryDataMasterServiceCache repositoryDataMasterServiceCache;
 
     /** Set of currently initializing clone operations */
     private final Set<Snapshot> initializingClones = Collections.synchronizedSet(new HashSet<>());
@@ -246,7 +246,7 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
         SnapshotMetrics snapshotMetrics
     ) {
         this.clusterService = clusterService;
-        this.repositoryDataCache = new RepositoryDataCache(clusterService::state);
+        this.repositoryDataMasterServiceCache = new RepositoryDataMasterServiceCache(clusterService::state);
         this.rerouteService = rerouteService;
         this.indexNameExpressionResolver = indexNameExpressionResolver;
         this.repositoriesService = repositoriesService;
@@ -289,7 +289,7 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
     }
 
     private void updateRepositoryDataCache(ProjectId projectId, String repository, RepositoryData data) {
-        repositoryDataCache.update(new ProjectRepo(projectId, repository), data);
+        repositoryDataMasterServiceCache.update(new ProjectRepo(projectId, repository), data);
     }
 
     public void setSnapshotGlobalStateTransformer(SnapshotGlobalStateTransformer transformer) {
@@ -376,7 +376,7 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
         Repository repository,
         Snapshot snapshot
     ) {
-        repositoryDataCache.acquire(
+        repositoryDataMasterServiceCache.acquire(
             repository,
             EsExecutors.DIRECT_EXECUTOR_SERVICE, // Listener is lightweight, only submits a cluster state update task, no need to fork
             listener.delegateFailure(
@@ -391,7 +391,7 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
 
     /// [ClusterState] update task to insert a [SnapshotsInProgress.Entry] for the given [CreateSnapshotRequest].
     private record CreateSnapshotTask(
-        RepositoryDataCache.Reference repositoryDataRef,
+        RepositoryDataMasterServiceCache.Reference repositoryDataRef,
         ActionListener<Snapshot> listener,
         Snapshot snapshot,
         CreateSnapshotRequest createSnapshotRequest
@@ -3112,7 +3112,7 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
             : "Found leaked snapshot finalization listeners " + snapshotFinalizationListeners + " on [" + localNode + "]";
         assert repositoriesRunningRepositoryDataWriteTasks.isEmpty()
             : "Found leaked RepositoryData write tasks " + repositoriesRunningRepositoryDataWriteTasks + " on [" + localNode + "]";
-        assert repositoryDataCache.isEmpty() : "Found leaked repository data cache claims on [" + localNode + "]";
+        assert repositoryDataMasterServiceCache.isEmpty() : "Found leaked repository data cache claims on [" + localNode + "]";
         assert snapshotDeletionListeners.isEmpty()
             : "Found leaked snapshot delete listeners " + snapshotDeletionListeners + " on [" + localNode + "]";
         assert runningShardClones.isEmpty() : "Found leaked running shard clones " + runningShardClones + " on [" + localNode + "]";

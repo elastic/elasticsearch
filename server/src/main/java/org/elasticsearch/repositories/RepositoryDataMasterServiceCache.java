@@ -21,15 +21,22 @@ import java.util.Map;
 import java.util.concurrent.Executor;
 import java.util.function.Supplier;
 
-/// Shares the latest safe data for each repository between queued snapshot-related cluster-state update tasks, retaining it while tasks
-/// hold references. Writes call [#update] on the master-service thread after publishing their safe generation. Claims may remain live
-/// across an election and a repository re-registration (potentially changing settings) but will indicate a retry if the cached data doesn't
-/// match the current cluster state at use time and will fail the request if obvious bad behaviour (UUID mismatch or vanishing contents) is
-/// observed.
+/// Shares the latest safe [RepositoryData] for each repository between queued snapshot-related cluster-state update tasks, retaining it
+/// while claims from those tasks remain live. Writes call [#update] on the master-service thread after publishing their safe generation.
+/// Tasks' claims must only retrieve the cached value on the master-service thread, and generally do so while computing a cluster-state
+/// update which depends on the current [RepositoryData].
 ///
-/// The entries map guards acquisition, loading, and release on other threads. Data is only exposed on the master-service thread.
-/// An entry stays in the map until all its claims close.
-public final class RepositoryDataCache {
+/// Claims may remain live across an election and a repository re-registration (potentially changing settings) but will indicate the need
+/// for a retry if the cached data doesn't match the current cluster state at use time. Claims will also fail the request if obvious bad
+/// behaviour (UUID mismatch or vanishing contents) is observed.
+///
+/// This is different from the [RepositoryData] caching built into `BlobStoreRepository` in that here we are stricter about exposing a
+/// known-safe generation, preferring to bail out and ask the caller to reload and try again if the safe generation isn't available. This
+/// only works on the master thread because that ensures a strict ordering between reads and updates of the safe generation.
+///
+/// NB needs #165731 (for the write path) and #168440 (for the read-only path) to fully guarantee observing the safe generation in all
+/// circumstances.
+public final class RepositoryDataMasterServiceCache {
 
     /// Supplies the currently-applied cluster state.
     private final Supplier<ClusterState> currentStateSupplier;
@@ -37,11 +44,11 @@ public final class RepositoryDataCache {
     /// Guards map membership and claim counts, including releases on other threads. Never hold it during I/O or listener notification.
     private final Object mutex = new Object();
 
-    /// Per-repository caches.
+    /// Per-repository caches. Only contains entries with live claims.
     private final Map<ProjectRepo, RepositoryEntry> entries = new HashMap<>();
 
     /// Uses the currently applied cluster state to validate repository metadata during acquisitions and publications.
-    public RepositoryDataCache(Supplier<ClusterState> currentStateSupplier) {
+    public RepositoryDataMasterServiceCache(Supplier<ClusterState> currentStateSupplier) {
         this.currentStateSupplier = currentStateSupplier;
     }
 
@@ -59,8 +66,9 @@ public final class RepositoryDataCache {
         // the repository registration. Such shenanigans are documented as forbidden, with potentially repository-corrupting consequences,
         // and that's enough.
         //
-        // BUG: even if fresh it updates its `metadata` and `latestKnownRepoGen` fields racily so its `getRepositoryData` does not reliably
-        // expose the `RepositoryData` generation that its own metadata claims to be safe. Using the last-applied state mitigates this too.
+        // BUG: even if fresh the `BlobStoreRepository` updates its `metadata` and `latestKnownRepoGen` fields racily so its
+        // `getRepositoryData` does not reliably expose the `RepositoryData` generation that its own metadata claims to be safe. Using the
+        // last-applied state to track the safe generation mitigates this too.
 
         final var repositoryInstanceMetadata = repository.getMetadata();
         final var projectRepo = new ProjectRepo(repository.getProjectId(), repositoryInstanceMetadata.name());
@@ -165,8 +173,9 @@ public final class RepositoryDataCache {
 
         /// Returns data matching the current repository metadata, or `null` if the caller needs to retry.
         ///
-        /// @throws RepositoryException if the loaded data conflicts with a known repository UUID in cluster state,
-        /// including when the repository is unexpectedly empty
+        /// @throws RepositoryException if the loaded data conflicts with a known repository UUID in cluster state, including when the
+        /// repository is unexpectedly empty. Retrying is probably a bad idea in these cases, something has gone very awry in the
+        /// surrounding environment, and the calling operation should probably give up before it makes things worse.
         @Nullable
         public RepositoryData getIfAvailable(RepositoryMetadata metadata) {
             assert MasterService.assertMasterUpdateOrTestThread();
@@ -201,11 +210,11 @@ public final class RepositoryDataCache {
                     entry.data = null;
                     return null;
                 }
-                // A stale empty result can predate the first write. Check the generation before treating it as unexpected.
+                // A stale empty result can precede the first write. Check the generation before treating it as unexpected.
                 if (data.getGenId() == RepositoryData.EMPTY_REPO_GEN && metadataUuid.equals(RepositoryData.MISSING_UUID) == false) {
                     // Repository contents cleared but UUID still present in metadata. Seems bad. We talked about rejecting this in #48944
                     // but decided not to do so at the time. These days we can more reasonably just bail out here.
-                    // #169783: Eschew lenience from BlobStoreRepository#getRepositoryData: we shouldn't quietly assume repo became empty!
+                    // #169783: Eschew lenience from BlobStoreRepository#getRepositoryData: we shouldn't quietly accept repo became empty!
                     entry.data = null;
                     throw new RepositoryException(
                         entry.repository.name(),

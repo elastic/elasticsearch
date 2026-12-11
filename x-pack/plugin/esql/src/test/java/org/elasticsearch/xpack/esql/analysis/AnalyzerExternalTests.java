@@ -1039,7 +1039,8 @@ public class AnalyzerExternalTests extends ESTestCase {
         Map<String, ColumnDescription> columns = describe(
             analyzeOverDataset(
                 List.of(datasetColumn("@timestamp", DATETIME, false), datasetColumn("id", LONG, false)),
-                "FROM sales | EVAL day = DATE_TRUNC(1 day, @timestamp), hour = TO_DATETIME(DATE_TRUNC(1 hour, @timestamp)) | RENAME @timestamp AS ts"
+                "FROM sales | EVAL day = DATE_TRUNC(1 day, @timestamp), hour = TO_DATETIME(DATE_TRUNC(1 hour, @timestamp))"
+                    + " | RENAME @timestamp AS ts"
             ),
             List.of()
         );

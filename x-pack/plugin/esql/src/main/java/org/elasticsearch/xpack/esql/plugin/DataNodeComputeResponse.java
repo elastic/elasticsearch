@@ -14,6 +14,7 @@ import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.DriverProfile;
+import org.elasticsearch.compute.operator.exchange.ExchangeService;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.transport.TransportResponse;
@@ -37,23 +38,36 @@ final class DataNodeComputeResponse extends TransportResponse {
      */
     static final int UNKNOWN_LOAD = -1;
 
+    /** Also guards the sink creation by the data node request; see {@link ExchangeService#SINK_CREATED_BY_DATA_REQUEST}. */
+    private static final TransportVersion ESQL_DATA_NODE_PAGES_SENT = TransportVersion.fromName("esql_data_node_exchange_protocol");
     private final DriverCompletionInfo completionInfo;
     private final Map<ShardId, Exception> shardLevelFailures;
+    /** In place of the number of pages sent, see {@link #refusedResponse()}. */
+    private static final long REFUSED = -2;
+
+    /** Pages the data node pushed through its exchange sink, or -1 when unknown (older nodes); see {@link #pagesSent()}. */
+    private final long pagesSent;
     private final int nodeQueueSize;
     private final long serviceTimeEWMA;
 
     DataNodeComputeResponse(DriverCompletionInfo completionInfo, Map<ShardId, Exception> shardLevelFailures) {
-        this(completionInfo, shardLevelFailures, UNKNOWN_LOAD, UNKNOWN_LOAD);
+        this(completionInfo, shardLevelFailures, -1);
+    }
+
+    DataNodeComputeResponse(DriverCompletionInfo completionInfo, Map<ShardId, Exception> shardLevelFailures, long pagesSent) {
+        this(completionInfo, shardLevelFailures, pagesSent, UNKNOWN_LOAD, UNKNOWN_LOAD);
     }
 
     private DataNodeComputeResponse(
         DriverCompletionInfo completionInfo,
         Map<ShardId, Exception> shardLevelFailures,
+        long pagesSent,
         int nodeQueueSize,
         long serviceTimeEWMA
     ) {
         this.completionInfo = completionInfo;
         this.shardLevelFailures = shardLevelFailures;
+        this.pagesSent = pagesSent;
         this.nodeQueueSize = nodeQueueSize;
         this.serviceTimeEWMA = serviceTimeEWMA;
     }
@@ -69,6 +83,7 @@ final class DataNodeComputeResponse extends TransportResponse {
                 this.nodeQueueSize = UNKNOWN_LOAD;
                 this.serviceTimeEWMA = UNKNOWN_LOAD;
             }
+            this.pagesSent = in.getTransportVersion().supports(ESQL_DATA_NODE_PAGES_SENT) ? in.readZLong() : -1;
             return;
         }
         this.nodeQueueSize = UNKNOWN_LOAD;
@@ -93,10 +108,12 @@ final class DataNodeComputeResponse extends TransportResponse {
                 HeaderWarning.readWarningsFromThreadContext(threadContext)
             );
             this.shardLevelFailures = in.readMap(ShardId::new, StreamInput::readException);
+            this.pagesSent = -1;
             return;
         }
         this.completionInfo = new ComputeResponse(in, threadContext).getCompletionInfo();
         this.shardLevelFailures = Map.of();
+        this.pagesSent = -1;
     }
 
     @Override
@@ -107,6 +124,9 @@ final class DataNodeComputeResponse extends TransportResponse {
             if (out.getTransportVersion().supports(ESQL_DATA_NODE_LOAD)) {
                 out.writeInt(nodeQueueSize);
                 out.writeLong(serviceTimeEWMA);
+            }
+            if (out.getTransportVersion().supports(ESQL_DATA_NODE_PAGES_SENT)) {
+                out.writeZLong(pagesSent);
             }
             return;
         }
@@ -134,10 +154,34 @@ final class DataNodeComputeResponse extends TransportResponse {
     }
 
     /**
+     * The number of pages the data node pushed through the exchange sink of this request, which the coordinator uses to
+     * finish its remote sink as soon as it has received them all instead of asking the sink once more. {@code -1} when the
+     * data node did not report it.
+     */
+    /**
+     * The response of a data node that is shutting down and started nothing, to a request that was to create the exchange sink.
+     * The value travels in place of the number of pages, so only a coordinator that left the sink to the request ever sees it.
+     */
+    static DataNodeComputeResponse refusedResponse() {
+        return new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of(), REFUSED);
+    }
+
+    /**
+     * Whether the data node turned the request away because it is shutting down, see {@link #refusedResponse()}.
+     */
+    boolean refused() {
+        return pagesSent == REFUSED;
+    }
+
+    long pagesSent() {
+        return pagesSent;
+    }
+
+    /**
      * This response with the load of the data node's {@code esql_worker} pool, see {@link ReplicaSelectionStats}.
      */
     DataNodeComputeResponse withNodeLoad(int queueSize, long executionTimeEWMA) {
-        return new DataNodeComputeResponse(completionInfo, shardLevelFailures, queueSize, executionTimeEWMA);
+        return new DataNodeComputeResponse(completionInfo, shardLevelFailures, pagesSent, queueSize, executionTimeEWMA);
     }
 
     /**

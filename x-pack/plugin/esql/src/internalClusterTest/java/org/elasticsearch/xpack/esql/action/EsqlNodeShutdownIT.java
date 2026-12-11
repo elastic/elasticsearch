@@ -177,7 +177,7 @@ public class EsqlNodeShutdownIT extends AbstractPausableIntegTestCase {
             releaseOpenReply
         );
         try {
-            ActionFuture<EsqlQueryResponse> query = startQuery();
+            ActionFuture<EsqlQueryResponse> query = startOpenFirstQuery();
             safeAwait(openAdmitted);
 
             PlainActionFuture<Void> shutdown = prepareForShutdownAsync(shutdownServiceWithReadyHandler(dataNode), dataNode);
@@ -218,7 +218,7 @@ public class EsqlNodeShutdownIT extends AbstractPausableIntegTestCase {
                 releaseOpenReply
             );
 
-            ActionFuture<EsqlQueryResponse> query = startQuery();
+            ActionFuture<EsqlQueryResponse> query = startOpenFirstQuery();
             safeAwait(openAdmitted);
 
             // with the gate, the exchange admitted above would hold this back, see testDrainWaitsForExchangeAdmittedBeforeCutoff
@@ -232,7 +232,9 @@ public class EsqlNodeShutdownIT extends AbstractPausableIntegTestCase {
 
             AtomicInteger opensAfterShutdown = countOpens(dataNode);
             scriptPermits.release(numberOfDocs());
-            assertQueryResult(client(coordinator).execute(EsqlQueryAction.INSTANCE, EsqlQueryRequest.syncEsqlQueryRequest(QUERY)));
+            assertQueryResult(
+                client(coordinator).execute(EsqlQueryAction.INSTANCE, openFirst(EsqlQueryRequest.syncEsqlQueryRequest(QUERY)))
+            );
             assertThat(opensAfterShutdown.get(), equalTo(1));
             assertFalse(exchangeService.isAdmissionClosed());
         } finally {
@@ -293,10 +295,17 @@ public class EsqlNodeShutdownIT extends AbstractPausableIntegTestCase {
                 }
             );
 
-        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(QUERY).allowPartialResults(randomBoolean());
+        EsqlQueryRequest request = openFirst(EsqlQueryRequest.syncEsqlQueryRequest(QUERY)).allowPartialResults(randomBoolean());
         if (refuse) {
             request.acceptedPragmaRisks(true)
-                .pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.UNAVAILABLE_SHARD_RESOLUTION_ATTEMPTS.getKey(), 0).build()));
+                .pragmas(
+                    new QueryPragmas(
+                        Settings.builder()
+                            .put(request.pragmas().getSettings())
+                            .put(QueryPragmas.UNAVAILABLE_SHARD_RESOLUTION_ATTEMPTS.getKey(), 0)
+                            .build()
+                    )
+                );
         }
         scriptPermits.drainPermits();
         scriptPermits.release(numberOfDocs());
@@ -322,6 +331,66 @@ public class EsqlNodeShutdownIT extends AbstractPausableIntegTestCase {
         assertThat(opensOnReplacement.get(), equalTo(1));
         assertThat("no data node request reaches the node the shard left", dataRequestsOnDataNode.get(), equalTo(0));
         assertTrue("an open that was refused or not sent leaves no sink", dataNodeExchanges.isEmpty());
+    }
+
+    /**
+     * As {@link #testRefusedOpenIsRetriedOnTheNodeTheShardMovedTo}, for a coordinator that leaves the sink to the data node request:
+     * there is no open to refuse, so the node that stopped admitting exchanges refuses the request instead, without starting
+     * anything. The coordinator resolves the shard again and gets the result from the node the shard moved to.
+     */
+    public void testRefusedDataRequestIsRetriedOnTheNodeTheShardMovedTo() throws Exception {
+        String replacement = internalCluster().startDataOnlyNode();
+        ExchangeService dataNodeExchanges = internalCluster().getInstance(ExchangeService.class, dataNode);
+        // nothing is admitted yet, so the drain completes right away and the node stays up with admission closed
+        safeGet(prepareForShutdownAsync(shutdownServiceWithReadyHandler(dataNode), dataNode));
+        assertTrue(dataNodeExchanges.isAdmissionClosed());
+        AtomicInteger opensOnDataNode = countOpens(dataNode);
+        AtomicInteger dataRequestsOnDataNode = countRequests(dataNode, ComputeService.DATA_ACTION_NAME);
+        AtomicInteger dataRequestsOnReplacement = countRequests(replacement, ComputeService.DATA_ACTION_NAME);
+
+        CountDownLatch requestSent = new CountDownLatch(1);
+        CountDownLatch shardMoved = new CountDownLatch(1);
+        MockTransportService.getInstance(coordinator)
+            .addSendBehavior(
+                internalCluster().getInstance(TransportService.class, dataNode),
+                (connection, requestId, action, request, options) -> {
+                    if (action.equals(ComputeService.DATA_ACTION_NAME)) {
+                        requestSent.countDown();
+                        safeAwait(shardMoved, HELD_SEND_TIMEOUT);
+                    }
+                    connection.sendRequest(requestId, action, request, options);
+                }
+            );
+
+        // without resolution attempts, so only a refusal, which is not charged against them, can get the query to the new node
+        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(QUERY)
+            .allowPartialResults(randomBoolean())
+            .acceptedPragmaRisks(true)
+            .pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.UNAVAILABLE_SHARD_RESOLUTION_ATTEMPTS.getKey(), 0).build()));
+        scriptPermits.drainPermits();
+        scriptPermits.release(numberOfDocs());
+        final ActionFuture<EsqlQueryResponse> query = client(coordinator).execute(EsqlQueryAction.INSTANCE, request);
+        boolean shardMovedOn = false;
+        try {
+            safeAwait(requestSent);
+            moveTestIndexTo(replacement, coordinator);
+            shardMovedOn = true;
+        } finally {
+            // also when a step above failed, so that the request is not left held
+            shardMoved.countDown();
+            if (shardMovedOn == false) {
+                closeResponseOf(query);
+            }
+        }
+
+        try (EsqlQueryResponse response = safeGet(query)) {
+            assertFalse(response.isPartial());
+            assertThat(getValuesList(response), equalTo(List.of(List.of((long) numberOfDocs()))));
+        }
+        assertThat("the coordinator opens no exchange ahead of the request", opensOnDataNode.get(), equalTo(0));
+        assertThat("the node the shard left refuses its one request", dataRequestsOnDataNode.get(), equalTo(1));
+        assertThat(dataRequestsOnReplacement.get(), equalTo(1));
+        assertTrue("a refused request leaves no sink", dataNodeExchanges.isEmpty());
     }
 
     /**
@@ -407,7 +476,7 @@ public class EsqlNodeShutdownIT extends AbstractPausableIntegTestCase {
         scriptPermits.release(numberOfDocs());
         final ActionFuture<EsqlQueryResponse> query = client(queryCoordinator).execute(
             EsqlQueryAction.INSTANCE,
-            EsqlQueryRequest.syncEsqlQueryRequest(QUERY).allowPartialResults(allowPartialResults)
+            openFirst(EsqlQueryRequest.syncEsqlQueryRequest(QUERY)).allowPartialResults(allowPartialResults)
         );
         boolean cutOffDone = false;
         try {
@@ -490,7 +559,7 @@ public class EsqlNodeShutdownIT extends AbstractPausableIntegTestCase {
         scriptPermits.release(numberOfDocs());
         final ActionFuture<EsqlQueryResponse> query = client(queryCoordinator).execute(
             EsqlQueryAction.INSTANCE,
-            EsqlQueryRequest.syncEsqlQueryRequest(QUERY).allowPartialResults(true)
+            openFirst(EsqlQueryRequest.syncEsqlQueryRequest(QUERY)).allowPartialResults(true)
         );
         boolean cutOffDone = false;
         try {
@@ -597,6 +666,15 @@ public class EsqlNodeShutdownIT extends AbstractPausableIntegTestCase {
         });
     }
 
+    /**
+     * Makes the coordinator open the exchange on a data node before it sends the data node request, the protocol that these
+     * tests hold and count the requests of. By default the data node request creates the sink, and no open is sent.
+     */
+    private static EsqlQueryRequest openFirst(EsqlQueryRequest request) {
+        request.pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.OPEN_EXCHANGE_BEFORE_DATA_REQUEST.getKey(), true).build()));
+        return request;
+    }
+
     private static AtomicInteger countOpens(String nodeName) {
         return countRequests(nodeName, ExchangeService.OPEN_EXCHANGE_ACTION_NAME);
     }
@@ -640,6 +718,12 @@ public class EsqlNodeShutdownIT extends AbstractPausableIntegTestCase {
                 }, task)
             );
         return answered;
+    }
+
+    /** A query whose coordinator opens the exchange ahead of the data node request, for the tests that hold that open. */
+    private ActionFuture<EsqlQueryResponse> startOpenFirstQuery() {
+        scriptPermits.drainPermits();
+        return client(coordinator).execute(EsqlQueryAction.INSTANCE, openFirst(EsqlQueryRequest.syncEsqlQueryRequest(QUERY)));
     }
 
     private ActionFuture<EsqlQueryResponse> startQuery() {

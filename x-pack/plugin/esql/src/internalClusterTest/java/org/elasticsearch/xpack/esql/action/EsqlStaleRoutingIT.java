@@ -28,6 +28,7 @@ import org.elasticsearch.test.disruption.BlockClusterStateProcessing;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.xpack.esql.plugin.ComputeService;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -190,6 +191,15 @@ public class EsqlStaleRoutingIT extends AbstractEsqlIntegTestCase {
      * that refused, and waits.</li>
      * </ol>
      */
+    /**
+     * The test holds the open of the exchange on the old node, which the coordinator only sends when it opens the exchange
+     * ahead of the data node request.
+     */
+    private static EsqlQueryRequest openFirst(EsqlQueryRequest request) {
+        request.pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.OPEN_EXCHANGE_BEFORE_DATA_REQUEST.getKey(), true).build()));
+        return request;
+    }
+
     private ParkedQuery parkQueryOnStaleRouting(boolean allowPartialResults, Stall stall) throws Exception {
         String master = internalCluster().startMasterOnlyNode();
         String coordinator = internalCluster().startCoordinatingOnlyNode(Settings.EMPTY);
@@ -243,7 +253,7 @@ public class EsqlStaleRoutingIT extends AbstractEsqlIntegTestCase {
         try {
             query = client(coordinator).execute(
                 EsqlQueryAction.INSTANCE,
-                syncEsqlQueryRequest(QUERY).allowPartialResults(allowPartialResults)
+                openFirst(syncEsqlQueryRequest(QUERY)).allowPartialResults(allowPartialResults)
             );
             safeAwait(openHeld);
 

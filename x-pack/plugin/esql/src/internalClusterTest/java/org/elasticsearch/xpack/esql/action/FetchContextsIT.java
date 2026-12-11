@@ -411,6 +411,13 @@ public class FetchContextsIT extends AbstractEsqlIntegTestCase {
     }
 
     private static QueryPragmas fetchPhase(boolean fetchPhase) {
-        return new QueryPragmas(Settings.builder().put(QueryPragmas.FETCH_PHASE.getKey(), fetchPhase).build());
+        return new QueryPragmas(
+            Settings.builder()
+                .put(QueryPragmas.FETCH_PHASE.getKey(), fetchPhase)
+                // Some tests hold the exchange requests at the transport layer to keep rows in the sinks. A coordinator that
+                // holds a shard would otherwise fetch its own pages in-process, past that hold.
+                .put(QueryPragmas.SINGLE_NODE_OPTIMIZATIONS.getKey(), false)
+                .build()
+        );
     }
 }

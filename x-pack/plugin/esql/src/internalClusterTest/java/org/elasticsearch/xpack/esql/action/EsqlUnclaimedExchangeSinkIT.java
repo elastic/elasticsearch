@@ -27,6 +27,7 @@ import org.elasticsearch.transport.TransportChannel;
 import org.elasticsearch.transport.TransportResponse;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.plugin.ComputeService;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.junit.After;
 
 import java.util.ArrayList;
@@ -219,6 +220,15 @@ public class EsqlUnclaimedExchangeSinkIT extends AbstractPausableIntegTestCase {
             }
         }
 
+        // The sink must be opened by a request of its own to be left unclaimed: by default the data node request creates it.
+        request.pragmas(
+            new QueryPragmas(
+                Settings.builder()
+                    .put(request.pragmas().getSettings())
+                    .put(QueryPragmas.OPEN_EXCHANGE_BEFORE_DATA_REQUEST.getKey(), true)
+                    .build()
+            )
+        );
         ActionFuture<EsqlQueryResponse> query = client.execute(EsqlQueryAction.INSTANCE, request.allowPartialResults(allowPartialResults));
         try {
             safeAwait(sinkOpened);

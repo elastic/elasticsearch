@@ -10,12 +10,14 @@ package org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -239,19 +241,28 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * <ul>
      *     <li>The relation must have more than one shard. The data node that holds a single shard cuts its rows down to
      *     the global winners, and node-level late materialization already loads the deferred columns of those only.</li>
-     *     <li>The fetch must defer {@code _source}. It is usually the largest column per row and the most expensive to
-     *     load, stored or synthetic, so skipping it for the dropped rows is what pays for the round trip.</li>
+     *     <li>The fetch must defer {@code _source} or {@code _id}. {@code _source} is usually the largest column per row and
+     *     the most expensive to load, stored or synthetic. {@code _id} is small, but an index stores it next to {@code _source}:
+     *     loading it decompresses the same block of stored fields, so it costs about as much as {@code _source} per row.
+     *     A time series index is the exception, it builds {@code _id} from doc values. Skipping either for the dropped rows is
+     *     what pays for the round trip.</li>
      * </ul>
-     * Once the round trip is paid, the fetch defers every column {@link #demand} allows, not only {@code _source}.
+     * Once the round trip is paid, the fetch defers every column {@link #demand} allows, not only these.
      */
     private static Shape paysOff(Candidate candidate) {
         if (hasOneShard(candidate.relation())) {
             return new Declined("the relation has one shard, whose node loads the deferred columns of the winners only");
         }
-        if (candidate.demand().deferred().stream().noneMatch(attribute -> attribute.dataType() == DataType.SOURCE)) {
-            return new Declined("the fetch defers no [_source], so it saves too little to pay for its round trip");
+        boolean storedId = candidate.relation().indexMode() != IndexMode.TIME_SERIES;
+        for (Attribute attribute : candidate.demand().deferred()) {
+            if (attribute.dataType() == DataType.SOURCE) {
+                return candidate;
+            }
+            if (storedId && attribute instanceof MetadataAttribute && IdFieldMapper.NAME.equals(attribute.name())) {
+                return candidate;
+            }
         }
-        return candidate;
+        return new Declined("the fetch defers no [_source] or stored [_id], so it saves too little to pay for its round trip");
     }
 
     /** Whether the shards of the relation add up to one. An index that doesn't report its shards counts as 0, unknown. */

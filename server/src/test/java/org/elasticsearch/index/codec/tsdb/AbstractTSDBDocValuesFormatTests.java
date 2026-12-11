@@ -461,7 +461,7 @@ public abstract class AbstractTSDBDocValuesFormatTests extends BaseDocValuesForm
                 var leaf = reader.leaves().getFirst().reader();
                 var binaryDV = leaf.getBinaryDocValues(binaryField);
                 assertNotNull(binaryDV);
-                long maxDecodeBytes = ((TSDBBinaryDocValues) binaryDV).maxDecodeBytes();
+                long bytesToCharge = ((TSDBBinaryDocValues) binaryDV).bytesToCharge();
                 for (int i = 0; i < numDocs; i++) {
                     String expected = binaryValues.removeLast();
                     if (expected == null) {
@@ -470,10 +470,10 @@ public abstract class AbstractTSDBDocValuesFormatTests extends BaseDocValuesForm
                         assertTrue(binaryDV.advanceExact(i));
                         BytesRef value = binaryDV.binaryValue();
                         assertEquals(expected, value.utf8ToString());
-                        if (maxDecodeBytes > 0) {
+                        if (bytesToCharge > 0) {
                             // A compressed field reports the size of the buffer it decodes blocks into. The value is a view of that
                             // buffer, and callers account for it in their breaker before any read, so it must cover the buffer.
-                            assertThat(maxDecodeBytes, greaterThanOrEqualTo((long) value.bytes.length));
+                            assertThat(bytesToCharge, greaterThanOrEqualTo((long) value.bytes.length));
                         }
                     }
                 }

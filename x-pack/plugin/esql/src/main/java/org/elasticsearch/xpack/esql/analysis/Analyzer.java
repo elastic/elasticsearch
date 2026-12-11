@@ -26,7 +26,6 @@ import org.elasticsearch.iplocation.api.DatabaseProperty;
 import org.elasticsearch.iplocation.api.IpDataLookupInfo;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
-import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.core.enrich.EnrichPolicy;
 import org.elasticsearch.xpack.esql.Column;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
@@ -2637,7 +2636,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 // join remote.
                 boolean hasRemoteIndices = IndependentSubqueryJoin.anyMatchInMainScope(
                     join.left(),
-                    node -> node instanceof EsRelation relation && hasRemoteIndices(relation)
+                    node -> node instanceof EsRelation relation && relation.hasRemoteIndices()
                 );
                 var newLookupJoinMode = newLookupJoinMode(join.executesOn(), hasRemoteIndices);
                 return new LookupJoin(join.source(), join.left(), join.right(), config, newLookupJoinMode);
@@ -2657,14 +2656,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             } else {
                 return ExecuteLocation.ANY;
             }
-        }
-
-        private static boolean hasRemoteIndices(EsRelation relation) {
-            return switch (relation.concreteIndices().size()) {
-                case 0 -> false;// row
-                case 1 -> relation.concreteIndices().containsKey(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY) == false;
-                default -> true;
-            };
         }
 
         /**

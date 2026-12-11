@@ -318,6 +318,11 @@ public class KqlParserFieldQueryTests extends AbstractKqlParserTestCase {
             assertQueryStringBuilder(parseKqlQuery(kqlFieldQuery(fieldName, "* foo bar")), fieldName, "* foo bar");
             assertQueryStringBuilder(parseKqlQuery(kqlFieldQuery(fieldName, "foo bar *")), fieldName, "foo bar *");
 
+            // Escaped characters before the wildcard
+            assertQueryStringBuilder(parseKqlQuery(kqlFieldQuery(fieldName, "C\\:WINDOWS*")), fieldName, "C\\:WINDOWS*");
+            assertQueryStringBuilder(parseKqlQuery(kqlFieldQuery(fieldName, "\\(foo\\)*")), fieldName, "\\(foo\\)*");
+            assertQueryStringBuilder(parseKqlQuery(kqlFieldQuery(fieldName, "foo\\\\*")), fieldName, "foo\\\\*");
+
             // Check Lucene query string special chars are escaped
             assertQueryStringBuilder(parseKqlQuery(kqlFieldQuery(fieldName, "foo*[bar]")), fieldName, "foo*\\[bar\\]");
             assertQueryStringBuilder(parseKqlQuery(kqlFieldQuery(fieldName, "+foo* -bar")), fieldName, "\\+foo* \\-bar");
@@ -336,6 +341,10 @@ public class KqlParserFieldQueryTests extends AbstractKqlParserTestCase {
     public void testParseWildcardKeywordFieldQuery() {
         // Single word
         assertWildcardQueryBuilder(parseKqlQuery(kqlFieldQuery(KEYWORD_FIELD_NAME, "fo*")), KEYWORD_FIELD_NAME, "fo*");
+
+        // Escaped characters before the wildcard
+        assertWildcardQueryBuilder(parseKqlQuery(kqlFieldQuery(KEYWORD_FIELD_NAME, "C\\:WINDOWS*")), KEYWORD_FIELD_NAME, "C:WINDOWS*");
+        assertWildcardQueryBuilder(parseKqlQuery(kqlFieldQuery(KEYWORD_FIELD_NAME, "\\(foo\\)*")), KEYWORD_FIELD_NAME, "(foo)*");
 
         // Multiple words
         assertWildcardQueryBuilder(parseKqlQuery(kqlFieldQuery(KEYWORD_FIELD_NAME, "fo* bar")), KEYWORD_FIELD_NAME, "fo* bar");

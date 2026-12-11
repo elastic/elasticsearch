@@ -17,7 +17,6 @@ import org.apache.lucene.queryparser.classic.QueryParser;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.regex.Pattern;
 
 /**
  * Utility class for parsing and processing KQL expressions.
@@ -29,7 +28,6 @@ public final class ParserUtils {
     private static final char ESCAPE_CHAR = '\\';
     private static final char QUOTE_CHAR = '"';
     private static final char WILDCARD_CHAR = '*';
-    private static final Pattern UNESCAPED_WILDCARD_PATTERN = Pattern.compile("[^\\\\]*[*].*");
 
     private ParserUtils() {
         throw new UnsupportedOperationException("No need to instantiate this class");
@@ -85,7 +83,7 @@ public final class ParserUtils {
                 Token token = terminalNode.getSymbol();
                 return switch (token.getType()) {
                     case KqlBaseParser.WILDCARD -> true;
-                    case KqlBaseParser.UNQUOTED_LITERAL -> UNESCAPED_WILDCARD_PATTERN.matcher(token.getText()).matches();
+                    case KqlBaseParser.UNQUOTED_LITERAL -> containsUnescapedWildcard(token.getText());
                     default -> false;
                 };
             } else if (childNode instanceof ParserRuleContext childCtx && hasWildcard(childCtx)) {
@@ -94,6 +92,22 @@ public final class ParserUtils {
 
             return false;
         });
+    }
+
+    /**
+     * Checks if the text contains a wildcard character that is not escaped by a preceding backslash.
+     * An escaped backslash does not escape the character that follows it (e.g. {@code foo\\*} contains a wildcard).
+     */
+    private static boolean containsUnescapedWildcard(String text) {
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == ESCAPE_CHAR) {
+                i++; // skip the escaped character
+            } else if (c == WILDCARD_CHAR) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

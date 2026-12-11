@@ -158,6 +158,24 @@ public class ParserUtilsTests extends ESTestCase {
         assertFalse(hasWildcard(parserRuleContext(literalNode("f\\*oo"))));
         assertFalse(hasWildcard(parserRuleContext(literalNode("\\*foo"))));
         assertFalse(hasWildcard(parserRuleContext(literalNode("foo\\*"))));
+
+        // Escaped character before an unescaped wildcard
+        assertTrue(hasWildcard(parserRuleContext(literalNode("C\\:WINDOWS*"))));
+        assertTrue(hasWildcard(parserRuleContext(literalNode("\\(foo*"))));
+        assertTrue(hasWildcard(parserRuleContext(literalNode("\\*foo*"))));
+        assertTrue(hasWildcard(parserRuleContext(literalNode("foo\\*bar*"))));
+
+        // Escaped backslash followed by a wildcard: the wildcard is not escaped
+        assertTrue(hasWildcard(parserRuleContext(literalNode("foo\\\\*"))));
+        assertTrue(hasWildcard(parserRuleContext(literalNode("\\\\*foo"))));
+        assertTrue(hasWildcard(parserRuleContext(literalNode("foo\\\\\\\\*"))));
+
+        // Escaped wildcard preceded by escaped backslash is still escaped
+        assertFalse(hasWildcard(parserRuleContext(literalNode("foo\\\\\\*"))));
+        assertFalse(hasWildcard(parserRuleContext(literalNode("C\\:WINDOWS\\*"))));
+
+        // Trailing lone backslash
+        assertFalse(hasWildcard(parserRuleContext(literalNode("foo\\"))));
     }
 
     public void testUnquotedLiteralInvalidUnicodeCodeParsing() {

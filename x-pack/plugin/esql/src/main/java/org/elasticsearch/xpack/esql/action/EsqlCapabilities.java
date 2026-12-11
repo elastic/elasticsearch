@@ -5395,6 +5395,12 @@ public class EsqlCapabilities {
         APPROXIMATION_TIME_SERIES(Build.current().isSnapshot()),
 
         /**
+         * Stops folding a constant collected below a LEFT hash join or a union into the plan above it, where the column takes
+         * other values: a PromQL {@code vector(1) or x} filtered on {@code result == 1.0} kept every series of {@code x}.
+         */
+        FIX_FOLDING_AT_LEFT_JOIN_AND_UNION,
+
+        /**
          * {@code DESCRIBE} describes a dataset column like an index field: a {@code METADATA} column, such as
          * {@code _file.path}, reads no field, and a column's role follows from its type.
          */

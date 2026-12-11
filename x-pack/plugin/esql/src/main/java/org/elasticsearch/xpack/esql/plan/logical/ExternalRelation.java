@@ -306,12 +306,13 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         }
         List<Attribute> attributes = new ArrayList<>(metadata.schema().size());
         for (DatasetField field : metadata.schema()) {
-            ReferenceAttribute built = Analyzer.datasetFieldAsAttribute(Source.EMPTY, field);
             Attribute same = outputByName.get(field.name());
-            if (same instanceof ReferenceAttribute && same.dataType() == built.dataType() && same.nullable() == built.nullable()) {
+            if (same instanceof ReferenceAttribute
+                && same.dataType() == field.dataType()
+                && same.nullable() == Analyzer.datasetFieldNullability(field)) {
                 attributes.add(same);
             } else {
-                attributes.add(built);
+                attributes.add(Analyzer.datasetFieldAsAttribute(Source.EMPTY, field));
             }
         }
         return attributes;

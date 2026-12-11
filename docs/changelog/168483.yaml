@@ -1,0 +1,22 @@
+area: ES|QL
+breaking:
+  area: ES|QL
+  details: "The NDJSON reader of ES|QL Data Federation now reads one record per line,\
+    \ as the NDJSON format requires. A record left open across a line break, a line\
+    \ that holds two values, and content after a record on the same line are each\
+    \ one malformed line. Before, the reader parsed by JSON value, so such a line\
+    \ could swallow the next record or be read as the wrong number of rows. A pretty-printed\
+    \ object, which spans several lines, is not one record per line either, so it\
+    \ no longer reads: each of its lines is read on its own and is malformed. Schema\
+    \ inference samples the same way, so it adds no columns for the lines the reader\
+    \ drops."
+  impact: "A file that holds pretty-printed JSON objects, or more than one object\
+    \ per line, fails the query under the default `error_mode` of `fail_fast`, naming\
+    \ the row. Under `skip_row` or `null_field`, those lines are dropped, reported with\
+    \ a Warning header, and counted against the error limit."
+  notable: false
+  title: NDJSON datasets read one record per line
+issues: []
+pr: 168483
+summary: "ES|QL|DS: Read NDJSON as one record per line"
+type: bug

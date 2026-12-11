@@ -7,9 +7,11 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.transport.NodeNotConnectedException;
 import org.elasticsearch.transport.Transport;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
@@ -19,9 +21,12 @@ import org.elasticsearch.xpack.esql.plugin.DataNodeComputeHandler.ExternalDispat
 import org.elasticsearch.xpack.esql.plugin.DataNodeComputeHandler.ExternalDispatchResolution.ResolvedExternalNode;
 import org.elasticsearch.xpack.esql.plugin.DataNodeComputeHandler.ExternalDispatchResolution.UnresolvedExternalNode;
 import org.elasticsearch.xpack.esql.plugin.DataNodeComputeHandler.ExternalNodeConnectionLookup;
+import org.elasticsearch.xpack.esql.plugin.DataNodeComputeHandler.ExternalWalkSeed;
+import org.elasticsearch.xpack.esql.plugin.DataNodeComputeHandler.ExternalWorkerRoute;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -30,15 +35,14 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.cluster.node.DiscoveryNodeRole.DATA_HOT_NODE_ROLE;
-import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
-import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * Dispatch-time resolution of external split assignments: an unreachable worker's
@@ -213,17 +217,157 @@ public class DataNodeComputeHandlerExternalDispatchTests extends ESTestCase {
         assertThat(dispatched.resolved().get(0).splits(), contains(all.toArray(ExternalSplit[]::new)));
     }
 
-    public void testAllUnreachableFailureKeepsPerNodeErrors() {
+    /**
+     * With no worker resolved, each assignment becomes a walk of its own, with an empty route and its node's failure, which the walk
+     * reports if no worker takes the splits.
+     */
+    public void testNoWorkerAtDispatchGivesOneWalkPerAssignment() {
         NodeNotConnectedException first = new NodeNotConnectedException(node("node-0"), "first");
         NodeNotConnectedException second = new NodeNotConnectedException(node("node-1"), "second");
-        IllegalStateException failure = DataNodeComputeHandler.allExternalWorkersFailed(
-            List.of(new UnresolvedExternalNode("node-0", splits(1), first), new UnresolvedExternalNode("node-1", splits(1), second))
+        List<ExternalSplit> firstSplits = splits(2);
+        List<ExternalSplit> secondSplits = splits(1);
+
+        List<ExternalWalkSeed> seeds = DataNodeComputeHandler.externalWalkSeeds(
+            new ExternalDispatchResolution(
+                List.of(),
+                List.of(
+                    new UnresolvedExternalNode("node-0", firstSplits, first),
+                    new UnresolvedExternalNode("node-1", secondSplits, second)
+                )
+            )
         );
 
-        assertThat(failure.getMessage(), equalTo("all [2] nodes assigned external splits failed"));
-        assertThat(failure.getCause(), sameInstance(first));
-        assertThat(failure.getSuppressed(), arrayContaining(instanceOf(NodeNotConnectedException.class)));
-        assertThat(failure.getSuppressed()[0], sameInstance(second));
+        assertThat(seeds, hasSize(2));
+        assertThat(seeds.get(0).splits(), sameInstance(firstSplits));
+        assertThat(seeds.get(0).workers(), empty());
+        assertThat(seeds.get(0).cause(), sameInstance(first));
+        assertThat(seeds.get(1).splits(), sameInstance(secondSplits));
+        assertThat(seeds.get(1).workers(), empty());
+        assertThat(seeds.get(1).cause(), sameInstance(second));
+    }
+
+    /**
+     * Each walk starts on its own worker and then goes on through the others in resolved order, wrapping around, so concurrent
+     * walks do not all hand their splits to the same worker. It visits each worker once. The walks read one list of workers, so
+     * that a dispatch does not copy it once per walk.
+     */
+    public void testRouteStartsAfterTheTargetAndVisitsEachWorkerOnce() {
+        int count = between(1, 5);
+        List<ResolvedExternalNode> resolved = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            resolved.add(new ResolvedExternalNode(node("node-" + i), connection(), splits(1)));
+        }
+        List<ExternalWalkSeed> seeds = DataNodeComputeHandler.externalWalkSeeds(new ExternalDispatchResolution(resolved, List.of()));
+
+        assertThat(seeds, hasSize(count));
+        for (int walk = 0; walk < count; walk++) {
+            ExternalWalkSeed seed = seeds.get(walk);
+            assertThat(seed.splits(), sameInstance(resolved.get(walk).splits()));
+            assertNull(seed.cause());
+            assertThat(seed.workers(), sameInstance(seeds.get(0).workers()));
+            ExternalWorkerRoute route = new ExternalWorkerRoute(seed.workers(), seed.first());
+            for (int hop = 0; hop < count; hop++) {
+                assertTrue(route.hasNext(Set.of()));
+                assertThat(route.next(Set.of()), sameInstance(resolved.get((walk + hop) % count)));
+            }
+            assertFalse(route.hasNext(Set.of()));
+            assertNull(route.next(Set.of()));
+
+            // an extension goes after the workers of the dispatch, wherever the route started, and adds none of them again
+            TransportVersion planned = TransportVersion.current();
+            List<DiscoveryNode> candidates = new ArrayList<>(resolved.stream().map(ResolvedExternalNode::node).toList());
+            DiscoveryNode fresh = node("fresh");
+            candidates.add(fresh);
+            assertThat(route.extend(candidates, node -> connection(planned), planned, Set.of(), walk), equalTo(1));
+            assertThat(route.next(Set.of()).node(), sameInstance(fresh));
+            assertNull(route.next(Set.of()));
+        }
+    }
+
+    /**
+     * An extension adds the candidates the route has not had, in node-id order rotated by the walk's position. Left out: a node
+     * already in the route, one whose connection cannot be looked up and one whose connection is below the version the splits were
+     * shaped for. A node restarted under its id has a new ephemeral id and is added. A node whose lookup failed is tried again by
+     * the next extension.
+     */
+    public void testRouteIsExtendedByWorkersItHasNotHad() {
+        TransportVersion planned = TransportVersion.current();
+        DiscoveryNode had = node("node-a");
+        DiscoveryNode restarted = DiscoveryNodeUtils.builder("node-a").name("node-a").roles(Set.of(DATA_HOT_NODE_ROLE)).build();
+        DiscoveryNode fresh = node("node-b");
+        DiscoveryNode older = node("node-c");
+        DiscoveryNode unreachable = node("node-d");
+        Set<DiscoveryNode> unreachableNow = new HashSet<>(Set.of(unreachable));
+        ExternalNodeConnectionLookup connections = node -> {
+            if (unreachableNow.contains(node)) {
+                throw new NodeNotConnectedException(node, "gone");
+            }
+            return connection(node == older ? TransportVersionUtils.getPreviousVersion(planned) : planned);
+        };
+        ExternalWorkerRoute route = new ExternalWorkerRoute(List.of(new ResolvedExternalNode(had, connection(planned), splits(1))), 0);
+        assertThat(route.next(Set.of()).node(), sameInstance(had));
+        assertFalse(route.hasNext(Set.of()));
+
+        assertThat(route.extend(List.of(unreachable, older, fresh, had, restarted), connections, planned, Set.of(), 1), equalTo(2));
+        // in id order, node-a (had), node-a (restarted), node-b, node-c, node-d, rotated by one
+        assertThat(route.next(Set.of()).node(), sameInstance(restarted));
+        assertThat(route.next(Set.of()).node(), sameInstance(fresh));
+        assertFalse(route.hasNext(Set.of()));
+
+        assertThat(route.extend(List.of(unreachable, older, fresh, had, restarted), connections, planned, Set.of(), 0), equalTo(0));
+        unreachableNow.clear();
+        assertThat(route.extend(List.of(unreachable, older, fresh, had, restarted), connections, planned, Set.of(), 0), equalTo(1));
+        assertThat(route.next(Set.of()).node(), sameInstance(unreachable));
+        assertNull(route.next(Set.of()));
+        assertThat(route.size(), equalTo(4));
+    }
+
+    /**
+     * A worker that refused an open of the dispatch is skipped by every walk of it: where it already is in a route, and when a route
+     * is extended. The set is read at each step, so a refusal recorded by another walk counts from then on.
+     */
+    public void testRouteSkipsRefusers() {
+        TransportVersion planned = TransportVersion.current();
+        DiscoveryNode a = node("node-a");
+        DiscoveryNode b = node("node-b");
+        DiscoveryNode c = node("node-c");
+        DiscoveryNode d = node("node-d");
+        Set<String> refusers = new HashSet<>();
+        ExternalWorkerRoute route = new ExternalWorkerRoute(
+            List.of(
+                new ResolvedExternalNode(a, connection(planned), splits(1)),
+                new ResolvedExternalNode(b, connection(planned), splits(1))
+            ),
+            0
+        );
+        refusers.add(a.getEphemeralId());
+        assertTrue(route.hasNext(refusers));
+        assertThat(route.next(refusers).node(), sameInstance(b));
+        assertFalse(route.hasNext(refusers));
+
+        refusers.add(c.getEphemeralId());
+        assertThat(route.extend(List.of(a, b, c, d), node -> connection(planned), planned, refusers, 0), equalTo(1));
+        assertThat(route.next(refusers).node(), sameInstance(d));
+        assertNull(route.next(refusers));
+    }
+
+    /**
+     * A scan placed on the coordinator is never moved elsewhere. Only the assignments with splits count: a strategy can list other
+     * nodes with none.
+     */
+    public void testRouteOfACoordinatorPlacedScanIsNotExtended() {
+        Map<String, List<ExternalSplit>> assignments = new LinkedHashMap<>();
+        assignments.put("local", splits(2));
+        assertTrue(DataNodeComputeHandler.assignedToLocalNodeAlone(assignments, "local"));
+        assignments.put("other", List.of());
+        assertTrue(DataNodeComputeHandler.assignedToLocalNodeAlone(assignments, "local"));
+        assignments.put("other", splits(1));
+        assertFalse(DataNodeComputeHandler.assignedToLocalNodeAlone(assignments, "local"));
+        assertFalse(DataNodeComputeHandler.assignedToLocalNodeAlone(Map.of("other", splits(1)), "local"));
+        assertTrue(
+            "a paged listing with no splits yet",
+            DataNodeComputeHandler.assignedToLocalNodeAlone(Map.of("local", List.of()), "local")
+        );
     }
 
     public void testEmptyAssignmentWithNoOrphansIsDropped() {
@@ -284,5 +428,12 @@ public class DataNodeComputeHandlerExternalDispatchTests extends ESTestCase {
      */
     private static Transport.Connection connection() {
         return mock(Transport.Connection.class);
+    }
+
+    /** As {@link #connection()}, for a route that reads the transport version of the connection. */
+    private static Transport.Connection connection(TransportVersion version) {
+        Transport.Connection connection = connection();
+        when(connection.getTransportVersion()).thenReturn(version);
+        return connection;
     }
 }

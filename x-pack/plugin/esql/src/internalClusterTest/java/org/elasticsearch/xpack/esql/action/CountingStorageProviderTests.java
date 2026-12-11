@@ -10,6 +10,12 @@ package org.elasticsearch.xpack.esql.action;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.startsWith;
 
 /**
@@ -47,5 +53,32 @@ public class CountingStorageProviderTests extends ESTestCase {
         assertEquals("file", roundTripped.scheme());
         assertEquals(delegatePath.localPath(), roundTripped.localPath());
         assertEquals("C:/Users/jenkins/tmp/dir/a.csv", roundTripped.localPath());
+    }
+
+    public void testPrefixScopedListingPagesAndPathsReadIsolateSiblingDirs() throws IOException {
+        Path root = createTempDir();
+        Path dirA = Files.createDirectory(root.resolve("dir"));
+        Path dirB = Files.createDirectory(root.resolve("dir2"));
+        Files.writeString(dirA.resolve("a.csv"), "id\n1\n", StandardCharsets.UTF_8);
+        Files.writeString(dirB.resolve("b.csv"), "id\n2\n", StandardCharsets.UTF_8);
+
+        String locA = CountingStorageProvider.location(dirA);
+        String locB = CountingStorageProvider.location(dirB);
+        CountingStorageProvider provider = new CountingStorageProvider();
+        CountingStorageProvider.reset();
+        try {
+            provider.listObjectsPage(StoragePath.of(locA + "/"), "", false, null);
+            provider.listObjectsPage(StoragePath.of(locB + "/"), "", false, null);
+            provider.listObjectsPage(StoragePath.of(locB + "/"), "", false, null);
+            try (var ignored = provider.newObject(StoragePath.of(locA + "/a.csv")).newStream(0, -1)) {}
+            try (var ignored = provider.newObject(StoragePath.of(locB + "/b.csv")).newStream(0, -1)) {}
+
+            assertEquals(1L, CountingStorageProvider.listingPagesForPrefix(locA));
+            assertEquals(2L, CountingStorageProvider.listingPagesForPrefix(locB));
+            assertThat(CountingStorageProvider.pathsReadForPrefix(locA), containsInAnyOrder(locA + "/a.csv"));
+            assertThat(CountingStorageProvider.pathsReadForPrefix(locB), containsInAnyOrder(locB + "/b.csv"));
+        } finally {
+            CountingStorageProvider.reset();
+        }
     }
 }

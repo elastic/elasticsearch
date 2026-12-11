@@ -71,6 +71,10 @@ public abstract class BinaryDVBlockLoaderTestCase extends BlockLoaderTestCase {
     @Override
     protected Settings.Builder getSettingsForParams() {
         var builder = super.getSettingsForParams();
+        if (params.indexMode().isStrictColumnar()) {
+            // strict columnar indices always use the columnar doc values format and reject this setting
+            return builder;
+        }
         builder.put(IndexSettings.USE_TIME_SERIES_DOC_VALUES_FORMAT_SETTING.getKey(), params.binaryDocValues());
         return builder;
     }

@@ -719,10 +719,51 @@ public final class IndexSettings {
         Property.ServerlessPublic
     );
 
+    /**
+     * Strict columnar indices always write their doc values with the ColumNAR format, so settings that select or tune another doc
+     * values format must not be set explicitly on them. Only an explicitly configured value is rejected: the default is derived
+     * from the index mode and stays valid. Indices created before {@link IndexVersions#COLUMNAR_REJECTS_DOC_VALUES_FORMAT_SETTINGS}
+     * may already carry these settings and are left alone, so that they keep loading.
+     *
+     * @param settingKey the key of the setting this validator is attached to, used in the error message
+     */
+    private static Setting.Validator<Boolean> notAllowedInStrictColumnar(String settingKey) {
+        return new Setting.Validator<>() {
+            @Override
+            public void validate(Boolean value) {}
+
+            @Override
+            public void validate(Boolean value, Map<Setting<?>, Object> settings, boolean isPresent) {
+                var indexMode = (IndexMode) settings.get(MODE);
+                var indexVersionCreated = (IndexVersion) settings.get(SETTING_INDEX_VERSION_CREATED);
+                if (isPresent
+                    && indexMode.isStrictColumnar()
+                    && indexVersionCreated.onOrAfter(IndexVersions.COLUMNAR_REJECTS_DOC_VALUES_FORMAT_SETTINGS)) {
+                    throw new IllegalArgumentException(
+                        String.format(
+                            Locale.ROOT,
+                            "The setting [%s] cannot be used with [%s=%s], which always uses the columnar doc values format.",
+                            settingKey,
+                            MODE.getKey(),
+                            indexMode.getName()
+                        )
+                    );
+                }
+            }
+
+            @Override
+            public Iterator<Setting<?>> settings() {
+                final List<Setting<?>> settings = List.of(MODE, SETTING_INDEX_VERSION_CREATED);
+                return settings.iterator();
+            }
+        };
+    }
+
     // TODO: deprecate this setting as this was designed as an opt-out and name of the setting is tied actual name of the codec:
     public static final Setting<Boolean> TIME_SERIES_ES87TSDB_CODEC_ENABLED_SETTING = Setting.boolSetting(
         "index.time_series.es87tsdb_codec.enabled",
         true,
+        notAllowedInStrictColumnar("index.time_series.es87tsdb_codec.enabled"),
         Property.IndexScope,
         Property.Final
     );
@@ -1096,6 +1137,7 @@ public final class IndexSettings {
             var indexMode = IndexSettings.MODE.get(settings);
             return Boolean.toString(indexMode.isColumnar());
         },
+        notAllowedInStrictColumnar("index.use_time_series_doc_values_format"),
         Property.IndexScope,
         Property.Final
     );
@@ -1109,6 +1151,7 @@ public final class IndexSettings {
             var indexMode = IndexSettings.MODE.get(settings);
             return Boolean.toString(indexMode.isTsdb());
         },
+        notAllowedInStrictColumnar("index.use_time_series_doc_values_format_large_block_size"),
         Property.IndexScope,
         Property.Final
     );
@@ -1116,6 +1159,7 @@ public final class IndexSettings {
     public static final Setting<Boolean> USE_TIME_SERIES_DOC_VALUES_FORMAT_LARGE_BINARY_BLOCK_SIZE = Setting.boolSetting(
         "index.use_time_series_doc_values_format_large_binary_block_size",
         true,
+        notAllowedInStrictColumnar("index.use_time_series_doc_values_format_large_binary_block_size"),
         Property.IndexScope,
         Property.Final
     );
@@ -1272,6 +1316,7 @@ public final class IndexSettings {
     public static final Setting<Boolean> TIME_SERIES_ES95_CODEC_ENABLED_SETTING = Setting.boolSetting(
         "index.time_series.es95_codec.enabled",
         settings -> Boolean.toString(es95CodecEnabledByDefault(settings)),
+        notAllowedInStrictColumnar("index.time_series.es95_codec.enabled"),
         Property.IndexScope,
         Property.Final
     );

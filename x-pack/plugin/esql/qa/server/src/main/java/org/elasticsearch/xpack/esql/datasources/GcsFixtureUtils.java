@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import fixture.gcs.GoogleCloudStorageHttpFixture;
 import fixture.gcs.GoogleCloudStorageHttpHandler;
+import fixture.gcs.GoogleCloudStorageHttpHandler.ListFieldsMode;
 import fixture.gcs.TestUtils;
 
 import org.elasticsearch.common.Randomness;
@@ -54,7 +55,7 @@ public final class GcsFixtureUtils {
         private String gcsServiceAccountJson;
 
         public DataSourcesGcsHttpFixture() {
-            super(true, BUCKET, TOKEN);
+            super(true, BUCKET, TOKEN, ListFieldsMode.OPTIONAL);
         }
 
         /**

@@ -38,7 +38,8 @@ package org.elasticsearch.columnar;
  *       {@code readFrom} methods.
  *   <li>Register the new id in the relevant registry (field types, numeric transforms and terminals,
  *       block-byte codecs, skip-index codecs).
- *   <li>Add BASELINE fixtures to a BWC fixture test class before the bump merges.
+ *   <li>Extend the documents of {@code ColumnarFormatVersionRoundTripTests}, which writes and reads back every version, to
+ *       cover what the new version changes.
  * </ol>
  */
 public record FormatVersion(int version) {

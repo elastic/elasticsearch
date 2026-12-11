@@ -38,7 +38,9 @@ import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
@@ -49,14 +51,18 @@ import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
+import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.WildcardLike;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.NotEquals;
 import org.junit.Before;
@@ -2066,8 +2072,13 @@ public class TwoPhaseReaderTests extends ESTestCase {
     }
 
     private List<Page> readAllPages(ParquetFormatReader reader, StorageObject obj, int batchSize, int[] bulkDecoded) throws IOException {
-        try (CloseableIterator<Page> it = reader.read(obj, FormatReadContext.builder().batchSize(batchSize).build())) {
-            List<Page> pages = new ArrayList<>();
+        return readAllPages(reader, obj, FormatReadContext.builder().batchSize(batchSize).build(), bulkDecoded);
+    }
+
+    private List<Page> readAllPages(ParquetFormatReader reader, StorageObject obj, FormatReadContext ctx, @Nullable int[] bulkDecoded)
+        throws IOException {
+        List<Page> pages = new ArrayList<>();
+        try (CloseableIterator<Page> it = reader.read(obj, ctx)) {
             while (it.hasNext()) {
                 pages.add(it.next());
             }
@@ -2075,6 +2086,93 @@ public class TwoPhaseReaderTests extends ESTestCase {
                 bulkDecoded[0] = ((OptimizedParquetColumnIterator) it).bulkDecodedColumns();
             }
             return pages;
+        } catch (Throwable t) {
+            pages.forEach(Page::releaseBlocks);
+            throw t;
+        }
+    }
+
+    /**
+     * Regression for compound {@code OR} with nested {@code AND} carrying a column-valued {@code IN}:
+     * {@code (a > lit1 AND b IN (lit2, c)) OR d < lit3}. Partial {@code AND} admits the {@code IN}
+     * leaf even though {@code c} is a column, so both native translation and late materialization must
+     * decline the non-literal {@code IN} rather than throwing {@code Expected literal}, and rows
+     * matching only via {@code b = c} must survive for {@code FilterExec} under {@code RECHECK}.
+     */
+    public void testCompoundOrWithNestedAndColumnValuedInDoesNotThrowAndKeepsColumnMatch() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("id")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("a")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("b")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("c")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("d")
+            .named("compound_in_schema");
+
+        byte[] data = buildParquet(schema, 4, i -> {
+            SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+            Group g = factory.newGroup();
+            g.add("id", (long) i);
+            if (i == 0) {
+                // Matches ONLY via a > "10.0.0.1" AND b = c (b != "10.0.0.2" and d >= "10.0.0.3")
+                g.append("a", "10.0.0.5").append("b", "10.0.0.9").append("c", "10.0.0.9").append("d", "10.0.0.9");
+            } else if (i == 1) {
+                // Fails both OR arms (a <= "10.0.0.1" and d >= "10.0.0.3") — reader must prune it
+                g.append("a", "10.0.0.0").append("b", "10.0.0.9").append("c", "10.0.0.9").append("d", "10.0.0.9");
+            } else if (i == 2) {
+                // Passes a > "10.0.0.1" while b != c and b != "10.0.0.2"; survives reader because IN declines under RECHECK
+                g.append("a", "10.0.0.5").append("b", "10.0.0.8").append("c", "10.0.0.9").append("d", "10.0.0.9");
+            } else {
+                // Matches via d < "10.0.0.3"
+                g.append("a", "10.0.0.0").append("b", "10.0.0.8").append("c", "10.0.0.9").append("d", "10.0.0.1");
+            }
+            return g;
+        });
+
+        ReferenceAttribute idAttr = new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG);
+        ReferenceAttribute aAttr = new ReferenceAttribute(Source.EMPTY, "a", DataType.KEYWORD);
+        ReferenceAttribute bAttr = new ReferenceAttribute(Source.EMPTY, "b", DataType.KEYWORD);
+        ReferenceAttribute cAttr = new ReferenceAttribute(Source.EMPTY, "c", DataType.KEYWORD);
+        ReferenceAttribute dAttr = new ReferenceAttribute(Source.EMPTY, "d", DataType.KEYWORD);
+        List<Attribute> readSchema = List.of(idAttr, aAttr, bAttr, cAttr, dAttr);
+
+        Literal lit1 = new Literal(Source.EMPTY, new BytesRef("10.0.0.1"), DataType.KEYWORD);
+        Literal lit2 = new Literal(Source.EMPTY, new BytesRef("10.0.0.2"), DataType.KEYWORD);
+        Literal lit3 = new Literal(Source.EMPTY, new BytesRef("10.0.0.3"), DataType.KEYWORD);
+
+        Expression filter = new Or(
+            Source.EMPTY,
+            new And(Source.EMPTY, new GreaterThan(Source.EMPTY, aAttr, lit1, null), new In(Source.EMPTY, bAttr, List.of(lit2, cAttr))),
+            new LessThan(Source.EMPTY, dAttr, lit3, null)
+        );
+
+        FilterPushdownSupport.PushdownResult pushResult = new ParquetFilterPushdownSupport().pushFilters(List.of(filter));
+        assertTrue(pushResult.hasPushedFilter());
+        assertEquals(List.of(filter), pushResult.remainder());
+
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory, true).withPushedFilter(pushResult.pushedFilter());
+        List<Page> pages = readAllPages(
+            reader,
+            new CountingStorageObject(data, true),
+            FormatReadContext.builder().batchSize(1024).readSchema(readSchema).build(),
+            null
+        );
+        try {
+            assertEquals(
+                "Row 0 (matching only via b = c) must survive alongside rows 2 and 3, while row 1 is filtered",
+                Set.of(0L, 2L, 3L),
+                collectIds(pages)
+            );
+        } finally {
+            pages.forEach(Page::releaseBlocks);
         }
     }
 

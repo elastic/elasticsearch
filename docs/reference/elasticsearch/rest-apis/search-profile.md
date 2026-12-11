@@ -1025,8 +1025,8 @@ $$$profile_dfs$$$
 ```console
 PUT my-dfs-index
 {
-  "settings": {
-    "number_of_shards": 2, <1>
+  "settings": { <1>
+    "number_of_shards": 2, <2>
     "number_of_replicas": 1
   },
   "mappings": {
@@ -1043,7 +1043,8 @@ POST my-dfs-index/_bulk?refresh=true
 { "my-keyword" : "b" }
 ```
 
-1. The `my-dfs-index` is created with multiple shards. {{serverless-short}} doesn't support the `number_of_shards` and `number_of_replicas` settings and sets the shard count for you, so leave out the `settings` block there.
+1. {{serverless-short}} doesn't support the `number_of_shards` and `number_of_replicas` settings and sets the shard count for you, so leave out the `settings` block there.
+2. The `my-dfs-index` is created with multiple shards.
 
 
 With an index setup, we can now profile the dfs phase of a search query. For this example we use a term query.

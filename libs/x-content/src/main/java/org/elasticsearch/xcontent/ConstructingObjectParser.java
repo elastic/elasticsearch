@@ -415,7 +415,10 @@ public final class ConstructingObjectParser<Value, Context> extends AbstractObje
             /*
              * The target hasn't been built. Queue the callback.
              */
-            target.queuedOrderedModeCallback = callback;
+            if (target.queuedOrderedModeCallbacks == null) {
+                target.queuedOrderedModeCallbacks = new ArrayList<>(2);
+            }
+            target.queuedOrderedModeCallbacks.add(callback);
         };
     }
 
@@ -483,10 +486,10 @@ public final class ConstructingObjectParser<Value, Context> extends AbstractObje
          */
         private Consumer<Value>[] queuedFields;
         /**
-         * OrderedModeCallback to be called with the target object when we can
-         * build it. This is only allocated if the callback has to be queued.
+         * Ordered-mode callbacks for each named field, in parsing order. These
+         * are only allocated if construction must be deferred.
          */
-        private Consumer<Value> queuedOrderedModeCallback;
+        private List<Consumer<Value>> queuedOrderedModeCallbacks;
         /**
          * The count of fields already queued.
          */
@@ -574,8 +577,10 @@ public final class ConstructingObjectParser<Value, Context> extends AbstractObje
         private void buildTarget() {
             try {
                 targetObject = builder.apply(constructorArgs, context);
-                if (queuedOrderedModeCallback != null) {
-                    queuedOrderedModeCallback.accept(targetObject);
+                if (queuedOrderedModeCallbacks != null) {
+                    for (Consumer<Value> callback : queuedOrderedModeCallbacks) {
+                        callback.accept(targetObject);
+                    }
                 }
                 while (queuedFieldsCount > 0) {
                     queuedFieldsCount -= 1;

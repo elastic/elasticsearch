@@ -1895,7 +1895,7 @@ public class FileSplitProvider implements SplitProvider {
             PageScopedListingMemory pageListing = new PageScopedListingMemory(memory);
             boolean handedOff = false;
             try {
-                StorageProvider.ListingPage page = provider.listObjectsPage(folder.prefix(), "", recursive, token);
+                StorageProvider.ListingPage page = provider.listObjectsPage(folder.prefix(), folder.namePrefix(), recursive, token);
                 if (page == null) {
                     if (token == null && pageOneEmitted == false) {
                         throw new PagedListingUnsupported("listObjectsPage returned null");

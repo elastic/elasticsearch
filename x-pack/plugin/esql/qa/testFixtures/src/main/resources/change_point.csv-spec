@@ -1341,6 +1341,25 @@ events:long | bucket:datetime          | type:keyword | pvalue:double
 // end::changePointForDocsAfterStats-result[]
 ;
 
+example for docs (after STATS with empty buckets as zero)
+required_capability: change_point_multiple_events
+required_capability_coordinator: bucket_include_empty_buckets
+
+// tag::changePointForDocsEmptyBuckets[]
+FROM k8s
+| STATS events = SUM(events_received) BY bucket = BUCKET(@timestamp, 1 minute, "2024-05-10T00:00:00Z", "2024-05-10T00:23:00Z", {"include_empty_buckets": true})
+| EVAL events = COALESCE(events, 0)
+| CHANGE_POINT events ON bucket
+| WHERE type IS NOT NULL
+// end::changePointForDocsEmptyBuckets[]
+;
+
+// tag::changePointForDocsEmptyBuckets-result[]
+bucket:datetime          | events:long | type:keyword | pvalue:double
+2024-05-10T00:09:00.000Z | 248         | spike        | 0.0036713293038345305
+// end::changePointForDocsEmptyBuckets-result[]
+;
+
 
 example for docs (two clear change points)
 required_capability: change_point_multiple_events

@@ -70,9 +70,14 @@ When a `BY` clause is provided, these rules apply per group. {applies_to}`stack:
 
 ## Examples
 
-The following example detects a spike in aggregated data. [`STATS`](/reference/query-languages/esql/commands/stats-by.md) doesn't keep `@timestamp` here, so the example names the [`BUCKET`](/reference/query-languages/esql/functions-operators/grouping-functions/bucket.md) column and passes that name to `ON`. `BUCKET` returns only buckets that contain documents, so the 22-value minimum counts non-empty buckets:
+The following example detects a spike in aggregated data. [`STATS`](/reference/query-languages/esql/commands/stats-by.md) doesn't keep `@timestamp` here, so the example names the [`BUCKET`](/reference/query-languages/esql/functions-operators/grouping-functions/bucket.md) column and passes that name to `ON`:
 
 :::{include} ../../generated/x-pack-esql/commands/examples/change_point.csv-spec/changePointForDocsAfterStats.md
+:::
+
+{applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga` `BUCKET` returns only buckets that contain documents. To count minutes with no events as zero, use the range form of `BUCKET` with the `include_empty_buckets` option, and replace the `null` sums of the empty buckets with `0` using [`COALESCE`](/reference/query-languages/esql/functions-operators/conditional-functions-and-expressions/coalesce.md):
+
+:::{include} ../../generated/x-pack-esql/commands/examples/change_point.csv-spec/changePointForDocsEmptyBuckets.md
 :::
 
 The following example detects a step change in a metric:

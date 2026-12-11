@@ -79,26 +79,29 @@ public final class FrozenEngine extends ReadOnlyEngine {
     ) {
         super(config, seqNoStats, translogStats, obtainLock, readerWrapperFunction, requireCompleteHistory, lazilyLoadSoftDeletes);
         boolean success = false;
-        Directory directory = store.directory();
-        try (DirectoryReader reader = openDirectory(directory)) {
-            // we record the segment stats and doc stats here - that's what the reader needs when it's open and it give the user
-            // an idea of what it can save when it's closed
-            this.segmentsStats = new SegmentsStats();
-            for (LeafReaderContext ctx : reader.getContext().leaves()) {
-                SegmentReader segmentReader = Lucene.segmentReader(ctx.reader());
-                fillSegmentStats(segmentReader, true, segmentsStats);
+        try {
+            Directory directory = store.directory();
+            try (DirectoryReader reader = openDirectory(directory)) {
+                // we record the segment stats and doc stats here - that's what the reader needs when it's open and it give the user
+                // an idea of what it can save when it's closed
+                this.segmentsStats = new SegmentsStats();
+                for (LeafReaderContext ctx : reader.getContext().leaves()) {
+                    SegmentReader segmentReader = Lucene.segmentReader(ctx.reader());
+                    fillSegmentStats(segmentReader, true, segmentsStats);
+                }
+                this.docsStats = docsStats(reader);
+                canMatchReader = ElasticsearchDirectoryReader.wrap(
+                    new RewriteCachingDirectoryReader(directory, reader.leaves(), null),
+                    config.getShardId()
+                );
             }
-            this.docsStats = docsStats(reader);
-            canMatchReader = ElasticsearchDirectoryReader.wrap(
-                new RewriteCachingDirectoryReader(directory, reader.leaves(), null),
-                config.getShardId()
-            );
+            // only flag success once the reader is closed, since closing it may fail too
             success = true;
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         } finally {
             if (success == false) {
-                closeNoLock("failed on construction", new CountDownLatch(1));
+                closeOnFailedConstruction();
             }
         }
     }

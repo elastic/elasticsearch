@@ -80,6 +80,14 @@ public class NestedPredicateSerializationTests extends AbstractExpressionSeriali
         );
     }
 
+    public void testRoundTripsAPredicateWithAFullTextFunction() throws IOException {
+        SerializationTestUtils.assertSerialization(
+            analyzedPredicate(
+                "FROM ne_text | WHERE NESTED_ANY(MATCH(items.note, \"a b\") AND NOT MATCH_PHRASE(items.note, \"c\")) | LIMIT 10"
+            )
+        );
+    }
+
     public void testAQueryBuilderOfTheNodeThatPlansItIsNotSerialized() throws IOException {
         NestedPredicate predicate = analyzedPredicate("FROM ne | WHERE NESTED_ANY(items.sku == \"a\") | LIMIT 10").withQueryBuilder(
             QueryBuilders.matchAllQuery()

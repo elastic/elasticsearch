@@ -19,6 +19,8 @@ import org.elasticsearch.xpack.esql.expression.function.OptionalArgument;
 import org.elasticsearch.xpack.esql.expression.function.Param;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -36,11 +38,16 @@ import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isBoo
  * one evaluates the predicate to {@code null}, else {@code false}. A parent with no nested objects, whether the collection is
  * empty, {@code null} or missing, is {@code false}.
  * </p>
+ * <p>
+ * {@code MATCH}, {@code MATCH_PHRASE} and the {@code :} operator may search a {@code text} or {@code keyword} child. They are never
+ * {@code null}: a child without the field does not match.
+ * </p>
  */
 public final class NestedAny extends Function implements OptionalArgument {
     public static final FunctionDefinition DEFINITION = FunctionDefinition.def(NestedAny.class)
         .unaryVariadic(NestedAny::new)
         .capabilities("partial_pushdown", "three_valued")
+        .capabilities("full_text")
         .name("nested_any");
 
     @FunctionInfo(
@@ -107,8 +114,11 @@ public final class NestedAny extends Function implements OptionalArgument {
         if (predicate.unresolved()) {
             return predicate;
         }
-        if (body().anyMatch(e -> e instanceof NestedAny || e instanceof NestedPredicate || e instanceof FullTextFunction)) {
-            return new TypeResolution("NESTED_ANY does not allow inner scopes or full-text functions");
+        if (body().anyMatch(e -> e instanceof NestedAny || e instanceof NestedPredicate)) {
+            return new TypeResolution("NESTED_ANY does not allow inner scopes");
+        }
+        if (body().anyMatch(e -> e instanceof FullTextFunction && e instanceof Match == false && e instanceof MatchPhrase == false)) {
+            return new TypeResolution("NESTED_ANY allows MATCH, MATCH_PHRASE and the : operator as its only full-text functions");
         }
         if (body().anyMatch(AggregateFunction.class::isInstance)) {
             return new TypeResolution("NESTED_ANY takes a predicate; use NESTED for a reduction such as SUM");

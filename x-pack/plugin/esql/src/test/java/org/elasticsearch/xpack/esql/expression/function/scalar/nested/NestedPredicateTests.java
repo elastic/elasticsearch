@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.SurrogateExpression;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SubstituteSurrogateExpressions;
@@ -35,8 +36,10 @@ import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicateSerializationTests.analyzedPredicate;
+import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -264,6 +267,35 @@ public class NestedPredicateTests extends ESTestCase {
 
         assertThat(childConjuncts.complete(), is(false));
         assertThat(childConjuncts.conjuncts(), is(empty()));
+    }
+
+    public void testAFullTextConjunctIsKeptOverTheChildFieldWithoutTheDeclaredAnalyzer() {
+        NestedPredicate predicate = analyzedPredicate("FROM ne_text | WHERE NESTED_ANY(MATCH(items.note, \"a\")) | LIMIT 10");
+
+        NestedPredicate.ChildConjuncts childConjuncts = predicate.childConjuncts();
+
+        assertThat(childConjuncts.complete(), is(true));
+        Match match = (Match) childConjuncts.conjuncts().getFirst();
+        assertThat(match.field(), instanceOf(FieldAttribute.class));
+        assertThat(((FieldAttribute) match.field()).name(), equalTo("items.note"));
+        assertThat(match.isRuntimeSearch(), is(false));
+        assertThat(predicate.searchAnalyzers(), equalTo(Map.of("items.note", "standard")));
+    }
+
+    public void testAFullTextConjunctBesideAnotherConjunctIsUnwrappedInPlace() {
+        NestedPredicate predicate = analyzedPredicate("FROM ne | WHERE NESTED_ANY(MATCH(items.sku, \"a\") AND items.qty > 1) | LIMIT 10");
+
+        NestedPredicate.ChildConjuncts childConjuncts = predicate.childConjuncts();
+
+        assertThat(childConjuncts.conjuncts(), hasSize(2));
+        assertThat(childConjuncts.conjuncts().getFirst(), instanceOf(Match.class));
+        assertThat(predicate.searchAnalyzers(), equalTo(Map.of("items.sku", "keyword")));
+    }
+
+    public void testNoAnalyzerIsDeclaredForAConjunctThatIsNotFullText() {
+        NestedPredicate predicate = analyzedPredicate("FROM ne | WHERE NESTED_ANY(items.sku == \"a\") | LIMIT 10");
+
+        assertThat(predicate.searchAnalyzers(), is(anEmptyMap()));
     }
 
     public static NestedPredicate withParentFieldConjunct(NestedPredicate predicate) {

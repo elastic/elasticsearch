@@ -28,6 +28,8 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.MapExpression;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.TypeResolutions;
 import org.elasticsearch.xpack.esql.core.querydsl.query.Query;
@@ -38,6 +40,7 @@ import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.Foldables;
 import org.elasticsearch.xpack.esql.expression.function.Options;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.AbstractConvertFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToText;
 import org.elasticsearch.xpack.esql.plan.logical.AliasBindings;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
@@ -46,6 +49,7 @@ import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -224,6 +228,32 @@ public abstract class SingleFieldFullTextFunction extends FullTextFunction
             analyzer,
             context -> new BytesRef()
         );
+    }
+
+    /**
+     * This function over the values of its field searched row by row: the field is wrapped in {@code TO_TEXT} declaring that its
+     * values are analyzed with {@code analyzer}, which makes the search a runtime search of those values rather than a search
+     * of the index.
+     */
+    public final Expression searchingPerRow(String analyzer) {
+        Source source = field.source();
+        MapExpression options = new MapExpression(source, List.of(Literal.keyword(source, "analyzer"), Literal.keyword(source, analyzer)));
+        List<Expression> children = new ArrayList<>(children());
+        children.set(children.indexOf(field), new ToText(source, field, options));
+        return replaceChildren(children);
+    }
+
+    /**
+     * This function with the {@code TO_TEXT} that {@link #searchingPerRow} wrapped its field in removed, or this function if the
+     * field is not wrapped: a search of the field itself, which is what Lucene runs.
+     */
+    public final Expression searchingField() {
+        if (field instanceof ToText toText && toText.valuesAnalyzer() != null) {
+            List<Expression> children = new ArrayList<>(children());
+            children.set(children.indexOf(field), toText.field());
+            return replaceChildren(children);
+        }
+        return this;
     }
 
     /**

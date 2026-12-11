@@ -74,6 +74,15 @@ public interface SearchStats {
     }
 
     /**
+     * Whether Lucene can search the nested child {@code field} with a full-text function, on every applicable shard: as {@link
+     * #nestedFieldIsSearchable} says, and mapped as {@code type}. Unlike {@link #nestedFieldIsQueryable} it does not compare the
+     * values as read, so it needs no doc values and allows a normalizer, which Lucene applies to the query.
+     */
+    default boolean nestedFieldIsSearchableAs(FieldName field, DataType type) {
+        return false;
+    }
+
+    /**
      * Whether every shard here can query {@code field}, read as {@code type}: see
      * {@link SearchContextStats#isQueryable(SearchExecutionContext, String, DataType, boolean)}. At least one must hold the field.
      */

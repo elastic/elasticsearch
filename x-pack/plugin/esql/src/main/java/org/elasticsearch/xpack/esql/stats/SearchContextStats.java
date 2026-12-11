@@ -24,9 +24,11 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.NumericUtils;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.lucene.DocValuesSkippers;
+import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.compute.lucene.ShardContext;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.analysis.NamedAnalyzer;
 import org.elasticsearch.index.codec.tsdb.PartitionedDocValues;
 import org.elasticsearch.index.mapper.AbstractGeometryFieldMapper;
 import org.elasticsearch.index.mapper.AbstractScriptFieldType;
@@ -39,6 +41,7 @@ import org.elasticsearch.index.mapper.NumberFieldMapper.NumberFieldType;
 import org.elasticsearch.index.mapper.SeqNoFieldMapper;
 import org.elasticsearch.index.mapper.TextFamilyFieldType;
 import org.elasticsearch.index.mapper.TextFieldMapper;
+import org.elasticsearch.index.mapper.TextSearchInfo;
 import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.index.query.SearchExecutionContext;
@@ -322,6 +325,42 @@ public class SearchContextStats implements SearchStats {
             }
         }
         return true;
+    }
+
+    @Override
+    public boolean nestedFieldIsSearchableAs(FieldName field, DataType type) {
+        if (nestedFieldIsSearchable(field) == false) {
+            return false;
+        }
+        for (SearchExecutionContext context : contexts) {
+            MappedFieldType fieldType = context.getFieldType(field.string());
+            if (fieldType != null && dataType(fieldType) != type) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Whether searching the values of {@code field} row by row, analyzing the query and the values with {@code analyzer}, gives
+     * what a search of the index does: the field is searched, and phrases are searched, with that analyzer. A keyword with a
+     * normalizer is searched with the normalizer instead. A shard that does not map the field has nothing to differ.
+     */
+    public static boolean searchesAsAnalyzed(SearchExecutionContext context, String field, String analyzer) {
+        return searchesAsAnalyzed(context.getFieldType(field), analyzer);
+    }
+
+    public static boolean searchesAsAnalyzed(@Nullable MappedFieldType fieldType, String analyzer) {
+        if (fieldType == null) {
+            return true;
+        }
+        TextSearchInfo search = fieldType.getTextSearchInfo();
+        return analyzer.equals(searchName(search.searchAnalyzer())) && analyzer.equals(searchName(search.searchQuoteAnalyzer()));
+    }
+
+    /** A keyword is searched with the keyword analyzer, which the mapping names {@code _keyword} and a query names {@code keyword}. */
+    private static String searchName(NamedAnalyzer analyzer) {
+        return analyzer == Lucene.KEYWORD_ANALYZER ? "keyword" : analyzer.name();
     }
 
     @Override

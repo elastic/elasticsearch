@@ -12,10 +12,12 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
+import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.lucene.query.LuceneQueryEvaluator.ShardConfig;
 import org.elasticsearch.compute.lucene.query.LuceneQueryExpressionEvaluator;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
@@ -30,7 +32,9 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlConfigurationFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToText;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
@@ -39,6 +43,7 @@ import org.elasticsearch.xpack.esql.plan.QueryPlan;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
 import org.elasticsearch.xpack.esql.planner.Layout;
 import org.elasticsearch.xpack.esql.session.Configuration;
+import org.elasticsearch.xpack.esql.stats.SearchContextStats;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -170,9 +175,31 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
     public record ChildConjuncts(List<Expression> conjuncts, boolean complete) {}
 
     /**
+     * The analyzer each full-text function of the body searches a child with when the children are read, by the full name of the
+     * child. Lucene searches the field with the analyzers its mapping gives it, so a conjunct leaves the function to search the
+     * field itself, which {@link #childConjuncts} does.
+     */
+    public Map<String, String> searchAnalyzers() {
+        Map<NameId, String> names = new HashMap<>();
+        for (int i = 0; i < inputs.size(); i++) {
+            names.put(inputs.get(i).id(), fieldNames().get(i));
+        }
+        Map<String, String> analyzers = new HashMap<>();
+        body.forEachDown(SingleFieldFullTextFunction.class, function -> {
+            if (function.field() instanceof ToText toText && toText.valuesAnalyzer() != null && toText.field() instanceof Attribute child) {
+                String name = names.get(child.id());
+                if (name != null) {
+                    analyzers.put(name, toText.valuesAnalyzer());
+                }
+            }
+        });
+        return analyzers;
+    }
+
+    /**
      * The top-level conjuncts of the predicate that read only child fields, each rewritten over the child fields themselves
-     * for Lucene to match within each child document. A conjunct that reads anything else, or a child that a cast reads per
-     * index, is left out.
+     * for Lucene to match within each child document, with a full-text function searching the field itself. A conjunct that reads
+     * anything else, or a child that a cast reads per index, is left out.
      */
     public ChildConjuncts childConjuncts() {
         Map<NameId, FieldAttribute> fields = new HashMap<>();
@@ -189,7 +216,11 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
         List<Expression> conjuncts = new ArrayList<>();
         for (Expression conjunct : all) {
             if (conjunct.references().stream().allMatch(attribute -> fields.containsKey(attribute.id()))) {
-                conjuncts.add(conjunct.transformUp(Attribute.class, attribute -> fields.get(attribute.id())));
+                Expression searchingFields = conjunct.transformUp(
+                    SingleFieldFullTextFunction.class,
+                    SingleFieldFullTextFunction::searchingField
+                );
+                conjuncts.add(searchingFields.transformUp(Attribute.class, attribute -> fields.get(attribute.id())));
             }
         }
         return new ChildConjuncts(conjuncts, conjuncts.size() == all.size());
@@ -255,6 +286,32 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
         return Objects.hash(super.hashCode(), path, body, inputs, relativePaths, queryBuilder);
     }
 
+    /**
+     * Searching a child row by row stands in for the search of its index only where the mapping searches it with the analyzer the
+     * plan declares, so a search of any other child is refused when the children are read instead of giving other parents than
+     * the mapping does.
+     */
+    private void checkSearchedChildrenAreSearchedAsAnalyzed(IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shards) {
+        Map<String, String> analyzers = searchAnalyzers();
+        if (analyzers.isEmpty()) {
+            return;
+        }
+        for (EsPhysicalOperationProviders.ShardContext shard : shards.iterable()) {
+            for (Map.Entry<String, String> searched : analyzers.entrySet()) {
+                MappedFieldType field = shard.mappingLookup().getFieldType(searched.getKey());
+                if (SearchContextStats.searchesAsAnalyzed(field, searched.getValue()) == false) {
+                    throw new IllegalArgumentException(
+                        "NESTED_ANY cannot search ["
+                            + searched.getKey()
+                            + "] without Lucene: its mapping does not search it with the ["
+                            + searched.getValue()
+                            + "] analyzer a search of the children applies"
+                    );
+                }
+            }
+        }
+    }
+
     @Override
     public ExpressionEvaluator.Factory toEvaluator(EvaluatorMapper.ToEvaluator toEvaluator) {
         if (queryBuilder != null) {
@@ -262,6 +319,7 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
                 toEvaluator.shardContexts().map(shard -> new ShardConfig(shard.toQuery(queryBuilder), shard.searcher()))
             );
         }
+        checkSearchedChildrenAreSearchedAsAnalyzed(toEvaluator.shardContexts());
         Layout layout = new Layout.Builder().append(inputs).build();
         ExpressionEvaluator.Factory predicate = EvalMapper.toEvaluatorContext(layout, toEvaluator).apply(body);
         List<DataType> types = inputs.stream().map(Attribute::dataType).toList();

@@ -18,6 +18,7 @@ import org.elasticsearch.action.get.MultiGetResponse;
 import org.elasticsearch.action.get.ShardMultiGetFromTranslogUtil;
 import org.elasticsearch.action.get.TransportShardMultiGetAction;
 import org.elasticsearch.action.get.TransportShardMultiGetFomTranslogAction;
+import org.elasticsearch.action.index.IndexRequestBuilder;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.TransportActions;
 import org.elasticsearch.cluster.routing.ShardRouting;
@@ -95,9 +96,14 @@ public class MultiGetCircuitBreakerIT extends ESIntegTestCase {
         return false;
     }
 
+    // Pin to json since parsing a large YAML file takes seconds
+    private static IndexRequestBuilder prepareLargeDocument() {
+        return prepareIndex(INDEX).setId("large").setSource(XContentType.JSON, "payload", randomAlphaOfLength(LARGE_SOURCE_CHARS));
+    }
+
     public void testSourceStaysChargedUntilShardResponseIsSent() throws Exception {
         assertAcked(prepareCreate(INDEX).setMapping("payload", "type=keyword,index=false,doc_values=false"));
-        indexRandom(true, prepareIndex(INDEX).setId("large").setSource("payload", randomAlphaOfLength(LARGE_SOURCE_CHARS)));
+        indexRandom(true, prepareLargeDocument());
 
         AtomicLong usedWhenSent = new AtomicLong(-1);
         // records the request breaker when the shard response is sent
@@ -143,11 +149,7 @@ public class MultiGetCircuitBreakerIT extends ESIntegTestCase {
 
     public void testDocumentWithoutRoomInBreakerFailsAlone() throws Exception {
         assertAcked(prepareCreate(INDEX).setMapping("payload", "type=keyword,index=false,doc_values=false"));
-        indexRandom(
-            true,
-            prepareIndex(INDEX).setId("large").setSource("payload", randomAlphaOfLength(LARGE_SOURCE_CHARS)),
-            prepareIndex(INDEX).setId("small").setSource("payload", "small")
-        );
+        indexRandom(true, prepareLargeDocument(), prepareIndex(INDEX).setId("small").setSource("payload", "small"));
 
         MultiGetResponse response = multiGetLargeAndSmall();
         assertFalse(response.getResponses()[0].isFailed());
@@ -173,7 +175,7 @@ public class MultiGetCircuitBreakerIT extends ESIntegTestCase {
      */
     public void testDocumentFromTranslogWithoutRoomInBreakerFailsAlone() throws Exception {
         createIndexReadFromTranslog();
-        prepareIndex(INDEX).setId("large").setSource("payload", randomAlphaOfLength(LARGE_SOURCE_CHARS)).get();
+        prepareLargeDocument().get();
         prepareIndex(INDEX).setId("small").setSource("payload", "small").get();
         ShardRouting shard = clusterService().state().routingTable().index(INDEX).shard(0).primaryShard();
 
@@ -198,8 +200,7 @@ public class MultiGetCircuitBreakerIT extends ESIntegTestCase {
      */
     public void testSourceIsReleasedWhenShardFailsAfterCharging() throws Exception {
         createIndexReadFromTranslog();
-        // Pin to json since parsing a large YAML file takes seconds
-        prepareIndex(INDEX).setId("large").setSource(XContentType.JSON, "payload", randomAlphaOfLength(LARGE_SOURCE_CHARS)).get();
+        prepareLargeDocument().get();
         ShardRouting shard = clusterService().state().routingTable().index(INDEX).shard(0).primaryShard();
 
         MultiGetResponse response = client().prepareMultiGet()

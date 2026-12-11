@@ -95,7 +95,9 @@ public class ExistsQuery extends Query {
                 return new MatchNoDocsQuery("missing field [" + fieldName() + "]");
             }
             org.apache.lucene.search.Query exists = new ConstantScoreQuery(ft.existsQuery(context));
-            // A script is also run on the hidden documents of the nested field unless the query is limited to parent documents
+            // A runtime field named under a nested path is a column of the parent documents, and its exists query runs the field's
+            // script on each document it tests. Limit it to parent documents, so the script never runs on the nested object's hidden
+            // child documents, whose source is not the parent's.
             if (context.isRuntimeField(fieldName(), ft) && context.nestedLookup().hasNestedParent(fieldName())) {
                 return new BooleanQuery.Builder().add(Queries.newNonNestedFilter(context.indexVersionCreated()), BooleanClause.Occur.FILTER)
                     .add(exists, BooleanClause.Occur.FILTER)

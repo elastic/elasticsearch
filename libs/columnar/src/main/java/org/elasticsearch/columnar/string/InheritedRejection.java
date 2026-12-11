@@ -15,7 +15,8 @@ package org.elasticsearch.columnar.string;
  * leaves behind, which have too few chunks to be judged, and one of them should not make a large merge start over.
  *
  * <p>The merged column records the rejection again. Locality that appears only across inputs, for example segments that
- * each cover their own range of random values, is therefore not found.
+ * each cover their own range of random values, is therefore not found. The rejection is also taken over when the merged
+ * column is written with other chunk bounds or bound length than its inputs.
  */
 public final class InheritedRejection {
 

@@ -78,6 +78,20 @@ public class SkipEligibilityTests extends ESTestCase {
         assertEquals(1.0 / entries, new SkipEligibility(sampleSize, 8, 0.75, 4, 0.9).score(lowers, uppers, probes, entries), 1e-12);
     }
 
+    public void testTheSampleReachesTheEndOfTheColumn() {
+        final int sampleSize = between(2, 100);
+        final int entries = between(10 * sampleSize, 20 * sampleSize);
+        final byte[][] lowers = new byte[entries][];
+        final byte[][] uppers = new byte[entries][];
+        final byte[][] probes = new byte[entries][];
+        for (int e = 0; e < entries; e++) {
+            lowers[e] = bytes(e, "a");
+            uppers[e] = bytes(e, "c");
+            probes[e] = e < entries - 2 * Math.ceilDiv(entries, sampleSize) ? bytes(e, "z") : bytes(e, "b");
+        }
+        assertTrue(new SkipEligibility(sampleSize, 8, 0.75, 4, 0.9).score(lowers, uppers, probes, entries) > 0);
+    }
+
     public void testEntriesOverTheSameRangeOverlapEntirely() {
         final int entries = between(1, 600);
         final byte[][] lowers = new byte[entries][];

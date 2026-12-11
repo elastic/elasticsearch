@@ -92,6 +92,7 @@ import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
 import org.elasticsearch.xpack.esql.analysis.Verifier;
 import org.elasticsearch.xpack.esql.analysis.rules.ViewUtils;
 import org.elasticsearch.xpack.esql.anonymizer.PlanAnonymizer;
+import org.elasticsearch.xpack.esql.approximation.ApproximationColumns;
 import org.elasticsearch.xpack.esql.approximation.ApproximationDriver;
 import org.elasticsearch.xpack.esql.approximation.ApproximationPlan;
 import org.elasticsearch.xpack.esql.approximation.ApproximationSettings;
@@ -1202,7 +1203,7 @@ public class EsqlSession {
         }
         return Maps.merge(
             bucketMetadata,
-            ApproximationPlan.createColumnMetadata(optimizedPlan.output()),
+            ApproximationColumns.createColumnMetadata(optimizedPlan.output()),
             (a, b) -> Maps.merge(a, b, (m1, m2) -> {
                 throw new IllegalStateException("Should not produce metadata with the same key");
             })
@@ -1672,9 +1673,12 @@ public class EsqlSession {
             AtomicReference<Page> localRelationPage = new AtomicReference<>();
             subPlanAndCallback = new SubPlanAndCallback(next.id(), next.plan(), result -> {
                 // A join that may run on the data nodes sends its build side's data along with it.
-                LocalRelation resultWrapper = next.resultSentToDataNodes()
-                    ? resultToPlan(next.plan().source(), result, sendableBlockFactory(blockFactory), true)
-                    : resultToPlan(next.plan().source(), result);
+                LocalRelation resultWrapper = resultToPlan(
+                    next.plan().source(),
+                    result,
+                    next.resultSentToDataNodes() ? sendableBlockFactory(blockFactory) : blockFactory,
+                    next.checkCopiedResultSize()
+                );
                 // An IN subquery join may release this page eagerly (filter / empty paths) or swap
                 // it for a smaller, breaker-tracked dedup page (hash-join path) so the cleanup
                 // below releases the right one at end of main plan execution.
@@ -1853,10 +1857,6 @@ public class EsqlSession {
                 }
             })
         );
-    }
-
-    private LocalRelation resultToPlan(Source planSource, Result result) {
-        return resultToPlan(planSource, result, blockFactory, false);
     }
 
     /**

@@ -94,7 +94,7 @@ public class GroupableTypesTests extends AnalyzerTestCase {
         for (DataType type : matrixTypes()) {
             // _doc is never a DEDUP key, so DEDUP ignores it instead of rejecting it.
             boolean accepted = type.isGroupable() || type == DataType.DOC_DATA_TYPE;
-            check(type, "FROM t | DEDUP", accepted, dedupError(type));
+            check(type, "FROM t | DEDUP", accepted, groupingError(type));
         }
     }
 
@@ -257,10 +257,6 @@ public class GroupableTypesTests extends AnalyzerTestCase {
             return "cannot group by on [dense_vector] type for grouping [f]";
         }
         return "cannot group by on [" + type.typeName() + "] type for grouping [f]; use a groupable type or drop it";
-    }
-
-    private static String dedupError(DataType type) {
-        return "cannot dedup on [" + type.typeName() + "] type for column [f]; use a groupable type or drop it";
     }
 
     private static BlockFactory blockFactory() {

@@ -160,6 +160,32 @@ public class FieldSemanticsTests extends ESTestCase {
         assertThat(FieldSemantics.merge(dataset, FieldSemantics.from("bytes", DataType.LONG)), equalTo(dataset));
     }
 
+    /**
+     * A dataset column has the role an index field of its type has, since a dataset schema declares no role.
+     */
+    public void testDatasetColumnHasTheRoleOfAnIndexFieldOfItsType() {
+        record Case(String field, String fieldCapsType, DataType type, FieldSemantics.Role role) {}
+        for (Case c : List.of(
+            new Case("@timestamp", "date", DataType.DATETIME, FieldSemantics.Role.TIME),
+            new Case("@timestamp", "date_nanos", DataType.DATE_NANOS, FieldSemantics.Role.TIME),
+            new Case("created", "date", DataType.DATETIME, FieldSemantics.Role.ATTRIBUTE),
+            new Case("host", "keyword", DataType.KEYWORD, FieldSemantics.Role.ATTRIBUTE),
+            new Case("bytes", "long", DataType.LONG, FieldSemantics.Role.NUMERIC),
+            new Case("count", "integer", DataType.INTEGER, FieldSemantics.Role.NUMERIC),
+            new Case("message", "text", DataType.TEXT, FieldSemantics.Role.TEXT),
+            new Case("client.ip", "ip", DataType.IP, FieldSemantics.Role.ATTRIBUTE),
+            new Case("ok", "boolean", DataType.BOOLEAN, FieldSemantics.Role.ATTRIBUTE),
+            new Case("latency", "double", DataType.DOUBLE, FieldSemantics.Role.NUMERIC)
+        )) {
+            FieldSemantics mapped = of(caps(c.field(), c.fieldCapsType(), false, null, Map.of()));
+            FieldSemantics dataset = FieldSemantics.from(c.field(), c.type());
+            assertThat(c.toString(), mapped.role(), equalTo(c.role()));
+            assertThat(c.toString(), dataset.role(), equalTo(c.role()));
+        }
+        assertThat(FieldSemantics.from("x", DataType.UNSUPPORTED).role(), equalTo(FieldSemantics.Role.OTHER));
+        assertThat(FieldSemantics.from("x", DataType.NULL).role(), equalTo(FieldSemantics.Role.OTHER));
+    }
+
     public void testOnlyBuiltWhenNeeded() {
         IndexFieldCapabilities bytes = caps("bytes", "long", false, TimeSeriesParams.MetricType.COUNTER, Map.of("unit", "By"));
         FieldCapabilitiesResponse response = FieldCapabilitiesResponse.builder()

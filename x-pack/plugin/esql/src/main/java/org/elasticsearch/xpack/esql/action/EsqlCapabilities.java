@@ -5395,10 +5395,10 @@ public class EsqlCapabilities {
         APPROXIMATION_TIME_SERIES(Build.current().isSnapshot()),
 
         /**
-         * {@code DESCRIBE} reports no {@code field} for a {@code METADATA} column of a dataset, such as {@code _file.path},
-         * as for one of an index. Before, it reported the column's own name.
+         * {@code DESCRIBE} describes a dataset column like an index field: a {@code METADATA} column, such as
+         * {@code _file.path}, reads no field, and a column's role follows from its type.
          */
-        DESCRIBE_DATASET_METADATA_NO_FIELD,
+        DESCRIBE_DATASET_FIELD_SEMANTICS,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

@@ -42,6 +42,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
+import org.elasticsearch.xpack.esql.index.FieldSemantics;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
@@ -827,6 +828,8 @@ public class AnalyzerExternalTests extends ESTestCase {
 
         assertThat(columns.get("id").origin(), equalTo("dataset"));
         assertThat(columns.get("id").field(), equalTo("id"));
+        assertThat(columns.get("id").role(), equalTo(FieldSemantics.Role.NUMERIC));
+        assertThat(columns.get("name").role(), equalTo(FieldSemantics.Role.ATTRIBUTE));
     }
 
     /**
@@ -847,6 +850,8 @@ public class AnalyzerExternalTests extends ESTestCase {
 
         assertThat(columns.get("id").origin(), equalTo("dataset"));
         assertThat(columns.get("id").field(), equalTo("id"));
+        assertThat(columns.get("id").role(), equalTo(FieldSemantics.Role.NUMERIC));
+        assertThat(columns.get("name").role(), equalTo(FieldSemantics.Role.ATTRIBUTE));
     }
 
     /**
@@ -864,6 +869,7 @@ public class AnalyzerExternalTests extends ESTestCase {
 
         assertThat(columns.get("id").origin(), equalTo("dataset"));
         assertThat(columns.get("id").field(), equalTo("id"));
+        assertThat(columns.get("id").role(), equalTo(FieldSemantics.Role.NUMERIC));
     }
 
     /**
@@ -909,8 +915,10 @@ public class AnalyzerExternalTests extends ESTestCase {
 
         assertThat(columns.get("id").origin(), equalTo("dataset"));
         assertThat(columns.get("id").field(), equalTo("id"));
+        assertThat(columns.get("id").role(), equalTo(FieldSemantics.Role.NUMERIC));
         assertThat(columns.get(MetadataAttribute.INDEX).field(), nullValue());
         assertThat(columns.get(MetadataAttribute.INDEX).origin(), not(equalTo("dataset")));
+        assertThat(columns.get(MetadataAttribute.INDEX).role(), equalTo(FieldSemantics.Role.METADATA));
         assertWarnings(Analyzer.shadowedExternalColumnsWarning("sales", List.of(MetadataAttribute.INDEX)));
     }
 
@@ -936,11 +944,13 @@ public class AnalyzerExternalTests extends ESTestCase {
 
             assertThat(columns.get("x").field(), nullValue());
             assertThat(columns.get("x").origin(), equalTo("computed"));
+            assertThat(columns.get("x").role(), nullValue());
         }
     }
 
     /**
-     * DESCRIBE reports no field for a {@code METADATA} column of a dataset, as for one of an index.
+     * DESCRIBE reports no field for a {@code METADATA} column of a dataset, as for one of an index, and gives each column
+     * the role an index field of its type has.
      */
     public void testDescribeMetadataColumnHasNoField() {
         assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
@@ -951,8 +961,10 @@ public class AnalyzerExternalTests extends ESTestCase {
 
         assertThat(columns.get(FileMetadataColumns.PATH).field(), nullValue());
         assertThat(columns.get(FileMetadataColumns.PATH).origin(), equalTo("metadata"));
+        assertThat(columns.get(FileMetadataColumns.PATH).role(), equalTo(FieldSemantics.Role.METADATA));
         assertThat(columns.get("emp_no").field(), equalTo("emp_no"));
         assertThat(columns.get("emp_no").origin(), equalTo("dataset"));
+        assertThat(columns.get("emp_no").role(), equalTo(FieldSemantics.Role.NUMERIC));
     }
 
     /**
@@ -973,6 +985,7 @@ public class AnalyzerExternalTests extends ESTestCase {
 
         assertThat(columns.get("emp_no").field(), nullValue());
         assertThat(columns.get("emp_no").origin(), equalTo("computed"));
+        assertThat(columns.get("emp_no").role(), nullValue());
     }
 
     /**

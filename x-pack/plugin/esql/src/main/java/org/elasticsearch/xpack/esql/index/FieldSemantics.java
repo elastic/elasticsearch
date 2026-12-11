@@ -29,7 +29,7 @@ import java.util.TreeSet;
  * free-text field, and read units, without a second API.
  *
  * @param field        the field name in the mapping or the dataset schema
- * @param role         how the field is meant to be used, see {@link Role}; {@code null} for a dataset column that is not time
+ * @param role         how the field is meant to be used, see {@link Role}
  * @param metricType   {@code counter}, {@code gauge} or {@code histogram} when the mapping declares {@code time_series_metric}
  * @param units        every {@code meta.unit} of the field; more than one when the indices disagree
  * @param descriptions every {@code meta.description} of the field; more than one when the indices disagree.
@@ -38,7 +38,7 @@ import java.util.TreeSet;
  */
 public record FieldSemantics(
     String field,
-    @Nullable Role role,
+    Role role,
     @Nullable String metricType,
     SortedSet<String> units,
     SortedSet<String> descriptions,
@@ -82,6 +82,7 @@ public record FieldSemantics(
 
     public FieldSemantics {
         Objects.requireNonNull(field);
+        Objects.requireNonNull(role);
         Objects.requireNonNull(origin);
         units = Collections.unmodifiableSortedSet(new TreeSet<>(units));
         descriptions = Collections.unmodifiableSortedSet(new TreeSet<>(descriptions));
@@ -109,12 +110,18 @@ public record FieldSemantics(
     }
 
     /**
-     * The semantics of a dataset column. A dataset schema declares no roles, units or descriptions, so only a date
-     * {@code @timestamp} column has a role: {@link Role#TIME}.
+     * The semantics of a dataset column. A dataset schema declares no roles, units or descriptions, so the column's role
+     * follows from its type, as an index field's does when its mapping declares no role.
      */
     public static FieldSemantics from(String field, DataType type) {
-        Role role = MetadataAttribute.TIMESTAMP_FIELD.equals(field) && type.isDate() ? Role.TIME : null;
-        return new FieldSemantics(field, role, null, Collections.emptySortedSet(), Collections.emptySortedSet(), Origin.DATASET);
+        return new FieldSemantics(
+            field,
+            typeRole(field, type.esType()),
+            null,
+            Collections.emptySortedSet(),
+            Collections.emptySortedSet(),
+            Origin.DATASET
+        );
     }
 
     /**
@@ -152,7 +159,17 @@ public record FieldSemantics(
         if (fc.isInference()) {
             return Role.SEMANTIC;
         }
-        return switch (fc.type()) {
+        return typeRole(field, fc.type());
+    }
+
+    /**
+     * The role a field of type {@code esType}, as field caps spell it, has when nothing declares one.
+     */
+    private static Role typeRole(String field, @Nullable String esType) {
+        if (esType == null) {
+            return Role.OTHER;
+        }
+        return switch (esType) {
             case "date", "date_nanos" -> MetadataAttribute.TIMESTAMP_FIELD.equals(field) ? Role.TIME : Role.ATTRIBUTE;
             case "keyword", "constant_keyword", "wildcard", "ip", "boolean", "version", "geo_point", "geo_shape" -> Role.ATTRIBUTE;
             case "long", "integer", "short", "byte", "double", "float", "half_float", "scaled_float", "unsigned_long",

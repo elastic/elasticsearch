@@ -167,7 +167,7 @@ public record ColumnDescription(
 
     @Nullable
     private static FieldSemantics.Role role(Attribute column, @Nullable FieldSemantics field, Set<NameId> timeColumns) {
-        if (field != null && field.role() != null) {
+        if (field != null) {
             return field.role();
         }
         if (ColumnSemantics.isMetadata(column)) {

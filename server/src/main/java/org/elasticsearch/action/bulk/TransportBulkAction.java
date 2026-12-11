@@ -902,7 +902,8 @@ public class TransportBulkAction extends TransportAbstractBulkAction {
             dataStreamFailureStoreSettings,
             clusterSupportsFailureStore,
             batchIndexingEnabled,
-            bytesRefRecycler
+            bytesRefRecycler,
+            indexingPressure
         ).run();
     }
 

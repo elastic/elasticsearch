@@ -1,0 +1,5 @@
+area: Authorization
+issues: []
+pr: 169905
+summary: Expire in-flight application privilege loads
+type: enhancement

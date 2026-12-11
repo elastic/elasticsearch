@@ -2744,6 +2744,8 @@ public abstract class ESRestTestCase extends ESTestCase {
             case "ai-index-ds":
             case "ai-index-idx-managed":
             case "ai-index-ds-managed":
+            case "context-engine-session-events":
+            case "context-engine-session-memory":
                 return true;
             default:
                 return false;

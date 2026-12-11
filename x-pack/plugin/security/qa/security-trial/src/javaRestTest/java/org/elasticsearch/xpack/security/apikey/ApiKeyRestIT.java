@@ -710,6 +710,16 @@ public class ApiKeyRestIT extends SecurityOnTrialLicenseRestTestCase {
                 },
                 {
                   "names": [
+                    ".context-engine-session-events*",
+                    ".context-engine-session-memory*"
+                  ],
+                  "privileges": [
+                    "read"
+                  ],
+                  "allow_restricted_indices": false
+                },
+                {
+                  "names": [
                     ".significant_events-*"
                   ],
                   "privileges": [

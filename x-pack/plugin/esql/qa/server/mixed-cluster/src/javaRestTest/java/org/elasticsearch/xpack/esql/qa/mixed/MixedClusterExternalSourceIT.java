@@ -393,7 +393,14 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
             String through = " through " + (currentNodes.contains(coordinator) ? "a current" : "an old") + " coordinator";
             try (RestClient coordinatorClient = coordinatorClient(coordinator)) {
                 for (SchemaCase schemaCase : cases) {
-                    Map<String, Object> response = runQuery(coordinatorClient, schemaCase.query(), "round_robin");
+                    // Older nodes warn that a union-by-name column is missing from some files; that warning, and only that
+                    // one, must not fail the request.
+                    Map<String, Object> response = runQuery(
+                        coordinatorClient,
+                        schemaCase.query(),
+                        "round_robin",
+                        warnings -> warnings.stream().anyMatch(w -> w.contains("is not present in some source files") == false)
+                    );
                     QueryResult result = QueryResult.from(response);
                     assertEquals(schemaCase.query() + through, schemaCase.columns(), result.columns());
                     assertEquals(schemaCase.query() + through, schemaCase.values(), result.values());
@@ -556,7 +563,17 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
     }
 
     private static Map<String, Object> runQuery(RestClient coordinatorClient, String query, String distribution) throws IOException {
+        return runQuery(coordinatorClient, query, distribution, WarningsHandler.STRICT);
+    }
+
+    private static Map<String, Object> runQuery(
+        RestClient coordinatorClient,
+        String query,
+        String distribution,
+        WarningsHandler warningsHandler
+    ) throws IOException {
         Request request = new Request("POST", "/_query");
+        request.setOptions(request.getOptions().toBuilder().setWarningsHandler(warningsHandler).build());
         request.setJsonEntity(Strings.format("""
             {
               "query": "%s",

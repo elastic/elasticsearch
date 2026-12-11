@@ -864,7 +864,9 @@ public class FollowingEngineTests extends ESTestCase {
         for (int i = 0; i < numOps; i++) {
             String docId = useSyntheticId
                 ? TsidExtractingIdFieldMapper.createSyntheticId(
-                    new BytesRef(Integer.toString(i)),
+                    // Fixed width, like an actual _tsid: none can be the prefix of another one, which would order the synthetic
+                    // ids differently from the documents
+                    new BytesRef(Strings.format("%03d", i)),
                     Instant.now().toEpochMilli(),
                     randomNonNegativeInt()
                 )

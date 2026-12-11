@@ -45,6 +45,11 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
 
     private static final Set<String> FIELDS_NAMES = Set.of(SYNTHETIC_ID);
 
+    /**
+     * Number of bytes that follow the _tsid in a synthetic _id: the timestamp and the routing hash.
+     */
+    private static final int SYNTHETIC_ID_SUFFIX_LENGTH = Long.BYTES + Integer.BYTES;
+
     private final DocValuesProducer docValuesProducer;
     private final FieldInfos fieldInfos;
     private final int maxDocs;
@@ -389,47 +394,66 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
                 }
             }
 
-            // All the _tsid of a segment have the same length. If the term to seek is shorter than that, it holds a prefix of a _tsid
-            // at most, which never matches a _tsid, and the lookup below returns where the ceiling is.
-            final int tsidLength = docValues.getTsidFixedLength();
-            final BytesRef tsid = new BytesRef(id.bytes, offset, Math.min(length, tsidLength));
-            int tsIdOrd = docValues.lookupTsIdTerm(tsid);
-            // _tsid not found
-            if (tsIdOrd < 0) {
-                tsIdOrd = -tsIdOrd - 1;
-                // set the terms enum on the first non-matching document
-                if (tsIdOrd < docValues.getTsIdValueCount()) {
-                    int firstDocID = docValues.findFirstDocWithTsIdOrdinalEqualOrGreaterThan(tsIdOrd);
-                    assert firstDocID != DocIdSetIterator.NO_MORE_DOCS;
-                    docID = firstDocID;
-                    docTsIdOrd = tsIdOrd;
-                    docTimestamp = null;
-                    return SeekStatus.NOT_FOUND;
+            // Find the _tsid that the term to seek starts with, if any. The _tsid of a segment do not necessarily have the same length:
+            // it depends on the number of dimensions for indices created before IndexVersions#TSID_SINGLE_PREFIX_BYTE.
+            int tsIdOrd = -1;
+            int tsidLength = 0;
+            if (length > SYNTHETIC_ID_SUFFIX_LENGTH) {
+                // A synthetic _id ends with the timestamp and the routing hash, and what precedes them is the _tsid
+                final int ord = docValues.lookupTsIdTerm(new BytesRef(id.bytes, offset, length - SYNTHETIC_ID_SUFFIX_LENGTH));
+                if (ord >= 0) {
+                    tsIdOrd = ord;
+                    tsidLength = length - SYNTHETIC_ID_SUFFIX_LENGTH;
                 }
-                // no docs/terms to iterate on
-                resetDocID(DocIdSetIterator.NO_MORE_DOCS);
-                return SeekStatus.END;
             }
-            assert tsid.length == tsidLength : tsid.length + " != " + tsidLength;
+            if (tsIdOrd < 0) {
+                // Not shaped like a synthetic _id, or its _tsid is not in the segment. Locate the whole term among the _tsid.
+                final BytesRef term = new BytesRef(id.bytes, offset, length);
+                final int ord = docValues.lookupTsIdTerm(term);
+                if (ord >= 0) {
+                    // The term is a _tsid, with nothing after it
+                    tsIdOrd = ord;
+                    tsidLength = length;
+                } else {
+                    final int ceilTsIdOrd = -ord - 1;
+                    // The term can still start with a _tsid, when it is longer or shorter than a synthetic _id is. Such a _tsid is
+                    // smaller than the term and, since a _tsid is never the prefix of another one, it is the greatest one that is.
+                    final int prefixLength = ceilTsIdOrd > 0 ? docValues.tsIdLengthIfPrefixOf(ceilTsIdOrd - 1, term) : -1;
+                    if (prefixLength >= 0) {
+                        tsIdOrd = ceilTsIdOrd - 1;
+                        tsidLength = prefixLength;
+                    } else {
+                        // No _tsid matches: the ceiling is the first term of the first _tsid that is greater than the term to seek
+                        if (ceilTsIdOrd < docValues.getTsIdValueCount()) {
+                            int firstDocID = docValues.findFirstDocWithTsIdOrdinalEqualOrGreaterThan(ceilTsIdOrd);
+                            assert firstDocID != DocIdSetIterator.NO_MORE_DOCS;
+                            docID = firstDocID;
+                            docTsIdOrd = ceilTsIdOrd;
+                            docTimestamp = null;
+                            return SeekStatus.NOT_FOUND;
+                        }
+                        // no docs/terms to iterate on
+                        resetDocID(DocIdSetIterator.NO_MORE_DOCS);
+                        return SeekStatus.END;
+                    }
+                }
+            }
 
             // What follows the _tsid in the term to seek: for a synthetic _id it is the timestamp followed by the routing hash
             final int suffixOffset = offset + tsidLength;
             final int suffixLength = length - tsidLength;
 
             // Extract the timestamp. It is stored as (Long.MAX_VALUE - timestamp) in big endian order, so that terms order like the
-            // documents of a _tsid do, by descending timestamp. If the term to seek stops before the end of the timestamp, the missing
-            // bytes are read as zeros: this is the smallest value that starts with the bytes we have, and so it locates the ceiling.
+            // documents of a _tsid do, by descending timestamp. That holds for timestamps before the epoch too: the subtraction
+            // overflows for them, which sets the first bit and sorts them after the other ones, and subtracting again below gives
+            // the timestamp back. If the term to seek stops before the end of the timestamp, the missing bytes are read as zeros:
+            // this is the smallest value that starts with the bytes we have, and so it locates the ceiling.
             long timestampDelta = 0L;
             for (int i = 0; i < Long.BYTES; i++) {
                 timestampDelta <<= Byte.SIZE;
                 if (i < suffixLength) {
                     timestampDelta |= Byte.toUnsignedLong(id.bytes[suffixOffset + i]);
                 }
-            }
-            if (timestampDelta < 0L) {
-                // Not the encoding of a timestamp: its first bit is set, which makes it greater than the encoded timestamp of every
-                // document. All the terms of the _tsid are smaller than the term to seek, the ceiling is the first term of the next one.
-                return seekToFirstTermOfTsIdOrd(tsIdOrd + 1);
             }
             final long timestamp = Long.MAX_VALUE - timestampDelta;
 

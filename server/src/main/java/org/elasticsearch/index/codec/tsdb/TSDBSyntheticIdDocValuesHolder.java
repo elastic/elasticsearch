@@ -21,6 +21,7 @@ import org.apache.lucene.index.SortedNumericDocValues;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefBuilder;
+import org.apache.lucene.util.StringHelper;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.SeqNoFieldMapper;
@@ -61,8 +62,6 @@ class TSDBSyntheticIdDocValuesHolder {
     private boolean randomAccessTimestampsResolved;
     private RandomAccessNumericValues randomAccessTsIdOrds;
     private boolean randomAccessTsIdOrdsResolved;
-    // tsids in the same segment have the same length
-    private int tsidFixedLength = -1;
     // Keep around the latest tsId ordinal and value
     private int cachedTsIdOrd = -1;
     private BytesRef cachedTsId;
@@ -386,19 +385,18 @@ class TSDBSyntheticIdDocValuesHolder {
         return tsIdDocValues.getValueCount();
     }
 
-    int getTsidFixedLength() throws IOException {
-        if (tsidFixedLength >= 0) {
-            return tsidFixedLength;
-        }
+    /**
+     * Returns the length of the _tsid that has the given ordinal if the provided bytes start with that _tsid, or -1 otherwise.
+     */
+    int tsIdLengthIfPrefixOf(int tsIdOrdinal, BytesRef bytes) throws IOException {
         if (tsIdDocValues == null) {
             tsIdDocValues = docValuesProducer.getSorted(tsIdFieldInfo);
         }
-        if (tsIdDocValues.getValueCount() == 0) {
-            tsidFixedLength = 0;
-        } else {
-            tsidFixedLength = tsIdDocValues.lookupOrd(0).length;
-        }
-        return tsidFixedLength;
+        assert 0 <= tsIdOrdinal : tsIdOrdinal;
+        assert tsIdOrdinal < tsIdDocValues.getValueCount() : tsIdOrdinal;
+        // Looking up an ordinal does not depend on the document the doc values are positioned on, and leaves it untouched
+        final BytesRef tsId = tsIdDocValues.lookupOrd(tsIdOrdinal);
+        return StringHelper.startsWith(bytes, tsId) ? tsId.length : -1;
     }
 
     /**

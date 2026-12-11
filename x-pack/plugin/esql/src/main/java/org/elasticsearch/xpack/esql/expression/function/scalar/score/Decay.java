@@ -136,55 +136,90 @@ public class Decay extends EsqlScalarFunction
     @FunctionInfo(
         returnType = "double",
         signatures = {
-            @Signature(params = { "integer", "integer", "integer", "named_parameters" }, returnType = "double"),
-            @Signature(params = { "long", "long", "long", "named_parameters" }, returnType = "double"),
-            @Signature(params = { "unsigned_long", "unsigned_long", "unsigned_long", "named_parameters" }, returnType = "double"),
-            @Signature(params = { "double", "double", "double", "named_parameters" }, returnType = "double"),
+            @Signature(params = { "NUMERIC", "NUMERIC", "NUMERIC" }, returnType = "double"),
+            @Signature(params = { "NUMERIC", "NUMERIC", "NUMERIC", "named_parameters" }, returnType = "double"),
+            @Signature(params = { "geo_point", "geo_point", "STRING" }, returnType = "double"),
             @Signature(params = { "geo_point", "geo_point", "STRING", "named_parameters" }, returnType = "double"),
-            @Signature(params = { "cartesian_point", "cartesian_point", "double", "named_parameters" }, returnType = "double"),
-            @Signature(params = { "date", "date", "date_period|time_duration", "named_parameters" }, returnType = "double"),
-            @Signature(params = { "date_nanos", "date_nanos", "date_period|time_duration", "named_parameters" }, returnType = "double") },
-        preview = true,
-        appliesTo = { @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.PREVIEW, version = "9.3.0") },
+            @Signature(params = { "cartesian_point", "cartesian_point", "NUMERIC" }, returnType = "double"),
+            @Signature(params = { "cartesian_point", "cartesian_point", "NUMERIC", "named_parameters" }, returnType = "double"),
+            @Signature(params = { "date|date_nanos", "date|date_nanos", "date_period|time_duration" }, returnType = "double"),
+            @Signature(
+                params = { "date|date_nanos", "date|date_nanos", "date_period|time_duration", "named_parameters" },
+                returnType = "double"
+            ) },
+        appliesTo = {
+            @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.PREVIEW, version = "9.3-9.6"),
+            @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.GA, version = "9.7+") },
         briefSummary = "Calculates a relevance score that decays with distance from a target origin.",
         description = "Calculates a relevance score that decays based on the distance of a numeric, spatial or date type value "
             + "from a target origin, using configurable decay functions.",
         detailedDescription = """
-            `DECAY` calculates a score between 0 and 1 based on how far a field value is from a specified origin point (called distance).
-            The distance can be a numeric distance, spatial distance or temporal distance depending on the specific data type.
+            `DECAY` calculates a score between 0 and 1 based on how far a value is from an origin (called distance).
+            The distance is numeric, spatial or temporal depending on the type of the value.
+            Within `offset` of the origin, the score is 1. At a distance of `offset` plus `scale`, the score equals `decay`.
+            Beyond that, the score keeps decreasing toward 0 along the `linear`, `exp` or `gauss` curve.
+            The `linear` curve reaches 0 at a distance of `offset` plus `scale / (1 - decay)` and stays there.
+            The `exp` and `gauss` curves never reach 0.
 
-            `DECAY` can use <<esql-function-named-params,function named parameters>> to specify additional `options`
-            for the decay function.
+            `DECAY` uses function named parameters for the optional `type`, `decay` and `offset`.
+            Check the defaults in the [function named parameters](#supported-function-named-parameters).
+            `origin` and `scale` must be constants.
+            `scale` must be greater than 0, `decay` must be greater than 0 and less than 1, and `offset` must not be negative.
+            Other values cause an error.
 
-            For spatial queries, scale and offset for geo points use distance units (e.g., "10km", "5mi"),
-            while cartesian points use numeric values. For date queries, scale and offset use time_duration values,
-            or date_period values made only of days and weeks.
-            For numeric queries you also use numeric values.
+            The unit of `scale` and `offset` depends on the type of the value:
+
+            * Numeric values and `cartesian_point` use numbers.
+            * `geo_point` uses distance strings such as `"200km"` or `"5mi"`. The origin is a point such as `TO_GEOPOINT("POINT(lon lat)")`.
+            * `date` and `date_nanos` use time durations such as `12 hours`.
+              {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` They also accept periods of days and weeks such as `7 days`.
+              {{esql}} rejects months and years because they have no fixed length.
+
+            A `null` value scores `null`, but an untyped `null` literal such as `DECAY(null, 0, 10)` causes an error.
+            A multivalued value scores `null` and adds a warning.
+            To score the nearest of several values, use `MV_EXPAND` to split the field into one row per value,
+            then take the `MAX` of `DECAY` for each document.
+
+            To boost relevance, combine `DECAY` with `_score`, for example `_score * DECAY(...)`, `_score + DECAY(...)`
+            or `GREATEST(_score, DECAY(...))`. Use `COALESCE(DECAY(...), 0.5)` to give documents without the field a fixed score.
+
+            `DECAY` differs from the decay functions of the `function_score` query in these ways:
+
+            * A missing value scores `null` instead of 1.
+            * There is no `multi_value_mode`.
+            * `origin` has no default of `now`.
 
             :::{tip}
             Learn more about using [ES|QL for search use cases](docs-content://solutions/search/esql-for-search.md).
             :::
             """,
-        examples = { @Example(file = "decay", tag = "decay") }
+        examples = {
+            @Example(file = "decay", tag = "decay"),
+            @Example(
+                description = "Boost the relevance score of books published close to 2005, giving books without a year half the score:",
+                file = "decay",
+                tag = "decay-score"
+            ) }
     )
     public Decay(
         Source source,
         @Param(
             name = "value",
             type = { "double", "integer", "long", "unsigned_long", "date", "date_nanos", "geo_point", "cartesian_point" },
-            description = "The input value to apply decay scoring to."
+            description = "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. "
+                + "An untyped `null` literal causes an error."
         ) Expression value,
         @Param(
             name = ORIGIN,
             type = { "double", "integer", "long", "unsigned_long", "date", "date_nanos", "geo_point", "cartesian_point" },
             hint = @Param.Hint(kind = Param.Hint.Kind.CONSTANT),
-            description = "Central point from which the distances are calculated."
+            description = "Central point from which the distances are calculated. Must be a constant."
         ) Expression origin,
         @Param(
             name = SCALE,
             type = { "double", "integer", "long", "unsigned_long", "time_duration", "date_period", "keyword", "text" },
             hint = @Param.Hint(kind = Param.Hint.Kind.CONSTANT),
-            description = "Distance from the origin where the function returns the decay value."
+            description = "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0."
         ) Expression scale,
         @MapParam(
             name = "options",
@@ -193,12 +228,12 @@ public class Decay extends EsqlScalarFunction
                 @MapParam.MapParamEntry(
                     name = OFFSET,
                     type = { "double", "integer", "long", "unsigned_long", "time_duration", "date_period", "keyword", "text" },
-                    description = "Distance from the origin where no decay occurs."
+                    description = "Distance from the origin within which the score is 1. Must not be negative. Defaults to 0."
                 ),
                 @MapParam.MapParamEntry(
                     name = DECAY,
                     type = { "double" },
-                    description = "Multiplier value returned at the scale distance from the origin."
+                    description = "Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5."
                 ),
                 @MapParam.MapParamEntry(
                     name = TYPE,

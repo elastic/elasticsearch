@@ -145,6 +145,23 @@ public class OpenShiftAiChatCompletionServiceSettingsTests extends AbstractBWCWi
         );
     }
 
+    /**
+     * The previous map-based parsing treated an explicit null {@code model_id} as omitted, so clients sending it must keep working.
+     */
+    public void testFromMap_ExplicitNullModelId_TreatedAsAbsent() {
+        var map = new HashMap<String, Object>();
+        map.put(ServiceFields.MODEL_ID, null);
+        map.put(ServiceFields.URL, TEST_URL);
+
+        var serviceSettings = OpenShiftAiChatCompletionServiceSettings.fromMap(map, randomFrom(ConfigurationParseContext.values()));
+
+        assertThat(
+            serviceSettings,
+            is(new OpenShiftAiChatCompletionServiceSettings(null, TEST_URL, new RateLimitSettings(DEFAULT_RATE_LIMIT)))
+        );
+        assertThat(map, is(anEmptyMap()));
+    }
+
     public void testFromMap_UnknownField_RequestContext_ThrowsError() {
         var map = getServiceSettingsMap(TEST_MODEL_ID, TEST_URL);
         map.put("unknown_field", "value");

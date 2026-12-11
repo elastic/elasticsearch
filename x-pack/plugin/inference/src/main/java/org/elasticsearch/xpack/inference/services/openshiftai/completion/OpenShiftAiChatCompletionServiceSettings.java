@@ -59,7 +59,7 @@ public class OpenShiftAiChatCompletionServiceSettings extends OpenShiftAiService
             DEFAULT_RATE_LIMIT_SETTINGS,
             Builder::setRateLimitSettings
         ).build();
-        parser.declareString(Builder::setModelId, new ParseField(MODEL_ID));
+        parser.declareStringOrNull(Builder::setModelId, new ParseField(MODEL_ID));
         parser.declareString(Builder::setUrl, new ParseField(URL));
         return parser;
     }

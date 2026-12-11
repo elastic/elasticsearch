@@ -291,7 +291,8 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         }
 
         // Sparse buckets regrow the window after every read, so only the cap keeps wide reads from tripping again and again. Each
-        // trip halves the cap, so the trips are bounded by log2 of the first width (about 11 for 2000 buckets).
+        // trip halves the cap, which takes about 11 trips for 2000 buckets. The cap then doubles back after a growing number of reads,
+        // so a trip that always repeats comes back about once every 1024 reads, and 2000 reads add one or two more.
         long wideReads = esql.reads.stream().filter(r -> r.endMs() - r.startMs() > SPAN).count();
         assertThat(wideReads, greaterThan(1L));
         assertThat(wideReads, lessThanOrEqualTo(12L));

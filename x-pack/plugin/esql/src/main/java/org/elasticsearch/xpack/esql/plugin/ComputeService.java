@@ -224,9 +224,9 @@ public class ComputeService {
     static final String LOCAL_CLUSTER = RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
 
     /**
-     * Inner load of an external data compute, keyed by project and dataset like shards are keyed
-     * by shard. Charge is a no-op until datasets have their own stats; time still reaches the query
-     * report through {@link QueryLoad.Charging}.
+     * Inner load of an external data compute (on a data node or coordinator), keyed by project
+     * and dataset like shards are keyed by shard. Charge is a no-op until datasets have their own
+     * stats; time still reaches the query report through {@link QueryLoad.Charging}.
      */
     record DatasetLoad(ProjectId projectId, Set<String> datasets) implements TaskLoadAttribution.Target {
         DatasetLoad {
@@ -253,6 +253,35 @@ public class ComputeService {
             }
         }));
         return new DatasetLoad(projectId, datasets);
+    }
+
+    /**
+     * Returns the {@link DatasetLoad} for a coordinator-only ({@code "single"}) compute when
+     * {@code coordinatorPlan} holds an external scan, or {@code null} for index-free plans and
+     * source-level stats-pushdown plans ({@link #canSkipSplitDiscovery}) where metadata answers
+     * the query without scanning splits. Per-split stats folds after split discovery still
+     * receive a {@code DatasetLoad}, as the coordinator listed and read dataset metadata.
+     */
+    static @Nullable DatasetLoad coordinatorSingleLoad(
+        ProjectId projectId,
+        PhysicalPlan coordinatorPlan,
+        @Nullable FormatReaderRegistry formatReaderRegistry
+    ) {
+        if (hasExternalSource(coordinatorPlan) == false) {
+            return null;
+        }
+        if (coordinatorPlan.anyMatch(ExternalSourceExec.class::isInstance) == false
+            && canSkipSplitDiscovery(coordinatorPlan, formatReaderRegistry)) {
+            return null;
+        }
+        return datasetLoad(projectId, coordinatorPlan);
+    }
+
+    static boolean hasExternalSource(PhysicalPlan plan) {
+        return plan.anyMatch(
+            p -> p instanceof ExternalSourceExec
+                || (p instanceof FragmentExec f && f.fragment().anyMatch(ExternalRelation.class::isInstance))
+        );
     }
 
     private static final Logger LOGGER = LogManager.getLogger(ComputeService.class);
@@ -455,7 +484,7 @@ public class ComputeService {
      * the budget right.
      */
     private static PlanningMemory discoveryMemory(ExternalPlanningReservation.Run run) {
-        return run == null ? PlanningMemory.NONE : run::charge;
+        return run == null ? PlanningMemory.NONE : run;
     }
 
     /**
@@ -505,14 +534,19 @@ public class ComputeService {
                         clusterService.localNode(),
                         formatReaderRegistry
                     ),
+                    ExternalDistributionStrategy.hasReducingOperator(plan),
                     ioExecutor,
                     ActionListener.wrap(result -> {
                         try {
                             recordExternalScanStats(execInfo, result);
-                            l.onResponse(coalesceSplits(result.plan(), () -> externalCoalesceFloor(configuration)));
+                            l.onResponse(
+                                coalesceSplits(stampReducingContinuations(plan, result.plan()), () -> externalCoalesceFloor(configuration))
+                            );
                         } catch (TaskCancelledException e) {
+                            SplitDiscoveryPhase.closeContinuations(result.plan());
                             l.onFailure(e);
                         } catch (Exception e) {
+                            SplitDiscoveryPhase.closeContinuations(result.plan());
                             LOGGER.warn("split discovery failed for external source", e);
                             l.onFailure(e);
                         }
@@ -721,6 +755,29 @@ public class ComputeService {
                 && canSkipSplitDiscovery(plan, formatReaderRegistry) == false;
         }
         return hasLimit(plan);
+    }
+
+    /**
+     * Stamps {@link ListingContinuation#reducing()} on discovered sources so the scan fragment,
+     * which has no AggregateExec, still starts low-water refill. The request pragma is not this
+     * signal: unpushed WHERE | LIMIT also pages with {@code pushedLimit == NO_LIMIT}.
+     */
+    static PhysicalPlan stampReducingContinuations(PhysicalPlan originalPlan, PhysicalPlan discovered) {
+        if (ExternalDistributionStrategy.hasReducingOperator(originalPlan) == false) {
+            return discovered;
+        }
+        return discovered.transformDown(ExternalSourceExec.class, exec -> stampReducingContinuation(true, exec));
+    }
+
+    static ExternalSourceExec stampReducingContinuation(boolean reducing, ExternalSourceExec exec) {
+        if (reducing == false) {
+            return exec;
+        }
+        ListingContinuation continuation = exec.listingContinuation();
+        if (continuation == null || continuation.reducing()) {
+            return exec;
+        }
+        return exec.withListingContinuation(continuation.withReducing(true));
     }
 
     /**
@@ -1033,6 +1090,7 @@ public class ComputeService {
                 clusterService.localNode(),
                 formatReaderRegistry
             ),
+            ExternalDistributionStrategy.hasReducingOperator(plan),
             ActionListener.wrap(rewritten -> {
                 if (keepListingOrder(rewritten) == false && SplitCoalescer.shouldCoalesce(splits.size())) {
                     List<ExternalSplit> coalesced = SplitCoalescer.coalesce(splits, externalCoalesceFloor(configuration));
@@ -1243,6 +1301,7 @@ public class ComputeService {
         ExternalPlanningReservation.Run run,
         int taskConcurrency,
         boolean pagedListing,
+        boolean reducingScan,
         ActionListener<PhysicalPlan> listener
     ) {
         if (operatorFactoryRegistry == null) {
@@ -1276,6 +1335,7 @@ public class ComputeService {
             run,
             taskConcurrency,
             pagedListing,
+            reducingScan,
             ioExecutor,
             ActionListener.wrap(ignored -> listener.onResponse(rewriteSettledFragments(plan, settled)), listener::onFailure)
         );
@@ -1292,6 +1352,7 @@ public class ComputeService {
         ExternalPlanningReservation.Run run,
         int taskConcurrency,
         boolean pagedListing,
+        boolean reducingScan,
         Executor ioExecutor,
         ActionListener<Void> listener
     ) {
@@ -1303,6 +1364,7 @@ public class ComputeService {
         try {
             chargeRelationFileCount(work.guarded().relation(), run);
         } catch (Exception e) {
+            closeSettledContinuations(settled);
             listener.onFailure(e);
             return;
         }
@@ -1319,16 +1381,20 @@ public class ComputeService {
                 minTransportVersion(),
                 work.guarded().filteredLimit(),
                 pagedListing,
+                reducingScan,
                 ioExecutor,
                 ActionListener.wrap(result -> {
                     try {
                         if (result.plan() instanceof ExternalSourceExec withSplits) {
+                            withSplits = stampReducingContinuation(reducingScan, withSplits);
                             splits.addAll(withSplits.splits());
                             settled.computeIfAbsent(work.fragment(), k -> new ArrayList<>())
                                 .add(settledListing(work.guarded().relation(), withSplits));
                         }
                         recordExternalScanStats(execInfo, result);
                     } catch (Exception e) {
+                        SplitDiscoveryPhase.closeContinuations(result.plan());
+                        closeSettledContinuations(settled);
                         listener.onFailure(e);
                         return;
                     }
@@ -1343,16 +1409,29 @@ public class ComputeService {
                         run,
                         taskConcurrency,
                         pagedListing,
+                        reducingScan,
                         ioExecutor,
                         listener
                     );
                     try {
                         ioExecutor.execute(next);
                     } catch (EsRejectedExecutionException e) {
+                        closeSettledContinuations(settled);
                         listener.onFailure(e);
                     }
-                }, listener::onFailure)
+                }, e -> {
+                    closeSettledContinuations(settled);
+                    listener.onFailure(e);
+                })
             );
+        }
+    }
+
+    private static void closeSettledContinuations(Map<FragmentExec, List<SettledListing>> settled) {
+        for (List<SettledListing> entries : settled.values()) {
+            for (SettledListing entry : entries) {
+                SplitDiscoveryPhase.closeContinuation(entry.listingContinuation());
+            }
         }
     }
 
@@ -1636,6 +1715,7 @@ public class ComputeService {
         // preserve the empty context into runCompute. Same pattern as ExternalSourceResolver.
         ActionListener<CollectedSplits> afterDiscovery = restoreContextOnCompletion(ActionListener.wrap(collected -> {
             if (completeIfStopped(execInfo, collected.plan(), configuration, exchangeSinkSupplier, releasing)) {
+                SplitDiscoveryPhase.closeContinuations(collected.plan());
                 return;
             }
             // The discovery clock stops here: a wait for a worker below is not object-store time.
@@ -1659,7 +1739,10 @@ public class ComputeService {
                     placement,
                     maxResultSize
                 ),
-                releasing
+                ActionListener.wrap(ignored -> {}, e -> {
+                    SplitDiscoveryPhase.closeContinuations(collected.plan());
+                    releasing.onFailure(e);
+                })
             );
             final UnaryOperator<DiscoveryNodes> ready = externalWorkerReadiness::readyNodes;
             if (collected.splits().isEmpty()
@@ -1681,7 +1764,10 @@ public class ComputeService {
                 () -> allExternalWorkersJoining(clusterService.state().nodes(), ready) == false,
                 rootTask,
                 "distributing [" + collected.splits().size() + "] external splits, session [" + sessionId + "]",
-                ActionListener.wrap(ignored -> runAfterDiscovery.accept(System.nanoTime() - discoveryEnd), releasing::onFailure)
+                ActionListener.wrap(ignored -> runAfterDiscovery.accept(System.nanoTime() - discoveryEnd), e -> {
+                    SplitDiscoveryPhase.closeContinuations(collected.plan());
+                    releasing.onFailure(e);
+                })
             );
         }, releasing::onFailure), threadPool.getThreadContext());
         // Skip-path: no footer/probe scheduling. SEARCH inbound stays inline (sync-fast).
@@ -1721,7 +1807,17 @@ public class ComputeService {
             isCancelled,
             run,
             afterDiscovery.delegateFailureAndWrap(
-                (l, splitPlan) -> collectExternalSplitsAsync(splitPlan, configuration, execInfo, isCancelled, run, l)
+                (l, splitPlan) -> collectExternalSplitsAsync(
+                    splitPlan,
+                    configuration,
+                    execInfo,
+                    isCancelled,
+                    run,
+                    ActionListener.wrap(l::onResponse, e -> {
+                        SplitDiscoveryPhase.closeContinuations(splitPlan);
+                        l.onFailure(e);
+                    })
+                )
             )
         );
     }
@@ -1802,6 +1898,7 @@ public class ComputeService {
                 execInfo.queryProfile().addSplitDiscoveryNanos(System.nanoTime() - splitDiscoveryStart);
             }
         } catch (Exception e) {
+            SplitDiscoveryPhase.closeContinuations(collected.plan());
             listener.onFailure(e);
             return;
         }
@@ -1840,6 +1937,7 @@ public class ComputeService {
                 listener.onFailure(new IllegalStateException(error));
                 return;
             }
+            DatasetLoad singleLoad = coordinatorSingleLoad(projectResolver.getProjectId(), coordinatorPlan, formatReaderRegistry);
             var computeContext = new ComputeContext(
                 newChildSession(sessionId),
                 queryId(rootTask),
@@ -1853,7 +1951,7 @@ public class ComputeService {
                 exchangeSinkSupplier,
                 false,
                 null,
-                null,
+                singleLoad,
                 FetchOperatorProvider.UNSUPPORTED,
                 execInfo,
                 new QueryLoad()
@@ -2451,10 +2549,7 @@ public class ComputeService {
             singleValueQueryWarnings
         );
         // the time its sources do not attribute to a shard goes to the shards of the compute, or to its load
-        boolean hasExternalSource = plan.anyMatch(
-            p -> p instanceof ExternalSourceExec
-                || (p instanceof FragmentExec f && f.fragment().anyMatch(ExternalRelation.class::isInstance))
-        );
+        boolean readsExternal = hasExternalSource(plan);
         TaskLoadAttribution.Target computeLoad = context.description().equals(DATA_DESCRIPTION)
             ? shardsLoad(shardContexts)
             : context.load();
@@ -2462,14 +2557,16 @@ public class ComputeService {
             // empty-shard DATA is the external path, which supplies a no-shard target
             computeLoad = context.load();
             // Stats pushdown can replace ExternalSourceExec with LocalSourceExec, so do not key
-            // this on plan shape. The external handler is the only caller that passes DatasetLoad.
+            // this on plan shape. Both the external data-node handler (for DATA) and
+            // coordinator-local external scans (for "single") pass DatasetLoad.
             assert computeLoad instanceof DatasetLoad : "empty-shard DATA compute without a dataset load";
         }
         assert context.description().equals(REDUCE_DESCRIPTION) == false || computeLoad != null : "node reduce without a load target";
         QueryLoad queryLoad = context.queryLoad();
         // the tasks of the compute outside its drivers, which report what they charged through the query's load
         TaskLoadAttribution.Target outsideDrivers = computeLoad == null ? null : queryLoad.charging(computeLoad);
-        // a compute that charges no load, such as on the coordinator, takes none of the query's waiting either
+        // a compute that charges no load, such as the coordinator's final or index-free compute,
+        // takes none of the query's waiting either
         QueryLoad waitingLoad = computeLoad == null ? null : queryLoad;
         Executor parallelWorkers = searchService.queryScheduler().executor(context.queryId(), computeExecutor, List.of(), waitingLoad);
         // the compute allocates through the query's breaker until it completes
@@ -2529,7 +2626,7 @@ public class ComputeService {
             if (localPhysicalOptimization == LocalPhysicalOptimization.ENABLED) {
                 // Planning sees the fields the plan reads as each shard resolves them
                 SearchStats localStats = SearchContextStats.fromShards(shardContexts.iterable());
-                if (hasExternalSource) {
+                if (readsExternal) {
                     localPlan = PlannerUtils.localPlan(
                         plannerSettings,
                         context.flags(),
@@ -2637,10 +2734,9 @@ public class ComputeService {
                 hookExecInfo = asyncTask.executionInfo();
                 registeredStopHooks = new ArrayList<>(drivers.size());
                 for (Driver d : drivers) {
-                    BooleanSupplier hook = d::runStopHooks;
-                    hookExecInfo.addStopHook(hook);
-                    registeredStopHooks.add(hook);
+                    registeredStopHooks.add(d::runStopHooks);
                 }
+                hookExecInfo.addStopHooks(registeredStopHooks);
             } else {
                 hookExecInfo = null;
                 registeredStopHooks = null;

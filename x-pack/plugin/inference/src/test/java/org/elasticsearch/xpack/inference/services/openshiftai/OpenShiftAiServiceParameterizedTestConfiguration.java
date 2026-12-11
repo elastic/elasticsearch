@@ -42,6 +42,7 @@ import static org.elasticsearch.inference.TaskType.COMPLETION;
 import static org.elasticsearch.inference.TaskType.RERANK;
 import static org.elasticsearch.inference.TaskType.TEXT_EMBEDDING;
 import static org.elasticsearch.test.ESTestCase.assertThat;
+import static org.elasticsearch.test.ESTestCase.randomFrom;
 import static org.elasticsearch.xpack.inference.Utils.mockClusterServiceEmpty;
 import static org.elasticsearch.xpack.inference.services.ServiceComponentsTests.createWithEmptySettings;
 import static org.elasticsearch.xpack.inference.services.ServiceFields.DIMENSIONS;
@@ -73,6 +74,20 @@ public class OpenShiftAiServiceParameterizedTestConfiguration {
             EnumSet.of(TEXT_EMBEDDING, COMPLETION, CHAT_COMPLETION, RERANK),
             OpenShiftAiService.NAME
         ) {
+
+            private final TaskType arbitraryTaskType = randomFrom(TEXT_EMBEDDING, RERANK);
+
+            /**
+             * The shared parse request config tests choose the expected error format for unknown settings based on
+             * {@code usesParserForServiceSettings()}, which is service wide. The chat completion settings are already parser-based, but the
+             * embeddings and rerank settings are not, so those tests must not run against the chat completion task types.
+             * TODO: remove this override once all OpenShift AI service settings are parser-based and usesParserForServiceSettings is
+             * enabled on OpenShiftAiService. The chat completion behaviour is covered by OpenShiftAiChatCompletionServiceSettingsTests.
+             */
+            @Override
+            public TaskType arbitraryTaskType() {
+                return arbitraryTaskType;
+            }
 
             @Override
             protected OpenShiftAiService createService(ThreadPool threadPool, HttpClientManager clientManager) {

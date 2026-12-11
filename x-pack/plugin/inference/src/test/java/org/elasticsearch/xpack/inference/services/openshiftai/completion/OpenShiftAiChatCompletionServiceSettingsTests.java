@@ -9,11 +9,12 @@ package org.elasticsearch.xpack.inference.services.openshiftai.completion;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
-import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.inference.ModelConfigurations;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
+import org.elasticsearch.xcontent.XContentParseException;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.core.ml.AbstractBWCWireSerializationTestCase;
 import org.elasticsearch.xpack.inference.services.ConfigurationParseContext;
@@ -25,9 +26,12 @@ import org.elasticsearch.xpack.inference.services.settings.RateLimitSettingsTest
 import java.io.IOException;
 import java.net.URI;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
+import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.is;
 
 public class OpenShiftAiChatCompletionServiceSettingsTests extends AbstractBWCWireSerializationTestCase<
@@ -78,57 +82,122 @@ public class OpenShiftAiChatCompletionServiceSettingsTests extends AbstractBWCWi
     }
 
     public void testFromMap_MissingUrl_ThrowsException() {
-        testFromMap_InvalidUrl(
-            Map.of(
-                ServiceFields.MODEL_ID,
-                TEST_MODEL_ID,
-                RateLimitSettings.FIELD_NAME,
-                new HashMap<>(Map.of(RateLimitSettings.REQUESTS_PER_MINUTE_FIELD, TEST_RATE_LIMIT))
-            ),
-            "Validation Failed: 1: [service_settings] does not contain the required setting [url];"
-        );
-    }
-
-    public void testFromMap_InvalidUrl_ThrowsException() {
-        testFromMap_InvalidUrl(
-            Map.of(
-                ServiceFields.URL,
-                INVALID_TEST_URL,
-                ServiceFields.MODEL_ID,
-                TEST_MODEL_ID,
-                RateLimitSettings.FIELD_NAME,
-                new HashMap<>(Map.of(RateLimitSettings.REQUESTS_PER_MINUTE_FIELD, TEST_RATE_LIMIT))
-            ),
-            """
-                Validation Failed: 1: [service_settings] Invalid url [^^^] received for field [url]. \
-                Error: unable to parse url [^^^]. Reason: Illegal character in path;"""
-        );
-    }
-
-    public void testFromMap_EmptyUrl_ThrowsException() {
-        testFromMap_InvalidUrl(
-            Map.of(
-                ServiceFields.URL,
-                "",
-                ServiceFields.MODEL_ID,
-                TEST_MODEL_ID,
-                RateLimitSettings.FIELD_NAME,
-                new HashMap<>(Map.of(RateLimitSettings.REQUESTS_PER_MINUTE_FIELD, TEST_RATE_LIMIT))
-            ),
-            "Validation Failed: 1: [service_settings] Invalid value empty string. [url] must be a non-empty string;"
-        );
-    }
-
-    private static void testFromMap_InvalidUrl(Map<String, Object> serviceSettingsMap, String expectedErrorMessage) {
-        var thrownException = expectThrows(
-            ValidationException.class,
+        var e = expectThrows(
+            IllegalArgumentException.class,
             () -> OpenShiftAiChatCompletionServiceSettings.fromMap(
-                new HashMap<>(serviceSettingsMap),
+                new HashMap<>(Map.of(ServiceFields.MODEL_ID, TEST_MODEL_ID)),
                 randomFrom(ConfigurationParseContext.values())
             )
         );
 
-        assertThat(thrownException.getMessage(), containsString(expectedErrorMessage));
+        assertThat(e.getMessage(), is("[service_settings] does not contain the required setting [url]"));
+    }
+
+    public void testFromMap_InvalidUrl_ThrowsException() {
+        var e = expectThrows(
+            IllegalArgumentException.class,
+            () -> OpenShiftAiChatCompletionServiceSettings.fromMap(
+                new HashMap<>(Map.of(ServiceFields.URL, INVALID_TEST_URL, ServiceFields.MODEL_ID, TEST_MODEL_ID)),
+                randomFrom(ConfigurationParseContext.values())
+            )
+        );
+
+        assertThat(
+            e.getMessage(),
+            is(
+                "[service_settings] Invalid url [^^^] received for field [url]. "
+                    + "Error: unable to parse url [^^^]. Reason: Illegal character in path"
+            )
+        );
+    }
+
+    public void testFromMap_EmptyUrl_ThrowsException() {
+        var e = expectThrows(
+            IllegalArgumentException.class,
+            () -> OpenShiftAiChatCompletionServiceSettings.fromMap(
+                new HashMap<>(Map.of(ServiceFields.URL, "", ServiceFields.MODEL_ID, TEST_MODEL_ID)),
+                randomFrom(ConfigurationParseContext.values())
+            )
+        );
+
+        assertThat(e.getMessage(), is("[service_settings] Invalid value empty string. [url] must be a non-empty string"));
+    }
+
+    public void testFromMap_ConsumesParsedEntries() {
+        var map = getServiceSettingsMap(TEST_MODEL_ID, TEST_URL);
+        map.put(RateLimitSettings.FIELD_NAME, new HashMap<>(Map.of(RateLimitSettings.REQUESTS_PER_MINUTE_FIELD, TEST_RATE_LIMIT)));
+
+        OpenShiftAiChatCompletionServiceSettings.fromMap(map, randomFrom(ConfigurationParseContext.values()));
+
+        // The caller relies on fromMap consuming the parsed entries to verify that no unknown settings remain.
+        assertThat(map, is(anEmptyMap()));
+    }
+
+    public void testFromMap_ExplicitNullRateLimit_UsesDefaultValue() {
+        var map = getServiceSettingsMap(TEST_MODEL_ID, TEST_URL);
+        map.put(RateLimitSettings.FIELD_NAME, null);
+
+        var serviceSettings = OpenShiftAiChatCompletionServiceSettings.fromMap(map, randomFrom(ConfigurationParseContext.values()));
+
+        assertThat(
+            serviceSettings,
+            is(new OpenShiftAiChatCompletionServiceSettings(TEST_MODEL_ID, TEST_URL, new RateLimitSettings(DEFAULT_RATE_LIMIT)))
+        );
+    }
+
+    /**
+     * The previous map-based parsing treated an explicit null {@code model_id} as omitted, so clients sending it must keep working.
+     */
+    public void testFromMap_ExplicitNullModelId_TreatedAsAbsent() {
+        var map = new HashMap<String, Object>();
+        map.put(ServiceFields.MODEL_ID, null);
+        map.put(ServiceFields.URL, TEST_URL);
+
+        var serviceSettings = OpenShiftAiChatCompletionServiceSettings.fromMap(map, randomFrom(ConfigurationParseContext.values()));
+
+        assertThat(
+            serviceSettings,
+            is(new OpenShiftAiChatCompletionServiceSettings(null, TEST_URL, new RateLimitSettings(DEFAULT_RATE_LIMIT)))
+        );
+        assertThat(map, is(anEmptyMap()));
+    }
+
+    public void testFromMap_UnknownField_RequestContext_ThrowsError() {
+        var map = getServiceSettingsMap(TEST_MODEL_ID, TEST_URL);
+        map.put("unknown_field", "value");
+
+        var e = expectThrows(
+            XContentParseException.class,
+            () -> OpenShiftAiChatCompletionServiceSettings.fromMap(map, ConfigurationParseContext.REQUEST)
+        );
+
+        assertThat(e.getMessage(), containsString("unknown field [unknown_field]"));
+    }
+
+    public void testFromMap_UnknownField_PersistentContext_IsIgnored() {
+        var map = getServiceSettingsMap(TEST_MODEL_ID, TEST_URL);
+        map.put("unknown_field", "value");
+
+        var serviceSettings = OpenShiftAiChatCompletionServiceSettings.fromMap(map, ConfigurationParseContext.PERSISTENT);
+
+        assertThat(
+            serviceSettings,
+            is(new OpenShiftAiChatCompletionServiceSettings(TEST_MODEL_ID, TEST_URL, new RateLimitSettings(DEFAULT_RATE_LIMIT)))
+        );
+    }
+
+    public void testFromMap_ApiKey_IsIgnored() {
+        // In REST requests api_key appears in the same JSON block as service_settings; DefaultSecretSettings extracts it separately, so the
+        // strict parser must accept it as a no-op.
+        var map = getServiceSettingsMap(TEST_MODEL_ID, TEST_URL);
+        map.put("api_key", "some-secret");
+
+        var serviceSettings = OpenShiftAiChatCompletionServiceSettings.fromMap(map, ConfigurationParseContext.REQUEST);
+
+        assertThat(
+            serviceSettings,
+            is(new OpenShiftAiChatCompletionServiceSettings(TEST_MODEL_ID, TEST_URL, new RateLimitSettings(DEFAULT_RATE_LIMIT)))
+        );
     }
 
     public void testFromMap_MissingRateLimit_Success() {
@@ -179,25 +248,17 @@ public class OpenShiftAiChatCompletionServiceSettingsTests extends AbstractBWCWi
         assertThat(xContentResult, is(expected));
     }
 
-    public void testUpdateServiceSettings_AllFields_OnlyMutableFieldsAreUpdated() {
+    public void testUpdateServiceSettings_OnlyRateLimit_IsUpdated() {
         var originalServiceSettings = new OpenShiftAiChatCompletionServiceSettings(
             INITIAL_TEST_MODEL_ID,
             INITIAL_TEST_URL,
             new RateLimitSettings(INITIAL_TEST_RATE_LIMIT)
         );
-
-        var updatedServiceSettings = originalServiceSettings.updateServiceSettings(
-            new HashMap<>(
-                Map.of(
-                    ServiceFields.MODEL_ID,
-                    TEST_MODEL_ID,
-                    ServiceFields.URL,
-                    TEST_URL,
-                    RateLimitSettings.FIELD_NAME,
-                    new HashMap<>(Map.of(RateLimitSettings.REQUESTS_PER_MINUTE_FIELD, TEST_RATE_LIMIT))
-                )
-            )
+        var updateMap = new HashMap<String, Object>(
+            Map.of(RateLimitSettings.FIELD_NAME, new HashMap<>(Map.of(RateLimitSettings.REQUESTS_PER_MINUTE_FIELD, TEST_RATE_LIMIT)))
         );
+
+        var updatedServiceSettings = originalServiceSettings.updateServiceSettings(updateMap);
 
         assertThat(
             updatedServiceSettings,
@@ -209,6 +270,50 @@ public class OpenShiftAiChatCompletionServiceSettingsTests extends AbstractBWCWi
                 )
             )
         );
+        // The caller relies on updateServiceSettings consuming the parsed entries to verify that no unknown settings remain.
+        assertThat(updateMap, is(anEmptyMap()));
+    }
+
+    public void testUpdateServiceSettings_RateLimitNull_ResetsToDefault() {
+        var originalServiceSettings = new OpenShiftAiChatCompletionServiceSettings(
+            INITIAL_TEST_MODEL_ID,
+            INITIAL_TEST_URL,
+            new RateLimitSettings(INITIAL_TEST_RATE_LIMIT)
+        );
+        var updateMap = new HashMap<String, Object>();
+        updateMap.put(RateLimitSettings.FIELD_NAME, null);
+
+        var updatedServiceSettings = originalServiceSettings.updateServiceSettings(updateMap);
+
+        assertThat(
+            updatedServiceSettings,
+            is(
+                new OpenShiftAiChatCompletionServiceSettings(
+                    INITIAL_TEST_MODEL_ID,
+                    INITIAL_TEST_URL,
+                    new RateLimitSettings(DEFAULT_RATE_LIMIT)
+                )
+            )
+        );
+    }
+
+    public void testUpdateServiceSettings_GivenImmutableFields_ThrowsException() {
+        var originalServiceSettings = new OpenShiftAiChatCompletionServiceSettings(
+            INITIAL_TEST_MODEL_ID,
+            INITIAL_TEST_URL,
+            new RateLimitSettings(INITIAL_TEST_RATE_LIMIT)
+        );
+
+        for (String immutableField : List.of(ServiceFields.URL, ServiceFields.MODEL_ID)) {
+            var e = expectThrows(
+                XContentParseException.class,
+                () -> originalServiceSettings.updateServiceSettings(new HashMap<>(Map.of(immutableField, "value")))
+            );
+            assertThat(
+                e.getMessage(),
+                endsWith(Strings.format("[%s] unknown field [%s]", ModelConfigurations.SERVICE_SETTINGS, immutableField))
+            );
+        }
     }
 
     public void testUpdateServiceSettings_EmptyMap_DoesNotChangeSettings() {

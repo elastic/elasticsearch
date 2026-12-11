@@ -441,8 +441,3 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testStress
   issue: https://github.com/elastic/elasticsearch/issues/166620
-- class: org.elasticsearch.xpack.esql.expression.function.scalar.spatial.StGeohexTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testEvaluateInManyThreads {TestCase=geo_shape with literal precision and bounds}
-  issue: https://github.com/elastic/elasticsearch/issues/169721

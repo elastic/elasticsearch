@@ -1858,18 +1858,38 @@ public class ValuesSourceReaderOperatorTests extends OperatorTestCase {
     }
 
     public void testZeroJumboSizeStillLoadsEveryDoc() throws IOException {
-        initMapping();
-        int docCount = between(1, 50);
+        testZeroJumboSizeStillLoadsEveryDoc(false);
+    }
+
+    public void testZeroJumboSizeDocSequenceStillLoadsEveryDoc() throws IOException {
+        testZeroJumboSizeStillLoadsEveryDoc(true);
+    }
+
+    private void testZeroJumboSizeStillLoadsEveryDoc(boolean docSequence) throws IOException {
+        int docCount = between(2, 50);
+        int commitEvery = docSequence ? docCount / 2 : docCount;
         DriverContext context = driverContext();
-        List<Page> source = CannedSourceOperator.collectPages(simpleInput(context, docCount, docCount, docCount));
-        assertThat(source, hasSize(1));
-        assertTrue(source.get(0).<DocBlock>getBlock(0).asVector().singleSegmentNonDecreasing());
-        int loaded = 0;
+        List<Page> source = CannedSourceOperator.collectPages(simpleInput(context, docCount, commitEvery, docCount));
+        Page input;
+        if (docSequence) {
+            assertThat(reader.leaves(), hasSize(greaterThan(1)));
+            input = CannedSourceOperator.mergePages(source);
+            assertFalse(input.<DocBlock>getBlock(0).asVector().singleSegment());
+        } else {
+            assertThat(source, hasSize(1));
+            input = source.get(0);
+            assertTrue(input.<DocBlock>getBlock(0).asVector().singleSegmentNonDecreasing());
+        }
+        Checks checks = new Checks(Block.MvOrdering.UNORDERED, Block.MvOrdering.UNORDERED);
+        boolean[] seen = new boolean[docCount];
         int calls = 0;
         try (
             Operator operator = new ValuesSourceReaderOperator.Factory(
                 ByteSizeValue.ZERO,
-                List.of(fieldInfo(storedKeywordField("stored_kwd"), ElementType.BYTES_REF)),
+                List.of(
+                    fieldInfo(mapperService.fieldType("key"), ElementType.INT),
+                    fieldInfo(storedKeywordField("stored_kwd"), ElementType.BYTES_REF)
+                ),
                 new IndexedByShardIdFromSingleton<>(
                     new ValuesSourceReaderOperator.ShardContext(
                         reader,
@@ -1880,21 +1900,31 @@ public class ValuesSourceReaderOperatorTests extends OperatorTestCase {
                 randomBoolean(),
                 0,
                 randomDoubleBetween(0.1, 10.0, true),
-                docSequenceBytesRefFieldThreshold(),
+                docSequence ? 1 : docSequenceBytesRefFieldThreshold(),
                 () -> 0L
             ).get(context)
         ) {
-            operator.addInput(source.get(0));
-            while (operator.canProduceMoreDataWithoutExtraInput() && calls++ < 10 * docCount) {
+            operator.addInput(input);
+            while (operator.canProduceMoreDataWithoutExtraInput() && calls < 10 * docCount) {
+                calls++;
                 Page out = operator.getOutput();
-                if (out != null) {
-                    loaded += out.getPositionCount();
+                assertThat(out, not(nullValue()));
+                try {
+                    assertThat(out.getPositionCount(), equalTo(1));
+                    int key = out.<IntBlock>getBlock(1).asVector().getInt(0);
+                    assertFalse("duplicate doc key " + key, seen[key]);
+                    seen[key] = true;
+                    checks.strings(out.getBlock(2), 0, key);
+                } finally {
                     out.releaseBlocks();
                 }
             }
             assertThat(operator.canProduceMoreDataWithoutExtraInput(), is(false));
         }
-        assertThat(loaded, equalTo(docCount));
+        assertThat(calls, equalTo(docCount));
+        for (int d = 0; d < docCount; d++) {
+            assertTrue("missing doc key " + d, seen[d]);
+        }
         assertThat(context.breaker().getUsed(), equalTo(0L));
     }
 

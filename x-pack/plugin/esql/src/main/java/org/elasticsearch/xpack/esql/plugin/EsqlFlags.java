@@ -59,6 +59,11 @@ public class EsqlFlags {
     public static final FeatureFlag FETCH_PHASE_FEATURE_FLAG = new FeatureFlag("esql_fetch_phase");
 
     /**
+     * Collects the top N on a single long or date field in batches instead of with Lucene's top N collectors.
+     */
+    public static final FeatureFlag BATCHED_TOP_N_FEATURE_FLAG = new FeatureFlag("esql_batched_top_n");
+
+    /**
      * Lets the coordinator load the columns a query only needs after a {@code TopN} for the rows that survive it, instead
      * of loading them on every data node for every candidate row, when that is likely faster. See
      * {@link FetchPhaseMode#AUTO}. Read on the coordinator when it plans a query, the plan carries the decision to the

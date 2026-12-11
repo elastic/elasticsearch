@@ -347,12 +347,16 @@ class FieldCapabilitiesFetcher {
 
     /**
      * Indices with the same key share one response. Besides the mapping, the key includes the settings that change the response
-     * without changing the mapping: {@code index.analysis} and {@code index.mapping.doc_values.multi_value}.
+     * without changing the mapping: {@code index.analysis} and {@code index.mapping.doc_values.multi_value}. It ends with
+     * {@link #RUNTIME_FIELD_HASH_MARKER}, so it never equals the key of a node before
+     * {@link FieldCapabilities#FIELD_CAPS_RUNTIME_FIELD}, whose response for the same mapping does not flag runtime fields.
      */
     static String mappingDedupHash(MappingMetadata mapping, IndexMode indexMode, SearchExecutionContext context) {
         return mapping.getSha256() + indexMode + analyzerNamesDigest(configuredAnalyzerNames(context))
-            + FieldMapper.DOC_VALUES_MULTI_VALUE_SETTING.get(context.getIndexSettings().getSettings());
+            + FieldMapper.DOC_VALUES_MULTI_VALUE_SETTING.get(context.getIndexSettings().getSettings()) + RUNTIME_FIELD_HASH_MARKER;
     }
+
+    private static final String RUNTIME_FIELD_HASH_MARKER = "+runtime";
 
     /**
      * Fixed-size digest of the configured analyzer names for the dedup hash. Names are sorted and length-prefixed so

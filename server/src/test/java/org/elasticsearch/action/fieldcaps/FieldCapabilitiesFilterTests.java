@@ -29,7 +29,9 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -636,6 +638,24 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
         assertNotEquals(
             FieldCapabilitiesFetcher.mappingDedupHash(singleValuedMapping, IndexMode.COLUMNAR, createSearchExecutionContext(singleValued)),
             FieldCapabilitiesFetcher.mappingDedupHash(multiValuedMapping, IndexMode.COLUMNAR, createSearchExecutionContext(multiValued))
+        );
+    }
+
+    /**
+     * A node before {@link FieldCapabilities#FIELD_CAPS_RUNTIME_FIELD} reports no runtime field flags for the same mapping, so
+     * the coordinator must not share its caps with this node's indices.
+     */
+    public void testMappingDedupHashDiffersFromNodesBeforeRuntimeFieldFlag() throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "_doc" : { "runtime" : { "items.calc" : { "type" : "long" } }, "properties" : { "id" : { "type" : "keyword" } } } }
+            """);
+        MappingMetadata mapping = new MappingMetadata(mapperService.documentMapper());
+        String beforeRuntimeFieldFlag = mapping.getSha256() + IndexMode.STANDARD + FieldCapabilitiesFetcher.analyzerNamesDigest(Set.of())
+            + FieldMapper.DOC_VALUES_MULTI_VALUE_SETTING.get(mapperService.getIndexSettings().getSettings());
+
+        assertThat(
+            FieldCapabilitiesFetcher.mappingDedupHash(mapping, IndexMode.STANDARD, createSearchExecutionContext(mapperService)),
+            not(equalTo(beforeRuntimeFieldFlag))
         );
     }
 

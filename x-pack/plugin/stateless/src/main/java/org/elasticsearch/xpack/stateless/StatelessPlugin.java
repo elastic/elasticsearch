@@ -19,7 +19,6 @@ import org.elasticsearch.action.termvectors.EnsureDocsSearchableAction;
 import org.elasticsearch.blobcache.BlobCacheMetrics;
 import org.elasticsearch.blobcache.shared.SharedBlobCacheService;
 import org.elasticsearch.client.internal.Client;
-import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.cluster.InternalClusterInfoService;
 import org.elasticsearch.cluster.action.shard.ShardStartedTaskExecutor;
 import org.elasticsearch.cluster.coordination.ElectionStrategy;
@@ -171,7 +170,6 @@ import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeoutCalculationS
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
 import org.elasticsearch.xpack.stateless.cache.StatelessOnlinePrewarmingService;
 import org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService;
-import org.elasticsearch.xpack.stateless.cache.TimeSlottedAccumulator;
 import org.elasticsearch.xpack.stateless.cache.WarmingRatioProviderFactory;
 import org.elasticsearch.xpack.stateless.cache.reader.AtomicMutableObjectStoreUploadTracker;
 import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReaderService;
@@ -1038,7 +1036,6 @@ public class StatelessPlugin extends Plugin
             this.reshardIndexService,
             createMetadataReshardIndexService(
                 indicesService,
-                (NodeClient) client,
                 reshardMetrics,
                 clusterService,
 
@@ -1194,13 +1191,12 @@ public class StatelessPlugin extends Plugin
 
     protected ReshardIndexService createMetadataReshardIndexService(
         IndicesService indicesService,
-        NodeClient client,
         ReshardMetrics reshardMetrics,
         ClusterService clusterService,
         ShardRoutingRoleStrategy shardRoutingRoleStrategy,
         RerouteService rerouteService
     ) {
-        return new ReshardIndexService(indicesService, client, reshardMetrics, clusterService, shardRoutingRoleStrategy, rerouteService);
+        return new ReshardIndexService(indicesService, reshardMetrics, clusterService, shardRoutingRoleStrategy, rerouteService);
     }
 
     @Override
@@ -1433,11 +1429,9 @@ public class StatelessPlugin extends Plugin
             SearchCommitPrefetcherDynamicSettings.PREFETCH_METRICS_ENABLED_SETTING,
             SearchCommitPrefetcher.PREFETCH_REQUEST_SIZE_LIMIT_INDEX_NODE_SETTING,
             SearchCommitPrefetcher.FORCE_PREFETCH_SETTING,
+            SearchCommitPrefetcherDynamicSettings.FORCE_PREFETCH_MERGE_BLOBS_SETTING,
             StatelessThrottlingConcurrentRecoveriesAllocationDecider.MIN_HEAP_REQUIRED_FOR_CONCURRENT_PRIMARY_RECOVERIES_SETTING,
             StatelessThrottlingConcurrentRecoveriesAllocationDecider.CONCURRENT_PRIMARY_RECOVERIES_PER_HEAP_GB,
-            TimeSlottedAccumulator.TIME_SLOTS_GRANULARITY_SETTING,
-            TimeSlottedAccumulator.TIME_SLOTS_PAST_COUNT_SETTING,
-            TimeSlottedAccumulator.TIME_SLOTS_FUTURE_COUNT_SETTING,
             SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_OPEN_ENGINE_DURING_WARMING_ENABLED_SETTING,
             SharedBlobCacheWarmingService.UPLOAD_PREWARM_MAX_SIZE_SETTING,
             SharedBlobCacheWarmingService.WARM_BYTE_RANGE_THROTTLE_RATIO_SETTING,
@@ -1487,7 +1481,6 @@ public class StatelessPlugin extends Plugin
             ShardsMappingSizeCollector.RETRY_INITIAL_DELAY_SETTING,
             ShardsMappingSizeCollector.FIXED_HOLLOW_SHARD_MEMORY_OVERHEAD_SETTING,
             ShardsMappingSizeCollector.HOLLOW_SHARD_SEGMENT_MEMORY_OVERHEAD_SETTING,
-            StatelessSharedBlobCacheService.STATELESS_CACHE_BOOST_PREFERENCE_ENABLED_SETTING,
             StatelessReaderHeapBreaker.LIMIT_SETTING,
             StatelessSharedBlobCacheService.STATELESS_CACHE_EVICT_OBSOLETE_REGIONS_ENABLED_SETTING,
             StatelessSharedBlobCacheService.STATELESS_CACHE_EVICT_OBSOLETE_REGIONS_INDEXING_ENABLED_SETTING,
@@ -1682,7 +1675,7 @@ public class StatelessPlugin extends Plugin
             sharedBlobCacheWarmingService,
             refreshManagerService,
             reshardIndexService,
-            statelessCommitService.getCommitBCCResolverForShard(engineConfig.getShardId()),
+            statelessCommitService.getCommitBlobsDependenciesResolverForShard(engineConfig.getShardId()),
             documentParsingProvider,
             engineMetrics,
             indexEngineDynamicSettings,

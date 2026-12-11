@@ -15,8 +15,18 @@ import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.common.Failure;
+import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.FileList;
+import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
+import org.elasticsearch.xpack.esql.into.IntoOptions;
+import org.elasticsearch.xpack.esql.parser.EsqlConfig;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -26,7 +36,9 @@ import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.junit.Before;
 
 import java.util.List;
+import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.analyzer;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.hamcrest.Matchers.containsString;
@@ -35,6 +47,8 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 
 public class IntoAnalysisTests extends AnalyzerTestCase {
+    private static final String UNBOUNDED_SORT_PREFIX = "INTO cannot be preceded by an unbounded SORT [SORT language_name]";
+
     public IntoAnalysisTests(VersionMode versionMode) {
         super(versionMode);
     }
@@ -45,7 +59,14 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
     }
 
     public void testNoImplicitLimitAdded() {
-        for (String query : List.of("ROW a = 1 | INTO dst", "FROM employees | KEEP emp_no | INTO dst")) {
+        for (String query : List.of(
+            "ROW a = 1 | INTO dst",
+            "ROW a = 1 | FORK (WHERE true) (WHERE false) | INTO dst",
+            "FROM employees | KEEP emp_no | INTO dst",
+            "FROM employees | FORK (WHERE emp_no < 10010) (WHERE emp_no > 10090) | INTO dst",
+            "FROM employees | FORK (STATS c = COUNT(*)) (WHERE emp_no < 10010) | INTO dst",
+            "FROM employees, (FROM employees | WHERE emp_no < 10010) | INTO dst"
+        )) {
             Into into = intoOfEmployees(query);
             assertThat(into.collectFirstChildren(Limit.class::isInstance), empty());
         }
@@ -74,10 +95,8 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
     }
 
     public void testUnsupportedSources() {
-        String error = "INTO currently only supports ROW or local FROM as a source, without FORK";
-        analyzer().addK8s().error("TS k8s | INTO dst", containsString(error));
+        String error = "INTO currently only supports ROW, SHOW or local FROM or TS as a source";
         analyzer().addIndex("remote:employees", "mapping-default.json").error("FROM remote:employees | INTO dst", containsString(error));
-        analyzer().error("ROW a = 1 | FORK (WHERE true) (WHERE false) | INTO dst", containsString(error));
     }
 
     public void testSortWithLimitIsAnEligibleSource() {
@@ -93,18 +112,66 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
         analyzer().addEmployees().error("FROM employees | SORT emp_no | KEEP emp_no | INTO dst", containsString(error));
         analyzer().addEmployees().error("FROM employees | SORT emp_no | LIMIT 5 | SORT emp_no | INTO dst", containsString(error));
         analyzer().error("ROW a = 1 | SORT a | INTO dst", containsString("INTO cannot be preceded by an unbounded SORT [SORT a]"));
+        analyzer().addEmployees().error("FROM employees | FORK (SORT emp_no) (WHERE true) | INTO dst", containsString(error));
+        analyzer().addEmployees().error("FROM employees | FORK (WHERE true) (SORT emp_no | KEEP emp_no) | INTO dst", containsString(error));
+        analyzer().addEmployees().error("FROM employees, (FROM employees | SORT emp_no) | INTO dst", containsString(error));
+    }
+
+    public void testSortInsideABoundedBranchIsAnEligibleSource() {
+        intoOfEmployees("FROM employees | FORK (SORT emp_no | LIMIT 5) (WHERE true) | INTO dst");
+        intoOfEmployees("FROM employees, (FROM employees | SORT emp_no | LIMIT 5) | INTO dst");
+    }
+
+    /** The join reads its subquery into a hash table, so a SORT there is redundant and {@code PruneRedundantOrderBy} drops it. */
+    public void testSortInAJoinSubqueryIsAnEligibleSource() {
+        assumeTrue("LEFT OUTER JOIN requires snapshot builds", new EsqlConfig(TEST_FUNCTION_REGISTRY).isDevVersion());
+        String join = """
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages | SORT language_name) ON language_code
+            """;
+        as(analyzer().addEmployees().addLanguages().query(join + "| INTO dst"), Into.class);
+        // The SORT of the main query is not redundant.
+        analyzer().addEmployees().addLanguages().error(join + "| SORT language_name | INTO dst", containsString(UNBOUNDED_SORT_PREFIX));
     }
 
     public void testSortThatAnAggregationMakesRedundantIsAnEligibleSource() {
         intoOfEmployees("FROM employees | SORT emp_no | STATS c = COUNT(*) BY gender | INTO dst");
     }
 
+    public void testSortBoundedByAnInferenceCommandIsAnEligibleSource() {
+        String query = """
+            FROM books METADATA _score
+            | SORT _score DESC
+            | RERANK "food" ON title WITH { "inference_id" : "reranking-inference-id" }
+            | INTO dst
+            """;
+        as(analyzer().addIndex("books", "mapping-books.json").addAnalysisTestsInferenceResolution().query(query), Into.class);
+        assertWarnings("INTO dropped metadata column [_score] from the rows it writes");
+    }
+
     public void testUnsupportedSourcesBelowDescribeAreRejected() {
         String error = Into.UNSUPPORTED_SOURCE;
-        analyzer().error("ROW a = 1 | FORK (WHERE true) (WHERE false) | DESCRIBE | INTO dst", containsString(error));
-        analyzer().addK8s().error("TS k8s | DESCRIBE | INTO dst", containsString(error));
         analyzer().addIndex("remote:employees", "mapping-default.json")
             .error("FROM remote:employees | DESCRIBE | INTO dst", containsString(error));
+    }
+
+    public void testExternalSourceIsRejected() {
+        Attribute year = new ReferenceAttribute(Source.EMPTY, "year", DataType.INTEGER);
+        List<Attribute> output = List.of(year);
+        String location = "s3://bucket/data.parquet";
+        var metadata = new SimpleSourceMetadata(output, "parquet", location, null, null, Map.of(), Map.of());
+        var external = new ExternalRelation(Source.EMPTY, location, metadata, output, FileList.UNRESOLVED, Map.of());
+        Failures failures = new Failures();
+        new Into(Source.EMPTY, external, "dst", IntoOptions.DEFAULT).postAnalysisVerification(failures);
+        assertThat(failures.failures().stream().map(Failure::message).toList(), equalTo(List.of(Into.UNSUPPORTED_SOURCE)));
+    }
+
+    public void testPromqlThatBecomesALocalRelationIsAnEligibleSource() {
+        assumeTrue("Requires PROMQL_ABSENT capability", EsqlCapabilities.Cap.PROMQL_ABSENT.isEnabled());
+        String range = "start=\"2024-05-10T00:00:00.000Z\" end=\"2024-05-10T00:30:00.000Z\" step=5m";
+        Into into = as(analyzer().addK8s().query("PROMQL index=k8s " + range + " result=(absent(vector(1))) | INTO dst"), Into.class);
+        assertThat(into.child().anyMatch(LocalRelation.class::isInstance), equalTo(true));
     }
 
     public void testDescribeIsAnEligibleSource() {

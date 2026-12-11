@@ -2805,18 +2805,10 @@ public class InternalEngine extends Engine {
             }
 
             if (plan.addHistory()) {
-                // Write the born-soft-deleted history document after patching the live columns. The patch alone is not self-representing:
-                // it only rewrites the base document's companion columns, leaving _seq_no at the base, so the update's identity at its own
-                // sequence number lives solely in this history document (and the translog). Recovery marks a committed history document's
-                // sequence number as processed (restoreVersionMapAndCheckpointTracker reads it over a wrapAllDocsLive reader), so the
-                // history document is the durability witness for the operation. Writing it last keeps the invariant "history durable
-                // implies
-                // patch durable": a flush committing between the two Lucene operations can persist the patch without the witness, never the
-                // witness without the patch. That partial state is self-healing - recovery keys the local checkpoint off the base _seq_no
-                // column, not the companion, so the sequence number stays unmarked and translog replay records the missing history as
-                // HISTORY_ONLY without re-patching (the live document already carries the update). The history document carries no _id, so
-                // an
-                // updateDocValues by the _id term never rewrites it.
+                // Write the born-soft-deleted history document after the in-place patch. Recovery marks a committed history document's
+                // seq_no as processed, so it is the operation's durability witness; writing it last means a flush between the two Lucene
+                // operations can persist the patch without the witness but never the reverse, and recovery replays that gap as
+                // HISTORY_ONLY. The history document carries no _id, so an updateDocValues by the _id term never rewrites it.
                 final ParsedDocument history = ParsedDocument.docValuesUpdateHistory(
                     engineConfig.getIndexSettings().seqNoIndexOptions(),
                     op.id(),

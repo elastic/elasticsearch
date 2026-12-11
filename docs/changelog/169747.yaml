@@ -1,0 +1,5 @@
+pr: 169747
+summary: Refactor OpenShift AI rerank settings to use `ObjectParser`
+area: Inference
+type: enhancement
+issues: []

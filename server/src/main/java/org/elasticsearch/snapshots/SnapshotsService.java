@@ -1444,18 +1444,15 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
                             + " but running deletes are "
                             + runningDeletes;
                 }
-                final Map<ProjectId, Set<String>> registeredRepositories = new HashMap<>();
-                state.forEachProject(ps -> {
-                    final var projectRepositories = registeredRepositories.computeIfAbsent(ps.projectId(), ignored -> new HashSet<>());
-                    RepositoriesMetadata.get(ps.metadata())
-                        .repositories()
-                        .forEach(repository -> projectRepositories.add(repository.name()));
-                });
                 SnapshotsInProgress.get(state).asStream().forEach(e -> {
-                    assert registeredRepositories.getOrDefault(e.projectId(), Set.of()).contains(e.repository()) : e.repository();
+                    assert state.metadata().hasProject(e.projectId())
+                        && RepositoriesMetadata.get(state.metadata().getProject(e.projectId())).repository(e.repository()) != null
+                        : e.repository();
                 });
                 snapshotDeletionsInProgress.getEntries().forEach(e -> {
-                    assert registeredRepositories.getOrDefault(e.projectId(), Set.of()).contains(e.repository()) : e.repoName();
+                    assert state.metadata().hasProject(e.projectId())
+                        && RepositoriesMetadata.get(state.metadata().getProject(e.projectId())).repository(e.repository()) != null
+                        : e.repository();
                 });
                 return state;
             }

@@ -42,6 +42,9 @@ final class DataNodeComputeResponse extends TransportResponse {
     private static final TransportVersion ESQL_DATA_NODE_PAGES_SENT = TransportVersion.fromName("esql_data_node_exchange_protocol");
     private final DriverCompletionInfo completionInfo;
     private final Map<ShardId, Exception> shardLevelFailures;
+    /** In place of the number of pages sent, see {@link #refusedResponse()}. */
+    private static final long REFUSED = -2;
+
     /** Pages the data node pushed through its exchange sink, or -1 when unknown (older nodes); see {@link #pagesSent()}. */
     private final long pagesSent;
     private final int nodeQueueSize;
@@ -155,6 +158,21 @@ final class DataNodeComputeResponse extends TransportResponse {
      * finish its remote sink as soon as it has received them all instead of asking the sink once more. {@code -1} when the
      * data node did not report it.
      */
+    /**
+     * The response of a data node that is shutting down and started nothing, to a request that was to create the exchange sink.
+     * The value travels in place of the number of pages, so only a coordinator that left the sink to the request ever sees it.
+     */
+    static DataNodeComputeResponse refusedResponse() {
+        return new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of(), REFUSED);
+    }
+
+    /**
+     * Whether the data node turned the request away because it is shutting down, see {@link #refusedResponse()}.
+     */
+    boolean refused() {
+        return pagesSent == REFUSED;
+    }
+
     long pagesSent() {
         return pagesSent;
     }

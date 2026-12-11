@@ -71,6 +71,7 @@ import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.ConnectTransportException;
 import org.elasticsearch.transport.RemoteClusterPortSettings;
+import org.elasticsearch.transport.RemoteTransportException;
 import org.elasticsearch.transport.Transport;
 import org.elasticsearch.transport.TransportChannel;
 import org.elasticsearch.transport.TransportRequestHandler;
@@ -188,7 +189,9 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
     ) {
         if (targetIsLocalNode) {
             ActionListener.completeWith(listener, () -> {
-                exchangeService.createSinkHandler(childSessionId, exchangeBuffer);
+                if (exchangeService.admitOpen(childSessionId, exchangeBuffer, ExchangeService.OpenKind.SHARD_BOUND) == false) {
+                    throw refusal(connection.getNode(), ExchangeService.OPEN_EXCHANGE_ACTION_NAME);
+                }
                 return null;
             });
             return;
@@ -197,7 +200,43 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             listener.onResponse(null);
             return;
         }
-        ExchangeService.openExchange(transportService, connection, childSessionId, exchangeBuffer, searchExecutor, listener);
+        ExchangeService.openExchange(
+            transportService,
+            connection,
+            childSessionId,
+            exchangeBuffer,
+            ExchangeService.OpenKind.SHARD_BOUND,
+            searchExecutor,
+            listener
+        );
+    }
+
+    /**
+     * The failure of a node that is shutting down and turned an exchange away, in the shape that the transport delivers the
+     * refusal of an open in, which {@link DataNodeRequestSender#classifyNodeFailure} goes by.
+     */
+    private static RemoteTransportException refusal(DiscoveryNode node, String action) {
+        return new RemoteTransportException(node.getName(), node.getAddress(), action, new NodeClosedException(node));
+    }
+
+    /**
+     * A data node that creates the sink with its request refuses the exchange in its response, see
+     * {@link DataNodeComputeResponse#refused()}: it started nothing, so the node is reported as one that refused the open.
+     * The refusal is a response and not a failure so that it does not cancel the query on its way through the
+     * {@link ComputeListener} of the request.
+     */
+    private static ActionListener<DataNodeComputeResponse> refusedByComputeRequest(
+        ActionListener<DataNodeComputeResponse> listener,
+        DataNodeRequestSender.NodeListener nodeListener,
+        DiscoveryNode node
+    ) {
+        return listener.delegateFailureAndWrap((l, response) -> {
+            if (response != null && response.refused()) {
+                nodeListener.onFailure(refusal(node, ComputeService.DATA_ACTION_NAME), false, DataNodeRequestSender.NodeFailure.REFUSED);
+            } else {
+                l.onResponse(response);
+            }
+        });
     }
 
     private static boolean sinkCreatedByCompute(Transport.Connection connection) {
@@ -295,6 +334,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 // the new remote exchange sink, and initialize the computation on the target node via data-node-request.
                 // When the target node is this node the sink is created in-process instead of over the transport, unless the
                 // single-node optimizations are turned off by pragma.
+                // A node that is shutting down may refuse the exchange, and this sender then retries the shards elsewhere.
                 final boolean inProcessExchange = queryPragmas.singleNodeOptimizations()
                     && transportService.getLocalNode().getId().equals(connection.getNode().getId());
                 final boolean sinkCreatedByCompute = inProcessExchange == false
@@ -306,7 +346,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                     connection,
                     childSessionId,
                     queryPragmas.exchangeBufferSize(),
-                    listener.delegateFailureAndWrap((l, unused) -> {
+                    refusedByComputeRequest(listener, nodeListener, node).delegateFailureAndWrap((l, unused) -> {
                         computeNodeFailure.set(DataNodeRequestSender.NodeFailure.OTHER);
                         final Runnable onGroupFailure;
                         final CancellableTask groupTask;
@@ -1726,7 +1766,12 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         final Map<ShardId, Exception> shardLevelFailures = new HashMap<>();
         // Resolve before the compute listener. A sources-finished exchange completes this request with an empty
         // result; opening the listener first would also complete it when that early return skips every acquire.
-        final ExchangeSinkHandler externalSink = sinkToRun(externalId, request.pragmas().exchangeBufferSize(), listener);
+        final ExchangeSinkHandler externalSink = sinkToRun(
+            externalId,
+            request.pragmas().exchangeBufferSize(),
+            ExchangeService.OpenKind.SHARD_BOUND,
+            listener
+        );
         if (externalSink == null) {
             return;
         }
@@ -2052,21 +2097,31 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
      * coordinator has since finished that exchange, completes {@code listener} with an empty result so a
      * {@link ResourceNotFoundException} cannot replace the query's own error. When a cancelled fetch removed the sink, fails
      * {@code listener} with the cancellation: the coordinator may still count on the results of this request, and must not
-     * take it as done. Returns {@code null} when {@code listener} has already been completed.
+     * take it as done. When this node is shutting down and no longer admits an exchange of {@code kind}, answers that the request
+     * was {@link DataNodeComputeResponse#refused() refused}. Returns {@code null} when {@code listener} has already been completed.
      */
-    private ExchangeSinkHandler sinkToRun(String sessionId, int exchangeBuffer, ActionListener<DataNodeComputeResponse> listener) {
-        final ExchangeSinkHandler sink;
+    private ExchangeSinkHandler sinkToRun(
+        String sessionId,
+        int exchangeBuffer,
+        @Nullable ExchangeService.OpenKind kind,
+        ActionListener<DataNodeComputeResponse> listener
+    ) {
+        final ExchangeService.ComputeSink sink;
         try {
-            sink = exchangeService.createSinkHandlerIfNotFinished(sessionId, exchangeBuffer);
+            sink = exchangeService.createSinkHandlerIfNotFinished(sessionId, exchangeBuffer, kind);
         } catch (ResourceNotFoundException | TaskCancelledException e) {
             listener.onFailure(e);
             return null;
         }
-        if (sink == null) {
+        if (sink.refused()) {
+            listener.onResponse(DataNodeComputeResponse.refusedResponse());
+            return null;
+        }
+        if (sink.sink() == null) {
             listener.onResponse(new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of()));
             return null;
         }
-        return sink;
+        return sink.sink();
     }
 
     /**
@@ -2262,7 +2317,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             return;
         }
         final String sessionId = request.sessionId();
-        final ExchangeSinkHandler externalSink = sinkToRun(sessionId, request.pragmas().exchangeBufferSize(), listener);
+        final ExchangeSinkHandler externalSink = sinkToRun(sessionId, request.pragmas().exchangeBufferSize(), null, listener);
         if (externalSink == null) {
             return;
         }

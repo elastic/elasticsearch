@@ -10,10 +10,10 @@ package org.elasticsearch.compute.data;
 import org.apache.lucene.util.Accountable;
 import org.elasticsearch.common.unit.ByteSizeValue;
 
-import java.util.Collections;
+import java.util.ArrayList;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 /**
  * Coalesces releases of a shared dictionary {@link BytesRefVector} on one driver or worker.
@@ -31,7 +31,10 @@ import java.util.Set;
  * {@link AbstractBlockRefCounted#releaseOwnerReference() released} it, so its bytes stay on the
  * breaker until the flush. The size of each such pending vector is summed and a flush is forced
  * once that reaches a cap, bounding what one buffer (not the node) retains. Vectors whose owner
- * still holds them are not counted: flushing them early would free nothing.
+ * still holds them are not counted: flushing them early would free nothing. The cap is checked
+ * lazily, on each recorded release: a vector whose owner lets go after its pages were recorded is
+ * counted at the next record, and until then (at most {@link #FLUSH_INTERVAL} records, or the end
+ * of the slice) retention can exceed the cap.
  */
 public final class SharedDictionaryReleases {
 
@@ -43,8 +46,8 @@ public final class SharedDictionaryReleases {
     private static final ThreadLocal<Frame> CURRENT = new ThreadLocal<>();
 
     private final Map<AbstractBlockRefCounted, Integer> pending = new IdentityHashMap<>();
-    /** Pending vectors whose size is in {@link #pendingBytes}. */
-    private final Set<AbstractBlockRefCounted> sized = Collections.newSetFromMap(new IdentityHashMap<>());
+    /** Pending vectors whose owner still held them when last checked; not yet in {@link #pendingBytes}. */
+    private final List<AbstractBlockRefCounted> unsized = new ArrayList<>();
     private final long maxPendingBytes;
     private int releases;
     private long pendingBytes;
@@ -106,16 +109,31 @@ public final class SharedDictionaryReleases {
      * when the pending owner-released vectors reach {@code maxPendingBytes}.
      */
     void release(AbstractBlockRefCounted vector) {
-        pending.merge(vector, 1, Integer::sum);
-        if (vector.ownerReleased() && vector instanceof Accountable accountable && sized.add(vector)) {
-            pendingBytes += accountable.ramBytesUsed();
+        if (pending.merge(vector, 1, Integer::sum) == 1) {
+            unsized.add(vector);
         }
         if (flushing) {
             return;
         }
-        if (++releases >= FLUSH_INTERVAL || pendingBytes >= maxPendingBytes) {
+        if (++releases >= FLUSH_INTERVAL || ownerReleasedBytes() >= maxPendingBytes) {
             flush();
         }
+    }
+
+    /** Sizes newly owner-released pending vectors and returns the total. */
+    private long ownerReleasedBytes() {
+        unsized.removeIf(this::sizeIfOwnerReleased);
+        return pendingBytes;
+    }
+
+    private boolean sizeIfOwnerReleased(AbstractBlockRefCounted vector) {
+        if (vector.ownerReleased() == false) {
+            return false;
+        }
+        if (vector instanceof Accountable accountable) {
+            pendingBytes += accountable.ramBytesUsed();
+        }
+        return true;
     }
 
     /**
@@ -133,7 +151,7 @@ public final class SharedDictionaryReleases {
             while (pending.isEmpty() == false) {
                 Map<AbstractBlockRefCounted, Integer> batch = new IdentityHashMap<>(pending);
                 pending.clear();
-                sized.clear();
+                unsized.clear();
                 releases = 0;
                 pendingBytes = 0;
                 for (Map.Entry<AbstractBlockRefCounted, Integer> entry : batch.entrySet()) {

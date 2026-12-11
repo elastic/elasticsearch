@@ -176,19 +176,49 @@ public class SharedDictionaryReleasesTests extends ESTestCase {
         assertThat(factory.breaker().getUsed(), equalTo(0L));
     }
 
-    /** A dictionary its owner still holds does not count towards the cap: flushing it would free nothing. */
-    public void testOwnedDictionaryDoesNotCountTowardsCap() {
+    /**
+     * A dictionary its owner still holds does not count towards the cap: flushing it would free nothing.
+     * Once the owner releases it, the next recorded release counts it, even for another dictionary.
+     */
+    public void testOwnerReleaseAfterRecordCountsAtNextRecord() {
         BlockFactory factory = newBlockFactory(ByteSizeValue.ofMb(1));
-        BytesRefVector dictionary = batchedDictionary(factory);
+        BytesRefVector first = batchedDictionary(factory);
+        BytesRefVector second = batchedDictionary(factory);
         SharedDictionaryReleases.activate(new SharedDictionaryReleases(1));
         try {
-            pageOf(factory, dictionary).close();
-            ((AbstractBlockRefCounted) dictionary).releaseOwnerReference();
-            assertFalse("the page release is still pending", dictionary.isReleased());
+            pageOf(factory, first).close();
+            ((AbstractBlockRefCounted) first).releaseOwnerReference();
+            assertFalse("owned when recorded, so not counted yet", first.isReleased());
+            pageOf(factory, second).close();
+            assertTrue("the next record counts the released owner and flushes", first.isReleased());
+            assertFalse(second.isReleased());
+        } finally {
+            SharedDictionaryReleases.deactivate();
+        }
+        ((AbstractBlockRefCounted) second).releaseOwnerReference();
+        assertTrue(second.isReleased());
+    }
+
+    /** Several records of one owner-released dictionary count its bytes once. */
+    public void testOwnerReleasedDictionaryCountedOnce() {
+        BlockFactory factory = newBlockFactory(ByteSizeValue.ofMb(1));
+        BytesRefVector dictionary = batchedDictionary(factory);
+        BytesRefVector owned = batchedDictionary(factory);
+        Block first = pageOf(factory, dictionary);
+        Block second = pageOf(factory, dictionary);
+        ((AbstractBlockRefCounted) dictionary).releaseOwnerReference();
+        SharedDictionaryReleases.activate(new SharedDictionaryReleases(dictionary.ramBytesUsed() + 1));
+        try {
+            first.close();
+            second.close();
+            pageOf(factory, owned).close();
+            assertFalse("counted once, below the cap", dictionary.isReleased());
         } finally {
             SharedDictionaryReleases.deactivate();
         }
         assertTrue(dictionary.isReleased());
+        ((AbstractBlockRefCounted) owned).releaseOwnerReference();
+        assertTrue(owned.isReleased());
     }
 
     private static BytesRefVector batchedDictionary(BlockFactory factory) {

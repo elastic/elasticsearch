@@ -2580,22 +2580,12 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
 
     private void readSortedNumeric(IndexInput meta, SortedNumericEntry entry, int numericBlockShift) throws IOException {
         readNumericField(meta, entry, numericBlockShift);
-        if (entry.numDocsWithField != entry.numValues) {
-            entry.addressesOffset = meta.readLong();
-            final int blockShift = meta.readVInt();
-            entry.addressesMeta = DirectMonotonicReader.loadMeta(meta, entry.numDocsWithField + 1, blockShift);
-            entry.addressesLength = meta.readLong();
-        }
+        MultiValueAddresses.readMeta(meta, entry);
     }
 
     private void readSortedOrdinal(IndexInput meta, SortedNumericEntry entry, int numericBlockShift) throws IOException {
         readOrdinalField(meta, entry, numericBlockShift);
-        if (entry.numDocsWithField != entry.numValues) {
-            entry.addressesOffset = meta.readLong();
-            final int blockShift = meta.readVInt();
-            entry.addressesMeta = DirectMonotonicReader.loadMeta(meta, entry.numDocsWithField + 1, blockShift);
-            entry.addressesLength = meta.readLong();
-        }
+        MultiValueAddresses.readMeta(meta, entry);
     }
 
     private SortedEntry readSorted(int version, IndexInput meta, int numericBlockShift, int termsDictBlockLz4Shift, boolean primarySorted)

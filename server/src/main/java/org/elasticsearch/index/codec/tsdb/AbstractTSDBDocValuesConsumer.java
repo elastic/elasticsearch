@@ -944,7 +944,7 @@ public abstract class AbstractTSDBDocValuesConsumer extends XDocValuesConsumer {
         if (field.docValuesSkipIndexType() != DocValuesSkipIndexType.NONE) {
             writeSkipIndex(field, valuesSource);
         }
-        writeEntry(field, valuesSource, accumulator -> writeNumericField(field, valuesSource, accumulator));
+        MultiValueAddresses.write(writeContext, field, valuesSource, accumulator -> writeNumericField(field, valuesSource, accumulator));
     }
 
     private void writeSortedSetMultiValueField(final FieldInfo field, final TsdbDocValuesProducer valuesSource, long maxOrd)
@@ -953,76 +953,12 @@ public abstract class AbstractTSDBDocValuesConsumer extends XDocValuesConsumer {
             writeSkipIndex(field, valuesSource);
         }
         meta.writeByte((byte) 1); // multiValued (1 = multiValued)
-        writeEntry(field, valuesSource, accumulator -> writeOrdinalField(field, valuesSource, maxOrd, accumulator, null));
-    }
-
-    /**
-     * Writes one field's doc values and returns its {@link DocValueFieldCountStats}.
-     *
-     * <p>Multi-valued fields need a per-doc address table so the reader can locate each
-     * document's values. Building this table requires knowing the value count per document.
-     * During merges, re-iterating the merge-sorted values to collect these counts is
-     * expensive, so an {@link OffsetsAccumulator} is passed to collect them in a single
-     * pass. This callback isolates the part that differs between numeric and ordinal
-     * writing, while {@link #writeEntry} owns the shared logic: deciding whether an
-     * accumulator is needed and building the address table.
-     *
-     * <p>{@link #writeEntry} calls {@link #write} with a non-null accumulator during
-     * optimized merges when the field is multi-valued, or {@code null} otherwise.
-     */
-    @FunctionalInterface
-    private interface DocValueWriter {
-        DocValueFieldCountStats write(OffsetsAccumulator accumulator) throws IOException;
-    }
-
-    private void writeEntry(final FieldInfo field, final TsdbDocValuesProducer valuesSource, final DocValueWriter docValueWriter)
-        throws IOException {
-        if (valuesSource.mergeStats.supported()) {
-            int numDocsWithField = valuesSource.mergeStats.sumNumDocsWithField();
-            long numValues = valuesSource.mergeStats.sumNumValues();
-            if (numDocsWithField == numValues) {
-                docValueWriter.write(null);
-            } else {
-                assert numValues > numDocsWithField;
-                try (
-                    OffsetsAccumulator accumulator = new OffsetsAccumulator(
-                        dir,
-                        context,
-                        data,
-                        numDocsWithField,
-                        formatConfig.directMonotonicBlockShift()
-                    )
-                ) {
-                    docValueWriter.write(accumulator);
-                    accumulator.build(meta, data);
-                }
-            }
-        } else {
-            DocValueFieldCountStats stats = docValueWriter.write(null);
-            assert stats.numValues() >= stats.numDocsWithField();
-
-            if (stats.numValues() > stats.numDocsWithField()) {
-                long start = data.getFilePointer();
-                meta.writeLong(start);
-                meta.writeVInt(formatConfig.directMonotonicBlockShift());
-
-                final DirectMonotonicWriter addressesWriter = DirectMonotonicWriter.getInstance(
-                    meta,
-                    data,
-                    stats.numDocsWithField() + 1L,
-                    formatConfig.directMonotonicBlockShift()
-                );
-                long addr = 0;
-                addressesWriter.add(addr);
-                SortedNumericDocValues values = valuesSource.getSortedNumeric(field);
-                for (int doc = values.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = values.nextDoc()) {
-                    addr += values.docValueCount();
-                    addressesWriter.add(addr);
-                }
-                addressesWriter.finish();
-                meta.writeLong(data.getFilePointer() - start);
-            }
-        }
+        MultiValueAddresses.write(
+            writeContext,
+            field,
+            valuesSource,
+            accumulator -> writeOrdinalField(field, valuesSource, maxOrd, accumulator, null)
+        );
     }
 
     @Override

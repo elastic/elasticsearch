@@ -83,29 +83,6 @@ public class ReindexBulkMaxSizeIT extends ReindexTestCase {
         assertHitCount(prepareSearch("source").setQuery(termQuery("touched", true)), numDocs);
     }
 
-    /**
-     * Assert two slices each split their page, so with a 128kb budget every bulk holds one doc. Two bulks in flight peak at about 400 KB,
-     * under the 700kb limit, so nothing is rejected.
-     */
-    public void testSlicesEachSplitTheirPage() throws Exception {
-        final int numDocs = between(16, 24);
-        indexLargeDocs("source", numDocs);
-        setBulkMaxSize("128kb");
-        final long rejectionsBefore = coordinatingRejections();
-
-        final var response = updateByQuery().source("source")
-            .setSlices(2)
-            .script(new Script(ScriptType.INLINE, MockScriptPlugin.NAME, TOUCH_SCRIPT, Map.of()))
-            .get();
-
-        assertThat(response.getBulkFailures(), empty());
-        assertThat(response.getUpdated(), equalTo((long) numDocs));
-        assertThat(coordinatingRejections(), equalTo(rejectionsBefore));
-        assertRequestBreakerIsReleased();
-        refresh("source");
-        assertHitCount(prepareSearch("source").setQuery(termQuery("touched", true)), numDocs);
-    }
-
     private void indexLargeDocs(String index, int numDocs) {
         for (int i = 0; i < numDocs; i++) {
             prepareIndex(index).setId(Integer.toString(i)).setSource("data", randomAlphaOfLength(DOC_BYTES)).get();

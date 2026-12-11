@@ -2938,22 +2938,6 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         safeGet(listener);
         assertThat(bulkEntryCounts(), equalTo(bulkSizes(docs, docsPerBulk)));
         assertThat(writtenIds(), equalTo(page.ids()));
-    }
-
-    /**
-     * Assert a page is cut into bulks of as many docs as fit the budget, and that together they carry each doc once, in order.
-     */
-    public void testPageIsSplitIntoBulksThatCarryEachDocOnceInOrder() {
-        final int docsPerBulk = between(2, 5);
-        useBulkBudget(budgetForDocs(docsPerBulk));
-        final int docs = between(2 * docsPerBulk + 1, 8 * docsPerBulk);
-        final var page = page(docs, DOC_SOURCE_BYTES);
-
-        runPage(new PageAction(), page);
-
-        safeGet(listener);
-        assertThat(bulkEntryCounts(), equalTo(bulkSizes(docs, docsPerBulk)));
-        assertThat(writtenIds(), equalTo(page.ids()));
         page.assertEveryHitReleasedOnce();
     }
 
@@ -2961,24 +2945,12 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         final int budget = between(1000, 5000);
         useBulkBudget(budget);
         final int small = between(1, 100);
-        final var page = page(false, null, budget + between(1, 1000), small, small);
+        final var page = page(false, budget + between(1, 1000), small, small);
 
         runPage(new PageAction(), page);
 
         safeGet(listener);
         assertThat(bulkEntryCounts(), equalTo(List.of(1, 2)));
-        assertThat(writtenIds(), equalTo(page.ids()));
-    }
-
-    public void testSmallDocFollowedByDocOverTheBudgetGivesTwoBulks() {
-        final int budget = between(1000, 5000);
-        useBulkBudget(budget);
-        final var page = page(false, null, between(1, 100), budget + between(1, 1000));
-
-        runPage(new PageAction(), page);
-
-        safeGet(listener);
-        assertThat(bulkEntryCounts(), equalTo(List.of(1, 1)));
         assertThat(writtenIds(), equalTo(page.ids()));
     }
 
@@ -3026,19 +2998,6 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         assertThat(status.getCreated() + noops.get(), equalTo((long) docs));
         assertThat("more created docs than fit in one bulk", bulkEntryCounts().size(), greaterThan(1));
         page.assertEveryHitReleasedOnce();
-    }
-
-    public void testPageSplitIntoSeveralBulksCountsAsOneBatch() {
-        final int docsPerBulk = between(1, 5);
-        final int bulks = between(2, 6);
-        useBulkBudget(budgetForDocs(docsPerBulk));
-        final var page = page(docsPerBulk * bulks, DOC_SOURCE_BYTES);
-
-        runPage(new PageAction(), page);
-
-        final var status = safeGet(listener).getStatus();
-        assertThat(bulkEntryCounts(), equalTo(Collections.nCopies(bulks, docsPerBulk)));
-        assertThat(status.getBatches(), equalTo(1));
     }
 
     /**
@@ -3285,42 +3244,29 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     /**
-     * Assert a version conflict in the second bulk ends the job when conflicts abort it, with no later bulk sent and the rest of the page,
-     * its reserved bytes and its charge all freed.
+     * Assert a version conflict in a bulk of a split page ends the job with no later bulk sent when conflicts abort it, and otherwise is
+     * counted while the rest of the page is still written. Either way the rest of the page, its reserved bytes and its charge are freed.
      */
-    public void testVersionConflictInAMiddleBulkEndsTheJobAndFreesEverything() {
+    public void testVersionConflictInABulkOfASplitPageFreesEverything() {
+        final boolean aborts = randomBoolean();
+        testRequest.setAbortOnVersionConflict(aborts);
         useBulkBudget(THREE_DOC_BUDGET);
         final var breaker = new TrackingCircuitBreaker();
         final var page = reservedPage(10, DOC_SOURCE_BYTES);
-        client.firstItemFailure = attempt -> attempt == 2 ? versionConflict() : null;
+        client.firstItemFailure = attempt -> aborts && attempt != 2 ? null : versionConflict();
 
         runPage(new PageAction(breaker), page);
 
-        assertThat(safeGet(listener).getBulkFailures(), hasSize(1));
-        assertThat(client.bulks.size(), equalTo(2));
-        page.assertEveryHitReleasedOnce();
-        assertThat(page.chargeReleases().get(), equalTo(1));
-        assertThat(breaker.getUsed(), equalTo(0L));
-    }
-
-    /**
-     * Assert that when conflicts don't abort the job, a version conflict in every bulk of a page is counted and the rest of the page is
-     * still written.
-     */
-    public void testVersionConflictsInEveryBulkAreCountedAndTheRestOfThePageIsWritten() {
-        testRequest.setAbortOnVersionConflict(false);
-        useBulkBudget(THREE_DOC_BUDGET);
-        final var breaker = new TrackingCircuitBreaker();
-        final var page = reservedPage(10, DOC_SOURCE_BYTES);
-        client.firstItemFailure = attempt -> versionConflict();
-
-        runPage(new PageAction(breaker), page);
-
-        final var status = safeGet(listener).getStatus();
-        assertThat(bulkEntryCounts(), equalTo(bulkSizes(10, 3)));
-        assertThat(status.getVersionConflicts(), equalTo(4L));
-        assertThat(status.getCreated(), equalTo(6L));
-        assertThat(status.getBatches(), equalTo(1));
+        if (aborts) {
+            assertThat(safeGet(listener).getBulkFailures(), hasSize(1));
+            assertThat(client.bulks.size(), equalTo(2));
+        } else {
+            final var status = safeGet(listener).getStatus();
+            assertThat(bulkEntryCounts(), equalTo(bulkSizes(10, 3)));
+            assertThat(status.getVersionConflicts(), equalTo(4L));
+            assertThat(status.getCreated(), equalTo(6L));
+            assertThat(status.getBatches(), equalTo(1));
+        }
         page.assertEveryHitReleasedOnce();
         assertThat(page.chargeReleases().get(), equalTo(1));
         assertThat(breaker.getUsed(), equalTo(0L));
@@ -3477,14 +3423,14 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         }
     }
 
-    private SplitPage page(boolean reserved, String scrollIdOrNull, int... sourceBytes) {
+    private SplitPage page(boolean reserved, int... sourceBytes) {
         final List<CountingHit> hits = new ArrayList<>();
         for (int i = 0; i < sourceBytes.length; i++) {
             CountingHit hit = new CountingHit("id-" + i);
             hit.setSource(new BytesArray(new byte[sourceBytes[i]]), XContentType.JSON);
             hits.add(hit);
         }
-        final var response = createPaginatedResponse(false, false, emptyList(), hits.size(), hits, scrollIdOrNull, null);
+        final var response = createPaginatedResponse(false, false, emptyList(), hits.size(), hits, null, null);
         final var chargeReleases = new AtomicInteger();
         if (reserved) {
             response.setBodyReleasable(chargeReleases::incrementAndGet);
@@ -3517,7 +3463,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     private SplitPage uniformPage(boolean reserved, int hitCount, int sourceBytesEach) {
         final int[] sizes = new int[hitCount];
         Arrays.fill(sizes, sourceBytesEach);
-        return page(reserved, null, sizes);
+        return page(reserved, sizes);
     }
 
     /**

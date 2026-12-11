@@ -285,39 +285,47 @@ public class ReindexSettingsTests extends ESTestCase {
     }
 
     /**
-     * Assert the cluster value is used when the project has no value of its own, either because it has no entry in the registry or
-     * because its settings don't mention the bulk size.
+     * Assert the cluster value is used whenever the project has no usable value of its own.
      */
-    public void testProjectWithoutValueUsesClusterValue() {
+    public void testProjectWithoutUsableValueUsesClusterValue() {
         ByteSizeValue limit = randomCoordinatingLimit();
         ProjectId projectId = randomUniqueProjectId();
         long clusterValue = between(1, (int) (limit.getBytes() / 4));
-        ReindexSettings reindexSettings = reindexSettings(
-            bulkMaxSize(ByteSizeValue.ofBytes(clusterValue)),
-            limit,
-            TestProjectResolvers.singleProject(projectId)
-        );
-        if (randomBoolean()) {
-            setProjectSettings(projectId, Settings.builder().put(ReindexSettings.REINDEX_PIT_KEEP_ALIVE_SETTING.getKey(), "1m").build());
-        } else {
-            setProjectSettings(randomUniqueProjectId(), bulkMaxSize(ByteSizeValue.ofBytes(clusterValue + between(1, 1000))));
+        Settings cluster = bulkMaxSize(ByteSizeValue.ofBytes(clusterValue));
+        Settings someoneElsesValue = bulkMaxSize(ByteSizeValue.ofBytes(clusterValue + between(1, 1000)));
+        ReindexSettings reindexSettings;
+        switch (between(0, 4)) {
+            case 0 -> {
+                // No entry in the registry for this project
+                reindexSettings = reindexSettings(cluster, limit, TestProjectResolvers.singleProject(projectId));
+                setProjectSettings(randomUniqueProjectId(), someoneElsesValue);
+            }
+            case 1 -> {
+                // The project's settings don't mention the bulk size
+                reindexSettings = reindexSettings(cluster, limit, TestProjectResolvers.singleProject(projectId));
+                setProjectSettings(
+                    projectId,
+                    Settings.builder().put(ReindexSettings.REINDEX_PIT_KEEP_ALIVE_SETTING.getKey(), "1m").build()
+                );
+            }
+            case 2 -> {
+                // A resolver that doesn't support multiple projects never reads the registry
+                reindexSettings = reindexSettings(cluster, limit, TestProjectResolvers.DEFAULT_PROJECT_ONLY);
+                setProjectSettings(Metadata.DEFAULT_PROJECT_ID, someoneElsesValue);
+            }
+            case 3 -> {
+                // The calling thread's project can't be resolved
+                reindexSettings = reindexSettings(cluster, limit, TestProjectResolvers.mustExecuteFirst());
+            }
+            default -> {
+                // The project's value can't be read
+                reindexSettings = reindexSettings(cluster, limit, TestProjectResolvers.singleProject(projectId));
+                setProjectSettings(
+                    projectId,
+                    Settings.builder().put(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey(), randomFrom("garbage", "-2")).build()
+                );
+            }
         }
-
-        assertThat(budgetInBytes(reindexSettings), equalTo(clusterValue));
-    }
-
-    /**
-     * Assert a resolver that doesn't support multiple projects never reads the registry, so the cluster value is used.
-     */
-    public void testSingleProjectIgnoresRegistry() {
-        ByteSizeValue limit = randomCoordinatingLimit();
-        long clusterValue = between(1, (int) (limit.getBytes() / 4));
-        ReindexSettings reindexSettings = reindexSettings(
-            bulkMaxSize(ByteSizeValue.ofBytes(clusterValue)),
-            limit,
-            TestProjectResolvers.DEFAULT_PROJECT_ONLY
-        );
-        setProjectSettings(Metadata.DEFAULT_PROJECT_ID, bulkMaxSize(ByteSizeValue.ofBytes(clusterValue + between(1, 1000))));
 
         assertThat(budgetInBytes(reindexSettings), equalTo(clusterValue));
     }
@@ -364,41 +372,6 @@ public class ReindexSettingsTests extends ESTestCase {
 
         assertThat(bulkMaxSize.getAsLong(), equalTo(boundValue));
         assertThat(reindexSettings.bulkMaxSizeForCurrentProject().getAsLong(), equalTo(otherValue));
-    }
-
-    /**
-     * Assert the cluster value is used when the project of the calling thread can't be resolved.
-     */
-    public void testUnresolvableProjectUsesClusterValue() {
-        ByteSizeValue limit = randomCoordinatingLimit();
-        long clusterValue = between(1, (int) (limit.getBytes() / 2));
-        ReindexSettings reindexSettings = reindexSettings(
-            bulkMaxSize(ByteSizeValue.ofBytes(clusterValue)),
-            limit,
-            TestProjectResolvers.mustExecuteFirst()
-        );
-
-        assertThat(budgetInBytes(reindexSettings), equalTo(clusterValue));
-    }
-
-    /**
-     * Assert the cluster value is used when the project's value can't be read.
-     */
-    public void testUnreadableProjectValueUsesClusterValue() {
-        ByteSizeValue limit = randomCoordinatingLimit();
-        ProjectId projectId = randomUniqueProjectId();
-        long clusterValue = between(1, (int) (limit.getBytes() / 2));
-        ReindexSettings reindexSettings = reindexSettings(
-            bulkMaxSize(ByteSizeValue.ofBytes(clusterValue)),
-            limit,
-            TestProjectResolvers.singleProject(projectId)
-        );
-        setProjectSettings(
-            projectId,
-            Settings.builder().put(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey(), randomFrom("garbage", "-2")).build()
-        );
-
-        assertThat(budgetInBytes(reindexSettings), equalTo(clusterValue));
     }
 
     /**

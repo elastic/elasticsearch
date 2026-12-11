@@ -221,7 +221,6 @@ public class ReindexRelocationOnShutdownIT extends ESIntegTestCase {
      * doc lost and none written twice, since the relocation waits for the last bulk of the page.
      */
     public void testReindexTaskWithPagesSplitIntoBulksRelocatesWithoutLosingOrRepeatingDocs() throws Exception {
-
         internalCluster().startMasterOnlyNode();
         internalCluster().startDataOnlyNode();
         final Settings coordSettings = Settings.builder()

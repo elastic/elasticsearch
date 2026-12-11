@@ -239,16 +239,17 @@ public class DataNodeComputeHandlerExternalDispatchTests extends ESTestCase {
 
         assertThat(seeds, hasSize(2));
         assertThat(seeds.get(0).splits(), sameInstance(firstSplits));
-        assertThat(seeds.get(0).route(), empty());
+        assertThat(seeds.get(0).workers(), empty());
         assertThat(seeds.get(0).cause(), sameInstance(first));
         assertThat(seeds.get(1).splits(), sameInstance(secondSplits));
-        assertThat(seeds.get(1).route(), empty());
+        assertThat(seeds.get(1).workers(), empty());
         assertThat(seeds.get(1).cause(), sameInstance(second));
     }
 
     /**
      * Each walk starts on its own worker and then goes on through the others in resolved order, wrapping around, so concurrent
-     * walks do not all hand their splits to the same worker. It visits each worker once.
+     * walks do not all hand their splits to the same worker. It visits each worker once. The walks read one list of workers, so
+     * that a dispatch does not copy it once per walk.
      */
     public void testRouteStartsAfterTheTargetAndVisitsEachWorkerOnce() {
         int count = between(1, 5);
@@ -263,12 +264,22 @@ public class DataNodeComputeHandlerExternalDispatchTests extends ESTestCase {
             ExternalWalkSeed seed = seeds.get(walk);
             assertThat(seed.splits(), sameInstance(resolved.get(walk).splits()));
             assertNull(seed.cause());
-            ExternalWorkerRoute route = new ExternalWorkerRoute(seed.route());
+            assertThat(seed.workers(), sameInstance(seeds.get(0).workers()));
+            ExternalWorkerRoute route = new ExternalWorkerRoute(seed.workers(), seed.first());
             for (int hop = 0; hop < count; hop++) {
                 assertTrue(route.hasNext(Set.of()));
                 assertThat(route.next(Set.of()), sameInstance(resolved.get((walk + hop) % count)));
             }
             assertFalse(route.hasNext(Set.of()));
+            assertNull(route.next(Set.of()));
+
+            // an extension goes after the workers of the dispatch, wherever the route started, and adds none of them again
+            TransportVersion planned = TransportVersion.current();
+            List<DiscoveryNode> candidates = new ArrayList<>(resolved.stream().map(ResolvedExternalNode::node).toList());
+            DiscoveryNode fresh = node("fresh");
+            candidates.add(fresh);
+            assertThat(route.extend(candidates, node -> connection(planned), planned, Set.of(), walk), equalTo(1));
+            assertThat(route.next(Set.of()).node(), sameInstance(fresh));
             assertNull(route.next(Set.of()));
         }
     }
@@ -293,7 +304,7 @@ public class DataNodeComputeHandlerExternalDispatchTests extends ESTestCase {
             }
             return connection(node == older ? TransportVersionUtils.getPreviousVersion(planned) : planned);
         };
-        ExternalWorkerRoute route = new ExternalWorkerRoute(List.of(new ResolvedExternalNode(had, connection(planned), splits(1))));
+        ExternalWorkerRoute route = new ExternalWorkerRoute(List.of(new ResolvedExternalNode(had, connection(planned), splits(1))), 0);
         assertThat(route.next(Set.of()).node(), sameInstance(had));
         assertFalse(route.hasNext(Set.of()));
 
@@ -326,7 +337,8 @@ public class DataNodeComputeHandlerExternalDispatchTests extends ESTestCase {
             List.of(
                 new ResolvedExternalNode(a, connection(planned), splits(1)),
                 new ResolvedExternalNode(b, connection(planned), splits(1))
-            )
+            ),
+            0
         );
         refusers.add(a.getEphemeralId());
         assertTrue(route.hasNext(refusers));

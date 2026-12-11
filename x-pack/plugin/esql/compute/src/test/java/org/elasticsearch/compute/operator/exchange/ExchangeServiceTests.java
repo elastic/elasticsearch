@@ -64,11 +64,14 @@ import org.elasticsearch.threadpool.FixedExecutorBuilder;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.transport.AbstractSimpleTransportTestCase;
 import org.elasticsearch.transport.AbstractTransportRequest;
+import org.elasticsearch.transport.ConnectionProfile;
+import org.elasticsearch.transport.NodeDisconnectedException;
 import org.elasticsearch.transport.RemoteTransportException;
 import org.elasticsearch.transport.Transport;
 import org.elasticsearch.transport.TransportChannel;
 import org.elasticsearch.transport.TransportRequest;
 import org.elasticsearch.transport.TransportRequestHandler;
+import org.elasticsearch.transport.TransportRequestOptions;
 import org.elasticsearch.transport.TransportResponse;
 import org.junit.After;
 import org.junit.Before;
@@ -1736,6 +1739,94 @@ public class ExchangeServiceTests extends ESTestCase {
             SubscribableListener<Void> drained = exchange.closeAdmission();
             safeAwait(drained);
             assertTrue(exchange.isEmpty());
+        }
+    }
+
+    /**
+     * The exchanges admitted with a kind that their opener never claims are removed when the connection their opens came over
+     * closes, and hold the drain no longer: the opener cannot reach them any more. One that a compute request claimed stays, since
+     * the task of that request is what removes it, and so does one opened without a kind, which is not watched.
+     */
+    public void testClosedConnectionRemovesUnclaimedAdmittedExchange() throws Exception {
+        MockTransportService node0 = newTransportService();
+        ExchangeService exchange0 = new ExchangeService(Settings.EMPTY, threadPool, ESQL_TEST_EXECUTOR, blockFactory());
+        exchange0.registerTransportHandler(node0);
+        MockTransportService node1 = newTransportService();
+        ExchangeService exchange1 = new ExchangeService(farReaperSettings(), threadPool, ESQL_TEST_EXECUTOR, blockFactory());
+        exchange1.registerTransportHandler(node1);
+        // one channel, so that the opens come over the same one and its close decides on all the exchanges at once
+        AbstractSimpleTransportTestCase.connectToNode(
+            node0,
+            node1.getLocalNode(),
+            ConnectionProfile.buildSingleChannelProfile(TransportRequestOptions.Type.REG, null, null, null, null, null)
+        );
+        try (exchange0; exchange1; node0; node1) {
+            Transport.Connection connection = node0.getConnection(node1.getLocalNode());
+            OpenKind kind = randomFrom(OpenKind.values());
+            for (String exchangeId : List.of("unclaimed", "claimed", "no-kind", "unclaimed-too")) {
+                PlainActionFuture<Void> opened = new PlainActionFuture<>();
+                ExchangeService.openExchange(
+                    node0,
+                    connection,
+                    exchangeId,
+                    randomExchangeBuffer(),
+                    exchangeId.equals("no-kind") ? null : kind,
+                    threadPool.generic(),
+                    opened
+                );
+                opened.actionGet(10, TimeUnit.SECONDS);
+            }
+            // as a compute request resolves its sink
+            assertNotNull(exchange1.getSinkHandlerIfOpen("claimed"));
+            SubscribableListener<Void> drained = exchange1.closeAdmission();
+            assertFalse(drained.isDone());
+
+            node0.disconnectFromNode(node1.getLocalNode());
+            assertBusy(() -> assertThat(exchange1.sinkKeys(), equalTo(Set.of("claimed", "no-kind"))));
+            assertFalse("the claimed exchange holds the drain", drained.isDone());
+            // a compute request that arrives late finds no exchange to run on
+            expectThrows(ResourceNotFoundException.class, () -> exchange1.getSinkHandlerIfOpen(randomFrom("unclaimed", "unclaimed-too")));
+            finishSink(exchange1, "claimed");
+            safeAwait(drained);
+            finishSink(exchange1, "no-kind");
+        }
+    }
+
+    /**
+     * The connection drops while the target admits an open, so that the opener never gets the reply and does not know of the
+     * exchange. The target removes it, whether it sees the connection closed before or after it admitted the open.
+     */
+    public void testAdmittedOpenWhoseReplyIsLostIsRemoved() throws Exception {
+        MockTransportService node0 = newTransportService();
+        ExchangeService exchange0 = new ExchangeService(Settings.EMPTY, threadPool, ESQL_TEST_EXECUTOR, blockFactory());
+        exchange0.registerTransportHandler(node0);
+        MockTransportService node1 = newTransportService();
+        ExchangeService exchange1 = new ExchangeService(farReaperSettings(), threadPool, ESQL_TEST_EXECUTOR, blockFactory());
+        exchange1.registerTransportHandler(node1);
+        AbstractSimpleTransportTestCase.connectToNode(node0, node1.getLocalNode());
+        AtomicBoolean admitted = new AtomicBoolean();
+        node1.addRequestHandlingBehavior(ExchangeService.OPEN_EXCHANGE_ACTION_NAME, (handler, request, channel, task) -> {
+            node0.disconnectFromNode(node1.getLocalNode());
+            handler.messageReceived(request, channel, task);
+            admitted.set(true);
+        });
+        try (exchange0; exchange1; node0; node1) {
+            PlainActionFuture<Void> opened = new PlainActionFuture<>();
+            ExchangeService.openExchange(
+                node0,
+                node0.getConnection(node1.getLocalNode()),
+                "lost-reply",
+                randomExchangeBuffer(),
+                randomFrom(OpenKind.values()),
+                threadPool.generic(),
+                opened
+            );
+            expectThrows(NodeDisconnectedException.class, () -> opened.actionGet(10, TimeUnit.SECONDS));
+            assertBusy(() -> {
+                assertTrue(admitted.get());
+                assertTrue(exchange1.isEmpty());
+            });
+            safeAwait(exchange1.closeAdmission());
         }
     }
 

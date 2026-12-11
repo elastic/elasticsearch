@@ -659,10 +659,14 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
      * starts on it and goes on through the others in resolved order. With none, there is one walk per unresolved assignment, with an
      * empty route and that assignment's failure, so that each takes the workers the cluster gains and keeps the grouping the strategy
      * chose.
+     *
+     * @param workers the workers resolved at dispatch, one list shared by the seeds of the dispatch
+     * @param first   the position in {@code workers} of the worker this walk starts on
      */
     record ExternalWalkSeed(
         List<ExternalSplit> splits,
-        List<ExternalDispatchResolution.ResolvedExternalNode> route,
+        List<ExternalDispatchResolution.ResolvedExternalNode> workers,
+        int first,
         @Nullable Exception cause
     ) {}
 
@@ -671,18 +675,14 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         final List<ExternalWalkSeed> seeds = new ArrayList<>();
         if (resolved.isEmpty()) {
             for (ExternalDispatchResolution.UnresolvedExternalNode unresolved : resolution.unresolved()) {
-                seeds.add(new ExternalWalkSeed(unresolved.splits(), List.of(), unresolved.error()));
+                seeds.add(new ExternalWalkSeed(unresolved.splits(), List.of(), 0, unresolved.error()));
             }
             return seeds;
         }
         for (int i = 0; i < resolved.size(); i++) {
             // "Next after", not "first other": the distribution strategies offset concurrent leaves (UNION, FORK) so they do not all
             // start on the first node, and one leaving node must not undo that by sending every leaf's splits to the same worker.
-            final List<ExternalDispatchResolution.ResolvedExternalNode> route = new ArrayList<>(resolved.size());
-            for (int hop = 0; hop < resolved.size(); hop++) {
-                route.add(resolved.get((i + hop) % resolved.size()));
-            }
-            seeds.add(new ExternalWalkSeed(resolved.get(i).splits(), route, null));
+            seeds.add(new ExternalWalkSeed(resolved.get(i).splits(), resolved, i, null));
         }
         return seeds;
     }
@@ -704,25 +704,38 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
      * The workers one walk tries, in order, and how far it got. It starts as the workers of its {@link ExternalWalkSeed} and is
      * extended from the cluster state when it runs out. A node is in a route once: nodes are told apart by ephemeral id, so a node
      * restarted under its id is a new node, and a walk that extends its route only with nodes it has not had ends.
+     *
+     * <p>The workers of the seed are read in place, from the walk's own start on and wrapping around: the walks of a dispatch share
+     * that list, and a walk that never runs out of it allocates nothing per worker.
      */
     static final class ExternalWorkerRoute {
-        private final List<ExternalDispatchResolution.ResolvedExternalNode> workers = new ArrayList<>();
-        private final Set<String> had = new HashSet<>();
+        private final List<ExternalDispatchResolution.ResolvedExternalNode> initial;
+        private final int first;
+        /** The workers that extensions added, after those of {@link #initial}. */
+        private final List<ExternalDispatchResolution.ResolvedExternalNode> added = new ArrayList<>(0);
+        /** The ephemeral ids of every worker of the route, made by the first extension. */
+        @Nullable
+        private Set<String> had;
         private int cursor;
 
-        ExternalWorkerRoute(List<ExternalDispatchResolution.ResolvedExternalNode> initial) {
-            for (ExternalDispatchResolution.ResolvedExternalNode worker : initial) {
-                if (had.add(worker.node().getEphemeralId())) {
-                    workers.add(worker);
-                }
-            }
+        /**
+         * @param initial distinct workers, not copied
+         * @param first   the position in {@code initial} the route starts at
+         */
+        ExternalWorkerRoute(List<ExternalDispatchResolution.ResolvedExternalNode> initial, int first) {
+            this.initial = initial;
+            this.first = first;
+        }
+
+        private ExternalDispatchResolution.ResolvedExternalNode get(int i) {
+            return i < initial.size() ? initial.get((first + i) % initial.size()) : added.get(i - initial.size());
         }
 
         /** Takes the next worker that has not refused an open, or returns {@code null} at the end of the route. */
         @Nullable
         ExternalDispatchResolution.ResolvedExternalNode next(Set<String> refusers) {
-            while (cursor < workers.size()) {
-                final ExternalDispatchResolution.ResolvedExternalNode worker = workers.get(cursor++);
+            while (cursor < size()) {
+                final ExternalDispatchResolution.ResolvedExternalNode worker = get(cursor++);
                 if (refusers.contains(worker.node().getEphemeralId()) == false) {
                     return worker;
                 }
@@ -731,8 +744,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         }
 
         boolean hasNext(Set<String> refusers) {
-            for (int i = cursor; i < workers.size(); i++) {
-                if (refusers.contains(workers.get(i).node().getEphemeralId()) == false) {
+            for (int i = cursor; i < size(); i++) {
+                if (refusers.contains(get(i).node().getEphemeralId()) == false) {
                     return true;
                 }
             }
@@ -752,9 +765,15 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             Set<String> refusers,
             int rotation
         ) {
+            if (had == null) {
+                had = new HashSet<>();
+                for (ExternalDispatchResolution.ResolvedExternalNode worker : initial) {
+                    had.add(worker.node().getEphemeralId());
+                }
+            }
             final List<DiscoveryNode> sorted = new ArrayList<>(candidates);
             sorted.sort(Comparator.comparing(DiscoveryNode::getId));
-            int added = 0;
+            final int before = added.size();
             for (int i = 0; i < sorted.size(); i++) {
                 final DiscoveryNode node = sorted.get((rotation + i) % sorted.size());
                 if (had.contains(node.getEphemeralId()) || refusers.contains(node.getEphemeralId())) {
@@ -771,14 +790,13 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                     continue;
                 }
                 had.add(node.getEphemeralId());
-                workers.add(new ExternalDispatchResolution.ResolvedExternalNode(node, connection, List.of()));
-                added++;
+                added.add(new ExternalDispatchResolution.ResolvedExternalNode(node, connection, List.of()));
             }
-            return added;
+            return added.size() - before;
         }
 
         int size() {
-            return workers.size();
+            return initial.size() + added.size();
         }
     }
 
@@ -1094,7 +1112,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             this.index = index;
             this.splits = seed.splits();
             this.initialCause = seed.cause();
-            this.route = new ExternalWorkerRoute(seed.route());
+            this.route = new ExternalWorkerRoute(seed.workers(), seed.first());
             this.groupTask = groupTask;
             this.computeListener = computeListener;
             this.currentNode = currentNode;

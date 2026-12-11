@@ -40,8 +40,12 @@ import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.AbstractTransportRequest;
+import org.elasticsearch.transport.TaskTransportChannel;
+import org.elasticsearch.transport.TcpChannel;
+import org.elasticsearch.transport.TcpTransportChannel;
 import org.elasticsearch.transport.Transport;
 import org.elasticsearch.transport.TransportChannel;
+import org.elasticsearch.transport.TransportException;
 import org.elasticsearch.transport.TransportRequestHandler;
 import org.elasticsearch.transport.TransportRequestOptions;
 import org.elasticsearch.transport.TransportService;
@@ -155,6 +159,15 @@ public final class ExchangeService extends AbstractLifecycleComponent {
      * by the call that closes admission if there is nothing to wait for then, and otherwise by the finisher of the last exchange.
      */
     private final SubscribableListener<Void> admittedExchangesFinished = new SubscribableListener<>();
+    /**
+     * The exchanges admitted through an open with a kind that their opener has not claimed yet, by the channel the open came over. An
+     * exchange is claimed once a page fetch for it arrives or the compute request resolves its sink, see {@link #claimSinkHandler}:
+     * from then on a cancellable task of the opener runs here, which is cancelled when its channel closes and removes the sink. Before
+     * that nothing of the opener is on this node, so the channel is watched instead, see {@link #watchUnclaimedOpen}.
+     */
+    private final Map<String, TcpChannel> unclaimedOpens = ConcurrentCollections.newConcurrentMap();
+    /** The channels of {@link #unclaimedOpens} that have their close listener, so that a channel gets one, not one per open. */
+    private final Set<TcpChannel> watchedChannels = ConcurrentCollections.newConcurrentSet();
 
     public ExchangeService(Settings settings, ThreadPool threadPool, String executorName, BlockFactory blockFactory) {
         this.threadPool = threadPool;
@@ -263,8 +276,11 @@ public final class ExchangeService extends AbstractLifecycleComponent {
      * must not start a driver: the coordinator has stopped reading, and failing here with
      * {@link ResourceNotFoundException} would replace the original query error.
      * <p>
-     * A sink that was never opened still throws {@link ResourceNotFoundException}. The marker is left in place
-     * until it expires, so a transport retry of the same compute request also completes empty.
+     * A sink that was never opened still throws {@link ResourceNotFoundException}, and so does one that was removed unclaimed
+     * because the connection of its opener closed. The marker is left in place until it expires, so a transport retry of the same
+     * compute request also completes empty.
+     * <p>
+     * Resolving the sink {@link #claimSinkHandler claims} the exchange: the caller's task has to remove the sink when it is cancelled.
      * <p>
      * A sink that was removed because a fetch for it was cancelled throws {@link TaskCancelledException}, unless the coordinator
      * also finished the exchange, before or after that: the caller must fail its compute request, since the coordinator may still
@@ -272,7 +288,7 @@ public final class ExchangeService extends AbstractLifecycleComponent {
      */
     @Nullable
     public ExchangeSinkHandler getSinkHandlerIfOpen(String exchangeId) {
-        ExchangeSinkHandler sinkHandler = sinks.get(exchangeId);
+        ExchangeSinkHandler sinkHandler = claimSinkHandler(exchangeId);
         if (sinkHandler != null) {
             return sinkHandler;
         }
@@ -294,6 +310,24 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     }
 
     /**
+     * The sink of an exchange for a request of its opener, which claims the exchange, see {@link #unclaimedOpens}. A claim and the
+     * removal of the exchange for want of one exclude each other: either the claim comes first and the sink stays, or no sink is
+     * found. A request thus never runs on a sink that is being removed, which would end it without its rows and without a failure.
+     * Only the first request of an exchange takes the mutex for that: {@link #finishSinkHandler} removes the sink before the record
+     * of the open, so a request that finds no record finds either a claimed exchange or no sink.
+     */
+    @Nullable
+    private ExchangeSinkHandler claimSinkHandler(String exchangeId) {
+        if (unclaimedOpens.containsKey(exchangeId)) {
+            synchronized (admissionMutex) {
+                unclaimedOpens.remove(exchangeId);
+                return sinks.get(exchangeId);
+            }
+        }
+        return sinks.get(exchangeId);
+    }
+
+    /**
      * Removes the exchange sink handler associated with the given exchange id.
      * W will abort the sink handler if the given failure is not null.
      * <p>
@@ -302,9 +336,25 @@ public final class ExchangeService extends AbstractLifecycleComponent {
      * listeners of the sink, and those are still work of the query on this node.
      */
     public void finishSinkHandler(String exchangeId, @Nullable Exception failure) {
+        finishSinkHandler(exchangeId, failure, null);
+    }
+
+    /**
+     * @param unclaimedOpener if not {@code null}, the sink is only removed if the exchange is still unclaimed, and was opened over
+     *                        this channel
+     */
+    private void finishSinkHandler(String exchangeId, @Nullable Exception failure, @Nullable TcpChannel unclaimedOpener) {
         final ExchangeSinkHandler sinkHandler;
         synchronized (admissionMutex) {
+            if (unclaimedOpener != null && unclaimedOpens.get(exchangeId) != unclaimedOpener) {
+                return;
+            }
+            // the sink first, see claimSinkHandler
             sinkHandler = sinks.remove(exchangeId);
+            unclaimedOpens.remove(exchangeId);
+        }
+        if (unclaimedOpener != null) {
+            logger.debug("removing exchange [{}]: the connection of its opener closed before it was claimed", exchangeId);
         }
         if (sinkHandler == null) {
             return;
@@ -363,8 +413,9 @@ public final class ExchangeService extends AbstractLifecycleComponent {
      * Stops admitting exchanges opened with a kind, and returns a listener that completes once all of those admitted so far are
      * over. Called when the node shuts down gracefully, once its shards can be served elsewhere; admission
      * is not reopened. The exchanges are removed when their compute finishes, when the coordinator finishes them early, or, for one
-     * whose compute request never arrives, by the inactive-sink reaper, so the listener always completes eventually. An exchange
-     * whose sink is being aborted when this is called is still waited for.
+     * that is never claimed, when the connection of its opener closes, see {@link #watchUnclaimedOpen}, and at the latest by the
+     * inactive-sink reaper, so the listener always completes eventually. An exchange whose sink is being aborted when this is called
+     * is still waited for.
      * <p>
      * Opens without a kind are still admitted and are not waited for, see {@link #admitOpen}. Repeated calls return the same
      * listener and change nothing.
@@ -551,8 +602,80 @@ public final class ExchangeService extends AbstractLifecycleComponent {
             if (admitOpen(request.sessionId(), request.exchangeBuffer(), request.kind()) == false) {
                 throw new NodeClosedException(transportService.getLocalNode());
             }
+            if (request.kind() != null) {
+                watchUnclaimedOpen(request.sessionId(), channel);
+            }
             channel.sendResponse(ActionResponse.Empty.INSTANCE);
         }
+    }
+
+    /**
+     * Has the exchange just admitted through an open with a kind removed if the channel the open came over closes before the
+     * exchange is {@link #unclaimedOpens claimed}. The opener sends every request for an exchange over the connection it opened it
+     * on, and a connection closes all its channels when one of them closes. So it cannot use the exchange any more, whether or not
+     * the reply to its open reached it: it moves the work to another node, and the sink left here would hold a
+     * {@link #closeAdmission() drain} until the reaper removes it.
+     * <p>
+     * Not for an open without a kind, which no drain waits for. An open that a node sends to itself comes over no channel that
+     * could close.
+     */
+    private void watchUnclaimedOpen(String exchangeId, TransportChannel channel) {
+        while (channel instanceof TaskTransportChannel taskChannel) {
+            channel = taskChannel.getChannel();
+        }
+        if (channel instanceof TcpTransportChannel tcpTransportChannel) {
+            final TcpChannel opener = tcpTransportChannel.getChannel();
+            unclaimedOpens.put(exchangeId, opener);
+            if (watchedChannels.add(opener)) {
+                // runs at once if the channel is closed already
+                opener.addCloseListener(ActionListener.running(() -> removeUnclaimedOpens(opener)));
+            }
+        }
+    }
+
+    private void removeUnclaimedOpens(TcpChannel opener) {
+        // Before the exchanges are looked up: an open that still finds the channel watched has recorded its exchange by then.
+        watchedChannels.remove(opener);
+        if (unclaimedOpens.containsValue(opener) == false) {
+            return;
+        }
+        // Not on the transport thread: finishing a sink runs its listeners, and can complete the drain.
+        executor.execute(new AbstractRunnable() {
+            @Override
+            public void onFailure(Exception e) {
+                // the reaper removes what is left
+                logger.warn("failed to remove the unclaimed exchanges of a closed connection", e);
+            }
+
+            @Override
+            public void onRejection(Exception e) {
+                if (e instanceof EsRejectedExecutionException esre && esre.isExecutorShutdown()) {
+                    logger.debug("this node is stopping: unclaimed exchanges of a closed connection are not removed");
+                } else {
+                    onFailure(e);
+                }
+            }
+
+            @Override
+            public boolean isForceExecution() {
+                // a full queue must not leave the exchanges, and a drain that waits for them, to the reaper
+                return true;
+            }
+
+            @Override
+            protected void doRun() {
+                unclaimedOpens.forEach((exchangeId, channel) -> {
+                    if (channel == opener) {
+                        // does nothing if a claim came first: the task that claimed the exchange is cancelled with its channel
+                        finishSinkHandler(
+                            exchangeId,
+                            new TransportException("the connection that opened exchange [" + exchangeId + "] closed before it was used"),
+                            opener
+                        );
+                    }
+                });
+            }
+        });
     }
 
     private class ExchangeTransportAction implements TransportRequestHandler<ExchangeRequest> {
@@ -571,7 +694,7 @@ public final class ExchangeService extends AbstractLifecycleComponent {
                     new ChannelActionListener<ExchangeResponse>(channel).onFailure(e);
                 }
             };
-            final ExchangeSinkHandler sinkHandler = sinks.get(exchangeId);
+            final ExchangeSinkHandler sinkHandler = claimSinkHandler(exchangeId);
             if (sinkHandler == null) {
                 // A cancelled fetch may have removed the sink before this close. The coordinator has stopped reading, so the close is
                 // recorded as it is for a sink that is still there, and a late compute request completes empty. Only for an exchange
@@ -686,7 +809,8 @@ public final class ExchangeService extends AbstractLifecycleComponent {
      * cancelled before the compute request was sent. No {@link RemoteSink} exists for the exchange at that point, so this sends the
      * {@code sourcesFinished} request that {@link RemoteSink#close} would. That request carries no parent task
      * ({@link ExchangeRequest#getParentTask()}), so it reaches the remote node even though the query's task is cancelled. Best effort:
-     * if the request fails, the remote node's inactive-sink reaper removes the sink.
+     * if the request fails, the sink stays until the remote node sees the connection closed, for an exchange opened with a kind, see
+     * {@link #watchUnclaimedOpen}, or until its inactive-sink reaper removes it.
      */
     public void finishUnusedRemoteSink(TransportService transportService, Transport.Connection connection, String exchangeId) {
         transportService.sendRequest(

@@ -254,7 +254,38 @@ public class ExternalWorkerShutdownIT extends AbstractExternalDataSourceIT {
         }
     }
 
-    /** Closes admission on {@code node} as a graceful shutdown does, and waits until the drain is over: nothing was admitted. */
+    /**
+     * The connection to a worker drops while the worker admits an open, so that the coordinator never hears of the exchange. The
+     * splits run on the other worker, exactly once. The worker that lost the connection removes the exchange as it sees the
+     * connection closed, so that its drain does not wait for the reaper.
+     */
+    public void testAdmittedOpenWhoseReplyIsLostDoesNotHoldTheDrain() throws Exception {
+        String lost = internalCluster().startDataOnlyNode();
+        String coordinator = internalCluster().startCoordinatingOnlyNode(Settings.EMPTY);
+        String query = scan("lost_open_reply");
+        MockTransportService coordinatorTransport = MockTransportService.getInstance(coordinator);
+        MockTransportService lostTransport = MockTransportService.getInstance(lost);
+        AtomicInteger admitted = new AtomicInteger();
+        lostTransport.addRequestHandlingBehavior(ExchangeService.OPEN_EXCHANGE_ACTION_NAME, (handler, request, channel, task) -> {
+            coordinatorTransport.disconnectFromNode(lostTransport.getLocalNode());
+            // a refusal would throw
+            handler.messageReceived(request, channel, task);
+            admitted.incrementAndGet();
+        });
+        AtomicInteger dataRequests = countRequests(lost, ComputeService.DATA_ACTION_NAME);
+
+        assertFullResult(client(coordinator).execute(EsqlQueryAction.INSTANCE, request(query)));
+        ExchangeService exchangeService = internalCluster().getInstance(ExchangeService.class, lost);
+        assertBusy(() -> {
+            assertThat("the worker was assigned splits, and admitted their open", admitted.get(), equalTo(1));
+            assertTrue(exchangeService.isEmpty());
+        });
+        assertThat(dataRequests.get(), equalTo(0));
+        drain(lost);
+        assertThat(refusedOpens(lost), equalTo(0L));
+    }
+
+    /** Closes admission on {@code node} as a graceful shutdown does, and waits until the drain is over: no admitted exchange is left. */
     private static void drain(String node) {
         safeGet(prepareForShutdownAsync(shutdownServiceWithReadyHandler(node), node));
         assertTrue(internalCluster().getInstance(ExchangeService.class, node).isAdmissionClosed());

@@ -839,11 +839,12 @@ public abstract class FullTextFunction extends Function
 
     /**
      * Collects the underlying origins of {@code field} across the plan: index {@link FieldAttribute}s and supplying subquery
-     * {@link Join}s. Follows {@code Project} (renames), {@code Eval} (copies), {@code Aggregate} grouping aliases,
-     * {@code MvExpand}, and every branch of a {@code MergePlan} ({@code FORK} / {@code UNION ALL}). Stops at {@code FillNull}
-     * and at conversions that change matching semantics (e.g., {@code TO_TEXT} on a {@code keyword} column), since those search
-     * computed values row by row. The exception is a {@link #valueChangingConversion} of the searched column itself, which is
-     * followed to the fields under it.
+     * {@link Join}s. Follows {@code Project} (renames), {@code Eval} (copies), and {@code MvExpand}. Stops at {@code FillNull},
+     * {@code Aggregate} ({@code STATS}), {@code MergePlan} ({@code FORK} / {@code UNION ALL}), and conversions that change matching
+     * semantics (e.g., {@code TO_TEXT} on a {@code keyword} column), since a search staying above those runs over computed or merged
+     * values row by row (if the optimizer later pushes a filter into a {@code MergePlan} branch, post-optimization verification
+     * checks it there). The exception is a {@link #valueChangingConversion} of the searched column itself, which is followed to the
+     * fields under it.
      */
     private void collectSearchedOrigins(LogicalPlan plan, Expression field, List<FieldAttribute> fields, List<Join> subqueryJoins) {
         FieldAttribute direct = fieldAsFieldAttribute(field);
@@ -853,15 +854,17 @@ public abstract class FullTextFunction extends Function
             }
             return;
         }
+        // Expressions inside an Aggregate (e.g., an aggregate WHERE filter) read its input rows, not its grouped output.
+        LogicalPlan originScope = plan instanceof Aggregate aggregate ? aggregate.child() : plan;
         AbstractConvertFunction conversion = valueChangingConversion(field);
         if (conversion != null) {
             // fieldAsFieldAttribute searches the field under such a conversion, and the optimizer puts the field there in place of
             // a rename or a copy of it. Any other column under it, like one that a JOIN on a subquery adds, is searched as converted
             // values row by row, so the joins met on the way to a field are not collected.
-            collectSearchedOrigins(plan, conversion.field(), conversion.dataType(), fields, new ArrayList<>());
+            collectSearchedOrigins(originScope, conversion.field(), conversion.dataType(), fields, new ArrayList<>());
             return;
         }
-        collectSearchedOrigins(plan, field, null, fields, subqueryJoins);
+        collectSearchedOrigins(originScope, field, null, fields, subqueryJoins);
     }
 
     /**
@@ -899,6 +902,9 @@ public abstract class FullTextFunction extends Function
         List<FieldAttribute> fields,
         List<Join> subqueryJoins
     ) {
+        if (plan instanceof Aggregate || plan instanceof MergePlan) {
+            return;
+        }
         if (current instanceof FieldAttribute fa) {
             if (isSearchedFieldAttribute(fa, conversionTarget)) {
                 fields.add(fa);
@@ -929,29 +935,8 @@ public abstract class FullTextFunction extends Function
                     return;
                 }
             }
-        } else if (plan instanceof Aggregate aggregate) {
-            for (Expression grouping : aggregate.groupings()) {
-                if (grouping instanceof Alias alias && alias.toAttribute().id().equals(current.id())) {
-                    collectSearchedOrigins(aggregate.child(), alias.child(), conversionTarget, fields, subqueryJoins);
-                    return;
-                }
-            }
         } else if (plan instanceof MvExpand mvExpand && mvExpand.expanded().id().equals(current.id())) {
             collectSearchedOrigins(mvExpand.child(), mvExpand.target(), conversionTarget, fields, subqueryJoins);
-            return;
-        } else if (plan instanceof MergePlan mergePlan) {
-            var currentId = current.id();
-            boolean inMergeOutput = mergePlan.output().stream().anyMatch(a -> a.id().equals(currentId));
-            if (inMergeOutput == false) {
-                return;
-            }
-            String currentName = current.name();
-            for (LogicalPlan branch : mergePlan.children()) {
-                Attribute match = branch.output().stream().filter(a -> a.name().equals(currentName)).findFirst().orElse(null);
-                if (match != null) {
-                    collectAttributeOrigins(branch, match, conversionTarget, fields, subqueryJoins);
-                }
-            }
             return;
         }
         for (LogicalPlan child : mainScopeChildren(plan)) {

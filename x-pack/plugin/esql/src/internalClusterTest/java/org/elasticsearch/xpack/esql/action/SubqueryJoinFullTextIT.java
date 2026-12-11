@@ -117,20 +117,20 @@ public class SubqueryJoinFullTextIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * The {@code LIMIT}s keep the search above the {@code FORK}, which merges the subquery's column of each branch.
+     * The {@code LIMIT}s keep the search above the {@code FORK}, so it runs as a runtime search over the merged column.
      */
-    public void testSearchOnSubqueryColumnAfterForkIsRejected() {
-        assertRejectedForEachJoin("""
+    public void testSearchOnSubqueryColumnAfterFork() {
+        assertRowsForEachJoin("""
             FROM data
             | %s JOIN (FROM lookup) ON key
             | FORK (WHERE key == "us" | LIMIT 5) (WHERE key == "uk" | LIMIT 5)
             | WHERE MATCH(info, "Britain")
-            """, "[MATCH] function cannot operate on [info], supplied by a JOIN on a subquery [%s JOIN (FROM lookup) ON key]");
+            | KEEP key, info
+            """, List.of(List.of("uk", "Britain")));
     }
 
     /**
-     * The optimizer would push the search into the branches of the {@code FORK}. It is rejected before that, naming the column the
-     * query searches.
+     * The optimizer pushes the search into the branches of the {@code FORK}, where post-optimization verification rejects it.
      */
     public void testSearchOnSubqueryColumnPushedIntoForkIsRejected() {
         assertRejectedForEachJoin("""
@@ -141,14 +141,28 @@ public class SubqueryJoinFullTextIT extends AbstractEsqlIntegTestCase {
             """, "[MATCH] function cannot operate on [info], supplied by a JOIN on a subquery [%s JOIN (FROM lookup) ON key]");
     }
 
-    public void testSearchOnEvalCopyOfSubqueryColumnAfterForkIsRejected() {
-        assertRejectedForEachJoin("""
+    /**
+     * Each branch of the {@code FORK} outputs the copy, and the {@code LIMIT}s keep the search above the merge.
+     */
+    public void testSearchOnEvalCopyOfSubqueryColumnAfterFork() {
+        assertRowsForEachJoin("""
             FROM data
             | %s JOIN (FROM lookup) ON key
             | EVAL i = info
             | FORK (WHERE key == "us" | LIMIT 5) (WHERE key == "uk" | LIMIT 5)
             | WHERE MATCH(i, "Britain")
-            """, "[MATCH] function cannot operate on [i], supplied by a JOIN on a subquery [%s JOIN (FROM lookup) ON key]");
+            | KEEP key, i
+            """, List.of(List.of("uk", "Britain")));
+    }
+
+    public void testSearchOnSubqueryColumnAfterStats() {
+        assertRowsForEachJoin("""
+            FROM data
+            | %s JOIN (FROM lookup) ON key
+            | EVAL i = info
+            | STATS c = COUNT(*) BY i
+            | WHERE MATCH(i, "Britain")
+            """, List.of(List.of(1L, "Britain")));
     }
 
     public void testSearchOnConvertedSubqueryColumn() {

@@ -5974,25 +5974,11 @@ public class VerifierTests extends AnalyzerTestCase {
             | WHERE MATCH(l, "English")
             """, lookup + """
             | EVAL l = language_name
-            | STATS c = COUNT(*) BY l
-            | WHERE MATCH(l, "English")
-            """, lookup + """
-            | STATS c = COUNT(*) BY l = language_name
-            | WHERE MATCH(l, "English")
-            """, lookup + """
-            | EVAL l = language_name
             | MV_EXPAND l
             | WHERE MATCH(l, "English")
             """, lookup + """
             | EVAL l = language_name
             | EVAL s = SCORE(MATCH(l, "English"))
-            """, lookup + """
-            | FORK (RENAME language_name AS l | LIMIT 5) (RENAME language_name AS l | LIMIT 5)
-            | WHERE MATCH(l, "English")
-            """, lookup + """
-            | EVAL l = language_name
-            | FORK (WHERE emp_no > 10050 | LIMIT 5) (WHERE emp_no < 10010 | LIMIT 5)
-            | WHERE MATCH(l, "English")
             """)) {
             analyzerWithLanguagesLookup().error(query, containsString(Strings.format(lookupError, "l")));
         }
@@ -6015,22 +6001,8 @@ public class VerifierTests extends AnalyzerTestCase {
             | WHERE MATCH(language_name, "English")
             """, lookup + """
             | STATS c = COUNT(*) WHERE MATCH(language_name, "English")
-            """, """
-            FROM
-              (FROM test | EVAL language_code = languages | LOOKUP JOIN languages_lookup ON language_code),
-              (FROM languages)
-            | SORT language_code
-            | LIMIT 5
-            | WHERE MATCH(language_name, "English")
-            """, """
-            FROM
-              (FROM languages),
-              (FROM test | EVAL language_code = languages | LOOKUP JOIN languages_lookup ON language_code)
-            | SORT language_code
-            | LIMIT 5
-            | WHERE MATCH(language_name, "English")
             """)) {
-            analyzerWithLanguagesLookup().addLanguages().error(query, containsString(Strings.format(lookupError, "language_name")));
+            analyzerWithLanguagesLookup().error(query, containsString(Strings.format(lookupError, "language_name")));
         }
 
         for (String query : List.of(lookup + """
@@ -6049,8 +6021,40 @@ public class VerifierTests extends AnalyzerTestCase {
             """, lookup + """
             | EVAL n = TO_INTEGER(language_name)
             | WHERE MATCH(n, 1)
+            """, lookup + """
+            | EVAL l = language_name
+            | STATS c = COUNT(*) BY l
+            | WHERE MATCH(l, "English")
+            """, lookup + """
+            | RENAME language_name AS l
+            | STATS c = COUNT(*) BY l
+            | WHERE MATCH(l, "English")
+            """, lookup + """
+            | STATS c = COUNT(*) BY l = language_name
+            | WHERE MATCH(l, "English")
+            """, lookup + """
+            | FORK (RENAME language_name AS l | LIMIT 5) (RENAME language_name AS l | LIMIT 5)
+            | WHERE MATCH(l, "English")
+            """, lookup + """
+            | EVAL l = language_name
+            | FORK (WHERE emp_no > 10050 | LIMIT 5) (WHERE emp_no < 10010 | LIMIT 5)
+            | WHERE MATCH(l, "English")
+            """, """
+            FROM
+              (FROM test | EVAL language_code = languages | LOOKUP JOIN languages_lookup ON language_code),
+              (FROM languages)
+            | SORT language_code
+            | LIMIT 5
+            | WHERE MATCH(language_name, "English")
+            """, """
+            FROM
+              (FROM languages),
+              (FROM test | EVAL language_code = languages | LOOKUP JOIN languages_lookup ON language_code)
+            | SORT language_code
+            | LIMIT 5
+            | WHERE MATCH(language_name, "English")
             """)) {
-            analyzerWithLanguagesLookup().query(query);
+            analyzerWithLanguagesLookup().addLanguages().query(query);
         }
     }
 

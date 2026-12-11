@@ -7,24 +7,10 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-package org.elasticsearch.cluster.routing.allocation.allocator;
+package org.elasticsearch.cluster;
 
-import org.elasticsearch.cluster.BoostedAndUnboostedCacheRequirements;
-import org.elasticsearch.cluster.ClusterInfo;
 import org.elasticsearch.cluster.ClusterInfo.NodeAndPath;
 import org.elasticsearch.cluster.ClusterInfo.ReservedSpace;
-import org.elasticsearch.cluster.ClusterInfoSimulator;
-import org.elasticsearch.cluster.ClusterName;
-import org.elasticsearch.cluster.ClusterState;
-import org.elasticsearch.cluster.DiskUsage;
-import org.elasticsearch.cluster.ESAllocationTestCase;
-import org.elasticsearch.cluster.NodeCacheSizeAndCommitments;
-import org.elasticsearch.cluster.NodeHeapEstimates;
-import org.elasticsearch.cluster.NodeHeapMetrics;
-import org.elasticsearch.cluster.NodeSearchCapacity;
-import org.elasticsearch.cluster.SearchCopyDemand;
-import org.elasticsearch.cluster.ShardAndIndexHeapUsage;
-import org.elasticsearch.cluster.TestShardRoutingRoleStrategies;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
@@ -762,7 +748,7 @@ public class ClusterInfoSimulatorTests extends ESAllocationTestCase {
         {
             final ArgumentCaptor<ShardRouting> shardCaptor = ArgumentCaptor.forClass(ShardRouting.class);
             clusterInfoSimulator.simulateAlreadyStartedShard(startedShard, null);
-            verify(clusterInfoSimulator).simulateShardStarted(shardCaptor.capture());
+            verify(clusterInfoSimulator).simulateShardStartedDeltas(shardCaptor.capture());
             final var captureShard = shardCaptor.getValue();
             assertTrue(captureShard.initializing());
             assertNull(captureShard.relocatingNodeId());
@@ -777,7 +763,7 @@ public class ClusterInfoSimulatorTests extends ESAllocationTestCase {
             final ArgumentCaptor<ShardRouting> shardCaptor = ArgumentCaptor.forClass(ShardRouting.class);
             final String sourceNodeId = randomIdentifier();
             clusterInfoSimulator.simulateAlreadyStartedShard(startedShard, sourceNodeId);
-            verify(clusterInfoSimulator).simulateShardStarted(shardCaptor.capture());
+            verify(clusterInfoSimulator).simulateShardStartedDeltas(shardCaptor.capture());
             final var captureShard = shardCaptor.getValue();
             assertTrue(captureShard.initializing());
             assertThat(captureShard.relocatingNodeId(), equalTo(sourceNodeId));
@@ -851,6 +837,7 @@ public class ClusterInfoSimulatorTests extends ESAllocationTestCase {
         assertThat(simulator.getClusterInfo().getNodeHeapMetrics().get(nodeA).nodeHeapEstimates().hostedShardsHeapUsage(), equalTo(140L));
         assertThat(simulator.getClusterInfo().getNodeHeapMetrics().get(nodeB).nodeHeapEstimates().hostedShardsHeapUsage(), equalTo(0L));
 
+        simulator.simulateShardStarted(relocation.v2());
         allocation.routingNodes().startShard(relocation.v2(), allocation.changes(), 0L);
         // shard 0 stays on A (postings 5). shard 1 is on B (postings 20). Max postings is 20.
         // hosted A = 50 + 10 = 60; total A = 40 + (50 - 5) + 10 + 20 = 115
@@ -868,11 +855,104 @@ public class ClusterInfoSimulatorTests extends ESAllocationTestCase {
                 allocation.changes(),
                 RecoveryPriority.RELOCATION_CAN_REMAIN_NO
             );
+        simulator.simulateShardStarted(secondRelocation.v2());
         allocation.routingNodes().startShard(secondRelocation.v2(), allocation.changes(), 0L);
         // Both shards are on B, so index heap is counted once there and the max postings is 25 again.
         nodeHeapUsages = simulator.getClusterInfo().getNodeHeapMetrics();
         assertThat(nodeHeapUsages.get(nodeA).nodeHeapEstimates(), equalTo(new NodeHeapEstimates(65, 0, nonShardHeapUsage)));
         assertThat(nodeHeapUsages.get(nodeB).nodeHeapEstimates(), equalTo(new NodeHeapEstimates(180, 140, nonShardHeapUsage)));
+    }
+
+    /** A newly allocated copy is not counted on its node while it is initializing, only once the simulation starts it. */
+    public void testNodeHeapOfNewShardIsIncludedOnceStarted() {
+        final String nodeA = "index-a";
+        final String nodeB = "index-b";
+        final IndexMetadata index = IndexMetadata.builder("test-index").settings(indexSettings(IndexVersion.current(), 1, 1)).build();
+        final ShardId shardId = new ShardId(index.getIndex(), 0);
+        final ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(
+                DiscoveryNodes.builder()
+                    .add(DiscoveryNodeUtils.builder(nodeA).name(nodeA).roles(Set.of(DiscoveryNodeRole.INDEX_ROLE)).build())
+                    .add(DiscoveryNodeUtils.builder(nodeB).name(nodeB).roles(Set.of(DiscoveryNodeRole.INDEX_ROLE)).build())
+            )
+            .metadata(Metadata.builder().put(index, false))
+            .routingTable(
+                RoutingTable.builder(TestShardRoutingRoleStrategies.DEFAULT_ROLE_ONLY)
+                    .add(
+                        IndexRoutingTable.builder(index.getIndex())
+                            .addShard(newShardRouting(shardId, nodeA, true, STARTED))
+                            .addShard(newShardRouting(shardId, null, false, ShardRoutingState.UNASSIGNED))
+                    )
+            )
+            .build();
+        final ClusterInfo clusterInfo = ClusterInfo.builder()
+            .nodeHeapMetrics(
+                Map.of(
+                    nodeA,
+                    new NodeHeapMetrics(nodeA, 10_000, new NodeHeapEstimates(0, 0, 40)),
+                    nodeB,
+                    new NodeHeapMetrics(nodeB, 10_000, new NodeHeapEstimates(0, 0, 40))
+                )
+            )
+            .estimatedShardHeapUsages(Map.of(shardId, new ShardAndIndexHeapUsage(50, 10, 5)))
+            .build();
+        final var allocation = TestRoutingAllocationFactory.forClusterState(clusterState)
+            .clusterInfo(clusterInfo)
+            .build()
+            .mutableCloneForSimulation();
+        final var simulator = new ClusterInfoSimulator(allocation);
+
+        final var unassigned = allocation.routingNodes().unassigned().iterator();
+        unassigned.next();
+        final ShardRouting initializing = unassigned.initialize(nodeB, null, 0L, allocation.changes());
+        assertThat(simulator.getClusterInfo().getNodeHeapMetrics().get(nodeB).nodeHeapEstimates().hostedShardsHeapUsage(), equalTo(0L));
+
+        simulator.simulateShardStarted(initializing);
+        allocation.routingNodes().startShard(initializing, allocation.changes(), 0L);
+        // shard heap 50 plus index heap 10
+        assertThat(simulator.getClusterInfo().getNodeHeapMetrics().get(nodeB).nodeHeapEstimates().hostedShardsHeapUsage(), equalTo(60L));
+    }
+
+    /** Shards that routing already placed are in the seed, so replaying them as already started must not change node heap again. */
+    public void testNodeHeapIsNotChangedBySimulatingAlreadyStartedShards() {
+        final String nodeA = "index-a";
+        final String nodeB = "index-b";
+        final String indexName = "test-index";
+        // The poll saw both shards on A, but routing has since moved shard 1 to B.
+        final ClusterState clusterState = clusterStateWithRoles(
+            indexName,
+            Map.of(nodeA, Set.of(DiscoveryNodeRole.INDEX_ROLE), nodeB, Set.of(DiscoveryNodeRole.INDEX_ROLE)),
+            nodeA,
+            Map.of(0, nodeA, 1, nodeB)
+        );
+        final var indexRoutingTable = clusterState.routingTable(ProjectId.DEFAULT).index(indexName);
+        final ShardId shard0 = indexRoutingTable.shard(0).shardId();
+        final ShardId shard1 = indexRoutingTable.shard(1).shardId();
+        final ClusterInfo clusterInfo = ClusterInfo.builder()
+            .nodeHeapMetrics(
+                Map.of(
+                    nodeA,
+                    new NodeHeapMetrics(nodeA, 10_000, new NodeHeapEstimates(0, 0, 40)),
+                    nodeB,
+                    new NodeHeapMetrics(nodeB, 10_000, new NodeHeapEstimates(0, 0, 40))
+                )
+            )
+            .estimatedShardHeapUsages(Map.of(shard0, new ShardAndIndexHeapUsage(50, 10, 5), shard1, new ShardAndIndexHeapUsage(80, 10, 20)))
+            .build();
+        final var allocation = TestRoutingAllocationFactory.forClusterState(clusterState)
+            .clusterInfo(clusterInfo)
+            .build()
+            .mutableCloneForSimulation();
+        final var simulator = new ClusterInfoSimulator(allocation);
+        final var seeded = simulator.getClusterInfo().getNodeHeapMetrics();
+
+        // a relocation that already completed in routing
+        simulator.simulateAlreadyStartedShard(allocation.routingNodes().node(nodeB).getByShardId(shard1), nodeA);
+        assertThat(simulator.getClusterInfo().getNodeHeapMetrics(), equalTo(seeded));
+
+        // a new shard that already started in routing
+        simulator.simulateAlreadyStartedShard(allocation.routingNodes().node(nodeA).getByShardId(shard0), null);
+        assertThat(simulator.getClusterInfo().getNodeHeapMetrics(), equalTo(seeded));
     }
 
     /**
@@ -1026,6 +1106,7 @@ public class ClusterInfoSimulatorTests extends ESAllocationTestCase {
                 allocation.changes(),
                 RecoveryPriority.RELOCATION_CAN_REMAIN_NO
             );
+        simulator.simulateShardStarted(relocation.v2());
         allocation.routingNodes().startShard(relocation.v2(), allocation.changes(), 0L);
 
         assertThat(

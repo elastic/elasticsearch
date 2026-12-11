@@ -251,7 +251,7 @@ public class StatelessFileDeletionIT extends AbstractStatelessPluginIntegTestCas
                 ActionListener<BccUploadResult> newUploadTaskListener(
                     ShardCommitState commitState,
                     VirtualBatchedCompoundCommit virtualBcc,
-                    ShardCommitState.BlobReference blobReference
+                    BlobReference blobReference
                 ) {
                     return ActionListener.runAfter(super.newUploadTaskListener(commitState, virtualBcc, blobReference), () -> {
                         var latch = uploadAndBccReleaseLatch.get();

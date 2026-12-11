@@ -3879,7 +3879,7 @@ public class EsqlSession {
         if (plan instanceof Into into) {
             // authorizeIntoDestinations has resolved the destination, and authorized the caller to write to it, before this runs.
             String target = into.destination();
-            rejectDestinationThatIsRead(into, target);
+            rejectDestinationThatIsRead(into, target, projectMetadata);
             if (configuration.explainOnly() == false) {
                 boolean batchIndexingSupported = ShardBatchIndexer.isBatchIndexingSupported(batchIndexingEnabled, clusterService);
                 IntoPageWriter.Factory.requireBatchDestination(batchIndexingSupported, projectMetadata, target);
@@ -3953,14 +3953,16 @@ public class EsqlSession {
      * A later batch of shards opens its search contexts after an earlier batch may have written, so a query that reads its own
      * destination can read, and write again, the rows it wrote, depending on refreshes and on the order of the shards.
      */
-    private void rejectDestinationThatIsRead(Into into, String target) {
+    // visible for testing
+    static void rejectDestinationThatIsRead(Into into, String target, ProjectMetadata projectMetadata) {
         IndexAbstraction destination = projectMetadata.getIndicesLookup().get(target);
         if (destination == null || destination.getWriteIndex() == null) {
             return;
         }
         String writeIndex = destination.getWriteIndex().getName();
         for (EsRelation source : into.child().collect(EsRelation.class)) {
-            if (source.concreteQualifiedIndices().contains(writeIndex)) {
+            List<String> localIndices = source.concreteIndices().getOrDefault(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY, List.of());
+            if (source.concreteQualifiedIndices().contains(writeIndex) || localIndices.contains(writeIndex)) {
                 String message = "INTO destination [{}] is also read by the query, through [{}]";
                 throw new VerificationException(List.of(Failure.fail(into, message, into.destination(), source.indexPattern())));
             }

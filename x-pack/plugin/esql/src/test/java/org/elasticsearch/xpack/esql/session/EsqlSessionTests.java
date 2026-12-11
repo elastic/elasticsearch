@@ -12,6 +12,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesFailure;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.cluster.metadata.AliasMetadata;
 import org.elasticsearch.cluster.metadata.DataSourceReference;
 import org.elasticsearch.cluster.metadata.Dataset;
 import org.elasticsearch.cluster.metadata.DatasetMapping;
@@ -30,6 +31,7 @@ import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.transport.RemoteClusterAware;
+import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
@@ -73,6 +75,7 @@ import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.index.MappingException;
+import org.elasticsearch.xpack.esql.into.IntoOptions;
 import org.elasticsearch.xpack.esql.parser.EsqlConfig;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
@@ -86,6 +89,7 @@ import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
@@ -1919,5 +1923,53 @@ public class EsqlSessionTests extends ESTestCase {
 
         assertThat(executionInfo.datasets(), containsInAnyOrder("sales", "returns", "clicks"));
         assertThat(executionInfo.dataSources(), containsInAnyOrder("s3_main", "gcs_web"));
+    }
+
+    /**
+     * An index without mappings leaves {@link EsRelation#concreteQualifiedIndices()} empty, so the check must also inspect
+     * {@link EsRelation#concreteIndices()} on the local cluster.
+     */
+    public void testRejectDestinationWithoutMappingsThatIsRead() {
+        Settings settings = Settings.builder().put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current()).build();
+        IndexMetadata dst = IndexMetadata.builder("dst")
+            .settings(settings)
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .putAlias(AliasMetadata.builder("dst-alias").writeIndex(true))
+            .build();
+        IndexMetadata src = IndexMetadata.builder("src").settings(settings).numberOfShards(1).numberOfReplicas(0).build();
+        ProjectMetadata metadata = ProjectMetadata.builder(ProjectId.DEFAULT).put(dst, false).put(src, false).build();
+
+        EsRelation unmappedDst = relationOver(Map.of(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY, List.of("dst")));
+        assertThat(unmappedDst.concreteQualifiedIndices(), empty());
+
+        Into direct = new Into(Source.EMPTY, unmappedDst, "dst", IntoOptions.DEFAULT);
+        VerificationException directFailure = expectThrows(
+            VerificationException.class,
+            () -> EsqlSession.rejectDestinationThatIsRead(direct, "dst", metadata)
+        );
+        assertThat(directFailure.getMessage(), containsString("INTO destination [dst] is also read by the query, through [idx]"));
+
+        LogicalPlan union = new UnionAll(
+            Source.EMPTY,
+            List.of(relationOver(Map.of(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY, List.of("src"))), unmappedDst),
+            List.of()
+        );
+        Into branched = new Into(Source.EMPTY, union, "dst", IntoOptions.DEFAULT);
+        VerificationException branchFailure = expectThrows(
+            VerificationException.class,
+            () -> EsqlSession.rejectDestinationThatIsRead(branched, "dst", metadata)
+        );
+        assertThat(branchFailure.getMessage(), containsString("INTO destination [dst] is also read by the query, through [idx]"));
+
+        Into aliased = new Into(Source.EMPTY, unmappedDst, "dst-alias", IntoOptions.DEFAULT);
+        VerificationException aliasFailure = expectThrows(
+            VerificationException.class,
+            () -> EsqlSession.rejectDestinationThatIsRead(aliased, "dst-alias", metadata)
+        );
+        assertThat(aliasFailure.getMessage(), containsString("INTO destination [dst-alias] is also read by the query, through [idx]"));
+
+        Into remoteOnly = new Into(Source.EMPTY, relationOver(Map.of("cluster-a", List.of("dst"))), "dst", IntoOptions.DEFAULT);
+        EsqlSession.rejectDestinationThatIsRead(remoteOnly, "dst", metadata);
     }
 }

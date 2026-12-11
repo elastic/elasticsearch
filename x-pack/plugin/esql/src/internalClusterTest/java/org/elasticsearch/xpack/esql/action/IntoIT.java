@@ -607,6 +607,45 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    public void testDestinationWithoutMappingsCannotAlsoBeRead() {
+        String unmappedDest = "unmapped-dest-into";
+        String unmappedAlias = "unmapped-dest-alias";
+        assertAcked(indicesAdmin().prepareCreate(unmappedDest));
+        assertAcked(indicesAdmin().prepareAliases(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT).addAlias(unmappedDest, unmappedAlias));
+        createSource();
+
+        for (String source : List.of(unmappedDest, unmappedAlias, "unmapped-dest*")) {
+            VerificationException e = expectThrows(
+                VerificationException.class,
+                () -> run("FROM " + source + " | INTO " + unmappedDest).close()
+            );
+            assertThat(
+                e.getMessage(),
+                containsString("INTO destination [" + unmappedDest + "] is also read by the query, through [" + source + "]")
+            );
+        }
+
+        VerificationException viaAliasTarget = expectThrows(
+            VerificationException.class,
+            () -> run("FROM " + unmappedDest + " | INTO " + unmappedAlias).close()
+        );
+        assertThat(
+            viaAliasTarget.getMessage(),
+            containsString("INTO destination [" + unmappedAlias + "] is also read by the query, through [" + unmappedDest + "]")
+        );
+
+        VerificationException viaSubquery = expectThrows(
+            VerificationException.class,
+            () -> run("FROM " + SOURCE + " | WHERE k NOT IN (FROM " + unmappedDest + " | EVAL k = \"x\" | KEEP k) | INTO " + unmappedDest)
+                .close()
+        );
+        assertThat(
+            viaSubquery.getMessage(),
+            containsString("INTO destination [" + unmappedDest + "] is also read by the query, through [" + unmappedDest + "]")
+        );
+        assertSources(unmappedDest, List.of());
+    }
+
     public void testFromShardFailureFailsEvenWithPartialResults() {
         // The failing index has no @timestamp, so it sorts first on its node and no row may be written after it
         String node = clusterService().state().nodes().getDataNodes().values().iterator().next().getName();

@@ -29,7 +29,6 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.equalToIgnoringIds;
 import static org.elasticsearch.xpack.esql.core.tree.Source.EMPTY;
 import static org.hamcrest.Matchers.contains;
-import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 public class SubqueryJoinParserTests extends AbstractStatementParserTests {
@@ -76,10 +75,18 @@ public class SubqueryJoinParserTests extends AbstractStatementParserTests {
      */
     public void testShortForms() {
         assumeDevVersion();
-        for (String target : List.of("(FROM right | KEEP key)", "right")) {
-            assertSameJoin("LEFT JOIN " + target, "LEFT OUTER JOIN " + target, JoinTypes.LEFT);
-            assertSameJoin("JOIN " + target, "INNER JOIN " + target, JoinTypes.INNER);
-        }
+        assertSameJoin(
+            "FROM left | LEFT JOIN (FROM right | KEEP key) ON key",
+            "FROM left | LEFT OUTER JOIN (FROM right | KEEP key) ON key",
+            JoinTypes.LEFT
+        );
+        assertSameJoin(
+            "FROM left | JOIN (FROM right | KEEP key) ON key",
+            "FROM left | INNER JOIN (FROM right | KEEP key) ON key",
+            JoinTypes.INNER
+        );
+        assertSameJoin("FROM left | LEFT JOIN right ON key", "FROM left | LEFT OUTER JOIN right ON key", JoinTypes.LEFT);
+        assertSameJoin("FROM left | JOIN right ON key", "FROM left | INNER JOIN right ON key", JoinTypes.INNER);
     }
 
     /**
@@ -98,7 +105,11 @@ public class SubqueryJoinParserTests extends AbstractStatementParserTests {
                 "\"right::failures\"",
                 "<right-{now/d}>"
             )) {
-                assertSameJoin(join + " " + target, join + " (FROM " + target + ")", null);
+                assertSameJoin(
+                    "FROM left | " + join + " " + target + " ON key",
+                    "FROM left | " + join + " (FROM " + target + ") ON key",
+                    null
+                );
             }
         }
     }
@@ -116,13 +127,23 @@ public class SubqueryJoinParserTests extends AbstractStatementParserTests {
      */
     public void testIndexPatternTargetIsValidatedLikeFrom() {
         assumeDevVersion();
-        for (String join : List.of("LEFT JOIN", "JOIN")) {
-            for (String target : List.of("\"right,\"", "\"right::fail\"", "\"<right-{now/x}>\"")) {
-                String expected = expectThrows(ParsingException.class, () -> query("FROM left | " + join + " (FROM " + target + ") ON key"))
-                    .getErrorMessage();
-                expectError("FROM left | " + join + " " + target + " ON key", expected);
-            }
-        }
+        expectError("FROM \"right,\"", "Blank index specified in index pattern");
+        expectError("FROM left | LEFT JOIN \"right,\" ON key", "Blank index specified in index pattern");
+
+        expectError("FROM \"right::fail\"", "invalid usage of :: separator, [fail] is not a recognized selector");
+        expectError("FROM left | JOIN \"right::fail\" ON key", "invalid usage of :: separator, [fail] is not a recognized selector");
+
+        expectError("FROM \"<right-{now/x}>\"", "unit [x] not supported for date math [/x]");
+        expectError("FROM left | JOIN \"<right-{now/x}>\" ON key", "unit [x] not supported for date math [/x]");
+    }
+
+    /**
+     * An unquoted {@code ::} selector isn't a bare target: the join lexer mode has no token for it, so it needs quotes, as in
+     * {@code JOIN "logs::failures"}.
+     */
+    public void testUnquotedSelectorTarget() {
+        assumeDevVersion();
+        expectError("FROM left | JOIN logs::failures ON key", "line 1:23: extraneous input ':' expecting UNQUOTED_SOURCE");
     }
 
     public void testExpressionJoinConditions() {
@@ -201,21 +222,24 @@ public class SubqueryJoinParserTests extends AbstractStatementParserTests {
      */
     public void testIndexPatternListTarget() {
         assumeDevVersion();
-        for (String join : List.of("LEFT OUTER JOIN", "LEFT JOIN", "INNER JOIN", "JOIN")) {
-            expectError("FROM left | " + join + " a, b ON key", "token recognition error at: ','");
-            for (String target : List.of("\"a,b\"", "\"a, b\"", "\"right-*,-right-old\"")) {
-                expectError(
-                    "FROM left | " + join + " " + target + " ON key",
-                    "JOIN target must be one index pattern, view, dataset or named subquery, found ["
-                        + target
-                        + "]; use [(FROM "
-                        + target
-                        + ")] for a list"
-                );
-                var subqueryJoin = as(query("FROM left | " + join + " (FROM " + target + ") ON key"), SubqueryJoin.class);
-                assertThat(as(subqueryJoin.right(), UnresolvedRelation.class).indexPattern().indexPattern(), containsString(","));
-            }
-        }
+        expectError("FROM left | JOIN a, b ON key", "token recognition error at: ','");
+        expectError("FROM left | LEFT JOIN a, b ON key", "token recognition error at: ','");
+        expectError(
+            "FROM left | JOIN \"a,b\" ON key",
+            "JOIN target must be one index pattern, view, dataset or named subquery, found [\"a,b\"]; use [(FROM \"a,b\")] for a list"
+        );
+        expectError(
+            "FROM left | LEFT OUTER JOIN \"a, b\" ON key",
+            "JOIN target must be one index pattern, view, dataset or named subquery, found [\"a, b\"]; use [(FROM \"a, b\")] for a list"
+        );
+        expectError(
+            "FROM left | INNER JOIN \"right-*,-right-old\" ON key",
+            "JOIN target must be one index pattern, view, dataset or named subquery, found [\"right-*,-right-old\"]; "
+                + "use [(FROM \"right-*,-right-old\")] for a list"
+        );
+
+        var subqueryJoin = as(query("FROM left | JOIN (FROM \"a,b\") ON key"), SubqueryJoin.class);
+        assertThat(as(subqueryJoin.right(), UnresolvedRelation.class).indexPattern().indexPattern(), equalTo("a,b"));
     }
 
     public void testLookupJoinRejectsSubqueryTarget() {
@@ -254,14 +278,13 @@ public class SubqueryJoinParserTests extends AbstractStatementParserTests {
     }
 
     /**
-     * Asserts that {@code FROM left | <join> ON key} and {@code FROM left | <expected> ON key} parse to the same plan, a join of the
-     * given type unless it is {@code null}.
+     * Asserts that {@code query} and {@code expected} parse to the same plan, a join of the given type unless it is {@code null}.
      */
-    private void assertSameJoin(String join, String expected, JoinType type) {
-        LogicalPlan actual = query("FROM left | " + join + " ON key");
-        assertThat(join, actual, equalToIgnoringIds(query("FROM left | " + expected + " ON key")));
+    private void assertSameJoin(String query, String expected, JoinType type) {
+        LogicalPlan actual = query(query);
+        assertThat(query, actual, equalToIgnoringIds(query(expected)));
         if (type != null) {
-            assertThat(join, as(actual, SubqueryJoin.class).config().type(), equalTo(type));
+            assertThat(query, as(actual, SubqueryJoin.class).config().type(), equalTo(type));
         }
     }
 

@@ -21,6 +21,7 @@ import org.elasticsearch.action.explain.ExplainResponse;
 import org.elasticsearch.action.explain.TransportExplainAction;
 import org.elasticsearch.action.get.TransportGetAction;
 import org.elasticsearch.action.search.MultiSearchResponse;
+import org.elasticsearch.action.search.SearchPhaseExecutionException;
 import org.elasticsearch.action.search.SearchQueryThenFetchAsyncAction;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchResponse;
@@ -124,7 +125,8 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
 
     /**
      * The values of the lookups are in the rewritten request for as long as the search runs, so each lookup adds its values to the
-     * charge, which is kept while the query waits to run and released once the search responds.
+     * charge, which is kept while the query waits to run and released once the search responds. Clauses that look up the same document
+     * keep its values once, but each writes its own copy of them into the request for the shard, so each adds that copy to the charge.
      */
     public void testLookupValuesStayChargedUntilTheSearchResponds() throws Exception {
         startCluster();
@@ -135,30 +137,30 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
         int lookups = between(2, LOOKUP_DOCS);
         assertThat(chargedWhileTheQueryWaits(lookups(lookups)) - chargedWithoutLookups, equalTo(lookups * chargedPerLookup));
 
-        // clauses that look up the same document share its values
-        TermsLookup lookup = new TermsLookup(LOOKUP_INDEX, "0", "ids");
-        BoolQueryBuilder sameLookup = new BoolQueryBuilder();
-        for (int i = between(2, LOOKUP_DOCS); i > 0; i--) {
-            sameLookup.should(new TermsQueryBuilder("id", lookup));
-        }
-        assertThat(chargedWhileTheQueryWaits(sameLookup) - chargedWithoutLookups, equalTo(chargedPerLookup));
+        long chargedPerCopy = chargedWhileTheQueryWaits(sameLookup(2)) - chargedWithoutLookups - chargedPerLookup;
+        assertThat(chargedPerCopy, greaterThan(0L));
+        assertThat("the values are kept once, so a copy charges less than a lookup", chargedPerCopy, lessThan(chargedPerLookup));
+        int clauses = between(3, 2 * LOOKUP_DOCS);
+        assertThat(
+            chargedWhileTheQueryWaits(sameLookup(clauses)) - chargedWithoutLookups,
+            equalTo(chargedPerLookup + (clauses - 1) * chargedPerCopy)
+        );
     }
 
     /**
-     * The coordinating node keeps one copy of a lookup's values and sends a copy to each shard the search fans out to, so the same lookup
-     * against an index of more shards reserves one more serialized copy of its values for each extra shard.
+     * The coordinating node sends the data node one request however many shards of the index it holds, so a lookup is charged for one
+     * copy of its values for that request, whatever the number of shards.
      */
-    public void testLookupValuesAreChargedForEachShardTheQueryFansOutTo() throws Exception {
+    public void testLookupValuesAreChargedOneCopyPerRequestSent() throws Exception {
         startCluster();
         long oneShard = chargedForOneLookupOn(1);
-        long chargedPerExtraShard = chargedForOneLookupOn(2) - oneShard;
-        assertThat(chargedPerExtraShard, greaterThan(0L));
-        assertThat(chargedForOneLookupOn(3) - oneShard, equalTo(2 * chargedPerExtraShard));
+        assertThat(oneShard, greaterThan(0L));
+        assertThat(chargedForOneLookupOn(between(2, 4)), equalTo(oneShard));
     }
 
     /**
-     * The _explain endpoint sends the query to the single shard that holds the document, so a lookup in an explain reserves one copy of
-     * its values however many shards the index has, unlike a search that fans out to all of them.
+     * The _explain endpoint sends the query to the single shard that holds the document, so a lookup in an explain is charged for one copy
+     * of its values however many shards the index has.
      */
     public void testExplainChargesForOneShardRegardlessOfIndexShardCount() throws Exception {
         startCluster();
@@ -224,6 +226,44 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
             assertThat(breaker.getTrippedCount(), greaterThan(tripsBefore));
             assertThat("the lookups after the one that tripped are not fetched", totalFetches(), lessThan(LOOKUP_DOCS));
             assertBusy(() -> assertThat(breaker.getUsed(), equalTo(before)));
+        } finally {
+            updateClusterSettings(
+                Settings.builder().putNull(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey())
+            );
+        }
+    }
+
+    /**
+     * Clauses that look up the same document each write a copy of its values into the request for the shard. A search whose values fit
+     * while it is rewritten, but whose copies do not fit once the request is written, fails as a whole with a 429 rather than as failed
+     * shards, and leaves nothing charged.
+     */
+    public void testCopiesOverTheRequestBreakerLimitFailTheSearch() throws Exception {
+        startCluster();
+        CircuitBreaker breaker = requestBreaker(coordinatingNode);
+        long atRest = breaker.getUsed();
+        long chargedForOneClause = chargedWhileTheQueryWaits(sameLookup(1));
+        long chargedPerCopy = chargedWhileTheQueryWaits(sameLookup(2)) - chargedForOneClause;
+        assertThat(chargedPerCopy, greaterThan(0L));
+        // room for the values and the copy one clause writes, so a search with more clauses trips while its request is written
+        long limit = atRest + chargedForOneClause + chargedPerCopy / 2;
+        updateClusterSettings(
+            Settings.builder().put(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), limit + "b")
+        );
+        try {
+            Exception e = expectThrows(
+                Exception.class,
+                client(coordinatingNode).prepareSearch(INDEX).setQuery(sameLookup(between(6, 12))).execute()::actionGet
+            );
+            assertThat(ExceptionsHelper.unwrap(e, CircuitBreakingException.class), notNullValue());
+            assertEquals(RestStatus.TOO_MANY_REQUESTS, ExceptionsHelper.status(e));
+            SearchPhaseExecutionException phaseFailure = (SearchPhaseExecutionException) ExceptionsHelper.unwrap(
+                e,
+                SearchPhaseExecutionException.class
+            );
+            assertThat("the copies tripped once the request was written, after the rewrite", phaseFailure, notNullValue());
+            assertThat("the search fails as a whole rather than as failed shards", phaseFailure.shardFailures(), empty());
+            assertBusy(() -> assertThat(breaker.getUsed(), equalTo(atRest)));
         } finally {
             updateClusterSettings(
                 Settings.builder().putNull(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey())
@@ -387,6 +427,18 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
         return query;
     }
 
+    /**
+     * A query of {@code clauses} clauses that all look up the same document.
+     */
+    private static BoolQueryBuilder sameLookup(int clauses) {
+        BoolQueryBuilder query = new BoolQueryBuilder();
+        TermsLookup lookup = new TermsLookup(LOOKUP_INDEX, "0", "ids");
+        for (int i = 0; i < clauses; i++) {
+            query.should(new TermsQueryBuilder("id", lookup));
+        }
+        return query;
+    }
+
     private long chargedWhileTheQueryWaits(QueryBuilder query) throws Exception {
         return chargedWhileTheQueryWaits(INDEX, query);
     }
@@ -410,7 +462,11 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
         long charged;
         try {
             safeAwait(blocked);
-            search = client(coordinatingNode).prepareSearch(index).setQuery(query).execute();
+            search = client(coordinatingNode).prepareSearch(index)
+                // the randomizing client can lower pre_filter_shard_size, which adds a can_match round that writes another copy
+                .setPreFilterShardSize(Integer.MAX_VALUE)
+                .setQuery(query)
+                .execute();
             assertBusy(() -> assertThat(shardRequestsReceived(), greaterThan(shardRequestsBefore)));
             charged = breaker.getUsed() - before;
         } finally {

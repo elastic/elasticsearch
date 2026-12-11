@@ -447,31 +447,6 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
     }
 
     /**
-     * Resolves how many copies of the lookup values the coordinating node sends while it fans the rewritten query out: one to each shard
-     * of the resolved local indices, and one to each remote cluster. It keeps one further copy of its own, which the reservation already
-     * holds. A single-shard request, such as the {@code _explain} endpoint, sends the query to one shard and so counts one. Returns
-     * {@code 0} when there are no resolved indices, such as when a stored query is rewritten at index time, where the query is not fanned
-     * out from here.
-     * <p>
-     * The shard count is an upper bound on the copies that are on the heap at once: with the batched query phase the coordinating node
-     * sends one request per data node rather than per shard, so this never undercounts them.
-     */
-    private static int resolveFanOut(QueryRewriteContext context) {
-        ResolvedIndices resolvedIndices = context.getResolvedIndices();
-        if (resolvedIndices == null) {
-            return 0;
-        }
-        if (context.isSingleShardRequest()) {
-            return 1;
-        }
-        int fanOut = resolvedIndices.getRemoteClusterIndices().size();
-        for (IndexMetadata indexMetadata : resolvedIndices.getConcreteLocalIndicesMetadata().values()) {
-            fanOut += indexMetadata.getNumberOfShards();
-        }
-        return fanOut;
-    }
-
-    /**
      * Reads the values at {@code path} from the source of a document into {@code values}, and returns how many values the path holds.
      * No more values than the limit of {@code values} are read into it, however many the path holds.
      * <p>
@@ -606,8 +581,6 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
         private final CountingStreamOutput counter = new CountingStreamOutput();
         /** What the values and their serialized copy take, besides the list that holds them and its header. */
         private long valueBytes;
-        /** What the serialized copy of the values takes, besides its header, so a caller can charge for the copies the fan-out makes. */
-        private long serializedValueBytes;
         private long chargedBytes;
 
         /**
@@ -631,9 +604,7 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
         void add(Object value) throws IOException {
             assert isFull() == false;
             values.add(value);
-            long serialized = BinaryValues.valueSerializedBytes(value, counter);
-            serializedValueBytes += serialized;
-            valueBytes += BinaryValues.valueRamBytesUsed(value) + serialized;
+            valueBytes += BinaryValues.valueRamBytesUsed(value) + BinaryValues.valueSerializedBytes(value, counter);
             if (valueBytes - chargedBytes >= CHARGE_CHUNK_BYTES) {
                 charge(valueBytes - chargedBytes);
             }
@@ -648,14 +619,6 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
         void chargeRest() {
             int size = values.size();
             charge(BinaryValues.shallowRamBytesUsed(size) + BinaryValues.shallowSerializedBytes(size, counter) + valueBytes - chargedBytes);
-        }
-
-        /**
-         * What the serialized copy of the values takes, including its header. The rewrite keeps one copy, and the coordinating node sends
-         * a copy to each node the query fans out to, so a caller charges this for each of those copies.
-         */
-        long serializedBytes() {
-            return serializedValueBytes + BinaryValues.shallowSerializedBytes(values.size(), counter);
         }
 
         private void charge(long bytes) {
@@ -678,21 +641,19 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
      * {@code index.max_terms_count} limit is applied here, so an oversized lookup is rejected before the query is built.
      * <p>
      * The values it resolves are part of the rewritten query until the request completes, and a request can resolve any number of
-     * lookups, so they are charged to the {@link LookupReservation} of the rewrite as they are read, see {@link LookupValues}.
+     * lookups, so they are charged to the {@link LookupReservation} of the rewrite as they are read, see {@link LookupValues}, and again
+     * for every copy written into a message that carries the query, see {@link BinaryValues#writeTo}.
      */
     private static final class TermsLookupFetch extends QueryRewriteAsyncAction<BinaryValues, TermsLookupFetch> {
         private final TermsLookup termsLookup;
-        // The limit, the fan-out and the reservation are the same for every clause of a request, so they are not part of the dedup
-        // identity below.
+        // The limit and the reservation are the same for every clause of a request, so they are not part of the dedup identity below.
         private final int maxTermsCount;
-        private final int fanOut;
         @Nullable
         private final LookupReservation reservation;
 
-        TermsLookupFetch(TermsLookup termsLookup, int maxTermsCount, int fanOut, @Nullable LookupReservation reservation) {
+        TermsLookupFetch(TermsLookup termsLookup, int maxTermsCount, @Nullable LookupReservation reservation) {
             this.termsLookup = termsLookup;
             this.maxTermsCount = maxTermsCount;
-            this.fanOut = fanOut;
             this.reservation = reservation;
         }
 
@@ -718,13 +679,7 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
                     throw tooManyTermsException(termsCount, maxTermsCount);
                 }
                 extractedValues.chargeRest();
-                // The coordinating node keeps one serialized copy of the values and sends a copy to each node the query fans out to, all
-                // on the heap at once. Charge for those copies here, so the breaker can refuse a request that would not fit once it is
-                // sent, instead of letting it build the copies and run the node out of memory.
-                if (reservation != null && fanOut > 0) {
-                    reservation.reserve(Math.multiplyExact((long) fanOut, extractedValues.serializedBytes()));
-                }
-                return new BinaryValues(extractedValues.list(), true);
+                return new BinaryValues(extractedValues.list(), true, reservation);
             }));
         }
 
@@ -759,12 +714,7 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
         } else if (this.termsLookup != null) {
             SetOnce<BinaryValues> supplier = new SetOnce<>();
             queryRewriteContext.registerUniqueAsyncAction(
-                new TermsLookupFetch(
-                    termsLookup,
-                    resolveMaxTermsCount(queryRewriteContext),
-                    resolveFanOut(queryRewriteContext),
-                    queryRewriteContext.lookupReservation()
-                ),
+                new TermsLookupFetch(termsLookup, resolveMaxTermsCount(queryRewriteContext), queryRewriteContext.lookupReservation()),
                 supplier::set
             );
             return new TermsQueryBuilder(this.fieldName, supplier::get);
@@ -842,6 +792,13 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
         @Nullable
         private final BooleanSupplier chargedByStream;
 
+        /**
+         * The reservation of the rewrite whose lookup resolved these values, charged by {@link #writeTo} for every copy it writes, or
+         * {@code null} if copies are not charged, as for inline values and values read from a stream.
+         */
+        @Nullable
+        private final LookupReservation lookupReservation;
+
         // guarded by this
         private int decodedBytesHolders;
         @Nullable
@@ -859,13 +816,19 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
             chargedByStream = decodedBytesOverWire > 0L
                 ? in.chargeDecodedBytes(decodedBytesOverWire, ChildMemoryCircuitBreaker.CATEGORY_TERMS)
                 : null;
+            lookupReservation = null;
         }
 
         private BinaryValues(Collection<?> values, boolean convert) {
+            this(values, convert, null);
+        }
+
+        private BinaryValues(Collection<?> values, boolean convert, @Nullable LookupReservation lookupReservation) {
             this.convert = convert;
             this.values = values;
             this.decodedBytesOverWire = 0L;
             this.chargedByStream = null;
+            this.lookupReservation = lookupReservation;
         }
 
         // Package-private for testing.
@@ -1052,9 +1015,19 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
             return convert ? Iterators.map(iter, AbstractQueryBuilder::maybeConvertToBytesRef) : iter;
         }
 
+        /**
+         * Writes the serialized values. A message that carries the query holds a copy of them for every clause that has them, and the
+         * coordinating node sends such a message to each node it fans the query out to, while a request to a shard on this node is not
+         * written at all. Values a lookup resolved are charged to its reservation for each copy before it is written, so a breaker with no
+         * room for the copy fails the send rather than the copy running the node out of memory.
+         */
         @Override
         public void writeTo(StreamOutput out) throws IOException {
-            out.writeBytesReference(asBytes());
+            BytesReference bytes = asBytes();
+            if (lookupReservation != null) {
+                lookupReservation.reserve(bytes.length());
+            }
+            out.writeBytesReference(bytes);
         }
 
         private BytesReference asBytes() {

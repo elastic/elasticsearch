@@ -535,6 +535,39 @@ public class TermsQueryBuilderTests extends AbstractQueryTestCase<TermsQueryBuil
     }
 
     /**
+     * Values a lookup resolved are charged to the reservation of the rewrite for every copy of them written, such as one for each clause
+     * that has them in a request, while values read from a stream or given inline are not charged for their copies.
+     */
+    public void testLookupValuesAreChargedForEveryCopyWritten() throws IOException {
+        lookupTermsOverride = randomLookupTerms();
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(100));
+        LookupReservation reservation = new LookupReservation(breaker);
+        QueryRewriteContext context = createQueryRewriteContext();
+        context.setLookupReservation(reservation);
+        try (Releasable ignored = reservation.hold()) {
+            QueryBuilder lookup = new TermsQueryBuilder(TEXT_FIELD_NAME, new TermsLookup("lookup_index", "1", termsPath));
+            QueryBuilder rewritten = rewriteAndFetch(lookup, context);
+            assertThat(rewritten, instanceOf(TermsQueryBuilder.class));
+            long afterRewrite = breaker.getUsed();
+            writeCopy(rewritten);
+            long chargedPerCopy = breaker.getUsed() - afterRewrite;
+            assertThat(chargedPerCopy, greaterThan(0L));
+            int copies = between(2, 5);
+            for (int i = 1; i < copies; i++) {
+                writeCopy(rewritten);
+            }
+            assertThat(breaker.getUsed() - afterRewrite, equalTo(copies * chargedPerCopy));
+
+            QueryBuilder readFromStream = copyQuery((TermsQueryBuilder) rewritten);
+            long beforeUnchargedCopies = breaker.getUsed();
+            writeCopy(readFromStream);
+            writeCopy(new TermsQueryBuilder(TEXT_FIELD_NAME, randomLookupTerms()));
+            assertThat("values read from a stream or given inline are not charged", breaker.getUsed(), equalTo(beforeUnchargedCopies));
+        }
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
      * A string is charged for the bytes that Java keeps its characters in: one a character when they are all Latin-1, and two
      * otherwise.
      */
@@ -732,6 +765,12 @@ public class TermsQueryBuilderTests extends AbstractQueryTestCase<TermsQueryBuil
         }
         assertThat(breaker.getUsed(), equalTo(0L));
         return reserved;
+    }
+
+    private static void writeCopy(QueryBuilder query) throws IOException {
+        try (BytesStreamOutput out = new BytesStreamOutput()) {
+            query.writeTo(out);
+        }
     }
 
     public void testGeo() throws Exception {

@@ -23,6 +23,9 @@ import java.util.Objects;
  * instead of listing its terms. A request can hold many lookups, and the values of all of them are on the heap before any shard runs
  * the query.
  *
+ * <p>A message that sends the rewritten query to another node holds a copy of the values for every clause that uses them, so each such
+ * copy is charged as it is written as well.
+ *
  * <p>The values stay charged for as long as the reservation is {@linkplain #hold() held}, and are released when the last hold is
  * closed. A rewrite holds the reservation while it runs. A caller that keeps the rewritten query for longer, such as a search that goes
  * on to run it, holds the reservation until it is done with the query.
@@ -59,13 +62,15 @@ public final class LookupReservation {
     }
 
     /**
-     * Charges {@code bytes} that the values of a lookup take. A lookup can charge its values in several parts as it reads them.
+     * Charges {@code bytes} that the values of a lookup take, in several parts as the lookup reads them, and once for every copy of them
+     * written into a message that carries the query.
      *
      * <p>Nothing is charged while the reservation is not held, since nothing would release the charge. That is the case for a lookup
-     * that completes after its rewrite has failed, whose values are dropped.
+     * that completes after its rewrite has failed, whose values are dropped, and for a copy written after the request that held the
+     * reservation has responded.
      *
-     * @throws CircuitBreakingException if the breaker has no room. These bytes aren't charged, so the caller must drop the values they are
-     * for. What was charged before stays charged until the last hold is closed.
+     * @throws CircuitBreakingException if the breaker has no room. These bytes aren't charged, so the caller must drop the values or the
+     * copy they are for. What was charged before stays charged until the last hold is closed.
      */
     public synchronized void reserve(long bytes) {
         assert bytes >= 0 : bytes;

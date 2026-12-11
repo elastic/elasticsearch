@@ -114,7 +114,6 @@ public class QueryRewriteContext {
     private Runnable cancellationCheck = () -> {};
     @Nullable
     private LookupReservation lookupReservation;
-    private boolean singleShardRequest;
 
     public QueryRewriteContext(
         final XContentParserConfiguration parserConfiguration,
@@ -579,18 +578,6 @@ public class QueryRewriteContext {
     @Nullable
     public LookupReservation lookupReservation() {
         return lookupReservation;
-    }
-
-    /**
-     * Marks a rewrite whose request is dispatched to a single shard, such as the {@code _explain} endpoint, so that a charge which scales
-     * with the number of shards the query is sent to counts the one shard rather than every shard of the index.
-     */
-    public void setSingleShardRequest(boolean singleShardRequest) {
-        this.singleShardRequest = singleShardRequest;
-    }
-
-    public boolean isSingleShardRequest() {
-        return singleShardRequest;
     }
 
     /**

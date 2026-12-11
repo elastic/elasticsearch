@@ -225,6 +225,19 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         );
     }
 
+    public void testValuesAnalyzerOnTextExpandedChildWithKnownAnalyzerIsAccepted() {
+        nestedAnalyzer().query(
+            "FROM ne_text | NESTED_EXPAND items | WHERE MATCH(TO_TEXT(items.note, {\"analyzer\": \"standard\"}), \"a\") | KEEP id"
+        );
+    }
+
+    public void testValuesAnalyzerOnTextExpandedChildWithUnreportedAnalyzerIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne_text | NESTED_EXPAND items | WHERE MATCH(TO_TEXT(items.legacy, {\"analyzer\": \"standard\"}), \"a\") | KEEP id",
+            containsString("Full-text matching on expanded nested fields is not supported yet")
+        );
+    }
+
     public void testKeywordExpandedChildIsAColumnWithoutAValuesAnalyzer() {
         Attribute sku = expandedColumn(nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | KEEP items.sku"), "items.sku");
         assertThat(sku, instanceOf(ReferenceAttribute.class));

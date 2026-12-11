@@ -218,20 +218,20 @@ a          | hello world
 b          | say Hello there
 ;
 
-matchOnChildScoresRows
+matchOnChildScoresEachMatchingRowAsOne
 required_capability: nested_expand
 
 FROM nested_notes METADATA _score
 | NESTED_EXPAND items
 | WHERE MATCH(items.note, "hello")
-| EVAL scored = _score > 0
-| KEEP id, scored
+| EVAL s = ROUND(_score, 4)
+| KEEP id, s
 | SORT id
 ;
 
-id:keyword | scored:boolean
-a          | true
-b          | true
+id:keyword | s:double
+a          | 1.0
+b          | 1.0
 ;
 
 matchOnParentFieldAfterExpansionStillWorks
@@ -372,4 +372,36 @@ FROM nested_notes
 ;
 
 id:keyword | rank:integer
+;
+
+statsByTextChild
+required_capability: nested_expand
+
+FROM nested_notes
+| NESTED_EXPAND items
+| STATS c = COUNT(*) BY items.note
+| SORT items.note
+;
+
+c:long | items.note:text
+1      | goodbye
+1      | hello world
+1      | nothing
+1      | say Hello there
+1      | null
+;
+
+statsByTextChildAfterMatch
+required_capability: nested_expand
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH(items.note, "hello")
+| STATS c = COUNT(*) BY items.note
+| SORT items.note
+;
+
+c:long | items.note:text
+1      | hello world
+1      | say Hello there
 ;

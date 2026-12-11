@@ -205,7 +205,8 @@ public class StringColumnCompressionTests extends ESTestCase {
                     case 1 -> new BytesRef("");
                     case 2 -> new BytesRef(randomByteArrayOfLength(between(1, 64)));
                     case 3 -> new BytesRef(randomByteArrayOfLength(rarely() ? between(4 * 1024, 20 * 1024) : between(1, 200)));
-                    default -> new BytesRef(randomFrom("nginx", "apache", "envoy").repeat(between(1, 20)));
+                    case 4, 5 -> new BytesRef(randomFrom("nginx", "apache", "envoy").repeat(between(1, 20)));
+                    default -> throw new AssertionError("unexpected draw");
                 };
             }
             payloads[doc] = slotsPayload(slots);

@@ -858,6 +858,83 @@ public class IpFieldMapperColumnarCompatibilityTests extends AbstractColumnarMap
         assertTrue(mapper.supportsColumnarParse(mapperService.getIndexSettings(), Set.of()));
     }
 
+    public void testIndexedTsdbNonDimensionMatchesRowPath() throws IOException {
+        // Same mapping as above, but compare output: SORTED_SET doc values plus points, including duplicates and null_value.
+        final Settings settings = Settings.builder()
+            .put(IndexSettings.MODE.getKey(), IndexMode.TIME_SERIES.getName())
+            .putList(IndexMetadata.INDEX_DIMENSIONS.getKey(), "dim")
+            .put(IndexSettings.TIME_SERIES_START_TIME.getKey(), "-9999-01-01T00:00:00Z")
+            .put(IndexSettings.TIME_SERIES_END_TIME.getKey(), "9999-01-01T00:00:00Z")
+            .build();
+        assertColumnarMatchesXContent(mapping(b -> {
+            b.startObject("@timestamp").field("type", "date").endObject();
+            b.startObject("dim").field("type", "keyword").field("time_series_dimension", true).endObject();
+            b.startObject(FIELD).field("type", "ip").field("index", true).field("null_value", "0.0.0.0").endObject();
+        }),
+            settings,
+            batch(
+                "TSDB indexed non-dimension ip",
+                1L,
+                doc(ipTsdbId(IP_TS_A), IP_ROUTING, IP_TSID, 1L, tsdbNonDimensionSource("\"10.0.0.1\"", IP_TS_A)),
+                doc(
+                    ipTsdbId(IP_TS_A + 1000L),
+                    IP_ROUTING,
+                    IP_TSID,
+                    2L,
+                    tsdbNonDimensionSource("[\"10.0.0.2\",\"10.0.0.1\",\"10.0.0.2\"]", IP_TS_A + 1000L)
+                ),
+                doc(ipTsdbId(IP_TS_A + 2000L), IP_ROUTING, IP_TSID, 3L, tsdbNonDimensionSource("\"2001:db8::1\"", IP_TS_A + 2000L)),
+                doc(ipTsdbId(IP_TS_A + 3000L), IP_ROUTING, IP_TSID, 4L, tsdbNonDimensionSource("null", IP_TS_A + 3000L)),
+                doc(ipTsdbId(IP_TS_A + 4000L), IP_ROUTING, IP_TSID, 5L, "{\"dim\":\"a\",\"@timestamp\":" + (IP_TS_A + 4000L) + "}")
+            )
+        );
+    }
+
+    private static String tsdbNonDimensionSource(String ipValue, long timestamp) {
+        return "{\"dim\":\"a\",\"f\":" + ipValue + ",\"@timestamp\":" + timestamp + "}";
+    }
+
+    public void testIndexedTsdbDimension() throws IOException {
+        // A dimension ip field with points: SORTED_SET plus skipper doc values, and a point per value.
+        assertColumnarMatchesXContent(mapping(b -> {
+            b.startObject("@timestamp").field("type", "date").endObject();
+            b.startObject(FIELD).field("type", "ip").field("time_series_dimension", true).field("index", true).endObject();
+        }),
+            tsdbIpSettings(),
+            batch(
+                "TSDB indexed dimension ip",
+                1L,
+                doc(ipTsdbId(IP_TS_A), IP_ROUTING, IP_TSID, 1L, "{\"f\":\"192.168.0.1\",\"@timestamp\":" + IP_TS_A + "}"),
+                doc(ipTsdbId(IP_TS_A + 1000L), IP_ROUTING, IP_TSID, 2L, "{\"f\":\"2001:db8::1\",\"@timestamp\":" + (IP_TS_A + 1000L) + "}"),
+                doc(ipTsdbId(IP_TS_A + 2000L), IP_ROUTING, IP_TSID, 3L, "{\"@timestamp\":" + (IP_TS_A + 2000L) + "}")
+            )
+        );
+    }
+
+    public void testIndexedIgnoreMalformedWithNullValueInArrays() throws IOException {
+        // Malformed elements add no point; null elements add the null_value point; duplicates keep one point per value.
+        assertColumnarMatchesXContent(
+            mapping(
+                b -> b.startObject(FIELD)
+                    .field("type", "ip")
+                    .field("index", true)
+                    .field("ignore_malformed", true)
+                    .field("null_value", "0.0.0.0")
+                    .endObject()
+            ),
+            columnarSettings(),
+            batch(
+                "indexed ip ignore_malformed and null_value arrays",
+                1L,
+                doc("d1", 1L, "{\"f\":[\"bad\",null,\"10.0.0.2\",null]}"),
+                doc("d2", 2L, "{\"f\":[\"10.0.0.1\",\"bad\",\"10.0.0.1\"]}"),
+                doc("d3", 3L, "{\"f\":\"bad\"}"),
+                doc("d4", 4L, "{\"f\":null}"),
+                doc("d5", 5L, "{}")
+            )
+        );
+    }
+
     public void testIndexedWithoutDocValuesIsNotColumnar() throws IOException {
         // Points are emitted next to the doc values, so a points-only field keeps to the row path. Columnar index modes ignore
         // [doc_values: false], so this needs TSDB, where a plain ip field can opt out of doc values.

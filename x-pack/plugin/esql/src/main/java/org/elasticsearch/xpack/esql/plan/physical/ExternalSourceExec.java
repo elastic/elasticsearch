@@ -70,8 +70,10 @@ import java.util.Set;
  * <ul>
  *   <li><b>Execution inputs (serialized):</b> {@code sourcePath}, {@code sourceType},
  *       {@code attributes}, {@code config}, {@code sourceMetadata}, {@code estimatedRowSize},
- *       {@code splits}, {@code datasetName}. These are what a data-node operator needs to read; in
- *       the distributed path the data node reads the files via the serialized {@code splits}.</li>
+ *       {@code splits}, {@code datasetName}, {@code pagedListing}. These are what a data-node operator
+ *       needs to read; in the distributed path the data node reads the files via the serialized
+ *       {@code splits}. {@code pagedListing} is the serialized stand-in for the coordinator-only
+ *       continuation: if it is true and the continuation is missing, the receiver fails closed.</li>
  *   <li><b>Build-time state (not serialized):</b> {@code fileList}, {@code schemaMap},
  *       {@code unifiedSchema}, {@code listingContinuation}. These are coordinator-resolved and read
  *       off the exec by split discovery and {@code planExternalSource}. {@code fileList},
@@ -103,6 +105,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
     private static final TransportVersion ESQL_EXTERNAL_DATASET_NAME = TransportVersion.fromName("esql_external_dataset_name");
     private static final TransportVersion DATA_SOURCE_ENCRYPTED_DATA = TransportVersion.fromName("data_source_encrypted_data");
     private static final TransportVersion DATASET_DECLARED_SCHEMA = TransportVersion.fromName("dataset_declared_schema");
+    private static final TransportVersion ESQL_EXTERNAL_PAGED_LISTING = TransportVersion.fromName("esql_external_paged_listing");
 
     // --- Execution inputs (serialized; see class Javadoc) ---
     private final String sourcePath;
@@ -170,6 +173,12 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
      */
     @Nullable
     private final ListingContinuation listingContinuation;
+    /**
+     * Serialized stand-in for {@link #listingContinuation}. The continuation object is coordinator-only
+     * and omitted from {@link #writeTo}; this bit survives a copy that serializes the plan so the
+     * receiver can fail closed instead of scanning page 1 only.
+     */
+    private final boolean pagedListing;
 
     /**
      * Public 13-arg ctor used by {@link #info()} (via constructor reference) and by tree tests.
@@ -298,7 +307,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             false,
             declaredReadSpec,
             matchInitialPage,
-            null
+            null,
+            false
         );
     }
 
@@ -432,7 +442,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             deferredExtraction,
             declaredReadSpec,
             matchInitialPage,
-            null
+            null,
+            false
         );
     }
 
@@ -456,7 +467,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         boolean deferredExtraction,
         DeclaredReadSpec declaredReadSpec,
         @Nullable LocalSupplier matchInitialPage,
-        @Nullable ListingContinuation listingContinuation
+        @Nullable ListingContinuation listingContinuation,
+        boolean pagedListing
     ) {
         super(source);
         if (sourcePath == null) {
@@ -487,6 +499,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         this.declaredReadSpec = declaredReadSpec != null ? declaredReadSpec : DeclaredReadSpec.NONE;
         this.matchInitialPage = matchInitialPage;
         this.listingContinuation = listingContinuation;
+        this.pagedListing = pagedListing || listingContinuation != null;
     }
 
     /**
@@ -565,8 +578,9 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         DeclaredReadSpec declaredReadSpec = in.getTransportVersion().supports(DATASET_DECLARED_SCHEMA)
             ? DeclaredReadSpec.readFrom(in)
             : DeclaredReadSpec.NONE;
+        boolean pagedListing = in.getTransportVersion().supports(ESQL_EXTERNAL_PAGED_LISTING) && in.readBoolean();
 
-        return new ExternalSourceExec(
+        ExternalSourceExec exec = new ExternalSourceExec(
             source,
             sourcePath,
             sourceType,
@@ -586,6 +600,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             false,
             declaredReadSpec
         );
+        return pagedListing ? exec.withPagedListing(true) : exec;
     }
 
     @Override
@@ -615,6 +630,12 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             throw new IllegalArgumentException(
                 "declared dataset read-instructions are not supported on all nodes in the cluster; retry after the upgrade"
             );
+        }
+        boolean paged = pagedListing || listingContinuation != null;
+        if (out.getTransportVersion().supports(ESQL_EXTERNAL_PAGED_LISTING)) {
+            out.writeBoolean(paged);
+        } else if (paged) {
+            throw new IllegalArgumentException("paged listing is not supported on all nodes in the cluster; retry after the upgrade");
         }
     }
 
@@ -805,7 +826,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             deferredExtraction,
             declaredReadSpec,
             newMatchInitialPage,
-            listingContinuation
+            listingContinuation,
+            pagedListing
         );
     }
 
@@ -851,7 +873,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             deferredExtraction,
             declaredReadSpec,
             matchInitialPage,
-            listingContinuation
+            listingContinuation,
+            pagedListing
         );
     }
 
@@ -881,7 +904,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             deferredExtraction,
             declaredReadSpec,
             matchInitialPage,
-            listingContinuation
+            listingContinuation,
+            pagedListing
         );
     }
 
@@ -911,7 +935,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             deferredExtraction,
             declaredReadSpec,
             matchInitialPage,
-            listingContinuation
+            listingContinuation,
+            pagedListing
         );
     }
 
@@ -921,9 +946,50 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
     }
 
     /**
+     * Whether this exec was planned with a paged listing. True whenever a continuation is attached,
+     * and still true after {@link #writeTo} dropped that continuation.
+     */
+    public boolean pagedListing() {
+        return pagedListing;
+    }
+
+    /**
+     * Returns a copy with the serialized paged-listing flag. Does not clear an existing flag.
+     */
+    public ExternalSourceExec withPagedListing(boolean newPagedListing) {
+        if (pagedListing == (pagedListing || newPagedListing)) {
+            return this;
+        }
+        return new ExternalSourceExec(
+            source(),
+            sourcePath,
+            sourceType,
+            attributes,
+            config,
+            sourceMetadata,
+            pushedFilter,
+            pushedExpressions,
+            pushedLimit,
+            pushedTopN,
+            estimatedRowSize,
+            fileList,
+            schemaMap,
+            unifiedSchema,
+            splits,
+            datasetName,
+            deferredExtraction,
+            declaredReadSpec,
+            matchInitialPage,
+            listingContinuation,
+            pagedListing || newPagedListing
+        );
+    }
+
+    /**
      * Returns a copy carrying a listing continuation. Coordinator-only; omitted from {@link #writeTo}
-     * and left {@code null} by {@link #readFrom}. Copied by the other {@code with*} methods so a
-     * later pushdown rewrite does not drop it.
+     * and left {@code null} by {@link #readFrom}. {@link #pagedListing()} is serialized so a copied
+     * request cannot silently become a page-1-only scan. Copied by the other {@code with*} methods
+     * so a later pushdown rewrite does not drop it.
      */
     public ExternalSourceExec withListingContinuation(@Nullable ListingContinuation newListingContinuation) {
         return new ExternalSourceExec(
@@ -946,7 +1012,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             deferredExtraction,
             declaredReadSpec,
             matchInitialPage,
-            newListingContinuation
+            newListingContinuation,
+            pagedListing || newListingContinuation != null
         );
     }
 
@@ -971,7 +1038,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             deferredExtraction,
             declaredReadSpec,
             matchInitialPage,
-            listingContinuation
+            listingContinuation,
+            pagedListing
         );
     }
 
@@ -996,7 +1064,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             deferredExtraction,
             declaredReadSpec,
             matchInitialPage,
-            listingContinuation
+            listingContinuation,
+            pagedListing
         );
     }
 
@@ -1021,7 +1090,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             deferredExtraction,
             declaredReadSpec,
             matchInitialPage,
-            listingContinuation
+            listingContinuation,
+            pagedListing
         );
     }
 
@@ -1058,7 +1128,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             deferredExtraction,
             declaredReadSpec,
             matchInitialPage,
-            listingContinuation
+            listingContinuation,
+            pagedListing
         );
     }
 
@@ -1086,7 +1157,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             deferredExtraction,
             declaredReadSpec,
             matchInitialPage,
-            listingContinuation
+            listingContinuation,
+            pagedListing
         );
     }
 
@@ -1127,7 +1199,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             deferredExtraction,
             declaredReadSpec,
             matchInitialPage,
-            listingContinuation
+            listingContinuation,
+            pagedListing
         );
     }
 
@@ -1172,7 +1245,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             true,
             declaredReadSpec,
             matchInitialPage,
-            listingContinuation
+            listingContinuation,
+            pagedListing
         );
     }
 
@@ -1203,7 +1277,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             deferredExtraction,
             declaredReadSpec,
             matchInitialPage,
-            listingContinuation
+            listingContinuation,
+            pagedListing
         );
     }
 
@@ -1272,7 +1347,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             deferredExtraction,
             declaredReadSpec,
             matchInitialPage,
-            listingContinuation
+            listingContinuation,
+            pagedListing
         );
     }
 
@@ -1408,7 +1484,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             && deferredExtraction == other.deferredExtraction
             && Objects.equals(declaredReadSpec, other.declaredReadSpec)
             && Objects.equals(matchInitialPage, other.matchInitialPage)
-            && listingContinuation == other.listingContinuation;
+            && listingContinuation == other.listingContinuation
+            && pagedListing == other.pagedListing;
     }
 
     @Override

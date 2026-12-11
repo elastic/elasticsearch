@@ -174,4 +174,7 @@ org.example.module: # or 'ALL-UNNAMED' if the plugin is non-modular
         - property.one
         - property.two
 ```
+
+A plugin that calls `System#getProperties` gets a read-only view of the system properties. Reads work as usual. Any write through that view is ignored without an error, even for a property listed in this entitlement. To change a listed property, call `System#setProperty` or `System#clearProperty`.
+
 Check the Entitlements [README in the elasticsearch repository](https://github.com/elastic/elasticsearch/blob/main/libs/entitlement/README.md) for more information.

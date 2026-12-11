@@ -1806,10 +1806,9 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
-     * COUNT(*) on a file-leading split already carries the coordinator pin. Execution must not call
-     * {@code metadata()} (CsvFormatReader.metadata opens no-arg {@code newStream()}). File width then
-     * comes from {@code FormatReadContext.readSchema}; this test does not wrap the reader to observe
-     * {@code withSchema} separately.
+     * COUNT(*) on a file-leading split already carries the coordinator pin. Execution must not sample
+     * the object. File width then comes from {@code FormatReadContext.readSchema}; this test does not
+     * wrap the reader to observe {@code withSchema} separately.
      */
     public void testParallelReadEmptyProjectionWithReadSchemaSkipsLeaderMetadata() throws Exception {
         String header = "a,b,c\n";
@@ -1858,7 +1857,8 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
                     p.releaseBlocks();
                 }
             }
-            assertEquals("pinned leader must not open no-arg newStream (metadata GET)", 0, obj.noArgOpens());
+            assertEquals("pinned leader must not open an unranged GET", 0, obj.noArgOpens());
+            assertEquals("pinned schema must not open a schema-sample range", 0, obj.sampleRangeOpens());
             assertEquals(expectedRows, rows);
         } finally {
             exec.shutdown();
@@ -1866,8 +1866,8 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
-     * Empty {@code List.of()} is a present pin that must still infer: {@code metadata()} /
-     * no-arg {@code newStream()}. File width comes from inference, not width 0.
+     * Empty {@code List.of()} is a present pin that must still infer. The sample is a ranged prefix,
+     * not an unranged GET. File width comes from inference, not width 0.
      */
     public void testParallelReadEmptyProjectionEmptyReadSchemaStillInfersLeaderMetadata() throws Exception {
         String header = "a,b,c\n";
@@ -1911,7 +1911,8 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
                     p.releaseBlocks();
                 }
             }
-            assertEquals("empty List.of() pin must still open no-arg newStream (metadata GET)", 1, obj.noArgOpens());
+            assertEquals("schema sample must not open an unranged GET", 0, obj.noArgOpens());
+            assertEquals("empty pin must still open the schema-sample range", 1, obj.sampleRangeOpens());
             assertEquals(expectedRows, rows);
         } finally {
             exec.shutdown();
@@ -3572,11 +3573,12 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
-     * Counts no-arg {@code newStream()} opens. {@link CsvFormatReader#metadata} uses that overload;
-     * {@link StreamCountingStorageObject} ignores it, so it cannot prove a metadata GET was skipped.
+     * Counts unranged {@code newStream()} opens and the schema-sample range. The sample is
+     * {@code newStream(0, schemaSampleBytes)}; segment reads are smaller ranges.
      */
     private static class NoArgStreamCountingStorageObject extends InMemoryStorageObject {
         private final AtomicInteger noArgOpens = new AtomicInteger();
+        private final AtomicInteger sampleRangeOpens = new AtomicInteger();
 
         NoArgStreamCountingStorageObject(byte[] data) {
             super(data);
@@ -3588,8 +3590,20 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
             return super.newStream();
         }
 
+        @Override
+        public InputStream newStream(long position, long length) {
+            if (position == 0L && length == ExternalSourceSettings.DEFAULT_SCHEMA_SAMPLE_BYTES.getBytes()) {
+                sampleRangeOpens.incrementAndGet();
+            }
+            return super.newStream(position, length);
+        }
+
         int noArgOpens() {
             return noArgOpens.get();
+        }
+
+        int sampleRangeOpens() {
+            return sampleRangeOpens.get();
         }
     }
 

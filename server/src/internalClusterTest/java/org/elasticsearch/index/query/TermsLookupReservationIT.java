@@ -272,6 +272,54 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
     }
 
     /**
+     * The fetch round sends the query to the shard again, so it writes another copy of the lookup values. A search whose copy fits when
+     * its query is sent, but not once its fetch request is written too, fails as a whole with a 429 rather than as a failed shard, and
+     * leaves nothing charged.
+     */
+    public void testCopiesOverTheRequestBreakerLimitWhileFetchingFailTheSearch() throws Exception {
+        startCluster();
+        // a search of a single shard fetches in the same round as it queries, so it takes two shards to fetch in a round of its own
+        String index = "fetch_target";
+        assertAcked(
+            prepareCreate(index).setSettings(
+                Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 2).put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+            ).setMapping("id", "type=keyword")
+        );
+        prepareIndex(index).setId("1").setSource("id", "id-0").get();
+        refresh(index);
+        CircuitBreaker breaker = requestBreaker(coordinatingNode);
+        long atRest = breaker.getUsed();
+        long chargedForOneClause = chargedWhileTheQueryWaits(index, sameLookup(1));
+        long chargedPerCopy = chargedWhileTheQueryWaits(index, sameLookup(2)) - chargedForOneClause;
+        assertThat(chargedPerCopy, greaterThan(0L));
+        // room for the values and the copy the query round writes, but not for the copy the fetch round writes after it
+        long limit = atRest + chargedForOneClause + chargedPerCopy / 2;
+        updateClusterSettings(
+            Settings.builder().put(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), limit + "b")
+        );
+        try {
+            Exception e = expectThrows(
+                Exception.class,
+                client(coordinatingNode).prepareSearch(index).setQuery(sameLookup(1)).execute()::actionGet
+            );
+            assertThat(ExceptionsHelper.unwrap(e, CircuitBreakingException.class), notNullValue());
+            assertEquals(RestStatus.TOO_MANY_REQUESTS, ExceptionsHelper.status(e));
+            SearchPhaseExecutionException phaseFailure = (SearchPhaseExecutionException) ExceptionsHelper.unwrap(
+                e,
+                SearchPhaseExecutionException.class
+            );
+            assertThat(phaseFailure, notNullValue());
+            assertThat("the copy tripped once the fetch request was written", phaseFailure.getPhaseName(), equalTo("fetch"));
+            assertThat("the search fails as a whole rather than as a failed shard", phaseFailure.shardFailures(), empty());
+            assertBusy(() -> assertThat(breaker.getUsed(), equalTo(atRest)));
+        } finally {
+            updateClusterSettings(
+                Settings.builder().putNull(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey())
+            );
+        }
+    }
+
+    /**
      * However many lookups a search holds, a single document is being fetched at any time, in the thread context of the search.
      */
     public void testLookupDocumentsAreFetchedOneAtATime() throws Exception {

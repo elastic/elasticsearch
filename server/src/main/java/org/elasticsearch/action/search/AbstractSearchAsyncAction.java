@@ -493,7 +493,9 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
         if (e instanceof SendRequestTransportException
             && ExceptionsHelper.unwrap(e, CircuitBreakingException.class) instanceof CircuitBreakingException breakerTrip) {
             // This node had no room for a request it was sending, such as for the copies of lookup values it writes, and the requests for
-            // the other shards would trip the same way. Like a response this node cannot hold, that fails the whole search.
+            // the other shards would trip the same way. Like a response this node cannot hold, that fails the whole search. The handler
+            // of a request with a reservation reports such a trip first, see ShardResponseReservation#reportTrip, but a request through a
+            // gateway node has none, see SearchTransportService#unlessProxied.
             failOnCoordinatorTrip(getName(), breakerTrip);
             return;
         }

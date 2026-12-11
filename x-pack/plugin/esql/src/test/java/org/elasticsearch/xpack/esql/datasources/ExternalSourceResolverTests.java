@@ -2414,7 +2414,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
     }
 
     /**
-     * Cacheable, but the listing overruns the schema budget so admission refuses after sizing the first entry.
+     * Cacheable, but the listing overruns the schema budget so admission refuses from the anchor estimate.
      * With the fold dead too there is nothing left to buy — the partitioned-tree case.
      */
     public void testStatsGatherStopsWhenTheSchemaBudgetRefusesTheFanOut() throws Exception {
@@ -2431,7 +2431,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
 
             ExternalSourceResolution resolution = resolveFfw(resolver, Set.of(GLOB));
             assertNotNull(soleResolvedSource(resolution, GLOB));
-            assertEquals("a refused fan-out stops at the sizing read", 2, metadataReads.get());
+            assertEquals("a refused fan-out pre-sizes from the anchor and stops at 1", 1, metadataReads.get());
         }
     }
 
@@ -3824,8 +3824,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
         long admittingCacheBytes = (3 * entryBytes) * 5;
 
         assertEquals(
-            "one byte under the boundary admission refuses, so nothing is retained and the gather stops",
-            2,
+            "one byte under the boundary admission refuses from the anchor, so nothing is retained and the gather stops at 1",
+            1,
             gatherReadsWithCacheBytes(refusingCacheBytes)
         );
         // Three, not four: both resolves here are cacheable, so the anchor is served from the schema cache
@@ -3872,6 +3872,534 @@ public class ExternalSourceResolverTests extends ESTestCase {
             assertEquals("the refused fan-out must be counted once", 1L, cacheService.usageStats().get("schema_fan_out.refused"));
             assertNotNull("the budget it was compared against is reported too", cacheService.usageStats().get("schema_budget_bytes"));
         }
+    }
+
+    /**
+     * An over-budget cold CSV FIRST_FILE_WINS resolve with requiresStats must pre-size {@code SchemaFanOutAdmission}
+     * from the anchor and stop at 1 read without dispatching a {@code <= metadataReadConcurrency} wave of non-anchor GETs.
+     */
+    public void testOverBudgetColdCsvStatsFirstFileWinsStopsAtAnchorWithoutWave() throws Exception {
+        int fileCount = 20;
+        int concurrency = 8;
+        List<Attribute> schema = List.of(attr("x", DataType.LONG), attr("y", DataType.KEYWORD));
+        // Cache holds a single anchor entry comfortably (~1.5 KB) while 20 * entryBytes >> schemaBudget (2 KB).
+        Settings cacheSettings = Settings.builder()
+            .put("esql.external.cache.size", "10kb")
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.listing.ttl", "30s")
+            .build();
+        String glob = "s3://bucket/wave/*.csv";
+        List<StorageEntry> listing = new ArrayList<>(fileCount);
+        Map<String, List<Attribute>> schemas = new HashMap<>();
+        for (int i = 0; i < fileCount; i++) {
+            String path = String.format(Locale.ROOT, "s3://bucket/wave/f%02d.csv", i);
+            listing.add(entry(path, 100 + i));
+            schemas.put(path, schema);
+        }
+        ExecutorService resolverExecutor = Executors.newSingleThreadExecutor();
+        ExecutorService readPool = Executors.newFixedThreadPool(concurrency);
+        CountDownLatch waveGate = new CountDownLatch(1);
+        AtomicInteger totalReads = new AtomicInteger();
+        AtomicInteger nonAnchorInFlight = new AtomicInteger();
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheSettings)) {
+            StubStorageProvider storageProvider = new StubStorageProvider(Map.of("s3://bucket/wave/", listing), schemas);
+            NoConfigFormatReader csvReader = new NoConfigFormatReader() {
+                @Override
+                public String formatName() {
+                    return "csv";
+                }
+
+                @Override
+                public List<String> fileExtensions() {
+                    return List.of(".csv");
+                }
+
+                @Override
+                public RowPositionStrategy rowPositionStrategy() {
+                    return PassThroughRowPositionStrategy.INSTANCE;
+                }
+
+                @Override
+                public AggregatePushdownSupport aggregatePushdownSupport() {
+                    return new TextAggregatePushdownSupport();
+                }
+
+                @Override
+                public SourceMetadata metadata(StorageObject object) {
+                    return new SimpleSourceMetadata(schema, "csv", object.path().toString());
+                }
+
+                @Override
+                public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) {
+                    throw new UnsupportedOperationException();
+                }
+
+                @Override
+                public void close() {}
+
+                @Override
+                public void metadataAsync(StorageObject object, Executor executor, ActionListener<SourceMetadata> listener) {
+                    readPool.execute(() -> {
+                        try {
+                            int readIndex = totalReads.getAndIncrement();
+                            if (readIndex > 0) {
+                                int cur = nonAnchorInFlight.incrementAndGet();
+                                if (cur >= concurrency) {
+                                    waveGate.countDown();
+                                }
+                                if (waveGate.await(30, TimeUnit.SECONDS) == false) {
+                                    listener.onFailure(new IllegalStateException("wave gate timed out"));
+                                    return;
+                                }
+                                nonAnchorInFlight.decrementAndGet();
+                            }
+                            listener.onResponse(metadata(object));
+                        } catch (Exception e) {
+                            listener.onFailure(e);
+                        }
+                    });
+                }
+            };
+            ExternalSourceResolver resolver = createCsvResolverWithReader(
+                storageProvider,
+                csvReader,
+                cacheService,
+                resolverExecutor,
+                concurrency
+            );
+
+            PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+            resolvePaths(
+                resolver,
+                List.of(glob),
+                Map.of(glob, new HashMap<>(configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS))),
+                null,
+                null,
+                Set.of(glob),
+                future
+            );
+            assertNotNull(soleResolvedSource(future.actionGet(30, TimeUnit.SECONDS), glob));
+            assertEquals("over-budget text gather must stop at the anchor read without dispatching a wave", 1, totalReads.get());
+            assertEquals(1L, cacheService.usageStats().get("schema_fan_out.refused"));
+        } finally {
+            waveGate.countDown();
+            readPool.shutdownNow();
+            resolverExecutor.shutdownNow();
+        }
+    }
+
+    /**
+     * Under {@code skip_row}, a sibling whose first rows look numeric can still contain text before the end of
+     * the full sample. Sharing the sample budget across files would infer that column as numeric on the sibling,
+     * causing commit-time reconciliation to classify it as pinned and strip the sibling's row count under
+     * {@code skip_row} — breaking the warm {@code COUNT(*)} promise. Full-depth sampling preserves {@code KEYWORD}
+     * on the sibling, leaves {@code pinnedColumnsOf} empty, and lets warm {@code COUNT(*)} hit cache.
+     */
+    public void testSkipRowStatsGatherKeepsFullSampleDepthAndWarmsLateTextCount() throws Exception {
+        int fileCount = 8;
+        int sampleSize = 800;
+        Map<String, byte[]> files = new LinkedHashMap<>();
+        // Anchor f0 has text on row 0 (inferred KEYWORD); siblings f1..f7 have numeric rows 0..499 and text on row 500
+        // (past a 100-row shared sample, inside the 800-row full sample).
+        files.put("s3://bucket/data/f0.csv", csvRowsWithTextRow(1_000, 0));
+        for (int i = 1; i < fileCount; i++) {
+            files.put("s3://bucket/data/f" + i + ".csv", csvRowsWithTextRow(1_000, 500));
+        }
+        List<Integer> observedShares = Collections.synchronizedList(new ArrayList<>());
+        List<Integer> sampledRowsPerFile = Collections.synchronizedList(new ArrayList<>());
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            ExternalSourceResolver resolver = createMeteredCsvResolver(
+                files,
+                cacheService,
+                reader -> new SampleRowsRecordingFormatReader(reader, sampledRowsPerFile, observedShares)
+            );
+            String glob = "s3://bucket/data/*.csv";
+            Map<String, Object> config = new HashMap<>(configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS));
+            config.put("schema_sample_size", sampleSize);
+            config.put(ErrorPolicy.CONFIG_ERROR_MODE, "skip_row");
+
+            PlainActionFuture<ExternalSourceResolution> coldFuture = new PlainActionFuture<>();
+            resolvePaths(resolver, List.of(glob), Map.of(glob, new HashMap<>(config)), null, null, Set.of(glob), coldFuture);
+            ExternalSourceResolution.ResolvedSource cold = soleResolvedSource(coldFuture.actionGet(), glob);
+
+            assertThat("skip_row stats gather must keep full sample depth (share=1)", observedShares, not(hasItem(greaterThan(1))));
+            assertEquals(fileCount, sampledRowsPerFile.size());
+            for (int rows : sampledRowsPerFile) {
+                assertEquals(sampleSize, rows);
+            }
+
+            // Simulate commit-time pin detection and row-count stripping under skip_row.
+            Map<String, Object> effectiveConfig = new HashMap<>(config);
+            effectiveConfig.put(FormatNameResolver.CONFIG_FORMAT, "csv");
+            String fingerprint = resolver.formatConfigIdentity(StoragePath.of("s3://bucket/data/f0.csv").objectName(), effectiveConfig);
+            String readConfig = ReadConfigFingerprint.of(cold.metadata().schema(), DeclaredReadSpec.NONE);
+            boolean anchorPinned = ExternalSourceResolver.isAnchorPinnedFirstFileWins(glob, effectiveConfig, DeclaredReadSpec.NONE);
+            assertTrue(anchorPinned);
+
+            Map<String, List<Map<String, Object>>> contributions = new LinkedHashMap<>();
+            for (int i = 0; i < fileCount; i++) {
+                String path = "s3://bucket/data/f" + i + ".csv";
+                SchemaReconciliation.FileSchemaInfo info = cold.schemaMap().get(StoragePath.of(path));
+                Set<String> pinned = ExternalSourceResolver.pinnedColumnsOf(info, anchorPinned, DeclaredReadSpec.NONE);
+                assertEquals("late-text sibling must match anchor KEYWORD with full sample depth: " + path, Set.of(), pinned);
+                Map<String, Object> contrib = SourceStatisticsSerializer.removeColumnStatFamilies(
+                    promiseContribution(fingerprint, readConfig, 1_000L),
+                    pinned,
+                    true
+                );
+                contributions.put(path, List.of(contrib));
+            }
+            cacheService.reconcileSourceStatsFromContributions(contributions);
+
+            PlainActionFuture<ExternalSourceResolution> warmFuture = new PlainActionFuture<>();
+            resolvePaths(resolver, List.of(glob), Map.of(glob, new HashMap<>(config)), null, null, Set.of(glob), warmFuture);
+            ExternalSourceResolution.ResolvedSource warm = soleResolvedSource(warmFuture.actionGet(), glob);
+            assertEquals(
+                "warm skip_row COUNT must hit dataset-aggregate promise without re-scan",
+                fileCount * 1_000L,
+                warm.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT)
+            );
+        }
+    }
+
+    /**
+     * Characterization guard + P2 bound-read regression: when an anchor's own inferred-read address carries no row
+     * count (or differs from the query's bound read configuration, e.g. a non-strict declared {@code date} format on
+     * an already-inferred date column), slot 0 must resolve its statistics from the bound read address so global
+     * {@code MIN}/{@code MAX} and {@code COUNT} are preserved with zero remote reads; and conversely, own-read
+     * statistics must not leak when the bound read is cold.
+     */
+    public void testWarmCsvMinQueryFoldsFromHarvestedPerFileStatsWithZeroGets() throws Exception {
+        String glob = "s3://bucket/warm/*.csv";
+        String f0 = "s3://bucket/warm/f0.csv";
+        String f1 = "s3://bucket/warm/f1.csv";
+        String f2 = "s3://bucket/warm/f2.csv";
+        List<Attribute> schema = List.of(attr("x", DataType.LONG), attr("ts", DataType.DATETIME));
+        Map<String, List<Attribute>> schemas = Map.of(f0, schema, f1, schema, f2, schema);
+        List<StorageEntry> listing = List.of(entry(f0, 100), entry(f1, 200), entry(f2, 300));
+        StubStorageProvider provider = new StubStorageProvider(Map.of("s3://bucket/warm/", listing), schemas);
+        AtomicInteger metadataReads = new AtomicInteger();
+        DatasetMapping boundMapping = new DatasetMapping(
+            new DatasetMapping.Mappings(
+                DatasetMapping.Dynamic.TRUE,
+                Map.of("ts", DatasetFieldMapping.withFormat("date", null, "yyyy-MM-dd"))
+            )
+        );
+        DeclaredReadSpec boundSpec = DeclaredReadSpec.of(Map.of(), Map.of("ts", "yyyy-MM-dd"), Set.of("ts"), SchemaProvenance.INFERRED);
+        String ownReadConfig = ReadConfigFingerprint.of(schema, DeclaredReadSpec.NONE);
+        String boundReadConfig = ReadConfigFingerprint.of(schema, boundSpec);
+        assertNotEquals(ownReadConfig, boundReadConfig);
+
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            ExternalSourceResolver resolver = csvPromiseResolver(provider, schemas, Map.of(), cacheService, metadataReads);
+            Map<String, Object> config = new HashMap<>(configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS));
+            PlainActionFuture<ExternalSourceResolution> coldFuture = new PlainActionFuture<>();
+            resolvePaths(resolver, List.of(glob), Map.of(glob, new HashMap<>(config)), null, null, Set.of(glob), coldFuture);
+            ExternalSourceResolution.ResolvedSource cold = soleResolvedSource(coldFuture.actionGet(), glob);
+            assertEquals(3, metadataReads.get());
+
+            Object fingerprint = cold.metadata().sourceMetadata().get(ExternalStats.CONFIG_FINGERPRINT_KEY);
+            // Reconcile f0/f1/f2 on ownReadConfig and verify cold-bound isolation first: ownReadConfig stats must not
+            // satisfy boundReadConfig.
+            cacheService.reconcileSourceStatsFromContributions(
+                Map.of(
+                    f0,
+                    List.of(csvColStatsContribution(fingerprint, ownReadConfig, 10L, 100L, 200L)),
+                    f1,
+                    List.of(csvColStatsContribution(fingerprint, ownReadConfig, 20L, 100L, 200L)),
+                    f2,
+                    List.of(csvColStatsContribution(fingerprint, ownReadConfig, 30L, 100L, 200L))
+                )
+            );
+            metadataReads.set(0);
+            PlainActionFuture<ExternalSourceResolution> coldBoundFuture = new PlainActionFuture<>();
+            resolvePaths(
+                resolver,
+                List.of(glob),
+                Map.of(glob, new HashMap<>(config)),
+                null,
+                Map.of(glob, boundMapping),
+                Set.of(glob),
+                coldBoundFuture
+            );
+            ExternalSourceResolution.ResolvedSource coldBound = soleResolvedSource(coldBoundFuture.actionGet(), glob);
+            assertEquals(boundSpec, coldBound.declaredReadSpec());
+            assertEquals("bound resolve must serve schema from cache without GETs", 0, metadataReads.get());
+            assertEquals(Boolean.TRUE, coldBound.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL));
+            assertNull(
+                "own-read stats must not satisfy a different bound read",
+                SplitStats.resolveEffectiveStats(List.of(), coldBound.metadata().sourceMetadata())
+            );
+
+            // Now reconcile boundReadConfig across all 3 files while f0's own address keeps stale [100..200] stats,
+            // so any slot-0 own-read leak corrupts or drops the bound fold.
+            cacheService.reconcileSourceStatsFromContributions(
+                Map.of(
+                    f0,
+                    List.of(csvColStatsContribution(fingerprint, boundReadConfig, 10L, 10L, 20L)),
+                    f1,
+                    List.of(csvColStatsContribution(fingerprint, boundReadConfig, 20L, 5L, 30L)),
+                    f2,
+                    List.of(csvColStatsContribution(fingerprint, boundReadConfig, 30L, 15L, 25L))
+                )
+            );
+
+            metadataReads.set(0);
+            PlainActionFuture<ExternalSourceResolution> warmBoundFuture = new PlainActionFuture<>();
+            resolvePaths(
+                resolver,
+                List.of(glob),
+                Map.of(glob, new HashMap<>(config)),
+                null,
+                Map.of(glob, boundMapping),
+                Set.of(glob),
+                warmBoundFuture
+            );
+            ExternalSourceResolution.ResolvedSource warm = soleResolvedSource(warmBoundFuture.actionGet(), glob);
+            assertEquals("warm bound resolve must serve from cached per-file stats without GETs", 0, metadataReads.get());
+            assertEquals(5L, warm.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMinKey("x")));
+            assertEquals(30L, warm.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMaxKey("x")));
+            assertEquals(60L, warm.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+            assertEquals(boundReadConfig, warm.metadata().sourceMetadata().get(ExternalStats.READ_CONFIG_FINGERPRINT_KEY));
+        }
+    }
+
+    /**
+     * Even when {@code SchemaFanOutAdmission} refuses due to a tiny schema budget, a Parquet {@code FIRST_FILE_WINS}
+     * resolve still has footer statistics on the anchor and therefore must fan out all footers to fold exact stats.
+     */
+    public void testParquetStatsFirstFileWinsOverSchemaBudgetStillFansOutFooters() throws Exception {
+        // Hold a single anchor entry comfortably (~1.4 KB) while 10 * entryBytes >> schemaBudget (2 KB).
+        Settings overBudgetCache = Settings.builder()
+            .put("esql.external.cache.size", "10kb")
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.listing.ttl", "30s")
+            .build();
+        String glob = "s3://bucket/parq/*.parquet";
+        List<Attribute> schema = List.of(attr("x", DataType.LONG));
+        Map<String, List<Attribute>> schemas = new HashMap<>();
+        Map<String, Long> rowCounts = new HashMap<>();
+        List<StorageEntry> listing = new ArrayList<>();
+        int fileCount = 10;
+        long expectedRowCount = 0;
+        for (int i = 0; i < fileCount; i++) {
+            String path = "s3://bucket/parq/p" + i + ".parquet";
+            long count = (i + 1) * 10L;
+            expectedRowCount += count;
+            schemas.put(path, schema);
+            rowCounts.put(path, count);
+            listing.add(entry(path, 100 + i));
+        }
+        StubStorageProvider provider = new StubStorageProvider(Map.of("s3://bucket/parq/", listing), schemas);
+        AtomicInteger metadataReads = new AtomicInteger();
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(overBudgetCache)) {
+            StubFormatReaderWithStats reader = new StubFormatReaderWithStats(schemas, rowCounts, metadataReads);
+            ExternalSourceResolver resolver = createResolverWithReader(provider, reader, cacheService);
+            PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+            resolvePaths(
+                resolver,
+                List.of(glob),
+                Map.of(glob, new HashMap<>(configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS))),
+                null,
+                null,
+                Set.of(glob),
+                future
+            );
+            ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(future.actionGet(), glob);
+            assertEquals("Parquet must read all 10 footers despite refused schema budget", fileCount, metadataReads.get());
+            assertEquals(expectedRowCount, resolved.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+            assertEquals(1L, cacheService.usageStats().get("schema_fan_out.refused"));
+        }
+    }
+
+    /**
+     * When a wide Parquet anchor leads narrow siblings whose actual total footprint fits the schema budget,
+     * pre-sizing admission from the anchor would refuse caching the siblings on the cold resolve and force every
+     * subsequent warm resolve to re-read their footers. Live footer folds keep first-miss sizing on sibling 1 so
+     * all entries are cached and the warm resolve reads zero footers.
+     */
+    public void testWideParquetAnchorStillCachesNarrowSiblingsForWarmResolve() throws Exception {
+        List<Attribute> wideSchema = new ArrayList<>();
+        for (int c = 0; c < 8; c++) {
+            wideSchema.add(attr("c" + c, DataType.LONG));
+        }
+        List<Attribute> narrowSchema = List.of(attr("c0", DataType.LONG));
+        long anchorWeight = measureParquetEntryWeight("s3://bucket/probe/wide.parquet", wideSchema);
+        long siblingWeight = measureParquetEntryWeight("s3://bucket/probe/narrow.parquet", narrowSchema);
+        assertThat("wide anchor must weigh more than narrow sibling", anchorWeight, greaterThan(siblingWeight));
+
+        int fileCount = 10;
+        long schemaBudget = anchorWeight + (long) fileCount * siblingWeight;
+        assertThat(
+            "anchor entry must fit schema_cache max_entry_bytes (schemaBudget / 4)",
+            anchorWeight,
+            lessThanOrEqualTo(schemaBudget / 4)
+        );
+        assertThat(
+            "anchor-based pre-size must exceed schemaBudget so only first-miss sibling sizing admits",
+            (long) fileCount * anchorWeight,
+            greaterThan(schemaBudget)
+        );
+
+        Settings fittingCache = Settings.builder()
+            .put("esql.external.cache.size", (schemaBudget * 5) + "b")
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.listing.ttl", "30s")
+            .build();
+        String glob = "s3://bucket/parq/*.parquet";
+        Map<String, List<Attribute>> schemas = new HashMap<>();
+        Map<String, Long> rowCounts = new HashMap<>();
+        List<StorageEntry> listing = new ArrayList<>();
+        long expectedRowCount = 0;
+        for (int i = 0; i < fileCount; i++) {
+            String path = "s3://bucket/parq/p" + i + ".parquet";
+            long count = (i + 1) * 10L;
+            expectedRowCount += count;
+            schemas.put(path, i == 0 ? wideSchema : narrowSchema);
+            rowCounts.put(path, count);
+            listing.add(entry(path, 100 + i));
+        }
+        StubStorageProvider provider = new StubStorageProvider(Map.of("s3://bucket/parq/", listing), schemas);
+        AtomicInteger metadataReads = new AtomicInteger();
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(fittingCache)) {
+            StubFormatReaderWithStats reader = new StubFormatReaderWithStats(schemas, rowCounts, metadataReads);
+            ExternalSourceResolver resolver = createResolverWithReader(provider, reader, cacheService);
+            Map<String, Object> config = configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS);
+
+            PlainActionFuture<ExternalSourceResolution> coldFuture = new PlainActionFuture<>();
+            resolvePaths(resolver, List.of(glob), Map.of(glob, new HashMap<>(config)), null, null, Set.of(glob), coldFuture);
+            ExternalSourceResolution.ResolvedSource cold = soleResolvedSource(coldFuture.actionGet(), glob);
+            assertEquals("cold Parquet resolve reads all footers", fileCount, metadataReads.get());
+            assertEquals(expectedRowCount, cold.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+            assertEquals(0L, cacheService.usageStats().get("schema_fan_out.refused"));
+
+            metadataReads.set(0);
+            PlainActionFuture<ExternalSourceResolution> warmFuture = new PlainActionFuture<>();
+            resolvePaths(resolver, List.of(glob), Map.of(glob, new HashMap<>(config)), null, null, Set.of(glob), warmFuture);
+            ExternalSourceResolution.ResolvedSource warm = soleResolvedSource(warmFuture.actionGet(), glob);
+            assertEquals("warm Parquet resolve must reuse cached narrow siblings with zero GETs", 0, metadataReads.get());
+            assertEquals(expectedRowCount, warm.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    private long measureParquetEntryWeight(String path, List<Attribute> schema) throws Exception {
+        Settings probeCache = Settings.builder()
+            .put("esql.external.cache.size", "1mb")
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.listing.ttl", "30s")
+            .build();
+        Map<String, List<Attribute>> schemas = Map.of(path, schema);
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(probeCache)) {
+            StubStorageProvider provider = new StubStorageProvider(Map.of(), schemas);
+            StubFormatReaderWithStats reader = new StubFormatReaderWithStats(schemas, Map.of(path, 10L), new AtomicInteger());
+            ExternalSourceResolver resolver = createResolverWithReader(provider, reader, cacheService);
+            PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+            resolvePaths(resolver, List.of(path), Map.of(path, new HashMap<>()), null, null, Set.of(path), future);
+            assertNotNull(soleResolvedSource(future.actionGet(), path));
+            assertEquals(1L, ((Number) cacheService.usageStats().get("schema_cache.count")).longValue());
+            return ((Number) cacheService.usageStats().get("schema_cache.weight_bytes")).longValue();
+        }
+    }
+
+    private static Map<String, Object> csvColStatsContribution(
+        @Nullable Object configFingerprint,
+        String readConfig,
+        long rowCount,
+        long min,
+        long max
+    ) {
+        Map<String, Object> contribution = new LinkedHashMap<>(promiseContribution(null, readConfig, rowCount));
+        if (configFingerprint != null) {
+            contribution.put(ExternalStats.CONFIG_FINGERPRINT_KEY, configFingerprint);
+        } else {
+            contribution.remove(ExternalStats.CONFIG_FINGERPRINT_KEY);
+        }
+        contribution.put(SourceStatisticsSerializer.columnMinKey("x"), min);
+        contribution.put(SourceStatisticsSerializer.columnMaxKey("x"), max);
+        contribution.put(SourceStatisticsSerializer.columnValueCountKey("x"), rowCount);
+        contribution.put(SourceStatisticsSerializer.columnNullCountKey("x"), 0L);
+        return contribution;
+    }
+
+    private ExternalSourceResolver csvPromiseResolver(
+        StorageProvider storageProvider,
+        Map<String, List<Attribute>> schemasByPath,
+        Map<String, Long> rowCountsByPath,
+        ExternalSourceCacheService cacheService,
+        AtomicInteger metadataReadCounter
+    ) {
+        StubFormatReaderWithStats reader = new StubFormatReaderWithStats(schemasByPath, rowCountsByPath, metadataReadCounter) {
+            @Override
+            public String formatName() {
+                return "csv";
+            }
+
+            @Override
+            public List<String> fileExtensions() {
+                return List.of(".csv");
+            }
+
+            @Override
+            public AggregatePushdownSupport aggregatePushdownSupport() {
+                return new TextAggregatePushdownSupport();
+            }
+
+            @Override
+            public SourceMetadata metadata(StorageObject object) {
+                SourceMetadata inner = super.metadata(object);
+                return new SimpleSourceMetadata(
+                    inner.schema(),
+                    "csv",
+                    inner.location(),
+                    inner.statistics().orElse(null),
+                    null,
+                    inner.sourceMetadata(),
+                    inner.config()
+                );
+            }
+        };
+        return createCsvResolverWithReader(storageProvider, reader, cacheService, EsExecutors.DIRECT_EXECUTOR_SERVICE, 4);
+    }
+
+    private ExternalSourceResolver createCsvResolverWithReader(
+        StorageProvider storageProvider,
+        FormatReader reader,
+        ExternalSourceCacheService cacheService,
+        Executor metadataReadExecutor,
+        int concurrency
+    ) {
+        DataSourcePlugin plugin = new DataSourcePlugin() {
+            @Override
+            public Set<String> supportedSchemes() {
+                return Set.of("s3");
+            }
+
+            @Override
+            public Set<FormatSpec> formatSpecs() {
+                return Set.of(FormatSpec.of("csv", ".csv"));
+            }
+
+            @Override
+            public Map<String, StorageProviderFactory> storageProviders(Settings settings) {
+                return Map.of("s3", stubStorageProviderFactory(storageProvider));
+            }
+
+            @Override
+            public Map<String, FormatReaderFactory> formatReaders(Settings settings) {
+                return Map.of("csv", (s, bf) -> reader);
+            }
+        };
+        List<DataSourcePlugin> plugins = List.of(plugin);
+        DataSourceModule module = new DataSourceModule(
+            plugins,
+            DataSourceCapabilities.build(plugins),
+            Settings.EMPTY,
+            blockFactory,
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            new DataSourceCredentials(ENCRYPTION_SERVICE),
+            () -> false
+        );
+        return new ExternalSourceResolver(metadataReadExecutor, module, Settings.EMPTY, cacheService, null, concurrency, null);
     }
 
     /** Three ndjson files, no row counts (dead fold), strict policy, at the given total cache size. */
@@ -3929,10 +4457,9 @@ public class ExternalSourceResolverTests extends ESTestCase {
      * {@code skip_row} forces a full read, because only it strips the unread files' row counts at commit and so
      * would leave the dataset-aggregate promise unfulfillable.
      * <p>
-     * Three files, because the three outcomes collide at two. The reconciliation rail reads the N files with no
-     * separate anchor read; first_file_wins reads an anchor and then fans out. So a full reconciliation read is 3,
-     * a full first_file_wins read is 1 + 3 = 4, and a stop is the anchor plus the one read that settles the fold
-     * and the budget = 2. At two files the first and last are both 2 and the assertion proves nothing.
+     * Three files separate stopping after the anchor from reading every file (1 vs 3). Both the reconciliation
+     * rail and a complete {@code first_file_wins} fan-out (which reuses the anchor for slot 0) read each of the
+     * 3 files once; a pre-sized stop after the anchor reads 1.
      */
     public void testStopDecisionAcrossSchemaResolutionsAndErrorPolicies() throws Exception {
         for (FormatReader.SchemaResolution resolution : FormatReader.SchemaResolution.values()) {
@@ -3942,9 +4469,9 @@ public class ExternalSourceResolverTests extends ESTestCase {
                 if (resolution != FormatReader.SchemaResolution.FIRST_FILE_WINS) {
                     assertEquals(cell + ": the reconciliation rail reads every file and never stops", 3, reads);
                 } else if (errorMode.equals("skip_row")) {
-                    assertEquals(cell + ": skip_row strips the unread counts, so the fan-out must complete", 4, reads);
+                    assertEquals(cell + ": skip_row strips the unread counts, so the fan-out must complete", 3, reads);
                 } else {
-                    assertEquals(cell + ": nothing left to buy, so stop after the anchor and one read", 2, reads);
+                    assertEquals(cell + ": nothing left to buy, so stop after the anchor", 1, reads);
                 }
             }
         }
@@ -3986,11 +4513,13 @@ public class ExternalSourceResolverTests extends ESTestCase {
      * fold is dead and the budget refuses. Reported on the PR by a reviewer who reproduced it end to end.
      */
     public void testGatherKeepsReadingUnderNonStrictPoliciesWhenAPromiseIsAtStake() throws Exception {
-        // skip_row drops whole rows, so the unread files' counts are stripped and the gather must read them all.
-        assertGatherReadsUnder("skip_row", 3);
-        // null_field nulls the cell and keeps the row, so the count stays trustworthy and the stop is safe. This
-        // is the control: it keeps the guard scoped to the policy that actually strips, rather than to leniency.
-        assertGatherReadsUnder("null_field", 2);
+        // skip_row drops whole rows, so the unread files' counts are stripped and the gather must read them all
+        // (anchor reused for slot 0 + remaining sibling = 2).
+        assertGatherReadsUnder("skip_row", 2);
+        // null_field nulls the cell and keeps the row, so the count stays trustworthy and the pre-sized stop halts
+        // at the anchor. This is the control: it keeps the guard scoped to the policy that actually strips, rather
+        // than to leniency.
+        assertGatherReadsUnder("null_field", 1);
     }
 
     private void assertGatherReadsUnder(String errorMode, int expectedReads) throws Exception {
@@ -11880,14 +12409,21 @@ public class ExternalSourceResolverTests extends ESTestCase {
     private static final class SampleRowsRecordingFormatReader implements FormatReader {
         private final FormatReader inner;
         private final List<Integer> sampledRowsPerFile;
+        @Nullable
+        private final List<Integer> observedShares;
 
         SampleRowsRecordingFormatReader(FormatReader inner, List<Integer> sampledRowsPerFile) {
+            this(inner, sampledRowsPerFile, null);
+        }
+
+        SampleRowsRecordingFormatReader(FormatReader inner, List<Integer> sampledRowsPerFile, @Nullable List<Integer> observedShares) {
             this.inner = inner;
             this.sampledRowsPerFile = sampledRowsPerFile;
+            this.observedShares = observedShares;
         }
 
         private FormatReader rewrap(FormatReader configured) {
-            return configured == inner ? this : new SampleRowsRecordingFormatReader(configured, sampledRowsPerFile);
+            return configured == inner ? this : new SampleRowsRecordingFormatReader(configured, sampledRowsPerFile, observedShares);
         }
 
         @Override
@@ -11925,12 +12461,25 @@ public class ExternalSourceResolverTests extends ESTestCase {
 
         @Override
         public FormatReader withSchemaSampleShare(int files) {
+            if (observedShares != null) {
+                observedShares.add(files);
+            }
             return rewrap(inner.withSchemaSampleShare(files));
         }
 
         @Override
         public int schemaSampleSize() {
             return inner.schemaSampleSize();
+        }
+
+        @Override
+        public AggregatePushdownSupport aggregatePushdownSupport() {
+            return inner.aggregatePushdownSupport();
+        }
+
+        @Override
+        public ErrorPolicy defaultErrorPolicy() {
+            return inner.defaultErrorPolicy();
         }
 
         @Override
@@ -11971,6 +12520,15 @@ public class ExternalSourceResolverTests extends ESTestCase {
         StringBuilder csv = new StringBuilder("id,n\n");
         for (int i = 0; i < rows; i++) {
             csv.append(i).append(',').append(i == longRow ? 3_000_000_000L : i).append('\n');
+        }
+        return csv.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** {@code rows} rows of {@code id,val}, numeric except for text on {@code textRow} (none if negative). */
+    private static byte[] csvRowsWithTextRow(int rows, int textRow) {
+        StringBuilder csv = new StringBuilder("id,val\n");
+        for (int i = 0; i < rows; i++) {
+            csv.append(i).append(',').append(i == textRow ? "late_text" : Integer.toString(i)).append('\n');
         }
         return csv.toString().getBytes(StandardCharsets.UTF_8);
     }

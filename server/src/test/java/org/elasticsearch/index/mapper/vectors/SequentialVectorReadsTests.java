@@ -263,9 +263,14 @@ public class SequentialVectorReadsTests extends MapperServiceTestCase {
         }));
         fieldType = (DenseVectorFieldType) mapperService.fieldType("field");
         MMapDirectory mmap = new MMapDirectory(createTempDir());
-        mmap.setReadAdvice(FsDirectoryFactory.getReadAdviceFunc());
         MapperService mappings = mapperService;
-        Directory hybrid = new FsDirectoryFactory.HybridDirectory(NativeFSLockFactory.INSTANCE, mmap, 64, mappings::mappingLookup);
+        mmap.setReadAdvice(FsDirectoryFactory.getReadAdviceFunc(mappings::mappingLookup));
+        Directory hybrid = new FsDirectoryFactory.HybridDirectory(
+            NativeFSLockFactory.INSTANCE,
+            mmap,
+            MMapDirectory.NO_FILES,
+            mappings::mappingLookup
+        );
         return new FilterDirectory(new RecordingDirectory(hybrid, opens)) {
             @Override
             public IndexInput openInput(String name, IOContext context) throws IOException {

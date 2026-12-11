@@ -309,6 +309,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
     public static final int MAGNITUDE_BYTES = 4;
     public static final int OVERSAMPLE_LIMIT = 10_000; // Max oversample allowed
     public static final float DEFAULT_OVERSAMPLE = 3.0F; // Default oversample value
+    public static final boolean DEFAULT_ON_DISK_RESCORE = true;
     public static final int BBQ_DIMS_DEFAULT_THRESHOLD = 384; // Lower bound for dimensions for using bbq_hnsw as default index options
 
     private static DenseVectorFieldMapper toType(FieldMapper in) {
@@ -532,7 +533,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     ES940DiskBBQVectorsFormat.DEFAULT_VECTORS_PER_CLUSTER,
                     -1,
                     0d,
-                    false,
+                    DEFAULT_ON_DISK_RESCORE,
                     new RescoreVector(DEFAULT_OVERSAMPLE),
                     indexVersionCreated,
                     false,
@@ -548,7 +549,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 return new BBQHnswIndexOptions(
                     Lucene99HnswVectorsFormat.DEFAULT_MAX_CONN,
                     Lucene99HnswVectorsFormat.DEFAULT_BEAM_WIDTH,
-                    false,
+                    DEFAULT_ON_DISK_RESCORE,
                     new RescoreVector(DEFAULT_OVERSAMPLE),
                     -1,
                     false
@@ -558,7 +559,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 return new Int8HnswIndexOptions(
                     Lucene99HnswVectorsFormat.DEFAULT_MAX_CONN,
                     Lucene99HnswVectorsFormat.DEFAULT_BEAM_WIDTH,
-                    false,
+                    DEFAULT_ON_DISK_RESCORE,
                     null,
                     -1,
                     false
@@ -1788,9 +1789,12 @@ public class DenseVectorFieldMapper extends FieldMapper {
             return onDiskMerge;
         }
 
-        /** whether searches rescore from disk rather than from the page cache (the {@code on_disk_rescore} option) */
+        /**
+         * Whether searches read the raw vectors kept to rescore with random or sequential advice ({@code on_disk_rescore}).
+         * Types without the option use its default.
+         */
         public boolean isOnDiskRescore() {
-            return false;
+            return DEFAULT_ON_DISK_RESCORE;
         }
 
         abstract KnnVectorsFormat getVectorsFormat(
@@ -1968,7 +1972,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
 
                 int m = XContentMapValues.nodeIntegerValue(mNode, Lucene99HnswVectorsFormat.DEFAULT_MAX_CONN);
                 int efConstruction = XContentMapValues.nodeIntegerValue(efConstructionNode, Lucene99HnswVectorsFormat.DEFAULT_BEAM_WIDTH);
-                boolean onDiskRescore = XContentMapValues.nodeBooleanValue(onDiskRescoreNode, false);
+                boolean onDiskRescore = XContentMapValues.nodeBooleanValue(onDiskRescoreNode, DEFAULT_ON_DISK_RESCORE);
                 int flatIndexThreshold = XContentMapValues.nodeIntegerValue(flatIndexThresholdNode, -1);
 
                 RescoreVector rescoreVector = null;
@@ -2014,7 +2018,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
 
                 int m = XContentMapValues.nodeIntegerValue(mNode, Lucene99HnswVectorsFormat.DEFAULT_MAX_CONN);
                 int efConstruction = XContentMapValues.nodeIntegerValue(efConstructionNode, Lucene99HnswVectorsFormat.DEFAULT_BEAM_WIDTH);
-                boolean onDiskRescore = XContentMapValues.nodeBooleanValue(onDiskRescoreNode, false);
+                boolean onDiskRescore = XContentMapValues.nodeBooleanValue(onDiskRescoreNode, DEFAULT_ON_DISK_RESCORE);
                 int flatIndexThreshold = XContentMapValues.nodeIntegerValue(flatIndexThresholdNode, -1);
 
                 RescoreVector rescoreVector = null;
@@ -2157,7 +2161,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
 
                 int m = XContentMapValues.nodeIntegerValue(mNode, Lucene99HnswVectorsFormat.DEFAULT_MAX_CONN);
                 int efConstruction = XContentMapValues.nodeIntegerValue(efConstructionNode, Lucene99HnswVectorsFormat.DEFAULT_BEAM_WIDTH);
-                boolean onDiskRescore = XContentMapValues.nodeBooleanValue(onDiskRescoreNode, false);
+                boolean onDiskRescore = XContentMapValues.nodeBooleanValue(onDiskRescoreNode, DEFAULT_ON_DISK_RESCORE);
                 int flatIndexThreshold = XContentMapValues.nodeIntegerValue(flatIndexThresholdNode, -1);
 
                 RescoreVector rescoreVector = null;
@@ -2277,7 +2281,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 }
 
                 Object onDiskRescoreNode = indexOptionsMap.remove("on_disk_rescore");
-                boolean onDiskRescore = XContentMapValues.nodeBooleanValue(onDiskRescoreNode, false);
+                boolean onDiskRescore = XContentMapValues.nodeBooleanValue(onDiskRescoreNode, DEFAULT_ON_DISK_RESCORE);
 
                 BBQIVFIndexOptions.QuantizationType quantizationType;
                 if (BBQIVFIndexOptions.ASH_QUANTIZATION_FEATURE_FLAG.isEnabled()) {
@@ -2590,8 +2594,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
             if (confidenceInterval != null) {
                 builder.field("confidence_interval", confidenceInterval);
             }
-            if (onDiskRescore) {
-                builder.field("on_disk_rescore", true);
+            if (onDiskRescore != DEFAULT_ON_DISK_RESCORE) {
+                builder.field("on_disk_rescore", onDiskRescore);
             }
             if (rescoreVector != null) {
                 rescoreVector.toXContent(builder, params);
@@ -2790,8 +2794,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
             if (confidenceInterval != null) {
                 builder.field("confidence_interval", confidenceInterval);
             }
-            if (onDiskRescore) {
-                builder.field("on_disk_rescore", true);
+            if (onDiskRescore != DEFAULT_ON_DISK_RESCORE) {
+                builder.field("on_disk_rescore", onDiskRescore);
             }
             if (rescoreVector != null) {
                 rescoreVector.toXContent(builder, params);
@@ -3057,8 +3061,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
             builder.field("type", type);
             builder.field("m", m);
             builder.field("ef_construction", efConstruction);
-            if (onDiskRescore) {
-                builder.field("on_disk_rescore", true);
+            if (onDiskRescore != DEFAULT_ON_DISK_RESCORE) {
+                builder.field("on_disk_rescore", onDiskRescore);
             }
             if (rescoreVector != null) {
                 rescoreVector.toXContent(builder, params);
@@ -3399,8 +3403,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
             builder.field("cluster_size", clusterSize);
             builder.field("flat_index_threshold", flatIndexThreshold);
             builder.field("default_visit_percentage", defaultVisitPercentage);
-            if (onDiskRescore) {
-                builder.field("on_disk_rescore", true);
+            if (onDiskRescore != DEFAULT_ON_DISK_RESCORE) {
+                builder.field("on_disk_rescore", onDiskRescore);
             }
             if (rescoreVector != null) {
                 rescoreVector.toXContent(builder, params);

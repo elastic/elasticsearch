@@ -955,19 +955,27 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         check(layout, iterationTag, filter, "production-vs-apacheMr", production, apacheMr);
     }
 
-    private static void check(Layout layout, String iterationTag, Expression filter, String pair, Collection<Long> a, Collection<Long> b) {
+    private static void check(
+        @Nullable Layout layout,
+        String iterationTag,
+        Expression filter,
+        String pair,
+        Collection<Long> a,
+        Collection<Long> b
+    ) {
         if (a.equals(b)) {
             return;
         }
         List<Long> aOnly = multisetDiff(a, b);
         List<Long> bOnly = multisetDiff(b, a);
+        String layoutPart = layout != null ? " on layout=" + layout : "";
         throw new AssertionError(
             String.format(
                 Locale.ROOT,
-                "Pair disagreement [%s] on layout=%s [%s]%n  filter: %s%n  left.size=%d, right.size=%d%n"
+                "Pair disagreement [%s]%s [%s]%n  filter: %s%n  left.size=%d, right.size=%d%n"
                     + "  in left only (sample 20): %s%n  in right only (sample 20): %s",
                 pair,
-                layout,
+                layoutPart,
                 iterationTag,
                 describe(filter),
                 a.size(),
@@ -2755,7 +2763,7 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         Collection<Long> a,
         Collection<Long> b
     ) {
-        check(Layout.SINGLE_BIG_GROUP, layoutTag + "/" + policy.modeName(), filter, pair, a, b);
+        check(null, layoutTag + "/" + policy.modeName(), filter, pair, a, b);
     }
 
     @Nullable

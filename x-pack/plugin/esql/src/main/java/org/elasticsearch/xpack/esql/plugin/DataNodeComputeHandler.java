@@ -59,6 +59,7 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.node.NodeClosedException;
+import org.elasticsearch.search.SearchContextMissingException;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.internal.ReaderContext;
@@ -174,6 +175,18 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             .initializeAndWatchIfRegistered(ExternalSourceSettings.WORKER_READY_TIMEOUT, workerReadyTimeout::set);
         clusterService.getClusterSettings().initializeAndWatch(EsqlPlugin.SHARD_ROUTING_WAIT_TIMEOUT, shardRoutingWaitTimeout::set);
         transportService.registerRequestHandler(ComputeService.DATA_ACTION_NAME, searchExecutor, DataNodeRequest::new, this);
+    }
+
+    /**
+     * Whether this node holds the reader {@code readerId}, rather than reopening it.
+     */
+    private boolean holdsReader(ShardSearchContextId readerId, ShardSearchRequest request) {
+        try {
+            searchService.findReaderContext(readerId, request, request.shardId());
+            return true;
+        } catch (SearchContextMissingException e) {
+            return false;
+        }
     }
 
     /**
@@ -1621,9 +1634,10 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                             : snapshotShardRequest(targetShard.v2(), aliasFilter, clusterAlias, configuration);
                         if (readerId != null) {
                             // the reader of the query's snapshot, which its owner keeps alive
+                            // a reader this copy reopens is freed after this read: the snapshot only closes the ones it holds
+                            boolean reopened = holdsReader(readerId, shardRequest) == false;
                             ReaderContext readerContext = searchService.createOrGetReaderContext(shardRequest, parentTask);
-                            // a reader reopened in a context of its own is freed after this read
-                            Releasable free = readerContext.singleSession()
+                            Releasable free = reopened || readerContext.singleSession()
                                 ? () -> searchService.freeReaderContext(readerContext.id())
                                 : () -> {};
                             try {

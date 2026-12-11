@@ -103,7 +103,6 @@ import org.elasticsearch.xpack.esql.stats.SearchStats;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -794,10 +793,8 @@ public class PlannerUtils {
             }
         });
         BoolQueryBuilder relations = QueryBuilders.boolQuery().minimumShouldMatch(1);
-        boolean filtered = false;
         for (EsRelation relation : snapshotRelations(plan)) {
             QueryBuilder relationFilter = filters.get(relation);
-            filtered |= relationFilter != null;
             QueryBuilder indices = QueryBuilders.termsQuery(IndexFieldMapper.NAME, qualifiedIndices(relation));
             relations.should(relationFilter == null ? indices : QueryBuilders.boolQuery().filter(indices).filter(relationFilter));
         }
@@ -805,8 +802,7 @@ public class PlannerUtils {
             p -> p instanceof BranchPlan branch && IntStream.range(0, branch.children().size()).anyMatch(branch::isViewBranch)
         );
         QueryBuilder indexFilter = viewBranches && ViewRequestFilterRewriter.supportsRewrite(minTransportVersion) ? null : requestFilter;
-        // without a filter on any relation, every shard of the snapshot's indices is held
-        return Queries.combine(FILTER, filtered ? Arrays.asList(indexFilter, relations) : Collections.singletonList(indexFilter));
+        return Queries.combine(FILTER, Arrays.asList(indexFilter, relations));
     }
 
     /**

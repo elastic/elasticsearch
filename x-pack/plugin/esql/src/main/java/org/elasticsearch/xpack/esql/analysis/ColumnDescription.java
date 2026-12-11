@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.index.FieldSemantics;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -68,14 +69,14 @@ public record ColumnDescription(
         FoldContext foldContext
     ) {
         Map<NameId, FieldSemantics> semantics = ColumnSemantics.collect(plan, resolutions);
-        Map<NameId, Attribute> datasetColumns = ColumnSemantics.datasetColumns(plan);
+        Map<NameId, DatasetField> datasetColumns = ColumnSemantics.datasetColumns(plan);
         Set<NameId> timeColumns = ColumnSemantics.timeColumns(plan, semantics, datasetColumns);
         Map<NameId, List<String>> units = ColumnUnits.collect(plan, semantics);
         Map<NameId, ColumnIntervals.Interval> intervals = ColumnIntervals.collect(plan, foldContext);
         Map<NameId, ColumnDescription> descriptions = new HashMap<>();
         for (Attribute column : plan.output()) {
             FieldSemantics field = semantics.get(column.id());
-            Attribute datasetColumn = datasetColumns.get(column.id());
+            DatasetField datasetColumn = datasetColumns.get(column.id());
             ColumnIntervals.Interval interval = intervals.get(column.id());
             List<String> originalTypes = originalTypes(column);
             DataType suggestedCast = originalTypes.isEmpty() ? null : DataType.suggestedCastOfTypeNames(originalTypes);
@@ -152,7 +153,7 @@ public record ColumnDescription(
         return sorted;
     }
 
-    private static String origin(Attribute column, @Nullable FieldSemantics field, @Nullable Attribute datasetColumn) {
+    private static String origin(Attribute column, @Nullable FieldSemantics field, @Nullable DatasetField datasetColumn) {
         if (isMetadata(column)) {
             return "metadata";
         }

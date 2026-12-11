@@ -873,6 +873,31 @@ public class AnalyzerExternalTests extends ESTestCase {
     }
 
     /**
+     * A {@code METADATA} column that shadows a dataset column of the same name reads no dataset field, while the
+     * dataset's other columns still do.
+     */
+    public void testDescribeMetadataColumnShadowingADatasetColumn() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+        List<NamedExpression> metadata = List.of(MetadataAttribute.create(Source.EMPTY, MetadataAttribute.INDEX));
+        Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
+        LogicalPlan read = datasetRead(
+            sources,
+            "sales",
+            List.of(datasetColumn("id", LONG, false), datasetColumn(MetadataAttribute.INDEX, KEYWORD, false)),
+            metadata
+        );
+        TestAnalyzer testAnalyzer = analyzer().externalSourceResolution(new ExternalSourceResolution(sources));
+
+        Map<String, ColumnDescription> columns = describe(analyzeUnion(testAnalyzer, List.of(read)), List.of());
+
+        assertThat(columns.get("id").origin(), equalTo("dataset"));
+        assertThat(columns.get("id").field(), equalTo("id"));
+        assertThat(columns.get(MetadataAttribute.INDEX).field(), nullValue());
+        assertThat(columns.get(MetadataAttribute.INDEX).origin(), not(equalTo("dataset")));
+        assertWarnings(Analyzer.shadowedExternalColumnsWarning("sales", List.of(MetadataAttribute.INDEX)));
+    }
+
+    /**
      * Two branches that output one name while reading different columns of a dataset, {@code RENAME id AS x} beside the
      * dataset's own {@code x}, do not make a dataset column, in either order.
      */

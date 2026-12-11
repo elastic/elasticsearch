@@ -270,6 +270,21 @@ public class PushTopNToSourceTests extends ESTestCase {
         assertNoPushdownSort(query.asTimeSeries(), "for time series index mode");
     }
 
+    /**
+     * A sort on a metadata attribute that is not {@code _score} must keep the whole sort in the compute engine. If it were
+     * pushed as a score sort, Lucene would truncate each shard to the limit by relevance, and a document that belongs in the
+     * result could be dropped when the attribute varies per document, as {@code _ignored} does.
+     */
+    public void testSortGeoDistanceFunctionAndSearchableMetadataIsNotPushed() {
+        // FROM index METADATA _ignored | EVAL distance = ST_DISTANCE(location, POINT(1 2)) | SORT distance, _ignored | LIMIT 10
+        var query = from("index").metadata("_ignored", KEYWORD, true)
+            .eval("distance", b -> b.distance("location", "POINT(1 2)"))
+            .sort("distance", Order.OrderDirection.ASC)
+            .metadataSort("_ignored")
+            .limit(10);
+        assertNoPushdownSort(query, "when a sort key is a metadata attribute that is not _score");
+    }
+
     public void testSortGeoDistanceFunctionInverted() {
         // FROM index | EVAL distance = ST_DISTANCE(POINT(1 2), location) | SORT distance | LIMIT 10
         var query = from("index").eval("distance", b -> b.distance("POINT(1 2)", "location"))

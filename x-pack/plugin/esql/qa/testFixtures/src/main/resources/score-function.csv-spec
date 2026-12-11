@@ -262,3 +262,19 @@ FROM books METADATA _score
 c:long
 79
 ;
+
+scoreNotEqualsZeroFilterAfterMatch
+required_capability: metadata_score
+required_capability: match_function
+required_capability: routing_function_update
+required_capability: fix_score_filter_pushdown
+
+FROM books METADATA _score
+| WHERE match(author, "Tolkien")
+| WHERE _score != 0.0
+| STATS c = COUNT(*)
+;
+
+c:long
+22
+;

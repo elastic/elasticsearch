@@ -2,5 +2,5 @@ area: ES|QL
 issues:
  - 160616
 pr: 169639
-summary: Don't push `_score` filters to Lucene
+summary: Fix wrong results from `==`, `!=` and `IN` filters on `_score`, and from sorts on other metadata fields pushed to Lucene as a relevance sort
 type: bug

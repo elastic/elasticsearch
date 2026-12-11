@@ -21,8 +21,8 @@ import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.index.IndexVersionUtils;
 
-import java.util.ArrayList;
 import java.util.List;
+import java.util.stream.Collectors;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.startsWith;
@@ -32,10 +32,7 @@ public class TSDBDocValuesFormatSelectorTests extends ESTestCase {
     private static final String ES95_CODEC_NAME = "ES95TSDB";
 
     private static List<IndexMode> indexModesUnderTest() {
-        List<IndexMode> modes = new ArrayList<>(List.of(IndexMode.TIME_SERIES, IndexMode.STANDARD, IndexMode.LOGSDB));
-        modes.add(IndexMode.COLUMNAR);
-        modes.add(IndexMode.LOGSDB_COLUMNAR);
-        return modes;
+        return List.of(IndexMode.TIME_SERIES, IndexMode.STANDARD, IndexMode.LOGSDB, IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
     }
 
     public void testES95SettingAlwaysRegistered() {
@@ -60,12 +57,15 @@ public class TSDBDocValuesFormatSelectorTests extends ESTestCase {
         }
     }
 
+    private static List<IndexMode> noStrictColumnar(List<IndexMode> modes) {
+        return modes.stream()
+            .filter(m -> m.isStrictColumnar() == false)
+            .collect(Collectors.toList());
+    }
+
     public void testES819SelectedAcrossModesWhenSettingDisabled() {
-        for (IndexMode mode : indexModesUnderTest()) {
-            if (mode.isStrictColumnar()) {
-                // strict columnar indices reject this setting: they always use the columnar doc values format
-                continue;
-            }
+        // strict columnar indices reject this setting: they always use the columnar doc values format
+        for (IndexMode mode : noStrictColumnar(indexModesUnderTest())) {
             final DocValuesFormat format = TSDBDocValuesFormatSelector.select(indexSettings(mode, IndexVersion.current(), false), null);
             assertThat("mode=" + mode, format.getName(), startsWith("ES819"));
         }
@@ -102,7 +102,9 @@ public class TSDBDocValuesFormatSelectorTests extends ESTestCase {
         if (mode == IndexMode.TIME_SERIES) {
             builder.put("index.routing_path", "dimension");
         }
-        builder.put(IndexSettings.TIME_SERIES_ES95_CODEC_ENABLED_SETTING.getKey(), es95Enabled);
+        if (mode.isStrictColumnar() == false) {
+            builder.put(IndexSettings.TIME_SERIES_ES95_CODEC_ENABLED_SETTING.getKey(), es95Enabled);
+        }
         final IndexMetadata metadata = IndexMetadata.builder("test").settings(builder).build();
         return new IndexSettings(metadata, Settings.EMPTY);
     }

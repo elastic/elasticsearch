@@ -84,16 +84,6 @@ public final class EscfBatch implements SourceBatch {
         return EscfBatchCodec.parse(data, releasable);
     }
 
-    /**
-     * In-memory construction path for builders outside this package that manage their own
-     * {@link SourceSchema} and {@link EscfColumnData} array — for example a domain-specific builder with a
-     * fixed, pre-registered schema (see {@code AbstractOTLPBatchBuilder} in the {@code otel-data} plugin).
-     * Equivalent to the package-internal constructor used by {@link EscfBatchBuilder#buildPartition}.
-     */
-    public static EscfBatch of(SourceSchema schema, int docCount, EscfColumnData[] columnData, Releasable releasable) {
-        return new EscfBatch(schema, docCount, columnData, releasable);
-    }
-
     @Override
     public int docCount() {
         return docCount;
@@ -227,7 +217,8 @@ public final class EscfBatch implements SourceBatch {
     /** Raw value bytes of one column: the payload ref length, or the kind-specific equivalent when there is no payload. */
     private static int valueBytes(EscfColumnData col) {
         return switch (col.kind()) {
-            case EscfColumnKind.LONG, EscfColumnKind.STRING, EscfColumnKind.BINARY, EscfColumnKind.UNION -> (int) refLen(col.data());
+            case EscfColumnKind.LONG, EscfColumnKind.FLOAT, EscfColumnKind.STRING, EscfColumnKind.BINARY, EscfColumnKind.UNION ->
+                (int) refLen(col.data());
             // account for stored spellings too
             case EscfColumnKind.DOUBLE -> (int) (refLen(col.data()) + (col.lexicalForms() == null ? 0 : refLen(col.lexicalForms().data())));
             // BOOL has no byte payload: values are one bit per document

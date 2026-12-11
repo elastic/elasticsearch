@@ -17,7 +17,6 @@ import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexSettings;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.vectors.KnnSearchBuilder;
@@ -45,7 +44,7 @@ public class SliceKnnCrossClusterSearchIT extends AbstractMultiClustersTestCase 
     private static final String REMOTE = "cluster_a";
     private static final String SLICED = "tenants";
     private static final Map<String, Integer> DOCS_PER_SLICE = Map.of("acme", 4, "globex", 3);
-    private static final String SLICES_REQUIRED = "to perform knn search on field [vector], the slices to search must be selected";
+    private static final String SLICES_REQUIRED = "[_slice] is required when [index.slice.enabled] is true";
 
     @Override
     protected List<String> remoteClusterAlias() {
@@ -59,7 +58,6 @@ public class SliceKnnCrossClusterSearchIT extends AbstractMultiClustersTestCase 
 
     @Before
     public void setupIndices() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         for (String cluster : List.of(LOCAL_CLUSTER, REMOTE)) {
             createSlicedIndex(cluster);
         }

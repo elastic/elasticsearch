@@ -16,6 +16,9 @@ import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.BytesRefVector;
+import org.elasticsearch.compute.data.IntVector;
+import org.elasticsearch.compute.data.OrdinalBytesRefVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
@@ -32,8 +35,11 @@ import static org.elasticsearch.common.unit.ByteSizeUnit.GB;
 import static org.elasticsearch.xpack.esql.plan.AbstractNodeSerializationTests.randomSource;
 import static org.elasticsearch.xpack.esql.session.SessionUtils.checkPagesBelowSize;
 import static org.elasticsearch.xpack.esql.session.SessionUtils.fromPages;
+import static org.elasticsearch.xpack.esql.session.SessionUtils.fromPagesBelowSize;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.startsWith;
 
 public class SessionUtilsTests extends ESTestCase {
 
@@ -91,6 +97,43 @@ public class SessionUtilsTests extends ESTestCase {
             // pages are mocked, their size is considerably larger than dataLen
             long pagesRamSize = pagesRec.pages.stream().mapToLong(Page::ramBytesUsedByBlocks).sum();
             assertThat(ex.getMessage(), containsString(message + pagesRamSize));
+        }
+    }
+
+    public void testFromPagesBelowSizeChecksTheExpandedCopy() {
+        BlockFactory factory = blockFactory(GB.toBytes(1));
+        BytesRef value = new BytesRef(randomAlphaOfLength(100));
+        List<Page> pages = new ArrayList<>();
+        try {
+            for (int p = 0; p < 3; p++) {
+                pages.add(new Page(ordinalBlock(factory, value, 1_000)));
+            }
+            long pagesSize = pages.stream().mapToLong(Page::ramBytesUsedByBlocks).sum();
+            ByteSizeValue maxSize = ByteSizeValue.ofBytes(pagesSize * 2);
+            long usedBefore = factory.breaker().getUsed();
+
+            var e = expectThrows(
+                IllegalArgumentException.class,
+                () -> fromPagesBelowSize(List.of(KEYWORD_ATTRIBUTE), pages, factory, maxSize, l -> "too large: " + l)
+            );
+            assertThat(e.getMessage(), startsWith("too large: "));
+            assertThat(Long.parseLong(e.getMessage().substring("too large: ".length())), greaterThan(maxSize.getBytes()));
+            assertThat(factory.breaker().getUsed(), is(usedBefore));
+        } finally {
+            Releasables.close(pages);
+        }
+    }
+
+    private static Block ordinalBlock(BlockFactory factory, BytesRef value, int positions) {
+        try (
+            BytesRefVector.Builder dictionary = factory.newBytesRefVectorBuilder(1);
+            IntVector.Builder ordinals = factory.newIntVectorBuilder(positions)
+        ) {
+            dictionary.appendBytesRef(value);
+            for (int i = 0; i < positions; i++) {
+                ordinals.appendInt(0);
+            }
+            return new OrdinalBytesRefVector(ordinals.build(), dictionary.build()).asBlock();
         }
     }
 

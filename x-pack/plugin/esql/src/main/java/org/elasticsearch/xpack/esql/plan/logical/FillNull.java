@@ -20,7 +20,6 @@ import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
-import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
@@ -258,9 +257,10 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
         List<Attribute> childOutput = child().output();
         List<Alias> aliases = new ArrayList<>(childOutput.size());
         for (Attribute field : childOutput) {
-            // `*` sweeps up every user column, not the internals: metadata (_index, _score) and synthetic attributes such
-            // as the `$$<field>$converted_to$<type>` union-type columns. Naming one explicitly still fills it, even
-            // alongside a `*` - what a column does must not depend on whether a `*` happens to be in the same list.
+            // `*` sweeps up every user column, not the internals: columns whose name starts with an underscore (metadata
+            // such as _index and _score) and synthetic attributes such as the `$$<field>$converted_to$<type>` union-type
+            // columns. Naming one explicitly still fills it, even alongside a `*` - what a column does must not depend on
+            // whether a `*` happens to be in the same list.
             if (leftAloneByAllFields(field) && namedTargets.contains(field.name()) == false) {
                 continue;
             }
@@ -275,22 +275,13 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
     }
 
     /**
-     * Whether a {@code *} leaves the column alone: the internals and the metadata columns a merge passes on. A union or a {@code FORK}
-     * turns a metadata column into a reference attribute, which is not internal any more, so for one that a merge below produces
-     * the branches decide whether the query made it, see {@link MergePlan#mergesColumnThatTheQueryMade}. A column that the query
-     * creates with such a name, as in {@code EVAL _score = ROUND(_score, 4)}, is an ordinary one and is filled, also when it goes
-     * through a {@code FORK}.
+     * Whether a {@code *} leaves the column alone: the internal columns, and every column whose name starts with an underscore.
+     * By convention those are metadata columns such as {@code _index} and {@code _score}, and a union or a {@code FORK} turns a
+     * metadata column into a plain reference column, so the attribute alone cannot tell it from a column that the query made.
+     * A column that is named is still filled, see {@link #fillAliases}.
      */
-    private boolean leftAloneByAllFields(Attribute attribute) {
-        return attribute.isInternal() || (MetadataAttribute.isSupported(attribute.name()) && passedOnByAMerge(attribute));
-    }
-
-    private boolean passedOnByAMerge(Attribute attribute) {
-        return child().anyMatch(
-            plan -> plan instanceof MergePlan merge
-                && merge.outputSet().contains(attribute)
-                && merge.mergesColumnThatTheQueryMade(attribute) == false
-        );
+    private static boolean leftAloneByAllFields(Attribute attribute) {
+        return attribute.isInternal() || attribute.name().startsWith("_");
     }
 
     public boolean fills(Attribute attribute) {
@@ -455,6 +446,21 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
             DataType fillType = fillValue.dataType();
             if (fillType == type) {
                 return fillValue;
+            }
+            // A whole number into an unsigned_long column. DataType.areCompatible is the predicate of a binary comparison, which keeps
+            // unsigned_long apart from the other numeric types, so it refuses this pair; filling converts one literal once, and
+            // COALESCE accepts it. A negative value is refused by the conversion, and the literal keeps the long encoding of
+            // unsigned_long values.
+            if (type == DataType.UNSIGNED_LONG
+                && fillType.isWholeNumber()
+                && fillValue instanceof Literal wholeNumber
+                && wholeNumber.value() instanceof Number number) {
+                try {
+                    long unsigned = NumericUtils.asLongUnsigned(DataTypeConverter.safeToUnsignedLong(number.longValue()));
+                    return new Literal(wholeNumber.source(), unsigned, DataType.UNSIGNED_LONG);
+                } catch (InvalidArgumentException e) {
+                    return null;
+                }
             }
             // Type-compatible but different type (e.g. INTEGER fill into a LONG column): convert the literal once
             if (DataType.areCompatible(fillType, type) && fillValue instanceof Literal lit) {

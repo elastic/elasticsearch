@@ -9,6 +9,7 @@
 
 package org.elasticsearch.index.codec.vectors;
 
+import org.elasticsearch.simdvec.ESVectorUtil;
 import org.elasticsearch.test.ESTestCase;
 
 import java.util.Arrays;
@@ -31,6 +32,49 @@ public class VectorTestUtils {
     public static void randomFloatVector(Random random, float[] vec) {
         assert vec.length > 0;
         generateRandomFloatVector(random, vec);
+    }
+
+    /**
+     * Returns a random orthonormal basis of a subspace of {@code rank} dimensions in {@code dims}, one basis vector per
+     * row of the returned row-major {@code (rank x dims)} array. With {@link #plantedVectors}, it gives vectors that
+     * concentrate their energy in a few directions, as real embeddings do, which isotropic random vectors do not.
+     */
+    public static float[] plantedSubspace(Random random, int dims, int rank) {
+        assert rank <= dims;
+        float[] rows = new float[rank * dims];
+        for (int r = 0; r < rank; r++) {
+            int row = r * dims;
+            for (int i = 0; i < dims; i++) {
+                rows[row + i] = (float) random.nextGaussian();
+            }
+            // Gram-Schmidt against the rows before it, twice, so that the rows stay orthogonal in float
+            for (int pass = 0; pass < 2; pass++) {
+                for (int previous = 0; previous < r; previous++) {
+                    float dot = ESVectorUtil.dotProduct(rows, row, rows, previous * dims, dims);
+                    ESVectorUtil.linearCombination(-dot, rows, previous * dims, rows, row, dims);
+                }
+            }
+            ESVectorUtil.l2Normalize(rows, row, dims);
+        }
+        return rows;
+    }
+
+    /**
+     * Returns {@code count} vectors close to the subspace spanned by the {@code rank} rows of {@code planted}, see
+     * {@link #plantedSubspace}: Gaussian combinations of its basis vectors, with a standard deviation of 3, plus a little
+     * isotropic Gaussian noise, with a standard deviation of 0.05.
+     */
+    public static float[][] plantedVectors(Random random, int dims, int rank, int count, float[] planted) {
+        float[][] vectors = new float[count][dims];
+        for (float[] vector : vectors) {
+            for (int r = 0; r < rank; r++) {
+                ESVectorUtil.linearCombination(3f * (float) random.nextGaussian(), planted, r * dims, vector, 0, dims);
+            }
+            for (int i = 0; i < dims; i++) {
+                vector[i] += 0.05f * (float) random.nextGaussian();
+            }
+        }
+        return vectors;
     }
 
     public static float[] randomNormalizedFloatVector(int dims) {

@@ -21,6 +21,36 @@ groups:
       }
       ```
     settings:
+      - setting: esql.query.max_fillnull_fields
+        id: esql-query-max-fillnull-fields
+        description: |
+          Sets how many columns all [`FILLNULL`](/reference/query-languages/esql/commands/fillnull.md) commands in a query may fill. Each `FORK` branch and view reference that runs a `FILLNULL` counts toward the query's total. An `IN` subquery has its own budget. A query that would exceed this limit is rejected rather than filling a subset. This is a dynamic cluster setting. Allowed values are `1` to `10000`.
+        datatype: integer
+        type: dynamic
+        default: 1000
+        applies_to:
+          stack: ga 9.7
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.metrics_info_max_time_range
+        id: esql-query-metrics-info-max-time-range
+        description: |
+          Sets how far back [`METRICS_INFO`](/reference/query-languages/esql/commands/metrics-info.md) and [`TS_INFO`](/reference/query-languages/esql/commands/ts-info.md) scan. This includes the {{promql}} HTTP API metadata and discovery endpoints built on those commands. The commands read the most recent part of the requested time range, up to this duration. This is a dynamic cluster setting. Allowed values are `-1` or greater. `-1` turns the cap off.
+        datatype: time value
+        type: dynamic
+        default: 1d
+        applies_to:
+          stack: ga 9.7
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
       - setting: esql.query.result_truncation_default_size
         id: esql-query-result-truncation-default-size
         description: |

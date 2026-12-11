@@ -2568,8 +2568,12 @@ public class InternalEngine extends Engine {
                 result = updateDocValuesInLucene(op, plan);
                 if (seqNoAware && plan.applyInPlace() && result.getResultType() == Result.Type.SUCCESS) {
                     // Publish the new identity so optimistic-concurrency reads and realtime get see the update before the next refresh.
-                    // The null location routes realtime get through the searcher, where the updated doc-values live.
-                    versionMap.maybePutIndexUnderLock(op.uid(), new IndexVersionValue(null, op.version(), op.seqNo(), op.primaryTerm()));
+                    // The null location routes realtime get through the searcher, where the updated doc-values live. Flagged as a
+                    // doc-values update so it is not mistaken for a newly indexed generation (see latestIndexedSeqNo).
+                    versionMap.maybePutIndexUnderLock(
+                        op.uid(),
+                        new IndexVersionValue(null, op.version(), op.seqNo(), op.primaryTerm(), true)
+                    );
                 }
             }
             if (op.origin().isFromTranslog() == false && result.getResultType() == Result.Type.SUCCESS) {
@@ -2773,26 +2777,6 @@ public class InternalEngine extends Engine {
 
     private DocValuesUpdateResult updateDocValuesInLucene(DocValuesUpdate op, DocValuesUpdatePlan plan) throws IOException {
         try {
-            if (plan.addHistory()) {
-                // Write the born-soft-deleted history document before patching the live columns. The patch alone is not self-representing:
-                // it only rewrites the base document's companion columns, leaving _seq_no at the base, so the update's identity at its own
-                // sequence number lives solely in this history document (and the translog). Writing it first means that a flush committing
-                // between the two Lucene operations followed by a crash leaves a recoverable history-without-patch state - recovery and CCR
-                // replay the operation and re-apply the patch - rather than a durable patch with no replayable operation at that sequence
-                // number, which would diverge an ops-based follower. The history document carries no _id, so the later updateDocValues by
-                // the _id term does not rewrite it.
-                final ParsedDocument history = ParsedDocument.docValuesUpdateHistory(
-                    engineConfig.getIndexSettings().seqNoIndexOptions(),
-                    op.id(),
-                    Translog.DocValuesUpdate.serializeUpdates(op.uid(), op.getIfSeqNo(), op.getIfPrimaryTerm(), op.updates()).toBytesRef()
-                );
-                history.updateSeqID(op.seqNo(), op.primaryTerm());
-                history.version().setLongValue(op.version());
-                final LuceneDocument doc = history.docs().getFirst();
-                doc.add(softDeletesField);
-                indexWriter.addDocument(doc);
-            }
-
             if (plan.applyInPlace()) {
                 assert assertMaxSeqNoOfUpdatesIsAdvanced(op.uid(), op.seqNo(), false, false);
                 final Term uidTerm = new Term(IdFieldMapper.NAME, op.uid());
@@ -2818,6 +2802,29 @@ public class InternalEngine extends Engine {
                     capturePreImage(op, fields);
                 }
                 indexWriter.updateDocValues(uidTerm, fields.toArray(Field[]::new));
+            }
+
+            if (plan.addHistory()) {
+                // Write the born-soft-deleted history document after patching the live columns. The patch alone is not self-representing:
+                // it only rewrites the base document's companion columns, leaving _seq_no at the base, so the update's identity at its own
+                // sequence number lives solely in this history document (and the translog). Recovery marks a committed history document's
+                // sequence number as processed (restoreVersionMapAndCheckpointTracker reads it over a wrapAllDocsLive reader), so the
+                // history document is the durability witness for the operation. Writing it last keeps the invariant "history durable implies
+                // patch durable": a flush committing between the two Lucene operations can persist the patch without the witness, never the
+                // witness without the patch. That partial state is self-healing - recovery keys the local checkpoint off the base _seq_no
+                // column, not the companion, so the sequence number stays unmarked and translog replay records the missing history as
+                // HISTORY_ONLY without re-patching (the live document already carries the update). The history document carries no _id, so an
+                // updateDocValues by the _id term never rewrites it.
+                final ParsedDocument history = ParsedDocument.docValuesUpdateHistory(
+                    engineConfig.getIndexSettings().seqNoIndexOptions(),
+                    op.id(),
+                    Translog.DocValuesUpdate.serializeUpdates(op.uid(), op.getIfSeqNo(), op.getIfPrimaryTerm(), op.updates()).toBytesRef()
+                );
+                history.updateSeqID(op.seqNo(), op.primaryTerm());
+                history.version().setLongValue(op.version());
+                final LuceneDocument doc = history.docs().getFirst();
+                doc.add(softDeletesField);
+                indexWriter.addDocument(doc);
             }
             return new DocValuesUpdateResult(op.version(), op.primaryTerm(), op.seqNo(), op.id(), plan.applyInPlace());
         } catch (final Exception ex) {
@@ -2874,9 +2881,14 @@ public class InternalEngine extends Engine {
      * The sequence number of the latest indexed generation of this id held in the version map, which a refresh may not have made visible to
      * the reader yet, or {@link SequenceNumbers#UNASSIGNED_SEQ_NO} when the version map holds no indexed generation (the reader already
      * reflects it). A reader showing a generation with a lower sequence number is still behind a pending reindex.
+     * <p>
+     * An in-place doc-values update entry is ignored: it patches the existing generation rather than creating a new one, so a reader that
+     * trails it is not behind a reindex and a pre-image capture must not force a refresh on its account.
      */
     private long latestIndexedSeqNo(BytesRef uid) {
-        return versionMap.getUnderLock(uid) instanceof IndexVersionValue indexed ? indexed.seqNo : SequenceNumbers.UNASSIGNED_SEQ_NO;
+        return versionMap.getUnderLock(uid) instanceof IndexVersionValue indexed && indexed.isDocValuesUpdate() == false
+            ? indexed.seqNo
+            : SequenceNumbers.UNASSIGNED_SEQ_NO;
     }
 
     private static void readPreImage(DocValuesUpdate op, LeafReader reader, int docId, List<Field> fields) throws IOException {

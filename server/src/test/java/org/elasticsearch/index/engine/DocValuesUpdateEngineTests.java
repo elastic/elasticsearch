@@ -9,10 +9,14 @@
 
 package org.elasticsearch.index.engine;
 
+import org.apache.lucene.document.Field;
 import org.apache.lucene.document.SortedNumericDocValuesField;
+import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.SortedNumericDocValues;
+import org.apache.lucene.index.Term;
 import org.apache.lucene.util.Bits;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.bytes.BytesArray;
@@ -35,10 +39,12 @@ import org.elasticsearch.test.IndexSettingsModule;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.elasticsearch.index.engine.Engine.Operation.Origin.PRIMARY;
 import static org.elasticsearch.index.engine.Engine.Operation.Origin.REPLICA;
 import static org.elasticsearch.index.seqno.SequenceNumbers.UNASSIGNED_SEQ_NO;
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
@@ -127,6 +133,57 @@ public class DocValuesUpdateEngineTests extends EngineTestCase {
             recoverFromTranslog(recoveringEngine, translogHandler, Long.MAX_VALUE);
             recoveringEngine.refresh("test");
             assertThat(readCounterOfLiveDoc(recoveringEngine), equalTo(42L));
+        }
+    }
+
+    public void testInPlaceUpdateWritesPatchBeforeHistoryWitness() throws Exception {
+        // The committed born-soft-deleted history document is what recovery uses to mark the operation's sequence number as processed
+        // (restoreVersionMapAndCheckpointTracker), so it is the durability witness for the update. Writing it after the in-place patch
+        // keeps the invariant "history durable implies patch durable": a flush landing between the two Lucene writes can only persist the
+        // patch without the witness, a state recovery heals by replaying the operation as history-only. Writing it first instead can
+        // persist the witness without the patch, and recovery then skips the replay and drops an acknowledged update. Pin the ordering
+        // so a regression to history-first fails the build.
+        final SeqNoFieldMapper.SeqNoIndexOptions previous = seqNoIndexOptions;
+        seqNoIndexOptions = SeqNoFieldMapper.SeqNoIndexOptions.DOC_VALUES_ONLY;
+        try {
+            Settings settings = Settings.builder()
+                .put(IndexSettings.INDEX_GC_DELETES_SETTING.getKey(), "1h")
+                .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current())
+                .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
+                .put(IndexSettings.SEQ_NO_INDEX_OPTIONS_SETTING.getKey(), seqNoIndexOptions)
+                .put("index.disable_sequence_numbers", false)
+                .build();
+            IndexSettings columnarSettings = IndexSettingsModule.newIndexSettings("index", settings);
+            final List<String> luceneWrites = new CopyOnWriteArrayList<>();
+            final IndexWriterFactory recordingFactory = (directory, iwc) -> new IndexWriter(directory, iwc) {
+                @Override
+                public long updateDocValues(Term term, Field... updates) throws IOException {
+                    luceneWrites.add("patch");
+                    return super.updateDocValues(term, updates);
+                }
+
+                @Override
+                public long addDocument(Iterable<? extends IndexableField> doc) throws IOException {
+                    luceneWrites.add("history");
+                    return super.addDocument(doc);
+                }
+            };
+            try (
+                Store store = createStore();
+                InternalEngine engine = createEngine(columnarSettings, store, createTempDir(), NoMergePolicy.INSTANCE, recordingFactory)
+            ) {
+                LuceneDocument document = testDocument();
+                document.add(new SortedNumericDocValuesField("counter", 1));
+                ParsedDocument doc = testParsedDocument("1", null, document, new BytesArray("{}"));
+                engine.index(indexForDoc(doc));
+
+                luceneWrites.clear(); // ignore the Lucene writes from indexing the base document
+                engine.docValuesUpdate(primaryDocValuesUpdate("1", 42, UNASSIGNED_SEQ_NO, SequenceNumbers.UNASSIGNED_PRIMARY_TERM));
+
+                assertThat("the in-place patch must be written before the history witness", luceneWrites, contains("patch", "history"));
+            }
+        } finally {
+            seqNoIndexOptions = previous;
         }
     }
 

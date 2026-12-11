@@ -25,6 +25,7 @@ import org.elasticsearch.search.aggregations.support.ValuesSource;
 import org.elasticsearch.search.aggregations.support.ValuesSourceConfig;
 
 import java.io.IOException;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 
@@ -81,17 +82,22 @@ public class RangeHistogramAggregator extends AbstractHistogramAggregator {
         final BinaryDocValues values = FieldData.unwrapSingleton(valuesSource.bytesValues(aggCtx.getLeafReaderContext()));
         assert values != null : "unexpected multi-value binary doc values";
         final RangeType rangeType = valuesSource.rangeType();
+        final Comparator<RangeFieldMapper.Range> rangeOrder = Comparator.<RangeFieldMapper.Range>comparingDouble(
+            r -> rangeType.doubleValue(r.getFrom())
+        ).thenComparingDouble(r -> rangeType.doubleValue(r.getTo()));
         return new LeafBucketCollectorBase(sub, values) {
             @Override
             public void collect(int doc, long owningBucketOrd) throws IOException {
                 if (values.advanceExact(doc)) {
                     double previousKey = Double.NEGATIVE_INFINITY;
                     final List<RangeFieldMapper.Range> ranges = rangeType.decodeRanges(values.binaryValue());
+                    // Strict columnar indices store the ranges in source order, but skipping previousKey needs them sorted.
+                    ranges.sort(rangeOrder);
                     double previousFrom = Double.NEGATIVE_INFINITY;
                     for (RangeFieldMapper.Range range : ranges) {
                         final Double from = rangeType.doubleValue(range.getFrom());
-                        // The encoding should ensure that this assert is always true.
                         assert from >= previousFrom : "Start of range not >= previous start";
+                        previousFrom = from;
                         final Double to = rangeType.doubleValue(range.getTo());
                         final double effectiveFrom = (hardBounds != null && hardBounds.getMin() != null)
                             ? Double.max(from, hardBounds.getMin())

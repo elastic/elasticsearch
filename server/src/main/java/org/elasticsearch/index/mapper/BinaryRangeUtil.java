@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
@@ -28,7 +29,7 @@ public enum BinaryRangeUtil {
 
     ;
 
-    static BytesRef encodeIPRanges(Set<RangeFieldMapper.Range> ranges) throws IOException {
+    static BytesRef encodeIPRanges(Collection<RangeFieldMapper.Range> ranges) throws IOException {
         BytesStreamOutput out = new BytesStreamOutput(5 + (16 * 2) * ranges.size());
         out.writeVInt(ranges.size());
         for (RangeFieldMapper.Range range : ranges) {
@@ -58,10 +59,17 @@ public enum BinaryRangeUtil {
         Comparator<RangeFieldMapper.Range> fromComparator = Comparator.comparingLong(range -> ((Number) range.from).longValue());
         Comparator<RangeFieldMapper.Range> toComparator = Comparator.comparingLong(range -> ((Number) range.to).longValue());
         sortedRanges.sort(fromComparator.thenComparing(toComparator));
+        return writeLongRanges(sortedRanges);
+    }
 
-        BytesStreamOutput out = new BytesStreamOutput(5 + (9 * 2) * sortedRanges.size());
-        out.writeVInt(sortedRanges.size());
-        for (RangeFieldMapper.Range range : sortedRanges) {
+    /**
+     * Writes the ranges in the order given, keeping duplicates. Strict columnar indices write them in source
+     * order; everything else sorts and deduplicates them first.
+     */
+    static BytesRef writeLongRanges(Collection<RangeFieldMapper.Range> ranges) throws IOException {
+        BytesStreamOutput out = new BytesStreamOutput(5 + (9 * 2) * ranges.size());
+        out.writeVInt(ranges.size());
+        for (RangeFieldMapper.Range range : ranges) {
             byte[] encodedFrom = encodeLong(((Number) range.from).longValue());
             out.writeBytes(encodedFrom, encodedFrom.length);
             byte[] encodedTo = encodeLong(((Number) range.to).longValue());
@@ -79,10 +87,14 @@ public enum BinaryRangeUtil {
         Comparator<RangeFieldMapper.Range> fromComparator = Comparator.comparingDouble(range -> ((Number) range.from).doubleValue());
         Comparator<RangeFieldMapper.Range> toComparator = Comparator.comparingDouble(range -> ((Number) range.to).doubleValue());
         sortedRanges.sort(fromComparator.thenComparing(toComparator));
+        return writeDoubleRanges(sortedRanges);
+    }
 
-        BytesStreamOutput out = new BytesStreamOutput(5 + (8 * 2) * sortedRanges.size());
-        out.writeVInt(sortedRanges.size());
-        for (RangeFieldMapper.Range range : sortedRanges) {
+    /** Writes the ranges in the order given, keeping duplicates. */
+    static BytesRef writeDoubleRanges(Collection<RangeFieldMapper.Range> ranges) throws IOException {
+        BytesStreamOutput out = new BytesStreamOutput(5 + (8 * 2) * ranges.size());
+        out.writeVInt(ranges.size());
+        for (RangeFieldMapper.Range range : ranges) {
             byte[] encodedFrom = encodeDouble(((Number) range.from).doubleValue());
             out.writeBytes(encodedFrom, encodedFrom.length);
             byte[] encodedTo = encodeDouble(((Number) range.to).doubleValue());
@@ -142,10 +154,14 @@ public enum BinaryRangeUtil {
         Comparator<RangeFieldMapper.Range> fromComparator = Comparator.comparingDouble(range -> ((Number) range.from).floatValue());
         Comparator<RangeFieldMapper.Range> toComparator = Comparator.comparingDouble(range -> ((Number) range.to).floatValue());
         sortedRanges.sort(fromComparator.thenComparing(toComparator));
+        return writeFloatRanges(sortedRanges);
+    }
 
-        BytesStreamOutput out = new BytesStreamOutput(5 + (4 * 2) * sortedRanges.size());
-        out.writeVInt(sortedRanges.size());
-        for (RangeFieldMapper.Range range : sortedRanges) {
+    /** Writes the ranges in the order given, keeping duplicates. */
+    static BytesRef writeFloatRanges(Collection<RangeFieldMapper.Range> ranges) throws IOException {
+        BytesStreamOutput out = new BytesStreamOutput(5 + (4 * 2) * ranges.size());
+        out.writeVInt(ranges.size());
+        for (RangeFieldMapper.Range range : ranges) {
             byte[] encodedFrom = encodeFloat(((Number) range.from).floatValue());
             out.writeBytes(encodedFrom, encodedFrom.length);
             byte[] encodedTo = encodeFloat(((Number) range.to).floatValue());

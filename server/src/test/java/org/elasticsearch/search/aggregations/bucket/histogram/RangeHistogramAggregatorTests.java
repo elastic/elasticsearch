@@ -263,6 +263,49 @@ public class RangeHistogramAggregatorTests extends AggregatorTestCase {
 
     }
 
+    /** Strict columnar indices store the ranges in source order with duplicates, and each bucket still counts the document once. */
+    public void testMultipleRangesInSourceOrder() throws Exception {
+        RangeType rangeType = randomFrom(RangeType.LONG, RangeType.INTEGER, RangeType.DOUBLE, RangeType.FLOAT);
+        try (Directory dir = newDirectory(); RandomIndexWriter w = new RandomIndexWriter(random(), dir)) {
+            Document doc = new Document();
+            BytesRef encodedRange = rangeType.encodeRangesInOrder(
+                List.of(
+                    sourceOrderRange(rangeType, 22, 29), // bucket 20, 25
+                    sourceOrderRange(rangeType, 4, 13), // bucket 0, 5, 10
+                    sourceOrderRange(rangeType, 22, 29), // bucket 20, 25
+                    sourceOrderRange(rangeType, -3, 4), // bucket -5, 0
+                    sourceOrderRange(rangeType, 4, 13) // bucket 0, 5, 10
+                )
+            );
+            doc.add(new BinaryDocValuesField("field", encodedRange));
+            w.addDocument(doc);
+
+            HistogramAggregationBuilder aggBuilder = new HistogramAggregationBuilder("my_agg").field("field").interval(5);
+
+            try (IndexReader reader = w.getReader()) {
+                InternalHistogram histogram = searchAndReduce(reader, new AggTestConfig(aggBuilder, rangeField("field", rangeType)));
+                assertEquals(
+                    List.of(-5d, 0d, 5d, 10d, 15d, 20d, 25d),
+                    histogram.getBuckets().stream().map(InternalHistogram.Bucket::getKey).toList()
+                );
+                assertEquals(
+                    List.of(1L, 1L, 1L, 1L, 0L, 1L, 1L),
+                    histogram.getBuckets().stream().map(InternalHistogram.Bucket::getDocCount).toList()
+                );
+            }
+        }
+    }
+
+    private static RangeFieldMapper.Range sourceOrderRange(RangeType rangeType, int from, int to) {
+        return switch (rangeType) {
+            case LONG -> new RangeFieldMapper.Range(rangeType, (long) from, (long) to, true, true);
+            case INTEGER -> new RangeFieldMapper.Range(rangeType, from, to, true, true);
+            case DOUBLE -> new RangeFieldMapper.Range(rangeType, (double) from, (double) to, true, true);
+            case FLOAT -> new RangeFieldMapper.Range(rangeType, (float) from, (float) to, true, true);
+            default -> throw new AssertionError("unexpected range type [" + rangeType + "]");
+        };
+    }
+
     public void testMultipleRangesLotsOfOverlap() throws Exception {
         RangeType rangeType = RangeType.LONG;
         try (Directory dir = newDirectory(); RandomIndexWriter w = new RandomIndexWriter(random(), dir)) {

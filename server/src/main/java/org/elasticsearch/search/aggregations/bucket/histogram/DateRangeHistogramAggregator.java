@@ -35,6 +35,7 @@ import org.elasticsearch.search.aggregations.support.ValuesSourceConfig;
 
 import java.io.IOException;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiConsumer;
@@ -49,6 +50,11 @@ import static java.lang.Long.min;
  * @see Rounding
  */
 class DateRangeHistogramAggregator extends BucketsAggregator {
+
+    /** The order the ranges are encoded in, other than in strict columnar indices. */
+    private static final Comparator<RangeFieldMapper.Range> DATE_RANGE_ORDER = Comparator.<RangeFieldMapper.Range>comparingLong(
+        r -> (Long) r.getFrom()
+    ).thenComparingLong(r -> (Long) r.getTo());
 
     private final ValuesSource.Range valuesSource;
     private final DocValueFormat formatter;
@@ -129,11 +135,13 @@ class DateRangeHistogramAggregator extends BucketsAggregator {
                 if (values.advanceExact(doc)) {
                     long previousKey = Long.MIN_VALUE;
                     final List<RangeFieldMapper.Range> ranges = rangeType.decodeRanges(values.binaryValue());
+                    // Strict columnar indices store the ranges in source order, but skipping previousKey needs them sorted.
+                    ranges.sort(DATE_RANGE_ORDER);
                     long previousFrom = Long.MIN_VALUE;
                     for (RangeFieldMapper.Range range : ranges) {
                         Long from = (Long) range.getFrom();
-                        // The encoding should ensure that this assert is always true.
                         assert from >= previousFrom : "Start of range not >= previous start";
+                        previousFrom = from;
                         final Long to = (Long) range.getTo();
                         final long effectiveFrom = (hardBounds != null && hardBounds.getMin() != null)
                             ? max(from, hardBounds.getMin())

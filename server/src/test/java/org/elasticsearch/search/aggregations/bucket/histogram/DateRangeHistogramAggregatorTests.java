@@ -32,6 +32,7 @@ import java.io.IOException;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
+import java.util.List;
 import java.util.function.Consumer;
 
 import static java.util.Collections.singleton;
@@ -176,6 +177,46 @@ public class DateRangeHistogramAggregatorTests extends AggregatorTestCase {
 
             assertTrue(AggregationInspectionHelper.hasValue(histo));
         });
+    }
+
+    /**
+     * Strict columnar indices store the ranges in source order with duplicates, and each bucket still counts the document once.
+     */
+    public void testMultipleRangesInSourceOrder() throws Exception {
+        RangeFieldMapper.Range septemberRange = new RangeFieldMapper.Range(
+            RangeType.DATE,
+            asLong("2019-09-01T00:00:00"),
+            asLong("2019-09-30T23:59:59"),
+            true,
+            true
+        );
+        RangeFieldMapper.Range julyToAugustRange = new RangeFieldMapper.Range(
+            RangeType.DATE,
+            asLong("2019-07-15T00:00:00"),
+            asLong("2019-08-15T00:00:00"),
+            true,
+            true
+        );
+        BytesRef encoded = RangeType.DATE.encodeRangesInOrder(
+            List.of(septemberRange, julyToAugustRange, septemberRange, julyToAugustRange)
+        );
+        testCase(
+            Queries.ALL_DOCS_INSTANCE,
+            builder -> builder.calendarInterval(DateHistogramInterval.MONTH),
+            writer -> writer.addDocument(singleton(new BinaryDocValuesField(FIELD_NAME, encoded))),
+            histo -> {
+                assertEquals(3, histo.getBuckets().size());
+
+                assertEquals(asZDT("2019-07-01T00:00:00"), histo.getBuckets().get(0).getKey());
+                assertEquals(1, histo.getBuckets().get(0).getDocCount());
+
+                assertEquals(asZDT("2019-08-01T00:00:00"), histo.getBuckets().get(1).getKey());
+                assertEquals(1, histo.getBuckets().get(1).getDocCount());
+
+                assertEquals(asZDT("2019-09-01T00:00:00"), histo.getBuckets().get(2).getKey());
+                assertEquals(1, histo.getBuckets().get(2).getDocCount());
+            }
+        );
     }
 
     /*

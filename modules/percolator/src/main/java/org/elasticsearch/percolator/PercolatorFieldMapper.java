@@ -146,7 +146,12 @@ public class PercolatorFieldMapper extends FieldMapper {
             fieldType.queryBuilderField = queryBuilderField.fieldType();
             // Range field is of type ip, because that matches closest with BinaryRange field. Otherwise we would
             // have to introduce a new field type...
-            RangeFieldMapper rangeFieldMapper = createExtractedRangeFieldBuilder(RANGE_FIELD_NAME, RangeType.IP, context);
+            RangeFieldMapper rangeFieldMapper = createExtractedRangeFieldBuilder(
+                RANGE_FIELD_NAME,
+                RangeType.IP,
+                context,
+                indexSettings.getIndexVersionCreated()
+            );
             fieldType.rangeField = rangeFieldMapper.fieldType();
             NumberFieldMapper minimumShouldMatchFieldMapper = createMinimumShouldMatchField(context, indexSettings);
             fieldType.minimumShouldMatchField = minimumShouldMatchFieldMapper.fieldType();
@@ -179,8 +184,13 @@ public class PercolatorFieldMapper extends FieldMapper {
             return builder.build(context);
         }
 
-        static RangeFieldMapper createExtractedRangeFieldBuilder(String name, RangeType rangeType, MapperBuilderContext context) {
-            RangeFieldMapper.Builder builder = new RangeFieldMapper.Builder(name, rangeType, true);
+        static RangeFieldMapper createExtractedRangeFieldBuilder(
+            String name,
+            RangeType rangeType,
+            MapperBuilderContext context,
+            IndexVersion indexCreatedVersion
+        ) {
+            RangeFieldMapper.Builder builder = new RangeFieldMapper.Builder(name, rangeType, true, indexCreatedVersion);
             // For now no doc values, because in processQuery(...) only the Lucene range fields get added:
             builder.docValues(false);
             return builder.build(context);

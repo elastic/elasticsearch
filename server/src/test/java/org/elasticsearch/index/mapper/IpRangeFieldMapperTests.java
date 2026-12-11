@@ -13,8 +13,12 @@ import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.network.InetAddresses;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.Tuple;
+import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.junit.AssumptionViolatedException;
@@ -27,6 +31,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -240,6 +245,31 @@ public class IpRangeFieldMapperTests extends RangeFieldMapperTests {
         );
         // the fields API reads _source and keeps the CIDR notation
         assertThat(FieldTypeTestCase.fetchSourceValue(mapperService.fieldType("field"), "10.0.0.0/8"), equalTo(List.of("10.0.0.0/8")));
+    }
+
+    /** In a strict columnar index the doc values keep the ranges in source order, duplicates included. */
+    public void testColumnarKeepsArrayOrder() throws IOException {
+        Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
+        MapperService mapperService = createMapperService(
+            IndexVersions.COLUMNAR_RANGE_ARRAY_ORDER,
+            settings,
+            fieldMapping(this::minimalMapping)
+        );
+        List<Object> ranges = List.of(
+            "192.168.0.0/24",
+            Map.of("gte", "10.0.0.1", "lte", "10.0.0.5"),
+            Map.of("gte", "::1", "lte", "::2"),
+            "192.168.0.0/24"
+        );
+        assertThat(
+            docValueFields(mapperService, ranges, null),
+            contains(
+                Map.of("gte", "192.168.0.0", "lte", "192.168.0.255"),
+                Map.of("gte", "10.0.0.1", "lte", "10.0.0.5"),
+                Map.of("gte", "::1", "lte", "::2"),
+                Map.of("gte", "192.168.0.0", "lte", "192.168.0.255")
+            )
+        );
     }
 
     @Override

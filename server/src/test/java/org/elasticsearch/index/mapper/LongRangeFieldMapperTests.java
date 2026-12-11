@@ -9,7 +9,13 @@
 
 package org.elasticsearch.index.mapper;
 
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Tuple;
+import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.junit.AssumptionViolatedException;
 
@@ -17,7 +23,9 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.equalTo;
 
 public class LongRangeFieldMapperTests extends RangeFieldMapperTests {
 
@@ -72,6 +80,38 @@ public class LongRangeFieldMapperTests extends RangeFieldMapperTests {
             docValueFields(mapperService, ranges, null),
             containsInAnyOrder(Map.of("gte", 10L, "lte", 20L), Map.of("gte", 2L, "lte", 4L))
         );
+    }
+
+    /** An exclusive bound comes back inclusive, as it is stored, but in its place in the array. */
+    public void testColumnarKeepsArrayOrder() throws IOException {
+        MapperService mapperService = columnarMapperService(IndexVersions.COLUMNAR_RANGE_ARRAY_ORDER);
+        assertThat(
+            syntheticSource(mapperService.documentMapper(), b -> b.array("field", COLUMNAR_RANGES)),
+            equalTo("{\"field\":[{\"gte\":10,\"lte\":20},{\"gte\":2,\"lte\":4},{\"gte\":10,\"lte\":20}]}")
+        );
+        assertThat(
+            docValueFields(mapperService, List.of(COLUMNAR_RANGES), null),
+            contains(Map.of("gte", 10L, "lte", 20L), Map.of("gte", 2L, "lte", 4L), Map.of("gte", 10L, "lte", 20L))
+        );
+    }
+
+    /** An index created before {@link IndexVersions#COLUMNAR_RANGE_ARRAY_ORDER} keeps returning the ranges sorted and deduplicated. */
+    public void testColumnarBeforeArrayOrderSortsValues() throws IOException {
+        MapperService mapperService = columnarMapperService(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_RANGE_ARRAY_ORDER));
+        assertThat(
+            syntheticSource(mapperService.documentMapper(), b -> b.array("field", COLUMNAR_RANGES)),
+            equalTo("{\"field\":[{\"gte\":2,\"lte\":4},{\"gte\":10,\"lte\":20}]}")
+        );
+    }
+
+    private static final Object[] COLUMNAR_RANGES = new Object[] {
+        Map.of("gte", 10, "lte", 20),
+        Map.of("gt", 1, "lt", 5),
+        Map.of("gte", 10, "lte", 20) };
+
+    private MapperService columnarMapperService(IndexVersion version) throws IOException {
+        Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
+        return createMapperService(version, settings, fieldMapping(this::minimalMapping));
     }
 
     @Override

@@ -12,14 +12,18 @@ import org.apache.lucene.index.DocValuesSkipper;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.PointValues;
+import org.apache.lucene.search.DocIdSet;
+import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.LeafCollector;
 import org.apache.lucene.search.Scorable;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.SortedNumericSelector;
 import org.apache.lucene.search.SortedNumericSortField;
+import org.apache.lucene.util.DocIdSetBuilder;
 import org.apache.lucene.util.IntroSelector;
 import org.apache.lucene.util.IntroSorter;
+import org.apache.lucene.util.IntsRef;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -111,6 +115,11 @@ final class BatchedTopNCollector implements TopNCollector {
         public void collect(int doc) {
             batch[batchSize++] = doc;
         }
+
+        @Override
+        public DocIdSetIterator competitiveIterator() throws IOException {
+            return competitiveDocs == null ? null : competitiveDocs.iterator();
+        }
     };
 
     private LuceneScorer scorer;
@@ -127,6 +136,20 @@ final class BatchedTopNCollector implements TopNCollector {
     private long scorerMatches;
     @Nullable
     private BlockSkipper blockSkipper;
+    /**
+     * The points of the field in the current leaf when they prune it, or {@code null}. A field with a doc values skipper is
+     * pruned by {@link #blockSkipper} instead.
+     */
+    @Nullable
+    private PointValues points;
+    /**
+     * The documents of the leaf whose value can beat {@link #competitiveBound}, or {@code null} for all of them.
+     */
+    @Nullable
+    private DocIdSet competitiveDocs;
+    private long competitiveCost;
+    private long competitiveBound;
+    private boolean hasCompetitiveBound;
 
     private final Selector selector = new Selector();
     private final Sorter sorter = new Sorter();
@@ -207,6 +230,9 @@ final class BatchedTopNCollector implements TopNCollector {
             }
         }
         int numDocs = skipBlocks(scorer);
+        if (points != null) {
+            updateCompetitiveDocs();
+        }
         if (scorer.isDone() == false) {
             scorer.scoreNextRange(leafCollector, leaf.reader().getLiveDocs(), numDocs);
         }
@@ -228,6 +254,10 @@ final class BatchedTopNCollector implements TopNCollector {
             reader = null;
             leaf = scorer.leafReaderContext();
             leafSortedOnKey = sortedOnKey(leaf.reader());
+            points = pruningPoints(leaf.reader());
+            competitiveDocs = null;
+            competitiveCost = leaf.reader().maxDoc();
+            hasCompetitiveBound = false;
         }
         if (hasBound() && cannotBeatBound(leaf.reader())) {
             scorer.markAsDone();
@@ -344,6 +374,91 @@ final class BatchedTopNCollector implements TopNCollector {
             blockSkipper = new BlockSkipper(scorer, field, missingFirst);
         }
         return blockSkipper.skip(ascending ? Long.MIN_VALUE : bound, ascending ? bound : Long.MAX_VALUE, RANGE);
+    }
+
+    /**
+     * The points of the field in a leaf, if they can prune it: the field has no skipper and documents without a value
+     * can't beat a bound.
+     */
+    @Nullable
+    private PointValues pruningPoints(LeafReader reader) throws IOException {
+        if (hasPoints == false || reader.getDocValuesSkipper(field) != null) {
+            return null;
+        }
+        PointValues values = reader.getPointValues(field);
+        if (values == null || (missingFirst && values.getDocCount() != reader.maxDoc())) {
+            return null;
+        }
+        return values;
+    }
+
+    /**
+     * Narrows the documents of the leaf to those whose value can beat the bound, like Lucene's numeric comparators: only
+     * when the bound changed and the points estimate cuts the current documents at least 8 times.
+     */
+    private void updateCompetitiveDocs() throws IOException {
+        if (hasBound() == false) {
+            return;
+        }
+        long bound = value(effectiveBoundKey());
+        if (hasCompetitiveBound && bound == competitiveBound) {
+            return;
+        }
+        hasCompetitiveBound = true;
+        competitiveBound = bound;
+        long min = ascending ? Long.MIN_VALUE : bound;
+        long max = ascending ? bound : Long.MAX_VALUE;
+        DocIdSetBuilder builder = new DocIdSetBuilder(leaf.reader().maxDoc());
+        PointValues.IntersectVisitor visitor = new PointValues.IntersectVisitor() {
+            private DocIdSetBuilder.BulkAdder adder;
+
+            @Override
+            public void grow(int count) {
+                adder = builder.grow(count);
+            }
+
+            @Override
+            public void visit(int docID) {
+                adder.add(docID);
+            }
+
+            @Override
+            public void visit(int docID, byte[] packedValue) {
+                long value = LongPoint.decodeDimension(packedValue, 0);
+                if (value >= min && value <= max) {
+                    adder.add(docID);
+                }
+            }
+
+            @Override
+            public void visit(DocIdSetIterator iterator) throws IOException {
+                adder.add(iterator);
+            }
+
+            @Override
+            public void visit(IntsRef ref) {
+                adder.add(ref);
+            }
+
+            @Override
+            public PointValues.Relation compare(byte[] minPackedValue, byte[] maxPackedValue) {
+                long cellMin = LongPoint.decodeDimension(minPackedValue, 0);
+                long cellMax = LongPoint.decodeDimension(maxPackedValue, 0);
+                if (cellMin > max || cellMax < min) {
+                    return PointValues.Relation.CELL_OUTSIDE_QUERY;
+                }
+                if (cellMin < min || cellMax > max) {
+                    return PointValues.Relation.CELL_CROSSES_QUERY;
+                }
+                return PointValues.Relation.CELL_INSIDE_QUERY;
+            }
+        };
+        if (PointValues.isEstimatedPointCountGreaterThanOrEqualTo(visitor, points.getPointTree(), competitiveCost >>> 3)) {
+            return;
+        }
+        points.intersect(visitor);
+        competitiveDocs = builder.build();
+        competitiveCost = competitiveDocs.iterator().cost();
     }
 
     /**

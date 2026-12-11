@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
@@ -89,6 +90,7 @@ import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
 import org.elasticsearch.xpack.esql.action.EsqlQueryTask;
 import org.elasticsearch.xpack.esql.action.ExternalPlanningReservation;
+import org.elasticsearch.xpack.esql.action.QueryCpuCap;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
@@ -96,6 +98,7 @@ import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.datasources.ExternalIoExecutors;
+import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.OperatorFactoryRegistry;
@@ -319,6 +322,12 @@ public class ComputeService {
     private final ExternalWorkerReadiness externalWorkerReadiness;
     private final BatchIndexingEnabled batchIndexingEnabled;
     private final EscfBulkService escfBulkService;
+    /**
+     * {@link ExternalSourceSettings#MAX_QUERY_CPU_TIME} in nanoseconds, tracked live, or {@code -1} for no cap. A node reads it for
+     * itself: a data node enforces the cap on its own execution CPU with the value of its own cluster settings, which every node
+     * of a cluster agrees on once a settings update is applied.
+     */
+    private volatile long maxQueryCpuNanos = -1;
 
     @SuppressWarnings("this-escape")
     public ComputeService(
@@ -362,6 +371,13 @@ public class ComputeService {
             .initializeAndWatch(
                 GROK_WATCHDOG_MAX_EXECUTION_TIME,
                 timeValue -> grokMatcherWatchdog.set(MatcherWatchdog.newInstance(timeValue.millis()))
+            );
+        // Seeded from the node settings when federation is unregistered (the key is unknown to ClusterSettings then) and watched
+        // otherwise, like the other dynamic external-source settings.
+        this.clusterService.getClusterSettings()
+            .initializeAndWatchIfRegistered(
+                ExternalSourceSettings.MAX_QUERY_CPU_TIME,
+                cap -> maxQueryCpuNanos = cap.nanos() > 0 ? cap.nanos() : -1
             );
         this.dataNodeComputeHandler = new DataNodeComputeHandler(
             this,
@@ -1985,13 +2001,17 @@ public class ComputeService {
                 new QueryLoad()
             );
             updateShardCountForCoordinatorOnlyQuery(execInfo);
-            try (var computeListener = new ComputeListener(cancelQueryOnFailure, listener.map(completionInfo -> {
+            final AtomicReference<Releasable> trackedCpu = new AtomicReference<>();
+            try (var computeListener = new ComputeListener(cancelQueryOnFailure, ActionListener.runBefore(listener, () -> {
+                Releasables.close(trackedCpu.get());
+            }).map(completionInfo -> {
                 updateExecutionInfoAfterCoordinatorOnlyQuery(execInfo, exchangeSinkSupplier == null);
                 if (exchangeSinkSupplier == null) {
                     failIfAllShardsFailedUnlessStreamed(execInfo, collectedPages, streamPublisher);
                 }
                 return new Result(resolvedPlan.output(), collectedPages, null, configuration, completionInfo, execInfo, null);
             }), execInfo::addFailedWork)) {
+                trackedCpu.set(execInfo.trackPhaseCpu(computeListener::executionCpuNanosSoFar));
                 runCompute(
                     rootTask,
                     computeContext,
@@ -2234,7 +2254,13 @@ public class ComputeService {
     ) {
         List<Attribute> outputAttributes = resolvedPlan.output();
         var exchangeSource = new ExchangeSourceHandler(configuration.pragmas().exchangeBufferSize(), searchExecutor);
-        listener = ActionListener.runBefore(listener, () -> exchangeService.removeExchangeSourceHandler(sessionId));
+        // what every group and the drivers of this node report to is what the cap on the CPU of the query adds up while this runs
+        final AtomicReference<Releasable> trackedCpu = new AtomicReference<>();
+        listener = ActionListener.runBefore(listener, () -> {
+            exchangeService.removeExchangeSourceHandler(sessionId);
+            // closed once the phase is over: its CPU stays in the query, and the execution info stops holding the compute listener
+            Releasables.close(trackedCpu.get());
+        });
         exchangeService.addExchangeSourceHandler(sessionId, exchangeSource);
         try (var computeListener = new ComputeListener(cancelQueryOnFailure, listener.delegateFailureAndWrap((l, completionInfo) -> {
             if (exchangeSinkSupplier == null) {
@@ -2269,6 +2295,7 @@ public class ComputeService {
                 planTimeProfile,
                 computeListener.acquireCompute()
             );
+            trackedCpu.set(execInfo.trackPhaseCpu(computeListener::executionCpuNanosSoFar));
             // Dispatch to each data node with its assigned splits
             dataNodeComputeHandler.startExternalComputeOnDataNodes(
                 sessionId,
@@ -2617,6 +2644,10 @@ public class ComputeService {
             // DF producer/I/O reach QueryLoad only through this target; passing raw computeLoad
             // would charge the shard/no-shard inner target and omit the time from the query report.
             var externalCompute = new LocalExecutionPlanner.ExternalComputeContext(context.queryId(), outsideDrivers, outsideDrivers);
+            // the cap reads the CPU from the status of the drivers, which a pragma must not be able to postpone
+            final Configuration driversConfiguration = cpuCapNanos(context, readsExternal) > 0
+                ? context.configuration().withStatusIntervalAtMostDefault()
+                : context.configuration();
             LocalExecutionPlanner planner = new LocalExecutionPlanner(
                 context.sessionId(),
                 context.clusterAlias(),
@@ -2624,7 +2655,7 @@ public class ComputeService {
                 queryBigArrays,
                 queryBlockFactory,
                 clusterService.getSettings(),
-                context.configuration(),
+                driversConfiguration,
                 context.exchangeSourceSupplier(),
                 context.exchangeSinkSupplier(),
                 enrichLookupService,
@@ -2798,6 +2829,29 @@ public class ComputeService {
             if (running != null && running.load() == queryLoad) {
                 TaskLoadAttribution.chargeSoFar(running, System.nanoTime());
             }
+            final AtomicReference<ElasticsearchStatusException> capFailure = new AtomicReference<>();
+            final QueryCpuCap.Watcher capWatcher = cpuCapWatcher(context, drivers, readsExternal, capFailure);
+            if (capWatcher != null) {
+                // Closed before the result is delivered, so that the drivers are not counted again once they are in the baseline of
+                // the query. A cancel that the cap caused fails the compute with the cap, not with the cancel.
+                final EsqlExecutionInfo capExecInfo = context.executionInfo();
+                driverListener = ActionListener.runBefore(driverListener.delegateResponse((l, e) -> {
+                    ElasticsearchStatusException exceeded = capFailure.get();
+                    if (exceeded == null) {
+                        l.onFailure(e);
+                        return;
+                    }
+                    // The cancel the cap caused is expected; any other failure of the compute is kept as the cause of the cap
+                    if (e != exceeded && ExceptionsHelper.unwrap(e, TaskCancelledException.class) == null) {
+                        exceeded.addSuppressed(e);
+                    }
+                    // Recorded only now that the compute fails with it: the drivers can have finished before the cancel
+                    if (capExecInfo != null) {
+                        capExecInfo.recordCpuCapExceeded(exceeded);
+                    }
+                    l.onFailure(exceeded);
+                }), capWatcher::close);
+            }
             driverRunner.executeDrivers(task, drivers, driverExecutor, ActionListener.releaseAfter(driverListener, () -> {
                 if (hookExecInfo != null) {
                     for (BooleanSupplier hook : registeredStopHooks) {
@@ -2808,6 +2862,9 @@ public class ComputeService {
                     Releasables.close(drivers);
                 }
             }));
+            if (capWatcher != null) {
+                capWatcher.start(threadPool, driversConfiguration.pragmas().statusInterval());
+            }
         } catch (Exception e) {
             computePart.close();
             if (context.description().equals(DATA_DESCRIPTION)) {
@@ -3112,6 +3169,57 @@ public class ComputeService {
                 new ComputeGroupTaskRequest(parentTask.taskInfo(transportService.getLocalNode().getId(), false).taskId(), description)
             );
         }
+    }
+
+    /** The cap on the CPU time of a query that reads an external source, in nanoseconds, or {@code -1} for none. */
+    long maxQueryCpuNanos() {
+        return maxQueryCpuNanos;
+    }
+
+    /** The CPU cap of the query that {@code context} computes for: the one of its execution info, else the node's. 0 when none applies. */
+    private long cpuCapNanos(ComputeContext context, boolean hasExternalSource) {
+        if (context.cpuCap() != null) {
+            return context.cpuCap().nanos();
+        }
+        EsqlExecutionInfo executionInfo = context.executionInfo();
+        boolean external = hasExternalSource || (executionInfo != null && executionInfo.externalSource());
+        long cap = executionInfo != null ? executionInfo.cpuCapNanos() : maxQueryCpuNanos;
+        return external ? Math.max(cap, 0L) : 0L;
+    }
+
+    /**
+     * Watches the drivers of a compute for the cap on the CPU time of a query, or returns {@code null} if the compute is not
+     * watched: no cap is set, or the compute does not read an external source. A compute on the coordinator reads the cap the query
+     * started with, from its execution info, and counts what the query used outside these drivers (planning, split discovery and the
+     * computes that have finished); a compute on a data node has no execution info, reads the cap from its own settings and counts
+     * nothing outside its drivers, so it fires only when this node alone proves that the query exceeded the cap.
+     * <p>
+     * When the cap is exceeded the drivers are cancelled, the compute fails with the failure of the cap whatever the drivers
+     * reported, and the query fails with it: the failure of a compute cancels the query.
+     *
+     * @param failure set to the failure of the cap when it is exceeded
+     */
+    private QueryCpuCap.Watcher cpuCapWatcher(
+        ComputeContext context,
+        List<Driver> drivers,
+        boolean hasExternalSource,
+        AtomicReference<ElasticsearchStatusException> failure
+    ) {
+        EsqlExecutionInfo executionInfo = context.executionInfo();
+        long cap = cpuCapNanos(context, hasExternalSource);
+        if (cap <= 0) {
+            return null;
+        }
+        LongSupplier baseline = context.cpuCap() != null ? context.cpuCap().baselineNanos()
+            : executionInfo != null ? executionInfo::cpuBaselineNanos
+            : () -> 0L;
+        return new QueryCpuCap.Watcher(cap, baseline, drivers, exceeded -> {
+            failure.set(exceeded);
+            LOGGER.debug("cancelling the drivers of [{}]: {}", context.description(), exceeded.getMessage());
+            for (Driver driver : drivers) {
+                driver.cancel(exceeded.getMessage());
+            }
+        });
     }
 
     public EsqlFlags createFlags() {

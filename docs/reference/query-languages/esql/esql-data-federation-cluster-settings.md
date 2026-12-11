@@ -1,6 +1,6 @@
 ---
 navigation_title: "Cluster settings"
-description: "Reference for ES|QL Data Federation cluster settings. Tune object limits, control request concurrency, and adjust file discovery and caching."
+description: "Reference for ES|QL Data Federation cluster settings. Tune object limits, cap query CPU time, control request concurrency, and adjust file discovery and caching."
 applies_to:
   stack: preview 9.6+, experimental =9.5
   serverless: unavailable
@@ -10,7 +10,7 @@ products:
 
 # Configure cluster settings for {{esql}} Data Federation
 
-Use these cluster settings to configure {{esql}} Data Federation, including its limits, concurrency, authentication, caching, and query defaults. For general guidance on how to apply cluster settings across deployment types, refer to [configure Elasticsearch](docs-content://deploy-manage/stack-settings.md).
+Use these cluster settings to configure {{esql}} Data Federation, including its limits, the CPU time of a query, concurrency, authentication, caching, and query defaults. For general guidance on how to apply cluster settings across deployment types, refer to [configure Elasticsearch](docs-content://deploy-manage/stack-settings.md).
 
 Each setting is labeled Static or Dynamic. You can update a dynamic setting on a running cluster. A static setting takes effect after a node restart.
 
@@ -164,6 +164,33 @@ $$$esql-external-schema-max-fields$$$
     - **Valid values:** `1` to `100000`
 
     The same limit applies to the number of columns a dataset declares with `mappings`, and to the width of the schema merged from all files under `schema_resolution: union_by_name`. With `dynamic: false`, a declared schema is held to the limit by its number of declared columns rather than by the width of the files it reads, since only the declared columns are read. Parquet files wider than 100,000 columns can still be refused, because the planner reads a footer at that limit to check the declared types. With `dynamic: true`, each file's inferred schema is held to the limit as well.
+
+## Query CPU limit
+
+This setting limits how much CPU time a single query over an external source can use.
+
+$$$esql-external-max-query-cpu-time$$$
+
+`esql.external.max_query_cpu_time` {applies_to}`stack: preview 9.7+`
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Maximum CPU time of one query that reads an external source. The limit counts all the CPU time that the query is billed for, across every node: planning, split discovery, query execution, and reading data. A query that exceeds the limit is cancelled and isn't billed. The error names this setting and the limit. Enforcement is best effort, so a query can run past the limit before {{es}} notices.
+
+    - **Default:** `-1`
+    - **Valid values:** A time value, such as `120s`. `-1` and `0` mean no limit.
+
+$$$esql-external-max-query-cpu-time-enforcement$$$
+
+:::{dropdown} How the limit is enforced
+{{es}} enforces the limit from measured CPU time only, which is never more than the CPU time spent. A query that stays under the limit is never cancelled. {{es}} checks the limit in three places:
+
+- After planning. A query whose planning alone exceeds the limit fails before it reads anything.
+- On each data node, while it reads. The node uses the value of the setting on that node, and fails its part of the query when its own CPU time alone exceeds the limit.
+- On the coordinating node. It adds up planning, split discovery, its own CPU time, and the CPU time of the data nodes that have finished. A data node reports its CPU time only when it finishes or fails, so a query that spreads over many nodes, none of which exceeds the limit alone, is cancelled late.
+
+The CPU time of the sub-plans of a query, such as those of `INLINE STATS` or `FORK`, counts toward the limit once the sub-plan runs on the coordinating node or reads an external source, including sub-plans that have finished. Sub-plans that read indices on data nodes, and the steps that merge the results of nested sub-plans, aren't added. The step that merges the results of the sub-plans is checked against the CPU time of those sub-plans plus its own.
+
+{{es}} checks CPU time once per second, so a query that runs for less than a second can complete without being checked. A query that runs on many threads can exceed the limit by the CPU time that all of those threads spend in that second. A node whose operating system doesn't provide thread CPU time measures nothing, so the limit doesn't apply on that node. For testing, the `status_interval` query pragma shortens the check interval. While a limit is set, a longer value is ignored.
+
+:::
 
 ## Authentication
 

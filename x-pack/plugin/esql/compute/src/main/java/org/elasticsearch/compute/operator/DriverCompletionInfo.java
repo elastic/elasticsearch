@@ -666,6 +666,14 @@ public record DriverCompletionInfo(
             this.warnings.addAll(info.warnings);
         }
 
+        /**
+         * The CPU accumulated so far that is billed for execution: the thread CPU of the drivers and the CPU of the format readers.
+         * Read without finishing, while more work can still be added.
+         */
+        public long executionCpuNanos() {
+            return cpuNanos.get() + readCpuNanos.get();
+        }
+
         /** Whether any work accumulated so far was partial. */
         public boolean partial() {
             return partial.get();

@@ -209,3 +209,7 @@ The [`esql.external.max_discovered_files`](esql-data-federation-cluster-settings
 Each 1,000 objects listed costs at least one `LIST` request. `esql.external.max_listed_objects` applies to each listing, and not every discovery path checks it, so treat it as a brake on runaway listings rather than a budget.
 
 `esql.external.max_concurrent_requests` isn't a cost limit. It caps how many requests each node has in flight at once, not how many it sends.
+
+### CPU time limit [s3-cpu-limit]
+
+The [`esql.external.max_query_cpu_time`](esql-data-federation-cluster-settings.md#esql-external-max-query-cpu-time) cluster setting caps the CPU time that one query over an external source can use, and cancels a query that exceeds it. It limits CPU time, not the requests {{es}} sends to S3 or the bytes it reads, so treat it as a brake on runaway queries rather than a cost budget.

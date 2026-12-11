@@ -29,6 +29,7 @@ import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.ExternalPlanningReservation;
+import org.elasticsearch.xpack.esql.action.QueryCpuCap;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerSettings;
 import org.elasticsearch.xpack.esql.analysis.PreAnalyzer;
 import org.elasticsearch.xpack.esql.analysis.Verifier;
@@ -533,13 +534,15 @@ public class PlanExecutor {
     /**
      * How a query ended, from the exception it ended with, which is {@code null} for a query that succeeded: a
      * {@link TaskCancelledException} anywhere in the cause chain means it was cancelled, whatever cancelled it (the user, the task
-     * management API, the expiry of an async query), and any other exception that it failed.
+     * management API, the expiry of an async query), and any other exception that it failed. A query that was cut because it exceeded
+     * the cap on its CPU time ({@link QueryCpuCap}) is cancelled as well, although its failure is not a cancellation: it did not
+     * deliver its results and is not billed.
      */
     public static QueryMetricsListener.Outcome outcomeOf(@Nullable Throwable failure) {
         if (failure == null) {
             return QueryMetricsListener.Outcome.SUCCESS;
         }
-        return ExceptionsHelper.unwrap(failure, TaskCancelledException.class) != null
+        return ExceptionsHelper.unwrap(failure, TaskCancelledException.class) != null || QueryCpuCap.isExceeded(failure)
             ? QueryMetricsListener.Outcome.CANCELLED
             : QueryMetricsListener.Outcome.FAILED;
     }

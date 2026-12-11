@@ -51,6 +51,7 @@ import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryAction;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryRequest;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryRequestTask;
+import org.elasticsearch.xpack.esql.action.QueryCpuCap;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerSettings;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -430,6 +431,8 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
             }
         };
 
+        // The whole query is held to the cap it started with
+        executionInfo.cpuCapNanos(computeService.maxQueryCpuNanos());
         planExecutor.esql(
             request,
             sessionId,
@@ -524,8 +527,10 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                     QueryMetricsListener.Outcome.SUCCESS
                 );
                 listener.onResponse(ActionResponse.Empty.INSTANCE);
-            }, ex -> {
+            }, failure -> {
                 computeDone.set(true);
+                // A query that was cut by the cap on its CPU time is reported with the failure that names the cap
+                Exception ex = QueryCpuCap.resolve(failure, executionInfo);
                 transportEsqlQueryAction.recordCCSTelemetry(task, executionInfo, request, ex);
                 transportEsqlQueryAction.collectMetricsOnce(
                     metricsCollected,

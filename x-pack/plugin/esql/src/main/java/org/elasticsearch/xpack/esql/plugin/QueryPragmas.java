@@ -419,6 +419,17 @@ public final class QueryPragmas implements Writeable {
     }
 
     /**
+     * These pragmas with a status interval that is at most {@link Driver#DEFAULT_STATUS_INTERVAL}. The query CPU cap of an external
+     * source reads the CPU from that status, so a pragma must not be able to postpone its checks.
+     */
+    public QueryPragmas withStatusIntervalAtMostDefault() {
+        if (statusInterval().compareTo(Driver.DEFAULT_STATUS_INTERVAL) <= 0) {
+            return this;
+        }
+        return new QueryPragmas(Settings.builder().put(settings).put(STATUS_INTERVAL.getKey(), Driver.DEFAULT_STATUS_INTERVAL).build());
+    }
+
+    /**
      * Returns the maximum number of workers for enrich lookup. A higher number of workers reduces latency but increases cluster load.
      * Defaults to 1.
      */

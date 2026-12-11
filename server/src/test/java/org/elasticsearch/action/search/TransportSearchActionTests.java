@@ -80,7 +80,6 @@ import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.query.InnerHitBuilder;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
@@ -2623,7 +2622,6 @@ public class TransportSearchActionTests extends ESTestCase {
     }
 
     public void testValidateAndResolveSearchSliceRoutingRequiresSliceWhenEnabled() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         SearchRequest request = new SearchRequest("slice-enabled-index");
         IndexMetadata metadata = IndexMetadata.builder("slice-enabled-index")
             .settings(
@@ -2646,7 +2644,6 @@ public class TransportSearchActionTests extends ESTestCase {
     }
 
     public void testValidateAndResolveSearchSliceRoutingRejectsRoutingWhenSliceEnabled() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         SearchRequest request = new SearchRequest("slice-enabled-index");
         request.routing("r1");
         IndexMetadata metadata = IndexMetadata.builder("slice-enabled-index")
@@ -2670,7 +2667,6 @@ public class TransportSearchActionTests extends ESTestCase {
     }
 
     public void testValidateAndResolveSearchSliceRoutingAcceptsSliceWhenDisabled() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         SearchRequest request = new SearchRequest("slice-disabled-index");
         request.searchSlice("s1");
         IndexMetadata metadata = IndexMetadata.builder("slice-disabled-index")
@@ -2691,7 +2687,6 @@ public class TransportSearchActionTests extends ESTestCase {
     }
 
     public void testValidateAndResolveSearchSliceRoutingAcceptsMixedTargets() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         SearchRequest request = new SearchRequest("slice-enabled-index", "slice-disabled-index");
         request.routing("s1,s2");
         request.searchSlice("s1,s2");
@@ -2720,7 +2715,6 @@ public class TransportSearchActionTests extends ESTestCase {
     }
 
     public void testValidateAndResolveSearchSliceRoutingAllowsSliceForRemoteResolution() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         SearchRequest request = new SearchRequest("remote:idx");
         request.routing("s1");
         request.searchSlice("s1");
@@ -2730,7 +2724,6 @@ public class TransportSearchActionTests extends ESTestCase {
     }
 
     public void testValidateAndResolveSearchSliceRoutingRequiresSliceForPitWhenSliceEnabled() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         SearchRequest request = new SearchRequest("slice-enabled-index").source(
             new SearchSourceBuilder().pointInTimeBuilder(new PointInTimeBuilder(BytesArray.EMPTY))
         );
@@ -2754,7 +2747,6 @@ public class TransportSearchActionTests extends ESTestCase {
     }
 
     public void testValidateAndResolveSearchSliceRoutingKeepsSliceRoutingForPit() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         SearchRequest request = new SearchRequest("slice-enabled-index").source(
             new SearchSourceBuilder().pointInTimeBuilder(new PointInTimeBuilder(BytesArray.EMPTY))
         );
@@ -2934,7 +2926,6 @@ public class TransportSearchActionTests extends ESTestCase {
     }
 
     public void testIgnoreIndicesWithoutSlices() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         final ProjectId projectId = randomProjectIdOrDefault();
         final ProjectMetadata.Builder project = ProjectMetadata.builder(projectId);
         for (String index : List.of("sliced", "plain")) {

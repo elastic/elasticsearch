@@ -14,9 +14,6 @@ import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SortedDocValues;
-import org.apache.lucene.search.ScoreDoc;
-import org.apache.lucene.search.TopDocs;
-import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.lucene.index.SequentialStoredFieldsLeafReader;
@@ -37,7 +34,6 @@ import org.elasticsearch.transport.Transports;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Comparator;
 import java.util.List;
 
 /**
@@ -88,13 +84,13 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
         this.singleConsumer = singleConsumer;
         this.parallelArray = new ParallelArray(this.searchBatchSize, columnarId);
         this.lastSeenSeqNo = fromSeqNo - 1;
-        final TopDocs topDocs = nextTopDocs();
-        this.maxDocIndex = topDocs.scoreDocs.length;
+        final SeqNoBatchCollector.SeqNoBatch batch = nextBatch();
+        this.maxDocIndex = batch.size();
         this.syntheticVectorPatchLoader = mapperService.mappingLookup().syntheticVectorsLoader(null);
         RoutingFieldMapper routingMapper = (RoutingFieldMapper) mapperService.mappingLookup().getMapper(RoutingFieldMapper.NAME);
         boolean routingStoredAsDocValues = routingMapper != null && routingMapper.docValues();
         this.ordinalToRoutingLookup = routingStoredAsDocValues ? new DocValuesOrdinalToRoutingLookup() : null;
-        fillParallelArray(topDocs.scoreDocs, parallelArray);
+        fillParallelArray(batch, parallelArray);
     }
 
     @Override
@@ -138,10 +134,10 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
     private int nextDocIndex() throws IOException {
         // we have processed all docs in the current search - fetch the next batch
         if (docIndex == maxDocIndex && docIndex > 0) {
-            var scoreDocs = nextTopDocs().scoreDocs;
-            fillParallelArray(scoreDocs, parallelArray);
+            var batch = nextBatch();
+            fillParallelArray(batch, parallelArray);
             docIndex = 0;
-            maxDocIndex = scoreDocs.length;
+            maxDocIndex = batch.size();
         }
         if (docIndex < maxDocIndex) {
             int idx = docIndex;
@@ -151,21 +147,16 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
         return -1;
     }
 
-    private void fillParallelArray(ScoreDoc[] scoreDocs, ParallelArray parallelArray) throws IOException {
-        if (scoreDocs.length > 0) {
-            for (int i = 0; i < scoreDocs.length; i++) {
-                scoreDocs[i].shardIndex = i;
-            }
-            parallelArray.useSequentialStoredFieldsReader = singleConsumer && scoreDocs.length >= 10 && hasSequentialAccess(scoreDocs);
+    private void fillParallelArray(SeqNoBatchCollector.SeqNoBatch batch, ParallelArray parallelArray) throws IOException {
+        final int size = batch.size();
+        if (size > 0) {
+            parallelArray.useSequentialStoredFieldsReader = singleConsumer && size >= 10 && batch.hasConsecutiveDocs();
             if (parallelArray.useSequentialStoredFieldsReader == false) {
                 storedFieldsReaderOrd = -1;
                 storedFieldsReader = null;
             }
-            // for better loading performance we sort the array by docID and
-            // then visit all leaves in order.
-            if (parallelArray.useSequentialStoredFieldsReader == false) {
-                ArrayUtil.introSort(scoreDocs, Comparator.comparingInt(i -> i.doc));
-            }
+            // for better loading performance we visit the documents in docID order, and so visit all leaves in order.
+            final int[] positionsInDocOrder = parallelArray.useSequentialStoredFieldsReader ? null : batch.positionsInDocOrder();
             int docBase = -1;
             int maxDoc = 0;
             int readerIndex = 0;
@@ -173,13 +164,15 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
             LeafReaderContext leaf = null;
             SortedDocValues routingDocValues = null;
             BinaryDocValues idDocValues = null;
-            for (ScoreDoc scoreDoc : scoreDocs) {
-                if (scoreDoc.doc >= docBase + maxDoc) {
+            for (int i = 0; i < size; i++) {
+                final int index = positionsInDocOrder == null ? i : positionsInDocOrder[i];
+                final int docID = batch.doc(index);
+                if (docID >= docBase + maxDoc) {
                     do {
                         leaf = leaves().get(readerIndex++);
                         docBase = leaf.docBase;
                         maxDoc = leaf.reader().maxDoc();
-                    } while (scoreDoc.doc >= docBase + maxDoc);
+                    } while (docID >= docBase + maxDoc);
                     combinedDocValues = new CombinedDocValues(leaf.reader());
                     if (ordinalToRoutingLookup != null) {
                         routingDocValues = leaf.reader().getSortedDocValues(RoutingFieldMapper.NAME);
@@ -188,11 +181,10 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
                         idDocValues = DocValues.getBinary(leaf.reader(), IdFieldMapper.NAME);
                     }
                 }
-                final int segmentDocID = scoreDoc.doc - docBase;
-                final int index = scoreDoc.shardIndex;
+                final int segmentDocID = docID - docBase;
                 parallelArray.leafReaderContexts[index] = leaf;
-                parallelArray.docID[index] = scoreDoc.doc;
-                parallelArray.seqNo[index] = combinedDocValues.docSeqNo(segmentDocID);
+                parallelArray.docID[index] = docID;
+                parallelArray.seqNo[index] = batch.seqNo(index);
                 parallelArray.primaryTerm[index] = combinedDocValues.docPrimaryTerm(segmentDocID);
                 parallelArray.version[index] = combinedDocValues.docVersion(segmentDocID);
                 parallelArray.isTombStone[index] = combinedDocValues.isTombstone(segmentDocID);
@@ -214,20 +206,7 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
                     }
                 }
             }
-            // now sort back based on the shardIndex. we use this to store the previous index
-            if (parallelArray.useSequentialStoredFieldsReader == false) {
-                ArrayUtil.introSort(scoreDocs, Comparator.comparingInt(i -> i.shardIndex));
-            }
         }
-    }
-
-    private static boolean hasSequentialAccess(ScoreDoc[] scoreDocs) {
-        for (int i = 0; i < scoreDocs.length - 1; i++) {
-            if (scoreDocs[i].doc + 1 != scoreDocs[i + 1].doc) {
-                return false;
-            }
-        }
-        return true;
     }
 
     static int countOperations(Engine.Searcher engineSearcher, IndexSettings indexSettings, long fromSeqNo, long toSeqNo)

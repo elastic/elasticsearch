@@ -97,20 +97,9 @@ public final class TsidSampleQuery extends Query {
         // Hash per doc if fewer docs will be checked than the segment has time series.
         if (skipper == null || leadCost < tsids.getValueCount()) {
             return hashedPerDoc(tsids);
+        } else {
+            return hashedPerBlock(tsids, skipper, reader.maxDoc());
         }
-        SkippingIterator skippingIterator = new SkippingIterator(tsids, skipper, reader.maxDoc());
-        return new TwoPhaseIterator(skippingIterator) {
-            @Override
-            public boolean matches() throws IOException {
-                return skippingIterator.sampled.get(tsids.ordValue());
-            }
-
-            @Override
-            public float matchCost() {
-                // Read the ordinal, look up its bit.
-                return 2;
-            }
-        };
     }
 
     /**
@@ -150,6 +139,26 @@ public final class TsidSampleQuery extends Query {
                 // For a new ordinal: look up and hash its _tsid.
                 // A sparse lookup decompresses a new block of the terms dictionary, about a microsecond.
                 return 1000;
+            }
+        };
+    }
+
+    /**
+     * Returns the sampled docs, hashing the {@code _tsid}s of a block of docs when reaching it, and skipping unsampled
+     * blocks.
+     */
+    private TwoPhaseIterator hashedPerBlock(SortedDocValues tsids, DocValuesSkipper skipper, int maxDoc) throws IOException {
+        SkippingIterator skippingIterator = new SkippingIterator(tsids, skipper, maxDoc);
+        return new TwoPhaseIterator(skippingIterator) {
+            @Override
+            public boolean matches() throws IOException {
+                return skippingIterator.sampled.get(tsids.ordValue());
+            }
+
+            @Override
+            public float matchCost() {
+                // Read the ordinal, look up its bit.
+                return 2;
             }
         };
     }

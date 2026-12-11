@@ -98,6 +98,9 @@ Privileges do not grant a fixed set of operations. Each privilege is defined by 
 `manage_ccr` {applies_to}`serverless: unavailable`
 :   All {{ccr}} operations related to managing follower indices and auto-follow patterns. It also includes the authority to grant the privileges necessary to manage follower indices and auto-follow patterns. This privilege is necessary only on clusters that contain follower indices.
 
+`manage_context_engine` {applies_to}`serverless: ga` {applies_to}`stack: ga 9.7`
+:   All Context Engine operations.
+
 
 `manage_data_frame_transforms` {applies_to}`serverless: unavailable` {applies_to}`stack: deprecated 7.5`
 :   Use `manage_transform` instead. {{es}} version 7.5 and older used `manage_data_frame_transforms` in operations related to managing {{transforms}}.

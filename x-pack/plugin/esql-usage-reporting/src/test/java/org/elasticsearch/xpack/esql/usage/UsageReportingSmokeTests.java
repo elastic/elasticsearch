@@ -14,6 +14,9 @@ import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
 import org.elasticsearch.test.ESSingleNodeTestCase;
+import org.elasticsearch.test.GraalVMThreadsFilter;
+import org.elasticsearch.test.JnaCleanerThreadsFilter;
+import org.elasticsearch.test.NettyGlobalThreadsFilter;
 import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
 import org.elasticsearch.xpack.esql.usage.testfixture.FakeUsageApi;
 import org.elasticsearch.xpack.esql.usage.testfixture.FakeUsageApi.Behavior;
@@ -40,7 +43,13 @@ import static org.hamcrest.Matchers.startsWith;
  * the ES|QL integration test infrastructure is not available to this plugin. For the same reason the listener is built by hand: the
  * service registration through which ES|QL creates it is not exercised here.
  */
-@ThreadLeakFilters(filters = { HttpUsagePublisherTests.JdkHttpClientThreadFilter.class })
+@ThreadLeakFilters(
+    filters = {
+        GraalVMThreadsFilter.class,
+        NettyGlobalThreadsFilter.class,
+        JnaCleanerThreadsFilter.class,
+        HttpUsagePublisherTests.JdkHttpClientThreadFilter.class }
+)
 public class UsageReportingSmokeTests extends ESSingleNodeTestCase {
 
     private static FakeUsageApi api;

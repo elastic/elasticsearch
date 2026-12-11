@@ -1694,7 +1694,8 @@ public class FieldSubsetReaderTests extends MapperServiceTestCase {
                     MultiValuedSortableBinaryDocValues.fromMultiValued(leaf, IgnoredSourceFieldMapper.NAME).bytesToCharge()
                 );
             }
-            // Doc values that report nothing get the default estimate, so a caller always has something to reserve.
+            // Doc values that report nothing get the default estimate, so callers always have a
+            // value.
             try (DirectoryReader plain = DirectoryReader.open(directory)) {
                 assertEquals(
                     TrackingBinaryDocValues.ESTIMATED_SIZE,

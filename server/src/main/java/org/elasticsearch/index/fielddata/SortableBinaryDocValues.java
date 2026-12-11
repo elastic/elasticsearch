@@ -101,13 +101,14 @@ public abstract class SortableBinaryDocValues implements BytesChargeable {
     public abstract BytesRef nextValue() throws IOException;
 
     /**
-     * The most heap, in bytes, that one decode of the underlying doc values can allocate (for example a binary block
-     * decompression buffer). See {@link BytesChargeable}.
+     * The most heap, in bytes, that one decode of the underlying doc values can allocate (for
+     * example a binary block decompression buffer). See {@link BytesChargeable}.
      *
-     * <p>Each live instance owns its own decoder state, so a caller that holds many of these at once — one per field a
-     * script reads, per leaf, per clause — can use this to account for the retained buffers in a circuit breaker. The
-     * default is {@link TrackingBinaryDocValues#ESTIMATED_SIZE}; subclasses backed by a buffering binary doc-values reader
-     * override it.
+     * <p>Each live instance owns its own decoder state, so a caller that holds many of these at
+     * once, such as one per field a script reads, per leaf, per clause, can use this to account
+     * for the retained buffers in a circuit breaker. The default is
+     * {@link TrackingBinaryDocValues#ESTIMATED_SIZE}; subclasses backed by a buffering binary
+     * doc-values reader override it.
      */
     @Override
     public long bytesToCharge() {

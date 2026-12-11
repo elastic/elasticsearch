@@ -30,10 +30,16 @@ public record TrackingBinaryDocValues(CircuitBreaker breaker, BinaryDocValues do
      */
     public static final long ESTIMATED_SIZE = ByteSizeValue.ofKb(3).getBytes();
 
-    /** The estimate for a binary doc-values reader that cannot report its own, as a {@link BytesChargeable}. */
+    /**
+     * The estimate for a binary doc-values reader that cannot report its own, as a
+     * {@link BytesChargeable}.
+     */
     public static final BytesChargeable ESTIMATE = () -> ESTIMATED_SIZE;
 
-    /** The breaker label under which queries that scan binary doc-values reserve the heap their reader decodes into. */
+    /**
+     * The breaker label under which queries that scan binary doc-values reserve the heap their
+     * reader decodes into.
+     */
     public static final String DECODE_BREAKER_LABEL = "binary_doc_values_decode";
 
     public static TrackingBinaryDocValues get(CircuitBreaker breaker, LeafReaderContext context, String fieldName) throws IOException {

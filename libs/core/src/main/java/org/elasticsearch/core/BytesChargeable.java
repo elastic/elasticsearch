@@ -10,14 +10,13 @@
 package org.elasticsearch.core;
 
 /**
- * A reader that reports the heap one decode of its storage can allocate, so a caller can reserve it on a circuit breaker
- * before the reader allocates it.
+ * Allows an implementer to report how much heap memory it will need to use, so that a caller can
+ * reserve that amount on a circuit breaker before the memory is allocated.
  */
 @FunctionalInterface
 public interface BytesChargeable {
     /**
-     * @return the largest number of bytes a single decode of this reader's storage can allocate, or {@code 0} if this
-     *         reader's storage never buffers more than the value's own bytes (e.g. uncompressed storage). Never negative.
+     * @return the number of bytes of heap this object will need to use. Never negative.
      */
     long bytesToCharge();
 }

@@ -12,7 +12,6 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.junit.Before;
 
 import java.util.Arrays;
 import java.util.List;
@@ -56,8 +55,7 @@ public class NestedExpandRuntimeFieldIT extends AbstractEsqlIntegTestCase {
     private static final String DOC = """
         {"id": "a", "items": [{"qty": 1, "calc": 3}, {"qty": 2, "calc": 4}]}""";
 
-    @Before
-    public void requireNestedExpand() {
+    private static void requireNestedExpand() {
         assumeTrue("NESTED_EXPAND is snapshot-only", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
     }
 
@@ -81,6 +79,7 @@ public class NestedExpandRuntimeFieldIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testRuntimeFieldOfStoredSourceIsRepeatedOnEveryChildRow() {
+        requireNestedExpand();
         createIndex("rt", RUNTIME_FROM_SOURCE, false);
         assertRows(
             "FROM rt | NESTED_EXPAND items | KEEP items.qty, items.calc | SORT items.qty",
@@ -89,6 +88,7 @@ public class NestedExpandRuntimeFieldIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testRuntimeFieldOfSyntheticSourceIsRepeatedOnEveryChildRow() {
+        requireNestedExpand();
         createIndex("rts", RUNTIME_FROM_SOURCE, true);
         assertRows(
             "FROM rts | NESTED_EXPAND items | KEEP items.qty, items.calc | SORT items.qty",
@@ -97,6 +97,7 @@ public class NestedExpandRuntimeFieldIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testRuntimeFieldIsRepeatedOnTheRowsKeptBySortAndLimit() {
+        requireNestedExpand();
         createIndex("rt", RUNTIME_FROM_SOURCE, randomBoolean());
         assertRows(
             "FROM rt | NESTED_EXPAND items | SORT items.qty DESC | LIMIT 1 | KEEP items.qty, items.calc",
@@ -105,6 +106,7 @@ public class NestedExpandRuntimeFieldIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testRuntimeFieldIsAColumnOfAQueryWithNestedAny() {
+        requireNestedExpand();
         createIndex("rt", RUNTIME_FROM_SOURCE, randomBoolean());
         assertRows("FROM rt | WHERE NESTED_ANY(items.qty > 1) | KEEP id, items.calc", List.of(List.of("a", List.of(3L, 4L))));
     }
@@ -145,6 +147,7 @@ public class NestedExpandRuntimeFieldIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testRuntimeFieldBeforeTheExpansion() {
+        requireNestedExpand();
         createIndex("rts", RUNTIME_FROM_SOURCE, true);
         assertRows(
             "FROM rts | EVAL c = MV_MAX(items.calc) | NESTED_EXPAND items | KEEP id, items.qty, c | SORT items.qty",
@@ -155,6 +158,7 @@ public class NestedExpandRuntimeFieldIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testRuntimeFieldAfterTheExpansion() {
+        requireNestedExpand();
         createIndex("rt", RUNTIME_FROM_SOURCE, randomBoolean());
         assertRows(
             "FROM rt | NESTED_EXPAND items | EVAL m = MV_MAX(items.calc) | KEEP items.qty, m | SORT items.qty",
@@ -164,10 +168,12 @@ public class NestedExpandRuntimeFieldIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testRuntimeFieldOfStoredSourceCanBeTestedForNullAndNotNull() {
+        requireNestedExpand();
         assertNullChecks(false);
     }
 
     public void testRuntimeFieldOfSyntheticSourceCanBeTestedForNullAndNotNull() {
+        requireNestedExpand();
         assertNullChecks(true);
     }
 
@@ -185,6 +191,7 @@ public class NestedExpandRuntimeFieldIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testRuntimeFieldAndAnUndeclaredNameUnderTheCollectionStayParentColumns() {
+        requireNestedExpand();
         createIndex("rt", RUNTIME_FROM_SOURCE, false);
         try (
             var response = run("SET unmapped_fields=\"load\"; FROM rt | NESTED_EXPAND items | KEEP items.qty, items.calc, items.undeclared")
@@ -198,6 +205,7 @@ public class NestedExpandRuntimeFieldIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testRuntimeFieldInOneIndexAndChildInAnotherIsAnErrorOnlyWhenUsed() {
+        requireNestedExpand();
         createIndex("rt", RUNTIME_FROM_SOURCE, randomBoolean());
         createIndex("mp", CHILD, false);
         createIndex("kw", CHILD.replace("\"calc\": { \"type\": \"long\" }", "\"calc\": { \"type\": \"keyword\" }"), false);
@@ -232,6 +240,7 @@ public class NestedExpandRuntimeFieldIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testPredicateBeforeTheExpansionOnlyMatchesTheIndexThatOwnsTheNameAsAParentField() {
+        requireNestedExpand();
         createRuntimeAndChildIndices();
         assertRows(
             "FROM rt, mp METADATA _index | WHERE items.calc IS NOT NULL | NESTED_EXPAND items | STATS n = COUNT(*) BY _index, id",
@@ -245,6 +254,7 @@ public class NestedExpandRuntimeFieldIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testRenamedRuntimeFieldKeepsTheParentValueAndTheChildTakesTheName() {
+        requireNestedExpand();
         createRuntimeAndChildIndices();
         assertRows(
             "FROM rt, mp METADATA _index | RENAME items.calc AS saved | NESTED_EXPAND items "
@@ -261,6 +271,7 @@ public class NestedExpandRuntimeFieldIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testChildWithoutARuntimeFieldOfTheSameNameStillExpands() {
+        requireNestedExpand();
         createIndex("mp", CHILD, false);
         assertRows(
             "FROM mp | NESTED_EXPAND items | KEEP items.qty, items.calc | SORT items.qty",

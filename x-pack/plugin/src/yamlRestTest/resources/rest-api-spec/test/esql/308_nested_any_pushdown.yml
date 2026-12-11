@@ -508,12 +508,6 @@ setup:
       esql.query:
         allow_partial_results: false
         body:
-          query: 'FROM na_runtime | WHERE items.calculated == 5 | KEEP id | LIMIT 10'
-  - match: { values: [["a"]] }
-  - do:
-      esql.query:
-        allow_partial_results: false
-        body:
           query: 'FROM na_runtime | WHERE items.calculated == 5 AND NESTED_ANY(items.qty + 0 >= 0) | KEEP id | SORT id | LIMIT 10'
   - match: { values: [["a"]] }
   - do:

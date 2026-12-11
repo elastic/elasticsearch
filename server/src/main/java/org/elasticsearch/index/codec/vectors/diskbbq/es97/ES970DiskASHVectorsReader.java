@@ -10,7 +10,7 @@
 package org.elasticsearch.index.codec.vectors.diskbbq.es97;
 
 import org.apache.lucene.codecs.KnnVectorsReader;
-import org.apache.lucene.codecs.perfield.PerFieldKnnVectorsFormat;
+import org.apache.lucene.codecs.hnsw.FlatVectorsReader;
 import org.apache.lucene.index.CodecReader;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.KnnVectorValues;
@@ -22,6 +22,7 @@ import org.apache.lucene.search.AcceptDocs;
 import org.apache.lucene.store.FilterIndexInput;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.util.Bits;
+import org.apache.lucene.util.IOFunction;
 import org.apache.lucene.util.LongValues;
 import org.apache.lucene.util.packed.DirectReader;
 import org.apache.lucene.util.packed.DirectWriter;
@@ -68,16 +69,12 @@ public class ES970DiskASHVectorsReader extends IVFVectorsReader<ES970DiskASHVect
 
     private final int queryBitsPerDim;
 
-    public ES970DiskASHVectorsReader(SegmentReadState state, GenericFlatVectorReaders.LoadFlatVectorsReader getFormatReader)
-        throws IOException {
+    public ES970DiskASHVectorsReader(SegmentReadState state, IOFunction<String, FlatVectorsReader> getFormatReader) throws IOException {
         this(state, getFormatReader, IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM);
     }
 
-    public ES970DiskASHVectorsReader(
-        SegmentReadState state,
-        GenericFlatVectorReaders.LoadFlatVectorsReader getFormatReader,
-        int queryBitsPerDim
-    ) throws IOException {
+    public ES970DiskASHVectorsReader(SegmentReadState state, IOFunction<String, FlatVectorsReader> getFormatReader, int queryBitsPerDim)
+        throws IOException {
         super(
             state,
             getFormatReader,
@@ -89,6 +86,7 @@ public class ES970DiskASHVectorsReader extends IVFVectorsReader<ES970DiskASHVect
             ES970DiskASHVectorsFormat.VERSION_CURRENT,
             ES970DiskASHVectorsFormat.VERSION_DIRECT_IO,
             ES970DiskASHVectorsFormat.VERSION_ON_DISK_MERGE,
+            ES970DiskASHVectorsFormat.VERSION_NO_DIRECT_IO,
             ES970DiskASHVectorsFormat.DYNAMIC_VISIT_RATIO
         );
         this.queryProjections = new ConcurrentHashMap<>();
@@ -177,7 +175,6 @@ public class ES970DiskASHVectorsReader extends IVFVectorsReader<ES970DiskASHVect
     protected ASHFieldEntry doReadField(
         IndexInput input,
         String rawVectorFormat,
-        boolean useDirectIOReads,
         VectorSimilarityFunction similarityFunction,
         VectorEncoding vectorEncoding,
         int numCentroids,
@@ -203,7 +200,6 @@ public class ES970DiskASHVectorsReader extends IVFVectorsReader<ES970DiskASHVect
         int ashBitsPerDim = input.readVInt();
         return new ASHFieldEntry(
             rawVectorFormat,
-            useDirectIOReads,
             similarityFunction,
             vectorEncoding,
             numCentroids,
@@ -271,9 +267,7 @@ public class ES970DiskASHVectorsReader extends IVFVectorsReader<ES970DiskASHVect
     public static Optional<UUID> projectionMatrixId(LeafReader leafReader, String field) throws IOException {
         if (leafReader instanceof CodecReader codecReader) {
             KnnVectorsReader vectorsReader = codecReader.getVectorReader();
-            if (vectorsReader instanceof PerFieldKnnVectorsFormat.FieldsReader fieldsReader) {
-                vectorsReader = fieldsReader.getFieldReader(field);
-            }
+            vectorsReader = vectorsReader.unwrapReaderForField(field);
             FieldInfo fieldInfo = leafReader.getFieldInfos().fieldInfo(field);
             if (vectorsReader instanceof ES970DiskASHVectorsReader ashReader && fieldInfo != null) {
                 return Optional.ofNullable(ashReader.getProjectionMatrixHeader(fieldInfo)).map(AshProjectionMatrix.Header::id);
@@ -505,7 +499,6 @@ public class ES970DiskASHVectorsReader extends IVFVectorsReader<ES970DiskASHVect
 
         ASHFieldEntry(
             String rawVectorFormat,
-            boolean doDirectIOReads,
             VectorSimilarityFunction similarityFunction,
             VectorEncoding vectorEncoding,
             int numCentroids,
@@ -525,7 +518,6 @@ public class ES970DiskASHVectorsReader extends IVFVectorsReader<ES970DiskASHVect
         ) {
             super(
                 rawVectorFormat,
-                doDirectIOReads,
                 similarityFunction,
                 vectorEncoding,
                 numCentroids,

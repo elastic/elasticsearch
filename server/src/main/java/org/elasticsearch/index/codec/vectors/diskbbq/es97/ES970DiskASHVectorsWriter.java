@@ -13,7 +13,6 @@ import org.apache.lucene.codecs.DocValuesConsumer;
 import org.apache.lucene.codecs.DocValuesProducer;
 import org.apache.lucene.codecs.KnnVectorsReader;
 import org.apache.lucene.codecs.hnsw.FlatVectorsWriter;
-import org.apache.lucene.codecs.perfield.PerFieldKnnVectorsFormat;
 import org.apache.lucene.index.ByteVectorValues;
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.FieldInfo;
@@ -98,8 +97,7 @@ public class ES970DiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInde
     public ES970DiskASHVectorsWriter(
         SegmentWriteState state,
         String rawVectorFormatName,
-        boolean useDirectIOReads,
-        boolean onDiskMerge,
+
         FlatVectorsWriter rawVectorDelegate,
         int vectorPerCluster,
         int centroidsPerParentCluster,
@@ -115,17 +113,15 @@ public class ES970DiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInde
         super(
             state,
             rawVectorFormatName,
-            useDirectIOReads,
             rawVectorDelegate,
             ES970DiskASHVectorsFormat.VERSION_CURRENT,
             ES970DiskASHVectorsFormat.NAME,
             ES970DiskASHVectorsFormat.IVF_META_EXTENSION,
             ES970DiskASHVectorsFormat.CENTROID_EXTENSION,
             ES970DiskASHVectorsFormat.CLUSTER_EXTENSION,
-            true,
+            false,
             flatVectorThreshold,
-            onDiskMerge,
-            true
+            false
         );
         this.vectorPerCluster = vectorPerCluster;
         this.centroidsPerParentCluster = centroidsPerParentCluster;
@@ -287,9 +283,7 @@ public class ES970DiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInde
             if (reader == null) {
                 continue;
             }
-            if (reader instanceof PerFieldKnnVectorsFormat.FieldsReader fieldsReader) {
-                reader = fieldsReader.getFieldReader(fieldInfo.name);
-            }
+            reader = reader.unwrapReaderForField(fieldInfo.name);
             // the input segment's own FieldInfo: its field numbers can differ from the merged segment's, e.g. with addIndexes
             FieldInfo inputFieldInfo = mergeState.fieldInfos[i].fieldInfo(fieldInfo.name);
             if (reader instanceof ES970DiskASHVectorsReader ashReader && inputFieldInfo != null) {
@@ -635,8 +629,8 @@ public class ES970DiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInde
         try {
             for (int i = 0; i < numSegments; i++) {
                 KnnVectorsReader reader = mergeState.knnVectorsReaders[i];
-                if (reader instanceof PerFieldKnnVectorsFormat.FieldsReader perFieldReader) {
-                    reader = perFieldReader.getFieldReader(fieldInfo.name);
+                if (reader != null) {
+                    reader = reader.unwrapReaderForField(fieldInfo.name);
                 }
                 if (reader instanceof IVFVectorsReader<?> ivfReader && mergeState.fieldInfos[i].fieldInfo(fieldInfo.name) != null) {
                     if (fieldInfo.getVectorEncoding() == VectorEncoding.BYTE) {

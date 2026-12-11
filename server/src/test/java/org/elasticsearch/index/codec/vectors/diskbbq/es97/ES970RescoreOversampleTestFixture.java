@@ -12,7 +12,6 @@ package org.elasticsearch.index.codec.vectors.diskbbq.es97;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
 import org.apache.lucene.codecs.Codec;
 import org.apache.lucene.codecs.KnnVectorsReader;
-import org.apache.lucene.codecs.perfield.PerFieldKnnVectorsFormat;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.KnnFloatVectorField;
@@ -83,7 +82,6 @@ public final class ES970RescoreOversampleTestFixture {
                 vpc,
                 ES970DiskBBQVectorsFormat.MIN_CENTROIDS_PER_PARENT_CLUSTER,
                 DenseVectorFieldMapper.ElementType.FLOAT,
-                false,
                 null,
                 1,
                 false,
@@ -91,8 +89,7 @@ public final class ES970RescoreOversampleTestFixture {
                 defaultFlatThreshold(vpc),
                 null,
                 flushConfig,
-                mergeResolver,
-                false
+                mergeResolver
             )
         );
     }
@@ -379,7 +376,6 @@ public final class ES970RescoreOversampleTestFixture {
 
         TieredMergePolicy mergePolicy = new TieredMergePolicy();
         mergePolicy.setSegmentsPerTier(2);
-        mergePolicy.setMaxMergeAtOnce(10);
         IndexWriterConfig iwcMerge = new IndexWriterConfig(new StandardAnalyzer()).setCodec(codec).setMergePolicy(mergePolicy);
         try (IndexWriter mergeWriter = new IndexWriter(dir, iwcMerge)) {
             for (int i = 0; i < vectorsPerSegment; i++) {
@@ -428,9 +424,7 @@ public final class ES970RescoreOversampleTestFixture {
             return null;
         }
         KnnVectorsReader kvr = segmentReader.getVectorReader();
-        if (kvr instanceof PerFieldKnnVectorsFormat.FieldsReader perField) {
-            kvr = perField.getFieldReader(FIELD_NAME);
-        }
+        kvr = kvr.unwrapReaderForField(FIELD_NAME);
         if (kvr instanceof CalibrationAwareReader calibrationAwareReader) {
             return calibrationAwareReader;
         }

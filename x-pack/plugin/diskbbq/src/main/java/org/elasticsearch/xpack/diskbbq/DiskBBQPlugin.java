@@ -122,11 +122,7 @@ public class DiskBBQPlugin extends Plugin implements InternalVectorFormatProvide
                             flatIndexThreshold,
                             sliceField,
                             IvfFlushConfigSource.empty(),
-<<<<<<< HEAD
-                            mergeConfigResolver
-=======
-                            nextMergeConfigResolver,
-                            onDiskMerge
+                            nextMergeConfigResolver
                         );
                     } else if (indexVersionCreated.onOrAfter(IndexVersions.DISK_BBQ_ES970_FORMAT)) {
                         if (diskbbq.usesAshFormat()) {
@@ -135,15 +131,13 @@ public class DiskBBQPlugin extends Plugin implements InternalVectorFormatProvide
                                 clusterSize,
                                 ES970DiskASHVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
                                 elementType,
-                                onDiskRescore,
                                 mergingExecutorService,
                                 maxMergingWorkers,
                                 quantizerExecutorService,
                                 flatIndexThreshold,
                                 sliceField,
                                 IvfFlushConfigSource.empty(),
-                                IvfMergeConfigResolver.useCodecDefault(),
-                                onDiskMerge
+                                IvfMergeConfigResolver.useCodecDefault()
                             );
                         }
                         IvfMergeConfigResolver mergeConfigResolver = diskbbq.autoCalibrate()
@@ -154,7 +148,6 @@ public class DiskBBQPlugin extends Plugin implements InternalVectorFormatProvide
                             clusterSize,
                             ES970DiskBBQVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
                             elementType,
-                            onDiskRescore,
                             mergingExecutorService,
                             maxMergingWorkers,
                             doPrecondition,
@@ -162,9 +155,7 @@ public class DiskBBQPlugin extends Plugin implements InternalVectorFormatProvide
                             flatIndexThreshold,
                             sliceField,
                             IvfFlushConfigSource.empty(),
-                            mergeConfigResolver,
-                            onDiskMerge
->>>>>>> a7a85fd449e2feb222d7031fbb8b5e89002de551
+                            mergeConfigResolver
                         );
                     } else if (indexVersionCreated.onOrAfter(IndexVersions.DISK_BBQ_ES950_AUTO_CALIBRATE)) {
                         IvfMergeConfigResolver mergeConfigResolver = diskbbq.autoCalibrate()

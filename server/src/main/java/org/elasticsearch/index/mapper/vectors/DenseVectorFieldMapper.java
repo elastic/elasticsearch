@@ -3265,7 +3265,6 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     clusterSize,
                     ESNextDiskBBQVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
                     elementType,
-                    onDiskRescore,
                     mergingExecutorService,
                     numMergeWorkers,
                     doPrecondition,
@@ -3273,8 +3272,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     flatIndexThreshold,
                     sliceField,
                     IvfFlushConfigSource.empty(),
-                    nextMergeConfigResolver,
-                    onDiskMerge
+                    nextMergeConfigResolver
                 );
             } else if (indexVersionCreated.onOrAfter(IndexVersions.DISK_BBQ_ES970_FORMAT)) {
                 if (usesAshFormat()) {
@@ -3283,15 +3281,13 @@ public class DenseVectorFieldMapper extends FieldMapper {
                         clusterSize,
                         ES970DiskASHVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
                         elementType,
-                        onDiskRescore,
                         mergingExecutorService,
                         numMergeWorkers,
                         quantizerExecutorService,
                         flatIndexThreshold,
                         sliceField,
                         IvfFlushConfigSource.empty(),
-                        IvfMergeConfigResolver.useCodecDefault(),
-                        onDiskMerge
+                        IvfMergeConfigResolver.useCodecDefault()
                     );
                 } else {
                     IvfMergeConfigResolver mergeConfigResolver = autoCalibrate()

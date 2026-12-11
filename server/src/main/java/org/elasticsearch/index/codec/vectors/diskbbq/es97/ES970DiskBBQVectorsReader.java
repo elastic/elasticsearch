@@ -9,6 +9,7 @@
 
 package org.elasticsearch.index.codec.vectors.diskbbq.es97;
 
+import org.apache.lucene.codecs.hnsw.FlatVectorsReader;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.KnnVectorValues;
 import org.apache.lucene.index.SegmentReadState;
@@ -18,6 +19,7 @@ import org.apache.lucene.search.AcceptDocs;
 import org.apache.lucene.search.KnnCollector;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.util.Bits;
+import org.apache.lucene.util.IOFunction;
 import org.apache.lucene.util.LongValues;
 import org.apache.lucene.util.packed.DirectReader;
 import org.apache.lucene.util.packed.DirectWriter;
@@ -67,8 +69,7 @@ public class ES970DiskBBQVectorsReader extends IVFVectorsReader<ES970DiskBBQVect
         VectorPreconditioner,
         CalibrationAwareReader {
 
-    public ES970DiskBBQVectorsReader(SegmentReadState state, GenericFlatVectorReaders.LoadFlatVectorsReader getFormatReader)
-        throws IOException {
+    public ES970DiskBBQVectorsReader(SegmentReadState state, IOFunction<String, FlatVectorsReader> getFormatReader) throws IOException {
         super(
             state,
             getFormatReader,
@@ -80,6 +81,7 @@ public class ES970DiskBBQVectorsReader extends IVFVectorsReader<ES970DiskBBQVect
             ES970DiskBBQVectorsFormat.VERSION_CURRENT,
             ES970DiskBBQVectorsFormat.VERSION_DIRECT_IO,
             ES970DiskBBQVectorsFormat.VERSION_ON_DISK_MERGE,
+            ES970DiskBBQVectorsFormat.VERSION_NO_DIRECT_IO,
             ES970DiskBBQVectorsFormat.DYNAMIC_VISIT_RATIO
         );
     }
@@ -184,7 +186,6 @@ public class ES970DiskBBQVectorsReader extends IVFVectorsReader<ES970DiskBBQVect
     protected NextFieldEntry doReadField(
         IndexInput input,
         String rawVectorFormat,
-        boolean useDirectIOReads,
         VectorSimilarityFunction similarityFunction,
         VectorEncoding vectorEncoding,
         int numCentroids,
@@ -213,7 +214,6 @@ public class ES970DiskBBQVectorsReader extends IVFVectorsReader<ES970DiskBBQVect
         boolean byteCentroids = input.readByte() == 1;
         return new NextFieldEntry(
             rawVectorFormat,
-            useDirectIOReads,
             similarityFunction,
             vectorEncoding,
             numCentroids,
@@ -356,7 +356,6 @@ public class ES970DiskBBQVectorsReader extends IVFVectorsReader<ES970DiskBBQVect
 
         NextFieldEntry(
             String rawVectorFormat,
-            boolean doDirectIOReads,
             VectorSimilarityFunction similarityFunction,
             VectorEncoding vectorEncoding,
             int numCentroids,
@@ -378,7 +377,6 @@ public class ES970DiskBBQVectorsReader extends IVFVectorsReader<ES970DiskBBQVect
         ) {
             super(
                 rawVectorFormat,
-                doDirectIOReads,
                 similarityFunction,
                 vectorEncoding,
                 numCentroids,

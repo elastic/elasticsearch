@@ -1,0 +1,5 @@
+pr: 169755
+summary: Refactor VoyageAI rerank settings to use `ObjectParser`
+area: Inference
+type: enhancement
+issues: []

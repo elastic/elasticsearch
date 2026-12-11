@@ -335,17 +335,17 @@ Use `9.x` format, not `9.x.0`.
    ```
    ./gradlew :<module-path>:test -Dtests.class='MyFuncTests'
    ```
-3. Update the list entry to use the same operators in a single `{applies_to}` tag, and drop `serverless: preview`:
+3. Update the list entry to use the same operators in a single `{applies_to}` tag, and replace `serverless: preview` with `serverless: ga`:
    ```diff
    - * [`MY_FUNC`](path/to/my-func.md) {applies_to}`stack: preview 9.0` {applies_to}`serverless: preview`
-   + * [`MY_FUNC`](path/to/my-func.md) {applies_to}`stack: preview =9.0, ga 9.2+`
+   + * [`MY_FUNC`](path/to/my-func.md) {applies_to}`stack: preview =9.0, ga 9.2+` {applies_to}`serverless: ga`
    ```
 
 **Operators:**
 
 Operator reference pages in [`_snippets/operators/layout/`](https://github.com/elastic/elasticsearch/tree/main/docs/reference/query-languages/esql/_snippets/operators/layout) are hand-written and pull in generated snippets (types, examples) with `:::{include}`. The `@FunctionAppliesTo` annotation does not generate the operator page badge, so set the lifecycle by hand.
 
-1. Add or update the `{applies_to}` block directly after the heading in `_snippets/operators/layout/<operator>.md`. Unlike list entries, the page-level badge states `serverless: ga` explicitly:
+1. Add or update the `{applies_to}` block directly after the heading in `_snippets/operators/layout/<operator>.md`. Like list entries, the badge names both `stack` and `serverless`:
 
    ````markdown
    ### My operator `<op>` [esql-my_operator]
@@ -362,12 +362,14 @@ Operator reference pages in [`_snippets/operators/layout/`](https://github.com/e
 1. Update the `applies_to` front matter in `_snippets/commands/layout/<my_command>.md`:
    ```diff
    - stack: preview 9.1.0
+   - serverless: preview
    + stack: preview 9.1.0, ga 9.3.0
+   + serverless: ga
    ```
 2. Update the list entry in [`_snippets/lists/processing-commands.md`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/_snippets/lists/processing-commands.md) (or [`source-commands.md`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/_snippets/lists/source-commands.md)):
    ```diff
    - * [`MY_COMMAND`](/reference/.../my-command.md) {applies_to}`stack: preview 9.1` {applies_to}`serverless: preview`
-   + * [`MY_COMMAND`](/reference/.../my-command.md) {applies_to}`stack: preview 9.1` {applies_to}`stack: ga 9.3`
+   + * [`MY_COMMAND`](/reference/.../my-command.md) {applies_to}`stack: preview 9.1` {applies_to}`stack: ga 9.3` {applies_to}`serverless: ga`
    ```
 
 ## Publish your docs

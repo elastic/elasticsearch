@@ -40,6 +40,7 @@ import java.util.function.BiFunction;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThan;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.doReturn;
@@ -290,6 +291,23 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         assertThat(esql.reads.stream().filter(r -> r.endMs() - r.startMs() > SPAN).count(), equalTo(1L));
     }
 
+    public void testParentBreakerShouldNotPinWindowsToOneBucket() throws IOException {
+        String parentMessage = "[parent] Data too large, data for [indices:admin/search/search_shards] would be ";
+        FakeEsql esql = new FakeEsql((start, end) -> {
+            if (end - start > SPAN) {
+                throw new CircuitBreakingException(parentMessage, CircuitBreaker.Durability.TRANSIENT);
+            }
+            return List.of(start);
+        });
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 2000 * SPAN, 10_000);
+
+        while (extractor.hasNext()) {
+            extractor.next();
+        }
+
+        assertThat(esql.reads.stream().filter(r -> r.endMs() - r.startMs() > SPAN).count(), greaterThan(1L));
+    }
+
     public void testBreakerOnSingleBucketFailsOnce() {
         CircuitBreakingException breaker = new CircuitBreakingException("too big", CircuitBreaker.Durability.TRANSIENT);
         RemoteTransportException wrapper = new RemoteTransportException("wrapper", breaker);
@@ -317,6 +335,43 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
 
         assertThat(esql.reads, contains(new SearchInterval(0, SPAN)));
         assertThat(times(first), contains(0L));
+    }
+
+    public void testSummaryBreakerShouldDisableGapProbes() throws IOException {
+        FakeEsql esql = new FakeEsql((start, end) -> List.of());
+        esql.summaryFailure = new CircuitBreakingException("too big", CircuitBreaker.Durability.TRANSIENT);
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 4 * SPAN, 10_000);
+
+        while (extractor.hasNext()) {
+            extractor.next();
+        }
+
+        assertThat(esql.summaryReads.size(), equalTo(1));
+        assertThat(extractor.hasNext(), equalTo(false));
+    }
+
+    public void testBreakerOnRealTimeWindowOverTwoBucketsSplitsAtTheBucketBoundary() throws IOException {
+        long start = SPAN / 2;
+        long end = SPAN + SPAN / 2;
+        FakeEsql esql = new FakeEsql((startMs, endMs) -> {
+            long startBucket = Math.floorDiv(startMs, SPAN);
+            long endBucket = Math.floorDiv(endMs - 1, SPAN);
+            if (startBucket != endBucket) {
+                throw new CircuitBreakingException("too big", CircuitBreaker.Durability.TRANSIENT);
+            }
+            return List.of(startMs);
+        });
+        EsqlWindowedDataExtractor extractor = extractor(esql, start, end, 10_000);
+
+        Result firstHalf = extractor.next();
+        Result secondHalf = extractor.next();
+
+        assertThat(esql.summaryReads, empty());
+        assertThat(esql.reads, contains(new SearchInterval(start, end), new SearchInterval(start, SPAN), new SearchInterval(SPAN, end)));
+        assertThat(times(firstHalf), contains(start));
+        assertThat(times(secondHalf), contains(SPAN));
+        assertThat(extractor.hasNext(), equalTo(false));
+        assertThat(extractor.getIncompleteSearchInterval().isPresent(), equalTo(false));
     }
 
     public void testSparseLookbackShouldSkipAnInteriorGapAndTheTrailingGap() throws IOException {

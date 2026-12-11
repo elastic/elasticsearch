@@ -142,12 +142,14 @@ final class EsqlWindowPlanner {
     }
 
     /**
-     * Reads the last multi-bucket window again one bucket at a time, and keeps every later window at one bucket, because a wider
-     * window failed on memory and row counts do not predict it.
+     * Reads the last multi-bucket window again one bucket at a time. When {@code pinLaterWindows}, later windows stay at one bucket,
+     * because a request breaker trip means row counts do not predict a safe width. A parent breaker trip pins only this window.
      */
-    void readCurrentAsSingleBuckets() {
+    void readCurrentAsSingleBuckets(boolean pinLaterWindows) {
         readCurrentAgain(1);
-        pinnedToSingleBucket = true;
+        if (pinLaterWindows) {
+            pinnedToSingleBucket = true;
+        }
     }
 
     private void readCurrentAgain(long buckets) {

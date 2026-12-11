@@ -54,7 +54,7 @@ public interface DataExtractorFactory {
      * When {@link DatafeedConfig#getEsqlQuery()} is set, routing uses {@link EsqlDataExtractorFactory}
      * before rollup index-cap lookup. That path adds {@code extraFilters} to the ES|QL request filter, does not record
      * {@link DatafeedSearchTelemetry}, and does not run the DSL rollup/scroll factory probes used at start. It runs one
-     * {@code DESCRIBE}. Its extractors read windows themselves, so the factory is not wrapped in {@link ChunkedDataExtractorFactory}.
+     * {@code DESCRIBE}.
      */
     static void create(
         Client client,

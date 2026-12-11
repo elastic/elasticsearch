@@ -94,7 +94,7 @@ public class GoogleCloudStorageClientsManager extends AbstractLifecycleComponent
                 // Most likely there won't be any existing client, but attempt to remove it anyway just in case
                 var removed = perProjectClientsHolders.remove(project.id());
                 if (removed != null) {
-                    removed.close();
+                    toClose.add(removed);
                 }
                 continue;
             }

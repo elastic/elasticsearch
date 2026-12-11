@@ -55,6 +55,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Esq
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.NotEquals;
 import org.elasticsearch.xpack.esql.into.IntoDestinationMapping;
 import org.elasticsearch.xpack.esql.into.IntoMappingCheck;
+import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
@@ -425,9 +426,14 @@ public class Verifier {
      * A SORT before an inference command (RERANK, COMPLETION, ...) is bounded by that command's row limit, so it is accepted.
      * A SORT whose input is capped by a LIMIT was already given a LIMIT above it by {@code AddImplicitLimit}.
      * INTO reports its own failure for an unbounded SORT.
+     * With {@code SET exemplars} the analyzed metrics query is not executed and its result order is discarded: it is replaced by the
+     * exemplars query, which is never built with an unbounded SORT. So the check does not apply to either analysis pass.
      */
     private static void checkUnboundedSortWithUnlimitedResults(LogicalPlan plan, AnalyzerContext context, Failures failures) {
         if (context.configuration() == null || context.configuration().unlimitedResults() == false || plan instanceof Into) {
+            return;
+        }
+        if (QuerySettings.EXEMPLARS.get(context.configuration().resolvedSettings()).enabled()) {
             return;
         }
         OrderBy sort = Into.unboundedSort(plan);

@@ -117,6 +117,8 @@ import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.parser.QueryParams;
+import org.elasticsearch.xpack.esql.plan.QuerySettings;
+import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.Dissect;
@@ -151,6 +153,8 @@ import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.MarkJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.SemiJoin;
 import org.elasticsearch.xpack.esql.session.Configuration;
+import org.elasticsearch.xpack.esql.session.ConfigurationBuilder;
+import org.elasticsearch.xpack.esql.session.ExemplarsSettings;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.junit.After;
 
@@ -1470,6 +1474,23 @@ public class AnalyzerTests extends AnalyzerTestCase {
         var limit = as(withUnlimitedResults(basic(), query).query(query), Limit.class);
         assertThat(as(limit.limit(), Literal.class).value(), equalTo(MAX_LIMIT + 1));
         as(limit.child(), EsRelation.class);
+    }
+
+    /**
+     * With {@code SET exemplars} the analyzed metrics query is replaced by the exemplars query, so its SORT is never executed and the
+     * unbounded SORT check does not apply. Without exemplars the same query is still rejected.
+     */
+    public void testUnlimitedResultsWithExemplarsAcceptsAnUnboundedSort() {
+        String query = "TS test | STATS avg = AVG(network.bytes_in) BY host | SORT avg";
+        for (ExemplarsSettings settings : List.of(ExemplarsSettings.ENABLED, new ExemplarsSettings(true, 2, false))) {
+            Configuration configuration = new ConfigurationBuilder(configuration(query)).unlimitedResults(true)
+                .resolvedSettings(ResolvedSettings.EMPTY.withOverride(QuerySettings.EXEMPLARS, settings))
+                .build();
+            // query() fails the test if the analysis reports any verification failure
+            assertNotNull(tsdb().configuration(configuration).query(query));
+        }
+
+        withUnlimitedResults(tsdb(), query).error(query, containsString("without a LIMIT is not supported"));
     }
 
     public void testUnlimitedResultsRejectsAnUnboundedSort() {

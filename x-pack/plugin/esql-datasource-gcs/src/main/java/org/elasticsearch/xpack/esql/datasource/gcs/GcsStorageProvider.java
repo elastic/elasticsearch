@@ -141,8 +141,8 @@ public class GcsStorageProvider implements StorageProvider {
         // swapping in ApacheHttpTransport + a PoolingHttpClientConnectionManager — a production dependency that
         // neither this plugin nor repository-gcs carries (apache-httpclient is test-scope only there).
         if (config == null) {
-            // The datasource layer always builds a provider from a validated configuration.
-            throw new IllegalArgumentException("GCS data source requires a configuration");
+            // No settings: default provider, or a data source stored empty.
+            throw new IllegalArgumentException(GcsConfiguration.UNRESOLVED_AUTH_MESSAGE);
         }
         try {
             // Select the client credential from the resolved auth mode. Anonymous uses the unauthenticated
@@ -244,7 +244,9 @@ public class GcsStorageProvider implements StorageProvider {
     private static GoogleCredentials buildIdentityPoolCredentials(GcsConfiguration config) throws IOException {
         WorkloadIdentityIssuerClient issuerClient = WorkloadIdentityRegistry.getSharedIssuerClient();
         if (issuerClient.isEnabled() == false) {
-            throw new IllegalStateException(
+            // Operator misconfiguration, not a broken invariant: the data source asked for federated
+            // identity on a node where the feature is off.
+            throw new IllegalArgumentException(
                 "GCS federated authentication requires the workload-identity feature to be enabled on this node"
             );
         }

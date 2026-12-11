@@ -10,10 +10,11 @@ package org.elasticsearch.datastreams;
 
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.metadata.MetadataIndexTemplateService;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
-import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.regex.Regex;
+import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.time.DateFormatter;
@@ -77,15 +78,26 @@ public class TimeSeriesIndexSettingsProvider implements IndexSettingProvider {
     private final CheckedFunction<IndexMetadata, MapperService, IOException> mapperServiceFactory;
     private final boolean supportSeqNoDisabled;
     private final boolean supportSyntheticId;
+    private volatile TimeValue pollInterval;
 
-    TimeSeriesIndexSettingsProvider(CheckedFunction<IndexMetadata, MapperService, IOException> mapperServiceFactory) {
-        this(mapperServiceFactory, Settings.EMPTY);
-    }
-
-    TimeSeriesIndexSettingsProvider(CheckedFunction<IndexMetadata, MapperService, IOException> mapperServiceFactory, Settings settings) {
+    private TimeSeriesIndexSettingsProvider(
+        CheckedFunction<IndexMetadata, MapperService, IOException> mapperServiceFactory,
+        Settings settings
+    ) {
         this.mapperServiceFactory = mapperServiceFactory;
         this.supportSeqNoDisabled = SUPPORT_SEQ_NO_DISABLED.get(settings);
         this.supportSyntheticId = SUPPORT_SYNTHETIC_ID.get(settings);
+        this.pollInterval = DataStreamsPlugin.TIME_SERIES_POLL_INTERVAL.get(settings);
+    }
+
+    static TimeSeriesIndexSettingsProvider create(
+        CheckedFunction<IndexMetadata, MapperService, IOException> mapperServiceFactory,
+        Settings settings,
+        ClusterSettings clusterSettings
+    ) {
+        var provider = new TimeSeriesIndexSettingsProvider(mapperServiceFactory, settings);
+        clusterSettings.initializeAndWatch(DataStreamsPlugin.TIME_SERIES_POLL_INTERVAL, value -> provider.pollInterval = value);
+        return provider;
     }
 
     @Override
@@ -117,6 +129,7 @@ public class TimeSeriesIndexSettingsProvider implements IndexSettingProvider {
         boolean validFirstTimeSeriesIndex = dataStreamIndexMode == null || dataStreamIndexMode == IndexMode.STANDARD;
         TimeValue lookAheadTime = DataStreamsPlugin.getLookAheadTime(indexTemplateAndCreateRequestSettings);
         TimeValue lookBackTime = DataStreamsPlugin.LOOK_BACK_TIME.get(indexTemplateAndCreateRequestSettings);
+        final TimeValue currentPollInterval = pollInterval;
         final Instant start;
         final Instant end;
         if (validFirstTimeSeriesIndex == false && dataStreamIndexMode.isTsdb() == false) {
@@ -126,7 +139,7 @@ public class TimeSeriesIndexSettingsProvider implements IndexSettingProvider {
         // Determine the start and end time either based on resolvedAt or the previous time series backing index.
         if (validFirstTimeSeriesIndex) {
             start = DataStream.getCanonicalTimestampBound(resolvedAt.minusMillis(lookBackTime.getMillis()));
-            end = DataStream.getCanonicalTimestampBound(resolvedAt.plusMillis(lookAheadTime.getMillis()));
+            end = DataStreamsPlugin.calculateTimeSeriesEndTime(resolvedAt, lookAheadTime, currentPollInterval);
         } else {
             IndexMetadata currentLatestBackingIndex = projectMetadata.index(dataStream.getWriteIndex());
             if (currentLatestBackingIndex.getSettings().hasValue(IndexSettings.TIME_SERIES_END_TIME.getKey()) == false) {
@@ -141,9 +154,10 @@ public class TimeSeriesIndexSettingsProvider implements IndexSettingProvider {
             }
             start = IndexSettings.TIME_SERIES_END_TIME.get(currentLatestBackingIndex.getSettings());
             if (start.isAfter(resolvedAt)) {
-                end = DataStream.getCanonicalTimestampBound(start.plusMillis(lookAheadTime.getMillis()));
+                // Since the start time is already in the future we do not add the poll interval
+                end = DataStreamsPlugin.calculateTimeSeriesEndTime(start, lookAheadTime, TimeValue.ZERO);
             } else {
-                end = DataStream.getCanonicalTimestampBound(resolvedAt.plusMillis(lookAheadTime.getMillis()));
+                end = DataStreamsPlugin.calculateTimeSeriesEndTime(resolvedAt, lookAheadTime, currentPollInterval);
             }
         }
         assert start.isBefore(end) : "data stream backing index's start time is not before end time";
@@ -253,18 +267,8 @@ public class TimeSeriesIndexSettingsProvider implements IndexSettingProvider {
     ) {
         var tmpIndexMetadata = IndexMetadata.builder(indexName);
 
-        int dummyPartitionSize = IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.get(allSettings);
-        int dummyShards = allSettings.getAsInt(
-            IndexMetadata.SETTING_NUMBER_OF_SHARDS,
-            dummyPartitionSize == 1 ? 1 : dummyPartitionSize + 1
-        );
-        int shardReplicas = allSettings.getAsInt(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0);
         var finalResolvedSettings = Settings.builder()
-            .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current())
-            .put(allSettings)
-            .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, dummyShards)
-            .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, shardReplicas)
-            .put(IndexMetadata.SETTING_INDEX_UUID, UUIDs.randomBase64UUID())
+            .put(MetadataIndexTemplateService.temporaryIndexSettings(allSettings))
             .put(IndexSettings.MODE.getKey(), IndexMode.TIME_SERIES)
             // Avoid failing because index.routing_path is missing
             .putList(INDEX_ROUTING_PATH.getKey(), List.of("path"))

@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 167058
+pr: 168800
+summary: Fail cancelled queries with the cancellation
+type: bug

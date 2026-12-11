@@ -15,6 +15,7 @@ import org.apache.lucene.search.Query;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.xcontent.support.XContentMapValues;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.codec.vectors.BFloat16;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.fielddata.IndexFieldData;
@@ -67,10 +68,6 @@ public class RankVectorsFieldMapper extends FieldMapper {
      */
     public static final int MAX_VECTORS = 8192;
 
-    private static RankVectorsFieldMapper toType(FieldMapper in) {
-        return (RankVectorsFieldMapper) in;
-    }
-
     public static class Builder extends FieldMapper.Builder {
 
         private final Parameter<DenseVectorFieldMapper.ElementType> elementType = new Parameter<>(
@@ -86,7 +83,6 @@ public class RankVectorsFieldMapper extends FieldMapper {
                 }
                 return elementType;
             },
-            m -> toType(m).fieldType().element.elementType(),
             XContentBuilder::field,
             Objects::toString
         );
@@ -99,7 +95,7 @@ public class RankVectorsFieldMapper extends FieldMapper {
             }
 
             return XContentMapValues.nodeIntegerValue(o);
-        }, m -> toType(m).fieldType().dims, XContentBuilder::field, Objects::toString).setSerializerCheck((id, ic, v) -> v != null)
+        }, XContentBuilder::field, Objects::toString).setSerializerCheck((id, ic, v) -> v != null)
             .setMergeValidator((previous, current, c) -> previous == null || Objects.equals(previous, current))
             .addValidator(dims -> {
                 if (dims == null) {
@@ -136,6 +132,19 @@ public class RankVectorsFieldMapper extends FieldMapper {
             return this;
         }
 
+        /**
+         * Sets dimensions inferred from a Document.  Throws an exception if dimensions have been
+         * previously set to a different value.
+         */
+        public void dimensionsFromDocument(int dimensions) {
+            if (dims.isSet() && Objects.equals(dims.getValue(), dimensions) == false) {
+                throw new IllegalArgumentException(
+                    "Field [" + leafName() + "] of type [" + CONTENT_TYPE + "] cannot be indexed with vectors of different dimensions"
+                );
+            }
+            dimensions(dimensions);
+        }
+
         @Override
         protected Parameter<?>[] getParameters() {
             return new Parameter<?>[] { elementType, dims, meta };
@@ -166,9 +175,9 @@ public class RankVectorsFieldMapper extends FieldMapper {
                     meta.getValue()
                 ),
                 builderParams(this, context),
-                indexCreatedVersion,
                 licenseState,
-                isExcludeSourceVectorsFinal
+                isExcludeSourceVectorsFinal,
+                indexCreatedVersion
             );
         }
     }
@@ -269,22 +278,22 @@ public class RankVectorsFieldMapper extends FieldMapper {
         }
     }
 
-    private final IndexVersion indexCreatedVersion;
     private final XPackLicenseState licenseState;
     private final boolean isExcludeSourceVectors;
+    private final IndexVersion indexCreatedVersion;
 
     private RankVectorsFieldMapper(
         String simpleName,
         MappedFieldType fieldType,
         BuilderParams params,
-        IndexVersion indexCreatedVersion,
         XPackLicenseState licenseState,
-        boolean isExcludeSourceVectors
+        boolean isExcludeSourceVectors,
+        IndexVersion indexCreatedVersion
     ) {
         super(simpleName, fieldType, params);
-        this.indexCreatedVersion = indexCreatedVersion;
         this.licenseState = licenseState;
         this.isExcludeSourceVectors = isExcludeSourceVectors;
+        this.indexCreatedVersion = indexCreatedVersion;
     }
 
     @Override
@@ -323,6 +332,19 @@ public class RankVectorsFieldMapper extends FieldMapper {
             int currentDims = -1;
             int vectorCount = 0;
             while (XContentParser.Token.END_ARRAY != context.parser().nextToken()) {
+                // The byte length of an encoded vector doesn't determine its dimensions, e.g. float vectors accept both float32 and
+                // bfloat16 encodings, so only arrays of numbers can be used to infer them.
+                if (XContentParser.Token.VALUE_STRING == context.parser().currentToken()
+                    && indexCreatedVersion.onOrAfter(IndexVersions.DENSE_VECTOR_ENCODED_VECTOR_REQUIRES_DIMS)) {
+                    throw new IllegalArgumentException(
+                        "Field ["
+                            + fullPath()
+                            + "] of type ["
+                            + typeName()
+                            + "] has no [dims] and cannot infer them from an encoded vector; set [dims] in the mapping or index the "
+                            + "vectors of the first document as arrays of numbers"
+                    );
+                }
                 int dims = fieldType().element.parseDimensionCount(context);
                 if (++vectorCount > MAX_VECTORS) {
                     throw tooManyVectors();
@@ -344,9 +366,8 @@ public class RankVectorsFieldMapper extends FieldMapper {
                         + "] requires at least one vector; use null to indicate a missing value"
                 );
             }
-            var builder = (Builder) getMergeBuilder();
-            builder.dimensions(currentDims);
-            context.addDynamicMapper(builder, fullPath());
+            final int dims = currentDims;
+            context.updateMapping(fullPath(), builder -> ((Builder) builder).dimensionsFromDocument(dims));
             return ParseResult.INDEXED;
         }
         int dims = fieldType().dims;
@@ -444,11 +465,6 @@ public class RankVectorsFieldMapper extends FieldMapper {
     @Override
     protected String contentType() {
         return CONTENT_TYPE;
-    }
-
-    @Override
-    public FieldMapper.Builder getMergeBuilder() {
-        return new Builder(leafName(), indexCreatedVersion, licenseState, isExcludeSourceVectors).init(this);
     }
 
     @Override

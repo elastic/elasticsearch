@@ -90,6 +90,7 @@ public class StandardVersusLogsdbFieldLevelSecurityChallengeRestIT extends BulkC
         final String targetField = randomDeniedField();
         final boolean grantOnly = randomBoolean();
 
+        logger.info("--> FLS target field [{}] policy [{}]", targetField, grantOnly ? "grant-only" : "except");
         final String encoded = createFieldLevelSecurityApiKey(targetField, grantOnly);
 
         final SearchSourceBuilder search = new SearchSourceBuilder().query(QueryBuilders.matchAllQuery()).size(numberOfDocuments);
@@ -121,6 +122,7 @@ public class StandardVersusLogsdbFieldLevelSecurityChallengeRestIT extends BulkC
         for (final Map.Entry<String, String> field : dataGenerationHelper.getTemplateFieldTypes().entrySet()) {
             if ("@timestamp".equals(field.getKey()) == false
                 && DENY_INCOMPATIBLE_FIELD_TYPES.contains(field.getValue()) == false
+                && isLiteralFieldName(field.getKey())
                 && explicitFields.containsKey(field.getKey())) {
                 templateFields.add(field.getKey());
             }
@@ -140,6 +142,7 @@ public class StandardVersusLogsdbFieldLevelSecurityChallengeRestIT extends BulkC
                 final Map<String, Object> mapping = explicitFields.get(key);
                 if ("@timestamp".equals(key) == false
                     && fields.contains(key) == false
+                    && isLiteralFieldName(key)
                     && mapping != null
                     && DENY_INCOMPATIBLE_FIELD_TYPES.contains(mapping.get("type")) == false) {
                     fields.add(key);
@@ -148,6 +151,15 @@ public class StandardVersusLogsdbFieldLevelSecurityChallengeRestIT extends BulkC
         }
         assertFalse("expected at least one explicitly-mapped, compatible non-timestamp field in the indexed documents", fields.isEmpty());
         return randomFrom(fields);
+    }
+
+    /**
+     * Mirrors {@code Automatons.isLiteralPattern} in x-pack core: FLS reads {@code *}, {@code ?}, backslash and a leading
+     * {@code /} as pattern syntax. It is copied because x-pack core is not on this source set's classpath; keep it in sync
+     * with that method.
+     */
+    private static boolean isLiteralFieldName(final String field) {
+        return field.startsWith("/") == false && field.indexOf('*') == -1 && field.indexOf('?') == -1 && field.indexOf('\\') == -1;
     }
 
     private String createFieldLevelSecurityApiKey(final String targetField, final boolean grantOnly) throws IOException {

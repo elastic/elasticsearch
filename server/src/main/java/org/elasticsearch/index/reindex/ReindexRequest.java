@@ -82,7 +82,6 @@ public class ReindexRequest extends AbstractBulkIndexByPaginatedSearchRequest<Re
         super(in);
         destination = new IndexRequest(in);
         if (in.getTransportVersion().supports(SliceIndexing.REINDEX_DEST_ROUTING_PROVENANCE_VERSION)) {
-            assert !destination.isRoutingFromSlice() || SliceIndexing.SLICE_FEATURE_FLAG.isEnabled();
             destination.setRoutingFromSlice(in.readBoolean());
         }
         remoteInfo = in.readOptionalWriteable(RemoteInfo::new);
@@ -167,7 +166,6 @@ public class ReindexRequest extends AbstractBulkIndexByPaginatedSearchRequest<Re
         }
         // A destination [_slice] is a plain slice value that every reindexed document is routed to.
         if (destination.isRoutingFromSlice()) {
-            assert SliceIndexing.SLICE_FEATURE_FLAG.isEnabled();
             try {
                 SliceIndexing.validateUserSliceValue(routing);
                 return true;
@@ -335,7 +333,6 @@ public class ReindexRequest extends AbstractBulkIndexByPaginatedSearchRequest<Re
         super.writeTo(out);
         destination.writeTo(out);
         if (out.getTransportVersion().supports(SliceIndexing.REINDEX_DEST_ROUTING_PROVENANCE_VERSION)) {
-            assert !destination.isRoutingFromSlice() || SliceIndexing.SLICE_FEATURE_FLAG.isEnabled();
             out.writeBoolean(destination.isRoutingFromSlice());
         }
         out.writeOptionalWriteable(remoteInfo);
@@ -364,8 +361,8 @@ public class ReindexRequest extends AbstractBulkIndexByPaginatedSearchRequest<Re
                 builder.rawField("query", remoteInfo.getQuery().streamInput(), RemoteInfo.QUERY_CONTENT_TYPE.type());
             }
             builder.array("index", getSearchRequest().indices());
-            if (getSearchRequest().isRoutingFromSlice()) {
-                assert SliceIndexing.SLICE_FEATURE_FLAG.isEnabled();
+            // A source marked as reading every slice of a slice-enabled index names no slice, like the request that produced it
+            if (getSearchRequest().searchSlice() != null) {
                 builder.field(SliceIndexing.FIELD_NAME, getSearchRequest().searchSlice());
             }
             getSearchRequest().source().innerToXContent(builder, params);
@@ -376,7 +373,6 @@ public class ReindexRequest extends AbstractBulkIndexByPaginatedSearchRequest<Re
             builder.startObject("dest");
             builder.field("index", getDestination().index());
             if (getDestination().routing() != null) {
-                assert !getDestination().isRoutingFromSlice() || SliceIndexing.SLICE_FEATURE_FLAG.isEnabled();
                 builder.field(getDestination().isRoutingFromSlice() ? SliceIndexing.FIELD_NAME : "routing", getDestination().routing());
             }
             builder.field("op_type", getDestination().opType().getLowercase());
@@ -412,18 +408,16 @@ public class ReindexRequest extends AbstractBulkIndexByPaginatedSearchRequest<Re
             if (indices != null) {
                 request.getSearchRequest().indices(indices);
             }
-            // A source [_slice] is a string value selecting which slice of a slice-enabled source to read ([_all] reads every slice).
+            // A source [_slice] is a string value selecting which slice of a slice-enabled source to read (omit it to read every slice).
             // It is distinct from [slice], which Search parses as a slice-scroll object ({id, max, ...}); we intercept [_slice] here and
             // remove it so it is not forwarded to the search source parser, which does not know about it.
             final Object sourceSlice = source.get(SliceIndexing.FIELD_NAME);
             if (sourceSlice instanceof String sliceValue) {
                 source.remove(SliceIndexing.FIELD_NAME);
-                if (SliceIndexing.SLICE_FEATURE_FLAG.isEnabled() == false || context.test(IndexFeatures.SLICE_INDEXING) == false) {
+                if (context.test(IndexFeatures.SLICE_INDEXING) == false) {
                     throw new IllegalArgumentException("request does not support [" + SliceIndexing.FIELD_NAME + "]");
                 }
-                if (SliceIndexing.SLICE_ALL.equals(sliceValue) == false) {
-                    SliceIndexing.validateUserSliceValue(sliceValue);
-                }
+                SliceIndexing.validateUserSliceValue(sliceValue);
                 request.getSearchRequest().searchSlice(sliceValue);
             } else if (sourceSlice != null) {
                 // A source [_slice] must be a plain string slice value; reject any other shape (object, number, array, ...) explicitly
@@ -455,17 +449,11 @@ public class ReindexRequest extends AbstractBulkIndexByPaginatedSearchRequest<Re
         }, new ParseField("routing"));
         destParser.declareField((parser, request, clusterSupportsFeature) -> {
             final String slice = parser.text();
-            if (SliceIndexing.SLICE_FEATURE_FLAG.isEnabled() == false
-                || clusterSupportsFeature.test(IndexFeatures.SLICE_INDEXING) == false) {
+            if (clusterSupportsFeature.test(IndexFeatures.SLICE_INDEXING) == false) {
                 throw new IllegalArgumentException("request does not support [" + SliceIndexing.FIELD_NAME + "]");
             }
             if (request.routing() != null) {
                 throw new IllegalArgumentException("[routing] is not allowed together with [" + SliceIndexing.FIELD_NAME + "]");
-            }
-            if (SliceIndexing.SLICE_ALL.equals(slice)) {
-                throw new IllegalArgumentException(
-                    "[" + SliceIndexing.SLICE_ALL + "] is not allowed for [" + SliceIndexing.FIELD_NAME + "] in [dest]"
-                );
             }
             // A destination [_slice] is a plain slice value that every reindexed document is routed to.
             SliceIndexing.validateUserSliceValue(slice);

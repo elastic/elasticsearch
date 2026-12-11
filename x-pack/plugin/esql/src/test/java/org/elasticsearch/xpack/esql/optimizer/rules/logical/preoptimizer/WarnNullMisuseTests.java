@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.esql.optimizer.rules.logical.preoptimizer;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.xpack.esql.VerificationException;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 
@@ -148,7 +147,6 @@ public class WarnNullMisuseTests extends AbstractLogicalPlanOptimizerTests {
      * never sees the expression.
      */
     public void testNullInSubqueryIsRejectedAsTypeMismatch() {
-        assumeTrue("Requires IN subquery support", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY_WITHOUT_VIEW.isEnabled());
         VerificationException e = expectThrows(VerificationException.class, () -> plan("""
             FROM test
             | WHERE NULL IN (FROM test | KEEP emp_no)

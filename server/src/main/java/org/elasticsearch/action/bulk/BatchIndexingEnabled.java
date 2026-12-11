@@ -21,8 +21,10 @@ import static org.elasticsearch.common.settings.Setting.boolSetting;
  * class subscribes to updates via {@link ClusterSettings#initializeAndWatch} and exposes the
  * current value through {@link #isEnabled()}.
  *
- * <p>The cluster setting is a kill switch: it defaults to the feature-flag state, and the real
- * per-index decision is made by {@link org.elasticsearch.index.IndexSettings#BATCH_INDEXING}.
+ * <p>The cluster setting is a kill switch for every producer of batches: it defaults to the feature-flag state.
+ * Whether {@code _bulk} converts XContent items into a batch is decided per index by
+ * {@link org.elasticsearch.index.IndexSettings#BATCH_INDEXING}; producers of pre-built batches (e.g. the OTLP endpoint)
+ * decide on their own and may have their own, additional switches.
  *
  * <p>This class is the single source of truth for both the setting and the feature flag gate.
  * Inject it wherever the batch-indexing eligibility check is needed rather than reading the
@@ -31,6 +33,13 @@ import static org.elasticsearch.common.settings.Setting.boolSetting;
 public final class BatchIndexingEnabled {
 
     public static final FeatureFlag FEATURE_FLAG = new FeatureFlag("batch_indexing");
+
+    /**
+     * Makes {@code index.batch_indexing} default to {@code true} for time series indices. Separate from {@link #FEATURE_FLAG} so that
+     * batch indexing can be made available in general (and by default for columnar indices) independently of turning it on by default
+     * for TSDB. Has no effect unless {@link #FEATURE_FLAG} is enabled as well.
+     */
+    public static final FeatureFlag TSDB_FEATURE_FLAG = new FeatureFlag("tsdb_batch_indexing");
 
     public static final Setting<Boolean> BATCH_INDEXING = boolSetting("indices.batch_indexing", FEATURE_FLAG.isEnabled(), value -> {
         if (value && FEATURE_FLAG.isEnabled() == false) {

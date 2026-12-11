@@ -10,6 +10,8 @@ package org.elasticsearch.xpack.esql.datasources;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
@@ -22,6 +24,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider.ListingPage;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -158,6 +161,31 @@ public class RetryableStorageProviderTests extends ESTestCase {
         assertEquals("each entry must be consumed exactly once", 2, nextCalls.get());
     }
 
+    public void testListObjectsPageRetriesOnTransientFailure() throws IOException {
+        AtomicInteger calls = new AtomicInteger();
+        StorageEntry entry = new StorageEntry(StoragePath.of("s3://bucket/prefix/file.csv"), 10, Instant.EPOCH);
+        StorageProvider delegate = new StubStorageProvider() {
+            @Override
+            public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, String token) throws IOException {
+                if (calls.incrementAndGet() < 2) {
+                    throw new SocketTimeoutException("timeout");
+                }
+                return new ListingPage(List.of(entry), "next");
+            }
+        };
+        RetryableStorageProvider provider = new RetryableStorageProvider(delegate, new RetryPolicy(3, 1, 10));
+
+        ListingPage page = provider.listObjectsPage(StoragePath.of("s3://bucket/prefix"), "file", true, null);
+        assertEquals(List.of(entry), page.entries());
+        assertEquals("next", page.nextToken());
+        assertEquals(2, calls.get());
+    }
+
+    public void testListObjectsPageForwardsNullDefault() throws IOException {
+        RetryableStorageProvider provider = new RetryableStorageProvider(new StubStorageProvider() {}, new RetryPolicy(3, 1, 10));
+        assertNull(provider.listObjectsPage(StoragePath.of("s3://bucket/prefix"), "", true, null));
+    }
+
     public void testExistsRetriesOnTransientFailure() throws IOException {
         AtomicInteger calls = new AtomicInteger();
         StorageProvider delegate = new StubStorageProvider() {
@@ -281,6 +309,99 @@ public class RetryableStorageProviderTests extends ESTestCase {
         } finally {
             exec.shutdown();
             exec.awaitTermination(10, TimeUnit.SECONDS);
+        }
+    }
+
+    public void testEveryNewObjectOverloadCompletesAsyncReadUnderIssuingContext() throws Exception {
+        String identityHeader = "X-Test-Identity";
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        ExecutorService sdkThread = Executors.newSingleThreadExecutor();
+        try {
+            // A real object cannot be used: the test must control the completing thread, which a storage SDK callback thread does by
+            // completing the read with an empty ThreadContext.
+            StorageObject inner = new StorageObject() {
+                @Override
+                public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+                @Override
+                public String version() {
+                    return "v1";
+                }
+
+                @Override
+                public StorageIdentity storageIdentity() {
+                    return AbstractTestStorageObject.NOOP;
+                }
+
+                @Override
+                public InputStream newStream() {
+                    throw new UnsupportedOperationException();
+                }
+
+                @Override
+                public InputStream newStream(long position, long length) {
+                    throw new UnsupportedOperationException();
+                }
+
+                @Override
+                public long length() {
+                    return 4;
+                }
+
+                @Override
+                public Instant lastModified() {
+                    return Instant.now();
+                }
+
+                @Override
+                public boolean exists() {
+                    return true;
+                }
+
+                @Override
+                public StoragePath path() {
+                    return StoragePath.of("s3://bucket/file.csv");
+                }
+
+                @Override
+                public void readBytesAsync(
+                    long position,
+                    long length,
+                    DirectBufferFactory factory,
+                    Executor executor,
+                    ActionListener<DirectReadBuffer> listener
+                ) {
+                    sdkThread.execute(() -> {
+                        try (ThreadContext.StoredContext ignored = threadContext.newEmptyContext()) {
+                            listener.onResponse(new DirectReadBuffer(ByteBuffer.allocate(4), () -> {}));
+                        }
+                    });
+                }
+            };
+            RetryableStorageProvider provider = new RetryableStorageProvider(
+                stubProvider(inner),
+                RetryScheduler.DIRECT,
+                path -> new RetryPolicy(3, 1, 10),
+                threadContext
+            );
+            StoragePath path = StoragePath.of("s3://bucket/file.csv");
+            threadContext.putHeader(identityHeader, "issuing-user");
+            List<StorageObject> objects = List.of(
+                provider.newObject(path),
+                provider.newObject(path, 100),
+                provider.newObject(path, 100, Instant.now()),
+                provider.newObject(path, 100, Instant.now(), "v1")
+            );
+            for (StorageObject obj : objects) {
+                PlainActionFuture<String> observed = new PlainActionFuture<>();
+                obj.startReadBytesAsync(0, 4, FACTORY, Runnable::run, ActionListener.wrap(buffer -> {
+                    buffer.close();
+                    observed.onResponse(threadContext.getHeader(identityHeader));
+                }, observed::onFailure));
+                assertEquals("issuing-user", observed.get(10, TimeUnit.SECONDS));
+            }
+        } finally {
+            terminate(sdkThread);
         }
     }
 

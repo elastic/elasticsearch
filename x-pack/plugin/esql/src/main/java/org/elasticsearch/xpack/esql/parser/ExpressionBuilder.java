@@ -18,8 +18,10 @@ import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
 import org.elasticsearch.Build;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.common.regex.Regex;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.capabilities.ConfigurationAware;
 import org.elasticsearch.xpack.esql.core.InvalidArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
@@ -40,6 +42,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.DateUtils;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
+import org.elasticsearch.xpack.esql.expression.AnyParam;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.UnresolvedNamePattern;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
@@ -81,8 +84,12 @@ import java.time.Duration;
 import java.time.ZoneId;
 import java.time.temporal.TemporalAmount;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 
@@ -96,6 +103,7 @@ import static org.elasticsearch.xpack.esql.core.util.NumericUtils.asLongUnsigned
 import static org.elasticsearch.xpack.esql.core.util.NumericUtils.unsignedLongAsNumber;
 import static org.elasticsearch.xpack.esql.core.util.StringUtils.WILDCARD;
 import static org.elasticsearch.xpack.esql.core.util.StringUtils.isInteger;
+import static org.elasticsearch.xpack.esql.parser.ParserUtils.ParamClassification.IDENTIFIER;
 import static org.elasticsearch.xpack.esql.parser.ParserUtils.ParamClassification.PATTERN;
 import static org.elasticsearch.xpack.esql.parser.ParserUtils.ParamClassification.VALUE;
 import static org.elasticsearch.xpack.esql.parser.ParserUtils.nameOrPosition;
@@ -146,15 +154,27 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
     protected final ParsingContext context;
 
     /**
+     * The column names starting with {@code _} that the query defines, collected by {@link #warnIfReservedColumnName}. A builder
+     * parses a single query, and {@link #addReservedColumnNameWarning} reports them all in one warning once it is done.
+     */
+    private final List<ReservedColumnName> reservedColumnNames = new ArrayList<>();
+
+    private record ReservedColumnName(int line, int column, String name) {}
+
+    /**
      * @param pragmas the pragmas of the query, which override the cluster limits in {@code flags} for this query
      * @param flags the cluster-wide ES|QL settings
+     * @param anyParamValue the value of the {@code param_any_value} setting resolved from the request and the defaults, which a
+     *                      {@code SET} in the query can still override, or {@code null} if the parser must not recognize any
+     *                      reserved value, which is the case on release builds
      */
     public record ParsingContext(
         QueryParams params,
         InferenceSettings inferenceSettings,
         String viewName,
         QueryPragmas pragmas,
-        EsqlFlags flags
+        EsqlFlags flags,
+        @Nullable String anyParamValue
     ) {
 
         /** Maximum number of commands in a statement, counting the main query and all its subqueries together. */
@@ -163,8 +183,98 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
         }
     }
 
+    /**
+     * The value of {@code param_any_value} that applies to the statement being built: it starts as the one in the
+     * {@link ParsingContext}, and a {@code SET param_any_value} in the statement replaces it, which
+     * {@code LogicalPlanBuilder#visitStatements} does before it visits the query. It belongs to this builder, which only builds one
+     * statement, and not to the {@link QueryParams}, which are shared with the parsing of other statements of the same request, such
+     * as the views.
+     */
+    @Nullable
+    private String anyParamValue;
+
     ExpressionBuilder(ParsingContext context) {
         this.context = context;
+        this.anyParamValue = context.anyParamValue();
+    }
+
+    private AnyParam anyParam(Source source, boolean field) {
+        return new AnyParam(source, source.text(), anyParamValue(), field);
+    }
+
+    /** The value of {@code param_any_value} that applies to the statement being built, or {@code null} if none is recognized. */
+    @Nullable
+    String anyParamValue() {
+        return anyParamValue;
+    }
+
+    void anyParamValue(@Nullable String anyParamValue) {
+        this.anyParamValue = anyParamValue;
+    }
+
+    /**
+     * Throws the error for a parameter with the reserved value where nothing could replace it.
+     *
+     * @param where what to say about the position, such as {@code "in this position"}
+     */
+    static ParsingException anyParamError(String anyParamValue, Source source, String parameterText, String where) {
+        return new ParsingException(source, AnyParam.errorMessage(parameterText, anyParamValue, where));
+    }
+
+    /**
+     * Rejects {@code param} if it stands for "Any", where only a normal value makes sense, like in a PromQL query.
+     *
+     * @param anyParamValue the reserved value of the statement being parsed, or {@code null} if none is recognized
+     */
+    public static void rejectAnyParam(
+        QueryParams params,
+        @Nullable String anyParamValue,
+        @Nullable QueryParam param,
+        Source source,
+        String parameterText
+    ) {
+        if (params.isAny(param, anyParamValue)) {
+            throw anyParamError(anyParamValue, source, parameterText, "in a PromQL query");
+        }
+    }
+
+    /**
+     * A parameter can stand for "Any" only where an expression is allowed, as that is the only place where the
+     * parser can still drop it or the analyzer can replace it. The same {@code ?param} is a plain constant elsewhere, in a
+     * {@code LIMIT}, an option or a name, and nothing handles "Any" there.
+     */
+    private static boolean isExpressionPosition(EsqlBaseParser.ParameterContext ctx) {
+        return ctx.getParent() instanceof EsqlBaseParser.InputParameterContext constant
+            && constant.getParent() instanceof EsqlBaseParser.ConstantDefaultContext;
+    }
+
+    /**
+     * Whether the parameter is the value of a {@code SET}. The reserved value is not recognized there: the value that applies is
+     * the one after all the {@code SET}s of the statement, and a {@code SET} value is decided before the later ones are known, so
+     * recognizing it would depend on the order of the {@code SET}s. It is a plain value instead, which the settings validation
+     * accepts or rejects as for any other value, so a setting that can't take it fails with its usual error. That includes a
+     * parameter nested in the value, like the one in {@code SET approximation = {"rows": ?x}}.
+     */
+    private static boolean isSetValue(EsqlBaseParser.ParameterContext ctx) {
+        for (ParserRuleContext parent = ctx.getParent(); parent != null; parent = parent.getParent()) {
+            if (parent instanceof EsqlBaseParser.SetFieldContext) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private Expression visitParameter(EsqlBaseParser.ParameterContext ctx, QueryParam param) {
+        Source source = source(ctx);
+        if (context.params().isAny(param, anyParamValue) && isSetValue(ctx) == false) {
+            if (isExpressionPosition(ctx) == false) {
+                boolean name = ctx.getParent() instanceof EsqlBaseParser.IdentifierPatternContext
+                    || ctx.getParent() instanceof EsqlBaseParser.IdentifierOrParameterContext;
+                throw anyParamError(anyParamValue, source, source.text(), name ? "as an identifier or pattern" : "in this position");
+            }
+            return anyParam(source, param.classification() == IDENTIFIER);
+        }
+        return visitParam(source, param);
     }
 
     /**
@@ -228,6 +338,112 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
 
     protected static ParsingException qualifiersUnsupportedInFieldDefinitions(Source source, String qualifiedName) {
         return new ParsingException(source, "Qualified names are not supported in field definitions, found [{}]", qualifiedName);
+    }
+
+    /**
+     * Start of the warning from {@link #addReservedColumnNameWarning}, about the first column name starting with {@code _};
+     * the arguments are its line, its column and the name. Further such names of the query are listed after it.
+     */
+    public static final String RESERVED_COLUMN_NAME_WARNING =
+        "Line {}:{}: Column name [{}] starts with [_], which is reserved for internal columns";
+
+    /**
+     * How many column names starting with {@code _} the warning lists besides the first one, to bound the size of the header.
+     */
+    static final int MAX_LISTED_RESERVED_COLUMN_NAMES = 10;
+
+    /**
+     * Records that the query explicitly names a new column with a leading {@code _}, for the warning that
+     * {@link #addReservedColumnNameWarning} adds once the query is parsed.
+     * <p>
+     * Column names starting with {@code _} are reserved for columns that {@code ES|QL} itself provides, like metadata fields
+     * ({@code _index}, {@code _score}) or columns that commands add ({@code _fork}). A user-defined column with such a name can
+     * clash with one of those, including ones added in later versions. Any user-defined name counts, including one that
+     * assigns to an existing internal column, like {@code EVAL _score = ROUND(_score, 2)}.
+     * <h4>Where the check happens</h4>
+     * <ul>
+     *     <li>
+     *         Automatically, for every assignment {@code name = ...}: {@link #visitQualifiedName} and
+     *         {@link #visitQualifiedNamePattern} check any name that is directly followed by {@code =} in its grammar rule
+     *         (see {@link #isAssignmentTarget}). In the grammar, a {@code qualifiedName} or {@code qualifiedNamePattern} followed
+     *         by {@code =} always defines a column: {@code EVAL}, {@code ROW}, {@code STATS ... BY}, {@code RENAME new = old},
+     *         {@code ENRICH ... WITH new = field}, the targets of {@code RERANK}, {@code COMPLETION}, {@code DENSE_VECTOR} and
+     *         the output prefixes of {@code URI_PARTS}, {@code USER_AGENT} etc. Other {@code =} in the grammar, like settings,
+     *         named parameters or {@code LET}, have a plain {@code identifier} on the left.
+     *     </li>
+     *     <li>
+     *         For an expression without a name, like {@code EVAL _x + 1}: its column is named after its text, which
+     *         {@link #visitField} and {@link #visitGrouping} check when it starts with {@code _}.
+     *     </li>
+     *     <li>
+     *         Explicitly, by calling this method, for column names that a command defines in another way: {@code RENAME old AS
+     *         new}, {@code CHANGE_POINT ... AS type, pvalue}, the keys of {@code GROK} and {@code DISSECT} patterns, the
+     *         {@code HIGHLIGHT} prefix and the {@code PROMQL} value column.
+     *     </li>
+     * </ul>
+     * <h4>When adding a command</h4>
+     * If the command lets users name an output column with {@code name = ...}, using {@code qualifiedName} or
+     * {@code qualifiedNamePattern} in the grammar, nothing needs to be done. If it takes the name in any other way, call this
+     * method where the name is parsed, with the source of where the user wrote it. Do not call it for default names that the
+     * command picks when the user doesn't name the column (e.g. {@code RERANK}'s {@code _score}): those are internal columns,
+     * and queries relying on the defaults must stay warning-free. In both cases, add a case to {@code ReservedColumnNameWarningTests}.
+     */
+    protected void warnIfReservedColumnName(Source source, String name) {
+        if (name != null && name.startsWith("_") && source.source().getLineNumber() > 0) {
+            reservedColumnNames.add(new ReservedColumnName(source.source().getLineNumber(), source.source().getColumnNumber(), name));
+        }
+    }
+
+    /**
+     * Whether {@code ctx} is directly followed by {@code =} in its parent rule, i.e. it is the name on the left of an assignment
+     * like {@code EVAL name = ...}. See {@link #warnIfReservedColumnName}.
+     */
+    private static boolean isAssignmentTarget(ParserRuleContext ctx) {
+        ParserRuleContext parent = ctx.getParent();
+        if (parent == null || parent.children == null
+        // These lists only hold names and commas, never an assignment. Skipping them avoids looking for the name among the
+        // children of a list that can be long, like the columns of a KEEP, for every one of its names.
+            || parent instanceof EsqlBaseParser.QualifiedNamePatternsContext
+            || parent instanceof EsqlBaseParser.QualifiedNamesContext) {
+            return false;
+        }
+        int index = parent.children.indexOf(ctx);
+        return index >= 0
+            && index + 1 < parent.children.size()
+            && parent.children.get(index + 1) instanceof TerminalNode next
+            && next.getSymbol().getType() == EsqlBaseParser.ASSIGN;
+    }
+
+    /**
+     * Adds a single warning for all the column names starting with {@code _} that the query defines, if any: it points at the
+     * first one and lists the others, rather than warning once per name, which could flood the response headers.
+     */
+    void addReservedColumnNameWarning() {
+        if (reservedColumnNames.isEmpty()) {
+            return;
+        }
+        List<ReservedColumnName> names = reservedColumnNames.stream()
+            .distinct()
+            .sorted(Comparator.comparingInt(ReservedColumnName::line).thenComparingInt(ReservedColumnName::column))
+            .toList();
+        ReservedColumnName first = names.getFirst();
+        StringBuilder format = new StringBuilder(RESERVED_COLUMN_NAME_WARNING);
+        List<Object> params = new ArrayList<>(List.of(first.line(), first.column(), first.name()));
+        List<ReservedColumnName> others = names.subList(1, names.size());
+        if (others.isEmpty() == false) {
+            format.append("; other column names starting with [_]: ");
+            int listed = Math.min(others.size(), MAX_LISTED_RESERVED_COLUMN_NAMES);
+            for (int i = 0; i < listed; i++) {
+                ReservedColumnName other = others.get(i);
+                format.append(i == 0 ? "" : ", ").append("[{}] at line {}:{}");
+                params.addAll(List.of(other.name(), other.line(), other.column()));
+            }
+            if (others.size() > listed) {
+                format.append(" and [{}] more");
+                params.add(others.size() - listed);
+            }
+        }
+        HeaderWarning.addWarning(format.toString(), params.toArray());
     }
 
     protected static ParsingException qualifiersUnsupportedInPatterns(Source source, String qualifiedNamePattern) {
@@ -357,7 +573,11 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
         String name = visitFieldName(ctx.fieldName());
         String qualifier = ctx.qualifier != null ? ctx.qualifier.getText() : null;
 
-        return new UnresolvedAttribute(source(ctx), qualifier, name, null);
+        UnresolvedAttribute attribute = new UnresolvedAttribute(source(ctx), qualifier, name, null);
+        if (isAssignmentTarget(ctx)) {
+            warnIfReservedColumnName(attribute.source(), attribute.name());
+        }
+        return attribute;
     }
 
     @Override
@@ -407,6 +627,15 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
 
     @Override
     public NamedExpression visitQualifiedNamePattern(EsqlBaseParser.QualifiedNamePatternContext qualifiedCtx) {
+        NamedExpression namePattern = qualifiedNamePattern(qualifiedCtx);
+        // Only a plain name defines a column; RENAME and ENRICH reject wildcard patterns on the left of = themselves.
+        if (namePattern instanceof UnresolvedAttribute name && isAssignmentTarget(qualifiedCtx)) {
+            warnIfReservedColumnName(name.source(), name.name());
+        }
+        return namePattern;
+    }
+
+    private NamedExpression qualifiedNamePattern(EsqlBaseParser.QualifiedNamePatternContext qualifiedCtx) {
         if (qualifiedCtx == null) {
             return null;
         }
@@ -734,8 +963,19 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
     }
 
     @Override
-    public UnresolvedAttribute visitDereference(EsqlBaseParser.DereferenceContext ctx) {
-        return visitQualifiedName(ctx.qualifiedName());
+    public Expression visitDereference(EsqlBaseParser.DereferenceContext ctx) {
+        EsqlBaseParser.QualifiedNameContext qualifiedName = ctx.qualifiedName();
+        List<EsqlBaseParser.IdentifierOrParameterContext> parts = qualifiedName.fieldName().identifierOrParameter();
+        if (qualifiedName.qualifier == null && parts.size() == 1 && parts.getFirst().doubleParameter() != null) {
+            // A lone ??param is where one with the reserved value can stand for a field; anywhere else in a name it is an error
+            Expression param = expression(parts.getFirst().doubleParameter());
+            if (param instanceof AnyParam) {
+                return param;
+            }
+            String name = unresolvedAttributeNameInParam(qualifiedName.fieldName(), param);
+            return new UnresolvedAttribute(source(qualifiedName), null, name, null);
+        }
+        return visitQualifiedName(qualifiedName);
     }
 
     @Override
@@ -860,9 +1100,9 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
             // below and would call expression() twice, turning deep inline cast chains (e.g. ::long::int repeated)
             // into O(n^2) work.
             if (DataType.COUNTER_CAST_NAME.equals(typeName)) {
-                return new ToCounter(source, expression(parseTree));
+                return new ToCounter(source, castOperand(parseTree));
             } else if (DataType.GAUGE_CAST_NAME.equals(typeName)) {
-                return new ToGauge(source, expression(parseTree));
+                return new ToGauge(source, castOperand(parseTree));
             }
         }
         DataType dataType = typedParsing(this, dataTypeCtx, DataType.class);
@@ -870,12 +1110,21 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
         if (converterToFactory == null) {
             throw new ParsingException(source, "Unsupported conversion to type [{}]", dataType);
         }
-        Expression expr = expression(parseTree);
+        Expression expr = castOperand(parseTree);
         var convertFunction = converterToFactory.apply(source, expr, ConfigurationAware.CONFIGURATION_MARKER);
         if (Build.current().isSnapshot() == false && EsqlFunctionRegistry.isSnapshotOnly(convertFunction.getClass())) {
             throw new ParsingException(source, "Unsupported conversion to type [{}]", dataType);
         }
         return convertFunction;
+    }
+
+    /** The operand of a cast, where a parameter that stands for "Any" has nothing to be replaced with: it would have no type. */
+    private Expression castOperand(ParseTree parseTree) {
+        Expression operand = expression(parseTree);
+        if (operand instanceof AnyParam any) {
+            throw anyParamError(anyParamValue, any.source(), any.parameterText(), "in a cast");
+        }
+        return operand;
     }
 
     @Override
@@ -962,6 +1211,9 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
         Source source = source(ctx);
         Expression left = expression(valueExpr);
         Expression right = expression(patternCtx);
+        if (right instanceof AnyParam any) {
+            throw anyParamError(anyParamValue, source, any.parameterText(), "as a pattern");
+        }
         // Fast path: single-value string literal known at parse time → validate and build concrete pattern immediately
         if (right instanceof Literal lit && lit.dataType() == DataType.KEYWORD && (lit.value() instanceof List<?>) == false) {
             String patternString = BytesRefs.toString(lit.value());
@@ -1110,6 +1362,9 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
             } else {
                 throw new ParsingException(expressionSource, "Unsupported parameter context");
             }
+            if (context.params().isAny(param, anyParamValue)) {
+                throw anyParamError(anyParamValue, expressionSource, parameterSource.text(), "as a pattern");
+            }
         }
 
         boolean isInvalidList() {
@@ -1185,6 +1440,10 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
         if (ua.qualifier() != null) {
             throw qualifiersUnsupportedInFieldDefinitions(src, ctx.newName.getText());
         }
+        if (ctx.AS() != null) {
+            // `new = old` is an assignment and already checked in visitQualifiedNamePattern, `old AS new` is not
+            warnIfReservedColumnName(newName.source(), newName.name());
+        }
 
         return new Alias(src, newName.name(), oldName);
     }
@@ -1213,6 +1472,9 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
         ParseTree paramCtx = ctx.parameter();
         ParseTree doubleParamsCtx = ctx.doubleParameter();
         Expression exp = expression(paramCtx != null ? paramCtx : doubleParamsCtx);
+        if (exp instanceof AnyParam any) {
+            throw anyParamError(anyParamValue, src, any.parameterText(), "as an identifier or pattern");
+        }
         if (exp instanceof Literal lit) {
             if (lit.value() != null) {
                 throw new ParsingException(
@@ -1253,16 +1515,24 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
 
     @Override
     public Alias visitField(EsqlBaseParser.FieldContext ctx) {
-        return visitField(ctx, source(ctx));
+        return visitField(ctx, source(ctx), true);
     }
 
-    private Alias visitField(EsqlBaseParser.FieldContext ctx, Source source) {
+    /**
+     * @param unnamedDefinesColumn whether a field without a name defines a column named after its text, as it does in
+     *                             {@code EVAL}, {@code ROW} and {@code STATS}, as opposed to naming an input, like the fields
+     *                             {@code RERANK} works on; see {@link #warnIfReservedColumnName}
+     */
+    private Alias visitField(EsqlBaseParser.FieldContext ctx, Source source, boolean unnamedDefinesColumn) {
         UnresolvedAttribute id = visitQualifiedName(ctx.qualifiedName());
         if (id != null && id.qualifier() != null) {
             throw qualifiersUnsupportedInFieldDefinitions(source, ctx.qualifiedName().getText());
         }
         Expression value = expression(ctx.booleanExpression());
         String name = id == null ? source.text() : id.name();
+        if (id == null && unnamedDefinesColumn) {
+            warnIfReservedColumnName(source, name);
+        }
         return new Alias(source, name, value);
     }
 
@@ -1271,10 +1541,24 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
         return ctx != null ? visitList(this, ctx.field(), Alias.class) : new ArrayList<>();
     }
 
+    /**
+     * Like {@link #visitFields(EsqlBaseParser.FieldsContext)} for fields that are inputs of a command: one without a name
+     * doesn't define a column, so a name starting with {@code _} isn't reported.
+     */
+    protected List<Alias> visitInputFields(EsqlBaseParser.FieldsContext ctx) {
+        List<Alias> fields = new ArrayList<>();
+        if (ctx != null) {
+            for (EsqlBaseParser.FieldContext field : ctx.field()) {
+                fields.add(visitField(field, source(field), false));
+            }
+        }
+        return fields;
+    }
+
     @Override
     public NamedExpression visitAggField(EsqlBaseParser.AggFieldContext ctx) {
         Source source = source(ctx);
-        Alias field = visitField(ctx.field(), source);
+        Alias field = visitField(ctx.field(), source, true);
         var filterExpression = ctx.booleanExpression();
 
         if (filterExpression != null) {
@@ -1304,23 +1588,49 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
     /**
      * Similar to {@link #visitFields(EsqlBaseParser.FieldsContext)} however avoids wrapping the expression
      * into an Alias.
+     * <p>
+     * An unnamed key that is a parameter with the reserved value that stands for a field ({@code BY ??g}) is dropped, as
+     * "any group" is no group at all, as long as something else stays: an aggregate or another key. It would leave a
+     * {@code STATS} that does nothing otherwise, so the key stays and is reported. A named key stays too, as it is a column
+     * that the rest of the query can use. The {@code ?g} that stands for a value is not dropped either.
+     * <p>
+     * Dropping the key changes the shape of the result when the input has no rows: a {@code STATS} with a key gives no rows, and
+     * without any key it gives the one row of a global aggregation ({@code c = 0} for a {@code COUNT}). That is what "any group"
+     * means, as a {@code STATS} that has no group key at all.
+     * <p>
+     * The column of a dropped key isn't there for the commands after the {@code STATS}. A later use of the same parameter as a
+     * field ({@code | SORT ??g}) is not told apart from any other use of an "Any" parameter where it can't be used, and is reported
+     * as such. Telling them apart would need to know which keys each branch of a {@code FORK} or a subquery dropped.
+     *
+     * @param aggregateCount the number of aggregates of the command, which also stay as it is
      */
-    public List<NamedExpression> visitGrouping(EsqlBaseParser.FieldsContext ctx) {
+    public List<NamedExpression> visitGrouping(EsqlBaseParser.FieldsContext ctx, int aggregateCount) {
         List<NamedExpression> list;
         if (ctx != null) {
             var fields = ctx.field();
             list = new ArrayList<>(fields.size());
+            // by identity, as equal keys are different entries, and so a wide BY is read in one pass
+            Set<NamedExpression> droppable = Collections.newSetFromMap(new IdentityHashMap<>());
             for (EsqlBaseParser.FieldContext field : fields) {
                 NamedExpression ne = null;
                 UnresolvedAttribute id = visitQualifiedName(field.qualifiedName());
                 Expression value = expression(field.booleanExpression());
                 String name = null;
+                boolean anyField = id == null && value instanceof AnyParam any && any.field();
+                if (value instanceof AnyParam any && anyField == false) {
+                    value = any.withReason(
+                        id != null
+                            ? "in a named BY key, as only an unnamed key can be dropped"
+                            : "as a BY key that is a value, as only a key that is a field can be dropped"
+                    );
+                }
                 if (id == null) {
                     // when no alias has been specified, see if the underling one can be reused
                     if (value instanceof Attribute a) {
                         ne = a;
                     } else {
                         name = source(field).text();
+                        warnIfReservedColumnName(source(field), name);
                     }
                 } else {
                     if (id.qualifier() != null) {
@@ -1333,6 +1643,25 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
                     ne = new Alias(source(field), name, value);
                 }
                 list.add(ne);
+                if (anyField) {
+                    droppable.add(ne);
+                }
+            }
+            if (aggregateCount > 0 || droppable.size() < list.size()) {
+                list.removeIf(droppable::contains);
+            } else {
+                list.replaceAll(k -> {
+                    if (droppable.contains(k) == false) {
+                        return k;
+                    }
+                    Alias key = (Alias) k;
+                    AnyParam any = (AnyParam) key.child();
+                    return new Alias(
+                        key.source(),
+                        key.name(),
+                        any.withReason("in a STATS that would have no aggregate and no other key without it")
+                    );
+                });
             }
         } else {
             list = new ArrayList<>();
@@ -1343,7 +1672,7 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
     @Override
     public Expression visitInputParam(EsqlBaseParser.InputParamContext ctx) {
         QueryParam param = paramByToken(ctx.PARAM());
-        return visitParam(source(ctx), param);
+        return visitParameter(ctx, param);
     }
 
     @Override
@@ -1352,7 +1681,7 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
         if (param == null) {
             return MISSING_PARAMETER;
         }
-        return visitParam(source(ctx), param);
+        return visitParameter(ctx, param);
     }
 
     private Expression visitParam(Source parameterSource, QueryParam param) {
@@ -1442,6 +1771,7 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
                 ctx.getText(),
                 "[" + up.name() + "] declared as a pattern"
             );
+            case AnyParam any -> throw anyParamError(anyParamValue, source(ctx), any.parameterText(), "as an identifier or pattern");
             case UnresolvedAttribute ua -> {
                 if (ua.name() != null) {
                     return ua.name();
@@ -1476,6 +1806,11 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
      * is returned regardless how the param is specified in the request.
      */
     private Expression visitDoubleParam(EsqlBaseParser.DoubleParameterContext ctx, QueryParam param) {
+        if (context.params().isAny(param, anyParamValue)) {
+            // Where it is not an expression, the code that reads the name of the identifier rejects it
+            Source source = source(ctx);
+            return anyParam(source, true);
+        }
         if (param.classification() == PATTERN) {
             context.params.addParsingError(
                 new ParsingException(

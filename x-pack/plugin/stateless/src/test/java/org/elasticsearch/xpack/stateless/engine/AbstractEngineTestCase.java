@@ -86,7 +86,7 @@ import org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService;
 import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReader;
 import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReaderService;
 import org.elasticsearch.xpack.stateless.cache.reader.MutableObjectStoreUploadTracker;
-import org.elasticsearch.xpack.stateless.commits.BlobFile;
+import org.elasticsearch.xpack.stateless.commits.Blob;
 import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
 import org.elasticsearch.xpack.stateless.commits.BlobLocation;
 import org.elasticsearch.xpack.stateless.commits.ClosedShardService;
@@ -132,8 +132,8 @@ import java.util.function.LongSupplier;
 import static org.elasticsearch.blobcache.shared.SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING;
 import static org.elasticsearch.common.util.concurrent.EsExecutors.DIRECT_EXECUTOR_SERVICE;
 import static org.elasticsearch.xcontent.XContentFactory.jsonBuilder;
-import static org.elasticsearch.xpack.stateless.StatelessPlugin.SHARD_READ_THREAD_POOL;
-import static org.elasticsearch.xpack.stateless.StatelessPlugin.SHARD_READ_THREAD_POOL_SETTING;
+import static org.elasticsearch.xpack.stateless.StatelessThreadPools.SHARD_READ_THREAD_POOL;
+import static org.elasticsearch.xpack.stateless.StatelessThreadPools.SHARD_READ_THREAD_POOL_SETTING;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -498,6 +498,7 @@ public abstract class AbstractEngineTestCase extends ESTestCase {
                 SearchCommitPrefetcher.BACKGROUND_PREFETCH_ENABLED_SETTING,
                 SearchCommitPrefetcher.PREFETCH_REQUEST_SIZE_LIMIT_INDEX_NODE_SETTING,
                 SearchCommitPrefetcher.FORCE_PREFETCH_SETTING,
+                SearchCommitPrefetcherDynamicSettings.FORCE_PREFETCH_MERGE_BLOBS_SETTING,
                 SearchCommitPrefetcherDynamicSettings.STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT,
                 ReshardUnownedBitsetCache.CACHE_TTL_SETTING,
                 ReshardUnownedBitsetCache.CACHE_SIZE_SETTING
@@ -542,7 +543,7 @@ public abstract class AbstractEngineTestCase extends ESTestCase {
         IndexEngine indexEngine,
         DeterministicTaskQueue deterministicTaskQueue,
         BiConsumer<SearchDirectory, StatelessCompoundCommit> commitUpdated,
-        BiConsumer<CacheBlobReaderService, BlobFile> getBlobReader
+        BiConsumer<CacheBlobReaderService, Blob> getBlobReader
     ) throws IOException {
         var primaryTermSupplier = indexEngine.getEngineConfig().getPrimaryTermSupplier();
         var shardId = indexEngine.getEngineConfig().getShardId();
@@ -579,7 +580,7 @@ public abstract class AbstractEngineTestCase extends ESTestCase {
                 public CacheBlobReader getCacheBlobReader(
                     ShardId shardId,
                     LongFunction<BlobContainer> blobContainer,
-                    BlobFile blobFile,
+                    Blob blob,
                     MutableObjectStoreUploadTracker tracker,
                     LongConsumer totalBytesReadFromObjectStore,
                     LongConsumer totalBytesReadFromIndexing,
@@ -588,11 +589,11 @@ public abstract class AbstractEngineTestCase extends ESTestCase {
                     String fileName,
                     boolean speculativeFill
                 ) {
-                    getBlobReader.accept(this, blobFile);
+                    getBlobReader.accept(this, blob);
                     return super.getCacheBlobReader(
                         shardId,
                         blobContainer,
-                        blobFile,
+                        blob,
                         tracker,
                         totalBytesReadFromObjectStore,
                         totalBytesReadFromIndexing,
@@ -660,6 +661,7 @@ public abstract class AbstractEngineTestCase extends ESTestCase {
                 SearchCommitPrefetcher.BACKGROUND_PREFETCH_ENABLED_SETTING,
                 SearchCommitPrefetcher.PREFETCH_REQUEST_SIZE_LIMIT_INDEX_NODE_SETTING,
                 SearchCommitPrefetcher.FORCE_PREFETCH_SETTING,
+                SearchCommitPrefetcherDynamicSettings.FORCE_PREFETCH_MERGE_BLOBS_SETTING,
                 SearchCommitPrefetcherDynamicSettings.STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT,
                 ReshardUnownedBitsetCache.CACHE_TTL_SETTING,
                 ReshardUnownedBitsetCache.CACHE_SIZE_SETTING
@@ -779,16 +781,28 @@ public abstract class AbstractEngineTestCase extends ESTestCase {
     }
 
     protected static Engine.Index randomDoc(String id) throws IOException {
+        return randomDoc(id, XContentMeteringParserDecorator.UNKNOWN_SIZE);
+    }
+
+    protected static Engine.Index randomDoc(String id, long normalizedSize) throws IOException {
         CheckedBiConsumer<XContentBuilder, LuceneDocument, IOException> sourceBuilder = (builder, doc) -> {
             builder.startObject();
             builder.field("value", randomUnicodeOfCodepointLengthBetween(1, 10));
             builder.endObject();
         };
-        return randomDoc(id, sourceBuilder);
+        return randomDoc(id, sourceBuilder, normalizedSize);
     }
 
     protected static Engine.Index randomDoc(String id, CheckedBiConsumer<XContentBuilder, LuceneDocument, IOException> sourceBuilder)
         throws IOException {
+        return randomDoc(id, sourceBuilder, XContentMeteringParserDecorator.UNKNOWN_SIZE);
+    }
+
+    protected static Engine.Index randomDoc(
+        String id,
+        CheckedBiConsumer<XContentBuilder, LuceneDocument, IOException> sourceBuilder,
+        long normalizedSize
+    ) throws IOException {
         final LuceneDocument document = new LuceneDocument();
         document.add(new StringField("_id", Uid.encodeId(id), Field.Store.YES));
         var version = new NumericDocValuesField("_version", 0);
@@ -811,7 +825,7 @@ public abstract class AbstractEngineTestCase extends ESTestCase {
             source,
             XContentType.JSON,
             null,
-            XContentMeteringParserDecorator.UNKNOWN_SIZE
+            normalizedSize
         );
         return new Engine.Index(Uid.encodeId(id), 1L, doc);
     }
@@ -846,6 +860,7 @@ public abstract class AbstractEngineTestCase extends ESTestCase {
 
                 var vbcc = new VirtualBatchedCompoundCommit(
                     shardId,
+                    indexCommitRef.getIndexCommit().getDirectory(),
                     "node-id",
                     primaryTerm,
                     indexCommitRef.getIndexCommit().getGeneration(),
@@ -865,7 +880,7 @@ public abstract class AbstractEngineTestCase extends ESTestCase {
                         0    // not used, stubbing value for translogReleaseEndFile
                     ),
                     randomBoolean(),
-                    null
+                    LuceneSegmentsMetadata.EMPTY
                 );
 
                 vbcc.freeze();

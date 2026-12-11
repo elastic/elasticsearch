@@ -69,13 +69,17 @@ public class EsQueryExec extends LeafExec {
 
     @Override
     public void execute(EqlSession session, ActionListener<Payload> listener) {
-        // endpoint - fetch all source
-        QueryRequest request = () -> source(session, true).fetchSource(FetchSourceContext.FETCH_SOURCE);
-        new BasicQueryClient(session).query(request, listener.safeMap(shouldReverse(request) ? r -> {
-            var res = new EventPayload(r);
-            Collections.reverse(res.values());
+        // endpoint - fetch all source, unless the caller reads none
+        QueryRequest request = () -> source(session, true).fetchSource(FetchSourceContext.of(session.configuration().fetchSource()));
+        BasicQueryClient client = new BasicQueryClient(session);
+        boolean reverse = shouldReverse(request);
+        client.query(request, listener.safeMap(r -> {
+            var res = new EventPayload(r, client.searchFailures(r));
+            if (reverse) {
+                Collections.reverse(res.values());
+            }
             return res;
-        } : EventPayload::new));
+        }));
     }
 
     private static boolean shouldReverse(QueryRequest query) {

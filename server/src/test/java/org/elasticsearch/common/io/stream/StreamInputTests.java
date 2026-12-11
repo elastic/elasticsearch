@@ -9,11 +9,14 @@
 
 package org.elasticsearch.common.io.stream;
 
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.test.ESTestCase;
 import org.mockito.Mockito;
 
 import java.io.EOFException;
 import java.io.IOException;
+import java.util.List;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.hamcrest.Matchers.is;
@@ -83,6 +86,64 @@ public class StreamInputTests extends ESTestCase {
         // not enough bytes to read all chars
         assertNull(in.tryReadStringFromBytes(bytes, 0, 10, 9));
         verify(in, never()).skip(anyLong());
+    }
+
+    public void testReadNonAsciiStringBeforeAnotherField() throws IOException {
+        try (var out = new BytesStreamOutput()) {
+            out.writeString("a©€");
+            out.writeInt(42);
+            final byte[] data = BytesReference.toBytes(out.bytes());
+            try (var input = new ByteArrayStreamInput(data)) {
+                final int charCount = input.readVInt();
+                assertEquals("a©€", input.tryReadStringFromBytes(data, input.getPosition(), data.length, charCount));
+                assertEquals(42, input.readInt());
+                assertEquals(0, input.available());
+            }
+        }
+    }
+
+    public void testReadStringsAroundPageBoundary() throws IOException {
+        final int pageSize = PageCacheRecycler.BYTE_PAGE_SIZE;
+        final char highSurrogate = (char) between(Character.MIN_HIGH_SURROGATE, Character.MAX_HIGH_SURROGATE);
+        final char lowSurrogate = (char) between(Character.MIN_LOW_SURROGATE, Character.MAX_LOW_SURROGATE);
+        try (var out = new BytesStreamOutput(pageSize * 2)) {
+            for (String value : List.of(
+                "",
+                "ascii",
+                "©",
+                "€",
+                "a©€b",
+                "\uD800",
+                "\uDBFF",
+                "\uDC00",
+                "\uDFFF",
+                String.valueOf(highSurrogate),
+                String.valueOf(lowSurrogate),
+                new String(new char[] { highSurrogate, lowSurrogate }),
+                new String(new char[] { lowSurrogate, highSurrogate }),
+                "a💩b",
+                "€\uDC00©",
+                "a".repeat(127) + "€", // 128 code units require a two-byte length prefix
+                randomUnicodeOfLengthBetween(0, 200)
+            )) {
+                out.seek(0);
+                out.writeString(value);
+                final int stringSize = out.size();
+                for (int offset = pageSize - stringSize - Integer.BYTES - 1; offset <= pageSize + 1; offset++) {
+                    out.seek(offset);
+                    out.writeString(value);
+                    out.writeInt(42);
+
+                    final var data = out.bytes();
+                    try (var input = data.streamInput()) {
+                        assertEquals(offset, input.skip(offset));
+                        assertEquals(value, input.readString());
+                        assertEquals(42, input.readInt());
+                        assertEquals(0, input.available());
+                    }
+                }
+            }
+        }
     }
 
     public void testCalculateByteLengthOfIncompleteNonAscii() throws IOException {

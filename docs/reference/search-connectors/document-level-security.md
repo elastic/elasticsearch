@@ -5,6 +5,9 @@ mapped_pages:
 
 # Document level security for content crawlers [es-dls]
 
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
+
 Document level security (DLS) enables you to restrict access to documents in your Elasticsearch indices according to user and group permissions. This ensures search results only return authorized information for users, based on their permissions.
 
 :::{important}
@@ -15,7 +18,7 @@ Refer to [Controlling access at the document and field level](docs-content://dep
 
 ## Availability & prerequisites [es-dls-availability-prerequisites]
 
-Support for DLS in Elastic connectors was introduced in version **8.9.0**.
+Support for DLS in Elastic content crawlers was introduced in version **8.9.0**.
 
 ::::{note}
 This feature is in **beta** and is subject to change. The design and code is less mature than official GA features and is being provided as-is with no warranties. Beta features are not subject to the support SLA of official GA features.
@@ -25,7 +28,7 @@ This feature is in **beta** and is subject to change. The design and code is les
 
 This feature is not available for all Elastic subscription levels. Refer to the subscriptions pages for [Elastic Cloud](https://www.elastic.co/subscriptions/cloud) and [Elastic Stack](https://www.elastic.co/subscriptions).
 
-DLS is available by default when using the following Elastic connectors:
+DLS is available by default when using the following Elastic content crawlers:
 
 * [Confluence](/reference/search-connectors/es-connectors-confluence.md)
 * [Dropbox](/reference/search-connectors/es-connectors-dropbox.md)
@@ -51,7 +54,7 @@ DLS documentation:
 
 * [How DLS works](/reference/search-connectors/es-dls-overview.md)
 * [DLS in Search Applications](/reference/search-connectors/es-dls-e2e-guide.md)
-* [DLS for SharePoint Online connector](/reference/search-connectors/es-connectors-sharepoint-online.md#es-connectors-sharepoint-online-client-configuration)
+* [DLS for SharePoint Online content crawler](/reference/search-connectors/es-connectors-sharepoint-online.md#es-connectors-sharepoint-online-client-configuration)
 
 
 

@@ -52,7 +52,7 @@ public class ConfigurationSerializationTests extends AbstractWireSerializingTest
     @Override
     protected Configuration mutateInstance(Configuration in) {
         ConfigurationBuilder builder = new ConfigurationBuilder(in);
-        switch (between(0, 10)) {
+        switch (between(0, 11)) {
             case 0 -> builder.setting(
                 QuerySettings.TIME_ZONE,
                 randomValueOtherThan(QuerySettings.TIME_ZONE.get(in.resolvedSettings()), () -> randomZone().normalized())
@@ -70,6 +70,7 @@ public class ConfigurationSerializationTests extends AbstractWireSerializingTest
             case 7 -> builder.resultTruncationDefaultSizeRegular(in.resultTruncationDefaultSize(false) + randomIntBetween(3, 10));
             case 8 -> builder.query(in.query() + randomAlphaOfLength(2));
             case 9 -> builder.profile(in.profile() == false);
+            case 11 -> builder.flattenedKeys(in.flattenedKeys() == false);
             case 10 -> {
                 while (true) {
                     Map<String, Map<String, Column>> newTables = null;
@@ -130,5 +131,30 @@ public class ConfigurationSerializationTests extends AbstractWireSerializingTest
         Configuration roundTripped = copyInstance(configWithTimeZoneAndApproximation(), preApproximation);
         assertThat(QuerySettings.TIME_ZONE.get(roundTripped.resolvedSettings()), equalTo(ZoneId.of("Europe/Paris")));
         assertThat(QuerySettings.APPROXIMATION.get(roundTripped.resolvedSettings()), is(nullValue()));
+    }
+
+    public void testParamAnyValueCrossesTheWireAndOldNodesFallBackToTheDefault() throws IOException {
+        // param_any_value has no legacy slot: it travels only in the resolvedSettings block, where a peer that predates it
+        // reads past it. Such a peer, and one that predates the block, get the default.
+        ResolvedSettings settings = ResolvedSettings.EMPTY.withOverride(QuerySettings.PARAM_ANY_VALUE, "custom");
+        Configuration configuration = new ConfigurationBuilder(randomConfiguration()).resolvedSettings(settings).build();
+
+        Configuration roundTripped = copyInstance(configuration, TransportVersion.current());
+        assertThat(QuerySettings.PARAM_ANY_VALUE.get(roundTripped.resolvedSettings()), equalTo("custom"));
+
+        TransportVersion preResolvedSettings = TransportVersionUtils.getPreviousVersion(
+            TransportVersion.fromName("esql_resolved_settings")
+        );
+        Configuration old = copyInstance(configuration, preResolvedSettings);
+        assertThat(QuerySettings.PARAM_ANY_VALUE.get(old.resolvedSettings()), equalTo("__ANY__"));
+    }
+
+    public void testFlattenedKeys() throws IOException {
+        Configuration configuration = randomConfiguration().withFlattenedKeys(true);
+        assertThat(copyInstance(configuration, TransportVersion.current()).flattenedKeys(), is(true));
+        TransportVersion older = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("esql_flattened_keys"));
+        assertThat(copyInstance(configuration, older).flattenedKeys(), is(false));
+        assertThat(configuration.flattenedKeys(older), is(false));
+        assertThat(configuration.flattenedKeys(TransportVersion.current()), is(true));
     }
 }

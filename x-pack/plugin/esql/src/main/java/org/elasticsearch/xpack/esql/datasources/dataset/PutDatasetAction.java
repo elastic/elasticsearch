@@ -80,12 +80,14 @@ public class PutDatasetAction extends ActionType<AcknowledgedResponse> {
         "hive_partitioning",
         "file_exclusions",
         "partition_spec",
+        "partition_types",
         "null_value",
         "comment",
         "multi_value_syntax",
         "column_prefix",
         "datetime_format",
-        "multiline_fields"
+        "multiline_fields",
+        "pad_short_rows"
     );
 
     private PutDatasetAction() {

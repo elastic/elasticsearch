@@ -2,6 +2,7 @@ area: Columnar
 issues:
  - 168071
  - 168074
+ - 168075
  - 168073
 pr: 169906
 summary: Preserve array order of version and point fields in columnar modes

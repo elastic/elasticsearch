@@ -10,6 +10,7 @@
 package org.elasticsearch.xcontent.provider.cbor;
 
 import com.fasterxml.jackson.core.JsonEncoding;
+import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.dataformat.cbor.CBORConstants;
@@ -48,6 +49,8 @@ public final class CborXContentImpl implements XContent {
 
     static {
         cborFactory = XContentImplUtils.configure(ESCborFactory.builder());
+        // ESCborFactoryBuilder#build ignores what the builder was given, so the settings of XContentImplUtils#configure are not applied.
+        cborFactory.disable(JsonFactory.Feature.INTERN_FIELD_NAMES);
         cborFactory.configure(CBORFactory.Feature.FAIL_ON_SYMBOL_HASH_OVERFLOW, false); // this trips on many mappings now...
         // Do not automatically close unclosed objects/arrays in com.fasterxml.jackson.dataformat.cbor.CBORGenerator#close() method
         cborFactory.configure(JsonGenerator.Feature.AUTO_CLOSE_JSON_CONTENT, false);

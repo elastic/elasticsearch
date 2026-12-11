@@ -1,0 +1,461 @@
+version: 9.5.8
+released: false
+generated: 2026-12-11T00:07:24.735080298Z
+changelogs:
+  - pr: 2841
+    summary: Better messaging regarding OOM process termination
+    area: Machine Learning
+    type: enhancement
+    issues: []
+    source_repo: elastic/ml-cpp
+  - pr: 2846
+    summary: Report the actual memory usage of the autodetect process
+    area: Machine Learning
+    type: enhancement
+    issues: []
+    source_repo: elastic/ml-cpp
+  - pr: 2848
+    summary: Improve adherence to memory limits for the bucket gatherer
+    area: Machine Learning
+    type: enhancement
+    issues: []
+    source_repo: elastic/ml-cpp
+  - pr: 2863
+    summary: Update the PyTorch library to version 2.7.1
+    area: Machine Learning
+    type: upgrade
+    issues: []
+    source_repo: elastic/ml-cpp
+  - pr: 2889
+    summary: Downgrade log severity for a batch of recoverable errors
+    area: Machine Learning
+    type: enhancement
+    issues: []
+    source_repo: elastic/ml-cpp
+  - pr: 2894
+    summary: Better error handling regarding quantiles state documents
+    area: Machine Learning
+    type: enhancement
+    issues: []
+    source_repo: elastic/ml-cpp
+  - pr: 2895
+    summary: Better handling of invalid JSON state documents
+    area: Machine Learning
+    type: enhancement
+    issues: []
+    source_repo: elastic/ml-cpp
+  - pr: 3008
+    summary: Harden pytorch_inference with TorchScript model graph validation
+    area: Machine Learning
+    type: enhancement
+    issues:
+      - 2890
+    source_repo: elastic/ml-cpp
+  - pr: 3015
+    summary: Add EuroBERT and Jina v5 ops to graph validation allowlist
+    area: Machine Learning
+    type: enhancement
+    issues: []
+    source_repo: elastic/ml-cpp
+  - pr: 3017
+    summary: Fix flaky CIoManagerTest/testFileIoGood test
+    area: Machine Learning
+    type: bug
+    issues: []
+    source_repo: elastic/ml-cpp
+  - pr: 3078
+    summary: Reject TorchScript custom state hooks before load and forbid inductor::_reinterpret_tensor
+    area: Machine Learning
+    type: bug
+    issues: []
+    source_repo: elastic/ml-cpp
+  - pr: 3080
+    summary: Reject non-native ABIs in ML seccomp filter (socketcall/getuid collision)
+    area: Machine Learning
+    type: bug
+    issues: []
+    source_repo: elastic/ml-cpp
+  - pr: 3081
+    summary: Mark ML controller non-dumpable before accepting commands
+    area: Machine Learning
+    type: bug
+    issues: []
+    source_repo: elastic/ml-cpp
+  - pr: 3090
+    summary: Fix flaky concurrent LFU cache count invariant under lock timeouts
+    area: Machine Learning
+    type: bug
+    issues: []
+    source_repo: elastic/ml-cpp
+  - pr: 3143
+    summary: Fail gracefully when restoring a categorizer with an out-of-range token ID
+    area: Machine Learning
+    type: bug
+    issues: []
+    source_repo: elastic/ml-cpp
+  - pr: 3149
+    summary: Fail closed on incomplete `TorchScript` pre-load state-hook scan
+    area: Machine Learning
+    type: bug
+    issues: []
+    source_repo: elastic/ml-cpp
+  - pr: 3189
+    summary: Stabilize uncertain trend forecasts
+    area: Machine Learning
+    type: bug
+    issues:
+      - 2772
+    source_repo: elastic/ml-cpp
+  - pr: 3209
+    summary: Detect level changes which coincide with detecting new seasonality
+    area: Machine Learning
+    type: bug
+    issues:
+      - 2730
+    source_repo: elastic/ml-cpp
+  - pr: 3210
+    summary: Learn a linear trend at long bucket spans
+    area: Machine Learning
+    type: bug
+    issues:
+      - 2740
+    source_repo: elastic/ml-cpp
+  - pr: 158562
+    summary: Bisect the scans in synthetic `_id` lookups
+    area: TSDB
+    type: enhancement
+    issues: []
+  - pr: 161676
+    summary: Bump Guava dependency
+    area: Security
+    type: upgrade
+    issues: []
+  - pr: 162471
+    summary: Make delta() independent of partial-state merge order
+    area: ES|QL
+    type: bug
+    issues:
+      - 163280
+      - 159710
+      - 162319
+      - 163279
+  - pr: 163615
+    summary: Approximate `ts_info`
+    area: ES|QL
+    type: enhancement
+    issues: []
+  - pr: 163934
+    summary: Read METRICS_INFO fields from doc values
+    area: ES|QL
+    type: enhancement
+    issues: []
+  - pr: 163965
+    summary: Dedup info commands' series per shard
+    area: ES|QL
+    type: bug
+    issues: []
+  - pr: 164025
+    summary: Upgrade `OpenTelemetry` to 1.67.0
+    area: Infra/Metrics
+    type: upgrade
+    issues: []
+  - pr: 164470
+    summary: Fix TS_INFO and METRICS_INFO memory accounting
+    area: ES|QL
+    type: enhancement
+    issues: []
+  - pr: 164881
+    summary: Use METRICS_INFO instead TS_INFO when possible
+    area: ES|QL
+    type: enhancement
+    issues: []
+  - pr: 164932
+    summary: Emit `TS_INFO` rows early on data nodes
+    area: ES|QL
+    type: enhancement
+    issues: []
+  - pr: 164940
+    summary: Emit `TS_INFO` output in bounded pages
+    area: ES|QL
+    type: enhancement
+    issues: []
+  - pr: 165874
+    summary: Preserve early termination when merging batched search results
+    area: Search
+    type: bug
+    issues: []
+  - pr: 165959
+    summary: Fail aborted shard clones after master failover
+    area: Snapshot/Restore
+    type: bug
+    issues: []
+  - pr: 166205
+    summary: "Fix(flattened): fix root aggregations in columnar modes"
+    area: Columnar
+    type: bug
+    issues:
+      - 166199
+  - pr: 166361
+    summary: Skip fetch-phase re-scoring in linear retriever
+    area: Search
+    type: bug
+    issues:
+      - 164391
+  - pr: 166366
+    summary: Keep best overspill score in IVF leaf dedup
+    area: Vector Search
+    type: bug
+    issues:
+      - 164853
+  - pr: 166474
+    summary: Split `min_hash` param checks by definition source
+    area: Analysis
+    type: bug
+    issues:
+      - 165986
+  - pr: 166521
+    summary: Tighten process start entitlement checks
+    area: Infra/Core
+    type: bug
+    issues: []
+  - pr: 166544
+    summary: Skip index verification for datafeeds with no local indices
+    area: Machine Learning
+    type: bug
+    issues: []
+  - pr: 166557
+    summary: Fix EARLIEST in TS queries
+    area: TSDB
+    type: bug
+    issues: []
+  - pr: 166647
+    summary: Fix adaptive allocations stuck at 0 with min >= 1
+    area: Machine Learning
+    type: bug
+    issues:
+      - 166510
+  - pr: 166666
+    summary: Fix `t_test` losing values of sample b when used as a sub-aggregation
+    area: Search
+    type: bug
+    issues:
+      - 164886
+  - pr: 166673
+    summary: Keep adaptive allocations idle time across master failover
+    area: Machine Learning
+    type: bug
+    issues:
+      - 165057
+  - pr: 166696
+    summary: Make ip_location/geoip location map mutable
+    area: Ingest Node
+    type: bug
+    issues: []
+  - pr: 166706
+    summary: Skip index resolution when there are no local indices
+    area: Transform
+    type: bug
+    issues: []
+  - pr: 166716
+    summary: Break kNN top-k score ties by internal Lucene doc ID
+    area: Search
+    type: bug
+    issues: []
+  - pr: 166747
+    summary: Detect re-election without no-master state
+    area: Cluster Coordination
+    type: bug
+    issues:
+      - 166596
+  - pr: 166774
+    summary: "Fix audit URI parsing when # precedes ?"
+    area: Security
+    type: bug
+    issues: []
+  - pr: 166786
+    summary: "Resolve a reference to a repeated STATS grouping alias to the last grouping of that name, also when that grouping is an unmapped field"
+    area: ES|QL
+    type: bug
+    issues:
+      - 165753
+  - pr: 166841
+    summary: "Correct error message when trying to run queries against archive index points-based fields (numeric, geo_point, date) that have no `doc_values`"
+    area: Mapping
+    type: bug
+    issues:
+      - 166769
+  - pr: 166887
+    summary: Fix NPE in case-insensitive equals rewrite on null-folding operand
+    area: ES|QL
+    type: bug
+    issues:
+      - 166709
+  - pr: 166926
+    summary: Close evaluator when `EvalOperator` breaker trips
+    area: ES|QL
+    type: bug
+    issues:
+      - 166925
+  - pr: 166949
+    summary: Only prune IVF kNN candidates scoring below another segment's min competitive score
+    area: Vector Search
+    type: bug
+    issues: []
+  - pr: 166958
+    summary: Fix EQL responses dropping `fields` after search hits are released
+    area: EQL
+    type: bug
+    issues: []
+  - pr: 166959
+    summary: Fix a lost wake-up in `AsyncOperator`
+    area: ES|QL
+    type: bug
+    issues: []
+  - pr: 167005
+    summary: Update TSDB time series range immediately when elected master
+    area: TSDB
+    type: bug
+    issues: []
+  - pr: 167041
+    summary: Setting 3 max retry rounds for downloading models in `ModelLoaderUtils`
+    area: Machine Learning
+    type: bug
+    issues: []
+  - pr: 167044
+    summary: Fix final reduce when batched node responses have no aggregations
+    area: Search
+    type: bug
+    issues:
+      - 165747
+  - pr: 167117
+    summary: Fix `EMBEDDING` server error when passing non-constant arguments
+    area: ES|QL
+    type: bug
+    issues:
+      - 163057
+  - pr: 167155
+    summary: Reserve memory for a single-value string block before copying it
+    area: ES|QL
+    type: bug
+    issues: []
+  - pr: 167474
+    summary: "Return empty when exclusions cancel every concrete index in FROM, such as `FROM x,-x` and `FROM nomatch*,-x`"
+    area: ES|QL
+    type: bug
+    issues:
+      - 147862
+  - pr: 167494
+    summary: "Keep and validate the other arguments of TO_LONG, TO_INTEGER and TO_IP on union types"
+    area: ES|QL
+    type: bug
+    issues: []
+  - pr: 167512
+    summary: Fix index count of partially unmapped types
+    area: ES|QL
+    type: bug
+    issues: []
+  - pr: 167709
+    summary: Preserve concurrency checks for scripted deletes in update-by-query
+    area: Reindex
+    type: bug
+    issues:
+      - 167384
+  - pr: 167847
+    summary: Handle unwrapped stream size error when inflating models
+    area: Machine Learning
+    type: bug
+    issues:
+      - 159563
+  - pr: 167913
+    summary: Persist stop at checkpoint requests made while the transform is indexing
+    area: Transform
+    type: bug
+    issues:
+      - 153770
+      - 161096
+  - pr: 168051
+    summary: Compare normalized sort fields in `BottomSortValuesCollector`
+    area: Search
+    type: bug
+    issues: []
+  - pr: 168068
+    summary: "Report hidden indices that a wildcard exclusion such as -* does not exclude, instead of returning an empty result"
+    area: ES|QL
+    type: bug
+    issues: []
+  - pr: 168110
+    summary: "Authorize rollover and resize aliases. A rollover with an explicit new index now needs the create_index privilege on it. A rollover or resize with aliases in the request body now also needs alias management privileges on the aliases, on the rollover target or resize target, and on an explicit new index, and the caller must not have more permissions on an alias than on the target"
+    area: Authorization
+    type: bug
+    issues: []
+  - pr: 168131
+    summary: Avoid shard-level pruning for `SortMode.SUM`
+    area: Search
+    type: bug
+    issues: []
+  - pr: 168133
+    summary: Propagate abort signal to DiskBBQ merges
+    area: Vector Search
+    type: bug
+    issues:
+      - 166472
+  - pr: 168207
+    summary: Don't keep the update source map during the bulk
+    area: CRUD
+    type: bug
+    issues: []
+  - pr: 168246
+    summary: Group fixed-width `any_of` alternatives in intervals queries to avoid expanding them into a cross product
+    area: Search
+    type: enhancement
+    issues: []
+  - pr: 168268
+    summary: Compile the ignored source filter lazily
+    area: ES|QL
+    type: bug
+    issues:
+      - 166776
+  - pr: 168451
+    summary: Correctly match fuzzy transpositions against wildcard fields
+    area: Search
+    type: bug
+    issues: []
+  - pr: 168472
+    summary: Handle query vectors generated by multi-page PDFs
+    area: Vector Search
+    type: bug
+    issues: []
+  - pr: 168482
+    summary: Fix CB leak in `_msearch` local request part
+    area: CCS
+    type: bug
+    issues:
+      - 168474
+  - pr: 168503
+    summary: Keep left columns when INLINE STATS folds
+    area: ES|QL
+    type: bug
+    issues:
+      - 161123
+  - pr: 168657
+    summary: Fix `tryReadUtf8StringFromBytes` fast-path
+    area: Distributed
+    type: bug
+    issues: []
+  - pr: 168753
+    summary: Fix multi-valued shapes in ST_SIMPLIFY and ST_BUFFER
+    area: ES|QL
+    type: bug
+    issues: []
+  - pr: 168800
+    summary: Fail cancelled queries with the cancellation
+    area: ES|QL
+    type: bug
+    issues:
+      - 167058
+  - pr: 169045
+    summary: Record `can_match` bytes before next search phase
+    area: Search
+    type: bug
+    issues:
+      - 168647

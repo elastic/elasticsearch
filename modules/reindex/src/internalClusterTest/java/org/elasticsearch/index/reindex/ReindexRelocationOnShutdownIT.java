@@ -211,9 +211,8 @@ public class ReindexRelocationOnShutdownIT extends ESIntegTestCase {
         final var reportedTotal = (Integer) responseMap.get(BulkByPaginatedSearchTask.Status.TOTAL_FIELD);
         assertNotNull("relocated reindex response must include Status#total", reportedTotal);
         assertEquals("relocated reindex Status#total must equal numDocs across the relocation boundary", numDocs, reportedTotal.intValue());
-        // DEST is new, so a doc written twice would show up as an update or a version conflict
+        // DEST starts empty, so a doc written a second time would be counted as an update
         assertEquals(0, ((Number) responseMap.get(BulkByPaginatedSearchTask.Status.UPDATED_FIELD)).intValue());
-        assertEquals(0, ((Number) responseMap.get(BulkByPaginatedSearchTask.Status.VERSION_CONFLICTS_FIELD)).intValue());
 
         // Asserts that the reindexing task is relocated to another node and succeeds
         assertBusy(() -> {

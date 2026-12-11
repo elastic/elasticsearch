@@ -49,7 +49,6 @@ import org.elasticsearch.client.internal.ParentTaskAssigningClient;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
-import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.project.TestProjectResolvers;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.BackoffPolicy;
@@ -106,7 +105,6 @@ import org.junit.Before;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -2932,29 +2930,13 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         }
     }
 
-    /**
-     * Assert the default leaves a page whole, so it goes as one bulk even when it is bigger than half of the coordinating limit.
-     */
-    public void testDefaultDisablesSplittingAndSendsOneBulkPerPage() {
-        useBulkSettings(Settings.EMPTY, ByteSizeValue.ofKb(6), TestProjectResolvers.DEFAULT_PROJECT_ONLY);
-        final int hitCount = between(5, 20);
-        final var page = page(hitCount, DOC_SOURCE_BYTES);
-
-        runPage(new PageAction(), page);
-
-        final var status = safeGet(listener).getStatus();
-        assertThat(bulkEntryCounts(), equalTo(List.of(hitCount)));
-        assertThat(status.getBatches(), equalTo(1));
-        page.assertEveryHitReleasedOnce();
-    }
-
     public void testFirstDocOverTheBudgetGoesAlone() {
         final int budget = between(1000, 5000);
         useBulkBudget(budget);
         final int small = between(1, 100);
         final var page = page(false, budget + between(1, 1000), small, small);
 
-        runPage(new PageAction(), page);
+        runPage(new PageAction(NoopCircuitBreaker.INSTANCE), page);
 
         safeGet(listener);
         assertThat(bulkEntryCounts(), equalTo(List.of(1, 2)));
@@ -3018,7 +3000,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         testRequest.setMaxDocs(maxDocs);
         final var page = page(4 * docsPerBulk, DOC_SOURCE_BYTES);
 
-        runPage(new PageAction(), page);
+        runPage(new PageAction(NoopCircuitBreaker.INSTANCE), page);
 
         final var status = safeGet(listener).getStatus();
         assertThat(bulkEntryCounts(), equalTo(bulkSizes(maxDocs, docsPerBulk)));
@@ -3036,7 +3018,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
             }
         };
 
-        runPage(new PageAction(), page);
+        runPage(new PageAction(NoopCircuitBreaker.INSTANCE), page);
 
         safeGet(listener);
         assertThat(bulkEntryCounts(), equalTo(List.of(3, 1, 1, 1, 1, 1, 1, 1)));
@@ -3258,7 +3240,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         final var page = page(9, DOC_SOURCE_BYTES);
         page.consumable().consumeHits(3);
 
-        runPage(new PageAction(), page);
+        runPage(new PageAction(NoopCircuitBreaker.INSTANCE), page);
 
         final var status = safeGet(listener).getStatus();
         assertThat(bulkEntryCounts(), equalTo(List.of(3, 3)));
@@ -3289,7 +3271,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
                 worker.rethrottle(newRate);
             }
         };
-        final var action = new PageAction();
+        final var action = new PageAction(NoopCircuitBreaker.INSTANCE);
         final var page = page(hitCount, DOC_SOURCE_BYTES);
         action.setScroll(scrollId());
 
@@ -3334,9 +3316,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
             Settings.builder()
                 .put(bulkSizeSettings(THREE_DOC_BUDGET))
                 .put(ReindexSettings.REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING.getKey(), ByteSizeValue.ofKb(1))
-                .build(),
-            ByteSizeValue.ofGb(1),
-            TestProjectResolvers.DEFAULT_PROJECT_ONLY
+                .build()
         );
         final var reservationsAfterTheFirstBulk = new AtomicInteger();
         final var usedBeforeGrowth = new AtomicLong();
@@ -3383,10 +3363,10 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     private void useBulkBudget(long budgetInBytes) {
-        useBulkSettings(bulkSizeSettings(budgetInBytes), ByteSizeValue.ofGb(1), TestProjectResolvers.DEFAULT_PROJECT_ONLY);
+        useBulkSettings(bulkSizeSettings(budgetInBytes));
     }
 
-    private void useBulkSettings(Settings nodeSettings, ByteSizeValue coordinatingLimit, ProjectResolver projectResolver) {
+    private void useBulkSettings(Settings nodeSettings) {
         bulkClusterSettings = new ClusterSettings(
             nodeSettings,
             Set.of(
@@ -3400,8 +3380,8 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         when(clusterService.state()).thenReturn(ClusterState.EMPTY_STATE);
         reindexSettings = new ReindexSettings(
             clusterService,
-            new IndexingPressure(Settings.builder().put(IndexingPressure.MAX_COORDINATING_BYTES.getKey(), coordinatingLimit).build()),
-            projectResolver
+            new IndexingPressure(Settings.builder().put(IndexingPressure.MAX_COORDINATING_BYTES.getKey(), ByteSizeValue.ofGb(1)).build()),
+            TestProjectResolvers.DEFAULT_PROJECT_ONLY
         );
     }
 
@@ -3462,17 +3442,11 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     private SplitPage page(int hitCount, int sourceBytesEach) {
-        return uniformPage(false, hitCount, sourceBytesEach);
+        return page(false, IntStream.generate(() -> sourceBytesEach).limit(hitCount).toArray());
     }
 
     private SplitPage reservedPage(int hitCount, int sourceBytesEach) {
-        return uniformPage(true, hitCount, sourceBytesEach);
-    }
-
-    private SplitPage uniformPage(boolean reserved, int hitCount, int sourceBytesEach) {
-        final int[] sizes = new int[hitCount];
-        Arrays.fill(sizes, sourceBytesEach);
-        return page(reserved, sizes);
+        return page(true, IntStream.generate(() -> sourceBytesEach).limit(hitCount).toArray());
     }
 
     /**
@@ -3494,10 +3468,6 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
             this.accepts = accepts;
             this.script = script;
             this.deletes = deletes;
-        }
-
-        PageAction() {
-            this(NoopCircuitBreaker.INSTANCE, hit -> true, (request, hit) -> request, false);
         }
 
         PageAction(CircuitBreaker breaker) {

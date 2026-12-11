@@ -18,6 +18,8 @@ import org.elasticsearch.action.support.replication.TransportReplicationAction;
 import org.elasticsearch.cluster.routing.IndexRouting;
 import org.elasticsearch.cluster.routing.IndexRoutingTestHelper;
 import org.elasticsearch.cluster.routing.allocation.decider.ShardsLimitAllocationDecider;
+import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
@@ -52,7 +54,7 @@ import static org.hamcrest.Matchers.instanceOf;
 
 public class StatelessReshardMixedOperationsIT extends StatelessReshardDisruptionBaseIT {
     public void testMixedOperationsDuringSplit() throws Exception {
-        runTest(NoDisruptionExecutor::new, Disruptor.NOOP);
+        runTest(NoDisruptionExecutor::new, Disruptor.NOOP, Settings.EMPTY);
     }
 
     public void testMixedOperationsDuringSplitWithDisruption() throws Exception {
@@ -85,7 +87,21 @@ public class StatelessReshardMixedOperationsIT extends StatelessReshardDisruptio
             }
         };
 
-        runTest(UnderDisruptionExecutor::new, disruptor);
+        runTest(
+            UnderDisruptionExecutor::new,
+            disruptor,
+            // Reader contexts are only cleaned up (outside of search execution) if a shard is reassigned to a node
+            // or when keepalive expires.
+            // With `ISOLATE_NODE` disruption it is possible that a reader context is opened
+            // to execute a search but not closed since the node is isolated and search failed on this shard.
+            // To prevent asserts for leaked reader contexts we shorten both the keepalive and the reaper interval.
+            // This applies to this test alone: a keepalive this short also lets the reaper free a context in the gap
+            // between the query and fetch phases, which fails searches in testMixedOperationsDuringSplit (#157847).
+            Settings.builder()
+                .put(SearchService.DEFAULT_KEEPALIVE_SETTING.getKey(), TimeValue.timeValueSeconds(1))
+                .put(SearchService.KEEPALIVE_INTERVAL_SETTING.getKey(), TimeValue.timeValueSeconds(1))
+                .build()
+        );
     }
 
     @Override
@@ -98,14 +114,7 @@ public class StatelessReshardMixedOperationsIT extends StatelessReshardDisruptio
             .put(RESHARD_SPLIT_DELETE_UNOWNED_GRACE_PERIOD.getKey(), TimeValue.timeValueMillis(100))
             // Reduce the delay between retries to speed up the test.
             .put(SplitSourceService.STATE_MACHINE_RETRY_DELAY.getKey(), TimeValue.timeValueMillis(10))
-            .put(SplitTargetService.START_SPLIT_RETRY_TIMEOUT.getKey(), TimeValue.timeValueSeconds(5))
-            // Reader contexts are only cleaned up (outside of search execution) if a shard is reassigned to a node
-            // or when keepalive expires.
-            // With `ISOLATE_NODE` disruption it is possible that a reader context is opened
-            // to execute a search but not closed since the node is isolated and search failed on this shard.
-            // To prevent asserts for leaked reader contexts we shorten both the keepalive and the reaper interval
-            .put(SearchService.DEFAULT_KEEPALIVE_SETTING.getKey(), TimeValue.timeValueSeconds(1))
-            .put(SearchService.KEEPALIVE_INTERVAL_SETTING.getKey(), TimeValue.timeValueSeconds(1));
+            .put(SplitTargetService.START_SPLIT_RETRY_TIMEOUT.getKey(), TimeValue.timeValueSeconds(5));
     }
 
     @Override
@@ -600,11 +609,15 @@ public class StatelessReshardMixedOperationsIT extends StatelessReshardDisruptio
         }
     }
 
-    private void runTest(Supplier<PerThreadOperationExecutor> executorSupplier, Disruptor disruptor) throws Exception {
-        String masterNode = startMasterOnlyNode();
+    /**
+     * @param extraSettings node settings for this test only, so that settings one variant needs cannot affect the other
+     */
+    private void runTest(Supplier<PerThreadOperationExecutor> executorSupplier, Disruptor disruptor, Settings extraSettings)
+        throws Exception {
+        String masterNode = startMasterOnlyNode(extraSettings);
 
         // Dedicated coordinator node so that we don't get hard failures for example when coordinator is restarted.
-        String dedicatedCoordinatorNode = startSearchNode();
+        String dedicatedCoordinatorNode = startSearchNode(extraSettings);
         // Exclude coordinator from allocation.
         client().admin()
             .cluster()
@@ -616,9 +629,9 @@ public class StatelessReshardMixedOperationsIT extends StatelessReshardDisruptio
 
         // At least two of each role so we still have usable nodes when `ISOLATE_NODE` disruption is applied.
         int indexNodes = randomIntBetween(2, shards * 2);
-        startIndexNodes(indexNodes);
+        startIndexNodes(indexNodes, extraSettings);
         int searchNodes = randomIntBetween(2, shards * 2);
-        startSearchNodes(searchNodes);
+        startSearchNodes(searchNodes, extraSettings);
 
         int clusterSize = 1 + 1 + indexNodes + searchNodes;
         ensureStableCluster(clusterSize, masterNode);
@@ -666,14 +679,10 @@ public class StatelessReshardMixedOperationsIT extends StatelessReshardDisruptio
             for (int i = 0; i < splitRounds; i++) {
                 logger.info("--> Executing a split round");
                 client(masterNode).execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)).actionGet();
-                awaitClusterState(
-                    masterNode,
-                    (state) -> state.metadata().projectFor(index).index(indexName).getReshardingMetadata() != null
-                );
-                awaitClusterState(
-                    masterNode,
-                    (state) -> state.metadata().projectFor(index).index(indexName).getReshardingMetadata() == null
-                );
+                // the split is recorded in the cluster state when it starts,
+                awaitReshardingMetadata(masterNode, indexName, index, true);
+                // and cleared again once every shard has finished splitting
+                awaitReshardingMetadata(masterNode, indexName, index, false);
                 logger.info("--> Split round complete");
             }
 
@@ -745,6 +754,47 @@ public class StatelessReshardMixedOperationsIT extends StatelessReshardDisruptio
             }
             bulkRequest.get();
             logger.info("--> Node translog flush complete");
+        }
+    }
+
+    /**
+     * Waits for the resharding metadata of {@code indexName} to be present or absent, reporting the split's state if
+     * it never reaches that condition.
+     *
+     * <p>On timeout {@link #awaitClusterState} reports only that its predicate stayed false for 30s. That cannot
+     * distinguish a split progressing slowly under the concurrent load this test applies from one that is wedged,
+     * and the two would need different fixes. Attaching the metadata — the shard counts and the per-shard source and
+     * target states — lets them be told apart from the CI logs alone. See #157847.
+     */
+    private void awaitReshardingMetadata(String masterNode, String indexName, Index index, boolean expectPresent) {
+        try {
+            awaitClusterState(
+                masterNode,
+                (state) -> (state.metadata().projectFor(index).index(indexName).getReshardingMetadata() != null) == expectPresent
+            );
+        } catch (AssertionError e) {
+            final String reshardingMetadata;
+            try {
+                var indexMetadata = internalCluster().getInstance(ClusterService.class, masterNode)
+                    .state()
+                    .metadata()
+                    .projectFor(index)
+                    .index(indexName);
+                reshardingMetadata = indexMetadata == null ? "<index not found>" : String.valueOf(indexMetadata.getReshardingMetadata());
+            } catch (Exception diagnosticFailure) {
+                // a diagnostic that throws must never replace the timeout it is meant to describe
+                e.addSuppressed(diagnosticFailure);
+                throw e;
+            }
+            throw new AssertionError(
+                Strings.format(
+                    "timed out waiting for the split of index [%s] to %s; resharding metadata [%s]",
+                    indexName,
+                    expectPresent ? "start" : "complete",
+                    reshardingMetadata
+                ),
+                e
+            );
         }
     }
 

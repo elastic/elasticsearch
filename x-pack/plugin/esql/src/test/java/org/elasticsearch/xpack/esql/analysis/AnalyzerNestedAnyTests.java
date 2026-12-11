@@ -459,7 +459,13 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
             "FROM ne_rt_mix | DROP items.calc | WHERE NESTED_ANY(items.calc == 1) | KEEP id",
             "FROM ne_rt_mix | RENAME items.calc AS c | WHERE NESTED_ANY(items.calc == 1) | KEEP id"
         )) {
-            nestedAnalyzer().error(query, containsString("NESTED_ANY cannot read [items.calc]: it is a runtime field in some indices"));
+            nestedAnalyzer().error(
+                query,
+                containsString(
+                    "NESTED_ANY cannot read [items.calc]: it is a runtime field in some indices; "
+                        + "exclude those indices to read the nested field"
+                )
+            );
         }
     }
 

@@ -137,7 +137,12 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         for (Attribute attribute : reads.children().values()) {
             String name = publicName(schemaOf((FieldAttribute) attribute, schema.byName()));
             if (isRuntimeFieldOfTheRows(input, name)) {
-                throw error(nested, "NESTED_ANY cannot read [" + name + "]: it is a runtime field in some indices");
+                throw error(
+                    nested,
+                    "NESTED_ANY cannot read ["
+                        + name
+                        + "]: it is a runtime field in some indices; exclude those indices to read the nested field"
+                );
             }
         }
     }

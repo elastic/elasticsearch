@@ -47,11 +47,10 @@ public class NestedAnyFullTextIT extends AbstractEsqlIntegTestCase {
                 }}}}
                 """)
         );
-        index(
-            "a",
-            """
-                {"id": "a", "items": [{"note": "hello world", "tag": "x1", "folded": "Abc", "searched": "Hello"}, {"note": "goodbye", "tag": "y"}]}"""
-        );
+        index("a", """
+              {"id": "a", "items": [
+            {"note": "hello world", "tag": "x1", "folded": "Abc", "searched": "Hello"},
+            {"note": "goodbye", "tag": "y"}]}""");
         index("b", """
             {"id": "b", "items": [{"note": "say Hello there", "tag": "x2"}]}""");
         index("c", """

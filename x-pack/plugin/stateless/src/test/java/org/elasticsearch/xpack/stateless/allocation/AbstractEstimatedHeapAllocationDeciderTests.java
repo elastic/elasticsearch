@@ -167,6 +167,41 @@ public class AbstractEstimatedHeapAllocationDeciderTests extends ESAllocationTes
         assertIndexOverhead(true);
     }
 
+    public void testFirstShardUsesLargestReportedIndexOverhead() {
+        assertLargestIndexOverhead(true, false);
+    }
+
+    public void testShardWithoutMetricsUsesLargestReportedIndexOverhead() {
+        assertLargestIndexOverhead(false, false);
+    }
+
+    public void testExistingIndexOverheadIsNotCountedAgainWhenShardsDisagree() {
+        assertLargestIndexOverhead(true, true);
+    }
+
+    private void assertLargestIndexOverhead(boolean hasShardMetrics, boolean alreadyHostsIndex) {
+        final var decider = new TestHeapDecider();
+        decider.usage = 800;
+        final var otherShardId = new ShardId(shard.index(), 1);
+        final var otherUsage = new ShardAndIndexHeapUsage(200, 60, 0);
+        final var staleUsage = new ShardAndIndexHeapUsage(20, 1, 0);
+        final var info = ClusterInfo.builder()
+            .nodeHeapMetrics(clusterInfo().getNodeHeapMetrics())
+            .estimatedShardHeapUsages(
+                hasShardMetrics ? Map.of(shard.shardId(), staleUsage, otherShardId, otherUsage) : Map.of(otherShardId, otherUsage)
+            )
+            .defaultShardHeapUsageForShardsWithoutMetrics(staleUsage)
+            .build();
+        final var allocation = allocation(decider, info);
+        // Shard heap stays at 20, but the index overhead is 60 even when this shard reports 1 or has no metrics yet.
+        // An empty target would reach 880, above its 850 low watermark. A target already hosting the index reaches only 820.
+        final var decision = decider.canAllocate(shard, node(alreadyHostsIndex), allocation);
+        assertThat(decision.toString(), decision.type(), equalTo(alreadyHostsIndex ? Decision.Type.YES : Decision.Type.NO));
+        if (alreadyHostsIndex == false) {
+            assertThat(decision.getExplanation(), containsString("would add [80] bytes"));
+        }
+    }
+
     private void assertIndexOverhead(boolean alreadyHostsIndex) {
         final var decider = new TestHeapDecider();
         decider.usage = 800;

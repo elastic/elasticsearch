@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.optimizer.rules.logical;
 import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
@@ -17,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
@@ -85,6 +87,7 @@ public final class PruneColumns extends Rule<LogicalPlan, LogicalPlan> {
                     case Project project -> pruneColumnsInProject(project, used, recheck);
                     case EsRelation esr -> pruneColumnsInEsRelation(esr, used);
                     case ExternalRelation ext -> pruneColumnsInExternalRelation(ext, used);
+                    case EqlRelation eql -> pruneColumnsInEqlRelation(eql, used);
                     case MergePlan mergePlan -> {
                         // Skip descending into the merge subtree: pruneColumnsInMergePlan handles Fork subplans
                         // internally, while UnionAll is left untouched except for leaf unions. Using skipBranch
@@ -266,6 +269,18 @@ public final class PruneColumns extends Rule<LogicalPlan, LogicalPlan> {
     private static LogicalPlan pruneColumnsInExternalRelation(ExternalRelation ext, AttributeSet.Builder used) {
         var remaining = pruneUnusedAndAddReferences(ext.output(), used);
         return remaining != null ? ext.withAttributes(remaining) : ext;
+    }
+
+    private static LogicalPlan pruneColumnsInEqlRelation(EqlRelation eql, AttributeSet.Builder used) {
+        var remaining = pruneUnusedAndAddReferences(eql.output(), used);
+        if (remaining == null) {
+            return eql;
+        }
+        if (remaining.isEmpty()) {
+            // A page needs a block: keep the constant-null NO_FIELDS column, which MergePlan drops from merge outputs by identity.
+            return eql.output().equals(Analyzer.NO_FIELDS) ? eql : eql.withAttributes(Analyzer.NO_FIELDS);
+        }
+        return eql.withAttributes(remaining);
     }
 
     // TODO: see ResolveUnmapped#patchMergePlan comment

@@ -259,18 +259,6 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     }
 
     /**
-     * Drops a sink that a {@code sourcesFinished} fetch has already finished. Idempotent: a completion listener may have
-     * removed it, and both the reply path and the post-fetch path call this. The failure is null so listeners are not
-     * notified again.
-     */
-    private void unregisterFinishedSink(String exchangeId) {
-        ExchangeSinkHandler current = sinks.get(exchangeId);
-        if (current != null && current.isFinished()) {
-            finishSinkHandler(exchangeId, null);
-        }
-    }
-
-    /**
      * Opens a remote sink handler on the remote node for the given session ID.
      */
     public static void openExchange(
@@ -412,15 +400,16 @@ public final class ExchangeService extends AbstractLifecycleComponent {
                 // window must still see the marker rather than a sink that was never opened.
                 if (request.sourcesFinished()) {
                     rememberSourcesFinished(request.exchangeId());
-                    // Unregister before the reply. RemoteSink.close returns when this response arrives, and the sink
-                    // must already be gone. notifyListeners may complete the listener on another thread after
-                    // fetchPageAsync returns, so the same removal runs again below.
-                    listener = ActionListener.runBefore(listener, () -> unregisterFinishedSink(exchangeId));
+                    // RemoteSink.close returns on this reply, so the sink must be gone by then. The buffer can be finished before
+                    // the handler completes, e.g. by a sink that has yet to notify it, so reply from the handler's completion.
+                    // Null failure: the handler is already complete.
+                    listener = ActionListener.runBefore(listener, () -> finishSinkHandler(exchangeId, null))
+                        .delegateFailure((l, response) -> {
+                            response.incRef();
+                            sinkHandler.addCompletionListener(ActionListener.running(() -> ActionListener.respondAndRelease(l, response)));
+                        });
                 }
                 sinkHandler.fetchPageAsync(request.sourcesFinished(), listener);
-                if (request.sourcesFinished()) {
-                    unregisterFinishedSink(exchangeId);
-                }
             }
         }
     }

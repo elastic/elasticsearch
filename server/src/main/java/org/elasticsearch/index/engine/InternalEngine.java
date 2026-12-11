@@ -97,6 +97,7 @@ import org.elasticsearch.index.cache.query.TrivialQueryCachingPolicy;
 import org.elasticsearch.index.codec.TrackingPostingsInMemoryBytesCodec;
 import org.elasticsearch.index.fieldvisitor.StoredFieldLoader;
 import org.elasticsearch.index.mapper.DocumentParser;
+import org.elasticsearch.index.mapper.FieldMapper;
 import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.index.mapper.IdLoader;
 import org.elasticsearch.index.mapper.LuceneDocument;
@@ -4065,8 +4066,13 @@ public class InternalEngine extends Engine {
         iwc.setMergePolicy(wrapMergePolicy(mergePolicy));
         if (engineConfig.getIndexSettings().getMode().isStrictColumnar()) {
             // Sparse doc-values overlays keep an in-place update to the changed documents instead of rewriting the whole column. Only
-            // columnar indices update doc values in place; elsewhere the overlay stays off so the write path is unchanged.
-            iwc.setMaxDocValuesOverlays(engineConfig.getIndexSettings().getDocValuesMaxOverlays());
+            // columnar indices update doc values in place; elsewhere the overlay stays off so the write path is unchanged. The overlay
+            // belongs to the updatable doc-values feature, so with the flag off it stays off (0) here too, leaving a columnar index's
+            // write path unchanged until the feature ships (this matches index.doc_values.max_overlays only being registered then).
+            final int maxDocValuesOverlays = FieldMapper.DOC_VALUES_UPDATABLE_FEATURE_FLAG.isEnabled()
+                ? engineConfig.getIndexSettings().getDocValuesMaxOverlays()
+                : 0;
+            iwc.setMaxDocValuesOverlays(maxDocValuesOverlays);
         }
         // TODO: Introduce an index setting for setMaxFullFlushMergeWaitMillis
         iwc.setMaxFullFlushMergeWaitMillis(-1);

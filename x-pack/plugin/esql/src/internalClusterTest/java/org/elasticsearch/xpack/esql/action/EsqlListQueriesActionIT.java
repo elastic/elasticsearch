@@ -8,10 +8,10 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.action.ActionFuture;
-import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
+import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.test.IntOrLongMatcher;
 import org.elasticsearch.test.MapMatcher;
 import org.elasticsearch.xpack.core.async.GetAsyncResultRequest;
@@ -99,13 +99,7 @@ public class EsqlListQueriesActionIT extends AbstractPausableIntegTestCase {
 
         EsqlQueryRequest source = syncEsqlQueryRequest(QUERY);
         DrainingSubscriber subscriber = new DrainingSubscriber();
-        EsqlStreamQueryRequest streamRequest = new EsqlStreamQueryRequest(
-            source,
-            ActionListener.wrap(resultStream -> resultStream.publisher().subscribe(subscriber), e -> {
-                throw new AssertionError("stream-start failed", e);
-            }),
-            false
-        );
+        EsqlStreamQueryRequest streamRequest = new EsqlStreamQueryRequest(source, subscriber, false);
         ActionFuture<ActionResponse.Empty> future = client().execute(EsqlStreamQueryAction.INSTANCE, streamRequest);
         try {
             scriptWaits.acquire();
@@ -129,13 +123,13 @@ public class EsqlListQueriesActionIT extends AbstractPausableIntegTestCase {
         return client().execute(EsqlQueryAction.INSTANCE, syncEsqlQueryRequest(QUERY));
     }
 
-    private static class DrainingSubscriber implements Flow.Subscriber<org.elasticsearch.compute.data.Page> {
+    private static class DrainingSubscriber implements EsqlStreamListener {
 
         private volatile Flow.Subscription subscription;
         private final AtomicReference<Throwable> failure = new AtomicReference<>();
 
         @Override
-        public void onSubscribe(Flow.Subscription subscription) {
+        public void onStart(StreamHeader header, Flow.Subscription subscription) {
             this.subscription = subscription;
             subscription.request(1);
         }
@@ -150,12 +144,12 @@ public class EsqlListQueriesActionIT extends AbstractPausableIntegTestCase {
         }
 
         @Override
-        public void onError(Throwable throwable) {
+        public void onError(StreamFooter footer, Throwable throwable) {
             failure.set(throwable);
         }
 
         @Override
-        public void onComplete() {}
+        public void onComplete(StreamFooter footer) {}
 
         void rethrowIfFailed() throws Exception {
             Throwable t = failure.get();

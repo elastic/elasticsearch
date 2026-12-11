@@ -15,24 +15,25 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.IsBlockedResult;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
+import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
-import org.elasticsearch.xpack.esql.action.EsqlStreamQueryAction.ResultStream;
+import org.elasticsearch.xpack.esql.action.StreamHeader;
 import org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesAction;
 
 import java.io.IOException;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Publishes the stored result of a stream to a {@link PageStreamPublisher}, which the REST layer writes the response from, for
  * {@code GET /_query/stream/{id}}. It does what the compute engine does for {@code POST /_query/stream}: it hands the
- * {@link ResultStream} to the {@link org.elasticsearch.xpack.esql.action.EsqlStreamResponseListener}, adds pages and ends the stream
+ * {@link StreamHeader} to the {@link org.elasticsearch.xpack.esql.action.EsqlStreamListener}, adds pages and ends the stream
  * with a footer. Nothing drives it, so it runs its own loop:
  * <ol>
  *   <li>wait until the client asks for more ({@link PageStreamPublisher#waitForWriting()}), so a slow client slows the reads;</li>
@@ -74,11 +75,6 @@ public class StoredStreamPageProducer {
 
     /** The metadata the footer is built from: the one the stream was found with, or a newer one. */
     private volatile StreamMetadata latest;
-    /**
-     * Whether the response has the whole stored result, which the listener cannot tell from a stream that is running or was read only
-     * up to {@code max_rows}. For a status only request: whether the stream is complete. See {@link #completeAt}.
-     */
-    private volatile boolean readComplete;
     /** The position in the result of the next row to read. */
     private long nextRow;
     /** The page to read next, or {@code -1} before the first read, which finds the page that holds {@code nextRow}. */
@@ -133,22 +129,19 @@ public class StoredStreamPageProducer {
             failRequestBeforeStart(task.getTaskCancelledException());
             return;
         }
-        request.resultStreamListener()
-            .onResponse(
-                new ResultStream(
+        request.streamSubscriber()
+            .start(
+                new StreamHeader(
                     columns(metadata),
-                    publisher,
                     null,
                     metadata.zoneId(),
                     StreamId.decode(request.streamId()),
+                    () -> tookMillis(latest),
                     () -> isPartial(latest),
-                    () -> Set.copyOf(latest.warnings()),
-                    Map.of(),
-                    request.offset(),
-                    () -> readComplete,
-                    // the last line when the listener ends the response at max_bytes: the same as when max_rows ends the reads
-                    () -> footer(latest, false)
-                )
+                    () -> new LinkedHashSet<>(latest.warnings()),
+                    Map.of()
+                ),
+                publisher
             );
         // The listener of the result stream may have failed the stream without subscribing, and then nothing will ever close the
         // publisher: the action ends here, with the failure.
@@ -312,12 +305,11 @@ public class StoredStreamPageProducer {
         // A request for the status reads no rows, so it asks whether the stream is complete, not whether this response has every row:
         // otherwise a client that waits for a stream to end by asking for its status would never see it end.
         boolean complete = request.statusOnly() ? metadata.status() == StreamMetadata.Status.COMPLETE : completeAt(metadata, readToEnd);
-        PageStreamPublisher.StreamFooter footer = footer(metadata, reportStoredFailure);
+        StreamFooter footer = footer(metadata, reportStoredFailure, complete);
         if (ended.compareAndSet(false, true) == false) {
             // the read failed first, for example its task was cancelled: the stream has its last line
             return;
         }
-        readComplete = complete;
         producer.finish();
         // The rows that were published are delivered first, and then the last line, which carries the failure of the stream, if it failed.
         // The response is a success even when there is no row: the read worked, and the failure is the one of the query that stored the
@@ -365,16 +357,9 @@ public class StoredStreamPageProducer {
             return;
         }
         StreamMetadata metadata = latest;
-        StreamMetadata.StreamCompletionInfo completion = metadata.completionInfo();
         publisher.failStream(
             e,
-            footer(
-                ExceptionsHelper.status(e).getStatus(),
-                completion == null ? 0L : completion.tookMillis(),
-                isPartial(metadata),
-                metadata,
-                e
-            )
+            footer(ExceptionsHelper.status(e).getStatus(), tookMillis(metadata), isPartial(metadata), metadata, e, false)
         );
         completeActionListener(e);
     }
@@ -405,24 +390,28 @@ public class StoredStreamPageProducer {
         return metadata.completionInfo() != null && metadata.completionInfo().partial();
     }
 
+    private static long tookMillis(StreamMetadata metadata) {
+        return metadata.completionInfo() == null ? 0L : metadata.completionInfo().tookMillis();
+    }
+
     /**
      * The last line of a stream that is read back: status, {@code took} (0 while the stream runs), the stored warnings and, if
      * {@code reportStoredFailure}, the stored failure of a stream that failed or was canceled.
      */
-    static PageStreamPublisher.StreamFooter footer(StreamMetadata metadata, boolean reportStoredFailure) {
+    static StreamFooter footer(StreamMetadata metadata, boolean reportStoredFailure, boolean complete) {
         StreamMetadata.StreamCompletionInfo completion = metadata.completionInfo();
-        long tookMillis = completion == null ? 0L : completion.tookMillis();
+        long tookMillis = tookMillis(metadata);
         boolean partial = isPartial(metadata);
         if (reportStoredFailure == false) {
-            return footer(RestStatus.OK.getStatus(), tookMillis, partial, metadata, null);
+            return footer(RestStatus.OK.getStatus(), tookMillis, partial, metadata, null, complete);
         }
         return switch (metadata.status()) {
-            case RUNNING, COMPLETE -> footer(RestStatus.OK.getStatus(), tookMillis, partial, metadata, null);
+            case RUNNING, COMPLETE -> footer(RestStatus.OK.getStatus(), tookMillis, partial, metadata, null, complete);
             case FAILED -> {
                 StreamMetadata.StreamFailure failure = completion == null ? null : completion.failure();
                 if (failure == null) {
                     Exception error = new ElasticsearchStatusException("{}", RestStatus.INTERNAL_SERVER_ERROR, "the stream failed");
-                    yield footer(RestStatus.INTERNAL_SERVER_ERROR.getStatus(), tookMillis, partial, metadata, error);
+                    yield footer(RestStatus.INTERNAL_SERVER_ERROR.getStatus(), tookMillis, partial, metadata, error, complete);
                 }
                 // The stored status is null when its code is one this node does not know, which a newer node may have written. The
                 // failure is still reported, with its reason, as an internal error.
@@ -436,22 +425,23 @@ public class StoredStreamPageProducer {
                         return type;
                     }
                 };
-                yield footer(status.getStatus(), tookMillis, partial, metadata, error);
+                yield footer(status.getStatus(), tookMillis, partial, metadata, error, complete);
             }
             case CANCELED -> {
                 Exception error = new TaskCancelledException("the stream was canceled");
-                yield footer(ExceptionsHelper.status(error).getStatus(), tookMillis, partial, metadata, error);
+                yield footer(ExceptionsHelper.status(error).getStatus(), tookMillis, partial, metadata, error, complete);
             }
         };
     }
 
-    private static PageStreamPublisher.StreamFooter footer(
+    private static StreamFooter footer(
         int status,
         long tookMillis,
         boolean partial,
         StreamMetadata metadata,
-        Exception error
+        Exception error,
+        boolean complete
     ) {
-        return new PageStreamPublisher.StreamFooter(status, tookMillis, partial, metadata.warnings(), null, null, error, null);
+        return new StreamFooter(status, tookMillis, partial, metadata.warnings(), null, null, error, null, complete);
     }
 }

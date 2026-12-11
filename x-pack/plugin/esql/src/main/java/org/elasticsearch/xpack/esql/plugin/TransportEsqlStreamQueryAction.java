@@ -30,6 +30,7 @@ import org.elasticsearch.common.xcontent.ChunkedToXContent;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.compute.operator.PlanTimeProfile;
+import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.injection.guice.Inject;
@@ -51,6 +52,7 @@ import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryAction;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryRequest;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryRequestTask;
+import org.elasticsearch.xpack.esql.action.StreamHeader;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerSettings;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -100,8 +102,8 @@ import static org.elasticsearch.xpack.esql.plugin.TransportEsqlQueryAction.getOr
 
 /**
  * Transport action for streaming ES|QL execution on {@code POST /_query/stream}.
- * Mirrors {@link TransportEsqlQueryAction} but delivers the schema and publisher out-of-band
- * (via {@link EsqlStreamQueryRequest#resultStreamListener()}) before compute finishes, so the
+ * Mirrors {@link TransportEsqlQueryAction} but delivers the schema and pages out-of-band
+ * (via {@link EsqlStreamQueryRequest#streamSubscriber()}) before compute finishes, so the
  * transport task stays registered for the full duration of the query. This keeps
  * {@link org.elasticsearch.rest.action.RestCancellableNodeClient} working correctly: the task
  * remains in its close set until compute is done, so a client disconnect issues a cancellation
@@ -229,7 +231,11 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         );
         // The task keeps them too, for the delete or cancel of a stream: it will check its caller against them while nothing is stored yet.
         streamTask(task).setOriginHeaders(originHeaders);
-        requestExecutor.execute(ActionRunnable.wrap(listener, l -> prepareAndExecuteWithLogging(task, request, originHeaders, l)));
+        ActionListener<ActionResponse.Empty> failingStream = listener.delegateResponse((l, e) -> {
+            request.streamSubscriber().failBeforeStart(null, e);
+            l.onFailure(e);
+        });
+        requestExecutor.execute(ActionRunnable.wrap(failingStream, l -> prepareAndExecuteWithLogging(task, request, originHeaders, l)));
     }
 
     private void prepareAndExecuteWithLogging(
@@ -505,7 +511,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                     : null;
                 computeDone.set(true);
                 publisher.completeWithFooter(
-                    new PageStreamPublisher.StreamFooter(
+                    new StreamFooter(
                         200,
                         tookMillis,
                         executionInfo.isPartial(),
@@ -513,7 +519,8 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                         result.completionInfo(),
                         footerClusters(executionInfo),
                         null,
-                        profile
+                        profile,
+                        true
                     )
                 );
                 planExecutor.metrics().recordTook(tookMillis);
@@ -533,16 +540,11 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                     workDoneBeforeFailure(executionInfo, resultRef.get()),
                     PlanExecutor.outcomeOf(ex)
                 );
-                PageStreamPublisher.StreamFooter footer = failureFooter(
-                    ex,
-                    executionInfo,
-                    completedWork.finish(),
-                    threadPool.getThreadContext()
-                );
+                StreamFooter footer = failureFooter(ex, executionInfo, completedWork.finish(), threadPool.getThreadContext());
                 if (streamStarted.get()) {
                     publisher.failStream(ex, footer);
                 } else {
-                    request.preHeaderFailureFooterConsumer().accept(footer);
+                    request.streamSubscriber().failBeforeStart(footer, ex);
                 }
                 listener.onFailure(ex);
             })
@@ -597,19 +599,8 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         Supplier<Set<String>> completedWarnings,
         Map<String, String> originHeaders
     ) {
-        request.resultStreamListener()
-            .onResponse(
-                new EsqlStreamQueryAction.ResultStream(
-                    columns,
-                    publisher,
-                    nullColumns,
-                    zoneId,
-                    streamId,
-                    isPartial,
-                    completedWarnings,
-                    originHeaders
-                )
-            );
+        request.streamSubscriber()
+            .start(new StreamHeader(columns, nullColumns, zoneId, streamId, null, isPartial, completedWarnings, originHeaders), publisher);
         Exception startFailure = publisher.failure();
         if (startFailure != null) {
             return startFailure;
@@ -946,13 +937,13 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         return () -> executionInfo.isPartial() || completedWork.partial();
     }
 
-    static PageStreamPublisher.StreamFooter failureFooter(
+    static StreamFooter failureFooter(
         Exception ex,
         EsqlExecutionInfo executionInfo,
         DriverCompletionInfo completedWork,
         ThreadContext threadContext
     ) {
-        return new PageStreamPublisher.StreamFooter(
+        return new StreamFooter(
             ExceptionsHelper.status(ex).getStatus(),
             tookMillis(executionInfo),
             executionInfo.isPartial() || completedWork.partial(),
@@ -960,7 +951,8 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
             null,
             null,
             ex,
-            null
+            null,
+            false
         );
     }
 

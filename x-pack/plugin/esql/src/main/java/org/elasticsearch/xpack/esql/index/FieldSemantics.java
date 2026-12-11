@@ -125,7 +125,7 @@ public record FieldSemantics(
     }
 
     /**
-     * Merges the semantics of one field read by two branches of a query, as {@link #from} merges indices.
+     * Merges the semantics of one field read by two branches of a query, as {@link #from(String, List)} merges indices.
      * Returns null when the branches read different fields, or one reads an index and the other a dataset.
      */
     @Nullable

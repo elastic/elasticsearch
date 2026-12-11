@@ -15,7 +15,7 @@ import org.elasticsearch.common.settings.Settings;
  *
  * <p>The {@code logsdb_columnar} counterpart lives in {@link EsqlSecurityLogsdbColumnarIT}; the two are separate single-mode classes
  * rather than one {@code @ParametersFactory} because behavior differs between the two index modes - notably, {@code logsdb_columnar}
- * drops {@code dynamic:false} unmapped fields at index time.
+ * ignores {@code dynamic:false}.
  *
  * <p>Two tracked FLS x synthetic-source bugs are disabled for this class via {@code @AwaitsFix} overrides at the bottom of the file:
  * <ol>
@@ -46,6 +46,16 @@ public class EsqlSecurityLogsdbIT extends EsqlSecurityIT {
     @Override
     protected String dropModeSpecificColumns() {
         return " | DROP @timestamp";
+    }
+
+    /**
+     * The granted text field reconstructs to null here (elastic/security#6714), so {@code FILLNULL ON *} fills it, until that is fixed
+     * and it holds its own values again. The test fills only the nulls that the same query reads without {@code FILLNULL}, so it holds
+     * before and after the fix, and still checks that {@code *} does not reach the denied field.
+     */
+    @Override
+    protected boolean partialMayReadAsNull() {
+        return true;
     }
 
     // FLS drops the keyword synthetic-source delegate so a granted text field reconstructs to null

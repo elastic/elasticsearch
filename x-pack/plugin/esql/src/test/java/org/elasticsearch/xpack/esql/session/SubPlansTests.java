@@ -1,0 +1,323 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.session;
+
+import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.BlockUtils;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.test.TestBlockFactory;
+import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.PruneColumns;
+import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.Limit;
+import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.Project;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
+import org.elasticsearch.xpack.esql.plan.logical.join.PendingSubPlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.SemiJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.StubRelation;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubPlanHolder;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubPlanJoin;
+import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
+
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.getFieldAttribute;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
+
+/**
+ * Tests how {@link SubPlans} splits a plan into a main plan and sub-plans, which sub-plans depend on which, and how a result
+ * reaches the join that waits for it.
+ */
+public class SubPlansTests extends ESTestCase {
+
+    private static final SubPlanJoin.ResultContext CONTEXT = new SubPlanJoin.ResultContext(
+        10,
+        relation -> 0,
+        TestBlockFactory.getNonBreakingInstance(),
+        null
+    );
+
+    public void testPlanWithoutSubPlans() {
+        LogicalPlan plan = new Limit(Source.EMPTY, Literal.integer(Source.EMPTY, 10), relation(getFieldAttribute("k", DataType.INTEGER)));
+        SubPlans subPlans = SubPlans.of(plan);
+        assertThat(subPlans.mainPlan(), sameInstance(plan));
+        assertThat(subPlans.dependencies(), equalTo(Map.of()));
+        assertThat(subPlans.next(), nullValue());
+    }
+
+    /**
+     * Two {@code IN} subqueries on the same input do not depend on each other. They get ids bottom-up and run in that order.
+     */
+    public void testIndependentSubPlans() {
+        FieldAttribute key = getFieldAttribute("k", DataType.INTEGER);
+        LogicalPlan firstRight = relation(getFieldAttribute("a", DataType.INTEGER));
+        LogicalPlan secondRight = relation(getFieldAttribute("b", DataType.INTEGER));
+        LogicalPlan plan = semiJoin(semiJoin(relation(key), firstRight, key), secondRight, key);
+
+        SubPlans subPlans = SubPlans.of(plan);
+        assertThat(subPlans.dependencies(), equalTo(Map.of(0, Set.of(), 1, Set.of())));
+
+        SemiJoin outer = as(subPlans.mainPlan(), SemiJoin.class);
+        assertThat(as(outer.right(), SubPlanHolder.class).id(), equalTo(1));
+        assertThat(as(outer.right(), SubPlanHolder.class).output(), equalTo(secondRight.output()));
+        assertThat(as(as(outer.left(), SemiJoin.class).right(), SubPlanHolder.class).id(), equalTo(0));
+
+        SubPlans.SubPlan first = subPlans.next();
+        assertThat(first.id(), equalTo(0));
+        assertThat(first.plan(), sameInstance(firstRight));
+        subPlans.complete(0, result(firstRight, 1), CONTEXT);
+
+        SubPlans.SubPlan second = subPlans.next();
+        assertThat(second.id(), equalTo(1));
+        assertThat(second.plan(), sameInstance(secondRight));
+        subPlans.complete(1, result(secondRight, 2), CONTEXT);
+
+        assertThat(subPlans.next(), nullValue());
+        // Each join became a filter on its IN list
+        Filter outerFilter = as(subPlans.mainPlan(), Filter.class);
+        assertThat(outerFilter.condition(), instanceOf(In.class));
+        assertThat(as(outerFilter.child(), Filter.class).condition(), instanceOf(In.class));
+        assertThat(subPlans.mainPlan().anyMatch(p -> p instanceof SubPlanHolder), is(false));
+    }
+
+    /**
+     * A subquery inside a subquery: the outer sub-plan holds the holder of the inner one, so it depends on it and runs after it,
+     * with the inner result in place.
+     */
+    public void testNestedSubPlan() {
+        FieldAttribute key = getFieldAttribute("k", DataType.INTEGER);
+        FieldAttribute outerKey = getFieldAttribute("a", DataType.INTEGER);
+        LogicalPlan innerRight = relation(getFieldAttribute("b", DataType.INTEGER));
+        LogicalPlan outerRight = semiJoin(relation(outerKey), innerRight, outerKey);
+        LogicalPlan plan = semiJoin(relation(key), outerRight, key);
+
+        SubPlans subPlans = SubPlans.of(plan);
+        assertThat(subPlans.dependencies(), equalTo(Map.of(0, Set.of(), 1, Set.of(0))));
+        assertThat(as(as(subPlans.mainPlan(), SemiJoin.class).right(), SubPlanHolder.class).id(), equalTo(1));
+
+        SubPlans.SubPlan inner = subPlans.next();
+        assertThat(inner.id(), equalTo(0));
+        assertThat(inner.plan(), sameInstance(innerRight));
+        subPlans.complete(0, result(innerRight, 1), CONTEXT);
+
+        SubPlans.SubPlan outer = subPlans.next();
+        assertThat(outer.id(), equalTo(1));
+        assertThat(outer.plan().anyMatch(p -> p instanceof SubPlanHolder), is(false));
+        assertThat(as(outer.plan(), Filter.class).condition(), instanceOf(In.class));
+        subPlans.complete(1, result(outerRight, 2), CONTEXT);
+
+        assertThat(subPlans.next(), nullValue());
+        assertThat(as(subPlans.mainPlan(), Filter.class).condition(), instanceOf(In.class));
+    }
+
+    /**
+     * The sub-plan of an {@code INLINE STATS} is built from the left side of its join, so it depends on the sub-plans that side
+     * waits for, and it is built only when they have results: it sees the rewrite of the left side.
+     */
+    public void testInlineJoinSubPlanIsBuiltFromRewrittenLeftSide() {
+        FieldAttribute key = getFieldAttribute("k", DataType.INTEGER);
+        LogicalPlan subquery = relation(getFieldAttribute("a", DataType.INTEGER));
+        LogicalPlan left = semiJoin(relation(key), subquery, key);
+        LogicalPlan right = new Filter(Source.EMPTY, new StubRelation(Source.EMPTY, List.of(key)), new IsNotNull(Source.EMPTY, key));
+        LogicalPlan plan = new InlineJoin(Source.EMPTY, left, right, JoinTypes.LEFT, List.of(key), List.of(key));
+
+        SubPlans subPlans = SubPlans.of(plan);
+        assertThat(subPlans.dependencies(), equalTo(Map.of(0, Set.of(), 1, Set.of(0))));
+        SubPlanHolder holder = as(as(subPlans.mainPlan(), InlineJoin.class).right(), SubPlanHolder.class);
+        assertThat(holder.id(), equalTo(1));
+        // What the right side reads from the left side is still referenced, so nothing prunes it from the left side
+        assertThat(holder.inputs(), equalTo(List.of(key)));
+        assertThat(holder.references().contains(key), is(true));
+
+        SubPlans.SubPlan first = subPlans.next();
+        assertThat(first.id(), equalTo(0));
+        assertThat(first.kind(), equalTo("semi_join"));
+        assertThat(first.isSubqueryJoin(), is(true));
+        assertThat(first.resultSentToDataNodes(), is(false));
+        assertThat(first.checkCopiedResultSize(), is(false));
+        subPlans.complete(0, result(subquery, 1), CONTEXT);
+
+        SubPlans.SubPlan inline = subPlans.next();
+        assertThat(inline.id(), equalTo(1));
+        assertThat(inline.kind(), equalTo("inline_join"));
+        assertThat(inline.isSubqueryJoin(), is(false));
+        assertThat(inline.resultSentToDataNodes(), is(true));
+        assertThat(inline.checkCopiedResultSize(), is(false));
+        assertThat(inline.plan().anyMatch(p -> p instanceof SubPlanHolder || p instanceof StubRelation), is(false));
+        // The stub became the left side as it is now, where the IN subquery is an IN list
+        Filter inlineFilter = as(inline.plan(), Filter.class);
+        assertThat(inlineFilter.condition(), instanceOf(IsNotNull.class));
+        assertThat(as(inlineFilter.child(), Filter.class).condition(), instanceOf(In.class));
+
+        LocalRelation inlineResult = result(right, 3);
+        subPlans.complete(1, inlineResult, CONTEXT);
+        assertThat(subPlans.next(), nullValue());
+        assertThat(as(subPlans.mainPlan(), InlineJoin.class).right(), sameInstance(inlineResult));
+    }
+
+    /**
+     * A rewrite sees the plan whole, so pruning columns removes from a sub-plan what nothing above its join reads. A sub-plan that is
+     * rewritten on its own would keep every column, and the result would carry them all.
+     */
+    public void testRewritePrunesColumnsOfPendingSubPlan() {
+        FieldAttribute key = getFieldAttribute("k", DataType.INTEGER);
+        FieldAttribute value = getFieldAttribute("v", DataType.INTEGER);
+        Alias sum = new Alias(Source.EMPTY, "s", new Sum(Source.EMPTY, value));
+        Alias count = new Alias(Source.EMPTY, "c", new Count(Source.EMPTY, value));
+        LogicalPlan right = new Aggregate(
+            Source.EMPTY,
+            new StubRelation(Source.EMPTY, List.of(key, value)),
+            List.of(key),
+            List.of(sum, count, key)
+        );
+        InlineJoin join = new InlineJoin(Source.EMPTY, relation(key, value), right, JoinTypes.LEFT, List.of(key), List.of(key));
+        // Only one of the two aggregates is read
+        SubPlans subPlans = SubPlans.of(new Project(Source.EMPTY, join, List.of(value, sum.toAttribute(), key)));
+        SubPlanHolder holder = as(as(as(subPlans.mainPlan(), Project.class).child(), InlineJoin.class).right(), SubPlanHolder.class);
+        assertThat(holder.output(), equalTo(List.of(sum.toAttribute(), count.toAttribute(), key)));
+
+        subPlans.rewrite(new PruneColumns()::apply);
+
+        assertThat(subPlans.mainPlan().anyMatch(p -> p instanceof PendingSubPlan), is(false));
+        holder = as(as(as(subPlans.mainPlan(), Project.class).child(), InlineJoin.class).right(), SubPlanHolder.class);
+        assertThat(holder.id(), equalTo(0));
+        assertThat(holder.output(), equalTo(List.of(sum.toAttribute(), key)));
+        SubPlans.SubPlan subPlan = subPlans.next();
+        assertThat(subPlan.id(), equalTo(0));
+        assertThat(as(subPlan.plan(), Aggregate.class).aggregates(), equalTo(List.of(sum, key)));
+    }
+
+    /**
+     * A rewrite may find that a join adds nothing to the plan and remove it with its sub-plan, which then does not run.
+     */
+    public void testRewriteRemovesJoinWhoseSubPlanIsNotRead() {
+        FieldAttribute key = getFieldAttribute("k", DataType.INTEGER);
+        Alias count = new Alias(Source.EMPTY, "c", new Count(Source.EMPTY, key));
+        LogicalPlan right = new Aggregate(Source.EMPTY, new StubRelation(Source.EMPTY, List.of(key)), List.of(key), List.of(count, key));
+        InlineJoin join = new InlineJoin(Source.EMPTY, relation(key), right, JoinTypes.LEFT, List.of(key), List.of(key));
+        // The aggregate is not read, and without it the sub-plan has only the join key, which the left side has too
+        SubPlans subPlans = SubPlans.of(new Project(Source.EMPTY, join, List.of(key)));
+        assertThat(subPlans.next().id(), equalTo(0));
+
+        subPlans.rewrite(new PruneColumns()::apply);
+
+        assertThat(subPlans.mainPlan().anyMatch(p -> p instanceof SubPlanJoin || p instanceof PendingSubPlan), is(false));
+        assertThat(subPlans.next(), nullValue());
+    }
+
+    /**
+     * A rewrite that is not the result of a sub-plan, as approximation makes, reaches the sub-plans that have not run.
+     */
+    public void testRewriteReachesPendingSubPlans() {
+        FieldAttribute key = getFieldAttribute("k", DataType.INTEGER);
+        FieldAttribute rightKey = getFieldAttribute("a", DataType.INTEGER);
+        LogicalPlan right = new Limit(Source.EMPTY, Literal.integer(Source.EMPTY, 10), relation(rightKey));
+        SubPlans subPlans = SubPlans.of(semiJoin(new Limit(Source.EMPTY, Literal.integer(Source.EMPTY, 10), relation(key)), right, key));
+
+        subPlans.rewrite(plan -> plan.transformUp(Limit.class, limit -> limit.withLimit(Literal.integer(Source.EMPTY, 5))));
+
+        assertThat(as(as(subPlans.mainPlan(), SemiJoin.class).left(), Limit.class).limit().fold(null), equalTo(5));
+        assertThat(as(subPlans.next().plan(), Limit.class).limit().fold(null), equalTo(5));
+    }
+
+    /**
+     * A sub-plan whose join a rewrite removed from the main plan does not run.
+     */
+    public void testSubPlanWithoutReaderDoesNotRun() {
+        FieldAttribute key = getFieldAttribute("k", DataType.INTEGER);
+        LogicalPlan left = relation(key);
+        SubPlans subPlans = SubPlans.of(semiJoin(left, relation(getFieldAttribute("a", DataType.INTEGER)), key));
+        assertThat(subPlans.next().id(), equalTo(0));
+
+        subPlans.rewrite(plan -> plan instanceof SemiJoin join ? join.left() : plan);
+
+        assertThat(subPlans.mainPlan(), sameInstance(left));
+        assertThat(subPlans.next(), nullValue());
+    }
+
+    /**
+     * Results are not reference counted yet, so two joins must not read one holder.
+     */
+    public void testSecondReaderOfAResultIsRejected() {
+        FieldAttribute key = getFieldAttribute("k", DataType.LONG);
+        FieldAttribute rightKey = getFieldAttribute("a", DataType.LONG);
+        LogicalPlan right = relation(rightKey);
+        HashJoin join = new HashJoin(
+            Source.EMPTY,
+            relation(key),
+            right,
+            List.of(key),
+            List.of(rightKey),
+            List.of(),
+            HashJoin.Kind.ESQL_INNER_JOIN
+        );
+        SubPlans subPlans = SubPlans.of(join);
+        // The same holder on a second join
+        subPlans.rewrite(plan -> plan instanceof HashJoin reader ? reader.replaceLeft(reader) : plan);
+
+        Exception e = expectThrows(IllegalStateException.class, () -> subPlans.complete(0, result(right, 1), CONTEXT));
+        assertThat(e.getMessage(), containsString("more than one join reads the result of sub-plan [0]"));
+    }
+
+    public void testPhaseIdsDoNotCollideWithHolderIds() {
+        FieldAttribute key = getFieldAttribute("k", DataType.INTEGER);
+        SubPlans subPlans = SubPlans.of(semiJoin(relation(key), relation(getFieldAttribute("a", DataType.INTEGER)), key));
+        assertThat(subPlans.dependencies().keySet(), equalTo(Set.of(0)));
+        assertThat(subPlans.dependencies().get(0), empty());
+        assertThat(subPlans.newPhaseId(), equalTo(1));
+        assertThat(subPlans.newPhaseId(), equalTo(2));
+        assertThat(subPlans.next().id(), not(equalTo(1)));
+    }
+
+    private static SemiJoin semiJoin(LogicalPlan left, LogicalPlan right, Attribute leftField) {
+        return new SemiJoin(Source.EMPTY, left, right, List.of(leftField), List.of(right.output().getFirst()));
+    }
+
+    private static LocalRelation relation(Attribute... output) {
+        return new LocalRelation(Source.EMPTY, List.of(output), EmptyLocalSupplier.EMPTY);
+    }
+
+    /**
+     * A single row with {@code value} in every column of {@code plan}'s output.
+     */
+    private static LocalRelation result(LogicalPlan plan, int value) {
+        List<Attribute> output = plan.output();
+        Block[] blocks = new Block[output.size()];
+        for (int i = 0; i < blocks.length; i++) {
+            Object boxed = output.get(i).dataType() == DataType.LONG ? (Object) (long) value : (Object) value;
+            blocks[i] = BlockUtils.constantBlock(TestBlockFactory.getNonBreakingInstance(), boxed, 1);
+        }
+        return new LocalRelation(Source.EMPTY, output, LocalSupplier.of(new Page(blocks)));
+    }
+}

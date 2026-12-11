@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
+import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.cluster.metadata.DatasetFieldMapping;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.plugins.Plugin;
@@ -193,6 +194,42 @@ public class ExternalSourceResolutionWarningsIT extends AbstractExternalDataSour
         String notice = "the unit is likely wrong";
         assertThat("cold listing", warningsOf(query), hasItem(containsString(notice)));
         assertThat("cached listing", warningsOf(query), hasItem(containsString(notice)));
+    }
+
+    /** A folder its declared type cannot hold is reported, on a cold listing and on the cached one. */
+    public void testPartitionTypesNoticesWarnOnColdAndCachedListing() throws Exception {
+        Path dir = createTempDir().resolve("types_notices");
+        for (String year : List.of("2024", "unknown")) {
+            Path part = dir.resolve("year=" + year);
+            Files.createDirectories(part);
+            Files.writeString(part.resolve("a.csv"), "id,note\n1,x\n", StandardCharsets.UTF_8);
+        }
+        String glob = StoragePath.fileUri(dir) + "/*" + "*/*.csv";
+        String dataset = registerDataset("types_notices", glob, Map.of("partition_detection", "hive", "partition_types", "year:integer"));
+        String query = "FROM " + dataset + " | KEEP note";
+
+        for (String listing : List.of("cold listing", "cached listing")) {
+            assertThat(listing, warningsOf(query), hasItem(containsString("folder values such as [unknown] do not fit it")));
+        }
+    }
+
+    /**
+     * Hive column names are not known when the dataset is stored. A declared name no folder carries fails the query,
+     * cold and cached: inferring the real column would leave a typo in place.
+     */
+    public void testHivePartitionTypesUnknownColumnFailsTheQuery() throws Exception {
+        Path dir = createTempDir().resolve("types_unknown");
+        Path part = dir.resolve("year=2024");
+        Files.createDirectories(part);
+        Files.writeString(part.resolve("a.csv"), "id,note\n1,x\n", StandardCharsets.UTF_8);
+        String glob = StoragePath.fileUri(dir) + "/*" + "*/*.csv";
+        String dataset = registerDataset("types_unknown", glob, Map.of("partition_detection", "hive", "partition_types", "yaer:keyword"));
+        String query = "FROM " + dataset + " | KEEP note";
+
+        for (String listing : List.of("cold listing", "cached listing")) {
+            ResponseException e = expectThrows(ResponseException.class, () -> warningsOf(query));
+            assertThat(listing, e.toString(), containsString("declares [yaer], which is not a partition column"));
+        }
     }
 
     public void testKeywordWideningWarningReachesClient() throws Exception {

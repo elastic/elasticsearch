@@ -9,6 +9,9 @@
 
 package org.elasticsearch.common.logging.activity;
 
+import org.elasticsearch.common.logging.ESLogMessage;
+import org.elasticsearch.search.scheduling.SearchLoadMetrics;
+
 /**
  * Constants specific to logging queries - DSL search, ESQL, etc.
  */
@@ -65,4 +68,29 @@ public interface QueryLogging {
      * List of remote clusters involved in this query.
      */
     String QUERY_FIELD_REMOTES = QUERY_FIELD_REMOTE_STATUS + "remotes";
+    /**
+     * The resources the query used on the nodes it ran on, under the same names whatever its language.
+     */
+    String QUERY_FIELD_RESOURCES = ES_QUERY_FIELDS_PREFIX + "resources.";
+    /**
+     * The search load of the query, in nanoseconds, see {@link SearchLoadMetrics}.
+     */
+    String QUERY_FIELD_RESOURCES_LOAD = QUERY_FIELD_RESOURCES + "load_ns";
+    /**
+     * The CPU time of the query, in nanoseconds, see {@link SearchLoadMetrics}.
+     */
+    String QUERY_FIELD_RESOURCES_CPU = QUERY_FIELD_RESOURCES + "cpu_ns";
+    /**
+     * The time the query waited to run, in nanoseconds, see {@link SearchLoadMetrics}.
+     */
+    String QUERY_FIELD_RESOURCES_WAIT = QUERY_FIELD_RESOURCES + "wait_ns";
+
+    /**
+     * Adds the search load of a query to its log message.
+     */
+    static void addSearchLoad(ESLogMessage msg, SearchLoadMetrics searchLoad) {
+        msg.field(QUERY_FIELD_RESOURCES_LOAD, searchLoad.loadNanos());
+        msg.field(QUERY_FIELD_RESOURCES_CPU, searchLoad.cpuNanos());
+        msg.field(QUERY_FIELD_RESOURCES_WAIT, searchLoad.waitingNanos());
+    }
 }

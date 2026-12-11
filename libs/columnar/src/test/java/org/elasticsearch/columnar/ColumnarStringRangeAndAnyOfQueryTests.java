@@ -222,7 +222,7 @@ public class ColumnarStringRangeAndAnyOfQueryTests extends ESTestCase {
         for (int d = 0; d < 200; d++) {
             docs.add(List.of("term-" + (d % 4)));
         }
-        final ScanBudget refuses = searcher -> { throw new IllegalStateException("no room to read a column"); };
+        final ScanBudget refuses = searcher -> (leaf, values) -> { throw new IllegalStateException("no room to read a column"); };
         final boolean singleValued = randomBoolean();
         final List<Query> queries = List.of(
             new ColumnarStringRangeQuery(FIELD, new BytesRef("term-0"), true, new BytesRef("term-3"), true, singleValued, refuses),
@@ -438,7 +438,9 @@ public class ColumnarStringRangeAndAnyOfQueryTests extends ESTestCase {
     }
 
     public void testAFieldWithoutBinaryDocValuesIsNotScanned() throws IOException {
-        final ScanBudget refusing = searcher -> { throw new AssertionError("a field without binary doc values has nothing to budget"); };
+        final ScanBudget refusing = searcher -> (leaf, values) -> {
+            throw new AssertionError("a field without binary doc values has nothing to budget");
+        };
         try (Directory dir = newDirectory()) {
             final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(columnarCodecForField("unrelated", ColumnarFieldType.STRING))
                 .setMergePolicy(new LogDocMergePolicy());

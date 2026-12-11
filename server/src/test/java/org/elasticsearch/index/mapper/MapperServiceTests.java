@@ -21,7 +21,6 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.mapper.MapperService.MergeReason;
 import org.elasticsearch.index.mapper.SourceFieldMapper.Mode;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
@@ -298,7 +297,7 @@ public class MapperServiceTests extends MapperServiceTestCase {
                 b.startObject("resource.attributes").field("type", "passthrough").field("priority", 10);
                 b.startObject("properties").startObject("host.name").field("type", "keyword").endObject().endObject();
                 b.endObject();
-                b.startObject("plain").field("dynamic", false);
+                b.startObject("plain").field("dynamic", "strict");
                 b.startObject("properties").startObject("field").field("type", "keyword").endObject().endObject();
                 b.endObject();
                 b.endObject();
@@ -478,7 +477,6 @@ public class MapperServiceTests extends MapperServiceTestCase {
     }
 
     public void testSliceEnabledRequiresRouting() throws IOException {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         Settings settings = Settings.builder()
             .put(IndexSettings.SLICE_ENABLED.getKey(), true)
 
@@ -1900,6 +1898,39 @@ public class MapperServiceTests extends MapperServiceTestCase {
         assertNotNull(mapper.mappers().objectMappers().get("parent"));
         // the order is not deterministic, but we expect one to be null and the other to be non-null
         assertTrue(mapper.mappers().getMapper("parent.child1") == null ^ mapper.mappers().getMapper("parent.child2") == null);
+    }
+
+    public void testMergeUntilLimitInColumnarMode() throws IOException {
+        CompressedXContent mapping = new CompressedXContent("""
+            {
+              "properties": {
+                "field1": { "type": "keyword" },
+                "field2": { "type": "keyword" },
+                "field3": { "type": "keyword" }
+              }
+            }""");
+
+        Settings settings = Settings.builder()
+            .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
+            .put(MapperService.INDEX_MAPPING_TOTAL_FIELDS_LIMIT_SETTING.getKey(), 2)
+            .put(INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey(), true)
+            .build();
+
+        MapperService mapperService = createMapperService(settings, mapping(b -> {}));
+        DocumentMapper mapper = mapperService.merge("_doc", mapping, MergeReason.MAPPING_AUTO_UPDATE);
+        assertEquals(0, mapper.mappers().remainingFieldsUntilLimit(2));
+        int mapped = 0;
+        for (String field : List.of("field1", "field2", "field3")) {
+            mapped += mapper.mappers().getMapper(field) == null ? 0 : 1;
+        }
+        assertEquals("only the fields within the limit must be mapped", 2, mapped);
+
+        MapperService explicitMapperService = createMapperService(settings, mapping(b -> {}));
+        MapperParsingException e = expectThrows(
+            MapperParsingException.class,
+            () -> explicitMapperService.merge("_doc", mapping, MergeReason.MAPPING_UPDATE)
+        );
+        assertThat(e.getMessage(), containsString("Limit of total fields [2] has been exceeded"));
     }
 
     public void testUpdateMappingWhenAtLimit() throws IOException {

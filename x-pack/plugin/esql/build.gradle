@@ -6,6 +6,7 @@
  */
 
 import org.elasticsearch.gradle.OS
+import org.elasticsearch.gradle.internal.antlr.PostProcessAntlrSourcesTask
 
 import static org.elasticsearch.gradle.util.PlatformUtils.normalize
 
@@ -21,6 +22,7 @@ apply plugin: 'elasticsearch.string-templates'
 apply plugin: 'elasticsearch.publish'
 apply plugin: 'elasticsearch.esql-function'
 apply plugin: 'elasticsearch.esql-release'
+apply plugin: 'elasticsearch.benchmark'
 
 versions << [
   'hadoop': '3.4.3',
@@ -39,7 +41,7 @@ base {
 
 configurations {
   /*
-   * Security and its test artifacts for DataNodeRequestDatasetAuthorizationIT. Kept out of internalClusterTestImplementation
+   * Security and its test artifacts for DataNodeExternalReadTrustIT. Kept out of internalClusterTestImplementation
    * because that one is exposed to every module consuming this project's internalClusterTest artifact, and security's
    * net.jcip:jcip-annotations defines the same classes as the com.github.stephenc.jcip:jcip-annotations that
    * repository-azure brings: jar hell there. It extends the regular internalClusterTest dependencies, so that both
@@ -96,17 +98,23 @@ dependencies {
   api project(":libs:h3")
   implementation "org.apache.commons:commons-math3:${versions.commons_math3}"
   implementation 'com.carrotsearch:hppc:0.8.1'
-  implementation 'com.google.re2j:re2j:1.8'
+  implementation('com.google.re2j:re2j:1.9') {
+    // annotation-only runtime dependency of RE2/J, not needed on the plugin classpath
+    exclude group: 'org.jspecify', module: 'jspecify'
+  }
 
   testImplementation(project('qa:testFixtures')) {
     exclude(group: "org.elasticsearch.plugin", module: "esql")
   }
   testImplementation(testArtifact(project(xpackModule('inference'))))
+  testImplementation(testArtifact(project(xpackModule('diskbbq'))))
   testImplementation project(path: xpackModule('enrich'))
   testImplementation project(path: xpackModule('spatial'))
   testImplementation project(path: xpackModule('inference'))
   testImplementation project(path: xpackModule('kql'))
   testImplementation project(path: xpackModule('mapper-unsigned-long'))
+  // Re2LikeShardQueryTests builds the match on a wildcard field
+  testImplementation project(path: xpackModule('wildcard'))
   // Unit tests reference the mapper-version Version type directly; provide it on the (flat) test classpath.
   testImplementation project(path: xpackModule('mapper-version'))
   // Unit tests run on a flat classpath (no plugin classloader chain), so the EQL command's compileOnly
@@ -137,7 +145,11 @@ dependencies {
   testImplementation project(path: ':modules:mapper-extras')
   testImplementation project(path: ':modules:user-agent')
   testImplementation project(xpackModule('esql:compute:test'))
+  testImplementation project(xpackModule('mapper-aggregate-metric'))
   testImplementation('ch.obermuhlner:big-math:2.3.2')
+  // PlanFieldSafePublicationTests reads the bytecode of plan classes to check how they assign lazily computed fields.
+  testImplementation 'org.ow2.asm:asm:9.11.1'
+  testImplementation 'org.ow2.asm:asm-tree:9.11.1'
 
   internalClusterTestImplementation(project('qa:testFixtures')) {
       transitive = false
@@ -155,7 +167,7 @@ dependencies {
   internalClusterTestImplementation project(":plugins:mapper-size")
   internalClusterTestImplementation project(xpackModule('inference:qa:test-service-plugin'))
   internalClusterTestImplementation(testArtifact(project(xpackModule('inference'))))
-  // DataNodeRequestDatasetAuthorizationIT runs a security-enabled internal cluster against crafted compute requests.
+  // DataNodeExternalReadTrustIT runs a security-enabled internal cluster against crafted compute requests.
   securityIntegTest(testArtifact(project(xpackModule('core'))))
   securityIntegTest(testArtifact(project(xpackModule('security'))))
   internalClusterTestImplementation project(path: xpackModule('mapper-constant-keyword'))
@@ -192,6 +204,24 @@ dependencies {
   // JarHell check aborts boot. There is no Gradle exclusion that strips a class from inside a
   // module's own jar, so the ORC reader cannot share this classpath; ORC is therefore omitted
   // from AbstractExternalMetadataMatrixIT's per-format subclasses.
+
+  benchmarkImplementation(project('qa:testFixtures')) {
+    exclude(group: "org.elasticsearch.plugin", module: "esql")
+  }
+  benchmarkImplementation project(path: xpackModule('esql-datasource-csv'))
+  benchmarkImplementation project(path: xpackModule('esql-datasource-parquet'))
+  benchmarkImplementation project(path: xpackModule('esql-datasource-orc'))
+  benchmarkImplementation project(path: xpackModule('esql-datasource-ndjson'))
+  benchmarkImplementation project(path: xpackModule('esql-datasource-gzip'))
+  // The benchmark tests run the benchmarks, which use the classes of this module. benchmarkTest extends the benchmark source set, which has
+  // main's output, but not main itself. This is not done in BenchmarkPlugin, as for a module whose benchmarkTest classpath already has its
+  // jar (libs:simdvec) it puts every class of main on the classpath twice, which is jar hell.
+  benchmarkTestImplementation sourceSets.main.output
+  // Writer-side dependencies for the in-memory Parquet/ORC fixtures; the datasource plugins expose only readers.
+  benchmarkImplementation "org.apache.parquet:parquet-hadoop-bundle:${versions.parquet}"
+  benchmarkImplementation "org.apache.orc:orc-core:${versions.orc}"
+  benchmarkImplementation 'org.apache.hive:hive-storage-api:2.8.1'
+  benchmarkImplementation("org.apache.hadoop:hadoop-common:${versions.hadoop}") { transitive = false }
 }
 
 def checkedInProfileSchema = rootProject.layout.projectDirectory.file(
@@ -210,7 +240,9 @@ tasks.named('splitPackagesAudit').configure {
   ignoreClasses(
     "org.elasticsearch.xpack.esql.core.util.*",
     "org.elasticsearch.xpack.esql.core.plugin.AbstractTransportQlAsyncGetResultsAction",
-    "org.elasticsearch.xpack.esql.core.package-info"
+    "org.elasticsearch.xpack.esql.core.package-info",
+    // reads RE2/J's package-private parser and compiler, so it sits in RE2/J's package
+    "com.google.re2j.Re2Programs"
   )
 }
 
@@ -236,6 +268,13 @@ tasks.named("test").configure {
   inputs.file("${rootDir}/docs/reference/query-languages/esql/esql-data-federation-dataset-settings.md")
     .withPropertyName('datasetSettingsDoc')
     .withPathSensitivity(PathSensitivity.RELATIVE)
+  if (buildParams.ci) {
+    // In assert mode ArrowResponseTests compares generated output against the committed snippet.
+    // Declare it as an input only in CI so local write mode is not affected.
+    inputs.file(layout.settingsDirectory.file('docs/reference/query-languages/esql/_snippets/generated/x-pack-esql/syntax/arrow-types.md'))
+      .withPropertyName('esqlArrowTypesDoc')
+      .withPathSensitivity(PathSensitivity.RELATIVE)
+  }
 }
 
 
@@ -266,6 +305,10 @@ tasks.named("internalClusterTest").configure {
   systemProperty 'es.esql_external_datasources_local_feature_flag_enabled', 'true'
   // Data sources require the project encryption key feature (EsqlPlugin fails fast otherwise).
   systemProperty 'es.project_encryption_key_feature_flag_enabled', 'true'
+  // The stored results system index is only registered when enabled, which is the default for snapshot builds only.
+  systemProperty 'es.esql_stream_results_stored_feature_flag_enabled', 'true'
+  // The fetch phase is off in release builds unless its feature flag is on, and the fetch phase ITs need it.
+  systemProperty 'es.esql_fetch_phase_feature_flag_enabled', 'true'
   // Route the absolute docs path through nonInputProperties so it is not part of the build cache key
   // (an absolute path makes the key non-relocatable across CI checkouts). The directory contents are
   // declared separately below as a relative input so real doc changes still invalidate the cache.
@@ -457,59 +500,24 @@ tasks.register("regenPromqlParser", JavaExec) {
     "${file(grammarPath)}/PromqlBaseParser.g4"
 }
 
-tasks.register("regen") {
+tasks.register("regen", PostProcessAntlrSourcesTask) {
   dependsOn "regenParser"
   dependsOn "regenPromqlParser"
-  doLast {
-    // moves token files to grammar directory for use with IDE's
-    ant.move(file: "${outputPath}/EsqlBaseLexer.tokens", toDir: grammarPath)
-    ant.move(file: "${outputPath}/EsqlBaseParser.tokens", toDir: grammarPath)
-    ant.move(file: "${outputPath}/PromqlBaseLexer.tokens", toDir: grammarPath)
-    ant.move(file: "${outputPath}/PromqlBaseParser.tokens", toDir: grammarPath)
-
-    // make the generated classes package private
-    ant.replaceregexp(
-      match: 'public ((interface|class) \\Q(Es|Prom)qlBase(Parser|Lexer)\\E\\w+)',
-      replace: '\\1',
-      encoding: 'UTF-8'
-    ) {
-      fileset(dir: outputPath, includes: '*qlBase*.java')
-    }
-    // nuke timestamps/filenames in generated files
-    ant.replaceregexp(
-      match: '\\Q// Generated from \\E.*',
-      replace: '\\/\\/ ANTLR GENERATED CODE: DO NOT EDIT',
-      encoding: 'UTF-8'
-    ) {
-      fileset(dir: outputPath, includes: '*qlBase*.java')
-    }
-    // remove tabs in antlr generated files
-    ant.replaceregexp(match: '\t', flags: 'g', replace: '  ', encoding: 'UTF-8') {
-      fileset(dir: outputPath, includes: '*qlBase*.java')
-    }
-    // suppress this-escape warnings on EsqlBaseLexer
-    ant.replaceregexp(
-      match: 'public ((Es|Prom)qlBaseLexer)',
-      replace: '@SuppressWarnings("this-escape")${line.separator}  public \\1',
-      encoding: 'UTF-8'
-    ) {
-      fileset(dir: outputPath, includes: '*qlBaseLexer.java')
-    }
-
-    // suppress this-escape warnings on all internal EsqlBaseParser class constructores
-    ant.replaceregexp(
-      match: '([ ]+)public ([A-Z][a-z]+[a-z,A-Z]+\\()',
-      flags: 'g',
-      replace: '\\1@SuppressWarnings("this-escape")${line.separator}\\1public \\2',
-      encoding: 'UTF-8'
-    ) {
-      fileset(dir: outputPath, includes: '*qlBaseParser.java')
-    }
-    // fix line endings
-    ant.fixcrlf(srcdir: outputPath, eol: 'lf') {
-      patternset(includes: '*qlBase*.java')
-    }
-  }
+  generatedSourcesDir = file(outputPath)
+  // moves token files to grammar directory for use with IDE's
+  tokensDir = file(grammarPath)
+  tokenFiles = ["EsqlBaseLexer.tokens", "EsqlBaseParser.tokens", "PromqlBaseLexer.tokens", "PromqlBaseParser.tokens"]
+  // make the generated classes package private
+  replaceFirst('*qlBase*.java', 'public ((interface|class) \\Q(Es|Prom)qlBase(Parser|Lexer)\\E\\w+)', '$1')
+  // nuke timestamps/filenames in generated files
+  replaceFirst('*qlBase*.java', '\\Q// Generated from \\E.*', '// ANTLR GENERATED CODE: DO NOT EDIT')
+  // remove tabs in antlr generated files
+  replaceAll('*qlBase*.java', '\t', '  ')
+  // suppress this-escape warnings on EsqlBaseLexer
+  replaceFirst('*qlBaseLexer.java', 'public ((Es|Prom)qlBaseLexer)', '@SuppressWarnings("this-escape")\n  public $1')
+  // suppress this-escape warnings on all internal EsqlBaseParser class constructores
+  replaceAll('*qlBaseParser.java', '([ ]+)public ([A-Z][a-z]+[a-z,A-Z]+\\()', '$1@SuppressWarnings("this-escape")\n$1public $2')
+  fixLineEndings('*qlBase*.java')
 }
 
 tasks.named("spotlessJava") { dependsOn "stringTemplates" }
@@ -992,4 +1000,30 @@ tasks.withType(Javadoc).configureEach {
 <script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js"></script>
 <script src="https://cdn.jsdelivr.net/gh/elastic/highlightjs-esql@1.2.2/dist/esql.min.js"></script>
 <script>hljs.highlightAll();</script>''').replaceAll(/[\r\n]+/, ''))
+}
+
+tasks.named('benchmark').configure {
+  jvmArgs '--add-opens=java.base/java.nio=ALL-UNNAMED', '--enable-native-access=ALL-UNNAMED', '--add-modules=jdk.incubator.vector'
+  // Forward the same flags to JMH forked VMs, where the benchmark bodies execute.
+  args '-jvmArgsAppend', '--add-opens=java.base/java.nio=ALL-UNNAMED --enable-native-access=ALL-UNNAMED --add-modules=jdk.incubator.vector'
+}
+
+// Benchmarks are developer tools, not production code. They were not checked when they lived in :benchmarks.
+['forbiddenApisBenchmark', 'forbiddenApisBenchmarkTest'].each { name ->
+  tasks.named(name).configure { enabled = false }
+}
+
+// parquet-hadoop-bundle brings hadoop-client-api/runtime, which ship the same classes as hadoop-common and trigger
+// jar hell in ESTestCase. They are still needed at compile time (InterfaceAudience), so exclude them from runtime only.
+['benchmarkRuntimeClasspath', 'benchmarkTestRuntimeClasspath'].each { name ->
+  configurations.named(name).configure {
+    exclude group: 'org.apache.hadoop', module: 'hadoop-client-api'
+    exclude group: 'org.apache.hadoop', module: 'hadoop-client-runtime'
+  }
+}
+
+// benchmarkTest inherits the inference test dependencies, which bring in the real commons-lang3. The ORC datasource jar
+// ships a same-FQN StringUtils stub, so the two collide in the JarHell check. Keep the stub, as the ORC reader does.
+configurations.named('benchmarkTestRuntimeClasspath').configure {
+  exclude group: 'org.apache.commons', module: 'commons-lang3'
 }

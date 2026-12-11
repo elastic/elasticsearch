@@ -371,6 +371,18 @@ public class IndexingPressure implements IndexingPressureMonitor {
         }
 
         public void increment(int operations, long bytes) {
+            add(operations, bytes, true);
+        }
+
+        /**
+         * Adds bytes to this coordinating operation without counting an operation or a request. The bytes count in the totals, and
+         * {@link #close()} releases them.
+         */
+        public void addBytes(long bytes) {
+            add(0, bytes, false);
+        }
+
+        private void add(int operations, long bytes, boolean countRequest) {
             assert closed.get() == false;
             long combinedBytes = currentCombinedCoordinatingAndPrimaryBytes.addAndGet(bytes);
             long replicaWriteBytes = currentReplicaBytes.get();
@@ -408,7 +420,9 @@ public class IndexingPressure implements IndexingPressureMonitor {
             totalCombinedCoordinatingAndPrimaryBytes.getAndAdd(bytes);
             totalCoordinatingBytes.getAndAdd(bytes);
             totalCoordinatingOps.getAndAdd(operations);
-            totalCoordinatingRequests.getAndIncrement();
+            if (countRequest) {
+                totalCoordinatingRequests.getAndIncrement();
+            }
         }
 
         /**
@@ -712,6 +726,29 @@ public class IndexingPressure implements IndexingPressureMonitor {
     @Override
     public long getMaxAllowedOperationSizeInBytes() {
         return operationLimit;
+    }
+
+    public long coordinatingLimit() {
+        return coordinatingLimit;
+    }
+
+    /** The bytes counted now in this node's coordinating, primary and replica operations. */
+    public long currentUsageInBytes() {
+        return currentCombinedCoordinatingAndPrimaryBytes.get() + currentReplicaBytes.get();
+    }
+
+    /**
+     * In bytes, the node's usage from which a streaming bulk splits once it holds {@link #splitBulkLowWatermarkSize()}.
+     */
+    public long splitBulkLowWatermark() {
+        return lowWatermark;
+    }
+
+    /**
+     * In bytes, the size a streaming bulk reaches before it splits while the node's usage is above {@link #splitBulkLowWatermark()}.
+     */
+    public long splitBulkLowWatermarkSize() {
+        return lowWatermarkSize;
     }
 
     @Override

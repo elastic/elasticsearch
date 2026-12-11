@@ -434,6 +434,12 @@ public class FileSplit implements ExternalSplit {
         return config;
     }
 
+    /**
+     * Typed constants this file's folders (and {@code _file.*} listing keys) bind. Hive and
+     * template values are parsed under the resolver schema, not re-detected per page. They are
+     * skip bounds only when the sort key is a partition column or a declared transform of one;
+     * otherwise they affect dispatch order only. Claim-time TopN skip itself is a later change.
+     */
     public Map<String, Object> partitionValues() {
         return partitionValues;
     }

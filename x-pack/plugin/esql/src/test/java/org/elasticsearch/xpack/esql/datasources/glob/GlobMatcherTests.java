@@ -247,4 +247,14 @@ public class GlobMatcherTests extends ESTestCase {
         assertTrue(m.couldContainMatch("date=2024-01-09"));
         assertFalse(m.matches("date=2024-01-09/part.parquet"));
     }
+
+    public void testEnumeratesMultiplePrefixes() {
+        assertFalse(new GlobMatcher("**/*.csv").enumeratesMultiplePrefixes());
+        assertFalse(new GlobMatcher("year=*/*.csv").enumeratesMultiplePrefixes());
+        assertFalse(new GlobMatcher("*.csv").enumeratesMultiplePrefixes());
+        assertFalse(new GlobMatcher("{a}/" + "**/*.csv").enumeratesMultiplePrefixes());
+        assertTrue(new GlobMatcher("{a,b}/" + "**/*.csv").enumeratesMultiplePrefixes());
+        assertTrue(new GlobMatcher("{a,b}/*.csv").enumeratesMultiplePrefixes());
+        assertTrue(new GlobMatcher("{a,b}.csv").enumeratesMultiplePrefixes());
+    }
 }

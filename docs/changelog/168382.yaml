@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168382
+summary: Stop waiting on Parquet I/O after LIMIT is exhausted
+type: bug

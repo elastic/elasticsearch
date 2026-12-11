@@ -81,11 +81,13 @@ processingCommand
     | mmrCommand
     | highlightCommand
     | denseVectorCommand
+    | describeCommand
+    | fillNullCommand
     // in development
     | {this.isDevVersion()}? lookupCommand
     | dedupCommand
-    | {this.isDevVersion()}? fillNullCommand
-    | {this.isDevVersion()}? describeCommand
+    | {this.isDevVersion()}? intoCommand
+    | {this.isDevVersion()}? nestedExpandCommand
     ;
 
 whereCommand
@@ -305,6 +307,10 @@ mvExpandCommand
     : MV_EXPAND qualifiedName
     ;
 
+nestedExpandCommand
+    : DEV_NESTED_EXPAND qualifiedName
+    ;
+
 explainCommand
     : DEV_EXPLAIN subqueryExpression
     ;
@@ -401,7 +407,7 @@ tsCollapseCommand
     ;
 
 describeCommand
-    : DEV_DESCRIBE
+    : DESCRIBE
     ;
 
 //
@@ -415,6 +421,10 @@ dedupCommand
     : DEDUP
     ;
 
+intoCommand
+    : DEV_INTO indexPattern commandNamedParameters
+    ;
+
 highlightCommand
     : HIGHLIGHT (prefixKeyword=identifier ASSIGN prefix=string)? queryExpression=booleanExpression? (ON highlightFields=qualifiedNamePatterns)? commandNamedParameters
     ;
@@ -424,7 +434,7 @@ qualifiedNames
     ;
 
 fillNullCommand
-    : DEV_FILLNULL fillNullValue ON qualifiedNamePatterns
+    : FILLNULL fillNullValue ON qualifiedNamePatterns
     ;
 
 fillNullValue
@@ -456,7 +466,7 @@ setField
     ;
 
 letCommand
-    : DEV_LET letBinding SEMICOLON
+    : LET letBinding SEMICOLON
     ;
 
 letBinding

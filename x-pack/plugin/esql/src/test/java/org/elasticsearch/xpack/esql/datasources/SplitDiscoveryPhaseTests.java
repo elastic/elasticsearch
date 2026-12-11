@@ -29,6 +29,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
 import org.elasticsearch.xpack.esql.datasources.spi.SegmentableFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
@@ -151,7 +152,7 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
         // Whole-file splits (no format registry), so one split per file and bytes == total file size.
         assertEquals(3, result.filesScanned());
         assertEquals(3, result.splitsScanned());
-        assertEquals(600L, result.bytesScanned());
+        assertEquals(600L, result.bytesPlanned());
     }
 
     /**
@@ -464,7 +465,7 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
 
         assertEquals(0, result.filesScanned());
         assertEquals(0, result.splitsScanned());
-        assertEquals(0L, result.bytesScanned());
+        assertEquals(0L, result.bytesPlanned());
     }
 
     /**
@@ -498,7 +499,7 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
         assertTrue(resolved.splits().isEmpty());
         assertEquals(0, result.filesScanned());
         assertEquals(0, result.splitsScanned());
-        assertEquals(0L, result.bytesScanned());
+        assertEquals(0L, result.bytesPlanned());
     }
 
     /**
@@ -538,7 +539,7 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
         assertSame("a non-exhaustive empty result must fall through unchanged, not be swapped to EMPTY", exec, result.plan());
         assertEquals("the whole read that follows scans every file in the resolved list", 3, result.filesScanned());
         assertEquals("the whole read processes each file as one unit", 3, result.splitsScanned());
-        assertEquals("the whole read scans the listed bytes", 600L, result.bytesScanned());
+        assertEquals("the whole read scans the listed bytes", 600L, result.bytesPlanned());
     }
 
     public void testNonExhaustiveEmptyResultSkipsUnknownSizes() {
@@ -564,7 +565,7 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
         assertSame(exec, result.plan());
         assertEquals(2, result.filesScanned());
         assertEquals(2, result.splitsScanned());
-        assertEquals("only the known size contributes to the byte sum", 100L, result.bytesScanned());
+        assertEquals("only the known size contributes to the byte sum", 100L, result.bytesPlanned());
     }
 
     /**
@@ -612,7 +613,7 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
         assertSame("an already-empty glob needs no swap", exec, result.plan());
         assertEquals("an already-empty glob reads nothing", 0, result.filesScanned());
         assertEquals(0, result.splitsScanned());
-        assertEquals(0L, result.bytesScanned());
+        assertEquals(0L, result.bytesPlanned());
     }
 
     /** {@link ExternalRelation#withFileList} swaps only the fileList, preserving the rest of the relation. */
@@ -1403,6 +1404,22 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
         SplitDiscoveryPhase.Result async = future.actionGet(30, TimeUnit.SECONDS);
         assertEquals(cpuNanos, sync.cpuNanos());
         assertEquals(cpuNanos, async.cpuNanos());
+    }
+
+    public void testEmptySplitsWithResumeKeepContinuation() {
+        FileList fileList = createFileList(3);
+        ExternalSourceExec exec = createExternalSourceExec(fileList, "parquet");
+        SplitDiscoveryResult paged = SplitDiscoveryResult.EMPTY.withResume(new ListingResume("tok-2", 2, 0));
+        Map<String, ExternalSourceFactory> factories = Map.of("parquet", testFactory(new FixedSplitProvider(paged)));
+
+        PhysicalPlan result = SplitDiscoveryPhase.resolveExternalSplits(exec, factories);
+
+        assertTrue(result instanceof ExternalSourceExec);
+        ExternalSourceExec discovered = (ExternalSourceExec) result;
+        assertTrue(discovered.splits().isEmpty());
+        assertNotNull(discovered.listingContinuation());
+        assertEquals("tok-2", discovered.listingContinuation().resume().token());
+        assertEquals(fileList, discovered.fileList());
     }
 
     // -- helpers --

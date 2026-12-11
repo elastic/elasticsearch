@@ -10,6 +10,7 @@
 package org.elasticsearch.reindex;
 
 import org.apache.logging.log4j.Logger;
+import org.elasticsearch.ElasticsearchGenerationException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.Version;
@@ -32,6 +33,7 @@ import org.elasticsearch.common.BackoffPolicy;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
@@ -61,7 +63,11 @@ import org.elasticsearch.search.sort.FieldSortBuilder;
 import org.elasticsearch.search.sort.SortBuilder;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentFactory;
+import org.elasticsearch.xcontent.XContentType;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
@@ -169,7 +175,8 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
 
     protected final ReindexSettings reindexSettings;
     private final CircuitBreaker circuitBreaker;
-    private final String breakerLabel;
+    private final String bulkBreakerLabel;
+    private final String searchHitsBreakerLabel;
 
     protected CircuitBreaker getCircuitBreaker() {
         return circuitBreaker;
@@ -193,7 +200,8 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         TimeValue maxTaskShutdownGracePeriod,
         ReindexSettings reindexSettings,
         CircuitBreaker circuitBreaker,
-        String breakerLabel
+        String bulkBreakerLabel,
+        String searchHitsBreakerLabel
     ) {
         this(
             task,
@@ -215,7 +223,8 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
             maxTaskShutdownGracePeriod,
             reindexSettings,
             circuitBreaker,
-            breakerLabel
+            bulkBreakerLabel,
+            searchHitsBreakerLabel
         );
     }
 
@@ -239,7 +248,8 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         TimeValue maxTaskShutdownGracePeriod,
         ReindexSettings reindexSettings,
         CircuitBreaker circuitBreaker,
-        String breakerLabel
+        String bulkBreakerLabel,
+        String searchHitsBreakerLabel
     ) {
         this.task = task;
         this.scriptService = scriptService;
@@ -264,7 +274,8 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         bulkRetry = new Retry(BackoffPolicy.wrap(backoffPolicy, worker::countBulkRetry), threadPool);
         this.remoteVersion = remoteVersion;
         this.circuitBreaker = Objects.requireNonNull(circuitBreaker);
-        this.breakerLabel = Objects.requireNonNull(breakerLabel);
+        this.bulkBreakerLabel = Objects.requireNonNull(bulkBreakerLabel);
+        this.searchHitsBreakerLabel = Objects.requireNonNull(searchHitsBreakerLabel);
         this.reindexSettings = Objects.requireNonNull(reindexSettings);
         paginatedHitSource = buildPaginatedSearchResultSource(
             backoffPolicy,
@@ -387,16 +398,17 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
      * Copies the metadata from a hit to the request.
      */
     protected RequestWrapper<?> copyMetadata(RequestWrapper<?> request, PaginatedHitSource.Hit doc) {
-        copyRouting(request, doc.getRouting());
+        copyRouting(request, doc);
         return request;
     }
 
     /**
-     * Copy the routing from a search hit to the request.
+     * Copy the routing from a search hit to the request. The hit says whether its routing is a slice, so a request over both slice
+     * enabled and other indices writes each document back the way it is stored.
      */
-    protected void copyRouting(RequestWrapper<?> request, String routing) {
-        request.setRouting(routing);
-        request.setRoutingFromSlice(mainRequest.getSearchRequest().isRoutingFromSlice());
+    protected void copyRouting(RequestWrapper<?> request, PaginatedHitSource.Hit doc) {
+        request.setRouting(doc.getRouting());
+        request.setRoutingFromSlice(doc.isRoutingFromSlice());
     }
 
     /**
@@ -416,26 +428,37 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         return true;
     }
 
-    protected BulkRequest buildBulk(Iterable<? extends PaginatedHitSource.Hit> docs, AtomicLong reservedBytes) {
+    /**
+     * @param bulkReservedBytes bytes reserved on the breaker for the bulk being built, added to as the bulk grows. The caller
+     *                          releases them once the bulk completes or is abandoned.
+     * @param pageReserved whether the page the docs come from is reserved. If so, source bytes that a request shares with its doc
+     *                    (no script or conversion copied them) are already reserved, and are left out here.
+     */
+    protected BulkRequest buildBulk(Iterable<? extends PaginatedHitSource.Hit> docs, AtomicLong bulkReservedBytes, boolean pageReserved) {
         BulkRequest bulkRequest = new BulkRequest();
+        // Source bytes the requests reuse from a reserved page, which the page's reservation already covers
+        long sharedBytes = 0;
         for (PaginatedHitSource.Hit doc : docs) {
             if (accept(doc)) {
                 RequestWrapper<?> request = scriptApplier.apply(copyMetadata(buildRequest(doc), doc), doc);
                 if (request != null) {
                     bulkRequest.add(request.self());
-                    long delta = bulkRequest.estimatedSizeInBytes() - reservedBytes.get();
+                    if (pageReserved && request.self() instanceof IndexRequest index && index.source() == doc.getSource()) {
+                        sharedBytes += doc.getSource().length();
+                    }
+                    long delta = bulkRequest.estimatedSizeInBytes() - sharedBytes - bulkReservedBytes.get();
                     if (delta >= reindexSettings.getMemoryAccountingThresholdInBytes()) {
-                        circuitBreaker.addEstimateBytesAndMaybeBreak(delta, breakerLabel);
-                        reservedBytes.addAndGet(delta);
+                        circuitBreaker.addEstimateBytesAndMaybeBreak(delta, bulkBreakerLabel);
+                        bulkReservedBytes.addAndGet(delta);
                     }
                 }
             }
         }
         // Reserve any bytes not yet covered by threshold checks above
-        long remaining = bulkRequest.estimatedSizeInBytes() - reservedBytes.get();
+        long remaining = bulkRequest.estimatedSizeInBytes() - sharedBytes - bulkReservedBytes.get();
         if (remaining > 0) {
-            circuitBreaker.addEstimateBytesAndMaybeBreak(remaining, breakerLabel);
-            reservedBytes.addAndGet(remaining);
+            circuitBreaker.addEstimateBytesAndMaybeBreak(remaining, bulkBreakerLabel);
+            bulkReservedBytes.addAndGet(remaining);
         }
         return bulkRequest;
     }
@@ -452,7 +475,10 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
                 this::finishHim,
                 searchClient,
                 searchRequest,
-                searchContextKeepaliveDeadline
+                searchContextKeepaliveDeadline,
+                circuitBreaker,
+                searchHitsBreakerLabel,
+                reindexSettings::getMemoryAccountingThresholdInBytes
             );
         }
         // Default to scroll
@@ -465,7 +491,10 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
             this::finishHim,
             searchClient,
             searchRequest,
-            searchContextKeepaliveDeadline
+            searchContextKeepaliveDeadline,
+            circuitBreaker,
+            searchHitsBreakerLabel,
+            reindexSettings::getMemoryAccountingThresholdInBytes
         );
     }
 
@@ -625,18 +654,18 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         // Reserve heap budget against the REQUEST breaker incrementally as docs are added in buildBulk,
         // so oversized batches are rejected before all their source bytes land in memory. The reservation
         // is released (via cleanup) when the bulk listener completes or if we return early for any reason.
-        final AtomicLong reservedBytes = new AtomicLong(0);
+        final AtomicLong bulkReservedBytes = new AtomicLong(0);
         final Releasable releaseBatchHits = Releasables.releaseOnce(() -> releaseHits(hits));
         final Releasable cleanup = Releasables.wrap(releaseBatchHits, () -> {
-            long r = reservedBytes.getAndSet(0);
+            long r = bulkReservedBytes.getAndSet(0);
             if (r > 0) circuitBreaker.addWithoutBreaking(-r);
-            asyncResponse.response().closeBodyReleasable();
+            asyncResponse.releaseChargeIfConsumed();
         });
         boolean cleanupHandedOff = false;
         try {
             final BulkRequest request;
             try {
-                request = buildBulk(hits, reservedBytes);
+                request = buildBulk(hits, bulkReservedBytes, asyncResponse.response().hasReservation());
             } catch (CircuitBreakingException e) {
                 finishHim(e);
                 return;
@@ -740,12 +769,6 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
                 return;
             }
 
-            if (paginatedHitSource.hasMoreBatches() == false) {
-                // Index contains fewer matching docs than max_docs (found < max_docs <= batch size)
-                refreshAndFinish(emptyList(), emptyList(), false);
-                return;
-            }
-
             onSuccess.run();
         } catch (Exception t) {
             finishHim(t);
@@ -764,6 +787,11 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         if (asyncResponse.hasRemainingHits()) {
             // NB this means the next bulk task will be traced as a child of the current one, but it should really be a sibling
             onPaginatedSearchResponse(asyncResponse);
+            return;
+        }
+        if (paginatedHitSource.hasMoreBatches() == false) {
+            // A source with no cursor has nothing to ask for after this page.
+            refreshAndFinish(emptyList(), emptyList(), false);
             return;
         }
         if (task.isRelocationRequested()) {
@@ -1153,7 +1181,13 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
 
         @Override
         public void setSource(Map<String, Object> source) {
-            request.source(source);
+            // Write the source into small pages instead of one large byte array. Large arrays waste heap that the circuit breaker
+            // does not account for, which can lead to an OOM on large documents.
+            try (XContentBuilder builder = XContentFactory.contentBuilder(XContentType.JSON, new BytesStreamOutput())) {
+                request.source(BytesReference.bytes(builder.map(source)), XContentType.JSON);
+            } catch (IOException e) {
+                throw new ElasticsearchGenerationException("Failed to generate source", e);
+            }
         }
 
         @Override
@@ -1294,7 +1328,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
                 return request;
             }
 
-            CtxMap<T> ctxMap = execute(doc, request.getSource());
+            CtxMap<T> ctxMap = execute(doc, request.getSource(), request.isRoutingFromSlice());
 
             T metadata = ctxMap.getMetadata();
 
@@ -1305,7 +1339,10 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
             return requestFromOp(request, metadata.getOp());
         }
 
-        protected abstract CtxMap<T> execute(PaginatedHitSource.Hit doc, Map<String, Object> source);
+        /**
+         * Run the script for {@code doc}; {@code routingFromSlice} is whether the request built for it is slice-routed.
+         */
+        protected abstract CtxMap<T> execute(PaginatedHitSource.Hit doc, Map<String, Object> source, boolean routingFromSlice);
 
         protected Runnable buildCancellationCheck() {
             BulkByPaginatedSearchTask task = taskWorker.getTask();
@@ -1325,6 +1362,9 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
                     delete.setVersion(request.getVersion());
                     delete.setVersionType(VersionType.INTERNAL);
                     delete.setRouting(request.getRouting());
+                    delete.setRoutingFromSlice(request.isRoutingFromSlice());
+                    delete.self().setIfSeqNo(request.self().ifSeqNo());
+                    delete.self().setIfPrimaryTerm(request.self().ifPrimaryTerm());
                     return delete;
                 }
                 case INDEX -> {
@@ -1394,6 +1434,16 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
          */
         void releaseRemainingHits() {
             releaseRemainingHitsOnce.close();
+        }
+
+        /**
+         * Releases the breaker charge for the page once all its hits have been consumed. Hits left for a later batch ({@code maxDocs})
+         * keep it charged; that batch, or {@link #releaseRemainingHits()}, releases it.
+         */
+        void releaseChargeIfConsumed() {
+            if (hasRemainingHits() == false) {
+                asyncResponse.response().closeBodyReleasable();
+            }
         }
 
         private void doReleaseRemainingHits() {

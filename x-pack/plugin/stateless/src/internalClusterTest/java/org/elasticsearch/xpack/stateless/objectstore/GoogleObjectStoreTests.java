@@ -9,14 +9,13 @@ package org.elasticsearch.xpack.stateless.objectstore;
 
 import fixture.gcs.FakeOAuth2HttpHandler;
 import fixture.gcs.GoogleCloudStorageHttpHandler;
+import fixture.gcs.GoogleCloudStorageHttpHandler.ListFieldsMode;
 import fixture.gcs.TestUtils;
 
 import com.google.cloud.storage.Storage;
 import com.sun.net.httpserver.HttpHandler;
 
 import org.elasticsearch.cluster.metadata.ProjectId;
-import org.elasticsearch.cluster.project.ProjectResolver;
-import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.blobstore.BlobStoreActionStats;
 import org.elasticsearch.common.blobstore.OperationPurpose;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -27,11 +26,13 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.repositories.RepositoryStats;
 import org.elasticsearch.repositories.gcs.GcsRepositoryStatsCollector;
+import org.elasticsearch.repositories.gcs.GoogleCloudStorageClientsManager;
 import org.elasticsearch.repositories.gcs.GoogleCloudStoragePlugin;
 import org.elasticsearch.repositories.gcs.GoogleCloudStorageService;
 import org.elasticsearch.repositories.gcs.MeteredStorage;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.mockito.Mockito;
 
 import java.io.IOException;
@@ -58,7 +59,7 @@ public class GoogleObjectStoreTests extends AbstractMockObjectStoreIntegTestCase
 
     @Override
     protected Map<String, HttpHandler> createHttpHandlers() {
-        return Map.of("/", new GoogleCloudStorageHttpHandler("bucket"), "/token", new FakeOAuth2HttpHandler());
+        return Map.of("/", new GoogleCloudStorageHttpHandler("bucket", ListFieldsMode.REQUIRED), "/token", new FakeOAuth2HttpHandler());
     }
 
     @Override
@@ -181,7 +182,7 @@ public class GoogleObjectStoreTests extends AbstractMockObjectStoreIntegTestCase
                 .writeBlob(OperationPurpose.INDICES, "commit-1", blobData, true);
 
             final var task = new CancellableTask(1L, "test", "copyShard", "", TaskId.EMPTY_TASK_ID, Map.of());
-            objectStoreService.copyShard(task, sourceShardId, destShardId, primaryTerm);
+            objectStoreService.copyShard(task, sourceShardId, destShardId, new PrimaryTermAndGeneration(primaryTerm, Long.MAX_VALUE));
 
             try (
                 var is = objectStoreService.getProjectBlobContainer(destShardId, primaryTerm).readBlob(OperationPurpose.INDICES, "commit-1")
@@ -201,8 +202,8 @@ public class GoogleObjectStoreTests extends AbstractMockObjectStoreIntegTestCase
         }
 
         @Override
-        protected GoogleCloudStorageService createStorageService(ClusterService clusterService, ProjectResolver projectResolver) {
-            return new TestGoogleCloudStorageService(clusterService, projectResolver, shouldInjectErrorRef);
+        protected GoogleCloudStorageService createStorageService(Settings nodeSettings, GoogleCloudStorageClientsManager clientsManager) {
+            return new TestGoogleCloudStorageService(nodeSettings, clientsManager, shouldInjectErrorRef);
         }
     }
 
@@ -210,11 +211,11 @@ public class GoogleObjectStoreTests extends AbstractMockObjectStoreIntegTestCase
         private final AtomicReference<BooleanSupplier> shouldInjectErrorRef;
 
         public TestGoogleCloudStorageService(
-            ClusterService clusterService,
-            ProjectResolver projectResolver,
+            Settings nodeSettings,
+            GoogleCloudStorageClientsManager clientsManager,
             AtomicReference<BooleanSupplier> shouldInjectErrorRef
         ) {
-            super(clusterService, projectResolver);
+            super(nodeSettings, clientsManager);
             this.shouldInjectErrorRef = shouldInjectErrorRef;
         }
 

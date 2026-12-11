@@ -1,5 +1,6 @@
 metricsInfoBasic
 required_capability: metrics_info_command
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 
 // tag::metricsInfoBasic[]
 TS k8s
@@ -19,6 +20,7 @@ network.total_cost     | k8s                 | usd          | counter           
 
 metricsInfoWithKeep
 required_capability: metrics_info_command
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 TS k8s | METRICS_INFO | KEEP metric_name, metric_type | SORT metric_name;
 
 metric_name:keyword    | metric_type:keyword
@@ -30,6 +32,7 @@ network.total_cost     | counter
 
 metricsInfoWithWhere
 required_capability: metrics_info_command
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 
 // tag::metricsInfoFilterByType[]
 TS k8s
@@ -48,6 +51,7 @@ network.total_cost          | k8s                 | usd          | counter      
 
 metricsInfoWithWhereOnMetricName
 required_capability: metrics_info_command
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 
 // tag::metricsInfoFilterByName[]
 TS k8s
@@ -66,6 +70,7 @@ network.eth0.tx             | k8s                 | packets      | gauge        
 
 metricsInfoCountDistinct
 required_capability: metrics_info_command
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 TS k8s | METRICS_INFO | STATS metric_count = COUNT_DISTINCT(metric_name);
 
 metric_count:long
@@ -74,6 +79,7 @@ metric_count:long
 
 metricsInfoCountByType
 required_capability: metrics_info_command
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 
 // tag::metricsInfoCountByType[]
 TS k8s
@@ -92,6 +98,7 @@ metric_count:long | metric_type:keyword
 
 metricsInfoCountDistinctCounters
 required_capability: metrics_info_command
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 TS k8s | METRICS_INFO | WHERE metric_type == "counter" | STATS matching_metrics = COUNT_DISTINCT(metric_name);
 
 matching_metrics:long
@@ -100,6 +107,7 @@ matching_metrics:long
 
 metricsInfoDiscoverWithFilter
 required_capability: metrics_info_command
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 
 // tag::metricsInfoDiscover[]
 TS k8s
@@ -120,6 +128,7 @@ network.total_cost     | k8s                 | usd          | counter           
 
 metricsInfoSelectColumns
 required_capability: metrics_info_command
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 
 // tag::metricsInfoKeep[]
 TS k8s
@@ -141,6 +150,7 @@ network.total_cost     | counter
 
 metricsInfoCountMatchingPattern
 required_capability: metrics_info_command
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 
 // tag::metricsInfoCountMatching[]
 TS k8s

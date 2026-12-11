@@ -312,7 +312,11 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
                 "parent" : {
                   "properties" : {
                     "field1" : { "type" : "keyword" },
-                    "field2" : { "type" : "long" }
+                    "field2" : { "type" : "long" },
+                    "inner" : {
+                      "type" : "nested",
+                      "properties" : { "leaf" : { "type" : "keyword" } }
+                    }
                   }
                 }
               }
@@ -330,6 +334,8 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
             true
         );
         assertNotNull(response.get("parent.field1"));
+        assertNotNull(response.get("parent.inner.leaf"));
+        assertNull(response.get("parent.inner"));
         assertNull(response.get("parent.field2"));
         assertNull("Parent object should be excluded when not explicitly requested in types", response.get("parent"));
 
@@ -344,6 +350,20 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
         );
         assertNotNull(response.get("parent.field1"));
         assertNotNull("Parent object should be included when object is requested in types", response.get("parent"));
+        assertNull(response.get("parent.inner"));
+
+        response = FieldCapabilitiesFetcher.retrieveFieldCaps(
+            sec,
+            s -> true,
+            Strings.EMPTY_ARRAY,
+            new String[] { "keyword", "nested" },
+            FieldPredicate.ACCEPT_ALL,
+            getMockIndexShard(),
+            true
+        );
+        assertNotNull(response.get("parent.inner.leaf"));
+        assertNotNull(response.get("parent.inner"));
+        assertNull(response.get("parent"));
     }
 
     public void testPassthroughFieldDoesNotAddIntermediateParentAsObject() throws IOException {

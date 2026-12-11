@@ -221,7 +221,7 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
 
     public void testStoredStreamIsReadInTheProjectOfTheCaller() {
         EsqlStreamQueryRequestTask task = registerStreamTaskInProject("project-b");
-        storedStream = runningStreamWithoutTask().canceled();
+        storedStream = runningStreamWithoutTask().canceled(0, 0, 0);
         assertThat(cancelInProject("project-b", task.streamId()), is(false));
         assertThat(readInProjects, equalTo(List.of("project-b")));
         assertThat(task.isCancelled(), is(false));

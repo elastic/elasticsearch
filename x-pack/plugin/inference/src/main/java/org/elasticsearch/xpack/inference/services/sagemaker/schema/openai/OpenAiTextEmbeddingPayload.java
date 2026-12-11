@@ -10,22 +10,29 @@ package org.elasticsearch.xpack.inference.services.sagemaker.schema.openai;
 import software.amazon.awssdk.core.SdkBytes;
 import software.amazon.awssdk.services.sagemakerruntime.model.InvokeEndpointResponse;
 
+import org.elasticsearch.ElasticsearchParseException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
+import org.elasticsearch.inference.ModelConfigurations;
 import org.elasticsearch.inference.SimilarityMeasure;
 import org.elasticsearch.inference.TaskType;
+import org.elasticsearch.xcontent.ObjectParser;
+import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.ToXContentObject;
 import org.elasticsearch.xcontent.XContent;
 import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.core.inference.results.DenseEmbeddingFloatResults;
+import org.elasticsearch.xpack.inference.common.parser.UpdateServiceSettingsOPBuilder;
 import org.elasticsearch.xpack.inference.services.ConfigurationParseContext;
 import org.elasticsearch.xpack.inference.services.ServiceFields;
 import org.elasticsearch.xpack.inference.services.openai.response.OpenAiEmbeddingsResponseEntity;
@@ -40,9 +47,10 @@ import java.util.EnumSet;
 import java.util.Map;
 import java.util.stream.Stream;
 
-import static org.elasticsearch.xpack.inference.services.ServiceUtils.extractOptionalBoolean;
-import static org.elasticsearch.xpack.inference.services.ServiceUtils.extractOptionalPositiveInteger;
+import static org.elasticsearch.xpack.inference.common.parser.NumberParser.validatePositiveInteger;
 import static org.elasticsearch.xpack.inference.services.SettingsScope.SERVICE_SETTINGS;
+import static org.elasticsearch.xpack.inference.services.amazonbedrock.AmazonBedrockConstants.ACCESS_KEY_FIELD;
+import static org.elasticsearch.xpack.inference.services.amazonbedrock.AmazonBedrockConstants.SECRET_KEY_FIELD;
 
 public class OpenAiTextEmbeddingPayload implements SageMakerSchemaPayload {
 
@@ -65,7 +73,7 @@ public class OpenAiTextEmbeddingPayload implements SageMakerSchemaPayload {
         ConfigurationParseContext context,
         ValidationException validationException
     ) {
-        return ApiServiceSettings.fromMap(serviceSettings, context, validationException);
+        return ApiServiceSettings.fromMap(serviceSettings, context);
     }
 
     @Override
@@ -133,6 +141,8 @@ public class OpenAiTextEmbeddingPayload implements SageMakerSchemaPayload {
     record ApiServiceSettings(@Nullable Integer dimensions, Boolean dimensionsSetByUser) implements SageMakerStoredServiceSchema {
         private static final String NAME = "sagemaker_openai_text_embeddings_service_settings";
         private static final String DIMENSIONS_FIELD = "dimensions";
+        private static final ObjectParser<Builder, ConfigurationParseContext> PARSER = createParser();
+        private static final ObjectParser<Object, Void> UPDATE_PARSER = createUpdateParser();
         private static final TransportVersion ML_INFERENCE_SAGEMAKER = TransportVersion.fromName("ml_inference_sagemaker");
 
         ApiServiceSettings(StreamInput in) throws IOException {
@@ -189,28 +199,84 @@ public class OpenAiTextEmbeddingPayload implements SageMakerSchemaPayload {
             };
         }
 
-        static ApiServiceSettings fromMap(
-            Map<String, Object> serviceSettings,
-            ConfigurationParseContext context,
-            ValidationException validationException
-        ) {
-            var dimensions = extractOptionalPositiveInteger(serviceSettings, DIMENSIONS_FIELD, SERVICE_SETTINGS, validationException);
-            // dimensions_set_by_user is internal and not user-settable. In a request we intentionally do not read it, so that a
+        /**
+         * Parses the OpenAI text embedding settings out of the shared service settings map.
+         * <p>
+         * The parser tolerates unknown fields because the common SageMaker settings, the AWS credentials and anything unrecognized live in
+         * the same map; the caller verifies that nothing unknown remains in the map afterward. The object parser reads the map through an
+         * XContent view without consuming its entries, so the fields handled here are removed explicitly.
+         */
+        static ApiServiceSettings fromMap(Map<String, Object> serviceSettings, ConfigurationParseContext context) {
+            Builder builder;
+            try (var xParser = XContentHelper.mapToXContentParser(XContentParserConfiguration.EMPTY, serviceSettings)) {
+                builder = PARSER.apply(xParser, context);
+            } catch (IOException e) {
+                throw new ElasticsearchParseException("Failed to parse [{}]", e, ModelConfigurations.SERVICE_SETTINGS);
+            }
+
+            validatePositiveInteger(builder.dimensions, DIMENSIONS_FIELD);
+            serviceSettings.remove(DIMENSIONS_FIELD);
+
+            // dimensions_set_by_user is internal and not user-settable. In a request we intentionally do not consume it, so that a
             // user-supplied value is rejected as an unknown setting; the flag is derived from whether dimensions were provided.
             // In a persisted config we read the stored value, defaulting to false for configs persisted before the field existed.
             boolean dimensionsSetByUser;
             if (ConfigurationParseContext.isRequestContext(context)) {
-                dimensionsSetByUser = dimensions != null;
+                dimensionsSetByUser = builder.dimensions != null;
             } else {
-                var storedDimensionsSetByUser = extractOptionalBoolean(
-                    serviceSettings,
-                    ServiceFields.DIMENSIONS_SET_BY_USER,
-                    validationException
-                );
-                dimensionsSetByUser = storedDimensionsSetByUser != null && storedDimensionsSetByUser;
+                dimensionsSetByUser = builder.dimensionsSetByUser != null && builder.dimensionsSetByUser;
+                serviceSettings.remove(ServiceFields.DIMENSIONS_SET_BY_USER);
             }
 
-            return new ApiServiceSettings(dimensions, dimensionsSetByUser);
+            return new ApiServiceSettings(builder.dimensions, dimensionsSetByUser);
+        }
+
+        /**
+         * Applies an update request. None of the OpenAI text embedding settings are updatable, so the current settings are returned
+         * unchanged. The strict parser rejects every field except the AWS credentials, which share the service settings block and are
+         * extracted separately.
+         */
+        @Override
+        public ApiServiceSettings updateServiceSettings(Map<String, Object> serviceSettings) {
+            try (var xParser = XContentHelper.mapToXContentParser(XContentParserConfiguration.EMPTY, serviceSettings)) {
+                UPDATE_PARSER.apply(xParser, null);
+            } catch (IOException e) {
+                throw new ElasticsearchParseException("Failed to parse SageMaker service settings update", e);
+            }
+            return this;
+        }
+
+        private static ObjectParser<Builder, ConfigurationParseContext> createParser() {
+            var parser = new ObjectParser<Builder, ConfigurationParseContext>(SERVICE_SETTINGS.toString(), true, Builder::new);
+            // An explicit null behaves like an absent value, and fractional numbers are rejected rather than truncated (coerce = false).
+            parser.declareField(
+                Builder::setDimensions,
+                xContentParser -> xContentParser.currentToken() == XContentParser.Token.VALUE_NULL ? null : xContentParser.intValue(false),
+                new ParseField(DIMENSIONS_FIELD),
+                ObjectParser.ValueType.INT_OR_NULL
+            );
+            parser.declareBoolean(Builder::setDimensionsSetByUser, new ParseField(ServiceFields.DIMENSIONS_SET_BY_USER));
+            return parser;
+        }
+
+        private static ObjectParser<Object, Void> createUpdateParser() {
+            return new UpdateServiceSettingsOPBuilder<>(Object::new).allowSecretFields(ACCESS_KEY_FIELD, SECRET_KEY_FIELD).build();
+        }
+
+        /**
+         * Accumulates the parsed fields.
+         */
+        private static class Builder {
+            private Integer dimensions;
+            private Boolean dimensionsSetByUser;
+
+            private void setDimensions(Integer dimensions) {
+                this.dimensions = dimensions;
+            }
+
+            private void setDimensionsSetByUser(Boolean dimensionsSetByUser) {
+                this.dimensionsSetByUser = dimensionsSetByUser;
+            }
         }
 
         @Override

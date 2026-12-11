@@ -73,9 +73,42 @@ public class ColumnarVocabularyTermsTests extends MapperServiceTestCase {
         });
     }
 
+    /** Every value is listed by its segment's term lists, so the result is the whole answer and may say so. */
+    public void testCompleteWhenEverySegmentListsEveryValue() throws IOException {
+        withColumnarKeywords(false, (ft, reader) -> assertTrue(ft.termsEnumIsComplete(reader)));
+    }
+
+    /**
+     * More distinct terms than a summary may hold, so it drops some. The lists are still usable, but no longer the whole
+     * answer, and the result must say so.
+     */
+    public void testNotCompleteWhenTheSummaryCannotHoldEveryTerm() throws IOException {
+        MapperService mapperService = createMapperService(
+            columnarSettings(),
+            mapping(b -> b.startObject("field").field("type", "keyword").endObject())
+        );
+        withLuceneIndex(mapperService, iw -> {
+            for (int i = 0; i < 30_000; i++) {
+                String value = String.format(java.util.Locale.ROOT, "value-%08d-%s", i, "x".repeat(40));
+                iw.addDocuments(mapperService.documentMapper().parse(source(b -> b.field("field", value))).docs());
+            }
+        }, reader -> assertFalse(mapperService.fieldType("field").termsEnumIsComplete(reader)));
+    }
+
+    /** A field this shard has no values for leaves nothing out. */
+    public void testCompleteWhenTheFieldHasNoValues() throws IOException {
+        withColumnarKeywords(false, (ft, reader) -> {
+            MapperService other = createMapperService(
+                columnarSettings(),
+                mapping(b -> b.startObject("other").field("type", "keyword").endObject())
+            );
+            assertTrue(other.fieldType("other").termsEnumIsComplete(reader));
+        });
+    }
+
     public void testRefusesWithoutAllowPartial() throws IOException {
         withColumnarKeywords(false, (ft, reader) -> {
-            assertTrue(((KeywordFieldMapper.KeywordFieldType) ft).termsEnumMayBePartial());
+
             IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> ft.getTerms(reader, "", false, null, false));
             assertThat(e.getMessage(), containsString("[field]"));
             assertThat(e.getMessage(), containsString("allow_partial"));
@@ -88,7 +121,7 @@ public class ColumnarVocabularyTermsTests extends MapperServiceTestCase {
     /** An indexed field keeps its inverted index in columnar mode, so it is complete and ignores the flag. */
     public void testIndexedKeywordIsComplete() throws IOException {
         withColumnarKeywords(true, (ft, reader) -> {
-            assertFalse(ft.termsEnumMayBePartial());
+            assertTrue(ft.termsEnumIsComplete(reader));
             List<String> expected = List.of("Admin-Console", "admin", "adminer", "api", "auth");
             assertThat(terms(ft, reader, "", false, null, false), equalTo(expected));
             assertThat(terms(ft, reader, "", false, null, true), equalTo(expected));

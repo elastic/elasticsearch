@@ -11,6 +11,8 @@ package org.elasticsearch.index.mapper;
 
 import org.apache.lucene.index.BaseTermsEnum;
 import org.apache.lucene.index.BinaryDocValues;
+import org.apache.lucene.index.DocValuesType;
+import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.ImpactsEnum;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReaderContext;
@@ -34,10 +36,10 @@ import java.util.List;
  * summary. It exists so the terms enum API can answer for a keyword field that has no inverted index and no
  * sorted-set doc values, without reading any column values.
  *
- * <p>The answer is <b>partial by construction</b>. Both lists hold the frequent terms of a segment. A value the
- * dictionary does not name, or one a merged summary dropped, is not here, and a segment whose binary doc values
- * are not a ColumNAR string column contributes nothing. Callers must therefore tell their users the result may be
- * incomplete, and must only ask for this when the user opted in.
+ * <p>The answer may be partial. Both lists hold the frequent terms of a segment. A value the dictionary does not
+ * name, or one a merged summary dropped, is not here, and a segment whose binary doc values are not a ColumNAR
+ * string column contributes nothing. {@link #isComplete} says whether a given reader is in fact missing nothing.
+ * Callers must only ask for this when the user opted in, and must report the result as incomplete unless it is.
  *
  * <p>Built on {@link MultiTerms} for the same reason as {@link SortedSetDocValuesTerms}: it merges the segments'
  * sorted lists lazily and drops terms that several of them hold, so no global structure is built up front. Prefix
@@ -70,6 +72,33 @@ final class ColumnarVocabularyTerms extends Terms {
             return terms.get(0);
         }
         return new MultiTerms(terms.toArray(Terms[]::new), slices.toArray(ReaderSlice[]::new));
+    }
+
+    /**
+     * Whether {@link #getTerms} lists every value of {@code field} on this reader, so a caller can tell a result that
+     * is the whole answer from one that holds only the frequent terms. True only when every segment that has the
+     * field proves it: see {@link StringColumnReader#namesEveryValue}. A segment that has the field but no ColumNAR
+     * string column to ask, such as one written in another binary layout, cannot prove it and makes the answer false.
+     * A segment without the field has nothing to leave out.
+     */
+    static boolean isComplete(IndexReader reader, String field) throws IOException {
+        for (LeafReaderContext ctx : reader.leaves()) {
+            final BinaryDocValues values = ctx.reader().getBinaryDocValues(field);
+            if (values instanceof StringColumnSource source) {
+                if (source.reader().namesEveryValue() == false) {
+                    return false;
+                }
+            } else if (values != null) {
+                return false;
+            } else {
+                final FieldInfo info = ctx.reader().getFieldInfos().fieldInfo(field);
+                if (info != null && info.getDocValuesType() != DocValuesType.NONE) {
+                    // The field has doc values here but they are not a column we can read, so nothing can be proven.
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     private static void add(

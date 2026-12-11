@@ -678,7 +678,7 @@ public abstract class MappedFieldType {
      * A field type that can only list some of its terms cheaply answers from that list when {@code allowPartial} is
      * true, and otherwise behaves exactly as the four argument method does. The default ignores the flag.
      *
-     * @param allowPartial whether the caller accepts a list that may leave terms out; see {@link #termsEnumMayBePartial()}
+     * @param allowPartial whether the caller accepts a list that may leave terms out; see {@link #termsEnumIsComplete}
      */
     public TermsEnum getTerms(IndexReader reader, String prefix, boolean caseInsensitive, String searchAfter, boolean allowPartial)
         throws IOException {
@@ -686,11 +686,12 @@ public abstract class MappedFieldType {
     }
 
     /**
-     * Whether {@link #getTerms(IndexReader, String, boolean, String, boolean)} with {@code allowPartial} set can leave
-     * terms out, so that a response built from it must not claim to be complete.
+     * Whether {@link #getTerms(IndexReader, String, boolean, String, boolean)} with {@code allowPartial} set lists every
+     * term of this field on {@code reader}. When false, a response built from it must not claim to be complete. The
+     * default is true, since a field type that answers from a full dictionary leaves nothing out.
      */
-    public boolean termsEnumMayBePartial() {
-        return false;
+    public boolean termsEnumIsComplete(IndexReader reader) throws IOException {
+        return true;
     }
 
     /**

@@ -365,6 +365,53 @@ public abstract sealed class StringColumnReader implements ColumnPrefetcher.Colu
         return summary.terms().open(inputs);
     }
 
+    /**
+     * The most bytes of summary counts {@link #namesEveryValue} will read to prove a column complete. Past this the
+     * proof is not attempted and the column is reported as not proven, which is the safe answer, so a request that
+     * asked for a cheap answer never pays for a long pass over a large summary.
+     */
+    static final long MAX_COUNTS_BYTES_TO_PROVE_COMPLETE = 64 * 1024;
+
+    /**
+     * Whether {@link #dictionaryTerms} and {@link #summaryTerms} together name every non-null value of this column,
+     * so a list of terms built from them leaves nothing out. A false answer means the lists may be missing values,
+     * not that they are.
+     *
+     * <p>Two things prove it. A dictionary that left no value to escape names all of them. Otherwise the summary's
+     * counts, which never exceed how often a term occurs, add up to the number of values it was taken over: then no
+     * occurrence is left unaccounted for, so no term is missing. A merge that dropped rare terms makes the counts
+     * add up to less, and is reported as not proven. A column with no summary, or one too large to read cheaply,
+     * is not proven either.
+     */
+    public boolean namesEveryValue() throws IOException {
+        if (hasDictionary() && escapeCount() == 0) {
+            return true;
+        }
+        final long nonNullValues = meta.numValues() - meta.numNullSlots();
+        if (nonNullValues == 0) {
+            return true;
+        }
+        final StringColumnMetadata.Summary summary = meta.summary();
+        if (summary == null || summary.hasTerms() == false || summary.countsLength() > MAX_COUNTS_BYTES_TO_PROVE_COMPLETE) {
+            return false;
+        }
+        if (summary.numValues() != nonNullValues) {
+            return false;
+        }
+        // Cloned rather than read in place: the caller's own reads are interleaved with these.
+        final IndexInput in = inputs.data().clone();
+        in.seek(summary.countsOffset());
+        final long end = summary.countsOffset() + summary.countsLength();
+        long counted = 0;
+        while (in.getFilePointer() < end) {
+            counted += in.readVLong();
+            if (counted > nonNullValues) {
+                return false;
+            }
+        }
+        return counted == nonNullValues;
+    }
+
     /** What a summary that stored no terms of its own is read from, which only a dictionary column has. */
     protected ValueStream.Reader summarisedTerms() {
         return null;

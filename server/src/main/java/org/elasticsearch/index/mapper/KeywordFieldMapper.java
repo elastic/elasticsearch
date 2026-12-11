@@ -1129,8 +1129,11 @@ public final class KeywordFieldMapper extends FieldMapper {
         }
 
         @Override
-        public boolean termsEnumMayBePartial() {
-            return indexType.hasTerms() == false && hasDocValues() && usesBinaryDocValues();
+        public boolean termsEnumIsComplete(IndexReader reader) throws IOException {
+            if (indexType.hasTerms() == false && hasDocValues() && usesBinaryDocValues()) {
+                return ColumnarVocabularyTerms.isComplete(reader, name());
+            }
+            return true;
         }
 
         @Override

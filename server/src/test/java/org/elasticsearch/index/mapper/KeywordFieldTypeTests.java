@@ -676,7 +676,7 @@ public class KeywordFieldTypeTests extends FieldTypeTestCase {
             writer.close();
             IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> ft.getTerms(reader, "", randomBoolean(), null));
             assertThat(e.getMessage(), containsString("allow_partial"));
-            assertTrue(ft.termsEnumMayBePartial());
+            assertTrue(ft.termsEnumIsComplete(reader));
             // With the caller's consent the field answers, here with nothing as the index is empty.
             assertNull(ft.getTerms(reader, "", randomBoolean(), null, true));
             reader.close();

@@ -27,7 +27,8 @@ setup:
                 type: keyword
                 index: true
 
-  # Every value is written several times so that it is frequent enough for the segment's term lists, which leave rare values out.
+  # Few, repeated values: the segment's term lists name all of them, so the result can be reported as complete. A result that is
+  # missing values reports complete: false, which needs more distinct terms than a summary holds and is covered by a unit test.
   - do:
       bulk:
         refresh: true
@@ -57,14 +58,14 @@ setup:
   - match: { complete: false }
 
 ---
-"Binary doc values keyword returns the frequent terms and says the result is partial":
+"Binary doc values keyword reports complete when every value is listed":
   - do:
       terms_enum:
         index: test_columnar
         body: { "field": "kw", "string": "ad", "allow_partial": true }
   - match: { _shards.failed: 0 }
   - match: { terms: [ "admin", "adminer" ] }
-  - match: { complete: false }
+  - match: { complete: true }
 
 ---
 "Partial results support search_after":
@@ -73,7 +74,7 @@ setup:
         index: test_columnar
         body: { "field": "kw", "search_after": "admin", "allow_partial": true }
   - match: { terms: [ "adminer", "api" ] }
-  - match: { complete: false }
+  - match: { complete: true }
 
 ---
 "Indexed keyword in a columnar index stays complete":

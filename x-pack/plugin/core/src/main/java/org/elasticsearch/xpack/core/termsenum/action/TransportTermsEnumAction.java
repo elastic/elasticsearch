@@ -375,7 +375,7 @@ public class TransportTermsEnumAction extends HandledTransportAction<TermsEnumRe
         long timeout_millis = request.timeout();
         long scheduledEnd = request.nodeStartedTimeMillis() + timeout_millis;
 
-        // Set when a field answered from a list that may leave terms out, so the response must not claim to be complete.
+        // Set when a field answered from a list that is missing terms, so the response must not claim to be complete.
         boolean mayBePartial = false;
         ArrayList<Closeable> openedResources = new ArrayList<>();
         try {
@@ -396,7 +396,7 @@ public class TransportTermsEnumAction extends HandledTransportAction<TermsEnumRe
                 context.setAllowUnmappedFields(true);
                 final MappedFieldType mappedFieldType = context.getFieldType(request.field());
                 if (mappedFieldType != null) {
-                    mayBePartial |= request.allowPartial() && mappedFieldType.termsEnumMayBePartial();
+                    mayBePartial |= request.allowPartial() && mappedFieldType.termsEnumIsComplete(searcher.getIndexReader()) == false;
                     TermsEnum terms = mappedFieldType.getTerms(
                         searcher.getIndexReader(),
                         request.string() == null ? "" : request.string(),

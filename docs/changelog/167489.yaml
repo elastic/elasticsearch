@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 167489
+summary: Wait for newer shard routing before failing
+type: enhancement

@@ -10,6 +10,7 @@ import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.action.bulk.ShardBatchIndexer;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.metadata.DatasetMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.SingleNodeShutdownMetadata;
@@ -38,6 +39,7 @@ import org.elasticsearch.compute.operator.AggregationOperator;
 import org.elasticsearch.compute.operator.AsyncOperator;
 import org.elasticsearch.compute.operator.ComputeExecutor;
 import org.elasticsearch.compute.operator.DriverStatus;
+import org.elasticsearch.compute.operator.EvalOperator;
 import org.elasticsearch.compute.operator.GroupedLimitOperator;
 import org.elasticsearch.compute.operator.HashAggregationOperator;
 import org.elasticsearch.compute.operator.LimitOperator;
@@ -65,6 +67,7 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.node.PluginComponentBinding;
+import org.elasticsearch.node.ResponseCollectorService;
 import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.plugins.ExtensiblePlugin;
 import org.elasticsearch.plugins.Plugin;
@@ -304,6 +307,32 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
     );
 
     /**
+     * Bounds how long a sender waits for newer routing after every currently eligible copy has failed as unavailable.
+     * Zero turns the wait off. A shard whose copies have all failed is then resolved again at once on the current routing: untried
+     * copies first, relocation targets included, then the active copies, leaving out a node that could not be reached for the shard.
+     */
+    public static final Setting<TimeValue> SHARD_ROUTING_WAIT_TIMEOUT = Setting.timeSetting(
+        "esql.query.shard_routing_wait_timeout",
+        TimeValue.timeValueSeconds(30),
+        TimeValue.ZERO,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /**
+     * Whether a node that shuts down gracefully stops admitting the exchanges of new shard-bound data node work once its shards can be
+     * served elsewhere, and waits for those it admitted, see {@link #startDrainOnShutdown()}. Read when the drain starts; changing it
+     * later has no effect on a drain in progress. Set to false, the node refuses nothing and does not drain: it only waits for its
+     * awaited tasks. An escape hatch for operators.
+     */
+    public static final Setting<Boolean> SHUTDOWN_ADMISSION_GATE_ENABLED = Setting.boolSetting(
+        "esql.shutdown.admission_gate.enabled",
+        true,
+        Setting.Property.NodeScope,
+        Setting.Property.OperatorDynamic
+    );
+
+    /**
      * Controls whether LOOKUP JOIN uses the streaming lookup operator, which streams pages to the
      * lookup node instead of performing a request per input page. Acts as an escape hatch to fall
      * back to the non-streaming operator; even when enabled, streaming is only used if all target
@@ -431,6 +460,10 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
     private final SetOnce<CircuitBreaker> storedStreamBreaker = new SetOnce<>();
     private final SetOnce<ClusterService> clusterService = new SetOnce<>();
     private final SetOnce<StreamMetrics> streamMetrics = new SetOnce<>();
+    /** Set by {@link #createComponents}; closes its admission in {@link #startDrainOnShutdown()}. */
+    private final SetOnce<ExchangeService> exchangeService = new SetOnce<>();
+    /** The current value of {@link #SHUTDOWN_ADMISSION_GATE_ENABLED}, read by {@link #startDrainOnShutdown()}. */
+    private volatile boolean shutdownAdmissionGateEnabled = true;
 
     /** Closed by {@link #close()} on node shutdown to release S3/Azure workload-identity resources. */
     private volatile DataSourceModule dataSourceModule;
@@ -566,6 +599,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         clusterSettings.initializeAndWatchIfRegistered(ExternalSourceSettings.MAX_GLOB_EXPANSION, maxGlobExpansion::set);
         clusterSettings.initializeAndWatchIfRegistered(ExternalSourceSettings.MAX_LISTED_OBJECTS, maxListedObjects::set);
         clusterSettings.initializeAndWatchIfRegistered(ExternalSourceSettings.MAX_DIRECTORY_LISTINGS, maxDirectoryListings::set);
+        clusterSettings.initializeAndWatch(SHUTDOWN_ADMISSION_GATE_ENABLED, enabled -> shutdownAdmissionGateEnabled = enabled);
         if (federationRegistered) {
             clusterSettings.addSettingsUpdateConsumer(ExternalSourceCacheSettings.CACHE_ENABLED, cacheService::setEnabled);
         }
@@ -715,6 +749,14 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             inventoryCounters
         );
 
+        exchangeService.set(
+            new ExchangeService(
+                services.clusterService().getSettings(),
+                services.threadPool(),
+                ThreadPool.Names.SEARCH,
+                blockFactoryProvider.blockFactory()
+            )
+        );
         return List.of(
             new PlanExecutor(
                 new IndexResolver(services.client(), flattenedDataTypeEnabled::get),
@@ -734,13 +776,12 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 maxListedObjects::get,
                 maxDirectoryListings::get
             ),
-            new ExchangeService(
-                services.clusterService().getSettings(),
-                services.threadPool(),
-                ThreadPool.Names.SEARCH,
-                blockFactoryProvider.blockFactory()
-            ),
+            exchangeService.get(),
             new ComputeExecutor(services.threadPool().executor(ESQL_WORKER_THREAD_POOL_NAME), services.threadPool().getThreadContext()),
+            new ReplicaSelectionStats(
+                new ResponseCollectorService(services.clusterService()),
+                services.threadPool().executor(ESQL_WORKER_THREAD_POOL_NAME)
+            ),
             blockFactoryProvider,
             dataSourceModule,
             dataSourceCredentials,
@@ -801,6 +842,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 AnalyzerSettings.QUERY_TIMESERIES_RESULT_TRUNCATION_DEFAULT_SIZE,
                 AnalyzerSettings.QUERY_TIMESERIES_RESULT_TRUNCATION_MAX_SIZE,
                 QUERY_ALLOW_PARTIAL_RESULTS,
+                SHARD_ROUTING_WAIT_TIMEOUT,
+                SHUTDOWN_ADMISSION_GATE_ENABLED,
                 LOOKUP_JOIN_STREAMING,
                 FLATTENED_ENABLED,
                 ESQL_QUERYLOG_THRESHOLD_TRACE_SETTING,
@@ -845,6 +888,9 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         // unregistered these keys are unknown, so carrying one in elasticsearch.yml fails startup instead of
         // configuring a feature that is not there.
         settings.addAll(Federation.settings());
+
+        // The batch settings of stored result reads, registered only where results are stored.
+        settings.addAll(TransportEsqlStreamGetResultsAction.settings());
 
         return Collections.unmodifiableList(settings);
     }
@@ -937,6 +983,32 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         );
     }
 
+    /**
+     * Stops admitting the exchanges that a coordinator opens here for shard-bound data node work, and completes once those already
+     * admitted have finished. Such an exchange is opened by one request and used by the data node request that follows; until the
+     * latter arrives no task represents it, so {@link #getActionsToAwaitOnShutdown()} alone could close the node in between. A
+     * coordinator whose open is refused resolves the shards again and retries them on another node. Any data node request that is
+     * still running when the exchanges have finished is covered by the task wait that follows. Exchanges opened without a kind are
+     * still admitted and not waited for.
+     * <p>
+     * No deadline is passed in: with {@code node.maximum_shutdown_grace_period} set the server stops waiting for the drain at its
+     * deadline, and with the default there is none. The exchanges end by themselves, at the latest through the inactive-sink reaper.
+     * <p>
+     * With {@link #SHUTDOWN_ADMISSION_GATE_ENABLED} set to false, admission stays open and there is nothing to wait for here.
+     */
+    @Override
+    public SubscribableListener<Void> startDrainOnShutdown() {
+        ExchangeService service = exchangeService.get();
+        if (service == null) {
+            return SubscribableListener.nullSuccess();
+        }
+        if (shutdownAdmissionGateEnabled == false) {
+            logger.info("still admitting new exchanges while shutting down, as [{}] is [false]", SHUTDOWN_ADMISSION_GATE_ENABLED.getKey());
+            return SubscribableListener.nullSuccess();
+        }
+        return service.closeAdmission();
+    }
+
     @Override
     public boolean safeToShutdown(String nodeId, SingleNodeShutdownMetadata.Type shutdownType) {
         return true;
@@ -1012,6 +1084,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         List<NamedWriteableRegistry.Entry> entries = new ArrayList<>();
         entries.add(DriverStatus.ENTRY);
         entries.add(AbstractPageMappingOperator.Status.ENTRY);
+        entries.add(EvalOperator.PerEvaluatorStatus.ENTRY);
         entries.add(FetchDocsSourceOperator.Status.ENTRY);
         entries.add(FetchOperator.Status.ENTRY);
         entries.add(AbstractPageMappingToIteratorOperator.Status.ENTRY);

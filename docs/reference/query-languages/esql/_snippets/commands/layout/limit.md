@@ -8,16 +8,14 @@ The `LIMIT` processing command limits the number of rows returned.
 ## Syntax
 
 ::::{applies-switch}
-
-:::{applies-item} { stack: ga 9.0+}
-```esql
-LIMIT max_number_of_rows
-```
-:::
-
 :::{applies-item} { "stack": "preview 9.4-9.5, ga 9.6+", "serverless": "ga" }
 ```esql
 LIMIT max_number_of_rows BY grouping_expr1[, ..., grouping_exprN]
+```
+:::
+:::{applies-item} { stack: ga 9.0+}
+```esql
+LIMIT max_number_of_rows
 ```
 :::
 ::::
@@ -53,7 +51,7 @@ but settings such as `synthetic_source_keep: all` can preserve the original
 representation. Documents that differ only in key order can therefore
 still form distinct groups.
 
-{applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview` To remove
+{applies_to}`serverless: preview` {applies_to}`stack: preview 9.6+` To remove
 duplicate rows, use [`DEDUP`](/reference/query-languages/esql/commands/dedup.md)
 instead. It is equivalent to `LIMIT 1 BY` for every column in scope, without having
 to list the columns.

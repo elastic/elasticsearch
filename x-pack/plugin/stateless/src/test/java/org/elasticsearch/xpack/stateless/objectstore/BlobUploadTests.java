@@ -191,6 +191,32 @@ public class BlobUploadTests extends ESTestCase {
         }
     }
 
+    public void testMergeBlobIsUploadedAndRecordedWithTheMergeKind() throws Exception {
+        final long primaryTerm = randomLongBetween(1, 42);
+        try (var node = node(primaryTerm)) {
+            final var blob = new TestBlob(node.shardId, primaryTerm, randomBytes());
+            final var listener = new SubscribableListener<UploadTiming>();
+
+            node.objectStoreService.uploadMergeBlob(container(node, primaryTerm), blob, listener);
+            safeAwait(listener);
+
+            assertArrayEquals(blob.bytes, readBlob(container(node, primaryTerm), blob.blob().blobName()));
+            final var uploadDurations = measurements(UPLOAD_DURATION);
+            assertThat(uploadDurations, hasSize(1));
+            assertThat(
+                uploadDurations.getFirst().attributes(),
+                equalTo(
+                    Map.of(
+                        ObjectStoreService.UPLOAD_KIND_ATTRIBUTE_KEY,
+                        ObjectStoreService.MERGE_UPLOAD_KIND,
+                        ObjectStoreService.UPLOAD_SUCCESS_ATTRIBUTE_KEY,
+                        true
+                    )
+                )
+            );
+        }
+    }
+
     public void testBlobThatDoesNotSupportRangedStreamsIsUploadedWholeWhateverTheContainer() throws IOException {
         final long primaryTerm = randomLongBetween(1, 42);
         try (

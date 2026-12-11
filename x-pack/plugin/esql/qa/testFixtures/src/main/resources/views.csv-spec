@@ -4051,6 +4051,7 @@ emp_no:integer | m:boolean | _fork:keyword
 
 // A bare name after LEFT JOIN or JOIN is short for (FROM name), so it can name a view.
 leftJoinView
+required_capability: join_on_subquery
 required_capability: join_on_subquery_short_forms
 required_capability: views_with_no_branching
 required_capability: views_crud_as_index_actions
@@ -4072,6 +4073,7 @@ emp_no:integer | language_code:integer | language_name:keyword
 ;
 
 joinView
+required_capability: join_on_subquery
 required_capability: join_on_subquery_short_forms
 required_capability: views_with_no_branching
 required_capability: views_crud_as_index_actions

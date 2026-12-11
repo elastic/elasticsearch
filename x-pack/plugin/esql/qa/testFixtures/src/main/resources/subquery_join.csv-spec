@@ -920,6 +920,7 @@ test8                 | eighth text
 // The short forms: LEFT JOIN is LEFT OUTER JOIN, JOIN is INNER JOIN, and a bare name is a subquery that only reads it, as FROM does.
 
 leftJoinIndex
+required_capability: join_on_subquery
 required_capability: join_on_subquery_short_forms
 
 FROM employees
@@ -939,6 +940,7 @@ emp_no:integer | language_code:integer | language_name:keyword
 ;
 
 leftOuterJoinIndex
+required_capability: join_on_subquery
 required_capability: join_on_subquery_short_forms
 
 FROM employees
@@ -958,6 +960,7 @@ emp_no:integer | language_code:integer | language_name:keyword
 ;
 
 leftJoinSubquery
+required_capability: join_on_subquery
 required_capability: join_on_subquery_short_forms
 
 FROM employees
@@ -977,6 +980,7 @@ emp_no:integer | language_code:integer | language_name:keyword
 ;
 
 joinIndex
+required_capability: join_on_subquery
 required_capability: join_on_subquery_short_forms
 
 FROM employees
@@ -994,6 +998,7 @@ emp_no:integer | language_code:integer | language_name:keyword
 ;
 
 innerJoinIndex
+required_capability: join_on_subquery
 required_capability: join_on_subquery_short_forms
 
 FROM employees
@@ -1011,6 +1016,7 @@ emp_no:integer | language_code:integer | language_name:keyword
 ;
 
 joinSubquery
+required_capability: join_on_subquery
 required_capability: join_on_subquery_short_forms
 
 FROM employees
@@ -1027,6 +1033,7 @@ emp_no:integer | language_code:integer | language_name:keyword
 ;
 
 leftJoinNamedSubquery
+required_capability: join_on_subquery
 required_capability: join_on_subquery_short_forms
 required_capability: named_subquery_let
 
@@ -1048,6 +1055,7 @@ emp_no:integer | language_code:integer | language_name:keyword
 ;
 
 joinNamedSubquery
+required_capability: join_on_subquery
 required_capability: join_on_subquery_short_forms
 required_capability: named_subquery_let
 
@@ -1067,6 +1075,7 @@ emp_no:integer | language_code:integer | language_name:keyword
 
 // A named subquery shadows the index of the same name, after JOIN as after FROM.
 joinNamedSubqueryShadowsIndex
+required_capability: join_on_subquery
 required_capability: join_on_subquery_short_forms
 required_capability: named_subquery_let
 

@@ -1568,9 +1568,9 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
     }
 
     /**
-     * The plan of {@code FROM x} for the bare {@code x} of {@code JOIN x}. It is the relation that {@code FROM x} parses to, so x
-     * resolves as it would there: views, datasets and named subquery names are all substituted for {@code FROM} relations, wherever
-     * they are in the plan.
+     * The plan of {@code FROM x} for the bare {@code x} of {@code JOIN x}: the relation that {@code FROM x} parses to, except that its
+     * source is just {@code x}. So x resolves as it would there: views, datasets and named subquery names are all substituted for
+     * {@code FROM} relations, wherever they are in the plan.
      */
     private LogicalPlan fromRelation(EsqlBaseParser.IndexPatternContext ctx) {
         Source source = source(ctx);

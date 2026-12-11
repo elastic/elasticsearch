@@ -117,6 +117,31 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
         assertThat(response.get("name").isRuntimeField(), is(false));
     }
 
+    public void testAliasesAndPassthroughFieldsAreNotFlaggedAsRuntimeFields() throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "_doc" : {
+              "runtime" : { "items.calc" : { "type" : "long" }, "shadowed" : { "type" : "keyword" } },
+              "properties" : {
+                "items" : { "type" : "nested", "properties" : {
+                  "qty" : { "type" : "long" },
+                  "calc" : { "type" : "long" },
+                  "qty_alias" : { "type" : "alias", "path" : "items.qty" } } },
+                "shadowed" : { "type" : "keyword" },
+                "alias_to_shadowed" : { "type" : "alias", "path" : "shadowed" },
+                "pt" : { "type" : "passthrough", "priority" : 10, "properties" : { "x" : { "type" : "keyword" } } }
+              }
+            } }
+            """);
+
+        Map<String, IndexFieldCapabilities> response = retrieve(mapperService, "-metadata");
+
+        assertThat(response.get("items.calc").isRuntimeField(), is(true));
+        assertThat(response.get("shadowed").isRuntimeField(), is(true));
+        for (String mapped : List.of("items.qty", "items.qty_alias", "alias_to_shadowed", "pt.x", "x")) {
+            assertThat(mapped, response.get(mapped).isRuntimeField(), is(false));
+        }
+    }
+
     private Map<String, IndexFieldCapabilities> retrieve(MapperService mapperService, String... filters) {
         return FieldCapabilitiesFetcher.retrieveFieldCaps(
             createSearchExecutionContext(mapperService),

@@ -506,6 +506,19 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         assertThat(names(expand(plan).expanded()), hasItem("items.sku"));
     }
 
+    public void testRuntimeFieldRenamedOrDroppedBeforeTheExpansionIsNotMergedWithTheChild() {
+        for (String query : List.of(
+            "FROM ne_rt_mix | RENAME items.calc AS saved | NESTED_EXPAND items | KEEP id, saved, items.calc",
+            "FROM ne_rt_mix | DROP items.calc | NESTED_EXPAND items | KEEP id, items.calc"
+        )) {
+            LogicalPlan plan = nestedAnalyzer().query(query);
+            List<Coalesce> merges = new ArrayList<>();
+            plan.forEachExpressionDown(Coalesce.class, merges::add);
+            assertThat(query, merges, is(empty()));
+            assertThat(query, names(expand(plan).expanded()), hasItem("items.calc"));
+        }
+    }
+
     public void testLookupJoinColumnNamedLikeARuntimeFieldIsNotMergedWithTheChild() {
         LogicalPlan plan = nestedAnalyzer().query(
             "FROM ne_rt_mix | LOOKUP JOIN ne_lookup_rt ON id | NESTED_EXPAND items | KEEP id, items.calc"
@@ -983,4 +996,5 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     private static List<DataType> types(List<Attribute> attributes) {
         return attributes.stream().map(Attribute::dataType).toList();
     }
+
 }

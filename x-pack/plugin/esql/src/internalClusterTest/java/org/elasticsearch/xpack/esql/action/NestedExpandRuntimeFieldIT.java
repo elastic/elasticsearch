@@ -242,6 +242,37 @@ public class NestedExpandRuntimeFieldIT extends AbstractEsqlIntegTestCase {
         );
     }
 
+    public void testRuntimeFieldAndChildWithoutAValueStayNullAfterTheExpansion() {
+        createRuntimeAndChildIndices();
+        assertRows(
+            "FROM rt, mp METADATA _index | NESTED_EXPAND items | KEEP _index, id, items.qty, items.calc | SORT _index, id, items.qty",
+            List.of(
+                List.of("mp", "a", 1L, 3L),
+                List.of("mp", "a", 2L, 4L),
+                Arrays.asList("mp", "b", 9L, null),
+                List.of("rt", "a", 1L, List.of(3L, 4L)),
+                List.of("rt", "a", 2L, List.of(3L, 4L)),
+                Arrays.asList("rt", "b", 9L, null)
+            )
+        );
+    }
+
+    public void testRenamedRuntimeFieldKeepsTheParentValueAndTheChildTakesTheName() {
+        createRuntimeAndChildIndices();
+        assertRows(
+            "FROM rt, mp METADATA _index | RENAME items.calc AS saved | NESTED_EXPAND items "
+                + "| KEEP _index, id, items.qty, items.calc, saved | SORT _index, id, items.qty",
+            List.of(
+                Arrays.asList("mp", "a", 1L, 3L, null),
+                Arrays.asList("mp", "a", 2L, 4L, null),
+                Arrays.asList("mp", "b", 9L, null, null),
+                Arrays.asList("rt", "a", 1L, null, List.of(3L, 4L)),
+                Arrays.asList("rt", "a", 2L, null, List.of(3L, 4L)),
+                Arrays.asList("rt", "b", 9L, null, null)
+            )
+        );
+    }
+
     public void testPredicateAfterTheExpansionSeesEachIndexOwnValues() {
         createRuntimeAndChildIndices();
         assertRows(

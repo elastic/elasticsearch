@@ -99,14 +99,14 @@ public abstract class MetadataStateFormat<T> {
         }
     }
 
-    private void writeStateToFirstLocation(final T state, Path stateLocation, Directory stateDir, String tmpFileName)
+    private void writeStateToFirstLocation(final T state, Path stateLocation, Directory stateDir, String tmpFileName, boolean fsync)
         throws WriteStateException {
         try {
             try {
-                doWriteToFirstLocation(state, stateDir, tmpFileName);
+                doWriteToFirstLocation(state, stateDir, tmpFileName, fsync);
             } catch (FileAlreadyExistsException fae) {
                 deleteFileIfExists(stateLocation, stateDir, tmpFileName);
-                doWriteToFirstLocation(state, stateDir, tmpFileName);
+                doWriteToFirstLocation(state, stateDir, tmpFileName, fsync);
             }
         } catch (Exception e) {
             throw new WriteStateException(
@@ -117,7 +117,7 @@ public abstract class MetadataStateFormat<T> {
         }
     }
 
-    private void doWriteToFirstLocation(T state, Directory stateDir, String tmpFileName) throws IOException {
+    private void doWriteToFirstLocation(T state, Directory stateDir, String tmpFileName, boolean fsync) throws IOException {
         try (IndexOutput out = stateDir.createOutput(tmpFileName, IOContext.DEFAULT)) {
             CodecUtil.writeHeader(out, STATE_FILE_CODEC, CURRENT_VERSION);
             out.writeInt(FORMAT.index());
@@ -135,7 +135,9 @@ public abstract class MetadataStateFormat<T> {
             CodecUtil.writeFooter(out);
         }
 
-        stateDir.sync(Collections.singleton(tmpFileName));
+        if (fsync) {
+            stateDir.sync(Collections.singleton(tmpFileName));
+        }
     }
 
     private static void copyStateToExtraLocations(List<Tuple<Path, Directory>> stateDirs, String tmpFileName) throws WriteStateException {
@@ -197,7 +199,14 @@ public abstract class MetadataStateFormat<T> {
      * See also {@link #write(Object, Path...)} and {@link #cleanupOldFiles(long, Path[])}.
      */
     public final long writeAndCleanup(final T state, final Path... locations) throws WriteStateException {
-        return write(state, true, locations);
+        return writeAndCleanup(state, true, locations);
+    }
+
+    /// Same as [#writeAndCleanup(Object, Path...)], but if `fsync` is `false` it skips fsyncing the state file and its
+    /// directory. The write is then atomic but not durable: it survives a process crash but may be lost on an OS crash
+    /// or power loss. Only use this for state that the node does not need to read back after such a failure.
+    public final long writeAndCleanup(final T state, final boolean fsync, final Path... locations) throws WriteStateException {
+        return write(state, true, fsync, locations);
     }
 
     /**
@@ -221,10 +230,10 @@ public abstract class MetadataStateFormat<T> {
      * @return generation of newly written state.
      */
     public final long write(final T state, final Path... locations) throws WriteStateException {
-        return write(state, false, locations);
+        return write(state, false, true, locations);
     }
 
-    private long write(final T state, boolean cleanup, final Path... locations) throws WriteStateException {
+    private long write(final T state, boolean cleanup, boolean fsync, final Path... locations) throws WriteStateException {
         assert Transports.assertNotTransportThread("MetadataStateFormat#write does IO and must not run on transport thread");
         if (locations == null) {
             throw new IllegalArgumentException("Locations must not be null");
@@ -257,10 +266,16 @@ public abstract class MetadataStateFormat<T> {
                 }
             }
 
-            writeStateToFirstLocation(state, directories.get(0).v1(), directories.get(0).v2(), tmpFileName);
-            copyStateToExtraLocations(directories, tmpFileName);
+            writeStateToFirstLocation(state, directories.get(0).v1(), directories.get(0).v2(), tmpFileName, fsync);
+            // only skip the fsync on calls for a single location
+            assert fsync || locations.length == 1;
+            if (locations.length > 1) {
+                copyStateToExtraLocations(directories, tmpFileName);
+            }
             performRenames(tmpFileName, fileName, directories);
-            performStateDirectoriesFsync(directories);
+            if (fsync) {
+                performStateDirectoriesFsync(directories);
+            }
             renamesSuccessful = true;
         } catch (WriteStateException e) {
             if (cleanup) {

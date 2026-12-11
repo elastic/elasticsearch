@@ -4231,7 +4231,11 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                 indexSettings.getUUID(),
                 newRouting.allocationId()
             );
-            ShardStateMetadata.FORMAT.writeAndCleanup(newShardStateMetadata, shardPath.getShardStatePath());
+            ShardStateMetadata.FORMAT.writeAndCleanup(
+                newShardStateMetadata,
+                DiscoveryNode.isStateless(indexSettings.getNodeSettings()) == false, // the object store is the source of truth in stateless
+                shardPath.getShardStatePath()
+            );
         } else {
             logger.trace("{} skip writing shard state, has been written before", shardId);
         }

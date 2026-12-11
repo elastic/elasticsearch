@@ -119,7 +119,7 @@ public final class StreamQueryTestUtils {
             new EsqlStreamQueryRequest(queryRequest, listener.resultStreamListener().delegateFailure((delegate, resultStream) -> {
                 onStreamStarted.accept(resultStream);
                 delegate.onResponse(resultStream);
-            }), false, listener::setPreHeaderFailureFooter),
+            }), false, options.store() == StreamOptions.Store.NONE, listener::setPreHeaderFailureFooter),
             listener
         );
         try (RestResponse response = ESTestCase.safeGet(responseFuture)) {

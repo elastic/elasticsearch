@@ -1365,39 +1365,59 @@ public class LocalExecutionPlanner {
         if (isBytesRefThresholdSupportedSortType(dataType) == false && isNumericTopNSupportedSortType(dataType) == false) {
             return null;
         }
+        return wireExternalMinCompetitive(
+            topNExec.child(),
+            source,
+            sortAttribute,
+            PlannerUtils.toElementType(dataType),
+            order.direction() == Order.OrderDirection.ASC,
+            order.nullsPosition() == Order.NullsPosition.FIRST,
+            preexisting,
+            topNExec::minCompetitiveKeyConfig
+        );
+    }
+
+    @Nullable
+    private SharedMinCompetitive.Supplier wireExternalMinCompetitive(
+        PhysicalPlan child,
+        PhysicalOperation source,
+        Attribute leadingKey,
+        ElementType leadingElementType,
+        boolean asc,
+        boolean nullsFirst,
+        @Nullable SharedMinCompetitive.Supplier preexisting,
+        Supplier<List<SharedMinCompetitive.KeyConfig>> keyConfigs
+    ) {
         if (source.sourceOperatorFactory instanceof AsyncExternalSourceOperatorFactory == false) {
             return null;
         }
         AsyncExternalSourceOperatorFactory externalSourceFactory = (AsyncExternalSourceOperatorFactory) source.sourceOperatorFactory;
-        ExternalSourceExec externalSource = findExternalSourceBelow(topNExec.child());
+        ExternalSourceExec externalSource = findExternalSourceBelow(child);
         if (externalSource == null || externalSource.pushedTopN() != null) {
             return null;
         }
-        // The sort key must be a column the source reads straight from the file (matched by id), so
+        // The key must be a column the source reads straight from the file (matched by id), so
         // the published bound and the reader's column statistics speak about the same values.
-        Attribute sourceSortAttribute = null;
+        Attribute sourceKey = null;
         for (Attribute attribute : externalSource.output()) {
-            if (attribute.id().equals(sortAttribute.id())) {
-                sourceSortAttribute = attribute;
+            if (attribute.id().equals(leadingKey.id())) {
+                sourceKey = attribute;
                 break;
             }
         }
-        if (sourceSortAttribute == null) {
+        if (sourceKey == null) {
             return null;
         }
         // Under UNION_BY_NAME widening (e.g. DATETIME widened to DATE_NANOS), ColumnMapping casts
         // values above the reader, so the reader's raw/file-unit bounds do not match the published
-        // unified-unit threshold. Disable side-channel pruning when the sort column needs a cast.
-        if (externalSource.reconciliationCastColumnNames(Set.of(sourceSortAttribute.name())).isEmpty() == false) {
+        // unified-unit threshold. Disable side-channel pruning when the key column needs a cast.
+        if (externalSource.reconciliationCastColumnNames(Set.of(sourceKey.name())).isEmpty() == false) {
             return null;
         }
-        ElementType elementType = PlannerUtils.toElementType(dataType);
-        boolean asc = order.direction() == Order.OrderDirection.ASC;
-        boolean nullsFirst = order.nullsPosition() == Order.NullsPosition.FIRST;
         SharedMinCompetitive.Supplier supplier = preexisting != null
             ? preexisting
-            : new SharedMinCompetitive.Supplier(blockFactory.breaker(), topNExec.minCompetitiveKeyConfig());
-        externalSourceFactory.setMinCompetitiveSupplier(supplier, sourceSortAttribute.name(), elementType, asc, nullsFirst);
+            : new SharedMinCompetitive.Supplier(blockFactory.breaker(), keyConfigs.get());
+        externalSourceFactory.setMinCompetitiveSupplier(supplier, sourceKey.name(), leadingElementType, asc, nullsFirst);
         externalSourceFactory.reorderSplitsForThreshold();
         return supplier;
     }
@@ -1480,9 +1500,9 @@ public class LocalExecutionPlanner {
         if (sortEntry == null || sortEntry.channel() != NumericTopNOperator.SORT_KEY_CHANNEL) {
             return null;
         }
-        // Walk down the UnaryExec spine to confirm we're sitting over a narrowed ExternalSourceExec
-        // and to inspect its pushedTopN hint. Same traversal {@code InsertExternalFieldExtraction}
-        // uses (inlined here to keep the planner from depending on an optimizer-rule class).
+        // Walk down the UnaryExec spine (stopping at limiting, stateful, aggregating, and exchange
+        // boundaries via {@link #findExternalSourceBelow}) to confirm we're sitting over a
+        // narrowed ExternalSourceExec and to inspect its pushedTopN hint.
         ExternalSourceExec externalSource = findExternalSourceBelow(topNExec.child());
         if (externalSource == null) {
             return null;
@@ -1646,15 +1666,45 @@ public class LocalExecutionPlanner {
 
     /**
      * Walk down a {@link UnaryExec} spine looking for an {@link ExternalSourceExec}; returns
-     * {@code null} when the spine ends in any other leaf. Mirrors the traversal used by
-     * {@code InsertExternalFieldExtraction#findExternalSource} (inlined here so the planner does
-     * not depend on an optimizer-rule class).
+     * {@code null} when the spine ends in any other leaf or hits an explicit stop boundary.
+     *
+     * <p>Stops at:
+     * <ul>
+     *     <li>Competing threshold and aggregation boundaries ({@link AggregateExec},
+     *         {@link TopNExec}, {@link TopNPreFilterExec}) so two threshold installers cannot reach
+     *         the same {@link ExternalSourceExec} (e.g. on collapsed single-split plans).</li>
+     *     <li>Positional, sampling, per-group, dedupe, and diversification boundaries
+     *         ({@link LimitExec}, {@link SampleExec}, {@link LimitByExec}, {@link TopNByExec},
+     *         {@link DistinctByExec}, {@link MMRExec}) where skipping rows upstream would alter the
+     *         input seen by the stateful/limiting operator.</li>
+     *     <li>Exchange boundaries ({@link ExchangeExec}, {@link ExchangeSinkExec}) so the walk
+     *         never crosses an in-process driver boundary.</li>
+     * </ul>
+     *
+     * <p>Streaming row-preserving {@link UnaryExec} nodes (including {@link FilterExec},
+     * {@link EvalExec}, {@link ProjectExec}, {@link DissectExec}, {@link GrokExec},
+     * {@link MvExpandExec}, {@link EnrichExec}, and {@link CompoundOutputEvalExec} nodes) continue
+     * to be traversed; callers still require the threshold key to match a column of the
+     * {@link ExternalSourceExec} by attribute ID.
      */
-    private static ExternalSourceExec findExternalSourceBelow(PhysicalPlan start) {
+    static ExternalSourceExec findExternalSourceBelow(PhysicalPlan start) {
         PhysicalPlan p = start;
         while (true) {
             if (p instanceof ExternalSourceExec es) {
                 return es;
+            }
+            if (p instanceof AggregateExec
+                || p instanceof TopNExec
+                || p instanceof TopNPreFilterExec
+                || p instanceof LimitExec
+                || p instanceof SampleExec
+                || p instanceof ExchangeExec
+                || p instanceof ExchangeSinkExec
+                || p instanceof LimitByExec
+                || p instanceof TopNByExec
+                || p instanceof DistinctByExec
+                || p instanceof MMRExec) {
+                return null;
             }
             if (p instanceof UnaryExec u) {
                 p = u.child();
@@ -3617,16 +3667,31 @@ public class LocalExecutionPlanner {
         ElementType keyType = PlannerUtils.toElementType(preFilter.key().dataType());
         int channel = getAttributeChannel(preFilter.key(), source.layout, "TOP N PRE-FILTER key must be an attribute");
         int limit = Math.toIntExact(((Number) Foldables.valueOf(context.foldCtx(), preFilter.limit())).longValue());
+        SharedMinCompetitive.Supplier minCompetitiveSupplier = minCompetitive != null
+            ? minCompetitive.supplier()
+            : tryBuildExternalMinCompetitivePreFilter(preFilter, source);
         return source.with(
-            new TopNPreFilterOperator.Factory(
-                keyType,
-                channel,
-                preFilter.asc(),
-                preFilter.nullsFirst(),
-                limit,
-                minCompetitive == null ? null : minCompetitive.supplier()
-            ),
+            new TopNPreFilterOperator.Factory(keyType, channel, preFilter.asc(), preFilter.nullsFirst(), limit, minCompetitiveSupplier),
             source.layout
+        );
+    }
+
+    @Nullable
+    private SharedMinCompetitive.Supplier tryBuildExternalMinCompetitivePreFilter(TopNPreFilterExec preFilter, PhysicalOperation source) {
+        if (preFilter.nullsFirst() || preFilter.key().dataType() != DataType.LONG) {
+            return null;
+        }
+        return wireExternalMinCompetitive(
+            preFilter.child(),
+            source,
+            preFilter.key(),
+            ElementType.LONG,
+            preFilter.asc(),
+            preFilter.nullsFirst(),
+            null,
+            () -> List.of(
+                new SharedMinCompetitive.KeyConfig(ElementType.LONG, TopNEncoder.DEFAULT_SORTABLE, preFilter.asc(), preFilter.nullsFirst())
+            )
         );
     }
 

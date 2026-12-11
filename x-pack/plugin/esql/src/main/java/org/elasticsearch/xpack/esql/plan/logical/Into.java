@@ -25,6 +25,8 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.into.IntoOptions;
 import org.elasticsearch.xpack.esql.into.IntoStats;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
+import org.elasticsearch.xpack.esql.plan.logical.inference.InferencePlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.show.ShowInfo;
 
@@ -195,11 +197,15 @@ public class Into extends UnaryPlan
     /**
      * The SORT that reaches this INTO without a LIMIT after it, which the optimizer could not turn into a TopN. It walks through the
      * commands that keep the order of the rows like {@code PruneRedundantOrderBy} does, and into the branches of a FORK or a subquery, and
-     * stops at an aggregation, which makes a SORT before it redundant. This is checked here, as the generic check for an unbounded SORT
-     * runs after optimization, says it is "not supported yet", and an index will never keep the order it is written in.
+     * stops at an aggregation, which makes a SORT before it redundant, and at an inference command (RERANK, COMPLETION, ...), whose
+     * surrogate puts a LIMIT of its row limit directly under it, so that a SORT before it becomes a TopN. It stays in the main query and
+     * does not enter the subquery of an {@link IndependentSubqueryJoin}. A SORT in the subquery of a join is pruned, as the join reads the
+     * subquery into a hash table that discards the order of its rows. A SORT in an IN subquery is left to the check after optimization,
+     * which rejects it as it does for {@code _query}. This is checked here, as the generic check for an unbounded SORT runs after
+     * optimization, says it is "not supported yet", and an index will never keep the order it is written in.
      */
     @Nullable
-    private static OrderBy unboundedSort(LogicalPlan child) {
+    public static OrderBy unboundedSort(LogicalPlan child) {
         Deque<LogicalPlan> toCheck = new ArrayDeque<>();
         toCheck.push(child);
         while (toCheck.isEmpty() == false) {
@@ -209,8 +215,9 @@ public class Into extends UnaryPlan
             }
             // A branch of a FORK is only bounded by the limit that is pushed down from the root, and INTO adds none. A subquery branch
             // would silently get the maximum result size as its limit, which would drop rows from the write.
-            if (plan instanceof MergePlan || (plan instanceof SortAgnostic && plan instanceof Aggregate == false)) {
-                plan.children().forEach(toCheck::push);
+            if (plan instanceof MergePlan
+                || (plan instanceof SortAgnostic && plan instanceof Aggregate == false && plan instanceof InferencePlan == false)) {
+                IndependentSubqueryJoin.mainScopeChildren(plan).forEach(toCheck::push);
             }
         }
         return null;

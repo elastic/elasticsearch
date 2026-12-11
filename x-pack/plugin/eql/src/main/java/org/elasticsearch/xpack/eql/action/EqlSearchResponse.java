@@ -65,6 +65,7 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
     private Map<String, List<ShardSearchFailure>> skippedClusters = Map.of();
 
     public static final TransportVersion EQL_RESPONSE_CLUSTER_SHARDS = TransportVersion.fromName("eql_response_cluster_shards");
+    public static final TransportVersion EQL_EXTERNAL_POINT_IN_TIME = TransportVersion.fromName("eql_external_point_in_time");
 
     private static final class Fields {
         static final String TOOK = "took";
@@ -334,20 +335,45 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
         private final Map<String, DocumentField> fetchFields;
 
         private final boolean missing;
+        @Nullable
+        private final EventDocReference docReference;
 
         public Event(SearchHit hit) {
-            this(qualifiedIndex(hit), hit.getId(), hit.getSourceRef(), copyFetchFields(hit.getDocumentFields()), false);
+            this(hit, false);
+        }
+
+        public Event(SearchHit hit, boolean withDocReference) {
+            this(
+                qualifiedIndex(hit),
+                hit.getId(),
+                hit.getSourceRef(),
+                copyFetchFields(hit.getDocumentFields()),
+                false,
+                withDocReference ? EventDocReference.of(hit) : null
+            );
         }
 
         /**
          * @param source pooled or heap-backed bytes for {@code _source}; normalized with refcount discipline for {@link #source()}.
          */
         public Event(String index, String id, BytesReference source, Map<String, DocumentField> fetchFields, Boolean missing) {
+            this(index, id, source, fetchFields, missing, null);
+        }
+
+        public Event(
+            String index,
+            String id,
+            BytesReference source,
+            Map<String, DocumentField> fetchFields,
+            Boolean missing,
+            @Nullable EventDocReference docReference
+        ) {
             this.index = index;
             this.id = id;
             this.source = normalizeSourceBytes(source);
             this.fetchFields = fetchFields;
             this.missing = missing != null && missing;
+            this.docReference = docReference;
         }
 
         private static ReleasableBytesReference normalizeSourceBytes(@Nullable BytesReference src) {
@@ -373,6 +399,11 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
                 fetchFields = null;
             }
             missing = in.readBoolean();
+            if (in.getTransportVersion().supports(EQL_EXTERNAL_POINT_IN_TIME)) {
+                docReference = in.readOptionalWriteable(EventDocReference::new);
+            } else {
+                docReference = null;
+            }
         }
 
         public static Event readFrom(StreamInput in) throws IOException {
@@ -400,6 +431,9 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
             // for BWC, 8.9.1+ does not have "missing" attribute, but it considers events with an empty index "" as missing events
             // see https://github.com/elastic/elasticsearch/pull/98130
             out.writeBoolean(missing);
+            if (out.getTransportVersion().supports(EQL_EXTERNAL_POINT_IN_TIME)) {
+                out.writeOptionalWriteable(docReference);
+            }
         }
 
         @Override
@@ -453,9 +487,14 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
             return missing;
         }
 
+        @Nullable
+        public EventDocReference docReference() {
+            return docReference;
+        }
+
         @Override
         public int hashCode() {
-            return Objects.hash(index, id, source, fetchFields, missing);
+            return Objects.hash(index, id, source, fetchFields, missing, docReference);
         }
 
         @Override
@@ -473,7 +512,8 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
                 && Objects.equals(id, other.id)
                 && Objects.equals(source, other.source)
                 && Objects.equals(fetchFields, other.fetchFields)
-                && Objects.equals(missing, other.missing);
+                && Objects.equals(missing, other.missing)
+                && Objects.equals(docReference, other.docReference);
         }
 
         @Override

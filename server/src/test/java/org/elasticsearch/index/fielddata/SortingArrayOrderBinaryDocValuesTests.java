@@ -11,9 +11,10 @@ package org.elasticsearch.index.fielddata;
 
 import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.util.BytesRef;
-import org.elasticsearch.index.mapper.BlockLoader;
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.index.mapper.LuceneDocument;
 import org.elasticsearch.index.mapper.MultiValuedBinaryDocValuesField;
+import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -105,15 +106,12 @@ public class SortingArrayOrderBinaryDocValuesTests extends AbstractArrayOrderScr
         long estimate = randomLongBetween(0, 1L << 20);
         var values = new SortingArrayOrderBinaryDocValues(new EstimatingBinaryDocValues(estimate), null);
 
-        assertEquals(estimate, values.maxDecodeBytes());
+        assertEquals(estimate, values.bytesToCharge());
     }
 
-    public void testHasNoEstimateWhenTheUnderlyingReaderHasNone() {
-        var values = new SortingArrayOrderBinaryDocValues(new EstimatingBinaryDocValues(-1L), null);
-        assertEquals(-1L, values.maxDecodeBytes());
-
+    public void testUsesTheDefaultEstimateWhenTheUnderlyingReaderHasNone() {
         var plain = new SortingArrayOrderBinaryDocValues(new PlainBinaryDocValues(), null);
-        assertEquals(-1L, plain.maxDecodeBytes());
+        assertEquals(TrackingBinaryDocValues.ESTIMATED_SIZE, plain.bytesToCharge());
     }
 
     private static class PlainBinaryDocValues extends BinaryDocValues {
@@ -149,18 +147,16 @@ public class SortingArrayOrderBinaryDocValuesTests extends AbstractArrayOrderScr
     }
 
     /** A reader that reports how much its decoder can allocate, as the TSDB binary doc values readers do. */
-    private static final class EstimatingBinaryDocValues extends PlainBinaryDocValues
-        implements
-            BlockLoader.OptionalDecodeMemoryUsageEstimator {
-        private final long maxDecodeBytes;
+    private static final class EstimatingBinaryDocValues extends PlainBinaryDocValues implements BytesChargeable {
+        private final long bytesToCharge;
 
-        EstimatingBinaryDocValues(long maxDecodeBytes) {
-            this.maxDecodeBytes = maxDecodeBytes;
+        EstimatingBinaryDocValues(long bytesToCharge) {
+            this.bytesToCharge = bytesToCharge;
         }
 
         @Override
-        public long maxDecodeBytes() {
-            return maxDecodeBytes;
+        public long bytesToCharge() {
+            return bytesToCharge;
         }
     }
 

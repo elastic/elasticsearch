@@ -588,3 +588,60 @@ FROM nested_orders
 orders:long
 2
 ;
+
+nestedAnyInSubquery
+required_capability: fn_nested_any
+required_capability: subquery_in_from_command
+
+FROM nested_orders, (FROM nested_orders | WHERE NESTED_ANY(items.qty > 1))
+| STATS rows = COUNT(*) BY id
+| SORT id
+;
+
+rows:long | id:keyword
+2         | 1
+1         | 2
+2         | 3
+;
+
+nestedAnyInSubqueryNextToIndexWithoutNested
+required_capability: fn_nested_any
+required_capability: subquery_in_from_command
+
+FROM sample_data, (FROM nested_orders | WHERE NESTED_ANY(items.qty > 1))
+| STATS rows = COUNT(*), orders = COUNT(id), hosts = COUNT(client_ip)
+;
+
+rows:long | orders:long | hosts:long
+9         | 2           | 7
+;
+
+nestedAnyInTwoSubqueries
+required_capability: fn_nested_any
+required_capability: subquery_in_from_command
+
+FROM (FROM nested_orders | WHERE NESTED_ANY(items.sku == "a")), (FROM nested_orders | WHERE NESTED_ANY(items.qty > 1))
+| KEEP id
+| SORT id
+;
+
+id:keyword
+1
+1
+3
+;
+
+renameParentBeforeNestedAnyInSubquery
+required_capability: fn_nested_any
+required_capability: subquery_in_from_command
+
+FROM nested_orders, (FROM nested_orders | RENAME id AS order | WHERE NESTED_ANY(items.qty > 1) | KEEP order)
+| WHERE order IS NOT NULL
+| KEEP order
+| SORT order
+;
+
+order:keyword
+1
+3
+;

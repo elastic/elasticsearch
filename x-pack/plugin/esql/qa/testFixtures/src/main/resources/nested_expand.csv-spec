@@ -277,3 +277,80 @@ fork1         | 1             | b
 fork1         | 3             | c
 fork2         | 1             | a
 ;
+
+expandInSubquery
+required_capability: nested_expand
+required_capability: subquery_in_from_command
+
+FROM nested_orders, (FROM nested_orders | NESTED_EXPAND items | KEEP id, items.sku)
+| KEEP id, items.sku
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword
+1          | a
+1          | b
+1          | null
+2          | null
+2          | null
+3          | c
+3          | null
+;
+
+expandInSubqueryWithoutKeep
+required_capability: nested_expand
+required_capability: subquery_in_from_command
+
+FROM nested_orders, (FROM nested_orders | NESTED_EXPAND items)
+| STATS rows = COUNT(*), skus = COUNT(items.sku), qty = SUM(items.qty)
+;
+
+rows:long | skus:long | qty:long
+7         | 3         | 8
+;
+
+expandInSubqueryNextToIndexWithoutNested
+required_capability: nested_expand
+required_capability: subquery_in_from_command
+
+FROM sample_data, (FROM nested_orders | NESTED_EXPAND items)
+| STATS rows = COUNT(*), orders = COUNT(id), skus = COUNT(items.sku), hosts = COUNT(client_ip)
+;
+
+rows:long | orders:long | skus:long | hosts:long
+11        | 4           | 3         | 7
+;
+
+expandInTwoSubqueries
+required_capability: nested_expand
+required_capability: subquery_in_from_command
+
+FROM (FROM nested_orders | NESTED_EXPAND items), (FROM nested_orders | WHERE id == "3" | NESTED_EXPAND items)
+| KEEP id, items.sku
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword
+1          | a
+1          | b
+2          | null
+3          | c
+3          | c
+;
+
+renameParentBeforeExpandInSubquery
+required_capability: nested_expand
+required_capability: subquery_in_from_command
+
+FROM nested_orders, (FROM nested_orders | RENAME id AS order | NESTED_EXPAND items | KEEP order, items.sku)
+| WHERE order IS NOT NULL
+| KEEP order, items.sku
+| SORT order, items.sku
+;
+
+order:keyword | items.sku:keyword
+1             | a
+1             | b
+2             | null
+3             | c
+;

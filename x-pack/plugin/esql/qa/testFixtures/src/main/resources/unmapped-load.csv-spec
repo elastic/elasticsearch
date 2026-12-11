@@ -4944,3 +4944,41 @@ FROM partial_mapping_sample_data
 branch_rows:long | loaded:long
 12               | 7
 ;
+
+loadForkInSubqueryUnmappedFieldDoesNotLeak
+required_capability: optional_fields_load_with_fork_subqueries_and_views
+required_capability: fork_v9
+required_capability: where_in_subquery_without_view
+required_capability: optional_fields_fork_skip_subquery_scope
+
+SET unmapped_fields="load"\;
+FROM partial_mapping_sample_data
+| FORK (WHERE message IN (FROM partial_mapping_sample_data | WHERE unmapped_message == "43" | KEEP message))
+       (WHERE message == "Connected to 10.1.0.1!")
+| SORT _fork, @timestamp
+;
+
+@timestamp:datetime      | client_ip:ip | event_duration:long | message:keyword        | _fork:keyword
+2024-10-23T13:33:34.937Z | 173.21.0.5   | 1232381             | 42                     | fork1
+2024-10-23T13:55:01.543Z | 173.21.3.15  | 1756466             | Connected to 10.1.0.1! | fork2
+;
+
+loadForkEvalSameNameAsInSubqueryUnmappedField
+required_capability: optional_fields_load_with_fork_subqueries_and_views
+required_capability: fork_v9
+required_capability: where_in_subquery_without_view
+required_capability: optional_fields_fork_skip_subquery_scope
+
+SET unmapped_fields="load"\;
+FROM partial_mapping_sample_data
+| FORK (WHERE message IN (FROM partial_mapping_sample_data | WHERE unmapped_message == "43" | KEEP message)
+        | EVAL unmapped_message = "from_eval")
+       (WHERE message == "Connected to 10.1.0.1!")
+| KEEP message, unmapped_message, _fork
+| SORT _fork, message
+;
+
+message:keyword        | unmapped_message:keyword | _fork:keyword
+42                     | from_eval                | fork1
+Connected to 10.1.0.1! | null                     | fork2
+;

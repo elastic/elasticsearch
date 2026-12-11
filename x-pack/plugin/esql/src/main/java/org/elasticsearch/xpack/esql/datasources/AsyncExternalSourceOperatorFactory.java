@@ -325,9 +325,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     @Nullable
     private volatile SharedNumericThreshold.Supplier thresholdSupplier;
     /**
-     * BytesRef competitive bound for a single keyword/text sort key, published by the generic
-     * {@code TopNOperator}. Mutually exclusive with {@link #thresholdSupplier} (a query's TopN over
-     * this source has a single sort key of one type).
+     * Competitive bound for a sort key, published by the generic {@code TopNOperator}. Mutually
+     * exclusive with {@link #thresholdSupplier} (a query's TopN over this source uses one or the
+     * other channel).
      */
     @Nullable
     private volatile SharedMinCompetitive.Supplier minCompetitiveSupplier;
@@ -909,14 +909,15 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     }
 
     /**
-     * Installs the shared {@code BYTES_REF} competitive threshold for a single keyword/text sort
-     * key, fed by the generic {@code TopNOperator}'s {@link SharedMinCompetitive} side-channel. Must
-     * be called during planning, before the first {@link #get(DriverContext)} call creates source
-     * operators from this factory.
+     * Installs the shared competitive threshold for a leading sort key (keyword/text or fixed-width
+     * numeric), fed by the generic {@code TopNOperator}'s {@link SharedMinCompetitive} side-channel.
+     * Must be called during planning, before the first {@link #get(DriverContext)} call creates
+     * source operators from this factory.
      */
     public synchronized void setMinCompetitiveSupplier(
         SharedMinCompetitive.Supplier minCompetitiveSupplier,
         String columnName,
+        ElementType elementType,
         boolean ascending,
         boolean nullsFirst
     ) {
@@ -928,10 +929,24 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         // picked up by dynamicThreshold().
         this.thresholdSupplier = null;
         this.thresholdColumnName = columnName;
-        this.thresholdElementType = ElementType.BYTES_REF;
+        this.thresholdElementType = elementType;
         this.thresholdAscending = ascending;
         this.thresholdNullsFirst = nullsFirst;
         closeDynamicThreshold();
+    }
+
+    /**
+     * Reorders queued splits best-first for the installed TopN threshold so splits most likely to
+     * tighten the bound open first. Safe to call after threshold installation and before source
+     * operators start claiming splits; no-op if no threshold or slice queue is configured.
+     */
+    public synchronized void reorderSplitsForThreshold() {
+        if (sliceQueue == null || thresholdColumnName == null || thresholdElementType == null) {
+            return;
+        }
+        sliceQueue.reorder(
+            SplitThresholdSkip.bestFirstOrder(thresholdColumnName, thresholdElementType, thresholdAscending, thresholdNullsFirst)
+        );
     }
 
     /**
@@ -1729,8 +1744,12 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                         thresholdSupplier.get()
                     );
                 } else if (minCompetitiveSupplier != null) {
+                    if (thresholdElementType == null) {
+                        throw new IllegalStateException("min competitive threshold descriptor is incomplete");
+                    }
                     threshold = new DynamicThreshold(
                         PhysicalNames.translate(thresholdColumnName, renames),
+                        thresholdElementType,
                         thresholdAscending,
                         thresholdNullsFirst,
                         minCompetitiveSupplier.get()
@@ -2925,27 +2944,39 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * process multiple splits at once via {@link RangeAwareFormatReader#readAll}.
      */
     private boolean openNextSliceQueueLeaf(ProducerState state) throws IOException {
-        if (noFurtherCandidates()) {
-            return false;
-        }
         if (batchReadCapable && state.leaves == null) {
-            return openNextBatch(state);
-        }
-        if (state.leaves == null || state.leafIndex >= state.leaves.size()) {
-            releaseQueueClaim(state);
-            ExternalSplit split = state.queue.nextSplit();
-            if (split == null) {
-                maybeStartRefill(state);
+            if (noFurtherCandidates()) {
                 return false;
             }
-            state.holdingClaims.set(1);
-            state.buffer.setSplitsTotal(state.queue.totalSlices());
-            state.leaves = flattenToLeaves(split);
-            state.leafIndex = 0;
-            state.currentSplitIndex++;
-            state.buffer.setCurrentSplit(state.currentSplitIndex);
+            return openNextBatch(state);
         }
-        ExternalSplit leaf = state.leaves.get(state.leafIndex++);
+        ExternalSplit leaf;
+        while (true) {
+            if (noFurtherCandidates()) {
+                return false;
+            }
+            if (state.leaves == null || state.leafIndex >= state.leaves.size()) {
+                releaseQueueClaim(state);
+                ExternalSplit split = state.queue.nextSplit();
+                if (split == null) {
+                    maybeStartRefill(state);
+                    return false;
+                }
+                state.holdingClaims.set(1);
+                state.buffer.setSplitsTotal(state.queue.totalSlices());
+                state.leaves = flattenToLeaves(split);
+                state.leafIndex = 0;
+                state.currentSplitIndex++;
+                state.buffer.setCurrentSplit(state.currentSplitIndex);
+            }
+            leaf = state.leaves.get(state.leafIndex++);
+            DynamicThreshold threshold = dynamicThreshold();
+            if (threshold != null && SplitThresholdSkip.dominated(leaf, threshold, thresholdColumnName)) {
+                state.queue.recordThresholdSkip();
+                continue;
+            }
+            break;
+        }
         if (leaf instanceof FileSplit == false) {
             throw new IllegalArgumentException("Unsupported split type: " + leaf.getClass().getName());
         }
@@ -3789,7 +3820,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     private void releaseOperator() {
         if (operatorRefCount.decrementAndGet() == 0) {
             if (sliceQueue != null) {
-                sliceQueue.dropPrefetch();
+                sliceQueue.close();
             }
             closeDynamicThreshold();
             FormatReaders.closeDistinctFrom(formatReader, registryPrototype);

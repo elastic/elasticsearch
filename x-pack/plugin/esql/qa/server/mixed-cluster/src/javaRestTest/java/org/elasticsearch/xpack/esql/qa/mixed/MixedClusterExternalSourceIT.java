@@ -393,13 +393,13 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
             String through = " through " + (currentNodes.contains(coordinator) ? "a current" : "an old") + " coordinator";
             try (RestClient coordinatorClient = coordinatorClient(coordinator)) {
                 for (SchemaCase schemaCase : cases) {
-                    // Older nodes warn that a union-by-name column is missing from some files; the warning is not what this
-                    // test compares, so it must not fail the request.
+                    // Older nodes warn that a union-by-name column is missing from some files; that warning, and only that
+                    // one, must not fail the request.
                     Map<String, Object> response = runQuery(
                         coordinatorClient,
                         schemaCase.query(),
                         "round_robin",
-                        WarningsHandler.PERMISSIVE
+                        warnings -> warnings.stream().anyMatch(w -> w.contains("is not present in some source files") == false)
                     );
                     QueryResult result = QueryResult.from(response);
                     assertEquals(schemaCase.query() + through, schemaCase.columns(), result.columns());

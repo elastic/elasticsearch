@@ -54,6 +54,7 @@ import org.elasticsearch.xpack.esql.core.expression.predicate.regex.WildcardPatt
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PatternPrefixBound;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
@@ -2713,7 +2714,7 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
             remainder = result.remainder();
         }
         FormatReadContext ctx = FormatReadContext.builder()
-            .readSchema(readSchema)
+            .readSchema(ExternalSchema.fieldsOf(readSchema))
             .errorPolicy(policy)
             .informationalWarningSink(w -> {})
             .batchSize(READ_BATCH_SIZE)

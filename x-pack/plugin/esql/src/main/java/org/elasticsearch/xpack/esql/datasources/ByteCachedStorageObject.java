@@ -286,8 +286,7 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
                     fillExecutor.execute(() -> ActionListener.completeWith(release, () -> {
                         ByteBuffer bytes = fetched.buffer();
                         int from = bytes.arrayOffset() + bytes.position() + relativePos;
-                        InputStream in = new ByteArrayInputStream(bytes.array(), from, len);
-                        copyToCache(channel, in, channelPos, relativePos, len, progressUpdater);
+                        copyHeldBytesToCache(channel, bytes.array(), from, channelPos, relativePos, len, progressUpdater);
                         return null;
                     }));
                 } catch (Exception e) {
@@ -696,6 +695,28 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
         }
     }
 
+    /**
+     * Copies bytes the fill pool holds in memory to the cache file, counted in {@link DatasetByteCache#writesInFlight} for as long as
+     * the copy runs, so streams know a read of the cache file may now queue behind it.
+     */
+    private void copyHeldBytesToCache(
+        SharedBytes.IO channel,
+        byte[] bytes,
+        int offset,
+        int channelPos,
+        int relativePos,
+        int len,
+        IntConsumer progress
+    ) throws IOException {
+        cache.startWrite();
+        try {
+            assert cache.runCacheWriteHook();
+            copyToCache(channel, new ByteArrayInputStream(bytes, offset, len), channelPos, relativePos, len, progress);
+        } finally {
+            cache.endWrite();
+        }
+    }
+
     private void copyToCache(SharedBytes.IO channel, InputStream in, int channelPos, int relativePos, int len, IntConsumer progress)
         throws IOException {
         ByteBuffer buffer = cache.acquireCopyBuffer();
@@ -856,16 +877,16 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
          * early last time, say) is served up to where they end. Nothing is claimed, allocated or waited for: bytes that are absent, or
          * that another reader is filling, are a miss.
          *
-         * <p>While bytes are on their way into the cache file ({@link DatasetByteCache#writesInFlight}) only a whole chunk is read. A
-         * read of the cache file can queue behind the writes the fill pool is making: on XFS a buffered read and a buffered write of the
-         * file both take its inode lock, and reads were measured waiting there. A whole chunk is worth that wait, as it may save the
+         * <p>While the fill pool is copying bytes into the cache file ({@link DatasetByteCache#writesInFlight}) only a whole chunk is
+         * read. A read of the cache file can queue behind those writes: on XFS a buffered read and a buffered write of the file both
+         * take its inode lock, and reads were measured waiting there. A whole chunk is worth that wait, as it may save the
          * stream its request; a shorter run is followed by a gap the stream reads from storage anyway, unless its reader stops inside
          * the run. A cold split is the common case: its first pages were cached by the probe that found its start moments before, and
          * serving them made the splits of a cold query wait on the cache's writes. The stream reads those pages in its request instead,
          * which an uncached stream reads too.
          *
-         * @return false when not even the page holding {@link #position} is there, or bytes are being written and the chunk is not
-         *         there whole, and the stream switches to store mode at it
+         * @return false when not even the page holding {@link #position} is there, or the cache file is being written and the chunk
+         *         is not there whole, and the stream switches to store mode at it
          */
         private boolean readFromCache() {
             long regionEnd = (position / regionSize + 1) * regionSize;
@@ -875,6 +896,7 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
             long firstPageEnd = Math.min(pageStart + SharedBytes.PAGE_SIZE, chunkEnd);
             byte[] into = chunk();
             assert cache.streamChunkIsOut(into) : "reading the cache into a chunk returned to the pool";
+            boolean partialReads = chunkEnd <= firstPageEnd || cache.writesInFlight() == false;
             for (long readEnd = chunkEnd;;) {
                 int length = Math.toIntExact(readEnd - position);
                 if (readCache(ByteBuffer.wrap(into, 0, length))) {
@@ -884,7 +906,11 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
                     cache.counters().readBytes.add(length);
                     return true;
                 }
-                if (readEnd <= firstPageEnd || cache.writesInFlight()) {
+                if (readEnd <= firstPageEnd) {
+                    return false;
+                }
+                if (partialReads == false) {
+                    cache.counters().streamPartialReadsSkipped.increment();
                     return false;
                 }
                 long half = BlobCacheUtils.roundDownToAlignedSize(position + (readEnd - position) / 2, SharedBytes.PAGE_SIZE);
@@ -1103,7 +1129,7 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
             SharedBlobCacheService.RangeMissingHandler writer = (channel, channelPos, streamFactory, relativePos, len, progress, done) -> {
                 ActionListener.completeWith(done, () -> {
                     assert cache.streamChunkIsOut(bytes) : "writing a chunk returned to the pool";
-                    copyToCache(channel, new ByteArrayInputStream(bytes, relativePos, len), channelPos, relativePos, len, progress);
+                    copyHeldBytesToCache(channel, bytes, relativePos, channelPos, relativePos, len, progress);
                     copied.addAndGet(len);
                     return null;
                 });

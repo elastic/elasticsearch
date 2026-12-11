@@ -287,10 +287,11 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
     }
 
     /**
-     * While bytes are on their way into the cache file, a stream whose first chunk is cached only in part, as a split's first pages are
+     * While the fill pool is writing the cache file, a stream whose first chunk is cached only in part, as a split's first pages are
      * once the probe that found its start has read them, does not read that part from the cache: a read of the cache file can queue
-     * behind the fill pool's writes, and the stream needs its request for the rest anyway. It makes the one request an uncached stream
-     * makes, from the page holding its first byte. With nothing being written, the same cached part is served and reaches no store.
+     * behind the write, and the stream needs its request for the rest anyway. It makes the one request an uncached stream makes, from
+     * the page holding its first byte. With no write running, the cached part is served and reaches no store, even while another
+     * stream's chunk waits in the fill pool's queue.
      */
     public void testPartlyCachedChunkIsNotReadWhileTheCacheIsWritten() throws Exception {
         ManualExecutor fills = new ManualExecutor();
@@ -306,30 +307,43 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
             assertArrayEquals(slice(content, start, 8192), in.readNBytes(8192));
         }
         fills.runAll();
-        assertEquals(0L, cache.streamHeapInUse());
+        assertFalse(cache.writesInFlight());
 
-        // Another cold stream hands a chunk to the fill pool, which has not written it yet.
+        // Another cold stream hands a chunk to the fill pool, which has not started writing it: nothing is being written.
         StorageObject writing = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/other.csv"));
         try (InputStream in = writing.newStream(0, REGION_SIZE)) {
             assertArrayEquals(slice(other, 0, REGION_SIZE), in.readAllBytes());
         }
         assertTrue(cache.streamHeapInUse() > 0);
-        store.requests.clear();
-
-        try (InputStream in = object.newStream(start, size - start)) {
-            assertArrayEquals(slice(content, start, (int) (size - start)), in.readAllBytes());
-        }
-        assertEquals(List.of(new Request(0, size)), store.requests);
-        assertEquals(0L, (long) cache.counters().snapshot().get("stream_bytes_from_cache"));
-
-        fills.runAll();
-        assertEquals(0L, cache.streamHeapInUse());
+        assertFalse(cache.writesInFlight());
         int requests = store.fetches.get();
         try (InputStream in = object.newStream(start, size - start)) {
             assertArrayEquals(slice(content, start, 8192), in.readNBytes(8192));
         }
-        assertEquals("with nothing being written the cached part reaches no store", requests, store.fetches.get());
+        assertEquals("with no write running the cached part reaches no store", requests, store.fetches.get());
         assertEquals(8192L, (long) cache.counters().snapshot().get("stream_bytes_from_cache"));
+        assertEquals(0L, (long) cache.counters().snapshot().get("stream_partial_reads_skipped"));
+
+        // The same read while the fill pool is writing the queued chunk.
+        store.requests.clear();
+        AtomicBoolean ran = new AtomicBoolean();
+        cache.cacheWriteHook(() -> {
+            if (ran.compareAndSet(false, true)) {
+                assertTrue(cache.writesInFlight());
+                try (InputStream in = object.newStream(start, size - start)) {
+                    assertArrayEquals(slice(content, start, 8192), in.readNBytes(8192));
+                } catch (IOException e) {
+                    throw new AssertionError(e);
+                }
+            }
+        });
+        fills.runAll();
+        cache.cacheWriteHook(null);
+        assertTrue(ran.get());
+        assertFalse(cache.writesInFlight());
+        assertEquals(List.of(new Request(0, size)), store.requests);
+        assertEquals(8192L, (long) cache.counters().snapshot().get("stream_bytes_from_cache"));
+        assertEquals(1L, (long) cache.counters().snapshot().get("stream_partial_reads_skipped"));
     }
 
     /** A cold stream whose middle another read already cached reads through that part: one request, as without the cache. */

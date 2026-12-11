@@ -7,59 +7,37 @@
 
 package org.elasticsearch.xpack.esql.action;
 
-import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.TransportAction;
 import org.elasticsearch.common.io.stream.StreamOutput;
-import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.esql.streaming.StreamId;
 
 import java.io.IOException;
 import java.util.Map;
-import java.util.function.Consumer;
 
 /**
- * A local-only wrapper around {@link EsqlQueryRequest} that carries a
- * {@link EsqlStreamQueryAction.ResultStream} listener for the streaming endpoint.
+ * A local-only wrapper around {@link EsqlQueryRequest} that carries an
+ * {@link EsqlStreamListener} for the streaming endpoint.
  *
- * The listener is called once analysis is complete and compute is about to start, delivering
- * the schema and publisher to the REST layer before the transport action's own response arrives.
+ * The listener is started once analysis is complete and compute is about to start, delivering
+ * the schema and pages to the REST layer before the transport action's own response arrives.
  * This keeps the transport task alive for the full duration of compute, so
  * {@link org.elasticsearch.rest.action.RestCancellableNodeClient} and task cancellation work correctly.
  */
 public class EsqlStreamQueryRequest extends EsqlQueryRequest {
 
-    private final ActionListener<EsqlStreamQueryAction.ResultStream> resultStreamListener;
+    private final StreamListenerSubscriber streamSubscriber;
     private final boolean dropNullColumns;
-    private final Consumer<PageStreamPublisher.StreamFooter> preHeaderFailureFooterConsumer;
 
-    EsqlStreamQueryRequest(
-        EsqlQueryRequest source,
-        ActionListener<EsqlStreamQueryAction.ResultStream> resultStreamListener,
-        boolean dropNullColumns
-    ) {
-        this(source, resultStreamListener, dropNullColumns, footer -> {});
-    }
-
-    EsqlStreamQueryRequest(
-        EsqlQueryRequest source,
-        ActionListener<EsqlStreamQueryAction.ResultStream> resultStreamListener,
-        boolean dropNullColumns,
-        Consumer<PageStreamPublisher.StreamFooter> preHeaderFailureFooterConsumer
-    ) {
+    EsqlStreamQueryRequest(EsqlQueryRequest source, EsqlStreamListener streamListener, boolean dropNullColumns) {
         super(source);
-        this.resultStreamListener = resultStreamListener;
+        this.streamSubscriber = new StreamListenerSubscriber(streamListener);
         this.dropNullColumns = dropNullColumns;
-        this.preHeaderFailureFooterConsumer = preHeaderFailureFooterConsumer;
     }
 
-    public ActionListener<EsqlStreamQueryAction.ResultStream> resultStreamListener() {
-        return resultStreamListener;
-    }
-
-    public Consumer<PageStreamPublisher.StreamFooter> preHeaderFailureFooterConsumer() {
-        return preHeaderFailureFooterConsumer;
+    public StreamListenerSubscriber streamSubscriber() {
+        return streamSubscriber;
     }
 
     public boolean dropNullColumns() {

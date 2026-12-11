@@ -206,7 +206,7 @@ public class RestEsqlGetStreamResultActionTests extends ESTestCase {
             assertThat(get.streamId(), equalTo("the-id"));
             assertThat(get.offset(), equalTo(5L));
             assertThat(get.maxRows(), equalTo(10L));
-            assertThat("the stream is delivered to the response listener", get.resultStreamListener(), notNullValue());
+            assertThat("the stream is delivered to the response listener", get.streamSubscriber(), notNullValue());
             assertThat(channel.capturedResponse().status(), equalTo(RestStatus.NOT_FOUND));
             String body = RestResponseUtils.getBodyContent(channel.capturedResponse()).utf8ToString();
             assertThat(body, containsString("the-id"));

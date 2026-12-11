@@ -448,8 +448,7 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
     /**
      * @param onStreamStarted called with the stream when the query starts it, while the query still runs
      */
-    private String storeStream(Map<String, String> requestHeaders, Consumer<EsqlStreamQueryAction.ResultStream> onStreamStarted)
-        throws IOException {
+    private String storeStream(Map<String, String> requestHeaders, Consumer<StreamHeader> onStreamStarted) throws IOException {
         Client nodeClient = internalCluster().getInstance(Client.class);
         List<String> lines = StreamQueryTestUtils.executeStreamRequestOverRest(
             nodeClient.filterWithHeader(requestHeaders),

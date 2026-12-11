@@ -258,9 +258,8 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
             );
             EsqlStreamQueryRequest streamRequest = new EsqlStreamQueryRequest(
                 esqlRequest,
-                restListener.resultStreamListener(),
-                request.paramAsBoolean(EsqlQueryResponse.DROP_NULL_COLUMNS_OPTION, false),
-                restListener::setPreHeaderFailureFooter
+                restListener,
+                request.paramAsBoolean(EsqlQueryResponse.DROP_NULL_COLUMNS_OPTION, false)
             );
             new RestCancellableNodeClient(client, request.getHttpChannel()).execute(
                 EsqlStreamQueryAction.INSTANCE,

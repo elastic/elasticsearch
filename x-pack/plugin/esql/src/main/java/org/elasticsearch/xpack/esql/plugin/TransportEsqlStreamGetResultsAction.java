@@ -115,13 +115,19 @@ public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStre
     }
 
     @Override
-    protected void doExecute(Task task, GetStreamResultRequest request, ActionListener<ActionResponse.Empty> listener) {
+    protected void doExecute(Task task, GetStreamResultRequest request, ActionListener<ActionResponse.Empty> actionListener) {
+        ActionListener<ActionResponse.Empty> listener = actionListener.delegateResponse((l, e) -> {
+            if (request.streamSubscriber() != null) {
+                request.streamSubscriber().failBeforeStart(null, e);
+            }
+            l.onFailure(e);
+        });
         if (EsqlStreamResultsIndexDescriptor.FEATURE_FLAG.isEnabled() == false) {
             listener.onFailure(new ResourceNotFoundException(request.streamId()));
             return;
         }
-        if (request.resultStreamListener() == null) {
-            throw new IllegalStateException("[resultStreamListener] is required to read a stream");
+        if (request.streamSubscriber() == null) {
+            throw new IllegalStateException("[streamListener] is required to read a stream");
         }
         SystemIndexStreamReader reader = new SystemIndexStreamReader(
             EsqlStreamResultsIndexDescriptor.createSystemIndexClient(client, projectResolver.getProjectId())

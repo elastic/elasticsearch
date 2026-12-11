@@ -108,7 +108,7 @@ public class PageStreamPublisherTests extends ComputeTestCase {
         assertThat(publisher.footer(), nullValue());
         producer.finish();
         publisher.completeWithFooter(42L, List.of("warn1", "warn2"), true);
-        PageStreamPublisher.StreamFooter footer = publisher.footer();
+        StreamFooter footer = publisher.footer();
         assertThat(footer, notNullValue());
         assertThat(footer.tookMillis(), equalTo(42L));
         assertThat(footer.warnings(), containsInAnyOrder("warn1", "warn2"));

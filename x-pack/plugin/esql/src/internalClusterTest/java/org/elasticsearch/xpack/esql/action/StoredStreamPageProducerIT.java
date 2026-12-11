@@ -30,7 +30,7 @@ import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockFactoryProvider;
 import org.elasticsearch.compute.data.Page;
-import org.elasticsearch.compute.operator.PageStreamPublisher;
+import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
@@ -76,7 +76,6 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.stream.LongStream;
 
@@ -589,9 +588,9 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         assertThat("the action completed as a success", read.completions, equalTo(List.of(ActionResponse.Empty.INSTANCE)));
         assertThat(read.rows.get(), equalTo(600));
         assertThat(read.error.get(), nullValue());
-        assertThat("the last line: " + read.publisher.footer(), read.publisher.footer().status(), equalTo(200));
-        assertThat("the last line: " + read.publisher.footer(), read.publisher.footer().error(), nullValue());
-        assertFalse("rows are missing, so the read is not complete", read.complete.getAsBoolean());
+        assertThat("the last line: " + read.footer, read.footer.status(), equalTo(200));
+        assertThat("the last line: " + read.footer, read.footer.error(), nullValue());
+        assertFalse("rows are missing, so the read is not complete", read.footer.complete());
     }
 
     // ---- a task that is cancelled after the read started
@@ -662,17 +661,16 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
             // the read ends now, after the cancel
             read.heldMetadataRead.get().run();
             safeAwait(read.metadataReadReturned);
-
-            assertThat(
-                "the last line is the one of the cancellation: " + read.publisher.footer(),
-                read.publisher.footer().error(),
-                instanceOf(TaskCancelledException.class)
-            );
         } finally {
             read.blockNext.countDown();
             subscriberThread.join(TimeUnit.SECONDS.toMillis(10));
         }
         assertThat(read.error.get(), instanceOf(TaskCancelledException.class));
+        assertThat(
+            "the last line is the one of the cancellation: " + read.footer,
+            read.footer.error(),
+            instanceOf(TaskCancelledException.class)
+        );
         assertThat(read.completions, hasSize(1));
         assertThat(read.completions.getFirst(), instanceOf(TaskCancelledException.class));
     }
@@ -692,7 +690,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         assertThat("the rows that were read are delivered", read.rows.get(), equalTo(6));
         assertThat(read.error.get(), nullValue());
         assertTrue("the stream completed", read.completed);
-        assertThat("the last line is the stored failure: " + read.publisher.footer(), read.publisher.footer().status(), equalTo(500));
+        assertThat("the last line is the stored failure: " + read.footer, read.footer.status(), equalTo(500));
         assertThat("the action completed once, as a success", read.completions, equalTo(List.of(ActionResponse.Empty.INSTANCE)));
     }
 
@@ -1012,7 +1010,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
      * of pages or of the metadata can be held before it is sent. The reader is the real one, which only delays its reads. The pages are
      * decoded with the block factory of the test, so a page that is not released is seen.
      */
-    private final class ManualRead implements Flow.Subscriber<Page> {
+    private final class ManualRead implements EsqlStreamListener {
         final CancellableTask task = new CancellableTask(1, "test", "test", "read of a stored stream", TaskId.EMPTY_TASK_ID, Map.of());
         /** How the action completed, each time it did: the failure, or the response of a success. */
         final List<Object> completions = Collections.synchronizedList(new ArrayList<>());
@@ -1030,8 +1028,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         volatile CountDownLatch blockNext;
         volatile boolean completed;
         volatile Flow.Subscription subscription;
-        volatile PageStreamPublisher publisher;
-        volatile BooleanSupplier complete;
+        volatile StreamFooter footer;
 
         ManualRead(String streamId) {
             Client client = internalCluster().client(readNode);
@@ -1065,13 +1062,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
                     }
                 }
             };
-            GetStreamResultRequest request = new GetStreamResultRequest(streamId, 0, NO_LIMIT, NO_LIMIT, null).withResultStreamListener(
-                ActionListener.wrap(stream -> {
-                    publisher = stream.publisher();
-                    complete = stream.complete();
-                    publisher.subscribe(this);
-                }, completions::add)
-            );
+            GetStreamResultRequest request = new GetStreamResultRequest(streamId, 0, NO_LIMIT, NO_LIMIT, null).withStreamListener(this);
             new StoredStreamPageProducer(
                 task,
                 request,
@@ -1085,7 +1076,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         }
 
         @Override
-        public void onSubscribe(Flow.Subscription subscription) {
+        public void onStart(StreamHeader header, Flow.Subscription subscription) {
             this.subscription = subscription;
         }
 
@@ -1101,12 +1092,14 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         }
 
         @Override
-        public void onError(Throwable throwable) {
+        public void onError(@Nullable StreamFooter footer, Throwable throwable) {
+            this.footer = footer;
             error.set(throwable);
         }
 
         @Override
-        public void onComplete() {
+        public void onComplete(StreamFooter footer) {
+            this.footer = footer;
             completed = true;
         }
     }

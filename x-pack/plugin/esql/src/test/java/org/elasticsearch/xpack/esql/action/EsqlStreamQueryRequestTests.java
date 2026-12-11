@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.action;
 
-import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
@@ -32,16 +31,12 @@ public class EsqlStreamQueryRequestTests extends ESTestCase {
 
     public void testDropNullColumnsStoredOnRequest() {
         EsqlQueryRequest base = EsqlQueryRequest.syncEsqlQueryRequest("FROM idx");
-        assertFalse(new EsqlStreamQueryRequest(base, ActionListener.noop(), false).dropNullColumns());
-        assertTrue(new EsqlStreamQueryRequest(base, ActionListener.noop(), true).dropNullColumns());
+        assertFalse(new EsqlStreamQueryRequest(base, null, false).dropNullColumns());
+        assertTrue(new EsqlStreamQueryRequest(base, null, true).dropNullColumns());
     }
 
     public void testCreateTaskHoldsStreamId() {
-        EsqlStreamQueryRequest request = new EsqlStreamQueryRequest(
-            EsqlQueryRequest.syncEsqlQueryRequest("FROM test"),
-            ActionListener.noop(),
-            false
-        );
+        EsqlStreamQueryRequest request = new EsqlStreamQueryRequest(EsqlQueryRequest.syncEsqlQueryRequest("FROM test"), null, false);
         TaskId taskId = randomTaskId();
 
         Task task = request.createTask(taskId, "transport", EsqlStreamQueryAction.NAME, TaskId.EMPTY_TASK_ID, Map.of());
@@ -68,7 +63,7 @@ public class EsqlStreamQueryRequestTests extends ESTestCase {
     public void testOriginHeadersAreSetOnce() throws IOException {
         // the task is created the way the task manager creates it, and has no owner until the action sets it
         EsqlStreamQueryRequestTask task = as(
-            new EsqlStreamQueryRequest(EsqlQueryRequest.syncEsqlQueryRequest("FROM test"), ActionListener.noop(), false).createTask(
+            new EsqlStreamQueryRequest(EsqlQueryRequest.syncEsqlQueryRequest("FROM test"), null, false).createTask(
                 randomTaskId(),
                 "transport",
                 EsqlStreamQueryAction.NAME,

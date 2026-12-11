@@ -520,7 +520,7 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         }
     }
 
-    public void testARequestWithoutAResultStreamListenerFailsAfterTheLookup() throws Exception {
+    public void testARequestWithoutAStreamListenerFailsAfterTheLookup() throws Exception {
         createStream("no-listener").append(2).complete();
         awaitStored();
         GetStreamResultRequest request = new GetStreamResultRequest(
@@ -536,7 +536,7 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
             () -> client().execute(EsqlStreamGetResultAction.INSTANCE, request).actionGet()
         );
 
-        assertThat(e.getMessage(), equalTo("[resultStreamListener] is required to read a stream"));
+        assertThat(e.getMessage(), equalTo("[streamListener] is required to read a stream"));
     }
 
     // ---- a client that goes away

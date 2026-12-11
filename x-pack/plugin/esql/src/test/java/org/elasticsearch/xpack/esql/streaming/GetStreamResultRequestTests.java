@@ -7,11 +7,15 @@
 
 package org.elasticsearch.xpack.esql.streaming;
 
-import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequestValidationException;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.action.EsqlStreamQueryAction;
+import org.elasticsearch.xpack.esql.action.EsqlStreamListener;
+import org.elasticsearch.xpack.esql.action.StreamHeader;
+
+import java.util.concurrent.Flow;
 
 import static org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest.MAX_WAIT_TIMEOUT;
 import static org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest.NO_LIMIT;
@@ -20,13 +24,26 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
-import static org.hamcrest.Matchers.sameInstance;
 
 /**
  * Tests the parameters of {@link GetStreamResultRequest}: what is accepted, what is rejected, and the values derived from them.
  * The request runs on the node that receives it and is never sent to another node, so there is no wire serialization test.
  */
 public class GetStreamResultRequestTests extends ESTestCase {
+
+    private static final EsqlStreamListener NOOP_LISTENER = new EsqlStreamListener() {
+        @Override
+        public void onStart(StreamHeader header, Flow.Subscription subscription) {}
+
+        @Override
+        public void onNext(Page page) {}
+
+        @Override
+        public void onComplete(StreamFooter footer) {}
+
+        @Override
+        public void onError(StreamFooter footer, Throwable throwable) {}
+    };
 
     private static GetStreamResultRequest request(long maxRows, long maxBytes) {
         return new GetStreamResultRequest("id", 0, maxRows, maxBytes, null);
@@ -62,25 +79,24 @@ public class GetStreamResultRequestTests extends ESTestCase {
 
     // ---- the result stream listener ----
 
-    public void testWithResultStreamListenerKeepsEveryOtherField() {
+    public void testWithStreamListenerKeepsEveryOtherField() {
         TimeValue wait = TimeValue.timeValueMillis(randomLongBetween(1, 10_000));
         GetStreamResultRequest original = new GetStreamResultRequest("id", 5, 10, 20, wait);
-        ActionListener<EsqlStreamQueryAction.ResultStream> listener = ActionListener.noop();
 
-        GetStreamResultRequest withListener = original.withResultStreamListener(listener);
+        GetStreamResultRequest withListener = original.withStreamListener(NOOP_LISTENER);
 
-        assertThat(withListener.resultStreamListener(), sameInstance(listener));
+        assertThat(withListener.streamSubscriber(), notNullValue());
         assertThat(withListener.streamId(), equalTo("id"));
         assertThat(withListener.offset(), equalTo(5L));
         assertThat(withListener.maxRows(), equalTo(10L));
         assertThat(withListener.maxBytes(), equalTo(20L));
         assertThat(withListener.waitTimeout(), equalTo(wait));
-        assertThat("the original is not changed", original.resultStreamListener(), nullValue());
+        assertThat("the original is not changed", original.streamSubscriber(), nullValue());
     }
 
     public void testTheListenerIsNotPartOfEquality() {
         GetStreamResultRequest plain = new GetStreamResultRequest("id", 5, 10, 20, null);
-        GetStreamResultRequest withListener = plain.withResultStreamListener(ActionListener.noop());
+        GetStreamResultRequest withListener = plain.withStreamListener(NOOP_LISTENER);
 
         assertThat(withListener, equalTo(plain));
         assertThat(withListener.hashCode(), equalTo(plain.hashCode()));

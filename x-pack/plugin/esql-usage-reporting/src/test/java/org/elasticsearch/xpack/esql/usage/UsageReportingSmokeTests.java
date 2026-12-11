@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.esql.usage;
 
+import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
+
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.plugins.Plugin;
@@ -38,6 +40,7 @@ import static org.hamcrest.Matchers.startsWith;
  * the ES|QL integration test infrastructure is not available to this plugin. For the same reason the listener is built by hand: the
  * service registration through which ES|QL creates it is not exercised here.
  */
+@ThreadLeakFilters(filters = { HttpUsagePublisherTests.JdkHttpClientThreadFilter.class })
 public class UsageReportingSmokeTests extends ESSingleNodeTestCase {
 
     private static FakeUsageApi api;

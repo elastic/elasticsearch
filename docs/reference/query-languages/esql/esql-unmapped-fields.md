@@ -39,7 +39,7 @@ The `unmapped_fields` setting accepts the following values, which range from str
 | `DEFAULT` | The query fails when it references a field that is not mapped in any queried index. For a partially mapped field, documents from indices where the field is not mapped return `null`. This is the default behavior. | You want strict schema enforcement and prefer an error when a field is completely unmapped. |
 | `NULLIFY` | When a query references a field that is not mapped in any queried index, that field returns `null`. Fully unmapped fields that the query never mentions do not appear in the output. Partially mapped fields behave as they do in `DEFAULT`: documents from indices where the field is not mapped return `null`. | You want a reusable query to continue working when a field is not available in a dataset. |
 | `LOAD` {applies_to}`stack: preview =9.4, ga 9.5+` | Loads the unmapped fields that the query names from [`_source`](/reference/elasticsearch/mapping-reference/mapping-source-field.md) as `keyword`, or `null` if absent. Also loads partially mapped fields in the indices where they're unmapped. | You need the real values of a fully or partially unmapped field, so that you can filter or aggregate on it. |
-| `LOAD_ALL` {applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview` | Does everything `LOAD` does. In addition, returns all unmapped fields in a single `_unmapped_fields` column, so you can discover fields without knowing their names. | You want to explore documents whose fields you don't know yet. |
+| `LOAD_ALL` {applies_to}`stack: preview =9.6, ga 9.7+` {applies_to}`serverless: ga` | Does everything `LOAD` does. In addition, returns all unmapped fields in a single `_unmapped_fields` column, so you can discover fields without knowing their names. | You want to explore documents whose fields you don't know yet. |
 
 For the full syntax, refer to the [`SET unmapped_fields`](directives/set.md#esql-unmapped_fields) reference.
 
@@ -71,8 +71,8 @@ For a partially mapped field, one that is mapped in some queried indices but not
 ## Load all unmapped fields [esql-unmapped-fields-load-all]
 
 ```{applies_to}
-stack: preview 9.6+
-serverless: preview
+stack: preview =9.6, ga 9.7+
+serverless: ga
 ```
 
 `LOAD` only loads the unmapped fields that your query names. With `LOAD_ALL`, {{esql}} reads every unmapped field from [`_source`](/reference/elasticsearch/mapping-reference/mapping-source-field.md), so you can see what is in your documents without listing every field.
@@ -97,7 +97,7 @@ Mapped fields are returned as columns as usual. Every unmapped field is returned
 `_unmapped_fields` isn't a reserved name. If your query already has a column named `_unmapped_fields`, because the query refers to or creates it, or because a view outputs it, that column is used instead and the unmapped fields aren't returned in it.
 :::
 
-`LOAD_ALL` is a technical preview. For what it doesn't support yet, and what it costs, refer to [Limitations specific to `LOAD_ALL`](#esql-unmapped-fields-load-all-limitations).
+For what `LOAD_ALL` doesn't support, and what it costs, refer to [Limitations specific to `LOAD_ALL`](#esql-unmapped-fields-load-all-limitations).
 
 ## Limitations [esql-unmapped-fields-limitations]
 
@@ -164,8 +164,8 @@ Because the loaded values have no index behind them, this is a
 ### Limitations specific to `LOAD_ALL` [esql-unmapped-fields-load-all-limitations]
 
 ```{applies_to}
-stack: preview 9.6+
-serverless: preview
+stack: preview =9.6, ga 9.7+
+serverless: ga
 ```
 
 In addition to the restrictions above, `LOAD_ALL` has these limitations:
@@ -173,6 +173,7 @@ In addition to the restrictions above, `LOAD_ALL` has these limitations:
 - It supports most commands, and a query that uses another command fails with an error that lists the supported ones.
 - It doesn't apply inside [views](/reference/query-languages/esql/esql-views.md). The setting stops at a view's boundary: `LOAD_ALL` doesn't add an `_unmapped_fields` column to a view, and the query returns `null` with a warning for an unmapped field that the view doesn't output. To load such fields, the view definition must itself `SET unmapped_fields="load"` and reference them. A view definition can't use `LOAD_ALL`. Indices and subqueries next to a view are loaded as usual, with one exception:
   - A view can output a column named `_unmapped_fields` of its own. As for any column of that name in the query, that column is used and no `_unmapped_fields` column is generated, so the indices and subqueries next to the view don't return their unmapped fields in it. Fields that the query names are still loaded as usual.
+- In cross-cluster search, every remote cluster must run 9.6 or later to run `LOAD_ALL`. A remote cluster on an older version is skipped by default: the response is partial, and the failure for that cluster says that `LOAD_ALL` is not a valid `unmapped_fields` value.
 - Reading every unmapped field uses more memory than `LOAD`, especially on documents with many fields or large arrays. If you know which fields you need, name them and use `LOAD`.
 
 ## Unmapped fields and runtime fields [esql-unmapped-fields-vs-runtime-fields]

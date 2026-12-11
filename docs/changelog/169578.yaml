@@ -1,0 +1,5 @@
+area: "Infra/Circuit Breakers, Vector Search"
+issues: []
+pr: 169578
+summary: Add circuit breakers to ASH
+type: enhancement

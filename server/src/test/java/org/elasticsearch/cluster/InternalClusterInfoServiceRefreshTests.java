@@ -322,7 +322,11 @@ public class InternalClusterInfoServiceRefreshTests extends ESTestCase {
         try (RefreshTestContext context = RefreshTestContext.create(baseSettings())) {
             final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> demands = searchCopyDemands();
             final Map<String, NodeSearchCapacity> capacities = nodeSearchCapacities();
-            final SearchLoadMetrics searchLoadMetrics = new SearchLoadMetrics(demands, capacities);
+            final Map<ShardId, SearchCopyDemand> shardDemands = Map.of(
+                new ShardId(randomIdentifier(), randomUUID(), randomIntBetween(0, 10)),
+                new SearchCopyDemand(9.0, 4.0)
+            );
+            final SearchLoadMetrics searchLoadMetrics = new SearchLoadMetrics(demands, capacities, shardDemands);
             final AtomicBoolean failSearchLoadMetrics = new AtomicBoolean();
             final SearchLoadMetricsCollector searchLoadMetricsCollector = mock(SearchLoadMetricsCollector.class);
             doAnswer(invocation -> {
@@ -342,14 +346,16 @@ public class InternalClusterInfoServiceRefreshTests extends ESTestCase {
             verify(searchLoadMetricsCollector).collectSearchLoadMetrics(any(), any());
             assertThat(clusterInfo.getSearchCopyDemands(), equalTo(demands));
             assertThat(clusterInfo.getNodeSearchCapacities(), equalTo(capacities));
+            assertThat(clusterInfo.getPerShardDemands(), equalTo(shardDemands));
 
-            // Failure clears both maps.
+            // Failure clears the maps.
             Mockito.clearInvocations(searchLoadMetricsCollector);
             failSearchLoadMetrics.set(true);
             clusterInfo = refresh(clusterInfoService);
             verify(searchLoadMetricsCollector).collectSearchLoadMetrics(any(), any());
             assertThat(clusterInfo.getSearchCopyDemands(), equalTo(Map.of()));
             assertThat(clusterInfo.getNodeSearchCapacities(), equalTo(Map.of()));
+            assertThat(clusterInfo.getPerShardDemands(), equalTo(Map.of()));
         }
     }
 
@@ -368,6 +374,7 @@ public class InternalClusterInfoServiceRefreshTests extends ESTestCase {
             ClusterInfo clusterInfo = refresh(clusterInfoService);
             assertThat(clusterInfo.getSearchCopyDemands(), equalTo(Map.of()));
             assertThat(clusterInfo.getNodeSearchCapacities(), equalTo(Map.of()));
+            assertThat(clusterInfo.getPerShardDemands(), equalTo(Map.of()));
 
             // A later refresh still runs.
             doAnswer(invocation -> {
@@ -378,6 +385,7 @@ public class InternalClusterInfoServiceRefreshTests extends ESTestCase {
             clusterInfo = refresh(clusterInfoService);
             assertThat(clusterInfo.getSearchCopyDemands(), equalTo(demands));
             assertThat(clusterInfo.getNodeSearchCapacities(), equalTo(capacities));
+            assertThat(clusterInfo.getPerShardDemands(), equalTo(Map.of()));
         }
     }
 
@@ -547,6 +555,7 @@ public class InternalClusterInfoServiceRefreshTests extends ESTestCase {
                 final ClusterInfo clusterInfo = future.actionGet(10, TimeUnit.SECONDS);
                 assertThat(clusterInfo.getSearchCopyDemands(), equalTo(demands));
                 assertThat(clusterInfo.getNodeSearchCapacities(), equalTo(capacities));
+                assertThat(clusterInfo.getPerShardDemands(), equalTo(Map.of()));
             } finally {
                 allowReturn.countDown();
                 refreshThread.join(10_000);

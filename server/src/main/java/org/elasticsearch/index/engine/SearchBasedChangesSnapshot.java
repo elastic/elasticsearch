@@ -9,21 +9,19 @@
 
 package org.elasticsearch.index.engine;
 
+import org.apache.lucene.document.LongPoint;
+import org.apache.lucene.index.DocValuesSkipper;
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.FieldInfos;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.NumericDocValues;
+import org.apache.lucene.index.PointValues;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
-import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
-import org.apache.lucene.search.Sort;
-import org.apache.lucene.search.SortField;
-import org.apache.lucene.search.TopDocs;
-import org.apache.lucene.search.TopFieldCollectorManager;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.core.IOUtils;
@@ -49,6 +47,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public abstract class SearchBasedChangesSnapshot implements Translog.Snapshot, Closeable {
     public static final int DEFAULT_BATCH_SIZE = 1024;
 
+    /**
+     * Each scan of the index collects this many batches worth of sequence numbers. A scan reads a
+     * large part of a segment when the index sort is unrelated to {@code _seq_no}, so fewer and
+     * larger scans cost less than many small ones.
+     */
+    private static final int SCAN_WINDOW_FACTOR = 8;
+    private static final int MAX_EMPTY_WINDOW_GROWTH = 16;
+
     private final IndexSettings indexSettings;
     private final IndexSearcher indexSearcher;
     private final ValueFetcher sourceMetadataFetcher;
@@ -61,8 +67,14 @@ public abstract class SearchBasedChangesSnapshot implements Translog.Snapshot, C
 
     private final boolean accessStats;
     private final int totalHits;
-    private FieldDoc afterDoc;
     private long lastSeenSeqNo;
+
+    private final long maxSeqNoToScan;
+    private final long scanWindowSize;
+    private long nextWindowStart;
+    private boolean windowsExhausted;
+    private SeqNoBatchCollector.SeqNoBatch scanWindow;
+    private int scanWindowPosition;
 
     /**
      * Constructs a new snapshot for fetching changes within a sequence number range.
@@ -110,6 +122,9 @@ public abstract class SearchBasedChangesSnapshot implements Translog.Snapshot, C
         long requestingSize = (toSeqNo - fromSeqNo == Long.MAX_VALUE) ? Long.MAX_VALUE : (toSeqNo - fromSeqNo + 1L);
         this.searchBatchSize = (int) Math.min(requestingSize, searchBatchSize);
 
+        this.scanWindowSize = (long) this.searchBatchSize * SCAN_WINDOW_FACTOR;
+        this.nextWindowStart = fromSeqNo;
+        this.maxSeqNoToScan = Math.min(toSeqNo, maxIndexedSeqNo(indexSearcher));
         this.accessStats = accessStats;
         this.totalHits = accessStats ? indexSearcher.count(rangeQuery(indexSettings, fromSeqNo, toSeqNo)) : -1;
         this.sourceMetadataFetcher = createSourceMetadataValueFetcher(mapperService, indexSearcher);
@@ -210,24 +225,70 @@ public abstract class SearchBasedChangesSnapshot implements Translog.Snapshot, C
     }
 
     /**
-     * Retrieves the next batch of top documents based on the sequence range.
+     * Retrieves the next batch of at most {@code searchBatchSize} documents, ordered by sequence
+     * number and then by doc id. Documents with the same sequence number can be split across two
+     * batches, so callers must skip repeated sequence numbers.
      *
-     * @return TopDocs instance containing the documents in the current batch.
+     * @return the next batch, which is empty when there are no more documents in the requested
+     *         range.
      */
-    protected TopDocs nextTopDocs() throws IOException {
-        Query rangeQuery = rangeQuery(indexSettings, Math.max(fromSeqNo, lastSeenSeqNo), toSeqNo);
-        SortField sortBySeqNo = new SortField(SeqNoFieldMapper.NAME, SortField.Type.LONG);
-
-        TopFieldCollectorManager collectorManager = new TopFieldCollectorManager(new Sort(sortBySeqNo), searchBatchSize, afterDoc, 0);
-        TopDocs results = indexSearcher.search(rangeQuery, collectorManager);
-
-        if (results.scoreDocs.length > 0) {
-            afterDoc = (FieldDoc) results.scoreDocs[results.scoreDocs.length - 1];
+    protected SeqNoBatchCollector.SeqNoBatch nextBatch() throws IOException {
+        if (scanWindow == null || scanWindowPosition == scanWindow.size()) {
+            scanWindow = scanNextWindow();
+            scanWindowPosition = 0;
         }
-        for (int i = 0; i < results.scoreDocs.length; i++) {
-            results.scoreDocs[i].shardIndex = i;
+        int length = Math.min(searchBatchSize, scanWindow.size() - scanWindowPosition);
+        SeqNoBatchCollector.SeqNoBatch batch = scanWindow.slice(scanWindowPosition, length);
+        scanWindowPosition += length;
+        return batch;
+    }
+
+    /**
+     * Collects all documents in the next tight range of sequence numbers. Ranges that hold no
+     * documents, because of gaps in the history, are skipped by widening the range.
+     */
+    private SeqNoBatchCollector.SeqNoBatch scanNextWindow() throws IOException {
+        long windowSize = scanWindowSize;
+        while (windowsExhausted == false && nextWindowStart <= maxSeqNoToScan) {
+            long windowEnd = maxSeqNoToScan - nextWindowStart < windowSize ? maxSeqNoToScan : nextWindowStart + windowSize - 1;
+            Query rangeQuery = rangeQuery(indexSettings, nextWindowStart, windowEnd);
+            SeqNoBatchCollector.SeqNoBatch window = indexSearcher.search(rangeQuery, SeqNoBatchCollector.manager());
+            windowsExhausted = windowEnd >= maxSeqNoToScan;
+            nextWindowStart = windowEnd + 1;
+            if (window.size() > 0) {
+                return window;
+            }
+            windowSize = Math.min(windowSize * 2, scanWindowSize * MAX_EMPTY_WINDOW_GROWTH);
         }
-        return results;
+        return SeqNoBatchCollector.SeqNoBatch.EMPTY;
+    }
+
+    /**
+     * The largest {@code _seq_no} in the index, which bounds how far windows must be scanned.
+     * Falls back to {@link Long#MAX_VALUE} when the index has no statistics for the field.
+     * An index with no sequence numbers returns {@code -1}.
+     */
+    private static long maxIndexedSeqNo(IndexSearcher searcher) throws IOException {
+        long max = -1;
+        for (LeafReaderContext leaf : searcher.getLeafContexts()) {
+            LeafReader reader = leaf.reader();
+            DocValuesSkipper skipper = reader.getDocValuesSkipper(SeqNoFieldMapper.NAME);
+            if (skipper != null) {
+                if (skipper.docCount() > 0) {
+                    max = Math.max(max, skipper.maxValue());
+                }
+                continue;
+            }
+            PointValues points = reader.getPointValues(SeqNoFieldMapper.NAME);
+            if (points != null) {
+                if (points.size() > 0) {
+                    max = Math.max(max, LongPoint.decodeDimension(points.getMaxPackedValue(), 0));
+                }
+                continue;
+            }
+            return Long.MAX_VALUE;
+        }
+        return max;
     }
 
     /**

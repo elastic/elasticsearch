@@ -119,6 +119,8 @@ Select a size per zone of twice the heap you need, because [heap should be no mo
 
 On [{{serverless-full}}](docs-content://deploy-manage/deploy/elastic-cloud/serverless.md) you do not choose nodes, heap, or cores. Capacity is managed for you, and a project is scaled from the search load it sees, which currently does not take data federation into account. To follow this guide, [create an {{es-serverless}} project](docs-content://deploy-manage/deploy/elastic-cloud/create-serverless-project.md), which is the only type that offers [Minimum Search VCUs](docs-content://deploy-manage/deploy/elastic-cloud/project-settings.md#minimum-search-vcus), a floor on search capacity. Raise it ahead of an expected increase in query load and lower it afterwards, because you are billed for at least that many [Search VCUs](docs-content://deploy-manage/cloud-organization/billing/elasticsearch-billing-dimensions.md#elasticsearch-billing-information-about-the-vcu-types-search-ingest-and-ml) while it is set.
 
+Raising Minimum Search VCUs first moves the project to larger search nodes, then adds search nodes. Beyond that point it adds nodes rather than heap per node, so it raises how many queries can run at once rather than how much one query can hold in memory. A compressed CSV, TSV, or NDJSON file cannot be split, so each one is read on a single node. Splitting large compressed text into more, smaller files lets more nodes share the read.
+
 You can also run federated queries from the other project types, but their capacity follows their own configuration, and data federation is not currently one of the factors in it.
 
 ## Reduce query time [performance]

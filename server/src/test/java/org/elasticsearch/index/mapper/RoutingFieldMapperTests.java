@@ -9,7 +9,6 @@
 
 package org.elasticsearch.index.mapper;
 
-import org.apache.lucene.document.SortedSetDocValuesField;
 import org.apache.lucene.document.column.BinaryColumn;
 import org.apache.lucene.document.column.Column;
 import org.apache.lucene.document.column.ObjectTupleCursor;
@@ -17,17 +16,14 @@ import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.index.LeafReaderContext;
-import org.apache.lucene.search.BooleanClause;
-import org.apache.lucene.search.BooleanQuery;
-import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MultiTermQuery;
 import org.apache.lucene.search.Query;
-import org.apache.lucene.search.ScoreMode;
-import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.metadata.MappingMetadata;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
@@ -240,7 +236,7 @@ public class RoutingFieldMapperTests extends MetadataMapperTestCase {
                         assertSame(desc + " (two builds should return the same singleton)", first, second);
                         assertSame(
                             desc + " (build must match InstancesLookup)",
-                            RoutingFieldMapper.InstancesLookup.lookup(required, docValues),
+                            RoutingFieldMapper.InstancesLookup.lookup(required, docValues, requiredByDefault),
                             first
                         );
                     }
@@ -276,6 +272,63 @@ public class RoutingFieldMapperTests extends MetadataMapperTestCase {
                 assertEquals(List.of("abcd"), valueFetcher.fetchValues(Source.empty(XContentType.JSON), 0, new ArrayList<>()));
             }
         );
+    }
+
+    /**
+     * A slice-enabled index requires routing by default, but that is a property of the index settings, not of the mapping: the
+     * default is not written to the mapping source, so a plain index with the same fields has the same source and, in the cluster
+     * state, shares the {@link MappingMetadata} instance by the hash of that source. The shared instance must say what the source
+     * says, and {@link IndexMetadata#isRoutingRequired()} adds the settings (see
+     * https://github.com/elastic/elasticsearch/issues/167192).
+     */
+    public void testSliceEnabledRequiresRoutingThroughIndexMetadata() throws Exception {
+        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+
+        Settings sliced = Settings.builder().put(getIndexSettings()).put(IndexSettings.SLICE_ENABLED.getKey(), true).build();
+        DocumentMapper slicedMapper = createMapperService(sliced, mapping(b -> b.startObject("field").field("type", "keyword").endObject()))
+            .documentMapper();
+        DocumentMapper plainMapper = createMapperService(mapping(b -> b.startObject("field").field("type", "keyword").endObject()))
+            .documentMapper();
+        assertTrue(slicedMapper.routingFieldMapper().required());
+        assertFalse(plainMapper.routingFieldMapper().required());
+
+        // the default is not written, so the sources, and with them the hashes that share mappings across indices, are the same
+        assertThat(slicedMapper.mappingSource().string(), not(containsString("_routing")));
+        assertThat(slicedMapper.mappingSource(), equalTo(plainMapper.mappingSource()));
+
+        // the mapping metadata says what the source says, whether built from the mapper or read back from the source alone
+        MappingMetadata slicedMapping = new MappingMetadata(slicedMapper);
+        assertFalse(slicedMapping.routingRequired());
+        assertFalse(new MappingMetadata(slicedMapper.mappingSource()).routingRequired());
+        assertThat(slicedMapping, equalTo(new MappingMetadata(plainMapper)));
+
+        // the index metadata adds the settings, also for a mapping instance shared with a plain index
+        assertTrue(indexMetadata("sliced", sliced, slicedMapping).isRoutingRequired());
+        assertFalse(indexMetadata("plain", getIndexSettings(), slicedMapping).isRoutingRequired());
+    }
+
+    /**
+     * Routing required explicitly in the mapping is written to the source and is what the mapping metadata says, with or without
+     * the slice setting.
+     */
+    public void testExplicitRequiredRoutingIsInSource() throws Exception {
+        Settings settings = getIndexSettings();
+        if (SliceIndexing.SLICE_FEATURE_FLAG.isEnabled() && randomBoolean()) {
+            settings = Settings.builder().put(settings).put(IndexSettings.SLICE_ENABLED.getKey(), true).build();
+        }
+        DocumentMapper mapper = createMapperService(
+            settings,
+            topMapping(b -> b.startObject("_routing").field("required", true).endObject())
+        ).documentMapper();
+        assertTrue(mapper.routingFieldMapper().required());
+        MappingMetadata mapping = new MappingMetadata(mapper);
+        assertThat(mapping.routingRequired(), equalTo(IndexSettings.SLICE_ENABLED.get(settings) == false));
+        assertThat(mapping, equalTo(new MappingMetadata(mapper.mappingSource())));
+        assertTrue(indexMetadata("index", settings, mapping).isRoutingRequired());
+    }
+
+    private static IndexMetadata indexMetadata(String name, Settings settings, MappingMetadata mapping) {
+        return IndexMetadata.builder(name).settings(settings).numberOfShards(1).numberOfReplicas(0).putMapping(mapping).build();
     }
 
     public void testSliceEnabledWritesRoutingOnNestedDocuments() throws Exception {
@@ -368,66 +421,6 @@ public class RoutingFieldMapperTests extends MetadataMapperTestCase {
             assertNull(context.sliceFilter());
             context.setSliceSelection(SliceSelection.of(List.of("s1")));
             assertEquals(0, searcher.count(context.sliceFilter()));
-        });
-    }
-
-    /**
-     * The slice filter targets {@code _slice_key} so each segment answers it through the index sort instead of
-     * scanning {@code _routing} doc values laid out in hash order.
-     */
-    public void testSliceFilterUsesIndexSortScorer() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-
-        Settings settings = Settings.builder().put(getIndexSettings()).put(IndexSettings.SLICE_ENABLED.getKey(), true).build();
-        MapperService mapperService = createMapperService(settings, mapping(b -> {}));
-
-        withLuceneIndex(mapperService, iw -> {
-            for (String slice : List.of("s1", "s2", "s3")) {
-                for (int d = 0; d < 5; d++) {
-                    iw.addDocument(mapperService.documentMapper().parse(source(slice + d, b -> {}, slice)).rootDoc());
-                }
-            }
-        }, reader -> {
-            // the query cache would wrap the scorer supplier and hide its type
-            IndexSearcher searcher = new IndexSearcher(reader);
-            searcher.setQueryCache(null);
-            SearchExecutionContext context = createSearchExecutionContext(mapperService, searcher);
-
-            context.setSliceSelection(SliceSelection.of(List.of("s1")));
-            Query filter = context.sliceFilter();
-            assertEquals(
-                SortedSetDocValuesField.newSlowExactQuery(SliceIndexing.SLICE_KEY_FIELD_NAME, SliceIndexing.encodeSliceKey("s1")),
-                filter
-            );
-            assertEquals(5, searcher.count(filter));
-
-            Weight weight = searcher.createWeight(searcher.rewrite(filter), ScoreMode.COMPLETE_NO_SCORES, 1f);
-            assertFalse(reader.leaves().isEmpty());
-            for (LeafReaderContext leaf : reader.leaves()) {
-                // the skipper scorer supplier is package-private in Lucene, the query returns an anonymous subclass of it
-                assertThat(weight.scorerSupplier(leaf).getClass().getSuperclass().getSimpleName(), equalTo("SortedSkipperScorerSupplier"));
-            }
-
-            // several slices become one exact query per slice
-            context.setSliceSelection(SliceSelection.of(List.of("s1", "s3")));
-            assertEquals(
-                new ConstantScoreQuery(
-                    new BooleanQuery.Builder().add(
-                        SortedSetDocValuesField.newSlowExactQuery(SliceIndexing.SLICE_KEY_FIELD_NAME, SliceIndexing.encodeSliceKey("s1")),
-                        BooleanClause.Occur.SHOULD
-                    )
-                        .add(
-                            SortedSetDocValuesField.newSlowExactQuery(
-                                SliceIndexing.SLICE_KEY_FIELD_NAME,
-                                SliceIndexing.encodeSliceKey("s3")
-                            ),
-                            BooleanClause.Occur.SHOULD
-                        )
-                        .build()
-                ),
-                context.sliceFilter()
-            );
-            assertEquals(10, searcher.count(context.sliceFilter()));
         });
     }
 

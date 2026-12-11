@@ -224,11 +224,22 @@ public final class ListingWalkHarness implements StorageProvider {
     volatile String nullListChildrenContaining;
     boolean childrenUnsupported;
     boolean listsInKeyOrder = true;
+    /** Page size for {@link #listObjectsPage}. Walk tests keep {@link #LIST_PAGE_SIZE}; paged-discovery tests use 2. */
+    final int listPageSize;
+    /** When true, a non-null token throws so a refill can exercise a clean listing failure. */
+    volatile boolean failListObjectsPageOnResume;
+    /** When set, a token equal to this value throws {@code invalid listing token}. */
+    volatile String failListObjectsPageToken;
 
     public ListingWalkHarness(List<StorageEntry> allEntries) {
+        this(allEntries, LIST_PAGE_SIZE);
+    }
+
+    public ListingWalkHarness(List<StorageEntry> allEntries, int listPageSize) {
         List<StorageEntry> sorted = new ArrayList<>(allEntries);
         sorted.sort(Comparator.comparing(e -> e.path().toString()));
         this.allEntries = List.copyOf(sorted);
+        this.listPageSize = listPageSize;
     }
 
     public int requestCount() {
@@ -878,7 +889,7 @@ public final class ListingWalkHarness implements StorageProvider {
         }
         for (Map.Entry<String, String> binding : bindings.entrySet()) {
             List<PartitionFilterHint> forKey = PartitionValueMatcher.hintsFor(binding.getKey(), hints);
-            if (forKey.isEmpty() == false && PartitionValueMatcher.keepsIsolated(binding.getValue(), forKey) == false) {
+            if (forKey.isEmpty() == false && PartitionValueMatcher.keepsIsolated(binding.getValue(), forKey, null) == false) {
                 return false;
             }
         }
@@ -980,6 +991,65 @@ public final class ListingWalkHarness implements StorageProvider {
                 listObjectsInFlight.decrementAndGet();
             }
         }
+    }
+
+    /** Prefix listing is always recursive, like S3; {@code recursive} is ignored. */
+    @Override
+    public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, @Nullable String token) throws IOException {
+        String p = withTrailingSlash(dir.toString());
+        listedPrefixes.add(p);
+        listObjectsRequests.incrementAndGet();
+        listObjectPages.incrementAndGet();
+        if (failListObjectsContaining != null && p.contains(failListObjectsContaining)) {
+            delayListObjects(p, true);
+            if (failListObjectsUnavailable) {
+                throw new ExternalUnavailableException(Condition.STORE_UNAVAILABLE, StoragePath.NONE, "HTTP 503", "", false, 0L);
+            }
+            if (failListObjectsRuntime) {
+                throw new RuntimeException("injected listing failure");
+            }
+            throw new IOException("injected listing failure");
+        }
+        if (failListObjectsPageOnResume && token != null) {
+            throw new IOException("invalid listing token");
+        }
+        if (failListObjectsPageToken != null && failListObjectsPageToken.equals(token)) {
+            throw new IOException("invalid listing token");
+        }
+        delayListObjects(p, false);
+        List<StorageEntry> under = new ArrayList<>();
+        String nameLead = namePrefix == null ? "" : namePrefix;
+        for (StorageEntry e : allEntries) {
+            String path = e.path().toString();
+            if (path.startsWith(p) == false) {
+                continue;
+            }
+            if (nameLead.isEmpty() == false) {
+                String relative = path.substring(p.length());
+                if (relative.startsWith(nameLead) == false) {
+                    continue;
+                }
+            }
+            under.add(e);
+        }
+        int start = 0;
+        if (token != null) {
+            try {
+                start = Integer.parseInt(token);
+            } catch (NumberFormatException e) {
+                throw new IOException("invalid listing token");
+            }
+            if (start < 0 || start > under.size()) {
+                throw new IOException("invalid listing token");
+            }
+        }
+        int end = Math.min(under.size(), start + listPageSize);
+        List<StorageEntry> page = List.copyOf(under.subList(start, end));
+        for (StorageEntry e : page) {
+            enumeratedFiles.add(e.path().toString());
+        }
+        String next = end < under.size() ? Integer.toString(end) : null;
+        return new ListingPage(page, next);
     }
 
     @Override

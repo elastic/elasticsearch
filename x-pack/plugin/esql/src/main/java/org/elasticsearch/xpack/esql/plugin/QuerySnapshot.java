@@ -45,7 +45,7 @@ final class QuerySnapshot {
      * @param shards        the reader of each shard it holds, and the node that holds it
      * @param totalShards   the shards the point in time targeted
      * @param skippedShards the shards can_match skipped, which have no reader
-     * @param owner         the thread context of the user who runs the query, who closes it
+     * @param owner         the thread context of the user who runs the query, who renews and closes it
      */
     QuerySnapshot(
         BytesReference pointInTimeId,
@@ -125,9 +125,13 @@ final class QuerySnapshot {
     }
 
     /**
-     * Whether the caller is the first to close it.
+     * Whether the caller is the first to close it. It's no longer renewed once closed.
      */
     boolean markClosed() {
         return closed.compareAndSet(false, true);
+    }
+
+    boolean isClosed() {
+        return closed.get();
     }
 }

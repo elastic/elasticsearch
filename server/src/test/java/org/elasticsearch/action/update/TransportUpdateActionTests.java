@@ -10,8 +10,18 @@
 package org.elasticsearch.action.update;
 
 import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.DocWriteRequest;
+import org.elasticsearch.action.DocWriteResponse;
 import org.elasticsearch.action.IndicesRequest;
 import org.elasticsearch.action.UnavailableShardsException;
+import org.elasticsearch.action.bulk.BulkItemResponse;
+import org.elasticsearch.action.bulk.BulkRequest;
+import org.elasticsearch.action.bulk.BulkResponse;
+import org.elasticsearch.action.delete.DeleteRequest;
+import org.elasticsearch.action.delete.DeleteResponse;
+import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.action.index.IndexResponse;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.AutoCreateIndex;
 import org.elasticsearch.action.support.PlainActionFuture;
@@ -24,6 +34,7 @@ import org.elasticsearch.cluster.block.ClusterBlock;
 import org.elasticsearch.cluster.block.ClusterBlockException;
 import org.elasticsearch.cluster.block.ClusterBlockLevel;
 import org.elasticsearch.cluster.block.ClusterBlocks;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
@@ -37,13 +48,22 @@ import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.ShardRoutingState;
 import org.elasticsearch.cluster.routing.TestShardRouting;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.IndexService;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.get.GetResult;
+import org.elasticsearch.index.mapper.MapperService;
+import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.shard.IllegalIndexShardStateException;
+import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.EmptySystemIndices;
@@ -54,17 +74,26 @@ import org.elasticsearch.snapshots.ShardRestoringException;
 import org.elasticsearch.snapshots.Snapshot;
 import org.elasticsearch.snapshots.SnapshotId;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.RandomObjects;
+import org.elasticsearch.test.ReachabilityChecker;
 import org.elasticsearch.test.transport.CapturingTransport;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.ConnectTransportException;
+import org.elasticsearch.transport.RequestHandlerRegistry;
+import org.elasticsearch.transport.TestTransportChannel;
 import org.elasticsearch.transport.TransportException;
+import org.elasticsearch.transport.TransportResponse;
 import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentType;
 import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.BeforeClass;
 
+import java.io.IOException;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -73,12 +102,18 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 
 import static org.elasticsearch.action.DocWriteResponse.Result.NOT_FOUND;
 import static org.elasticsearch.test.ClusterServiceUtils.createClusterService;
 import static org.elasticsearch.test.ClusterServiceUtils.setState;
 import static org.hamcrest.core.IsEqual.equalTo;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 // This test suite mocks out a fair amount of TransportUpdateAction behavior because it was ported from a
 // more generic superclass (TransportInstancesSingleOperationActionTests) that only had a single subclass.
@@ -95,6 +130,18 @@ public class TransportUpdateActionTests extends ESTestCase {
     private TransportService transportService;
 
     private static UpdateResponse RESPONSE = new UpdateResponse(new ShardId("index", "index_uuid", 0), "id", -2, 0, 0, NOT_FOUND);
+
+    /**
+     * The shard the update targets. The handler looks the shard up by this id, but no check depends on the particular value. The
+     * response has to carry it through from the bulk's reply.
+     */
+    private final ShardId shardId = new ShardId(randomIndexName(), randomUUID(), between(0, 10));
+
+    /**
+     * The id of the document the update targets. No check depends on the particular value, but the response has to carry it through
+     * from the bulk's reply.
+     */
+    private final String docId = randomIdentifier();
 
     class TestTransportUpdateAction extends TransportUpdateAction {
         TestTransportUpdateAction() {
@@ -442,6 +489,142 @@ public class TransportUpdateActionTests extends ESTestCase {
         assertThat(transport.capturedRequests().length, equalTo(0));
     }
 
+    /**
+     * When an update doesn't ask for {@code _source}, the source map should no longer be reachable while the nested bulk is held.
+     */
+    public void testUpdateWithoutSourceDoesNotRetainTheMap() throws Exception {
+        final XContentType contentType = randomContentType();
+        final SampleDocument document = new SampleDocument(contentType);
+        final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
+        final InFlightUpdate update = startUpdate(updateRequest(), () -> updatedResult(document, contentType, reachabilityChecker));
+
+        final InFlightBulk bulk = update.awaitBulk();
+        reachabilityChecker.ensureUnreachable();
+        update.completeWithIndex(bulk);
+
+        assertNull(update.awaitResponse().getGetResult());
+    }
+
+    /**
+     * When an update asks for an unfiltered {@code _source: true}, the source map should no longer be reachable while the nested
+     * bulk is held, and the response source should be the bytes the update sent to the bulk.
+     */
+    public void testUnfilteredSourceUpdateReturnsIndexedBytesWithoutRetainingTheMap() throws Exception {
+        final XContentType contentType = randomContentType();
+        final SampleDocument document = new SampleDocument(contentType);
+        final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
+        final UpdateRequest request = updateRequest().fetchSource(true);
+        final InFlightUpdate update = startUpdate(request, () -> updatedResult(document, contentType, reachabilityChecker));
+
+        final InFlightBulk bulk = update.awaitBulk();
+        reachabilityChecker.ensureUnreachable();
+        update.completeWithIndex(bulk);
+
+        assertThat(update.awaitResponse().getGetResult().internalSourceRef(), equalTo(document.bytes()));
+    }
+
+    /**
+     * When an update asks for a filtered {@code _source}, the source map should still be reachable while the nested bulk is held. The
+     * response source should match the filter applied to the original document even though the bulk replaced the item's source before
+     * completing. The map should no longer be reachable after the response is built.
+     */
+    public void testFilteredUpdateKeepsTheMapOnlyUntilTheResponseIsBuilt() throws Exception {
+        final XContentType contentType = randomContentType();
+        final SampleDocument document = new SampleDocument(contentType);
+        final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
+        final UpdateRequest request = filteredUpdateRequest(document);
+        final InFlightUpdate update = startUpdate(request, () -> updatedResult(document, contentType, reachabilityChecker));
+
+        final InFlightBulk bulk = update.awaitBulk();
+        reachabilityChecker.checkReachable();
+        final IndexRequest bulkItem = (IndexRequest) bulk.request().requests().get(0);
+        bulkItem.source(sourceBytes(Map.of("rewritten_by_bulk", randomAlphaOfLength(8)), contentType), contentType);
+        update.completeWithIndex(bulk);
+
+        final Map<String, Object> expected = parse(expectedFilteredSource(request, document, contentType), contentType);
+        assertThat("the filter should leave something to compare", expected.isEmpty(), equalTo(false));
+        assertThat(parse(update.awaitResponse().getGetResult().internalSourceRef(), contentType), equalTo(expected));
+        reachabilityChecker.ensureUnreachable();
+    }
+
+    /**
+     * When a delete doesn't ask for {@code _source}, the source map should no longer be reachable while the nested bulk is held, and the
+     * response should have no get result.
+     */
+    public void testDeleteWithoutSourceDoesNotRetainTheMap() throws Exception {
+        final XContentType contentType = randomContentType();
+        final SampleDocument document = new SampleDocument(contentType);
+        final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
+        final InFlightUpdate update = startUpdate(updateRequest(), () -> deletedResult(document, contentType, reachabilityChecker));
+
+        final InFlightBulk bulk = update.awaitBulk();
+        reachabilityChecker.ensureUnreachable();
+        update.completeWithDelete(bulk);
+
+        assertNull(update.awaitResponse().getGetResult());
+    }
+
+    /**
+     * When a delete turns {@code _source} off but still carries includes or excludes, the source map should no longer be reachable
+     * while the nested bulk is held, and the response should have no get result.
+     */
+    public void testDeleteWithSourceDisabledAndIncludesDoesNotRetainTheMap() throws Exception {
+        final XContentType contentType = randomContentType();
+        final SampleDocument document = new SampleDocument(contentType);
+        final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
+        final UpdateRequest request = filteredUpdateRequest(document).fetchSource(false);
+        final InFlightUpdate update = startUpdate(request, () -> deletedResult(document, contentType, reachabilityChecker));
+
+        final InFlightBulk bulk = update.awaitBulk();
+        reachabilityChecker.ensureUnreachable();
+        update.completeWithDelete(bulk);
+
+        assertNull(update.awaitResponse().getGetResult());
+    }
+
+    /**
+     * When a delete asks for an unfiltered {@code _source: true}, the source map should no longer be reachable while the nested bulk is
+     * held, and the response should have a get result with no source.
+     */
+    public void testDeleteWithUnfilteredSourceDoesNotRetainTheMap() throws Exception {
+        final XContentType contentType = randomContentType();
+        final SampleDocument document = new SampleDocument(contentType);
+        final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
+        final InFlightUpdate update = startUpdate(
+            updateRequest().fetchSource(true),
+            () -> deletedResult(document, contentType, reachabilityChecker)
+        );
+
+        final InFlightBulk bulk = update.awaitBulk();
+        reachabilityChecker.ensureUnreachable();
+        update.completeWithDelete(bulk);
+
+        final GetResult getResult = update.awaitResponse().getGetResult();
+        assertNotNull(getResult);
+        assertNull(getResult.internalSourceRef());
+    }
+
+    /**
+     * When a delete asks for a filtered {@code _source}, the source map should still be reachable while the nested bulk is held.
+     * The response source should match the filter applied to the original document, and the map should no longer be
+     * reachable after the response is built.
+     */
+    public void testFilteredDeleteKeepsTheMapOnlyUntilTheResponseIsBuilt() throws Exception {
+        final XContentType contentType = randomContentType();
+        final SampleDocument document = new SampleDocument(contentType);
+        final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
+        final UpdateRequest request = filteredUpdateRequest(document);
+        final InFlightUpdate update = startUpdate(request, () -> deletedResult(document, contentType, reachabilityChecker));
+
+        final InFlightBulk bulk = update.awaitBulk();
+        reachabilityChecker.checkReachable();
+        update.completeWithDelete(bulk);
+
+        final Map<String, Object> expected = parse(expectedFilteredSource(request, document, contentType), contentType);
+        assertThat(parse(update.awaitResponse().getGetResult().internalSourceRef(), contentType), equalTo(expected));
+        reachabilityChecker.ensureUnreachable();
+    }
+
     private static IllegalIndexShardStateException shardRecoveringException(ShardId shardId) {
         return new IllegalIndexShardStateException(shardId, IndexShardState.RECOVERING, "operation only allowed when started");
     }
@@ -487,5 +670,276 @@ public class TransportUpdateActionTests extends ESTestCase {
             )
             .putCustom(RestoreInProgress.TYPE, restoreInProgress)
             .build();
+    }
+
+    private static XContentType randomContentType() {
+        return randomFrom(XContentType.JSON, XContentType.SMILE, XContentType.CBOR, XContentType.YAML);
+    }
+
+    /**
+     * An update request as the coordinating step would send it to the shard-level handler. These tests call the handler directly, so
+     * nothing has resolved the concrete index or picked the shard, and this sets both directly. The handler looks up the index service and
+     * shard by the shard id, and names the response's get result after the concrete index.
+     */
+    private UpdateRequest updateRequest() {
+        final UpdateRequest request = new UpdateRequest(shardId.getIndexName(), docId);
+        request.shardId = shardId;
+        request.concreteIndex(shardId.getIndexName());
+        return request;
+    }
+
+    /**
+     * An update request asking for a filtered {@code _source}, with includes, excludes or both picked at random from the document's
+     * top-level fields. Any of the three is a filtered {@code _source} and none changes what the tests expect. The filter always leaves
+     * at least one field, so the filtered source is never empty.
+     */
+    private UpdateRequest filteredUpdateRequest(SampleDocument document) {
+        final boolean withIncludes = randomBoolean();
+        final boolean withExcludes = withIncludes == false || randomBoolean();
+        final String[] includes = withIncludes ? document.randomIncludes() : Strings.EMPTY_ARRAY;
+        final String[] excludes = withExcludes ? document.randomExcludes(includes) : Strings.EMPTY_ARRAY;
+        return updateRequest().fetchSource(includes, excludes);
+    }
+
+    private static BytesReference sourceBytes(Map<String, Object> source, XContentType contentType) throws IOException {
+        try (XContentBuilder builder = XContentBuilder.builder(contentType.xContent())) {
+            builder.map(source);
+            return BytesReference.bytes(builder);
+        }
+    }
+
+    private static Map<String, Object> parse(BytesReference source, XContentType contentType) {
+        return XContentHelper.convertToMap(source, true, contentType).v2();
+    }
+
+    /**
+     * The {@code _source} a filtered response should carry, which is {@code request}'s filter applied to the original document by the
+     * same {@link UpdateHelper#extractGetResult} the action uses. It builds a new copy of the document, so the test never holds the map
+     * the action is working on. Only the source is read from the result, so the seq no, primary term and version don't matter.
+     */
+    private BytesReference expectedFilteredSource(UpdateRequest request, SampleDocument document, XContentType contentType) {
+        return UpdateHelper.extractGetResult(
+            request,
+            shardId.getIndexName(),
+            MappingLookup.EMPTY,
+            randomNonNegativeLong(),
+            randomLongBetween(1, Long.MAX_VALUE),
+            randomLongBetween(1, Long.MAX_VALUE),
+            document.build(),
+            contentType,
+            null
+        ).internalSourceRef();
+    }
+
+    /**
+     * An update result like the one {@link UpdateHelper#prepare} returns, with its source map registered with {@code checker}. The map
+     * is parsed fresh from the document, so the result is the only thing holding it and the checker can tell whether the action still
+     * does. The index request carries the document's bytes, which are the copy the action uses once the write is done.
+     */
+    private UpdateHelper.Result updatedResult(SampleDocument document, XContentType contentType, ReachabilityChecker checker) {
+        final IndexRequest indexRequest = new IndexRequest(shardId.getIndexName()).id(docId).source(document.bytes(), contentType);
+        return new UpdateHelper.Result(indexRequest, DocWriteResponse.Result.UPDATED, checker.register(document.build()), contentType);
+    }
+
+    /**
+     * A delete result registered with {@code checker} the same way as {@link #updatedResult}. A delete request carries no source, so
+     * here the map is the only copy of the document.
+     */
+    private UpdateHelper.Result deletedResult(SampleDocument document, XContentType contentType, ReachabilityChecker checker) {
+        final DeleteRequest deleteRequest = new DeleteRequest(shardId.getIndexName()).id(docId);
+        return new UpdateHelper.Result(deleteRequest, DocWriteResponse.Result.DELETED, checker.register(document.build()), contentType);
+    }
+
+    /**
+     * Drives the shard-level handler of a real {@link TransportUpdateAction} on a write thread. {@code UpdateHelper.prepare} hands out a
+     * fresh result from the factory on every call, so the test itself never holds the source map.
+     */
+    private InFlightUpdate startUpdate(UpdateRequest request, Supplier<UpdateHelper.Result> resultFactory) throws Exception {
+        final InFlightUpdate inFlight = new InFlightUpdate();
+
+        // The real UpdateHelper needs a live shard and engine to look the document up, so it's stubbed to return the scenario's result.
+        // The result is built per call because a fixed return value would keep the map reachable from the stub.
+        final UpdateHelper updateHelper = mock(UpdateHelper.class, withSettings().stubOnly());
+        when(updateHelper.prepare(any(), any(), any(), any(), any())).thenAnswer(invocation -> resultFactory.get());
+
+        // A real IndexShard, IndexService and MapperService need a started node, so they're mocks that expose only the calls
+        // TransportUpdateAction makes. The settings, metadata and mapping lookup they return are real.
+        final IndexMetadata indexMetadata = IndexMetadata.builder(shardId.getIndexName())
+            .settings(indexSettings(IndexVersion.current(), 1, 0))
+            .build();
+        final MapperService mapperService = mock(MapperService.class, withSettings().stubOnly());
+        when(mapperService.mappingLookup()).thenReturn(MappingLookup.EMPTY);
+        final IndexShard indexShard = mock(IndexShard.class, withSettings().stubOnly());
+        when(indexShard.mapperService()).thenReturn(mapperService);
+        doAnswer(invocation -> {
+            invocation.<ActionListener<Void>>getArgument(0).onResponse(null);
+            return null;
+        }).when(indexShard).ensureMutable(any(), anyBoolean(), any());
+        final IndexService indexService = mock(IndexService.class, withSettings().stubOnly());
+        when(indexService.getShard(shardId.getId())).thenReturn(indexShard);
+        when(indexService.getIndexSettings()).thenReturn(new IndexSettings(indexMetadata, Settings.EMPTY));
+        when(indexService.getMetadata()).thenReturn(indexMetadata);
+        final IndicesService indicesService = mock(IndicesService.class, withSettings().stubOnly());
+        when(indicesService.indexServiceSafe(shardId.getIndex())).thenReturn(indexService);
+
+        // The nested bulk is where the update is "in flight", so the client holds its listener until the test completes it. This is a
+        // NodeClient subclass because a Mockito mock keeps the arguments of its last call, which would keep the listener, and the source
+        // map it can reach, alive for the whole test.
+        final NodeClient client = new NodeClient(Settings.EMPTY, THREAD_POOL, projectResolver) {
+            @Override
+            public void bulk(BulkRequest request, ActionListener<BulkResponse> listener) {
+                inFlight.bulkStarted.onResponse(new InFlightBulk(request, listener));
+            }
+        };
+
+        final MyResolver resolver = new MyResolver();
+        final TransportUpdateAction action = new TransportUpdateAction(
+            THREAD_POOL,
+            clusterService,
+            projectResolver,
+            transportService,
+            updateHelper,
+            new ActionFilters(new HashSet<>()),
+            resolver,
+            indicesService,
+            new AutoCreateIndex(
+                Settings.EMPTY,
+                new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS),
+                resolver,
+                EmptySystemIndices.INSTANCE
+            ),
+            client
+        );
+
+        @SuppressWarnings("unchecked")
+        final RequestHandlerRegistry<UpdateRequest> shardHandler = (RequestHandlerRegistry<UpdateRequest>) transportService
+            .getRequestHandler(action.shardActionName);
+        // A failure before the bulk starts would otherwise only show up as a timeout in awaitBulk. Completing a PlainActionFuture twice is
+        // ignored, so a failure after the bulk has started leaves bulkStarted as it was.
+        shardHandler.processMessageReceived(request, new TestTransportChannel(ActionListener.wrap(inFlight.response::onResponse, e -> {
+            inFlight.bulkStarted.onFailure(e);
+            inFlight.response.onFailure(e);
+        })));
+        return inFlight;
+    }
+
+    /**
+     * Tracks an update that {@link #startUpdate} started, from when it hands its nested bulk to the client until it responds or fails.
+     * A test checks what TransportUpdateAction keeps reachable while the bulk is held, then answers the bulk and checks the update's
+     * response.
+     */
+    private final class InFlightUpdate {
+        private final PlainActionFuture<InFlightBulk> bulkStarted = new PlainActionFuture<>();
+        private final PlainActionFuture<TransportResponse> response = new PlainActionFuture<>();
+        // The bulk's reply carries these, so awaitResponse can check the update response passes them on.
+        private final long seqNo = randomNonNegativeLong();
+        private final long primaryTerm = randomLongBetween(1, Long.MAX_VALUE);
+        private final long version = randomLongBetween(1, Long.MAX_VALUE);
+
+        InFlightBulk awaitBulk() {
+            return safeGet(bulkStarted);
+        }
+
+        void completeWithIndex(InFlightBulk bulk) {
+            complete(bulk, DocWriteRequest.OpType.INDEX, new IndexResponse(shardId, docId, seqNo, primaryTerm, version, randomBoolean()));
+        }
+
+        void completeWithDelete(InFlightBulk bulk) {
+            complete(bulk, DocWriteRequest.OpType.DELETE, new DeleteResponse(shardId, docId, seqNo, primaryTerm, version, randomBoolean()));
+        }
+
+        private void complete(InFlightBulk bulk, DocWriteRequest.OpType opType, DocWriteResponse itemResponse) {
+            bulk.takeListener()
+                .onResponse(new BulkResponse(new BulkItemResponse[] { BulkItemResponse.success(0, opType, itemResponse) }, 0));
+        }
+
+        /** The update response, after checking that it and its get result, if any, carry what the bulk returned. */
+        UpdateResponse awaitResponse() {
+            final UpdateResponse updateResponse = (UpdateResponse) safeGet(response);
+            assertThat(updateResponse.getShardId(), equalTo(shardId));
+            assertThat(updateResponse.getId(), equalTo(docId));
+            assertThat(updateResponse.getSeqNo(), equalTo(seqNo));
+            assertThat(updateResponse.getPrimaryTerm(), equalTo(primaryTerm));
+            assertThat(updateResponse.getVersion(), equalTo(version));
+            final GetResult getResult = updateResponse.getGetResult();
+            if (getResult != null) {
+                assertThat(getResult.getIndex(), equalTo(shardId.getIndexName()));
+                assertThat(getResult.getId(), equalTo(docId));
+                assertThat(getResult.getSeqNo(), equalTo(seqNo));
+                assertThat(getResult.getPrimaryTerm(), equalTo(primaryTerm));
+                assertThat(getResult.getVersion(), equalTo(version));
+            }
+            return updateResponse;
+        }
+    }
+
+    /**
+     * The bulk request and listener that an update handed to the client, which the test holds to keep the update in flight. The listener
+     * is TransportUpdateAction's own callback, so while the test holds it the reachability checks see whatever that callback can reach
+     * (including the source map, if the action captured it).
+     */
+    private static final class InFlightBulk {
+        private final BulkRequest request;
+        private ActionListener<BulkResponse> listener;
+
+        InFlightBulk(BulkRequest request, ActionListener<BulkResponse> listener) {
+            this.request = request;
+            this.listener = listener;
+        }
+
+        BulkRequest request() {
+            return request;
+        }
+
+        /**
+         * Hands over the listener and drops this holder's reference to it, so completing the bulk doesn't leave the listener (and the map
+         * it could reach) alive for the rest of the test. A second call returns null.
+         */
+        ActionListener<BulkResponse> takeListener() {
+            final ActionListener<BulkResponse> taken = listener;
+            listener = null;
+            return taken;
+        }
+    }
+
+    /**
+     * A random document with at least two top-level fields. {@link #build()} parses the bytes again to make a new, equal map each time,
+     * so a test can keep a copy without holding the one under test.
+     */
+    private static final class SampleDocument {
+        private final XContentType contentType;
+        private final BytesReference bytes;
+        private final List<String> topLevelFields;
+
+        SampleDocument(XContentType contentType) {
+            this.contentType = contentType;
+            this.bytes = RandomObjects.randomSource(random(), contentType, 2);
+            this.topLevelFields = List.copyOf(build().keySet());
+        }
+
+        Map<String, Object> build() {
+            return parse(bytes, contentType);
+        }
+
+        BytesReference bytes() {
+            return bytes;
+        }
+
+        String[] randomIncludes() {
+            return randomNonEmptySubsetOf(topLevelFields).toArray(String[]::new);
+        }
+
+        /**
+         * One field to exclude, chosen so the filter always leaves something and, where it can, so the exclude removes a field. With two or
+         * more includes it takes one of them, leaving the rest. Otherwise it takes a field that isn't included, because excluding the only
+         * include would leave nothing.
+         */
+        String[] randomExcludes(String[] includes) {
+            final List<String> included = Arrays.asList(includes);
+            final List<String> candidates = included.size() > 1
+                ? included
+                : topLevelFields.stream().filter(field -> included.contains(field) == false).toList();
+            return candidates.isEmpty() ? Strings.EMPTY_ARRAY : new String[] { randomFrom(candidates) };
+        }
     }
 }

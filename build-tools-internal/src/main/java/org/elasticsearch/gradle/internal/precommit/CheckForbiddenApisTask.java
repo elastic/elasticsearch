@@ -264,7 +264,7 @@ public abstract class CheckForbiddenApisTask extends DefaultTask implements Patt
     /**
      * A {@link FileCollection} containing all files, which contain signatures and comments for forbidden API calls.
      * The signatures are resolved against {@link #getClasspath()}.
-     * Includes the foreign API signature file if {@link #checkForeignApiUsage} was called.
+     * Includes the foreign API signature files if {@link #checkForeignApiUsage} was called.
      */
     @InputFiles
     @Optional
@@ -273,7 +273,8 @@ public abstract class CheckForbiddenApisTask extends DefaultTask implements Patt
         if (foreignSignatureName != null) {
             return objectFactory.fileCollection()
                 .from(signaturesFiles)
-                .from(new File(resourcesDir, "forbidden/" + foreignSignatureName + ".txt"));
+                .from(new File(resourcesDir, "forbidden/" + foreignSignatureName + ".txt"))
+                .from(new File(resourcesDir, "forbidden/es-foreign-signatures.txt"));
         }
         return signaturesFiles;
     }
@@ -317,7 +318,9 @@ public abstract class CheckForbiddenApisTask extends DefaultTask implements Patt
      * (with preview-era method names like {@code getUtf8String}) and configures a child-first
      * classloader with the de-previewed foreign API stub JAR so the checker can resolve them.
      * On 22+ it adds {@code jdk-foreign-signatures22} (with the renamed methods like
-     * {@code getString}) which resolve against the standard JDK.
+     * {@code getString}) which resolve against the standard JDK. Either way it also adds
+     * {@code es-foreign-signatures}, which forbids the binding framework's own linking and loading
+     * helpers outside the framework.
      *
      * @param jarFile the stub JAR produced by {@code ExtractForeignApiTask}
      * @param targetVersion the minimum runtime Java version the project targets

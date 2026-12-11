@@ -95,6 +95,7 @@ public class ComputeResponseBwcWarningsTests extends ESTestCase {
             0,
             0,
             0,
+            0,
             SearchLoadMetrics.EMPTY,
             List.of(),
             List.of(),

@@ -11,7 +11,6 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.approximation.ApproximationVerifier;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -109,7 +108,6 @@ public class AnalyzerInSubqueryTests extends AnalyzerTestCase {
     // -- negative: IN subquery in INLINESTATS --
 
     public void testInSubqueryInInlineStatsWhereWithTSSource() {
-        assumeTrue("Requires the TS command", EsqlCapabilities.Cap.TS_COMMAND_V0.isEnabled());
         errorWithK8s(
             "TS k8s | INLINE STATS m = MAX(network.bytes_in) WHERE cluster IN (FROM k8s | STATS c = COUNT(*) BY cluster | KEEP cluster)",
             containsString(
@@ -753,7 +751,6 @@ public class AnalyzerInSubqueryTests extends AnalyzerTestCase {
      * Resolves the {@code LET} named subqueries before view and IN-subquery resolution and analysis, as {@code EsqlSession} does.
      */
     private static LogicalPlan letQuery(TestAnalyzer analyzer, String query) {
-        assumeTrue("Requires LET", EsqlCapabilities.Cap.NAMED_SUBQUERY_LET.isEnabled());
         EsqlStatement statement = TEST_PARSER.createStatement(query);
         LogicalPlan plan = LetResolver.resolve(statement.plan(), statement.letBindings(), ViewResolver.DEFAULT_MAX_PLAN_NODES_COUNT);
         return analyzer.buildAnalyzer().analyze(analyzer.resolveViewsAndInSubqueries(plan));

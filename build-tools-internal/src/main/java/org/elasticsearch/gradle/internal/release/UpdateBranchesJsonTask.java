@@ -47,9 +47,6 @@ public class UpdateBranchesJsonTask extends DefaultTask {
 
     private static final Logger LOGGER = Logging.getLogger(UpdateBranchesJsonTask.class);
 
-    private final ObjectMapper objectMapper;
-    private final BranchesFileParser branchesFileParser;
-
     @OutputFile
     private File branchesFile;
 
@@ -65,8 +62,6 @@ public class UpdateBranchesJsonTask extends DefaultTask {
 
     @Inject
     public UpdateBranchesJsonTask(ProjectLayout projectLayout) {
-        this.objectMapper = new ObjectMapper();
-        this.branchesFileParser = new BranchesFileParser(objectMapper);
         this.branchesFile = projectLayout.getSettingsDirectory().file("branches.json").getAsFile();
     }
 
@@ -115,7 +110,9 @@ public class UpdateBranchesJsonTask extends DefaultTask {
 
     @TaskAction
     public void executeTask() throws IOException {
-        List<DevelopmentBranch> developmentBranches = readBranches(branchesFile);
+        // Created here rather than held in fields, since Jackson's ObjectMapper can't be stored in the configuration cache
+        ObjectMapper objectMapper = new ObjectMapper();
+        List<DevelopmentBranch> developmentBranches = readBranches(new BranchesFileParser(objectMapper), branchesFile);
 
         if (addBranch == null && removeBranch == null && updateBranch == null) {
             throw new InvalidUserDataException("At least one of add-branch, remove-branch or update-branch must be specified");
@@ -161,7 +158,7 @@ public class UpdateBranchesJsonTask extends DefaultTask {
         objectMapper.writer(prettyPrinter).writeValue(branchesFile, jsonNode);
     }
 
-    private List<DevelopmentBranch> readBranches(File branchesFile) {
+    private static List<DevelopmentBranch> readBranches(BranchesFileParser branchesFileParser, File branchesFile) {
         if (branchesFile.isFile() == false) {
             throw new InvalidUserDataException("File branches.json has not been found in " + branchesFile.getAbsolutePath());
         }

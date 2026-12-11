@@ -16,10 +16,12 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionListenerResponseHandler;
 import org.elasticsearch.action.ActionResponse;
+import org.elasticsearch.action.IndicesRequest;
 import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.CancelTasksRequest;
 import org.elasticsearch.action.admin.cluster.node.tasks.get.TransportGetTaskAction;
 import org.elasticsearch.action.support.ChannelActionListener;
+import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.client.internal.OriginSettingClient;
 import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.cluster.node.DiscoveryNode;
@@ -39,6 +41,8 @@ import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.SearchPhaseResult;
 import org.elasticsearch.search.SearchService;
@@ -60,6 +64,7 @@ import org.elasticsearch.search.query.QuerySearchResult;
 import org.elasticsearch.search.query.ScrollQuerySearchResult;
 import org.elasticsearch.search.rank.feature.RankFeatureResult;
 import org.elasticsearch.search.rank.feature.RankFeatureShardRequest;
+import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.AbstractTransportRequest;
@@ -99,6 +104,7 @@ public class SearchTransportService {
     public static final String FREE_CONTEXT_SCROLL_ACTION_NAME = "indices:data/read/search[free_context/scroll]";
     public static final String FREE_CONTEXT_ACTION_NAME = "indices:data/read/search[free_context]";
     public static final String MARK_CONTEXT_RELOCATING_ACTION_NAME = "indices:data/read/search[mark_context_relocating]";
+    public static final String RENEW_CONTEXTS_ACTION_NAME = "indices:data/read/search[renew_contexts]";
     public static final String CLEAR_SCROLL_CONTEXTS_ACTION_NAME = "indices:data/read/search[clear_scroll_contexts]";
 
     /**
@@ -188,6 +194,30 @@ public class SearchTransportService {
             new ScrollFreeContextRequest(contextId),
             TransportRequestOptions.EMPTY,
             new ActionListenerResponseHandler<>(listener, SearchFreeContextResponse::readFrom, TransportResponseHandler.TRANSPORT_WORKER)
+        );
+    }
+
+    /**
+     * Renews point in time readers of a node, see {@link SearchService#renewPointInTimeReader}. The listener gets how many
+     * were renewed.
+     */
+    void sendRenewContexts(
+        Transport.Connection connection,
+        Map<ShardId, ShardSearchContextId> readers,
+        TimeValue keepAlive,
+        Task task,
+        ActionListener<Integer> listener
+    ) {
+        transportService.sendChildRequest(
+            connection,
+            RENEW_CONTEXTS_ACTION_NAME,
+            new RenewContextsRequest(readers, keepAlive),
+            task,
+            new ActionListenerResponseHandler<>(
+                listener.map(RenewContextsResponse::renewed),
+                RenewContextsResponse::new,
+                TransportResponseHandler.TRANSPORT_WORKER
+            )
         );
     }
 
@@ -553,6 +583,63 @@ public class SearchTransportService {
 
     }
 
+    /**
+     * Names the shard of each reader, as a shard search does.
+     */
+    static class RenewContextsRequest extends AbstractTransportRequest implements IndicesRequest {
+        private final Map<ShardId, ShardSearchContextId> readers;
+        private final TimeValue keepAlive;
+
+        RenewContextsRequest(Map<ShardId, ShardSearchContextId> readers, TimeValue keepAlive) {
+            this.readers = readers;
+            this.keepAlive = keepAlive;
+        }
+
+        RenewContextsRequest(StreamInput in) throws IOException {
+            super(in);
+            readers = in.readImmutableMap(ShardId::new, ShardSearchContextId::new);
+            keepAlive = in.readTimeValue();
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) throws IOException {
+            super.writeTo(out);
+            out.writeMap(readers, StreamOutput::writeWriteable, StreamOutput::writeWriteable);
+            out.writeTimeValue(keepAlive);
+        }
+
+        @Override
+        public String[] indices() {
+            return readers.keySet().stream().map(ShardId::getIndexName).distinct().toArray(String[]::new);
+        }
+
+        @Override
+        public IndicesOptions indicesOptions() {
+            return IndicesOptions.STRICT_NO_EXPAND_FORBID_CLOSED;
+        }
+    }
+
+    static class RenewContextsResponse extends TransportResponse {
+        private final int renewed;
+
+        RenewContextsResponse(int renewed) {
+            this.renewed = renewed;
+        }
+
+        RenewContextsResponse(StreamInput in) throws IOException {
+            renewed = in.readVInt();
+        }
+
+        int renewed() {
+            return renewed;
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) throws IOException {
+            out.writeVInt(renewed);
+        }
+    }
+
     private static class ClearScrollContextsRequest extends AbstractTransportRequest {
         ClearScrollContextsRequest() {}
 
@@ -646,6 +733,29 @@ public class SearchTransportService {
             MARK_CONTEXT_RELOCATING_ACTION_NAME,
             false,
             SearchFreeContextResponse::readFrom,
+            namedWriteableRegistry
+        );
+
+        // releasing a reader can close it, so this runs where the contexts are freed
+        transportService.registerRequestHandler(
+            RENEW_CONTEXTS_ACTION_NAME,
+            freeContextExecutor,
+            RenewContextsRequest::new,
+            (request, channel, task) -> {
+                int renewed = 0;
+                for (Map.Entry<ShardId, ShardSearchContextId> reader : request.readers.entrySet()) {
+                    if (searchService.renewPointInTimeReader(reader.getKey(), reader.getValue(), request.keepAlive)) {
+                        renewed++;
+                    }
+                }
+                channel.sendResponse(new RenewContextsResponse(renewed));
+            }
+        );
+        TransportActionProxy.registerProxyAction(
+            transportService,
+            RENEW_CONTEXTS_ACTION_NAME,
+            false,
+            RenewContextsResponse::new,
             namedWriteableRegistry
         );
 

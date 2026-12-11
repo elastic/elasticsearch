@@ -84,6 +84,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -808,6 +811,296 @@ public class CsvFormatReaderTests extends ESTestCase {
                 assertEquals(desc + ": first value must be 1, not \\uFEFF1", 1, ((IntBlock) page.getBlock(0)).getInt(0));
                 page.releaseBlocks();
             }
+        }
+    }
+
+    /**
+     * A batch size at or above the external-source default (4,096 rows, or a larger {@code page_size} pragma) shapes the
+     * emitted pages exactly with the direct-to-block path on and off, for CSV and TSV.
+     */
+    public void testLargeBatchSizeShapesPages() throws Exception {
+        int batchSize = randomFrom(4096, 8192);
+        int totalRows = 2 * batchSize + randomIntBetween(1, batchSize - 1);
+        for (String delimiter : List.of(",", "\t")) {
+            StringBuilder text = new StringBuilder("id:long").append(delimiter).append("tag:keyword\n");
+            for (int i = 0; i < totalRows; i++) {
+                text.append(i).append(delimiter).append("tag-").append(i % 7).append('\n');
+            }
+            StorageObject object = createStorageObject(text.toString());
+            for (boolean directBlock : List.of(false, true)) {
+                String desc = "delimiter=[" + delimiter + "] directBlock=" + directBlock;
+                CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withDirectBlockEnabled(directBlock)
+                    .withConfig(Map.of("delimiter", delimiter));
+                FormatReadContext ctx = FormatReadContext.builder()
+                    .firstSplit(true)
+                    .lastSplit(true)
+                    .recordAligned(true)
+                    .batchSize(batchSize)
+                    .build();
+                List<Integer> pageSizes = new ArrayList<>();
+                long nextId = 0;
+                try (CloseableIterator<Page> it = reader.read(object, ctx)) {
+                    while (it.hasNext()) {
+                        Page page = it.next();
+                        try {
+                            pageSizes.add(page.getPositionCount());
+                            LongBlock ids = page.getBlock(0);
+                            for (int p = 0; p < page.getPositionCount(); p++) {
+                                assertEquals(desc, nextId++, ids.getLong(ids.getFirstValueIndex(p)));
+                            }
+                        } finally {
+                            page.releaseBlocks();
+                        }
+                    }
+                }
+                assertEquals(desc, List.of(batchSize, batchSize, totalRows - 2 * batchSize), pageSizes);
+            }
+        }
+    }
+
+    /**
+     * The rows a non-direct batch holds while it becomes blocks are charged to the breaker, including columns the query
+     * does not project, and released once the page is built.
+     */
+    public void testBatchRowsChargedToBreakerAndReleasedOnSuccess() throws Exception {
+        LabelTrackingBreaker breaker = new LabelTrackingBreaker();
+        CsvFormatReader reader = new CsvFormatReader(BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build())
+            .withDirectBlockEnabled(false);
+        int rows = 3 * 100 + 7;
+        FormatReadContext ctx = FormatReadContext.builder()
+            .firstSplit(true)
+            .lastSplit(true)
+            .recordAligned(true)
+            .batchSize(100)
+            .projectedColumns(List.of("id"))
+            .build();
+        int read = 0;
+        try (CloseableIterator<Page> it = reader.read(createStorageObject(paddedCsv(rows, -1)), ctx)) {
+            while (it.hasNext()) {
+                Page page = it.next();
+                read += page.getPositionCount();
+                page.releaseBlocks();
+            }
+        }
+        assertEquals(rows, read);
+        assertThat(breaker.labels, Matchers.hasItem("csv_batch_rows"));
+        // 100 rows, each with a 400-character unprojected column, hold well over 40,000 bytes at once.
+        assertThat(breaker.peakUsed.get(), Matchers.greaterThan(40_000L));
+        assertEquals(0, breaker.getUsed());
+    }
+
+    /** A batch that fails while it is converted releases its row charge. */
+    public void testBatchRowsChargeReleasedOnFailure() throws Exception {
+        LabelTrackingBreaker breaker = new LabelTrackingBreaker();
+        CsvFormatReader reader = new CsvFormatReader(BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build())
+            .withDirectBlockEnabled(false);
+        FormatReadContext ctx = FormatReadContext.builder()
+            .firstSplit(true)
+            .lastSplit(true)
+            .recordAligned(true)
+            .batchSize(100)
+            .errorPolicy(ErrorPolicy.STRICT)
+            .build();
+        // Row 150 has a non-numeric id, in the second batch.
+        try (CloseableIterator<Page> it = reader.read(createStorageObject(paddedCsv(250, 150)), ctx)) {
+            expectThrows(RuntimeException.class, () -> {
+                while (it.hasNext()) {
+                    it.next().releaseBlocks();
+                }
+            });
+        }
+        assertThat(breaker.labels, Matchers.hasItem("csv_batch_rows"));
+        assertEquals(0, breaker.getUsed());
+    }
+
+    /** Closing the iterator after the first page leaves nothing charged. */
+    public void testBatchRowsChargeReleasedOnEarlyClose() throws Exception {
+        LabelTrackingBreaker breaker = new LabelTrackingBreaker();
+        CsvFormatReader reader = new CsvFormatReader(BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build())
+            .withDirectBlockEnabled(false);
+        FormatReadContext ctx = FormatReadContext.builder().firstSplit(true).lastSplit(true).recordAligned(true).batchSize(100).build();
+        try (CloseableIterator<Page> it = reader.read(createStorageObject(paddedCsv(1000, -1)), ctx)) {
+            assertTrue(it.hasNext());
+            it.next().releaseBlocks();
+        }
+        assertThat(breaker.labels, Matchers.hasItem("csv_batch_rows"));
+        assertEquals(0, breaker.getUsed());
+    }
+
+    /**
+     * The batch is reserved in chunks as its rows are read, so a limit far below the batch's size rejects it after a few
+     * reservations rather than after the whole batch is on the heap.
+     */
+    public void testBatchRowsAreChargedWhileReading() throws Exception {
+        long limit = 200_000;
+        LabelTrackingBreaker breaker = new LabelTrackingBreaker() {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                if (getUsed() + bytes > limit) {
+                    throw new CircuitBreakingException("over limit", bytes, limit, CircuitBreaker.Durability.TRANSIENT);
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
+        CsvFormatReader reader = new CsvFormatReader(BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build())
+            .withDirectBlockEnabled(false);
+        FormatReadContext ctx = FormatReadContext.builder().firstSplit(true).lastSplit(true).recordAligned(true).batchSize(10_000).build();
+        try (CloseableIterator<Page> it = reader.read(createStorageObject(paddedCsv(10_000, -1)), ctx)) {
+            expectThrows(CircuitBreakingException.class, () -> {
+                while (it.hasNext()) {
+                    it.next().releaseBlocks();
+                }
+            });
+        }
+        // The batch (about 4 MB) is reserved in chunks as its rows are read: several reservations succeed before the
+        // breaker rejects one, far fewer than one per row, so the rejection came with most of the input unread.
+        assertThat(breaker.charges("csv_batch_rows"), Matchers.allOf(Matchers.greaterThanOrEqualTo(2L), Matchers.lessThan(100L)));
+        assertEquals(0, breaker.getUsed());
+    }
+
+    /** A chunk reservation the breaker rejects falls back to the bytes the rows need, so a batch that fits is not rejected. */
+    public void testBatchScratchReservationFallsBackToExactBytesNearLimit() throws Exception {
+        LabelTrackingBreaker breaker = new LabelTrackingBreaker() {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                if (bytes > 20_000) {
+                    throw new CircuitBreakingException("over limit", bytes, 20_000, CircuitBreaker.Durability.TRANSIENT);
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
+        CsvFormatReader reader = new CsvFormatReader(BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build())
+            .withDirectBlockEnabled(false);
+        FormatReadContext ctx = FormatReadContext.builder().firstSplit(true).lastSplit(true).recordAligned(true).batchSize(100).build();
+        int read = 0;
+        try (CloseableIterator<Page> it = reader.read(createStorageObject(paddedCsv(100, -1)), ctx)) {
+            while (it.hasNext()) {
+                Page page = it.next();
+                read += page.getPositionCount();
+                page.releaseBlocks();
+            }
+        }
+        assertEquals(100, read);
+        assertThat(breaker.labels, Matchers.hasItem("csv_batch_rows"));
+        assertEquals(0, breaker.getUsed());
+    }
+
+    /**
+     * The unused part of the last chunk reservation is returned before the page's blocks are allocated: with a limit just
+     * above the read-time peak, a batch whose scratch and blocks fit together is not rejected for the slack.
+     */
+    public void testBatchScratchSlackReturnedBeforeBlocksAreAllocated() throws Exception {
+        String csv = paddedCsv(5, -1);
+        FormatReadContext ctx = FormatReadContext.builder().firstSplit(true).lastSplit(true).recordAligned(true).batchSize(5).build();
+
+        // Probe with no limit: the peak while reading, and the bytes held by the delivered page's blocks.
+        // The peak is read when the first block is allocated, so it is the scratch alone: a probe that kept the chunk's slack
+        // (no trimScratchSlack) would otherwise raise the limit for the second run by the very bytes the test is about.
+        long[] scratchPeakBeforeBlocks = { -1 };
+        LabelTrackingBreaker probe = new LabelTrackingBreaker() {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                if (scratchPeakBeforeBlocks[0] < 0 && "csv_batch_rows".equals(label) == false) {
+                    scratchPeakBeforeBlocks[0] = peakUsed.get();
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
+        long[] blocksBytes = new long[1];
+        CsvFormatReader probeReader = new CsvFormatReader(BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(probe).build())
+            .withDirectBlockEnabled(false);
+        try (CloseableIterator<Page> it = probeReader.read(createStorageObject(csv), ctx)) {
+            while (it.hasNext()) {
+                Page page = it.next();
+                blocksBytes[0] = Math.max(blocksBytes[0], probe.getUsed());
+                page.releaseBlocks();
+            }
+        }
+        assertThat(blocksBytes[0], Matchers.greaterThan(0L));
+        assertThat(scratchPeakBeforeBlocks[0], Matchers.greaterThan(0L));
+        // Reading reserves one 32 KiB chunk; the limit leaves room for the blocks only if that chunk's slack is returned.
+        long limit = scratchPeakBeforeBlocks[0] + blocksBytes[0] / 2;
+
+        LabelTrackingBreaker limited = new LabelTrackingBreaker() {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                if (getUsed() + bytes > limit) {
+                    throw new CircuitBreakingException("over limit", bytes, limit, CircuitBreaker.Durability.TRANSIENT);
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
+        CsvFormatReader reader = new CsvFormatReader(BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(limited).build())
+            .withDirectBlockEnabled(false);
+        int read = 0;
+        try (CloseableIterator<Page> it = reader.read(createStorageObject(csv), ctx)) {
+            while (it.hasNext()) {
+                Page page = it.next();
+                read += page.getPositionCount();
+                page.releaseBlocks();
+            }
+        }
+        assertEquals(5, read);
+        assertEquals(0, limited.getUsed());
+    }
+
+    /**
+     * The direct path's reused keyword buffers are charged as they grow, and released when the iterator closes.
+     */
+    public void testDirectRetainedKeywordBuffersChargedAndReleasedOnClose() throws Exception {
+        LabelTrackingBreaker breaker = new LabelTrackingBreaker();
+        CsvFormatReader reader = new CsvFormatReader(BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build())
+            .withDirectBlockEnabled(true);
+        FormatReadContext ctx = FormatReadContext.builder().firstSplit(true).lastSplit(true).recordAligned(true).batchSize(100).build();
+        try (CloseableIterator<Page> it = reader.read(createStorageObject(paddedCsv(300, -1)), ctx)) {
+            while (it.hasNext()) {
+                it.next().releaseBlocks();
+            }
+        }
+        assertThat(breaker.labels, Matchers.hasItem("csv_retained_values"));
+        assertEquals(0, breaker.getUsed());
+    }
+
+    /** A typed CSV of {@code rows} rows with an id and a 400-character pad column; row {@code badRow} has a non-numeric id. */
+    private static String paddedCsv(int rows, int badRow) {
+        String pad = "p".repeat(400);
+        StringBuilder csv = new StringBuilder("id:long,pad:keyword\n");
+        for (int i = 0; i < rows; i++) {
+            csv.append(i == badRow ? "not-a-number" : Integer.toString(i)).append(',').append(pad).append('\n');
+        }
+        return csv.toString();
+    }
+
+    /** Records every label charged and the largest single charge per label, and tracks bytes in use. */
+    private static class LabelTrackingBreaker extends NoopCircuitBreaker {
+        private final AtomicLong used = new AtomicLong();
+        private final Set<String> labels = ConcurrentHashMap.newKeySet();
+        final AtomicLong peakUsed = new AtomicLong();
+        private final Map<String, Long> chargeCount = new ConcurrentHashMap<>();
+
+        LabelTrackingBreaker() {
+            super(CircuitBreaker.REQUEST);
+        }
+
+        @Override
+        public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+            labels.add(label);
+            chargeCount.merge(label, 1L, Long::sum);
+            peakUsed.accumulateAndGet(used.addAndGet(bytes), Math::max);
+        }
+
+        @Override
+        public void addWithoutBreaking(long bytes) {
+            used.addAndGet(bytes);
+        }
+
+        @Override
+        public long getUsed() {
+            return used.get();
+        }
+
+        long charges(String label) {
+            return chargeCount.getOrDefault(label, 0L);
         }
     }
 
@@ -4102,8 +4395,8 @@ public class CsvFormatReaderTests extends ESTestCase {
 
     /**
      * The decoded-byte cap is a transfer bound: a file far larger than a few kilobytes must not be pulled
-     * onto the coordinator past that prefix. CSV stops after complete records, so the BufferedReader may
-     * prefetch about 64 KiB; the rest of the body must still be aborted.
+     * onto the coordinator past that prefix. CSV stops after complete records, so one short follow-up
+     * range may cover the record that crosses the cap. Close drains that prefix.
      */
     public void testMetadataStopsAtSchemaSampleBytes() throws IOException {
         StringBuilder csv = new StringBuilder("id,name,value\n");
@@ -4113,11 +4406,13 @@ public class CsvFormatReaderTests extends ESTestCase {
         byte[] bytes = csv.toString().getBytes(StandardCharsets.UTF_8);
         DrainSimulatingStorageObject.Tracking tracking = new DrainSimulatingStorageObject.Tracking();
         StorageObject object = DrainSimulatingStorageObject.create(bytes, tracking);
-        new CsvFormatReader(blockFactory).withSchemaSampleBytes(4096).metadata(object);
+        new CsvFormatReader(blockFactory).withSchemaSampleBytes(96 * 1024).metadata(object);
+        assertEquals("a finished sample drains, it does not abort", 0, tracking.abortCalls.get());
+        assertTrue("the ranged body is read to its end", tracking.endOfBodyRead.get());
         assertThat(
             "metadata() must stop near the decoded-byte cap; consumed " + tracking.bytesConsumed.get() + " of " + bytes.length,
             tracking.bytesConsumed.get(),
-            Matchers.lessThan(128_000L)
+            Matchers.lessThan(96L * 1024 + 64 * 1024)
         );
         assertThat(tracking.bytesConsumed.get(), Matchers.lessThan((long) bytes.length / 2));
     }
@@ -6135,6 +6430,85 @@ public class CsvFormatReaderTests extends ESTestCase {
         assertEquals(CsvFormatReader.FAST_PATH_MISS, CsvFormatReader.tryParseSpaceSeparatedDatetimeMillis("-999-05-12 14:30:45"));
     }
 
+    // tryParseIsoDate is the direct path's allocation-free date parse; a cell it declines takes the String path, so
+    // these pin which cells it takes, and CsvDirectBlockParityTests that both paths agree on them.
+
+    public void testIsoDateFastPathAccepts() {
+        Map<String, String> cells = Map.of(
+            "2024-05-12",
+            "2024-05-12T00:00:00Z",
+            "2024-05-12T14:30:45",
+            "2024-05-12T14:30:45Z",
+            "2024-05-12T14:30:45Z",
+            "2024-05-12T14:30:45Z",
+            "2024-05-12T14:30:45.1Z",
+            "2024-05-12T14:30:45.100Z",
+            "2024-05-12T14:30:45,123456-05:30",
+            "2024-05-12T20:00:45.123456Z",
+            "2024-05-12T14:30:45.123456789+02:00",
+            "2024-05-12T12:30:45.123456789Z"
+        );
+        cells.forEach((cell, iso) -> {
+            Instant expected = Instant.parse(iso);
+            assertEquals(cell, expected.toEpochMilli(), tryParseIsoDate(cell, false));
+            assertEquals(cell, expected.getEpochSecond() * 1_000_000_000L + expected.getNano(), tryParseIsoDate(cell, true));
+        });
+        // Datetime only: before the epoch, and the space-separated shapes.
+        assertEquals(-500L, tryParseIsoDate("1969-12-31T23:59:59.5Z", false));
+        assertEquals(Instant.parse("2024-05-12T14:30:45Z").toEpochMilli(), tryParseIsoDate("2024-05-12 14:30:45", false));
+        assertEquals(Instant.parse("2024-05-12T14:30:45.123Z").toEpochMilli(), tryParseIsoDate("2024-05-12 14:30:45.123", false));
+    }
+
+    public void testIsoDateFastPathDeclines() {
+        for (String cell : List.of(
+            "1715524245000",
+            // Space-separated cells outside the two shapes of tryParseSpaceSeparatedDatetimeMillis.
+            "2024-05-12 14:30:45Z",
+            "2024-05-12 14:30:45.12Z",
+            "2024-05-12 14:30:45,123",
+            "2024-05-12 14:30:45.123456",
+            // One of the two shapes, on a day February lacks.
+            "2024-02-30 10:00:00",
+            // A full-width digit.
+            "\uFF12024-05-12T14:30:45Z",
+            "not-a-date",
+            ""
+        )) {
+            assertEquals(cell, DateFormatter.DECLINED, tryParseIsoDate(cell, false));
+            assertEquals(cell, DateFormatter.DECLINED, tryParseIsoDate(cell, true));
+        }
+        // date_nanos only: outside its range, and the space-separated shapes its String path refuses.
+        for (String cell : List.of("1969-12-31T23:59:59.5Z", "2262-04-12T00:00:00Z", "2024-05-12 14:30:45", "2024-05-12 14:30:45.123")) {
+            assertEquals(cell, DateFormatter.DECLINED, tryParseIsoDate(cell, true));
+        }
+    }
+
+    private static long tryParseIsoDate(String cell, boolean nanos) {
+        byte[] utf8 = cell.getBytes(StandardCharsets.UTF_8);
+        long epoch = CsvFormatReader.tryParseIsoDate(utf8, utf8.length, nanos);
+        assertEquals("input left as it was", cell, new String(utf8, StandardCharsets.UTF_8));
+        // The pre-check must not turn away a cell the parse takes.
+        assertTrue(cell, epoch == DateFormatter.DECLINED || CsvFormatReader.isIsoDateShaped(cell.toCharArray(), 0, cell.length(), nanos));
+        return epoch;
+    }
+
+    public void testIsoDateShapeSparesKnownMisses() {
+        for (String cell : List.of(
+            "1715524245000",
+            "2024-05-12 14:30:45.123456",
+            "2024-05-12t14:30:45Z",
+            "2024-05-12T14:30",
+            "2024-05-12T14:30:45.1234567890+02:00",
+            "2024-05",
+            ""
+        )) {
+            assertFalse(cell, CsvFormatReader.isIsoDateShaped(cell.toCharArray(), 0, cell.length(), false));
+        }
+        assertFalse(CsvFormatReader.isIsoDateShaped("2024-05-12 14:30:45".toCharArray(), 0, 19, true));
+        // A range inside a larger buffer.
+        assertTrue(CsvFormatReader.isIsoDateShaped("ab,2024-05-12T14:30:45Z,cd".toCharArray(), 3, 20, true));
+    }
+
     public void testDatetimeImpossibleDayUnderFailFastFailsNamingTheValue() throws IOException {
         // Regression for the Stage 1 catch path: an ISO-shaped but calendar-invalid input like
         // 2021-02-30T10:00:00 succeeds in Iso8601Parser's lexical parse but fails inside
@@ -7075,12 +7449,19 @@ public class CsvFormatReaderTests extends ESTestCase {
             }
 
             @Override
-            public InputStream newStream(long position, long length) throws IOException {
-                throw new UnsupportedOperationException("Range reads not needed for CSV");
+            public InputStream newStream(long position, long length) {
+                int pos = (int) position;
+                int n = (int) Math.min(length, Math.max(0, bytes.length - pos));
+                return new ByteArrayInputStream(bytes, Math.min(pos, bytes.length), n);
             }
 
             @Override
-            public long length() throws IOException {
+            public long length() {
+                return bytes.length;
+            }
+
+            @Override
+            public long knownLength() {
                 return bytes.length;
             }
 
@@ -11831,9 +12212,8 @@ public class CsvFormatReaderTests extends ESTestCase {
 
         new CsvFormatReader(blockFactory).schema(object);
 
-        // Only the header line was needed. The BufferedReader pre-fills up to 64 KB on
-        // the first readLine(), so allow 2x that as a generous upper bound — but the vast
-        // majority of the multi-MB file must not have been touched.
+        // A typed header is one line. The ranged body is aborted, not drained.
+        assertTrue("a typed header must abort the sample range", tracking.aborted.get());
         assertThat(
             "readSchema must not drain the stream after reading a typed header; consumed "
                 + tracking.bytesConsumed.get()
@@ -11845,17 +12225,76 @@ public class CsvFormatReaderTests extends ESTestCase {
         );
     }
 
+    /** A typed header opens {@code bytes=0-(budget-1)} and drops that body through {@code abortStream}. */
+    public void testTypedHeaderOpensTheSampleRangeAndAbortsIt() throws IOException {
+        int budget = 64 * 1024;
+        StringBuilder csv = new StringBuilder("id:long,name:keyword\n");
+        while (csv.length() <= budget) {
+            csv.append("1,name\n");
+        }
+        byte[] bytes = csv.toString().getBytes(StandardCharsets.UTF_8);
+        List<long[]> ranges = new ArrayList<>();
+        int[] wholeOpens = { 0 };
+        int[] aborts = { 0 };
+        StorageObject object = new AbstractTestStorageObject() {
+            @Override
+            public InputStream newStream() {
+                wholeOpens[0]++;
+                return new ByteArrayInputStream(bytes);
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) {
+                ranges.add(new long[] { position, length });
+                int pos = (int) position;
+                int n = (int) Math.min(length, Math.max(0, bytes.length - pos));
+                return new ByteArrayInputStream(bytes, Math.min(pos, bytes.length), n);
+            }
+
+            @Override
+            public void abortStream(InputStream stream) throws IOException {
+                aborts[0]++;
+                stream.close();
+            }
+
+            @Override
+            public long length() {
+                return bytes.length;
+            }
+
+            @Override
+            public long knownLength() {
+                return bytes.length;
+            }
+
+            @Override
+            public Instant lastModified() {
+                return Instant.EPOCH;
+            }
+
+            @Override
+            public boolean exists() {
+                return true;
+            }
+
+            @Override
+            public StoragePath path() {
+                return StoragePath.of("memory://typed.csv");
+            }
+        };
+
+        new CsvFormatReader(blockFactory).withSchemaSampleBytes(budget).schema(object);
+        assertEquals(0, wholeOpens[0]);
+        assertEquals(1, ranges.size());
+        assertEquals(0L, ranges.get(0)[0]);
+        assertEquals(budget, ranges.get(0)[1]);
+        assertEquals(1, aborts[0]);
+    }
+
     /**
-     * Regression guard: for plain (untyped) headers, type inference reads a bounded sample
-     * of rows, but the remaining file body must not be drained on close.
-     * <p>
-     * This test uses a mock stream that simulates the drain-on-close behaviour. The test
-     * fails against the unfixed code and passes once the fix aborts the stream after the
-     * sample rows are consumed.
+     * An inferred schema reads a bounded prefix. Close drains that prefix and does not read the rest of the file.
      */
     public void testReadSchemaDoesNotDrainStream_inferredSchema() throws IOException {
-        // Plain headers trigger type inference from a sample (default 40 000 rows).
-        // The file contains 200 000 rows so most of it should remain unread after schema().
         StringBuilder csv = new StringBuilder("id,name,value\n");
         for (int i = 0; i < 200_000; i++) {
             csv.append(i).append(",name_").append(i).append(",").append(i * 1.5).append("\n");
@@ -11866,10 +12305,9 @@ public class CsvFormatReaderTests extends ESTestCase {
         DrainSimulatingStorageObject.Tracking tracking = new DrainSimulatingStorageObject.Tracking();
         StorageObject object = DrainSimulatingStorageObject.create(bytes, tracking);
 
-        new CsvFormatReader(blockFactory).schema(object);
+        new CsvFormatReader(blockFactory).withSchemaSampleBytes(256 * 1024).schema(object);
 
-        // The sample covers at most DEFAULT_SAMPLE_SIZE rows, which is a small fraction
-        // of the 200 000-row file. The remaining body must not be drained.
+        assertFalse("a finished sample drains its range instead of aborting it", tracking.aborted.get());
         assertThat(
             "readSchema must not drain beyond the schema sample; consumed "
                 + tracking.bytesConsumed.get()
@@ -11879,6 +12317,77 @@ public class CsvFormatReaderTests extends ESTestCase {
             tracking.bytesConsumed.get(),
             Matchers.lessThan((long) bytes.length / 2)
         );
+    }
+
+    /**
+     * The record that crosses the byte budget is still part of the sample, so the GET continues with one
+     * short range. The type that row widens to is the same type a sample that covers the row would infer.
+     */
+    public void testInferredSchemaFollowUpCoversTheCrossingRow() throws IOException {
+        // "21474" still parses as an int. The rest of "2147483648" does not, so a truncated range stays INTEGER.
+        StringBuilder csv = new StringBuilder("id\n");
+        while (csv.length() < 12) {
+            csv.append("1\n");
+        }
+        int budget = csv.length() + 5;
+        csv.append("2147483648\n");
+        csv.append("1\n");
+        byte[] bytes = csv.toString().getBytes(StandardCharsets.UTF_8);
+        List<long[]> ranges = new ArrayList<>();
+        int[] wholeOpens = { 0 };
+        StorageObject object = new AbstractTestStorageObject() {
+            @Override
+            public InputStream newStream() {
+                wholeOpens[0]++;
+                return new ByteArrayInputStream(bytes);
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) {
+                ranges.add(new long[] { position, length });
+                int pos = (int) position;
+                int n = (int) Math.min(length, Math.max(0, bytes.length - pos));
+                return new ByteArrayInputStream(bytes, Math.min(pos, bytes.length), n);
+            }
+
+            @Override
+            public long length() {
+                return bytes.length;
+            }
+
+            @Override
+            public long knownLength() {
+                return bytes.length;
+            }
+
+            @Override
+            public Instant lastModified() {
+                return Instant.EPOCH;
+            }
+
+            @Override
+            public boolean exists() {
+                return true;
+            }
+
+            @Override
+            public StoragePath path() {
+                return StoragePath.of("memory://crossing.csv");
+            }
+        };
+
+        List<Attribute> ranged = new CsvFormatReader(blockFactory).withSchemaSampleBytes(budget).schema(object);
+        assertEquals(DataType.LONG, ranged.get(0).dataType());
+        assertEquals("schema sampling must not open an unranged GET", 0, wholeOpens[0]);
+        assertEquals(0L, ranges.get(0)[0]);
+        assertEquals(budget, ranges.get(0)[1]);
+        assertThat(ranges.size(), Matchers.greaterThanOrEqualTo(2));
+        assertEquals(budget, ranges.get(1)[0]);
+        assertThat(ranges.get(1)[1], Matchers.lessThanOrEqualTo((long) budget));
+
+        List<Attribute> covered = new CsvFormatReader(blockFactory).withSchemaSampleBytes(bytes.length)
+            .schema(createStorageObject(csv.toString()));
+        assertEquals(covered.get(0).dataType(), ranged.get(0).dataType());
     }
 
     // -- Multi-split _rowPosition repeatability --

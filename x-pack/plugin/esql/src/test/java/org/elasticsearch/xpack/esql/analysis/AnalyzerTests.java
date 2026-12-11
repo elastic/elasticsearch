@@ -43,6 +43,7 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MapExpression;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
@@ -1455,6 +1456,52 @@ public class AnalyzerTests extends AnalyzerTestCase {
         assertThat(as(defaultLimit.limit(), Literal.class).value(), equalTo(DEFAULT_LIMIT));
         var limitBy = as(defaultLimit.child(), LimitBy.class);
         assertThat(Expressions.names(limitBy.groupings()), contains("emp_no"));
+    }
+
+    public void testImplicitDefaultLimitWithLimitOnlyInSubquery() {
+        for (String query : List.of(
+            "from test | where emp_no in (from test | sort emp_no | limit 5 | keep emp_no)",
+            "from test | where emp_no not in (from test | sort emp_no | limit 5 | keep emp_no)"
+        )) {
+            var limit = as(basic().query(query), Limit.class);
+            assertThat(query, as(limit.limit(), Literal.class).value(), equalTo(DEFAULT_LIMIT));
+            assertWarnings("No limit defined, adding default limit of [" + DEFAULT_LIMIT + "]");
+        }
+    }
+
+    public void testImplicitMaxLimitWithLimitBeforeInSubquery() {
+        var limit = as(basic().query("from test | limit 5 | where emp_no in (from test | keep emp_no)"), Limit.class);
+        assertThat(as(limit.limit(), Literal.class).value(), equalTo(MAX_LIMIT));
+    }
+
+    public void testImplicitDefaultLimitWithTimeSeriesAggregationOnlyInSubquery() {
+        var plan = analyzer().addK8s().query("""
+            from k8s
+            | where cluster in (ts k8s | stats m = max(rate(network.total_bytes_in)) by cluster | keep cluster)
+            """);
+        var limit = as(plan, Limit.class);
+        assertThat(as(limit.limit(), Literal.class).value(), equalTo(DEFAULT_LIMIT));
+        assertWarnings("No limit defined, adding default limit of [" + DEFAULT_LIMIT + "]");
+    }
+
+    public void testImplicitMaxLimitWithTimeSeriesAggregationOnlyInSubquery() {
+        var plan = analyzer().addK8s().query("""
+            from k8s
+            | where cluster in (ts k8s | stats m = max(rate(network.total_bytes_in)) by cluster | keep cluster)
+            | limit 20000
+            """);
+        var limit = as(plan, Limit.class);
+        assertThat(as(limit.limit(), Literal.class).value(), equalTo(MAX_LIMIT));
+    }
+
+    public void testImplicitTimeSeriesDefaultLimitWithLimitOnlyInSubquery() {
+        var plan = analyzer().addK8s().query("""
+            ts k8s
+            | stats mx = max(network.bytes_in) where cluster in (from k8s | keep cluster | limit 1) by cluster
+            """);
+        var limit = as(plan, Limit.class);
+        assertThat(as(limit.limit(), Literal.class).value(), equalTo(DEFAULT_TIMESERIES_LIMIT));
+        assertThat(takeResponseWarnings(), hasSize(0));
     }
 
     private static final String[] COMPARISONS = new String[] { "==", "!=", "<", "<=", ">", ">=" };
@@ -4265,7 +4312,7 @@ public class AnalyzerTests extends AnalyzerTestCase {
         assertThat(aggregate.groupings().size(), equalTo(2));
 
         FuseScoreEval scoreEval = as(aggregate.child(), FuseScoreEval.class);
-        assertThat(scoreEval.score(), instanceOf(ReferenceAttribute.class));
+        assertThat(scoreEval.score(), instanceOf(MetadataAttribute.class));
         assertThat(scoreEval.score().name(), equalTo("_score"));
         assertThat(scoreEval.discriminator(), instanceOf(ReferenceAttribute.class));
         assertThat(scoreEval.discriminator().name(), equalTo("_fork"));
@@ -6471,6 +6518,19 @@ public class AnalyzerTests extends AnalyzerTestCase {
             );
     }
 
+    // With two groupings of the same name the last wins, so the aggregates refer to it and not to the first (#165753).
+    public void testGroupingTwiceByTheSameNameResolvesToTheLast() {
+        var plan = defaultMapping().query("from test | stats y = count(x) by x = emp_no, x = languages");
+        Aggregate aggregate = plan.collect(Aggregate.class).getFirst();
+        NameId last = as(aggregate.groupings().get(1), Alias.class).id();
+        // Only the references inside y: STATS adds an output reference for each grouping, which would satisfy a check over all of them.
+        Alias y = as(aggregate.aggregates().stream().filter(a -> a.name().equals("y")).findFirst().orElseThrow(), Alias.class);
+        List<NameId> referenced = new ArrayList<>();
+        y.child().forEachDown(ReferenceAttribute.class, reference -> referenced.add(reference.id()));
+        assertThat(referenced.isEmpty(), is(false));
+        assertThat(referenced, everyItem(equalTo(last)));
+    }
+
     public void testGroupingOverridesInStats() {
         defaultMapping().error("""
             from test
@@ -7598,7 +7658,6 @@ public class AnalyzerTests extends AnalyzerTestCase {
         assertThat(join.right().outputSet(), not(hasItem(key)));
         assertThat(fieldNames(plan.output()), not(hasItem(ResolveHighlightIndexKey.INDEX_KEY_NAME)));
 
-        assumeTrue("requires subquery in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         plan = booksWithConflictingTitleAnalyzer().query("FROM (FROM books* | WHERE MATCH(title, \"ring\")) | HIGHLIGHT \"ring\" ON title");
         assertNotNull(soleHighlight(plan).indexKey());
         assertThat(fieldNames(plan.output()), not(hasItem(ResolveHighlightIndexKey.INDEX_KEY_NAME)));

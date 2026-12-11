@@ -1,0 +1,5 @@
+area: Ingest Node
+issues: []
+pr: 168825
+summary: Fail the document when writing the ingest result to the request throws
+type: bug

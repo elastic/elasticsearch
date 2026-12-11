@@ -34,6 +34,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.junit.Assert.assertArrayEquals;
 import static org.mockito.Mockito.mock;
 
@@ -339,7 +340,7 @@ public final class RestSearchActionTests extends RestActionTestCase {
                 Optional.of(true)
             )
         );
-        assertThat(ex.getMessage(), org.hamcrest.Matchers.containsString("[ccs_minimize_roundtrips] cannot be used with point in time"));
+        assertThat(ex.getMessage(), containsString("[ccs_minimize_roundtrips] cannot be used with point in time"));
         assertFalse(searchRequest.isCcsMinimizeRoundtrips());
     }
 

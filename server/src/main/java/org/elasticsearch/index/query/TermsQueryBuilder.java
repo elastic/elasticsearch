@@ -1021,9 +1021,10 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
 
         /**
          * Writes the serialized values. A message that carries the query holds a copy of them for every clause that has them, and the
-         * coordinating node sends such a message to each node it fans the query out to, while a request to a shard on this node is not
-         * written at all. Values a lookup resolved are charged to its reservation for each copy before it is written, so a breaker with no
-         * room for the copy fails the send rather than the copy running the node out of memory.
+         * coordinating node sends such a message to each node it fans the query out to. Values a lookup resolved are charged to its
+         * reservation for each copy before it is written, so a breaker with no room for the copy fails the send rather than the copy
+         * running the node out of memory. A copy that is not sent anywhere is charged as well, such as the one a shard on this node
+         * writes for its request cache key.
          */
         @Override
         public void writeTo(StreamOutput out) throws IOException {

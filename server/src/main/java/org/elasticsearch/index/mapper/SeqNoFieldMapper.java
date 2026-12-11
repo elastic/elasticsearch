@@ -214,6 +214,13 @@ public class SeqNoFieldMapper extends MetadataFieldMapper {
         };
     });
 
+    /**
+     * Field type for the {@code _seq_no} meta-field. Its queries and fielddata read the base {@code _seq_no} column, so after an in-place
+     * doc-values update they report the original indexing sequence number rather than the update's effective identity (see
+     * {@link SeqNoFieldMapper#readEffectiveSeqNoAndTerm}). Optimistic concurrency, realtime get and history reconstruction do not use this
+     * field type and are unaffected; a direct {@code _seq_no} query or aggregation reflecting the pre-update value is an accepted
+     * limitation.
+     */
     static final class SeqNoFieldType extends SimpleMappedFieldType {
         private static final SeqNoFieldType WITH_POINT = new SeqNoFieldType(true);
         private static final SeqNoFieldType NO_POINT = new SeqNoFieldType(false);

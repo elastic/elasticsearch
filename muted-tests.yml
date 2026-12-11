@@ -597,21 +597,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testRefreshFalseLeavesRowsInvisibleUntilRefreshed
   issue: https://github.com/elastic/elasticsearch/issues/169324
-- class: org.elasticsearch.index.codec.vectors.ES814HnswScalarQuantizedVectorsFormatTests
-  tasks:
-  - :server:test
-  method: testRandomWithUpdatesAndGraph
-  issue: https://github.com/elastic/elasticsearch/issues/160957
-- class: org.elasticsearch.index.codec.vectors.es816.ES816HnswBinaryQuantizedVectorsFormatTests
-  tasks:
-  - :server:test
-  method: testRandomWithUpdatesAndGraph
-  issue: https://github.com/elastic/elasticsearch/issues/160958
-- class: org.elasticsearch.index.codec.vectors.es818.ES818HnswBinaryQuantizedVectorsFormatTests
-  tasks:
-  - :server:test
-  method: testRandomWithUpdatesAndGraph
-  issue: https://github.com/elastic/elasticsearch/issues/160380
 - class: org.elasticsearch.action.admin.cluster.node.tasks.TasksIT
   tasks:
   - :server:internalClusterTest

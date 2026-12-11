@@ -3708,26 +3708,19 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
         // Statistics and bloom still go through RowGroupFilter. Dictionary probing is separate so a
         // range column is not fetched or decoded just because another column can prune.
-        List<BlockMetaData> withBloom = new ArrayList<>(blocks.size());
-        List<BlockMetaData> statsOnly = new ArrayList<>();
-        boolean[] bloomApplies = new boolean[blocks.size()];
-        for (int i = 0; i < blocks.size(); i++) {
-            BlockMetaData block = blocks.get(i);
-            boolean bloom = predicateColumnPaths == null || bloomFilterLevelApplies(block, predicateColumnPaths, preWarmedChunks);
-            bloomApplies[i] = bloom;
-            if (bloom) {
-                withBloom.add(block);
-            } else {
-                statsOnly.add(block);
-            }
-        }
         boolean[] flags = new boolean[blocks.size()];
+        int bloomSkipped = 0;
         if (statsSurvivors != null) {
-            List<BlockMetaData> bloomCandidates = new ArrayList<>(withBloom.size());
+            List<BlockMetaData> bloomCandidates = new ArrayList<>(blocks.size());
             for (int i = 0; i < blocks.size(); i++) {
+                BlockMetaData block = blocks.get(i);
+                boolean bloom = predicateColumnPaths == null || bloomFilterLevelApplies(block, predicateColumnPaths, preWarmedChunks);
+                if (bloom == false) {
+                    bloomSkipped++;
+                }
                 if (statsSurvivors[i]) {
-                    if (bloomApplies[i]) {
-                        bloomCandidates.add(blocks.get(i));
+                    if (bloom) {
+                        bloomCandidates.add(block);
                     } else {
                         flags[i] = true;
                     }
@@ -3735,10 +3728,19 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             }
             markSurvivors(blocks, filterRowGroups(ROW_GROUP_FILTER_LEVELS_BLOOM_ONLY, recordFilter, bloomCandidates, reader), flags);
         } else {
+            List<BlockMetaData> withBloom = new ArrayList<>(blocks.size());
+            List<BlockMetaData> statsOnly = new ArrayList<>();
+            for (BlockMetaData block : blocks) {
+                if (predicateColumnPaths == null || bloomFilterLevelApplies(block, predicateColumnPaths, preWarmedChunks)) {
+                    withBloom.add(block);
+                } else {
+                    statsOnly.add(block);
+                }
+            }
             markSurvivors(blocks, filterRowGroups(ROW_GROUP_FILTER_LEVELS_WITHOUT_DICTIONARY, recordFilter, withBloom, reader), flags);
             markSurvivors(blocks, filterRowGroups(ROW_GROUP_FILTER_LEVELS_STATISTICS_ONLY, recordFilter, statsOnly, reader), flags);
+            bloomSkipped = statsOnly.size();
         }
-        int bloomSkipped = statsOnly.size();
         // Legacy FilterPredicateCompat has no pre-warm and is allowed the synchronous dictionary read.
         boolean allowSyncDictionaryRead = predicateColumnPaths == null;
         int dictionarySkipped = 0;

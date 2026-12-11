@@ -1043,7 +1043,7 @@ POST my-dfs-index/_bulk?refresh=true
 { "my-keyword" : "b" }
 ```
 
-1. The `my-dfs-index` is created with multiple shards.
+1. The `my-dfs-index` is created with multiple shards. {{serverless-short}} doesn't support the `number_of_shards` and `number_of_replicas` settings and sets the shard count for you, so leave out the `settings` block there.
 
 
 With an index setup, we can now profile the dfs phase of a search query. For this example we use a term query.

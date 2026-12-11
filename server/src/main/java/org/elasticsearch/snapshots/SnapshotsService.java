@@ -2068,11 +2068,11 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
                             continue;
                         }
 
-                        registeredPolicySnapshotsBuilders.computeIfAbsent(
-                            projectMetadata.id(),
-                            ignored -> projectMetadata.custom(RegisteredPolicySnapshots.TYPE, RegisteredPolicySnapshots.EMPTY).builder()
-                        ).addIfSnapshotIsSLMInitiated(task.createSnapshotRequest.userMetadata(), task.snapshot.getSnapshotId());
                         if (Objects.equals(task.initialRepositoryMetadata, repoMeta)) {
+                            registeredPolicySnapshotsBuilders.computeIfAbsent(
+                                projectMetadata.id(),
+                                ignored -> projectMetadata.custom(RegisteredPolicySnapshots.TYPE, RegisteredPolicySnapshots.EMPTY).builder()
+                            ).addIfSnapshotIsSLMInitiated(task.createSnapshotRequest.userMetadata(), task.snapshot.getSnapshotId());
                             snapshotsInProgress = createSnapshot(task, taskContext, state, snapshotsInProgress);
                             if (task.createSnapshotRequest.encryptedData() != null && snapshotsInProgress.snapshot(task.snapshot) != null) {
                                 encryptedData.put(task.snapshot, task.createSnapshotRequest.encryptedData());

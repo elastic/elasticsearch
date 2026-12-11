@@ -207,9 +207,13 @@ The username is redacted in the response.
 
 ## Grok watchdog [grok-watchdog-redact]
 
-The watchdog interrupts expressions that take too long to run. When interrupted, the Redact processor fails with an error.
+Starting with {{es}} 9.5.9, 9.6.1, and 9.7.0, the Redact processor enforces the Grok watchdog timeout. Earlier versions did not enforce this timeout for Redact pattern matching, despite the documented behavior.
 
-Elastic manages the watchdog timeout in {{serverless-full}}. In {{stack}}, you can configure the watchdog using the [Grok watchdog settings](/reference/ingest-processor/grok-processor.md#grok-watchdog-options).
+The watchdog interrupts each individual search for a pattern match that exceeds `ingest.grok.watchdog.max_execution_time`, which defaults to `1s`. The limit applies to each search, rather than the total time spent redacting a field or processing a document. When interrupted, the Redact processor fails with `Grok pattern matching timed out`.
+
+Slow patterns that previously completed can now fail after an upgrade. Test your pipelines with representative input and optimize slow patterns. For the impact and mitigation available for your deployment type, refer to [Redact processor enforces the Grok watchdog timeout](/release-notes/breaking-changes/redact-watchdog.md).
+
+Elastic manages the watchdog timeout in {{serverless-full}}. For deployments that allow you to configure it, refer to the [Grok watchdog settings](/reference/ingest-processor/grok-processor.md#grok-watchdog-options).
 
 
 ## Licensing [redact-licensing]

@@ -8,6 +8,12 @@ mapped_pages:
 
 Known issues are significant defects or limitations that may impact your implementation. These issues are actively being worked on and will be addressed in a future release. Review the Elasticsearch known issues to help you make informed decisions, such as upgrading to a new version.
 
+## Redact processor timeout in earlier 9.x versions [redact-watchdog-known-issue]
+
+In {{es}} 9.0.0 through 9.5.8 and in 9.6.0, the [Redact processor](/reference/ingest-processor/redact-processor.md#grok-watchdog-redact) does not enforce `ingest.grok.watchdog.max_execution_time`, despite the documented behavior. Expensive patterns can run without the configured execution-time limit and occupy ingest threads. Increasing or decreasing the watchdog timeout does not limit Redact pattern matching in these versions.
+
+The fix in [#162786](https://github.com/elastic/elasticsearch/pull/162786) enforces the timeout starting with 9.5.9, 9.6.1, and 9.7.0. Before upgrading, review the [impact and mitigation for your deployment type](/release-notes/breaking-changes/redact-watchdog.md), because slow patterns that previously completed can now time out. Refer to [#162787](https://github.com/elastic/elasticsearch/issues/162787) for further details.
+
 ## 9.6.0 [elasticsearch-9.6.0-known-issues]
 
 * A node that doesn't have the [cluster state encryption](/reference/elasticsearch/cluster-state-encryption-key.md) password (`cluster.state.encryption.active_password_id` and the matching `cluster.state.encryption.password.<id>`) can't save cluster state to disk once the cluster state encryption key exists. The elected master creates the key as soon as it has a password, even if no feature uses encryption. A node can be missing the password when, for example:

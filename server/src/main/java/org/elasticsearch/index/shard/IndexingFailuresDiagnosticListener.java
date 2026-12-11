@@ -184,7 +184,7 @@ public final class IndexingFailuresDiagnosticListener implements IndexingOperati
         return switch (ex) {
             case DocumentMissingException dme -> true;
             case VersionConflictEngineException vcee -> true;
-            case IllegalArgumentException iae -> InternalEngine.isTooManyDocsFailure(iae);
+            case IllegalArgumentException iae -> InternalEngine.isTooManyDocsFailure(iae) || InternalEngine.isImmenseTermFailure(iae);
             default -> false;
         };
     }

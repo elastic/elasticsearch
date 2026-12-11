@@ -15,23 +15,23 @@ import static org.elasticsearch.index.codec.vectors.VectorTestUtils.randomFloatV
 import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.equalTo;
 
-public class AshInt4RowTests extends ESTestCase {
+public class AshD4Q8Tests extends ESTestCase {
 
     /** A vector's raw score maps back to the dot product of the query with its centered levels, to within the query rounding. */
     public void testQueryApproximatesDotProduct() {
         int nDims = randomIntBetween(1, 1100);
-        float center = ((1 << AshInt4Row.BITS_PER_DIM) - 1) / 2f;
+        float center = ((1 << AshD4Q8.BITS_PER_DIM) - 1) / 2f;
         float[] query = randomFloatVector(nDims);
-        byte[] levels = AshTestUtils.randomLevels(random(), nDims, AshInt4Row.BITS_PER_DIM);
+        byte[] levels = AshTestUtils.randomLevels(random(), nDims, AshD4Q8.BITS_PER_DIM);
         double exact = 0;
         long levelSum = 0;
         for (int j = 0; j < nDims; j++) {
             exact += query[j] * (levels[j] - center);
             levelSum += levels[j];
         }
-        AshPreparedQuery prepared = AshInt4Row.buildQuery(query, nDims);
-        assertThat(prepared.query().bytes().length, equalTo(AshInt4Row.paddedDims(nDims)));
-        long raw = AshTestUtils.int4RowDot(levels, 0, nDims, prepared.query().bytes());
+        AshPreparedQuery prepared = AshD4Q8.buildQuery(query, nDims);
+        assertThat(prepared.query().bytes().length, equalTo(AshD4Q8.paddedDims(nDims)));
+        long raw = AshTestUtils.d4q8Dot(levels, 0, nDims, prepared.query().bytes());
         // each query value is rounded by at most half a step, and multiplies its level
         assertThat((double) prepared.dotProduct(raw), closeTo(exact, 0.5 * prepared.scale() * levelSum + 1e-2));
     }

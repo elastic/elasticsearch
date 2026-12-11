@@ -7,14 +7,13 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-// ASH kernels, "1st tier" (NEON). See org.elasticsearch.simdvec.AshFastScan and AshInt4Row for the layouts.
+// ASH FastScan kernels, "1st tier" (NEON). See org.elasticsearch.simdvec.AshFastScan for the layout.
 
 #include <arm_neon.h>
 #include <algorithm>
 #include "vec.h"
 #include "vec_common.h"
 #include "aarch64/aarch64_vec_common.h"
-#include "vec_ash_common.h"
 
 // Scores a block of 32 vectors whose codes and tables are in the org.elasticsearch.simdvec.AshFastScan layout, 32 bytes of
 // each per pair. Each table entry is at most 127, so the two lookups of a pair are added in u8 (at most 254), then widened
@@ -65,56 +64,4 @@ EXPORT void vec_ash_fastscan_bulk(const int8_t* codes, const int8_t* tables, con
         });
     }
     apply_indexed<8>([&](auto K) { vst1q_f32(results + 4 * K, vcvtq_f32_u32(acc32[K])); });
-}
-
-// --- int4 rows x int8 query (see org.elasticsearch.simdvec.AshInt4Row) ---
-// Each row is dims / 2 bytes: chunks of 128 dimensions where byte i holds dimension i (low nibble) and 64 + i (high
-// nibble), and a final half chunk of 64 dimensions where byte i holds i and 32 + i. SDOT multiplies the nibbles, 0..15,
-// with the signed query bytes and sums four products per 32-bit lane.
-
-// Adds the dot product of the 16 row bytes at `a` with the query slices `qlo` (low nibbles) and `qhi` (high nibbles).
-static inline int32x4_t d4q8_step(int32x4_t acc, const uint8_t* a, const int8_t* qlo, const int8_t* qhi) {
-    const uint8x16_t x = vld1q_u8(a);
-    acc = vdotq_s32(acc, vreinterpretq_s8_u8(vandq_u8(x, vdupq_n_u8(0x0F))), vld1q_s8(qlo));
-    return vdotq_s32(acc, vreinterpretq_s8_u8(vshrq_n_u8(x, 4)), vld1q_s8(qhi));
-}
-
-struct D4Q8Neon {
-    template <int N>
-    static inline void score(const uint8_t* const* rows, const int8_t* q, const int32_t dims, int32_t* sums) {
-        int32x4_t acc[N];
-        apply_indexed<N>([&](auto B) { acc[B] = vdupq_n_s32(0); });
-        int chunk = 0;
-        for (; chunk + 128 <= dims; chunk += 128) {
-            apply_indexed<4>([&](auto K) {
-                const int8_t* qlo = q + chunk + 16 * K;
-                apply_indexed<N>([&](auto B) { acc[B] = d4q8_step(acc[B], rows[B] + chunk / 2 + 16 * K, qlo, qlo + 64); });
-            });
-        }
-        if (chunk < dims) {
-            apply_indexed<2>([&](auto K) {
-                const int8_t* qlo = q + chunk + 16 * K;
-                apply_indexed<N>([&](auto B) { acc[B] = d4q8_step(acc[B], rows[B] + chunk / 2 + 16 * K, qlo, qlo + 32); });
-            });
-        }
-        apply_indexed<N>([&](auto B) { sums[B] = vaddvq_s32(acc[B]); });
-    }
-};
-
-EXPORT void vec_ash_d4q8_bulk(const int8_t* a, const int8_t* query, const int32_t dims, const int32_t count, f32_t* results) {
-    ash_d4q8_bulk<D4Q8Neon, sequential_mapper>((const uint8_t*)a, query, dims, dims / 2, nullptr, count, results);
-}
-
-EXPORT void vec_ash_d4q8_bulk_masked(
-    const int8_t* a,
-    const int8_t* query,
-    const int32_t dims,
-    const int32_t mask,
-    const int32_t count,
-    f32_t* results
-) {
-    const int32_t block_mask = clamp_mask(mask, count);
-    ash_d4q8_bulk<D4Q8Neon, masked_mapper, masked_output>(
-        (const uint8_t*)a, query, dims, dims / 2, &block_mask, __builtin_popcount((uint32_t)block_mask), results
-    );
 }

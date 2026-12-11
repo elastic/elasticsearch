@@ -11,7 +11,7 @@ package org.elasticsearch.simdvec;
 
 /**
  * A projected ASH query prepared for one of the code layouts that need no per-document correction beyond scale and offset
- * ({@link AshFastScan}, {@link AshInt4Row}): the query the layout's scorer takes, and the affine map from the raw score the
+ * ({@link AshFastScan}, {@link AshD4Q8}): the query the layout's scorer takes, and the affine map from the raw score the
  * scorer returns for a vector to the approximate dot product {@code <q, levels - center>} of the query with the vector's
  * centered levels.
  */

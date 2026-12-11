@@ -13,7 +13,7 @@ import org.apache.lucene.store.IndexInput;
 import org.elasticsearch.lucene.store.IndexInputUtils;
 import org.elasticsearch.lucene.store.SegmentBufferScratch;
 import org.elasticsearch.simdvec.AshBlockScorer;
-import org.elasticsearch.simdvec.AshInt4Row;
+import org.elasticsearch.simdvec.AshD4Q8;
 import org.elasticsearch.simdvec.ScoringQuery;
 import org.elasticsearch.simdvec.SimdVecLibrary;
 
@@ -22,10 +22,10 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 
 /**
- * Scores rows in the {@link AshInt4Row} layout with the native {@code vec_ash_d4q8} kernels, which give the same raw scores
- * as {@link AshInt4RowScorer}.
+ * Scores rows in the {@link AshD4Q8} layout with the native {@code vec_dotd4q8_packed} kernels, which give the same raw
+ * scores as {@link D4Q8PackedScorer}.
  */
-public final class NativeAshInt4RowScorer implements AshBlockScorer {
+public final class NativeD4Q8PackedScorer implements AshBlockScorer {
 
     private static final SimdVecLibrary DISTANCE_FUNCS = SimdVecLibrary.instance().orElse(null);
 
@@ -36,20 +36,18 @@ public final class NativeAshInt4RowScorer implements AshBlockScorer {
 
     /** Returns a native scorer where possible, otherwise the scalar one. */
     public static AshBlockScorer create(IndexInput in, int nDims) {
-        return supports(in) ? new NativeAshInt4RowScorer(in, nDims) : new AshInt4RowScorer(in, nDims);
+        return supports(in) ? new NativeD4Q8PackedScorer(in, nDims) : new D4Q8PackedScorer(in, nDims);
     }
 
     private final IndexInput in;
-    private final int paddedDims;
     private final int rowBytes;
     private final ScoringQuery.OffHeapCopy queryCopy = new ScoringQuery.OffHeapCopy();
     private final SegmentBufferScratch scratch = new SegmentBufferScratch();
     private final SegmentBufferScratch scoresScratch = new SegmentBufferScratch();
 
-    private NativeAshInt4RowScorer(IndexInput in, int nDims) {
+    private NativeD4Q8PackedScorer(IndexInput in, int nDims) {
         this.in = in;
-        this.paddedDims = AshInt4Row.paddedDims(nDims);
-        this.rowBytes = AshInt4Row.rowBytes(nDims);
+        this.rowBytes = AshD4Q8.rowBytes(nDims);
     }
 
     @Override
@@ -60,7 +58,7 @@ public final class NativeAshInt4RowScorer implements AshBlockScorer {
             in,
             (long) blockSize * rowBytes,
             scratch,
-            rows -> DISTANCE_FUNCS.ashD4Q8Bulk(rows, q, paddedDims, blockSize, out)
+            rows -> DISTANCE_FUNCS.dotProductD4Q8PackedBulk(rows, q, rowBytes, blockSize, out)
         );
         MemorySegment.copy(out, ValueLayout.JAVA_FLOAT, 0L, scores, 0, blockSize);
     }
@@ -73,7 +71,7 @@ public final class NativeAshInt4RowScorer implements AshBlockScorer {
             in,
             (long) blockSize * rowBytes,
             scratch,
-            rows -> DISTANCE_FUNCS.ashD4Q8BulkMasked(rows, q, paddedDims, mask, blockSize, out)
+            rows -> DISTANCE_FUNCS.dotProductD4Q8PackedBulkMasked(rows, q, rowBytes, rowBytes, mask, blockSize, out)
         );
         MemorySegment.copy(out, ValueLayout.JAVA_FLOAT, 0L, scores, 0, blockSize);
     }

@@ -7,14 +7,13 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-// ASH kernels, "1st tier" (AVX2). See org.elasticsearch.simdvec.AshFastScan and AshInt4Row for the layouts.
+// ASH FastScan kernels, "1st tier" (AVX2). See org.elasticsearch.simdvec.AshFastScan for the layout.
 
 #include <stdint.h>
 #include <immintrin.h>
 #include <algorithm>
 #include "vec.h"
 #include "amd64/amd64_ash_common.h"
-#include "vec_ash_common.h"
 
 // Scores a block of 32 vectors whose codes and tables are in the org.elasticsearch.simdvec.AshFastScan layout, 32 bytes of
 // each per pair, with the accumulation of amd64_ash_common.h, flushed every 256 pairs. The raw scores of all 32 vectors are
@@ -50,57 +49,4 @@ EXPORT void vec_ash_fastscan_bulk(const int8_t* codes, const int8_t* tables, con
         _mm256_storeu_ps(results + 16 * H, _mm256_cvtepi32_ps(_mm256_permute2x128_si256(lo, hi, 0x20)));
         _mm256_storeu_ps(results + 16 * H + 8, _mm256_cvtepi32_ps(_mm256_permute2x128_si256(lo, hi, 0x31)));
     });
-}
-
-// --- int4 rows x int8 query (see org.elasticsearch.simdvec.AshInt4Row) ---
-// Each row is dims / 2 bytes: chunks of 128 dimensions where byte i holds dimension i (low nibble) and 64 + i (high
-// nibble), and a final half chunk of 64 dimensions where byte i holds i and 32 + i. VPMADDUBSW multiplies the unsigned
-// nibbles, 0..15, with the signed query bytes and adds pairs into i16 (at most 2 * 15 * 127, so it never saturates); the
-// low and high nibble products are added in i16 too (at most 7620), then VPMADDWD widens them into i32 lanes.
-
-static inline __m256i d4q8_step(__m256i acc, const uint8_t* a, const int8_t* qlo, const int8_t* qhi) {
-    const __m256i mask = _mm256_set1_epi8(0x0F);
-    const __m256i x = _mm256_loadu_si256((const __m256i*)a);
-    const __m256i p = _mm256_add_epi16(
-        _mm256_maddubs_epi16(_mm256_and_si256(x, mask), _mm256_loadu_si256((const __m256i*)qlo)),
-        _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(x, 4), mask), _mm256_loadu_si256((const __m256i*)qhi))
-    );
-    return _mm256_add_epi32(acc, _mm256_madd_epi16(p, _mm256_set1_epi16(1)));
-}
-
-struct D4Q8Avx2 {
-    template <int N>
-    static inline void score(const uint8_t* const* rows, const int8_t* q, const int32_t dims, int32_t* sums) {
-        __m256i acc[N];
-        apply_indexed<N>([&](auto B) { acc[B] = _mm256_setzero_si256(); });
-        int chunk = 0;
-        for (; chunk + 128 <= dims; chunk += 128) {
-            apply_indexed<2>([&](auto K) {
-                const int8_t* qlo = q + chunk + 32 * K;
-                apply_indexed<N>([&](auto B) { acc[B] = d4q8_step(acc[B], rows[B] + chunk / 2 + 32 * K, qlo, qlo + 64); });
-            });
-        }
-        if (chunk < dims) {
-            apply_indexed<N>([&](auto B) { acc[B] = d4q8_step(acc[B], rows[B] + chunk / 2, q + chunk, q + chunk + 32); });
-        }
-        apply_indexed<N>([&](auto B) { sums[B] = mm256_reduce_epi32<_mm_add_epi32>(acc[B]); });
-    }
-};
-
-EXPORT void vec_ash_d4q8_bulk(const int8_t* a, const int8_t* query, const int32_t dims, const int32_t count, f32_t* results) {
-    ash_d4q8_bulk<D4Q8Avx2, sequential_mapper>((const uint8_t*)a, query, dims, dims / 2, nullptr, count, results);
-}
-
-EXPORT void vec_ash_d4q8_bulk_masked(
-    const int8_t* a,
-    const int8_t* query,
-    const int32_t dims,
-    const int32_t mask,
-    const int32_t count,
-    f32_t* results
-) {
-    const int32_t block_mask = clamp_mask(mask, count);
-    ash_d4q8_bulk<D4Q8Avx2, masked_mapper, masked_output>(
-        (const uint8_t*)a, query, dims, dims / 2, &block_mask, __builtin_popcount((uint32_t)block_mask), results
-    );
 }

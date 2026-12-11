@@ -47,6 +47,7 @@ import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.promql.AcrossSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.promql.AcrossSeriesReduction;
 import org.elasticsearch.xpack.esql.plan.logical.promql.CountValuesAggregate;
+import org.elasticsearch.xpack.esql.plan.logical.promql.MetadataManipulationFunction;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlDataType;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlLabels;
@@ -459,7 +460,8 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
      * like reduction, which ranks after its own aggregate. Different metrics stored by name are separate series that no
      * shared aggregate pairs. A scalar read from the source broadcasts to every series on the step, and a vector reading
      * no source matches a labeled vector on its labels, so both join too. So does a filter comparison, of the two vectors or
-     * within one of them, which drops series after its own aggregate.
+     * within one of them, which drops series after its own aggregate, and a relabel, which changes the labels of one
+     * operand's series only.
      * <p>
      * Other operands keep sharing an aggregate, where a {@code scalar()} of a vector without an element at a step is
      * {@code NaN} as long as the other operand has samples, as it is in the join.
@@ -481,6 +483,11 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         if (context.cmd().storesMetricName()
             && readsDifferentMetrics()
             && (hasTimeSeriesMetadata(left().output()) || hasTimeSeriesMetadata(right().output()))) {
+            return true;
+        }
+        // A relabel changes the series' labels, which one shared aggregate does not carry for both operands.
+        if (left().anyMatch(MetadataManipulationFunction.class::isInstance)
+            || right().anyMatch(MetadataManipulationFunction.class::isInstance)) {
             return true;
         }
         if (hasSourceBackedExpression(left()) == false || hasSourceBackedExpression(right()) == false) {

@@ -195,6 +195,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -6891,8 +6892,8 @@ public class IndexShardTests extends IndexShardTestCase {
         final var postRecoveryRefreshes = new AtomicInteger();
         final IndexShard shard = newStartedShard(true, Settings.EMPTY, config -> new InternalEngine(config) {
             @Override
-            public boolean requiresEngineResetWriteLockForPostRecoveryRefresh() {
-                return true;
+            public Lock postRecoveryRefreshLock() {
+                return engineConfig.getEngineResetLock().writeLock();
             }
 
             @Override

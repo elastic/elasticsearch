@@ -1610,10 +1610,12 @@ public abstract class Engine implements Closeable {
     public abstract RefreshResult refresh(String source) throws EngineException;
 
     /**
-     * Returns {@code true} if {@link IndexShard#postRecovery} must acquire {@link EngineResetLock#writeLock()} upfront before refreshing.
+     * Returns a lock that {@link IndexShard#postRecovery} must acquire upfront before refreshing, or {@code null} if no extra lock is
+     * needed.
      */
-    public boolean requiresEngineResetWriteLockForPostRecoveryRefresh() {
-        return false;
+    @Nullable
+    public Lock postRecoveryRefreshLock() {
+        return null;
     }
 
     /**

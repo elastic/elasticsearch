@@ -23,4 +23,9 @@ public class AuditLoggingOffAtStartupDynamicSwitchingTests extends AbstractAudit
         setAuditLogsSetting(false);
         checkAuditLoggingDisabled("no audit event when disabled (again)");
     }
+
+    public void testXForwardedForAuditedWhenEnabledDynamically() throws IOException {
+        setAuditLogsSetting(true);
+        checkAuditEventIncludesXForwardedFor("access_granted event includes x_forwarded_for when enabled dynamically");
+    }
 }

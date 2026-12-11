@@ -78,8 +78,6 @@ class DatafeedJob {
     private final AnomalyDetectionAuditor auditor;
     private final AnnotationPersister annotationPersister;
     private final String datafeedId;
-    @Nullable
-    private final String projectRouting;
     private final String jobId;
     @Nullable
     private final String cloudCredentialId;
@@ -119,7 +117,6 @@ class DatafeedJob {
 
     DatafeedJob(
         String datafeedId,
-        @Nullable String projectRouting,
         String jobId,
         @Nullable String cloudCredentialId,
         DataDescription dataDescription,
@@ -145,7 +142,6 @@ class DatafeedJob {
         long latencyMs
     ) {
         this.datafeedId = datafeedId;
-        this.projectRouting = projectRouting;
         this.jobId = jobId;
         this.cloudCredentialId = cloudCredentialId;
         this.dataDescription = Objects.requireNonNull(dataDescription);
@@ -609,7 +605,11 @@ class DatafeedJob {
                     );
                     throw new ExtractionProblemException(
                         nextRealtimeTimestamp(),
-                        DatafeedProjectRoutingDiagnostics.enrichIfNoMatchingProject(datafeedId, projectRouting, enrichedFailure)
+                        DatafeedProjectRoutingDiagnostics.enrichIfNoMatchingProject(
+                            datafeedId,
+                            enrichedFailure,
+                            DatafeedProjectRoutingDiagnostics.Action.RUN
+                        )
                     );
                 }
                 if (isIsolated) {

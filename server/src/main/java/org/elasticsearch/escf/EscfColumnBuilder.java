@@ -1901,7 +1901,7 @@ public final class EscfColumnBuilder implements Releasable {
             if (rows < count) {
                 final int firstElem = rowOffsets[rows];
                 if (elemCount > firstElem) {
-                    childDataLen = childOffsets[firstElem];
+                    childDataLen = childKind == EscfColumnKind.FLOAT ? firstElem * Float.BYTES : childOffsets[firstElem];
                     elemCount = firstElem;
                 }
                 clearValidity(rows);

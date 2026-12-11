@@ -94,8 +94,8 @@ public class CancelStreamTaskServiceIT extends AbstractEsqlIntegTestCase {
         StreamMetadata finalStatus = store(
             randomFrom(
                 started.complete(randomBoolean(), randomNonNegativeLong(), randomNonNegativeLong(), randomNonNegativeLong()),
-                started.failed(randomBoolean(), randomNonNegativeLong(), new RuntimeException("test")),
-                started.canceled()
+                started.failed(randomNonNegativeLong(), randomNonNegativeLong(), randomNonNegativeLong(), new RuntimeException("test")),
+                started.canceled(randomNonNegativeLong(), randomNonNegativeLong(), randomNonNegativeLong())
             )
         );
         assertThat(cancel(nodeClient, task), is(false));

@@ -827,8 +827,7 @@ public class SearchExecutionContext extends QueryRewriteContext {
     }
 
     /**
-     * The number of documents the request asks this shard for, or {@code null} if it is not known. Queries that have to pick
-     * how many documents to match, such as a kNN query without an explicit {@code k}, size themselves from it.
+     * The number of documents the request asks this shard for, or {@code null} if it is not known.
      */
     @Nullable
     public Integer requestSize() {
@@ -836,10 +835,7 @@ public class SearchExecutionContext extends QueryRewriteContext {
     }
 
     /**
-     * Sets the number of documents the request asks this shard for. A search request knows its size when the context is
-     * created, so it passes it to the constructor. This is for a caller that builds the context without a search source and
-     * learns the size from elsewhere, as ES|QL does from the {@code LIMIT} of the plan it runs on the shard. It must be called
-     * before any query is built with this context.
+     * Sets the number of documents the request asks this shard for.
      */
     public void setRequestSize(@Nullable Integer requestSize) {
         this.requestSize = requestSize;

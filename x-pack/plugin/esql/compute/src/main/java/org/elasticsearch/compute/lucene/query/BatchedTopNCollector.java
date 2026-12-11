@@ -12,6 +12,7 @@ import org.apache.lucene.index.DocValuesSkipper;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.PointValues;
+import org.apache.lucene.search.CollectionTerminatedException;
 import org.apache.lucene.search.DocIdSet;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.LeafCollector;
@@ -118,6 +119,10 @@ final class BatchedTopNCollector implements TopNCollector {
                 batch = grow(batch, batchSize + 1);
             }
             batch[batchSize++] = doc;
+            if (leafSortedOnKey && scorerMatches + batchSize >= limit) {
+                // The rest of the slice sorts after the first N documents it matched
+                throw new CollectionTerminatedException();
+            }
         }
 
         @Override
@@ -237,12 +242,15 @@ final class BatchedTopNCollector implements TopNCollector {
             updateCompetitiveDocs();
         }
         if (scorer.isDone() == false) {
-            scorer.scoreNextRange(leafCollector, leaf.reader().getLiveDocs(), numDocs);
+            try {
+                scorer.scoreNextRange(leafCollector, leaf.reader().getLiveDocs(), numDocs);
+            } catch (CollectionTerminatedException e) {
+                scorer.markAsDone();
+            }
         }
         if (batchSize >= BATCH || scorer.isDone() || batchCanChangeBound()) {
             flush();
             if (leafSortedOnKey && scorerMatches >= limit) {
-                // The rest of the slice sorts after the first N documents it matched
                 scorer.markAsDone();
             }
         }
@@ -328,7 +336,7 @@ final class BatchedTopNCollector implements TopNCollector {
     }
 
     private int[] grow(int[] array, int minSize) {
-        int length = Math.min(BATCH + RANGE, ArrayUtil.oversize(minSize, Integer.BYTES));
+        int length = Math.min(BATCH + RANGE, Math.max(minSize, 2 * array.length));
         charge(intsBytes(length));
         int[] grown = ArrayUtil.growExact(array, length);
         release(intsBytes(array.length));
@@ -336,7 +344,7 @@ final class BatchedTopNCollector implements TopNCollector {
     }
 
     private void growCandidates(int minSize) {
-        int length = Math.min(compactAt + BATCH + RANGE, ArrayUtil.oversize(minSize, Long.BYTES));
+        int length = Math.min(compactAt + BATCH + RANGE, Math.max(minSize, 2 * keys.length));
         charge(longsBytes(length) + intsBytes(length));
         long[] grownKeys = ArrayUtil.growExact(keys, length);
         int[] grownDocs = ArrayUtil.growExact(docs, length);

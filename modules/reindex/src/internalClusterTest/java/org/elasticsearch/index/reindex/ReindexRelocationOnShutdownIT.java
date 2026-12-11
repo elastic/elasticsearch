@@ -19,7 +19,6 @@ import org.elasticsearch.action.admin.cluster.node.tasks.get.GetTaskResponse;
 import org.elasticsearch.action.admin.cluster.node.tasks.get.TransportGetTaskAction;
 import org.elasticsearch.action.admin.cluster.node.tasks.list.ListTasksResponse;
 import org.elasticsearch.action.bulk.BulkItemResponse;
-import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.routing.UnassignedInfo;
 import org.elasticsearch.cluster.service.ClusterService;
@@ -132,6 +131,11 @@ public class ReindexRelocationOnShutdownIT extends ESIntegTestCase {
 
         ensureStableCluster(3);
 
+        // Randomly send every doc in a bulk of its own, so relocation has to wait for the last bulk of a page
+        if (randomBoolean()) {
+            updateClusterSettings(Settings.builder().put(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey(), "1b"));
+        }
+
         // Exceed the default cap so Status#total accuracy across relocation is meaningfully exercised.
         final int numDocs = SearchContext.DEFAULT_TRACK_TOTAL_HITS_UP_TO + randomIntBetween(
             1,
@@ -207,6 +211,9 @@ public class ReindexRelocationOnShutdownIT extends ESIntegTestCase {
         final var reportedTotal = (Integer) responseMap.get(BulkByPaginatedSearchTask.Status.TOTAL_FIELD);
         assertNotNull("relocated reindex response must include Status#total", reportedTotal);
         assertEquals("relocated reindex Status#total must equal numDocs across the relocation boundary", numDocs, reportedTotal.intValue());
+        // DEST is new, so a doc written twice would show up as an update or a version conflict
+        assertEquals(0, ((Number) responseMap.get(BulkByPaginatedSearchTask.Status.UPDATED_FIELD)).intValue());
+        assertEquals(0, ((Number) responseMap.get(BulkByPaginatedSearchTask.Status.VERSION_CONFLICTS_FIELD)).intValue());
 
         // Asserts that the reindexing task is relocated to another node and succeeds
         assertBusy(() -> {
@@ -214,69 +221,6 @@ public class ReindexRelocationOnShutdownIT extends ESIntegTestCase {
             flushAndRefresh(DEST);
             assertHitCount(prepareSearch(DEST).setSize(0).setTrackTotalHits(true), numDocs);
         }, 30, TimeUnit.SECONDS);
-    }
-
-    /**
-     * Assert a reindex whose pages are split into one-doc bulks by {@code cluster.reindex.bulk_max_size} relocates on shutdown with no
-     * doc lost and none written twice, since the relocation waits for the last bulk of the page.
-     */
-    public void testReindexTaskWithPagesSplitIntoBulksRelocatesWithoutLosingOrRepeatingDocs() throws Exception {
-        internalCluster().startMasterOnlyNode();
-        internalCluster().startDataOnlyNode();
-        final Settings coordSettings = Settings.builder()
-            .put(MAXIMUM_REINDEXING_TIMEOUT_SETTING.getKey(), TimeValue.timeValueSeconds(30))
-            .build();
-        final String coordNodeName = internalCluster().startCoordinatingOnlyNode(coordSettings);
-        ensureStableCluster(3);
-
-        // One byte is under any doc, so every doc goes out in a bulk of its own
-        updateClusterSettings(Settings.builder().put(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey(), "1b"));
-
-        final int numDocs = randomIntBetween(120, 200);
-        createIndex(SOURCE);
-        indexRandom(true, SOURCE, numDocs);
-        assertHitCount(prepareSearch(SOURCE).setSize(0).setTrackTotalHits(true), numDocs);
-
-        final ReindexRequest request = configureIndexingBatchSizeAndRate(
-            new ReindexRequest().setSourceIndices(SOURCE)
-                .setDestIndex(DEST)
-                .setRefresh(true)
-                .setShouldStoreResult(true)
-                .setEligibleForRelocationOnShutdown(true),
-            numDocs
-        );
-        // Several docs per page, and a budget of one byte, so every page is sent as several bulks
-        request.getSearchRequest().source().size(between(4, 10));
-
-        final var reindexListener = new SubscribableListener<BulkByPaginatedSearchResponse>();
-        internalCluster().client(coordNodeName).execute(ReindexAction.INSTANCE, request, reindexListener);
-
-        // Shut the coordinating node down while the job is running, so the task has to relocate
-        waitForRootReindexTask(coordNodeName);
-        internalCluster().getInstance(ShutdownPrepareService.class, coordNodeName).prepareForShutdown();
-        rethrottleRunningRootReindex(numDocs);
-        internalCluster().stopNode(coordNodeName);
-
-        // The original listener fails with the relocation, and the job carries on under the relocated task id
-        final var relocated = asInstanceOf(TaskRelocatedException.class, ExceptionsHelper.unwrapCause(safeAwaitFailure(reindexListener)));
-        final GetTaskResponse relocatedTaskFinished = clusterAdmin().prepareGetTask(
-            new TaskId(relocated.getRelocatedTaskId().orElseThrow())
-        ).setWaitForCompletion(true).setTimeout(TimeValue.timeValueSeconds(60)).get();
-        assertTrue("relocated reindex should complete", relocatedTaskFinished.getTask().isCompleted());
-        assertNull("relocated reindex should not have errored", relocatedTaskFinished.getTask().getError());
-
-        // DEST is new, so a doc written twice would show up as an update or a version conflict
-        final Map<String, Object> responseMap = relocatedTaskFinished.getTask().getResponseAsMap();
-        assertEquals("no doc is written twice", 0, ((Number) responseMap.get(BulkByPaginatedSearchTask.Status.UPDATED_FIELD)).intValue());
-        assertEquals(0, ((Number) responseMap.get(BulkByPaginatedSearchTask.Status.VERSION_CONFLICTS_FIELD)).intValue());
-        // DEST ends up with all numDocs docs, so none was lost
-        assertBusy(() -> {
-            assertTrue(indexExists(DEST));
-            flushAndRefresh(DEST);
-            assertHitCount(prepareSearch(DEST).setSize(0).setTrackTotalHits(true), numDocs);
-        }, 30, TimeUnit.SECONDS);
-
-        updateClusterSettings(Settings.builder().putNull(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey()));
     }
 
     /**

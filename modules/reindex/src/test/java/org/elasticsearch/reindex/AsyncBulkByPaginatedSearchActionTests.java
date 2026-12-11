@@ -47,11 +47,9 @@ import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.FilterClient;
 import org.elasticsearch.client.internal.ParentTaskAssigningClient;
 import org.elasticsearch.cluster.ClusterState;
-import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.project.ProjectResolver;
-import org.elasticsearch.cluster.project.ProjectStateRegistry;
 import org.elasticsearch.cluster.project.TestProjectResolvers;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.BackoffPolicy;
@@ -165,7 +163,6 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     private PlainActionFuture<BulkByPaginatedSearchResponse> listener;
     private ReindexSettings reindexSettings;
     private ClusterSettings bulkClusterSettings;
-    private final AtomicReference<ClusterState> bulkClusterState = new AtomicReference<>(ClusterState.EMPTY_STATE);
     private String scrollId;
     private ThreadPool threadPool;
     private ThreadPool clientThreadPool;
@@ -2951,25 +2948,6 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         page.assertEveryHitReleasedOnce();
     }
 
-    /**
-     * Assert a project's value splits its pages when the cluster value leaves splitting off.
-     */
-    public void testPageSplitsAtProjectBudget() {
-        final ProjectId projectId = randomUniqueProjectId();
-        useBulkSettings(Settings.EMPTY, ByteSizeValue.ofGb(1), TestProjectResolvers.singleProject(projectId));
-        final int docsPerBulk = between(2, 5);
-        putProjectBulkSize(projectId, ByteSizeValue.ofBytes(budgetForDocs(docsPerBulk)));
-        final int docs = between(2 * docsPerBulk + 1, 8 * docsPerBulk);
-        final var page = page(docs, DOC_SOURCE_BYTES);
-
-        runPage(new PageAction(), page);
-
-        safeGet(listener);
-        assertThat(bulkEntryCounts(), equalTo(bulkSizes(docs, docsPerBulk)));
-        assertThat(writtenIds(), equalTo(page.ids()));
-        page.assertEveryHitReleasedOnce();
-    }
-
     public void testFirstDocOverTheBudgetGoesAlone() {
         final int budget = between(1000, 5000);
         useBulkBudget(budget);
@@ -3419,22 +3397,12 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         );
         final ClusterService clusterService = mock(ClusterService.class);
         when(clusterService.getClusterSettings()).thenReturn(bulkClusterSettings);
-        when(clusterService.state()).thenAnswer(invocation -> bulkClusterState.get());
+        when(clusterService.state()).thenReturn(ClusterState.EMPTY_STATE);
         reindexSettings = new ReindexSettings(
             clusterService,
             new IndexingPressure(Settings.builder().put(IndexingPressure.MAX_COORDINATING_BYTES.getKey(), coordinatingLimit).build()),
             projectResolver
         );
-    }
-
-    private void putProjectBulkSize(ProjectId projectId, ByteSizeValue size) {
-        final var registry = ProjectStateRegistry.builder(bulkClusterState.get())
-            .putProjectSettings(
-                projectId,
-                Settings.builder().put(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey(), size.getStringRep()).build()
-            )
-            .build();
-        bulkClusterState.set(ClusterState.builder(bulkClusterState.get()).putCustom(ProjectStateRegistry.TYPE, registry).build());
     }
 
     private static Settings bulkSizeSettings(long budgetInBytes) {

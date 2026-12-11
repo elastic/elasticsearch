@@ -179,7 +179,8 @@ public class UnionAll extends MergePlan {
         Failures failures
     ) {
         // The optimizer replaces a JOIN on a subquery with a hash join, whose right side still runs on its own.
-        if (plan instanceof BinaryPlan join && (join instanceof IndependentSubqueryJoin || HashJoin.isEsqlJoin(join))) {
+        if (plan instanceof BinaryPlan join
+            && (join instanceof IndependentSubqueryJoin || join instanceof HashJoin hashJoin && hashJoin.buildSideIsSeparateQuery())) {
             checkNestedSubqueryLimits(join.right(), maxBranches, maxLevels, branchCountSource, branchLevelSource, failures);
             checkInSubqueryLimits(join.left(), maxBranches, maxLevels, branchCountSource, branchLevelSource, failures);
             return;

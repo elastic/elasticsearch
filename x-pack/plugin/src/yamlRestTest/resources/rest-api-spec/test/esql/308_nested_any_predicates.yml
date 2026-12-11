@@ -1031,7 +1031,15 @@ setup:
   - match: { values: $top_level }
 
 ---
-"NESTED_ANY treats a multivalued predicate result like false, as a WHERE does":
+"NESTED_ANY treats a multivalued or missing predicate result as null, so a WHERE drops it":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [fn_nested_any_three_valued]
+      reason: "NESTED_ANY is three-valued"
   - do:
       allowed_warnings_regex:
         - ".*"
@@ -1045,7 +1053,7 @@ setup:
       esql.query:
         body:
           query: 'FROM nested_any_shapes | EVAL h = NESTED_ANY(items.flag) | KEEP id, h | SORT id'
-  - match: { values: [["1", false], ["2", false], ["3", true], ["4", false], ["5", false], ["6", false]] }
+  - match: { values: [["1", null], ["2", null], ["3", true], ["4", false], ["5", null], ["6", null]] }
 
 ---
 "a name under the nested path is not a child":

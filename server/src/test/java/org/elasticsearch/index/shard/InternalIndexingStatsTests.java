@@ -71,7 +71,7 @@ public class InternalIndexingStatsTests extends ESTestCase {
 
     /**
      * The batch hooks must record the same stats as the equivalent sequence of per-operation hooks,
-     * for a mix of successes, document failures, version conflicts and too many documents failures.
+     * for a mix of successes, document failures, version conflicts, too many documents and immense term failures.
      */
     public void testBatchHooksMatchPerOperationHooks() {
         AtomicLong currentTime = new AtomicLong(randomLongBetween(0, 1_000_000_000L));
@@ -79,7 +79,7 @@ public class InternalIndexingStatsTests extends ESTestCase {
         InternalIndexingStats batchStats = newStats(currentTime);
         ShardId shardId = new ShardId(new Index("index", "_na_"), 0);
 
-        final int docCount = randomIntBetween(4, 16);
+        final int docCount = randomIntBetween(5, 16);
         final IndexOperationBatch batch = primaryBatch(docCount);
         final List<Engine.IndexResult> results = new ArrayList<>(docCount);
         // guarantee at least one of each kind of result, then randomize the rest
@@ -87,7 +87,8 @@ public class InternalIndexingStatsTests extends ESTestCase {
         results.add(failureResult(batch.id(1), new RuntimeException("doc failure")));
         results.add(failureResult(batch.id(2), new VersionConflictEngineException(shardId, "2", "conflict")));
         results.add(failureResult(batch.id(3), tooManyDocsFailure()));
-        for (int d = 4; d < docCount; d++) {
+        results.add(failureResult(batch.id(4), immenseTermFailure()));
+        for (int d = 5; d < docCount; d++) {
             results.add(randomResult(shardId, batch.id(d)));
         }
 
@@ -106,9 +107,13 @@ public class InternalIndexingStatsTests extends ESTestCase {
         final IndexingStats.Stats recorded = statsOf(batchStats, currentTime.get());
         assertThat(recorded.getIndexFailedDueToVersionConflictCount(), greaterThan(0L));
         assertThat(recorded.getIndexFailedDueToTooManyDocsCount(), greaterThan(0L));
+        assertThat(recorded.getIndexFailedDueToImmenseTermCount(), greaterThan(0L));
         assertThat(
             recorded.getIndexFailedCount(),
-            greaterThan(recorded.getIndexFailedDueToVersionConflictCount() + recorded.getIndexFailedDueToTooManyDocsCount())
+            greaterThan(
+                recorded.getIndexFailedDueToVersionConflictCount() + recorded.getIndexFailedDueToTooManyDocsCount() + recorded
+                    .getIndexFailedDueToImmenseTermCount()
+            )
         );
     }
 
@@ -166,17 +171,26 @@ public class InternalIndexingStatsTests extends ESTestCase {
     }
 
     private static Engine.IndexResult randomResult(ShardId shardId, String id) {
-        return switch (randomIntBetween(0, 3)) {
+        return switch (randomIntBetween(0, 4)) {
             case 0 -> successResult(randomLongBetween(1, 1_000_000));
             case 1 -> failureResult(id, new RuntimeException("doc failure"));
             case 2 -> failureResult(id, new VersionConflictEngineException(shardId, id, "conflict"));
             case 3 -> failureResult(id, tooManyDocsFailure());
+            case 4 -> failureResult(id, immenseTermFailure());
             default -> throw new AssertionError("unexpected");
         };
     }
 
     private static IllegalArgumentException tooManyDocsFailure() {
         return new IllegalArgumentException(InternalEngine.TOO_MANY_DOCS_MESSAGE_PREFIX + "10]; for more information, see [docs]");
+    }
+
+    /** The error Lucene's {@code IndexWriter} throws for a term over its length limit. */
+    private static IllegalArgumentException immenseTermFailure() {
+        return new IllegalArgumentException(
+            "Document contains at least one immense term in field=\"url\" (whose UTF8 encoding is longer than the max length 32766), "
+                + "all of which were skipped. Please correct the analyzer to not produce such terms."
+        );
     }
 
     /** Mocked because {@code Engine.Result#setTook}/{@code freeze} are package-private to the engine package. */
@@ -201,6 +215,7 @@ public class InternalIndexingStatsTests extends ESTestCase {
         assertThat(actualStats.getIndexFailedCount(), equalTo(expectedStats.getIndexFailedCount()));
         assertThat(actualStats.getIndexFailedDueToVersionConflictCount(), equalTo(expectedStats.getIndexFailedDueToVersionConflictCount()));
         assertThat(actualStats.getIndexFailedDueToTooManyDocsCount(), equalTo(expectedStats.getIndexFailedDueToTooManyDocsCount()));
+        assertThat(actualStats.getIndexFailedDueToImmenseTermCount(), equalTo(expectedStats.getIndexFailedDueToImmenseTermCount()));
         assertEquals(expected.totalIndexingTimeInNanos(), actual.totalIndexingTimeInNanos());
         assertEquals(expected.totalIndexingExecutionTimeInNanos(), actual.totalIndexingExecutionTimeInNanos());
         // one summed EWMA increment vs N increments at the same instant: equal up to floating point rounding

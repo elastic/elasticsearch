@@ -12,6 +12,7 @@ package org.elasticsearch.search;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.OrdinalMap;
 import org.apache.lucene.index.PointValues;
 import org.apache.lucene.search.BooleanClause.Occur;
 import org.apache.lucene.search.BooleanQuery;
@@ -57,6 +58,7 @@ import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.store.DirectoryMetrics;
 import org.elasticsearch.search.aggregations.SearchContextAggregations;
 import org.elasticsearch.search.aggregations.support.AggregationContext;
+import org.elasticsearch.search.aggregations.support.FieldCardinalityResolver;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.collapse.CollapseContext;
 import org.elasticsearch.search.dfs.DfsSearchResult;
@@ -210,7 +212,17 @@ final class DefaultSearchContext extends SearchContext {
                 request,
                 resultsType,
                 enableQueryPhaseParallelCollection,
-                field -> getFieldCardinality(field, readerContext.indexService(), engineSearcher.getDirectoryReader())
+                new FieldCardinalityResolver() {
+                    @Override
+                    public long applyAsLong(String field) {
+                        return cardinality(field, Long.MAX_VALUE);
+                    }
+
+                    @Override
+                    public long cardinality(String field, long limit) {
+                        return getFieldCardinality(field, readerContext.indexService(), engineSearcher.getDirectoryReader(), limit);
+                    }
+                }
             );
             boolean searcherRequiresExecutor = executor != null && maximumNumberOfSlices > 1;
             if (searcherRequiresExecutor == false) {
@@ -315,6 +327,10 @@ final class DefaultSearchContext extends SearchContext {
     }
 
     static long getFieldCardinality(String field, IndexService indexService, DirectoryReader directoryReader) {
+        return getFieldCardinality(field, indexService, directoryReader, Long.MAX_VALUE);
+    }
+
+    static long getFieldCardinality(String field, IndexService indexService, DirectoryReader directoryReader, long limit) {
         MappedFieldType mappedFieldType = indexService.mapperService().fieldType(field);
         if (mappedFieldType == null) {
             return -1;
@@ -329,20 +345,32 @@ final class DefaultSearchContext extends SearchContext {
             // loading fielddata for runtime fields will fail, that's ok
             return -1;
         }
-        return getFieldCardinality(indexFieldData, directoryReader);
+        return getFieldCardinality(indexFieldData, directoryReader, limit);
+    }
+
+    static long getFieldCardinality(IndexFieldData<?> indexFieldData, DirectoryReader directoryReader) {
+        return getFieldCardinality(indexFieldData, directoryReader, Long.MAX_VALUE);
     }
 
     /**
-     * Upper bound of the field's distinct values, or {@code -1} if unknown. Uses per-segment counts, not global ordinals.
+     * Upper bound of the field's distinct values, or {@code -1} if unknown. Uses per-segment counts, and global ordinals
+     * only when every segment has fewer than {@code limit} values but their sum does not.
      */
-    static long getFieldCardinality(IndexFieldData<?> indexFieldData, DirectoryReader directoryReader) {
+    static long getFieldCardinality(IndexFieldData<?> indexFieldData, DirectoryReader directoryReader, long limit) {
         if (indexFieldData instanceof IndexOrdinalsFieldData indexOrdinalsFieldData) {
             if (indexOrdinalsFieldData.supportsGlobalOrdinalsMapping()) {
-                long valueCount = 0;
+                long sum = 0;
+                long max = 0;
                 for (LeafReaderContext leaf : directoryReader.leaves()) {
-                    valueCount += indexOrdinalsFieldData.load(leaf).getOrdinalsValues().getValueCount();
+                    long valueCount = indexOrdinalsFieldData.load(leaf).getOrdinalsValues().getValueCount();
+                    sum += valueCount;
+                    max = Math.max(max, valueCount);
                 }
-                return valueCount;
+                if (sum < limit || max >= limit) {
+                    return sum;
+                }
+                OrdinalMap ordinalMap = indexOrdinalsFieldData.loadGlobal(directoryReader).getOrdinalMap();
+                return ordinalMap != null ? ordinalMap.getValueCount() : sum;
             }
         } else if (indexFieldData instanceof IndexNumericFieldData indexNumericFieldData) {
             final IndexNumericFieldData.NumericType type = indexNumericFieldData.getNumericType();

@@ -22,6 +22,7 @@ import org.elasticsearch.search.aggregations.bucket.terms.TermsAggregationBuilde
 import org.elasticsearch.search.aggregations.bucket.terms.TermsAggregator;
 import org.elasticsearch.search.aggregations.support.AggregationContext;
 import org.elasticsearch.search.aggregations.support.CoreValuesSourceType;
+import org.elasticsearch.search.aggregations.support.FieldCardinalityResolver;
 import org.elasticsearch.search.aggregations.support.MultiValuesSourceFieldConfig;
 import org.elasticsearch.search.aggregations.support.ValuesSourceConfig;
 import org.elasticsearch.search.aggregations.support.ValuesSourceRegistry;
@@ -162,7 +163,11 @@ public class MultiTermsAggregationBuilder extends AbstractAggregationBuilder<Mul
             if (sourceFieldConfig.getScript() != null) {
                 return false;
             }
-            long cardinality = fieldCardinalityResolver.applyAsLong(sourceFieldConfig.getFieldName());
+            long cardinality = FieldCardinalityResolver.cardinality(
+                fieldCardinalityResolver,
+                sourceFieldConfig.getFieldName(),
+                TermsAggregationBuilder.parallelCollectionCardinalityLimit(order, bucketCountThresholds)
+            );
             if (TermsAggregationBuilder.supportsParallelCollection(cardinality, order, bucketCountThresholds) == false) {
                 return false;
             }

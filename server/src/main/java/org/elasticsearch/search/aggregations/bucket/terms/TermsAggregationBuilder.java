@@ -22,6 +22,7 @@ import org.elasticsearch.search.aggregations.InternalOrder.CompoundOrder;
 import org.elasticsearch.search.aggregations.bucket.terms.TermsAggregator.BucketCountThresholds;
 import org.elasticsearch.search.aggregations.support.AggregationContext;
 import org.elasticsearch.search.aggregations.support.CoreValuesSourceType;
+import org.elasticsearch.search.aggregations.support.FieldCardinalityResolver;
 import org.elasticsearch.search.aggregations.support.ValuesSourceAggregationBuilder;
 import org.elasticsearch.search.aggregations.support.ValuesSourceAggregatorFactory;
 import org.elasticsearch.search.aggregations.support.ValuesSourceConfig;
@@ -152,7 +153,11 @@ public class TermsAggregationBuilder extends ValuesSourceAggregationBuilder<Term
          */
         if (script() == null
             && (executionHint == null || executionHint.equals(TermsAggregatorFactory.ExecutionMode.GLOBAL_ORDINALS.toString()))) {
-            long cardinality = fieldCardinalityResolver.applyAsLong(field());
+            long cardinality = FieldCardinalityResolver.cardinality(
+                fieldCardinalityResolver,
+                field(),
+                parallelCollectionCardinalityLimit(order, bucketCountThresholds)
+            );
             if (supportsParallelCollection(cardinality, order, bucketCountThresholds)) {
                 return super.supportsParallelCollection(fieldCardinalityResolver);
             }
@@ -165,15 +170,16 @@ public class TermsAggregationBuilder extends ValuesSourceAggregationBuilder<Term
      * with the given cardinality should be executed concurrency.
      */
     public static boolean supportsParallelCollection(long cardinality, BucketOrder order, BucketCountThresholds bucketCountThresholds) {
-        if (cardinality != -1) {
-            if (InternalOrder.isKeyOrder(order)) {
-                return cardinality <= KEY_ORDER_CONCURRENCY_THRESHOLD;
-            }
-            BucketCountThresholds adjusted = TermsAggregatorFactory.adjustBucketCountThresholds(bucketCountThresholds, order);
-            // for cardinality equal to shard size, we don't know if there were more terms when merging.
-            return cardinality < adjusted.getShardSize();
+        return cardinality != -1 && cardinality < parallelCollectionCardinalityLimit(order, bucketCountThresholds);
+    }
+
+    /** The cardinality a field must stay below for {@link #supportsParallelCollection(long, BucketOrder, BucketCountThresholds)}. */
+    public static long parallelCollectionCardinalityLimit(BucketOrder order, BucketCountThresholds bucketCountThresholds) {
+        if (InternalOrder.isKeyOrder(order)) {
+            return KEY_ORDER_CONCURRENCY_THRESHOLD + 1;
         }
-        return false;
+        // for cardinality equal to shard size, we don't know if there were more terms when merging.
+        return TermsAggregatorFactory.adjustBucketCountThresholds(bucketCountThresholds, order).getShardSize();
     }
 
     @Override

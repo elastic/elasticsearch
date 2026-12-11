@@ -68,6 +68,7 @@ import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 import org.elasticsearch.xpack.esql.plan.logical.join.StubRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
+import org.elasticsearch.xpack.esql.session.SubPlans;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -95,8 +96,6 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.rlike;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.wildcardLike;
 import static org.elasticsearch.xpack.esql.core.tree.Source.EMPTY;
-import static org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin.firstSubPlan;
-import static org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin.newMainPlan;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.instanceOf;
@@ -1051,7 +1050,7 @@ public class PushDownAndCombineFiltersTests extends AbstractLogicalPlanOptimizer
 
     /*
      * We check that a filter after an INLINE JOIN is pushed down past the join into the sub-plan.
-     * With the help of InlineJoin.firstSubPlan(), we extract the sub-plan and verify that the filter exists there, meaning EsqlSession
+     * With the help of SubPlans, we extract the sub-plan and verify that the filter exists there, meaning EsqlSession
      * did its job of pushing down the filter (by copying the correct part of the left hand side to the right hand side to also include
      * the aforementioned filter).
      *
@@ -1084,8 +1083,7 @@ public class PushDownAndCombineFiltersTests extends AbstractLogicalPlanOptimizer
             | KEEP avg, languages, salary, emp_no
             """);
 
-        var subPlansResults = new HashSet<LocalRelation>();
-        var firstSubPlan = InlineJoin.firstSubPlan(plan, subPlansResults).stubReplacedSubPlan();
+        var firstSubPlan = SubPlans.of(plan).next().plan();
 
         var project = as(plan, Project.class);
         var limit = as(project.child(), Limit.class);
@@ -1150,8 +1148,7 @@ public class PushDownAndCombineFiltersTests extends AbstractLogicalPlanOptimizer
             | KEEP avg, languages, gender, emp_no
             """);
 
-        var subPlansResults = new HashSet<LocalRelation>();
-        var firstSubPlan = InlineJoin.firstSubPlan(plan, subPlansResults).stubReplacedSubPlan();
+        var firstSubPlan = SubPlans.of(plan).next().plan();
 
         var project = as(plan, Project.class);
         var limit = as(project.child(), Limit.class);
@@ -1229,8 +1226,7 @@ public class PushDownAndCombineFiltersTests extends AbstractLogicalPlanOptimizer
             | KEEP avg, languages, gender, emp_no
             """);
 
-        var subPlansResults = new HashSet<LocalRelation>();
-        var firstSubPlan = InlineJoin.firstSubPlan(plan, subPlansResults).stubReplacedSubPlan();
+        var firstSubPlan = SubPlans.of(plan).next().plan();
 
         var project = as(plan, Project.class);
         var limit = as(project.child(), Limit.class);
@@ -1312,8 +1308,7 @@ public class PushDownAndCombineFiltersTests extends AbstractLogicalPlanOptimizer
             | KEEP avg, languages, gender, emp_no
             """);
 
-        var subPlansResults = new HashSet<LocalRelation>();
-        var firstSubPlan = InlineJoin.firstSubPlan(plan, subPlansResults).stubReplacedSubPlan();
+        var firstSubPlan = SubPlans.of(plan).next().plan();
 
         var project = as(plan, Project.class);
         var limit = as(project.child(), Limit.class);
@@ -1455,8 +1450,7 @@ public class PushDownAndCombineFiltersTests extends AbstractLogicalPlanOptimizer
             | KEEP languages, a, gender
             """);
 
-        var subPlansResults = new HashSet<LocalRelation>();
-        var firstSubPlan = InlineJoin.firstSubPlan(plan, subPlansResults).stubReplacedSubPlan();
+        var firstSubPlan = SubPlans.of(plan).next().plan();
 
         var project = as(plan, Project.class);
         var limit = as(project.child(), Limit.class);
@@ -1546,9 +1540,9 @@ public class PushDownAndCombineFiltersTests extends AbstractLogicalPlanOptimizer
             | KEEP avg*, languages, gender, emp_no
             """);
 
-        var subPlansResults = new HashSet<LocalRelation>();
-        var subPlans = InlineJoin.firstSubPlan(plan, subPlansResults);
-        var firstSubPlan = subPlans.stubReplacedSubPlan();
+        var subPlans = SubPlans.of(plan);
+        var subPlan = subPlans.next();
+        var firstSubPlan = subPlan.plan();
 
         var project = as(plan, Project.class);
         var limit = as(project.child(), Limit.class);
@@ -1604,10 +1598,10 @@ public class PushDownAndCombineFiltersTests extends AbstractLogicalPlanOptimizer
             new Literal(Source.EMPTY, new BytesRef("M"), DataType.KEYWORD).value(),
             1
         );
-        var resultWrapper = new LocalRelation(subPlans.stubReplacedSubPlan().source(), schema, LocalSupplier.of(new Page(blocks)));
-        subPlansResults.add(resultWrapper);
+        var resultWrapper = new LocalRelation(subPlan.plan().source(), schema, LocalSupplier.of(new Page(blocks)));
         // this is Second InlineJoin stubReplacedSubPlan
-        firstSubPlan = firstSubPlan(newMainPlan(plan, subPlans, resultWrapper), subPlansResults).stubReplacedSubPlan();
+        subPlans.complete(subPlan.id(), resultWrapper, null);
+        firstSubPlan = subPlans.next().plan();
 
         // first InlineJoin right side
         var right = as(ij.right(), Project.class);
@@ -1687,9 +1681,9 @@ public class PushDownAndCombineFiltersTests extends AbstractLogicalPlanOptimizer
             | WHERE emp_no > 10050
             | KEEP avg*, languages, gender, emp_no
          */
-        var subPlansResults = new HashSet<LocalRelation>();
-        var subPlans = InlineJoin.firstSubPlan(plan, subPlansResults);
-        var firstSubPlan = subPlans.stubReplacedSubPlan();
+        var subPlans = SubPlans.of(plan);
+        var subPlan = subPlans.next();
+        var firstSubPlan = subPlan.plan();
 
         var project = as(plan, Project.class);
         var limit = as(project.child(), Limit.class);
@@ -1761,11 +1755,10 @@ public class PushDownAndCombineFiltersTests extends AbstractLogicalPlanOptimizer
             new Literal(Source.EMPTY, new BytesRef("M"), DataType.KEYWORD).value(),
             1
         );
-        var resultWrapper = new LocalRelation(subPlans.stubReplacedSubPlan().source(), schema, LocalSupplier.of(new Page(blocks)));
-        subPlansResults.add(resultWrapper);
-        LogicalPlan newMainPlan = newMainPlan(plan, subPlans, resultWrapper);
+        var resultWrapper = new LocalRelation(subPlan.plan().source(), schema, LocalSupplier.of(new Page(blocks)));
+        subPlans.complete(subPlan.id(), resultWrapper, null);
         // this is Second InlineJoin stubReplacedSubPlan
-        firstSubPlan = firstSubPlan(newMainPlan, subPlansResults).stubReplacedSubPlan();
+        firstSubPlan = subPlans.next().plan();
 
         // first InlineJoin right side
         var right = as(ij.right(), Project.class);
@@ -1845,9 +1838,9 @@ public class PushDownAndCombineFiltersTests extends AbstractLogicalPlanOptimizer
             | WHERE avgByL > 40000
             | KEEP avgB*, languages, gender, emp_no
          */
-        var subPlansResults = new HashSet<LocalRelation>();
-        var subPlans = InlineJoin.firstSubPlan(plan, subPlansResults);
-        var firstSubPlan = subPlans.stubReplacedSubPlan();
+        var subPlans = SubPlans.of(plan);
+        var subPlan = subPlans.next();
+        var firstSubPlan = subPlan.plan();
 
         var project = as(plan, Project.class);
         var limit = as(project.child(), Limit.class);
@@ -1919,11 +1912,10 @@ public class PushDownAndCombineFiltersTests extends AbstractLogicalPlanOptimizer
             new Literal(Source.EMPTY, new BytesRef("M"), DataType.KEYWORD).value(),
             1
         );
-        var resultWrapper = new LocalRelation(subPlans.stubReplacedSubPlan().source(), schema, LocalSupplier.of(new Page(blocks)));
-        subPlansResults.add(resultWrapper);
-        LogicalPlan newMainPlan = newMainPlan(plan, subPlans, resultWrapper);
+        var resultWrapper = new LocalRelation(subPlan.plan().source(), schema, LocalSupplier.of(new Page(blocks)));
+        subPlans.complete(subPlan.id(), resultWrapper, null);
         // this is Second InlineJoin stubReplacedSubPlan
-        firstSubPlan = firstSubPlan(newMainPlan, subPlansResults).stubReplacedSubPlan();
+        firstSubPlan = subPlans.next().plan();
 
         // first InlineJoin right side
         var right = as(ij.right(), Project.class);
@@ -2007,9 +1999,9 @@ public class PushDownAndCombineFiltersTests extends AbstractLogicalPlanOptimizer
             | WHERE emp_no > 10050
             | KEEP avgB*, lang, gender, emp_no
          */
-        var subPlansResults = new HashSet<LocalRelation>();
-        var subPlans = InlineJoin.firstSubPlan(plan, subPlansResults);
-        var firstSubPlan = subPlans.stubReplacedSubPlan();
+        var subPlans = SubPlans.of(plan);
+        var subPlan = subPlans.next();
+        var firstSubPlan = subPlan.plan();
 
         var project = as(plan, Project.class);
         var limit = as(project.child(), Limit.class);
@@ -2099,11 +2091,10 @@ public class PushDownAndCombineFiltersTests extends AbstractLogicalPlanOptimizer
             new Literal(Source.EMPTY, new BytesRef("M"), DataType.KEYWORD).value(),
             1
         );
-        var resultWrapper = new LocalRelation(subPlans.stubReplacedSubPlan().source(), schema, LocalSupplier.of(new Page(blocks)));
-        subPlansResults.add(resultWrapper);
-        LogicalPlan newMainPlan = newMainPlan(plan, subPlans, resultWrapper);
+        var resultWrapper = new LocalRelation(subPlan.plan().source(), schema, LocalSupplier.of(new Page(blocks)));
+        subPlans.complete(subPlan.id(), resultWrapper, null);
         // this is Second InlineJoin stubReplacedSubPlan
-        firstSubPlan = firstSubPlan(newMainPlan, subPlansResults).stubReplacedSubPlan();
+        firstSubPlan = subPlans.next().plan();
 
         // first InlineJoin right side
         var right = as(ij.right(), Project.class);
@@ -2255,9 +2246,9 @@ public class PushDownAndCombineFiltersTests extends AbstractLogicalPlanOptimizer
             | WHERE languages > 3 AND avgByL > 40000 AND avgByG < 50000
             | KEEP avgB*, languages, gender, emp_no
          */
-        var subPlansResults = new HashSet<LocalRelation>();
-        var subPlans = InlineJoin.firstSubPlan(plan, subPlansResults);
-        var firstSubPlan = subPlans.stubReplacedSubPlan();
+        var subPlans = SubPlans.of(plan);
+        var subPlan = subPlans.next();
+        var firstSubPlan = subPlan.plan();
 
         var project = as(plan, Project.class);
         var limit = as(project.child(), Limit.class);
@@ -2327,11 +2318,10 @@ public class PushDownAndCombineFiltersTests extends AbstractLogicalPlanOptimizer
             new Literal(Source.EMPTY, new BytesRef("M"), DataType.KEYWORD).value(),
             1
         );
-        var resultWrapper = new LocalRelation(subPlans.stubReplacedSubPlan().source(), schema, LocalSupplier.of(new Page(blocks)));
-        subPlansResults.add(resultWrapper);
-        LogicalPlan newMainPlan = newMainPlan(plan, subPlans, resultWrapper);
+        var resultWrapper = new LocalRelation(subPlan.plan().source(), schema, LocalSupplier.of(new Page(blocks)));
+        subPlans.complete(subPlan.id(), resultWrapper, null);
         // this is Second InlineJoin stubReplacedSubPlan
-        firstSubPlan = firstSubPlan(newMainPlan, subPlansResults).stubReplacedSubPlan();
+        firstSubPlan = subPlans.next().plan();
 
         // first InlineJoin right side, with avgByG < 50000 copied on top of its aggregate
         var right = as(ij.right(), Project.class);
@@ -2384,8 +2374,7 @@ public class PushDownAndCombineFiltersTests extends AbstractLogicalPlanOptimizer
             | KEEP sum, languages, salary
             """);
 
-        var subPlansResults = new HashSet<LocalRelation>();
-        var firstSubPlan = InlineJoin.firstSubPlan(plan, subPlansResults).stubReplacedSubPlan();
+        var firstSubPlan = SubPlans.of(plan).next().plan();
 
         var project = as(plan, Project.class);
         var limit = as(project.child(), Limit.class);
@@ -2468,7 +2457,7 @@ public class PushDownAndCombineFiltersTests extends AbstractLogicalPlanOptimizer
         assertThat(countAll.fields().getFirst().foldable(), is(true));
         as(aggregate.child(), StubRelation.class);
 
-        var firstSubPlan = InlineJoin.firstSubPlan(plan, new HashSet<LocalRelation>()).stubReplacedSubPlan();
+        var firstSubPlan = SubPlans.of(plan).next().plan();
         var firstSubPlanProject = as(firstSubPlan, Project.class);
         var firstSubPlanFilter = as(firstSubPlanProject.child(), Filter.class);
         var firstSubPlanAggregate = as(firstSubPlanFilter.child(), Aggregate.class);

@@ -149,8 +149,9 @@ public class FilteredLimitReaderRampTests extends ESTestCase {
         assertThat(ramp.cap(), equalTo(Integer.MAX_VALUE));
     }
 
-    /** 4,000 rows: four 1,000-row pages, one 4,096-row page, two 2,000-row pages. */
+    /** 4,000 rows, capped at four pages: 256 stays at four, 1,000 is four, 2,000 is two, 4,096 is one. */
     public void testProgressPagesFollowTheRowInterval() {
+        assertThat(FilteredLimitReaderRamp.progressPagesForBatch(256), equalTo(4));
         assertThat(FilteredLimitReaderRamp.progressPagesForBatch(1_000), equalTo(4));
         assertThat(FilteredLimitReaderRamp.progressPagesForBatch(4_096), equalTo(1));
         assertThat(FilteredLimitReaderRamp.progressPagesForBatch(2_000), equalTo(2));

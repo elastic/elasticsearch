@@ -34,9 +34,10 @@ import java.util.function.Supplier;
  * still count as a miss. That costs extra reads, never extra rows: the limiter stops them once full.
  * <p>
  * One interval is {@link #PROGRESS_ROWS} rows, counted in pages of the reader's batch
- * ({@link #progressPagesForBatch}). That is four of the 1,000-row pages this interval was chosen
- * for. A batch of at least that many rows is one page, so a 4,096-row page widens after one page
- * and a 1,000-row page still waits four. Callers that do not know the batch keep {@link #PROGRESS_PAGES}.
+ * ({@link #progressPagesForBatch}), and never more than {@link #PROGRESS_PAGES} pages.
+ * A 4,096-row page widens after one, a 1,000-row page waits four, and a smaller batch stays at
+ * four instead of stretching those rows across more pages. Callers that do not know the batch
+ * keep {@link #PROGRESS_PAGES}.
  * <p>
  * Page-progress start/skip lists are dispatched on the factory executor. If that executor
  * drops the task without throwing (node shutdown), parked producers strand. Same as the
@@ -45,8 +46,8 @@ import java.util.function.Supplier;
 final class FilteredLimitReaderRamp<T> {
 
     /**
-     * Pages between widenings when the caller does not know the batch. Four, matching
-     * {@link #progressPagesForBatch} on a 1,000-row page.
+     * Pages between widenings when the caller does not know the batch, and the most pages a known
+     * batch waits. Four, matching {@link #progressPagesForBatch} on a 1,000-row page.
      */
     static final int PROGRESS_PAGES = 4;
 
@@ -58,13 +59,14 @@ final class FilteredLimitReaderRamp<T> {
 
     /**
      * Pages per widening interval for a reader that emits {@code batchRows} per page. At least one
-     * page, so a batch larger than {@link #PROGRESS_ROWS} still widens on the next page.
+     * page, so a batch larger than {@link #PROGRESS_ROWS} still widens on the next page. At most
+     * {@link #PROGRESS_PAGES}, so a smaller batch does not wait more pages than a 1,000-row one.
      */
     static int progressPagesForBatch(int batchRows) {
         if (batchRows < 1) {
             throw new IllegalArgumentException("filtered limit ramp batch must be at least 1 row, got: " + batchRows);
         }
-        return Math.ceilDiv(PROGRESS_ROWS, batchRows);
+        return Math.min(PROGRESS_PAGES, Math.ceilDiv(PROGRESS_ROWS, batchRows));
     }
 
     /**

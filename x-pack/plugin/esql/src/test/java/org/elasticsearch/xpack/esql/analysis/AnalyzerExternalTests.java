@@ -815,6 +815,12 @@ public class AnalyzerExternalTests extends ESTestCase {
         for (int i = 0; i < relations.get(0).output().size(); i++) {
             assertNotEquals(relations.get(0).output().get(i).id(), relations.get(1).output().get(i).id());
         }
+        for (ExternalRelation relation : relations) {
+            assertThat(relation.source(), not(equalTo(Source.EMPTY)));
+            for (Attribute attribute : relation.output()) {
+                assertThat("a dataset column points at its read in the query", attribute.source(), equalTo(relation.source()));
+            }
+        }
     }
 
     /**

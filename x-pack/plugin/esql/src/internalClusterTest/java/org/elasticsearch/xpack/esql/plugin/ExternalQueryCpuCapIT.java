@@ -275,6 +275,23 @@ public class ExternalQueryCpuCapIT extends AbstractExternalDataSourceIT {
         }
     }
 
+    /** A query that reads an index and an external source is held to the cap like any external-source query. */
+    public void testAQueryOnAnIndexAndAnExternalSourceAboveTheCapFails() throws Exception {
+        String coordinator = startClusterWithDataNodes();
+        String dataset = registerBigDataset(FILES);
+        client().admin().indices().prepareCreate("mixed_index").setMapping("id", "type=integer").get();
+        for (int i = 0; i < 100; i++) {
+            client().prepareIndex("mixed_index").setSource("id", -i).get();
+        }
+        client().admin().indices().prepareRefresh("mixed_index").get();
+        setCap(CAP);
+
+        Exception e = expectThrows(Exception.class, () -> runOn(coordinator, "FROM " + dataset + ", mixed_index" + HEAVY_QUERY).close());
+
+        assertCapError(e);
+        assertReportedAsCappedOnce();
+    }
+
     /** A pragma that accepts the risks cannot postpone the checks of the cap: the status interval is cut to its default (one second). */
     public void testALongStatusIntervalPragmaDoesNotPostponeTheCap() throws Exception {
         String coordinator = startClusterWithDataNodes();

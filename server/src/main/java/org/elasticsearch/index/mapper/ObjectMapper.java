@@ -550,6 +550,14 @@ public class ObjectMapper extends Mapper {
                 if (this instanceof PassThroughObjectMapper.Builder ptBuilder) {
                     collector.merge(fullName, new PrefixProperties(null, ptBuilder.priority, null), PrefixProperties::merge);
                 }
+                if (enabled.value() == false) {
+                    // Only indices created before COLUMNAR_IGNORES_ENABLED_FALSE get here: newer ones ignore enabled:false at parse time.
+                    // Capture the disabled prefix and skip all children — the entire subtree is
+                    // treated as disabled at both mapping time (no leaf mappers created) and index
+                    // time (resolveDynamic returns Dynamic.FALSE for any field under this prefix).
+                    collector.merge(fullName, new PrefixProperties(null, null, Boolean.FALSE), PrefixProperties::merge);
+                    return;
+                }
             }
             // Merge together prefix properties collected from flattened objects
             prefixProperties.forEach((prefix, properties) -> collector.merge(prefix, properties, PrefixProperties::merge));
@@ -590,8 +598,9 @@ public class ObjectMapper extends Mapper {
                     "the value of [" + Mapper.SYNTHETIC_SOURCE_KEEP_PARAM + "] is [ " + sourceKeepMode.get() + " ]"
                 );
             }
-            // In strict columnar mode enabled:false is ignored (the parser drops it), so nothing is recorded for it and the
-            // object is flattened like any other.
+            // In strict columnar mode, enabled:false objects are allowed on indices created before COLUMNAR_IGNORES_ENABLED_FALSE
+            // (newer ones ignore it at parse time); the prefix is captured in prefixProperties and the subtree is dropped at index
+            // time (same as dynamic:false).
             if (enabled.value() == false && context.isStrictColumnar() == false) {
                 throwAutoFlatteningException(
                     fullName,
@@ -754,6 +763,16 @@ public class ObjectMapper extends Mapper {
         }
 
         /**
+         * Returns whether {@code enabled: false}, on an object or in {@code prefix_properties}, must be ignored. Strict columnar modes
+         * cannot disable a subtree, so indices created on or after {@link IndexVersions#COLUMNAR_IGNORES_ENABLED_FALSE} ignore it, with a
+         * deprecation warning, and it is never stored in the mapping. Older indices keep honoring it, and the mapping they already hold.
+         */
+        static boolean ignoreEnabledFalse(MappingParserContext parserContext) {
+            return parserContext.getIndexSettings().getMode().isStrictColumnar()
+                && parserContext.indexVersionCreated().onOrAfter(IndexVersions.COLUMNAR_IGNORES_ENABLED_FALSE);
+        }
+
+        /**
          * Returns whether {@code dynamic: false} on {@code objectName} must be ignored, warning when it is. Strict columnar modes keep
          * unmapped fields out of {@code _source} too, so {@code dynamic: false} would silently discard them. Indices created on or after
          * {@link IndexVersions#COLUMNAR_IGNORES_DYNAMIC_FALSE} ignore it and leave {@code dynamic} unset, so the object inherits its
@@ -805,9 +824,9 @@ public class ObjectMapper extends Mapper {
                 return true;
             } else if (fieldName.equals("enabled")) {
                 boolean enabled = XContentMapValues.nodeBooleanValue(fieldNode, fieldName + ".enabled");
-                if (enabled == false && parserContext.getIndexSettings().getMode().isStrictColumnar()) {
+                if (enabled == false && TypeParser.ignoreEnabledFalse(parserContext)) {
                     // enabled:false is not supported in strict columnar modes: ignore it (so it is absent from the stored mapping)
-                    // instead of failing the index creation.
+                    // instead of failing the index creation. Older indices keep honoring it.
                     deprecationLogger.warn(
                         DeprecationCategory.MAPPINGS,
                         "columnar_enabled_false",

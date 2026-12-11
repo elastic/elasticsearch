@@ -67,6 +67,11 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
         );
     }
 
+    /** A strict columnar index created before {@code enabled: false} was ignored there, so it can still hold a disabled object. */
+    private MapperService columnarMapperServiceAcceptingEnabledFalse(Settings extra, XContentBuilder mapping) throws IOException {
+        return columnarMapperServiceAcceptingDynamicFalse(extra, mapping);
+    }
+
     /** A mapping whose root sets {@code dynamic: flattened}, so unmapped leaves are absorbed by the {@code _unmapped} sink. */
     private static XContentBuilder dynamicFlattened(CheckedConsumer<XContentBuilder, IOException> properties) throws IOException {
         return topMapping(b -> {
@@ -234,6 +239,34 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
                 "batch indexing disabled: unmapped leaf [*] under dynamic=false"
             )
         );
+    }
+
+    /**
+     * An {@code enabled: false} object resolves to {@code dynamic: false}, so its unmapped leaves fall back too, whatever their shape and
+     * whatever the root {@code dynamic}: the sequential path can still map them through an object-matching dynamic template. Only
+     * indices created before {@code enabled: false} was ignored in strict columnar modes can have one.
+     */
+    @TestLogging(reason = "asserts the fallback reason", value = "org.elasticsearch.index.mapper.ShardBatchMapper:DEBUG")
+    public void testUnmappedLeafUnderEnabledFalseFallsBack() throws IOException {
+        final boolean rootFalse = randomBoolean();
+        final XContentBuilder mapping = topMapping(b -> {
+            if (rootFalse) {
+                b.field("dynamic", "false");
+            }
+            b.startObject("properties");
+            b.startObject("known").field("type", "keyword").endObject();
+            b.startObject("off").field("type", "object").field("enabled", false).endObject();
+            b.endObject();
+        });
+        final MapperService ms = columnarMapperServiceAcceptingEnabledFalse(Settings.EMPTY, mapping);
+        final String value = randomAlphanumericOfLength(5);
+        for (String json : List.of(
+            "{\"known\":\"" + value + "\",\"off\":{\"x\":\"" + value + "\",\"y\":{\"z\":\"" + value + "\"}}}",
+            "{\"known\":\"" + value + "\",\"off\":[{\"x\":\"" + value + "\"}]}",
+            "{\"known\":\"" + value + "\",\"off\":\"" + value + "\"}"
+        )) {
+            assertFallsBackForUnmappedLeafUnderDynamicFalse(json, ms);
+        }
     }
 
     /**
@@ -1144,24 +1177,31 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
 
     /**
      * With subobjects disabled the sequential path still applies object-matching dynamic templates to an unmapped object under
-     * {@code dynamic: false} ({@code DocumentParser#parseObjectDynamic}), so a template can map and index a value there.
+     * {@code dynamic: false} or an {@code enabled: false} prefix ({@code DocumentParser#parseObjectDynamic}), so a template can map and
+     * index a value there.
      * The batch path cannot evaluate templates, and falls back for every unmapped leaf under {@code dynamic: false}.
      */
     @TestLogging(reason = "asserts the fallback reason", value = "org.elasticsearch.index.mapper.ShardBatchMapper:DEBUG")
     public void testUnmappedObjectMatchingDynamicTemplateFallsBack() throws IOException {
-        {
+        for (boolean disabledObject : new boolean[] { true, false }) {
             final Settings logsdbColumnar = Settings.builder()
                 .put(IndexSettings.MODE.getKey(), IndexMode.LOGSDB_COLUMNAR.getName())
                 .build();
             final XContentBuilder mapping = topMapping(b -> {
-                b.field("dynamic", "false");
+                if (disabledObject == false) {
+                    b.field("dynamic", "false");
+                }
                 b.startArray("dynamic_templates").startObject().startObject("objects_under_off_as_flattened");
                 b.field("path_match", "off.*").field("match_mapping_type", "object");
                 b.startObject("mapping").field("type", "flattened").endObject();
                 b.endObject().endObject().endArray();
-                b.startObject("properties").endObject();
+                b.startObject("properties");
+                if (disabledObject) {
+                    b.startObject("off").field("type", "object").field("enabled", false).endObject();
+                }
+                b.endObject();
             });
-            final MapperService ms = columnarMapperServiceAcceptingDynamicFalse(logsdbColumnar, mapping);
+            final MapperService ms = columnarMapperServiceAcceptingEnabledFalse(logsdbColumnar, mapping);
             assertTrue(ms.getIndexSettings().getMode().isStrictColumnar());
             final String object = randomAlphaOfLength(5);
             final String json = "{\"@timestamp\":"

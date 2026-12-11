@@ -14,6 +14,7 @@ import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IOSupplier;
+import org.elasticsearch.columnar.predicatecache.BlockPredicateCache;
 import org.elasticsearch.columnar.substrate.BytesSink;
 import org.elasticsearch.columnar.substrate.ChunkedBytesReader;
 import org.elasticsearch.columnar.substrate.ColumnIterator;
@@ -44,6 +45,9 @@ public final class ColumnarStringBinaryDocValues extends BinaryDocValues impleme
     private final IOSupplier<StringColumnReader> prefetchColumn;
     private ColumnPrefetcher prefetcher;
 
+    @Nullable
+    private final BlockPredicateCache predicateCache;
+
     /** The reader as a dictionary one, or null when the column has no dictionary. Typed once so a document is not asked. */
     private final DictionaryStringColumnReader dictionary;
 
@@ -58,11 +62,28 @@ public final class ColumnarStringBinaryDocValues extends BinaryDocValues impleme
         boolean singleValued,
         @Nullable IOSupplier<StringColumnReader> prefetchColumn
     ) {
+        this(reader, iterator, singleValued, prefetchColumn, null);
+    }
+
+    /** @param predicateCache what the segment remembers of the queries run on its columns, shared by all of them */
+    public ColumnarStringBinaryDocValues(
+        StringColumnReader reader,
+        ColumnIterator iterator,
+        boolean singleValued,
+        @Nullable IOSupplier<StringColumnReader> prefetchColumn,
+        @Nullable BlockPredicateCache predicateCache
+    ) {
+        this.predicateCache = predicateCache;
         this.reader = reader;
         this.iterator = iterator;
         this.singleValued = singleValued;
         this.dictionary = reader instanceof DictionaryStringColumnReader d ? d : null;
         this.prefetchColumn = prefetchColumn;
+    }
+
+    @Override
+    public BlockPredicateCache predicateCache() {
+        return predicateCache;
     }
 
     /** Prefetches through a reader of its own, opened on first use; nothing without {@code prefetchColumn}. */

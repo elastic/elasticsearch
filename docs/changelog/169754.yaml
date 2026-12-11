@@ -1,0 +1,5 @@
+pr: 169754
+summary: Refactor VoyageAI embeddings settings to use `ObjectParser`
+area: Inference
+type: enhancement
+issues: []

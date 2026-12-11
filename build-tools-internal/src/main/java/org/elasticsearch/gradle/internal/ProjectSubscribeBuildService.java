@@ -16,8 +16,11 @@ import org.gradle.api.services.BuildService;
 import org.gradle.api.services.BuildServiceParameters;
 
 import java.util.Collection;
-import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListSet;
 
 import javax.inject.Inject;
 
@@ -26,12 +29,12 @@ public abstract class ProjectSubscribeBuildService implements BuildService<Build
     private final ProviderFactory providerFactory;
 
     /**
-     * The filling of this map depends on the order of #registerProjectForTopic being called.
-     * This is usually done during configuration phase, but we do not enforce yet the time of this method call.
-     * The values are LinkedHashSet to preserve the order of registration mostly to provide a predicatable order
-     * when running consecutive builds.
+     * Paths of the projects registered for each topic. Registrations with #registerProjectForTopic can happen
+     * concurrently and in any order, for example when projects are configured in parallel under isolated
+     * projects. The paths of a topic are kept sorted, so the order of registration does not change what
+     * #getProjectsByTopic returns.
      * */
-    private final Map<String, Collection<String>> versionsByTopic = new HashMap<>();
+    private final Map<String, Set<String>> versionsByTopic = new ConcurrentHashMap<>();
 
     @Inject
     public ProjectSubscribeBuildService(ProviderFactory providerFactory) {
@@ -39,13 +42,19 @@ public abstract class ProjectSubscribeBuildService implements BuildService<Build
     }
 
     /**
-     * Returning a provider so the evaluation of the map value is deferred to when the provider is queried.
+     * Returning a provider so the list of projects is only built when the provider is queried.
+     * Each query returns the projects registered at that moment, sorted by path. A project that registers
+     * later is not added to a value that was already returned.
      * */
     public Provider<Collection<String>> getProjectsByTopic(String topic) {
-        return providerFactory.provider(() -> versionsByTopic.computeIfAbsent(topic, k -> new java.util.LinkedHashSet<>()));
+        return providerFactory.provider(() -> List.copyOf(projectsFor(topic)));
     }
 
     public void registerProjectForTopic(String topic, Project project) {
-        versionsByTopic.computeIfAbsent(topic, k -> new java.util.LinkedHashSet<>()).add(project.getPath());
+        projectsFor(topic).add(project.getPath());
+    }
+
+    private Set<String> projectsFor(String topic) {
+        return versionsByTopic.computeIfAbsent(topic, k -> new ConcurrentSkipListSet<>());
     }
 }

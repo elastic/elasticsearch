@@ -30,8 +30,18 @@ final class DatasetByteCacheMetrics {
     static final String FILLS_REFUSED_FOR_HEAP = "es.esql.datasources.byte_cache.fills_refused_for_heap.total";
     static final String FILLS_REJECTED = "es.esql.datasources.byte_cache.fills_rejected.total";
     static final String PASSED_THROUGH = "es.esql.datasources.byte_cache.passed_through.total";
+    static final String STREAMS_OPENED = "es.esql.datasources.byte_cache.streams_opened.total";
     static final String EVICTIONS = "es.esql.datasources.byte_cache.evictions.total";
     static final String SIZE = "es.esql.datasources.byte_cache.size";
+    static final String STREAM_REQUESTS = "es.esql.datasources.byte_cache.stream_requests.total";
+    static final String STREAMS_WITHOUT_REQUEST = "es.esql.datasources.byte_cache.streams_without_request.total";
+    static final String STREAM_BYTES_FROM_CACHE = "es.esql.datasources.byte_cache.stream_bytes_from_cache.total";
+    static final String STREAM_BYTES_FROM_STORE = "es.esql.datasources.byte_cache.stream_bytes_from_store.total";
+    static final String STREAM_PAD_BYTES = "es.esql.datasources.byte_cache.stream_pad_bytes.total";
+    static final String STREAM_SWITCHES_TO_STORE = "es.esql.datasources.byte_cache.stream_switches_to_store.total";
+    static final String TEE_BYTES_DROPPED = "es.esql.datasources.byte_cache.tee_bytes_dropped.total";
+    static final String TEE_BYTES_ALREADY_CACHED = "es.esql.datasources.byte_cache.tee_bytes_already_cached.total";
+    static final String STREAM_HEAP = "es.esql.datasources.byte_cache.stream_heap.size";
 
     /** Which entry point a hit or miss came through: {@code async} or {@code blocking}. */
     static final String READ_PATH = "es_esql_cache_read_path";
@@ -88,7 +98,13 @@ final class DatasetByteCacheMetrics {
             PASSED_THROUGH,
             "Reads that did not go through the ES|QL dataset byte cache",
             "count",
-            () -> List.of(byReason(c.notCacheable, "not_cacheable"))
+            () -> List.of(byReason(c.notCacheable, "not_cacheable"), byReason(c.streamsTooLarge, "stream_too_large"))
+        );
+        registry.registerLongAsyncCounter(
+            STREAMS_OPENED,
+            "Streams opened over the ES|QL dataset byte cache",
+            "count",
+            c.streamsOpened::sum
         );
         registry.registerLongAsyncCounter(
             EVICTIONS,
@@ -97,6 +113,65 @@ final class DatasetByteCacheMetrics {
             () -> cache.service().getStats().evictCount()
         );
         registry.registerLongAsyncGauge(SIZE, "Size of the ES|QL dataset byte cache file", "bytes", () -> cache.service().getCacheSize());
+        registry.registerLongAsyncCounter(
+            STREAM_REQUESTS,
+            "Streams over the ES|QL dataset byte cache that opened their storage request",
+            "count",
+            c.streamRequests::sum
+        );
+        registry.registerLongAsyncCounter(
+            STREAMS_WITHOUT_REQUEST,
+            "Streams that read from the cache and were closed without a storage request",
+            "count",
+            c.streamsWithoutRequest::sum
+        );
+        registry.registerLongAsyncCounter(
+            STREAM_BYTES_FROM_CACHE,
+            "Bytes streams over the ES|QL dataset byte cache served from it",
+            "bytes",
+            c.streamBytesFromCache::sum
+        );
+        registry.registerLongAsyncCounter(
+            STREAM_BYTES_FROM_STORE,
+            "Bytes streams over the ES|QL dataset byte cache served from their storage request",
+            "bytes",
+            c.streamBytesFromStore::sum
+        );
+        registry.registerLongAsyncCounter(
+            STREAM_PAD_BYTES,
+            "Bytes streams over the ES|QL dataset byte cache read from storage only to cache whole pages",
+            "bytes",
+            c.streamPadBytes::sum
+        );
+        registry.registerLongAsyncCounter(
+            STREAM_SWITCHES_TO_STORE,
+            "Streams over the ES|QL dataset byte cache that served a cached prefix and then opened their storage request",
+            "count",
+            c.streamSwitchesToStore::sum
+        );
+        registry.registerLongsAsyncCounter(
+            TEE_BYTES_DROPPED,
+            "Bytes streams over the ES|QL dataset byte cache read from storage and did not cache",
+            "bytes",
+            () -> List.of(
+                byReason(c.teeDroppedForHeap, "heap"),
+                byReason(c.teeDroppedRejected, "rejected"),
+                byReason(c.teeDroppedWriteFailed, "write_failed"),
+                byReason(c.teeDroppedPartialPage, "partial_page")
+            )
+        );
+        registry.registerLongAsyncCounter(
+            TEE_BYTES_ALREADY_CACHED,
+            "Bytes streams over the ES|QL dataset byte cache read from storage that were cached already or being filled",
+            "bytes",
+            c.teeBytesAlreadyCached::sum
+        );
+        registry.registerLongAsyncGauge(
+            STREAM_HEAP,
+            "Heap held by stream chunks waiting to be written to the ES|QL dataset byte cache",
+            "bytes",
+            cache::streamHeapInUse
+        );
     }
 
     private static LongWithAttributes byPath(LongAdder counter, String path) {

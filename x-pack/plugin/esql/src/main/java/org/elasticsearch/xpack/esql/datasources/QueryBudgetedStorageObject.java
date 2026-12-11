@@ -150,6 +150,23 @@ class QueryBudgetedStorageObject implements StorageObject, ResumeBypassingStorag
         );
     }
 
+    /**
+     * Forwards an abort of a stream this object opened to the delegate with the delegate's own stream, and then releases the permit:
+     * a layer below may treat an abort apart from a close, which closing the permit wrapper would turn the abort into.
+     */
+    @Override
+    public void abortStream(InputStream stream) throws IOException {
+        if (stream instanceof PermitReleasingInputStream wrapped) {
+            try {
+                delegate.abortStream(wrapped.inner());
+            } finally {
+                wrapped.releasePermit();
+            }
+        } else {
+            delegate.abortStream(stream);
+        }
+    }
+
     @Override
     public void bindRowGroup(RowGroupIo io) {
         budget.bind(io);
@@ -473,14 +490,19 @@ class QueryBudgetedStorageObject implements StorageObject, ResumeBypassingStorag
             return in;
         }
 
+        /** Releases the permit, once, whichever of a close and an abort gets there first. */
+        void releasePermit() {
+            if (released.getAndSet(true) == false) {
+                budget.release(token.lease, token.countGets);
+            }
+        }
+
         @Override
         public void close() throws IOException {
             try {
                 super.close();
             } finally {
-                if (released.getAndSet(true) == false) {
-                    budget.release(token.lease, token.countGets);
-                }
+                releasePermit();
             }
         }
     }

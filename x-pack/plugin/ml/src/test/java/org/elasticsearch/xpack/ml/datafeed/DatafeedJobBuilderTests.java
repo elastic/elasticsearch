@@ -472,7 +472,7 @@ public class DatafeedJobBuilderTests extends ESTestCase {
         when(delegate.timeBucketMillis()).thenReturn(esqlQuery.equals(AGGREGATING_ESQL_QUERY) ? HOUR_MS : 0L);
         DataExtractor emptySummaryExtractor = mock(DataExtractor.class);
         when(emptySummaryExtractor.getSummary()).thenReturn(new DataExtractor.DataSummary(null, null, 0L));
-        when(delegate.newExtractor(anyLong(), anyLong())).thenReturn(emptySummaryExtractor);
+        when(delegate.newWindowedExtractor(anyLong(), anyLong(), anyLong(), anyBoolean(), anyLong())).thenReturn(emptySummaryExtractor);
         DataExtractorFactory chunkedFactory = new ChunkedDataExtractorFactory(datafeedConfig, job, xContentRegistry(), delegate);
 
         AtomicBoolean wasHandlerCalled = new AtomicBoolean(false);
@@ -487,7 +487,7 @@ public class DatafeedJobBuilderTests extends ESTestCase {
         });
         datafeedJobBuilder.buildWithExtractorFactory(newDatafeedTask("datafeed1"), datafeedContext, chunkedFactory, datafeedJobHandler);
         assertBusy(() -> assertTrue(wasHandlerCalled.get()));
-        verify(delegate).newExtractor(eq(expectedWindowStartMs), anyLong());
+        verify(delegate).newWindowedExtractor(eq(expectedWindowStartMs), anyLong(), anyLong(), anyBoolean(), anyLong());
     }
 
     public void testBuildGivenEsqlDescribeFailureShouldPropagateIt() throws Exception {
@@ -599,6 +599,19 @@ public class DatafeedJobBuilderTests extends ESTestCase {
 
         buildDatafeedJob(datafeedTask, datafeedContext, datafeedJobHandler);
         assertBusy(() -> assertTrue(wasHandlerCalled.get()));
+        // the start API points users at the job audit messages, so the preflight failure must be audited with the real cause
+        verify(auditor).error(
+            eq(jobBuilder.getId()),
+            eq(
+                "Datafeed start validation failed: "
+                    + Messages.getMessage(
+                        Messages.DATAFEED_NEEDS_REMOTE_CLUSTER_SEARCH,
+                        "datafeed1",
+                        "[remotecluster:index-*]",
+                        "test_node"
+                    )
+            )
+        );
     }
 
     public void testCheckRemoteIndicesAreAvailableGivenNullTaskIndicesShouldNotThrow() {

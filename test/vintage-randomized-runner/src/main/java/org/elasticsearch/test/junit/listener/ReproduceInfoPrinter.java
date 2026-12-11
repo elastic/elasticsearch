@@ -10,6 +10,7 @@ package org.elasticsearch.test.junit.listener;
 
 import com.carrotsearch.randomizedtesting.ReproduceErrorMessageBuilder;
 
+import org.elasticsearch.test.junit.runner.ESRandomizedRunner;
 import org.elasticsearch.test.junit.runner.IterationSeeds;
 import org.junit.internal.AssumptionViolatedException;
 import org.junit.runner.Description;
@@ -27,12 +28,7 @@ import static com.carrotsearch.randomizedtesting.SysGlobals.SYSPROP_TESTMETHOD;
 
 /**
  * A {@link RunListener} that emits a command you can use to re-run a failing test with the failing random seed to
- * {@link System#err}.
- * <p>
- * This listener is registered with {@code @Listeners}, which is handled by the {@code RandomizedRunner} that
- * {@link org.elasticsearch.test.junit.runner.ESRandomizedRunner} wraps, not by the wrapper. It therefore sees the descriptions as
- * {@code RandomizedRunner} creates them, where with {@code tests.iters} the name of a test has the seed of its iteration
- * ({@code testFoo {seed=[X:Y]}}).
+ * {@link System#err}. Automatically added by the {@link ESRandomizedRunner}.
  */
 public class ReproduceInfoPrinter extends RunListener {
 
@@ -79,8 +75,10 @@ public class ReproduceInfoPrinter extends RunListener {
         }
         b.append(failure.getDescription().getClassName());
 
-        final String methodName = IterationSeeds.withoutSeed(failure.getDescription().getMethodName());
-        if (methodName != null) {
+        final String rawMethodName = IterationSeeds.withoutSeed(failure.getDescription().getMethodName());
+        if (rawMethodName != null) {
+            // The name is printed in double quotes, and the parameters of the test may have quotes
+            final String methodName = escapeInDoubleQuotes(rawMethodName, IS_WINDOWS);
             // fallback to system property filter when tests contain "."
             if (methodName.contains(".") || isBwcTest) {
                 b.append("\" -Dtests.method=\"");
@@ -103,6 +101,19 @@ public class ReproduceInfoPrinter extends RunListener {
             );
         }
         return b.toString();
+    }
+
+    // visible for testing
+    static String escapeInDoubleQuotes(String value, boolean windows) {
+        StringBuilder escaped = new StringBuilder(value.length());
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '"' || (windows == false && (c == '\\' || c == '$' || c == '`'))) {
+                escaped.append('\\');
+            }
+            escaped.append(c);
+        }
+        return escaped.toString();
     }
 
     private static boolean isRestApiCompatibilityTest() {

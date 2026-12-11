@@ -107,6 +107,8 @@ def prop(Name, Type, type, Wrapper, TYPE, BYTES, Array, Hash) {
     "DoubleRange": Name == "DoubleRange" ? "true" : "",
     "Range": (Name == "LongRange" || Name == "DoubleRange") ? "true" : "",
     "hasVector": (Name == "LongRange" || Name == "DoubleRange") ? "" : "true",
+    // Block hashes of these types look for runs of equal adjacent keys, see X-BlockHash.java.st
+    "runs": (Name == "Int" || Name == "Long") ? "true" : "",
   ]
 }
 

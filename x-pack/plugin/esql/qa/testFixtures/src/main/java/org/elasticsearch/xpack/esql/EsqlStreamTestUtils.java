@@ -181,14 +181,31 @@ public final class EsqlStreamTestUtils {
     }
 
     public static Response rawStream(RestClient client, String bodyJson, String... queryParams) throws IOException {
+        Request request = streamRequest(bodyJson, queryParams);
+        tolerateDefaultLimitWarning(request);
+        return client.performRequest(request);
+    }
+
+    /**
+     * As {@link #rawStream(RestClient, String, String...)}, but {@code warningsHandler} decides which HTTP warning headers fail the
+     * request, instead of tolerating only the default limit warning. A warning raised while the query is planned is sent as a header,
+     * as the headers go out before the stream starts.
+     */
+    public static Response rawStream(RestClient client, String bodyJson, WarningsHandler warningsHandler, String... queryParams)
+        throws IOException {
+        Request request = streamRequest(bodyJson, queryParams);
+        request.setOptions(request.getOptions().toBuilder().setWarningsHandler(warningsHandler));
+        return client.performRequest(request);
+    }
+
+    private static Request streamRequest(String bodyJson, String... queryParams) {
         String path = "/_query/stream";
         if (queryParams.length > 0) {
             path += "?" + String.join("&", queryParams);
         }
         Request request = new Request("POST", path);
         request.setJsonEntity(bodyJson);
-        tolerateDefaultLimitWarning(request);
-        return client.performRequest(request);
+        return request;
     }
 
     /** Parses a whole response body: a {@link Map} for each object line and a {@link List} for each row. */

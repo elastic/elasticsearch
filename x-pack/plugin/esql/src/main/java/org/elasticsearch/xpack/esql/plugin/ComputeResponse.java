@@ -78,6 +78,7 @@ final class ComputeResponse extends TransportResponse {
                     0,
                     0,
                     0,
+                    0,
                     SearchLoadMetrics.EMPTY,
                     in.readCollectionAsImmutableList(DriverProfile::readFrom),
                     List.of(),

@@ -12,12 +12,12 @@ import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.compute.lucene.query.LuceneQueryEvaluator;
 import org.elasticsearch.compute.lucene.read.ValuesSourceReaderOperator;
 import org.elasticsearch.features.NodeFeature;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.rest.action.admin.cluster.RestNodesCapabilitiesAction;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.function.FunctionDefinition;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceStatsFilteredOrNullAggWithEval;
+import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 import org.elasticsearch.xpack.esql.plugin.EsqlFeatures;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
@@ -700,6 +700,11 @@ public class EsqlCapabilities {
         SPATIAL_DISTANCE_PUSHDOWN_ENHANCEMENTS,
 
         /**
+         * Supports splitting time-series queries into {@code _tsid} ranges.
+         */
+        SPLIT_TIME_SERIES_QUERIES,
+
+        /**
          * Fix for a bug where {@code ST_DISTANCE} threw a {@code ClassCastException} when both its
          * {@code geo_point} or {@code cartesian_point} arguments were extracted from doc-values
          * simultaneously.
@@ -1237,6 +1242,17 @@ public class EsqlCapabilities {
         JOIN_ON_SUBQUERY(Build.current().isSnapshot()),
 
         /**
+         * {@code INNER JOIN} on a subquery, as in {@code FROM a | INNER JOIN (FROM b | ...) ON key}.
+         */
+        INNER_JOIN_ON_SUBQUERY(JOIN_ON_SUBQUERY.isEnabled()),
+
+        /**
+         * {@code LEFT OUTER JOIN} and {@code INNER JOIN} on a subquery with remote clusters or linked projects on either side. A
+         * join whose left side reads a remote index runs on the coordinator.
+         */
+        JOIN_ON_SUBQUERY_REMOTE(JOIN_ON_SUBQUERY.isEnabled()),
+
+        /**
          * LOOKUP JOIN with TEXT fields on the right (right side of the join) (#119473)
          */
         LOOKUP_JOIN_TEXT(JOIN_LOOKUP_V12.isEnabled()),
@@ -1493,6 +1509,11 @@ public class EsqlCapabilities {
         QUERY_MONITORING,
 
         /**
+         * Getting a query keeps the status of the original failure, so an unknown task returns 404 instead of 500.
+         */
+        QUERY_MONITORING_GET_PRESERVES_FAILURE_STATUS,
+
+        /**
          * Support for FORK out of snapshot
          */
         FORK_V9,
@@ -1723,6 +1744,14 @@ public class EsqlCapabilities {
          * {@code INLINE STATS c = COUNT(*) WHERE id IN (FROM other | KEEP id)}.
          */
         INLINE_STATS_WHERE_IN_SUBQUERY,
+
+        /**
+         * Checks that reason about the rows of the main query don't look into the subquery of an {@code IN} or of a {@code JOIN}
+         * on a subquery. Without it, a remote index in the subquery makes a later {@code LOOKUP JOIN} remote, {@code MMR} and
+         * {@code FUSE} also need a {@code LIMIT} in the subquery, and a {@code LOOKUP JOIN _coordinator:} in the subquery rejects
+         * a full-text filter above it.
+         */
+        SUBQUERY_MAIN_QUERY_CHECKS_SCOPE_FIX,
 
         /**
          * Support for views in cluster state (and REST API).
@@ -2845,6 +2874,12 @@ public class EsqlCapabilities {
         FIX_PROMQL_OFFSET_PRECEDENCE(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
+         * Gates the tests of PromQL plans that read and rewrite labels in {@code _timeseries} with the label container functions.
+         * Follows {@link PromqlCommand#TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG}, which the translation checks.
+         */
+        PROMQL_TIMESERIES_METADATA_FUNCTIONS(PromqlCommand.TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG),
+
+        /**
          * Support for the {@code TS_COLLAPSE} pipe command, which collapses PromQL results
          * into one multi-valued row per series.
          */
@@ -3827,6 +3862,13 @@ public class EsqlCapabilities {
         OPTIONAL_FIELDS_FORK_DROP_MATERIALIZES_SIBLINGS,
 
         /**
+         * {@code FORK} unmapped-field alignment skips the right side of an {@code IndependentSubqueryJoin}, so unmapped fields mentioned
+         * or dropped only inside an IN subquery (or a {@code JOIN} on a subquery) do not leak into the {@code FORK} output or into
+         * sibling branches.
+         */
+        OPTIONAL_FIELDS_FORK_SKIP_SUBQUERY_SCOPE,
+
+        /**
          * _source and synthetic source with LOAD_ALL
          * Also, proper column ordering after loading all unmapped fields. This covers KEEP, DROP and EVAL generated columns.
          * See https://github.com/elastic/elasticsearch/issues/156381 and https://github.com/elastic/elasticsearch/issues/156433
@@ -4213,6 +4255,15 @@ public class EsqlCapabilities {
         PROMQL_SET_OPERATOR_UNION,
 
         /**
+         * PromQL {@code or} keeps one row per step and label set, the left operand's. It matched its operands on every
+         * column an operand's plan carried, not only on the step and the labels of the result: the values of the operands
+         * of a binary operator between two aggregates, as in {@code sum(a) / sum(b) or vector(0)}, or the labels a
+         * {@code topk by (...)} ranks within. No other operand has those columns, so its series stayed in the result
+         * beside the left operand's, or the query failed where two operands carried such a column in different types.
+         */
+        FIX_PROMQL_OR_MATCHES_ON_RESULT_LABELS,
+
+        /**
          * Support for PromQL {@code histogram_quantile()} over classic histograms where {@code le} is not an explicit
          * child output.
          */
@@ -4243,13 +4294,13 @@ public class EsqlCapabilities {
          * Enables {@code FROM index METADATA _slice}, {@code KEEP _slice}, and pushable
          * {@code WHERE _slice ==} / {@code LIKE} / {@code RLIKE} filters.
          */
-        METADATA_SLICE(SliceIndexing.SLICE_FEATURE_FLAG),
+        METADATA_SLICE,
 
         /**
          * A source reads the slices selected by a {@code _slice == <literal>} or {@code _slice IN (<literals>)} condition that
          * filters it before any {@code LIMIT} or {@code STATS}. A knn function fails on a slice-enabled index without one.
          */
-        SLICE_SELECTION_FROM_FILTER(SliceIndexing.SLICE_FEATURE_FLAG),
+        SLICE_SELECTION_FROM_FILTER,
 
         /**
          * Support for the {@code _class} and {@code _name} metadata fields: {@code _class} is the kind
@@ -4349,6 +4400,13 @@ public class EsqlCapabilities {
         FIX_PROMQL_TOPK_OVER_AGGREGATE,
 
         /**
+         * Fix PromQL {@code scalar()} of a vector reading nothing but the step, such as {@code scalar(vector(time()))}: it is
+         * that expression at every step, rather than an aggregate over the documents of the index, which answered
+         * {@code NaN} alone and failed beside a vector.
+         */
+        FIX_PROMQL_SCALAR_OF_STEP_EXPRESSION,
+
+        /**
          * Support for the PromQL {@code label_replace} and {@code label_join} metadata-manipulation functions, when the
          * derived destination label is consumed by an enclosing {@code by(...)} aggregation. The destination may be a new
          * label or may overwrite a stored label (a dimension or {@code __name__}).
@@ -4362,6 +4420,19 @@ public class EsqlCapabilities {
          * refines the aggregate's, so no two series can collapse onto one label set.
          */
         PROMQL_LABEL_FUNCTIONS_V2(PROMQL_COMMAND_V0.isEnabled()),
+
+        /**
+         * Gates the tests of PromQL value transforms, range functions other than {@code first_over_time}/{@code last_over_time},
+         * and arithmetic dropping a {@code __name__} stored as a label, as Prometheus does. Only with the label container
+         * functions: an {@code or} matches its branches on the labels without the name, which only they derive.
+         */
+        FIX_PROMQL_DROP_STORED_METRIC_NAME(PromqlCommand.TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG),
+
+        /**
+         * A PromQL {@code without} drops the metric name, as Prometheus does: a {@code __name__} the source stores and one a
+         * function derives.
+         */
+        FIX_PROMQL_WITHOUT_DROPS_METRIC_NAME(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
          * Support for the PromQL {@code sort} and {@code sort_desc} functions, which order an instant vector by sample value.
@@ -4387,10 +4458,55 @@ public class EsqlCapabilities {
         PROMQL_ABSENT(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
+         * PromQL label matchers {@code =~} and {@code !~} read their regex in RE2 syntax, as Prometheus does, rather than in
+         * Lucene's regexp syntax.
+         */
+        PROMQL_RE2_LABEL_MATCHERS(PROMQL_COMMAND_V0.isEnabled()),
+
+        /**
          * Fix PromQL {@code count_values} over a metric the index does not map: like Prometheus, it gives no element rather than
          * failing to plan.
          */
         FIX_PROMQL_COUNT_VALUES_ABSENT_METRIC(PROMQL_COMMAND_V0.isEnabled()),
+
+        /**
+         * Fix PromQL {@code clamp}, {@code clamp_min} and {@code clamp_max} over a metric no index maps: like Prometheus, no
+         * element, rather than failing with {@code 'field' must not be null in clamp()}.
+         */
+        FIX_PROMQL_CLAMP_UNMAPPED_METRIC(PROMQL_COMMAND_V0.isEnabled()),
+
+        /**
+         * Fix PromQL {@code offset 0s}, {@code offset 0m} and the like: like Prometheus, a zero offset is no offset, rather than
+         * being rejected as a zero duration. A range or a subquery resolution of zero is still rejected.
+         */
+        FIX_PROMQL_ZERO_OFFSET(PROMQL_COMMAND_V0.isEnabled()),
+
+        /**
+         * PromQL {@code sort} and {@code sort_desc} below the top level. They pass their input through, and the result keeps
+         * their order through steps that pass the values through unchanged.
+         */
+        PROMQL_SORT_BELOW_TOP_LEVEL(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
+
+        /**
+         * PromQL {@code histogram_quantile} and {@code histogram_fraction} over {@code topk}, {@code bottomk}, {@code limitk},
+         * {@code limit_ratio} or a {@code without(...)} aggregate: the buckets regroup by the label container without {@code le}.
+         * It takes the label container functions, so it is on only where {@link #PROMQL_TIMESERIES_METADATA_FUNCTIONS} is.
+         */
+        PROMQL_HISTOGRAM_OVER_REDUCTION_OR_WITHOUT(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
+
+        /**
+         * PromQL {@code topk}, {@code bottomk}, {@code limitk} and {@code limit_ratio} with {@code without(...)}: they partition
+         * by every label of a series but the listed ones and the metric name. It takes the label container functions, so it is
+         * on only where {@link #PROMQL_TIMESERIES_METADATA_FUNCTIONS} is.
+         */
+        PROMQL_REDUCTION_WITHOUT(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
+
+        /**
+         * PromQL {@code without(...)} over another {@code without(...)}: each level leaves out its own labels from what the level
+         * below kept. It takes the label container functions, so it is on only where {@link #PROMQL_TIMESERIES_METADATA_FUNCTIONS}
+         * is.
+         */
+        PROMQL_NESTED_WITHOUT(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
 
         /**
          * Fix PromQL {@code count_over_time} and {@code present_over_time} over a series without a sample in the window,
@@ -4536,7 +4652,7 @@ public class EsqlCapabilities {
         /**
          * Support for the FILLNULL command that replaces null values with defaults or with user-specified value.
          */
-        FILLNULL(Build.current().isSnapshot()),
+        FILLNULL,
 
         /**
          * {@code FILLNULL} under {@code unmapped_fields="LOAD_ALL"}, where {@code ON *} leaves {@code _unmapped_fields} alone, and filled
@@ -4557,11 +4673,19 @@ public class EsqlCapabilities {
         FILLNULL_INLINE_STATS_PASS_THROUGH(FILLNULL.isEnabled()),
 
         /**
-         * {@code FILLNULL ... ON *} leaves a column with a metadata name, such as {@code _index}, alone after a union of subqueries, where
-         * it filled it once the union had turned the metadata column into a plain one.
+         * {@code FILLNULL} fills an {@code unsigned_long} column with a whole-number value such as {@code 7}, where it used to leave
+         * the column unchanged and warn that the value could not be applied; a negative value is still refused.
+         * See <a href="https://github.com/elastic/elasticsearch/issues/162987">#162987</a>.
+         */
+        FILLNULL_WHOLE_NUMBER_INTO_UNSIGNED_LONG(FILLNULL.isEnabled()),
+
+        /**
+         * {@code FILLNULL ... ON *} leaves alone every column whose name starts with an underscore, such as {@code _index} or
+         * {@code _score}, also after a union of subqueries or a {@code FORK} has turned a metadata column into a plain one. A column
+         * that is named is still filled.
          * See <a href="https://github.com/elastic/elasticsearch/issues/165855">#165855</a>.
          */
-        FILLNULL_ALL_COLUMNS_SKIPS_METADATA_AFTER_UNION(FILLNULL.isEnabled()),
+        FILLNULL_ALL_COLUMNS_SKIPS_UNDERSCORE_COLUMNS(FILLNULL.isEnabled()),
 
         /**
          * {@link org.elasticsearch.xpack.esql.session.IndexResolver} applies {@code -nested} on the
@@ -4728,6 +4852,12 @@ public class EsqlCapabilities {
         NAMED_SUBQUERY_LET_METADATA_CLASS_AND_NAME,
 
         /**
+         * A {@code LET} named subquery that is declared but never referenced is analyzed like a referenced one and gets a
+         * warning, instead of failing the query.
+         */
+        NAMED_SUBQUERY_LET_UNREFERENCED_WARNING,
+
+        /**
          * {@code DESCRIBE} returns one row per input column with its role, origin, metric type and unit.
          */
         DESCRIBE_COMMAND,
@@ -4874,6 +5004,13 @@ public class EsqlCapabilities {
          * {@code date_range}, cannot be grouped on, even though the column is never part of the output.
          */
         DEDUP_IGNORES_SYNTHETIC_UNION_CONVERSIONS,
+
+        /**
+         * {@code DEDUP} rejects a union-type column, one with different types across the indices or subqueries it reads, with the
+         * error {@code LIMIT 1 BY} gives for that column. Older nodes left such columns out of the comparison and silently collapsed
+         * rows that differed only in them.
+         */
+        DEDUP_REJECTS_UNION_TYPE_COLUMNS,
 
         /**
          * Warning, emitted before optimization, when an explicit NULL literal is misused: either the
@@ -5067,6 +5204,13 @@ public class EsqlCapabilities {
         INTO_AUTHORIZES_DESTINATION(Build.current().isSnapshot()),
 
         /**
+         * The {@code collisions} option of {@code INTO} ({@code abort}, {@code keep} or {@code replace}), a {@code _id} column that sets
+         * the id of each document, and the summary row {@code total, created, updated, version_conflicts, failures, failure_details}.
+         * Nodes without this do not know the option and return fewer columns, so a mixed cluster must not run tests of the new behavior.
+         */
+        INTO_COLLISIONS(Build.current().isSnapshot()),
+
+        /**
          * Support for {@code ROW} under {@code unmapped_fields="LOAD_ALL"}, alone or as a branch of a subquery next to an index. A
          * {@code ROW} has no {@code _source}, so it adds no unmapped fields and its rows have a null {@code _unmapped_fields}. Only
          * meaningful when {@link #OPTIONAL_FIELDS_LOAD_ALL_V2} is available.
@@ -5120,6 +5264,14 @@ public class EsqlCapabilities {
         LOOKUP_JOIN_EXPRESSION_ON_UNMAPPED_LEFT_KEY,
 
         /**
+         * Under {@code unmapped_fields="load"} or {@code "load_all"}, {@code STATS ... BY x = a, x = unmapped_field} resolves a reference
+         * to {@code x} in the aggregates to the last grouping of that name, as it does when every field is mapped. It resolved to the
+         * first one when the last was unmapped, and failed with "optimized incorrectly due to missing references". See
+         * <a href="https://github.com/elastic/elasticsearch/issues/165753">#165753</a>.
+         */
+        STATS_SHADOWED_GROUPING_RESOLVES_TO_THE_LAST_WITH_UNMAPPED_FIELDS,
+
+        /**
          * The {@code unmapped_fields} setting is accepted in the request body, under {@code settings.unmapped_fields}, as well as
          * with {@code SET}. See <a href="https://github.com/elastic/elasticsearch/issues/164668">#164668</a>.
          */
@@ -5147,6 +5299,22 @@ public class EsqlCapabilities {
         FIX_TS_GROUP_BY_SAME_DIMENSION_TWICE,
 
         /**
+         * Under {@code unmapped_fields="load"}, {@code "load_all"} and {@code "nullify"}, a {@code STATS} grouping alias whose definition
+         * reads an unmapped field of the same name, as in {@code BY tag = TO_UPPER(tag)}, loads or nullifies that field instead of
+         * failing with "Unknown column". So does a bare grouping with the name of an aliased grouping, as in
+         * {@code BY tag = TO_UPPER(x), tag}, and a reference outside the {@code STATS}, as in a subquery or a {@code FORK} branch, that has
+         * the name of an alias that a {@code STATS} defines.
+         * See <a href="https://github.com/elastic/elasticsearch/issues/165752">#165752</a>.
+         */
+        OPTIONAL_FIELDS_FIX_STATS_GROUPING_ALIAS_OF_UNMAPPED_FIELD,
+
+        /**
+         * The ES|QL "Any" controls: the {@code param_any_value} query setting, and the query parameters holding its value, which stand
+         * for "no filter on this". Snapshot-only for now: remove the snapshot check when the feature is released.
+         */
+        PARAM_ANY_VALUE(Build.current().isSnapshot()),
+
+        /**
          * The type conflict error reports the right number of indices for each type when {@code unmapped_fields="load"} is set and the
          * field is missing from some indices, as it does without that setting.
          * <p>
@@ -5165,6 +5333,78 @@ public class EsqlCapabilities {
          * without the position of the call.
          */
         UNION_TYPES_CONVERSION_WITH_BASE,
+
+        /**
+         * The usage information for ESQL has a {@code rest_origins} section that splits {@code queries.rest} by the Elastic
+         * product in the {@code X-elastic-product-origin} header.
+         */
+        USAGE_REST_ORIGINS,
+
+        /**
+         * A warning when a query names a new column with a leading {@code _}, e.g. {@code EVAL _x = 1}, and when a view
+         * definition that does so is stored. Such names are reserved for internal columns like {@code _index}, {@code _score}
+         * or {@code _fork}. Only the test of the warning itself requires this: other tests allow the warning, so they keep
+         * running against nodes that don't emit it.
+         */
+        WARN_UNDERSCORE_COLUMN_NAMES,
+
+        /**
+         * The usage information for ESQL has a {@code source_commands} section.
+         */
+        USAGE_SOURCE_COMMANDS,
+
+        /**
+         * The usage information for ESQL reports the size of the files found by external-source listing as
+         * {@code datasources.discovery.bytes_listed.*}. It was {@code datasources.discovery.bytes_scanned.*}, a name that
+         * suggested bytes read: nothing is read to list files, and what a query reads is
+         * {@code datasources.storage.bytes_read.total.*}.
+         */
+        USAGE_CONTAINS_DATASOURCES_DISCOVERY_BYTES_LISTED,
+
+        /**
+         * The {@code _score} column merged by {@code FORK} stays as live score, classified from the branches as it is for a
+         * subquery union (see {@link #FROM_SUBQUERY_MERGE_KEEPS_METADATA_SCORE}), so a scoring search that stays above the
+         * {@code FORK}, such as a runtime {@code MATCH}, adds to it instead of being dropped.
+         */
+        FORK_MERGE_KEEPS_METADATA_SCORE,
+
+        /**
+         * Spatial functions such as {@code ST_ENVELOPE}, {@code ST_XMAX} and {@code ST_SIMPLIFY} read {@code geo_shape} and
+         * {@code shape} fields from doc values, at index precision, when the field can be reconstructed from them and the
+         * original field is not returned.
+         */
+        SPATIAL_SHAPE_DOC_VALUES_EXTRACTION,
+
+        /**
+         * Fix PromQL {@code timestamp()} over anything but a plain instant selector. Like Prometheus, it returns the evaluation
+         * time for each sample of a function, an operator or an aggregation, and the sample's own time for a selector with an
+         * {@code offset}. Before, {@code timestamp(rate(x[5m]))} failed or returned one row per step, a series without a sample
+         * got a timestamp, {@code timestamp(abs(x))} read the scrape time, and an {@code offset} shifted the result.
+         */
+        FIX_PROMQL_TIMESTAMP_OVER_FUNCTIONS,
+
+        /**
+         * {@code LOOKUP JOIN} on a {@code keyword} key that does not hold its values as terms (a runtime field, an alias,
+         * {@code index: false}, a normalizer) matches as a term query does, instead of matching nothing.
+         */
+        LOOKUP_JOIN_KEYWORD_KEY_WITHOUT_EXACT_TERMS,
+
+        /**
+         * Fix INLINE STATS whose aggregations all fold to null dropping left-hand side columns that only exist as aliases.
+         * https://github.com/elastic/elasticsearch/issues/161123
+         */
+        FIX_INLINE_STATS_NULL_AGGS_KEEP_LEFT_COLUMNS(INLINE_STATS.enabled),
+
+        /**
+         * Query approximation for time-series queries ({@code TS ... | STATS ...}), by sampling whole time series.
+         */
+        APPROXIMATION_TIME_SERIES(Build.current().isSnapshot()),
+
+        /**
+         * Stops folding a constant collected below a LEFT hash join or a union into the plan above it, where the column takes
+         * other values: a PromQL {@code vector(1) or x} filtered on {@code result == 1.0} kept every series of {@code x}.
+         */
+        FIX_FOLDING_AT_LEFT_JOIN_AND_UNION,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

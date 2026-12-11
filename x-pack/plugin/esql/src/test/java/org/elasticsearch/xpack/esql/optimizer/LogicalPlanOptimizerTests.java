@@ -327,7 +327,6 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
     }
 
     public void testScorePredicateStaysWithRuntimeSearchAfterSubqueries() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         String t = " | eval t = to_text(concat(first_name, last_name))";
         String prefix = "from (from test metadata _score | where emp_no > 10010"
             + t
@@ -12088,6 +12087,15 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
         }
         var relation = as(limitBy.child(), EsRelation.class);
         assertThat(relation.output().stream().anyMatch(a -> a instanceof UnsupportedAttribute), equalTo(true));
+    }
+
+    public void testDedupOnlyOverAlwaysNullColumnBecomesLimit() {
+        assumeTrue("Requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        var analyzer = analyzerWithEnrichPolicies().addIndex("test_with_unsupported", "mapping-multi-field-with-nested.json");
+        var plan = optimize(analyzer.query("FROM test_with_unsupported | KEEP unsupported | DEDUP"));
+
+        plan.forEachDown(p -> assertThat(p, not(instanceOf(LimitBy.class))));
+        assertThat(plan.collect(Limit.class).stream().anyMatch(l -> l.limit().fold(FoldContext.small()).equals(1)), is(true));
     }
 
     public void testTopSnippetsQueryMustBeFoldable() {

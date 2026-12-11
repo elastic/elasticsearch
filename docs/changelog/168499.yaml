@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168499
+summary: Log the views an ES|QL query read
+type: enhancement

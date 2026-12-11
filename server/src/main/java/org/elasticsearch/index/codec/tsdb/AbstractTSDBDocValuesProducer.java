@@ -49,6 +49,7 @@ import org.apache.lucene.util.compress.LZ4;
 import org.apache.lucene.util.packed.DirectMonotonicReader;
 import org.apache.lucene.util.packed.PackedInts;
 import org.elasticsearch.core.Assertions;
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.codec.tsdb.pipeline.PipelineDescriptor;
@@ -281,6 +282,11 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
                     final BytesRef bytes = new BytesRef(new byte[length], 0, length);
 
                     @Override
+                    public long bytesToCharge() {
+                        return length;
+                    }
+
+                    @Override
                     PrefetchableDocValues newPrefetcher() throws IOException {
                         return fixedLengthBinaryPrefetcher(entry);
                     }
@@ -351,6 +357,11 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
                 final LongValues addresses = DirectMonotonicReader.getInstance(entry.addressesMeta, addressesData, merging);
                 return new DenseBinaryDocValues(maxDoc) {
                     final BytesRef bytes = new BytesRef(new byte[entry.maxLength], 0, entry.maxLength);
+
+                    @Override
+                    public long bytesToCharge() {
+                        return entry.maxLength;
+                    }
 
                     @Override
                     PrefetchableDocValues newPrefetcher() {
@@ -449,6 +460,11 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
                     final BytesRef bytes = new BytesRef(new byte[length], 0, length);
 
                     @Override
+                    public long bytesToCharge() {
+                        return length;
+                    }
+
+                    @Override
                     PrefetchableDocValues newPrefetcher() throws IOException {
                         return fixedLengthBinaryPrefetcher(entry);
                     }
@@ -470,6 +486,11 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
                 final LongValues addresses = DirectMonotonicReader.getInstance(entry.addressesMeta, addressesData, merging);
                 return new SparseBinaryDocValues(disi) {
                     final BytesRef bytes = new BytesRef(new byte[entry.maxLength], 0, entry.maxLength);
+
+                    @Override
+                    public long bytesToCharge() {
+                        return entry.maxLength;
+                    }
 
                     @Override
                     PrefetchableDocValues newPrefetcher() {
@@ -521,7 +542,7 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
                 );
 
                 @Override
-                public long maxDecodeBytes() {
+                public long bytesToCharge() {
                     return entry.maxUncompressedChunkSize + (long) Integer.BYTES * (entry.maxNumDocsInAnyBlock + 1);
                 }
 
@@ -630,7 +651,7 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
                 );
 
                 @Override
-                public long maxDecodeBytes() {
+                public long bytesToCharge() {
                     return entry.maxUncompressedChunkSize + (long) Integer.BYTES * (entry.maxNumDocsInAnyBlock + 1);
                 }
 
@@ -1104,7 +1125,7 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
         implements
             BlockLoader.OptionalColumnAtATimeReader,
             BlockLoader.OptionalLengthReader,
-            BlockLoader.OptionalDecodeMemoryUsageEstimator,
+            BytesChargeable,
             PrefetchableDocValues {
 
         private PrefetchableDocValues prefetcher;
@@ -3039,6 +3060,7 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
 
                 private long currentBlockIndex = -1;
                 private final long[] currentBlock = new long[numericBlockSize];
+                private long[] gatherValues;
                 private final FixedBitSet matches = new FixedBitSet(numericBlockSize);
                 // Its own NumericValues, so random access does not evict the iterator's decoded block.
                 private RandomAccessNumericValues randomAccess;
@@ -3144,17 +3166,20 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
                             decoder.decode(valuesData, currentBlock);
                         }
 
-                        int length = 1;
-                        int remainingBlockLength = Math.min(numericBlockSize - blockInIndex, docsCount - i);
-                        for (int newLength = remainingBlockLength; newLength > 1; newLength = newLength >> 1) {
-                            int lastIndex = i + newLength - 1;
-                            if (isDense(index, docs.get(lastIndex), newLength)) {
-                                length = newLength;
-                                break;
+                        final int remainingBlockLength = Math.min(numericBlockSize - blockInIndex, docsCount - i);
+                        if (isDense(index, docs.get(i + remainingBlockLength - 1), remainingBlockLength)) {
+                            builder.appendLongs(currentBlock, blockInIndex, remainingBlockLength);
+                            i += remainingBlockLength;
+                        } else {
+                            if (gatherValues == null) {
+                                gatherValues = new long[numericBlockSize];
                             }
+                            int count = 0;
+                            do {
+                                gatherValues[count++] = currentBlock[index & numericBlockMask];
+                            } while (++i < docsCount && (index = docs.get(i)) >>> numericBlockShift == blockIndex);
+                            builder.appendLongs(gatherValues, 0, count);
                         }
-                        builder.appendLongs(currentBlock, blockInIndex, length);
-                        i += length;
                     }
                     return builder.build();
                 }

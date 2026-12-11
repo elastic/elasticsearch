@@ -339,7 +339,6 @@ public class EsqlSessionQueryTimeFilterTests extends ESTestCase {
     }
 
     public void testEqlSourceConflictsWithATimeSeriesSourceOnItsPatternUnderARequestFilterOrATimeRange() {
-        assumeTrue("Requires subquery with TS source support", EsqlCapabilities.Cap.SUBQUERY_WITH_TS.isEnabled());
         assumeTrue("Requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         assertTimeSeriesConflict("FROM (TS logs-*" + TIME_RANGE + "), (EQL logs-* \"any where true\")", null);
         assertTimeSeriesConflict("FROM (TS logs-*), (EQL logs-* \"any where true\")", REQUEST_FILTER);

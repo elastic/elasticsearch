@@ -10,7 +10,6 @@ package org.elasticsearch.xpack.esql.optimizer;
 import com.carrotsearch.randomizedtesting.annotations.Name;
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.DimensionValues;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 
@@ -136,7 +135,6 @@ public class LogicalPlanOptimizerInSubqueryGoldenTests extends GoldenTestCase {
     // into the subquery (RHS) relation as well. After the fix only the main (left) relation carries _timeseries;
     // the subquery relation keeps just its own _tsid. The SUM overflow fix is this query's floor; `pack_dims_agg` is its newer boundary.
     public void testTsWithoutAndRateWithInSubquery() {
-        assumeTrue("Requires WITHOUT grouping support", EsqlCapabilities.Cap.ESQL_WITHOUT_GROUPING.isEnabled());
         builder("""
             TS k8s
             | WHERE cluster IN (TS k8s
@@ -147,7 +145,6 @@ public class LogicalPlanOptimizerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testTsWithoutAndRateWithNotInSubquery() {
-        assumeTrue("Requires WITHOUT grouping support", EsqlCapabilities.Cap.ESQL_WITHOUT_GROUPING.isEnabled());
         builder("""
             TS k8s
             | WHERE cluster NOT IN (TS k8s
@@ -324,6 +321,23 @@ public class LogicalPlanOptimizerInSubqueryGoldenTests extends GoldenTestCase {
             | WHERE emp_no IN (FROM employees | SORT emp_no | LIMIT 3 | KEEP emp_no)
             | EVAL language_code = languages
             | LOOKUP JOIN languages_lookup ON language_code
+            """, STAGES);
+    }
+
+    /**
+     * The {@code LOOKUP JOIN _coordinator:} stays in the subquery and the full-text filter stays on the main query, above the IN.
+     */
+    public void testFullTextFilterAboveInSubqueryWithCoordinatorLookupJoin() {
+        runGoldenTest("""
+            FROM books
+            | WHERE book_no IN (
+                FROM books
+                | EVAL language_code = year % 4
+                | LOOKUP JOIN _coordinator:languages_lookup ON language_code
+                | WHERE language_name == "English"
+                | KEEP book_no
+              )
+            | WHERE MATCH(author, "Faulkner")
             """, STAGES);
     }
 
@@ -1036,7 +1050,6 @@ public class LogicalPlanOptimizerInSubqueryGoldenTests extends GoldenTestCase {
     // -- EVAL IN subquery: name-collision --
 
     public void testInSubqueryInEvalNameCollisionInterveningAlias() {
-        assumeTrue("Requires IN subquery in EVAL support", EsqlCapabilities.Cap.EVAL_IN_SUBQUERY.isEnabled());
         runGoldenTest("""
             FROM employees
             | EVAL a = emp_no + 10000, z = a * 2, a = salary IN (FROM employees | KEEP salary)
@@ -1044,7 +1057,6 @@ public class LogicalPlanOptimizerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testInSubqueryInEvalNameCollisionNoInterveningField() {
-        assumeTrue("Requires IN subquery in EVAL support", EsqlCapabilities.Cap.EVAL_IN_SUBQUERY.isEnabled());
         runGoldenTest("""
             FROM employees
             | EVAL a = emp_no + 10000, a = salary IN (FROM employees | KEEP salary)
@@ -1052,7 +1064,6 @@ public class LogicalPlanOptimizerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testInSubqueryInEvalNameCollisionBothInSubquery() {
-        assumeTrue("Requires IN subquery in EVAL support", EsqlCapabilities.Cap.EVAL_IN_SUBQUERY.isEnabled());
         runGoldenTest("""
             FROM employees
             | EVAL a = emp_no IN (FROM employees | KEEP emp_no), a = salary IN (FROM employees | KEEP salary)

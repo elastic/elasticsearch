@@ -88,7 +88,7 @@ public class ColumnarPlainSkipUsageBenchmark {
     private Path path;
     private Directory directory;
     private DirectoryReader directoryReader;
-    StringFormat.Column column;
+    private StringFormat.Column column;
     private StringColumnReader reader;
 
     private NavigableSet<BytesRef> terms;

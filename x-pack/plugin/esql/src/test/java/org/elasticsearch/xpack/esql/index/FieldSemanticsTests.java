@@ -13,6 +13,7 @@ import org.elasticsearch.action.fieldcaps.IndexFieldCapabilities;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.mapper.TimeSeriesParams;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 
 import java.util.List;
@@ -148,6 +149,15 @@ public class FieldSemanticsTests extends ESTestCase {
 
         FieldSemantics other = of(caps("duration", "double", false, null, Map.of("unit", "ms")));
         assertThat("branches that read different fields have none", FieldSemantics.merge(ms, other), nullValue());
+    }
+
+    public void testMergesAcrossBranchesOfOneOrigin() {
+        FieldSemantics mapped = of(caps("bytes", "long", false, null, Map.of()));
+        FieldSemantics dataset = FieldSemantics.from("bytes", DataType.LONG);
+        assertThat(mapped.origin(), equalTo(FieldSemantics.Origin.MAPPED));
+        assertThat(dataset.origin(), equalTo(FieldSemantics.Origin.DATASET));
+        assertThat("an index field and a dataset column of one name have none", FieldSemantics.merge(mapped, dataset), nullValue());
+        assertThat(FieldSemantics.merge(dataset, FieldSemantics.from("bytes", DataType.LONG)), equalTo(dataset));
     }
 
     public void testOnlyBuiltWhenNeeded() {

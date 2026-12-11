@@ -38,7 +38,6 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
 
-import static org.elasticsearch.transport.RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.commonType;
 
 /**
@@ -86,9 +85,7 @@ public final class ReplaceSubqueryJoinWithHashJoin extends ParameterizedRule<Log
      * Lookup relations are skipped too, as they do not determine where the left fragment runs.
      */
     private static boolean readsRemoteIndices(LogicalPlan plan) {
-        if (plan instanceof EsRelation relation
-            && relation.indexMode() != IndexMode.LOOKUP
-            && relation.concreteIndices().keySet().stream().anyMatch(cluster -> cluster.equals(LOCAL_CLUSTER_GROUP_KEY) == false)) {
+        if (plan instanceof EsRelation relation && relation.indexMode() != IndexMode.LOOKUP && relation.hasRemoteIndices()) {
             return true;
         }
         for (LogicalPlan child : IndependentSubqueryJoin.mainScopeChildren(plan)) {

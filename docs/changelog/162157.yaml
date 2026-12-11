@@ -1,5 +1,0 @@
-area: Inference
-issues: []
-pr: 162157
-summary: Replace `css` with `parameters` in EIS `document_extraction`
-type: enhancement

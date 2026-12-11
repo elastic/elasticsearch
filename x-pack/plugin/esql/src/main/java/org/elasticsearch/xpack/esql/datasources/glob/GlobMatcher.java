@@ -198,6 +198,36 @@ final class GlobMatcher {
         return keys;
     }
 
+    /**
+     * True when leading literal or brace segments expand to more than one prefix before a wildcard
+     * or globstar. Those shapes list by prefix fan-out, not one LIST page. A two-alternative brace
+     * before a globstar or star is fan-out; a leading globstar or a hive {@code year=*} folder glob is not.
+     */
+    boolean enumeratesMultiplePrefixes() {
+        List<String> keys = new ArrayList<>();
+        keys.add("");
+        for (Segment segment : segments) {
+            if (segment.globstar()) {
+                return keys.size() > 1;
+            }
+            List<String> spellings = literalSpellings(segment.tokens());
+            if (spellings == null) {
+                return keys.size() > 1;
+            }
+            if ((long) keys.size() * spellings.size() > 1) {
+                return true;
+            }
+            List<String> next = new ArrayList<>(keys.size() * spellings.size());
+            for (String prefix : keys) {
+                for (String spelling : spellings) {
+                    next.add(prefix.isEmpty() ? spelling : prefix + PATH_SEP + spelling);
+                }
+            }
+            keys = next;
+        }
+        return false;
+    }
+
     /** Every literal spelling one segment can take, or {@code null} if it holds a wildcard and so has infinitely many. */
     private static List<String> literalSpellings(List<Token> tokens) {
         List<String> spellings = new ArrayList<>();

@@ -632,6 +632,19 @@ final class ParquetColumnDecoding {
     }
 
     /**
+     * Whether the batch decode of {@code info} can fail or warn on a value, so it must not run over rows a filter
+     * has already dropped. A {@link DeclaredTypeCoercions#needsBlockCast} column decodes at its file type and casts
+     * after the filter, so only that decode counts: a string parse, or a {@code MICROS} scale to {@code date_nanos}.
+     */
+    static boolean decodeCanFailOrWarn(ColumnInfo info) {
+        DataType decoded = DeclaredTypeCoercions.needsBlockCast(info.fileEsqlType(), info.esqlType(), info.dateFormatter() != null)
+            ? info.fileEsqlType()
+            : info.esqlType();
+        return (decoded == DataType.DATETIME && datetimeDecodeFor(info) == DatetimeDecode.STRING_PARSE)
+            || (decoded == DataType.DATE_NANOS && isMicrosTemporal(info.logicalType()));
+    }
+
+    /**
      * Whether an {@code INT32} column's value widens to {@code long} as unsigned: the annotation overload of
      * {@link #isUnsignedInt32(PrimitiveType)}, for the arms that hold the annotation rather than the primitive. Only
      * {@code uint32} does. A bare {@code INT32}, a {@code TIME}, a narrower unsigned annotation and every other

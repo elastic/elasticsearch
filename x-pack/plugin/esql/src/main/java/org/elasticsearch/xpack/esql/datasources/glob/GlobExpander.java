@@ -99,7 +99,7 @@ public final class GlobExpander {
      * holds a directory prefix whose contents are drained via {@link StorageProvider#listObjects} on an executor
      * thread.
      */
-    private sealed interface Slot permits Slot.File, Slot.Folder {
+    public sealed interface Slot permits Slot.File, Slot.Folder {
         /** A single file entry found during the {@code listChildren} descent — no further I/O needed. */
         record File(StorageEntry entry) implements Slot {}
 
@@ -170,7 +170,39 @@ public final class GlobExpander {
      * that it is not the dataset.
      */
     public static FileList truncatedFileListOf(List<StorageEntry> entries, String pattern) {
-        return new GenericFileList(entries, pattern, null, List.of(), true);
+        return truncatedFileListOf(entries, pattern, null);
+    }
+
+    /**
+     * A truncated listing that still carries partition columns (and, until construction strips
+     * per-file evidence, values). Paged discovery uses this so {@code warnIfPartitionValuesDoNotFit}
+     * sees the resolver schema instead of treating a page as "listing agrees with none".
+     */
+    public static FileList truncatedFileListOf(List<StorageEntry> entries, String pattern, @Nullable PartitionMetadata partitionMetadata) {
+        return new GenericFileList(entries, pattern, partitionMetadata, List.of(), true);
+    }
+
+    /**
+     * One LIST page as a {@link FileList}. Partition columns and types come from the resolver
+     * {@code schema}; per-file values are reparsed from each path with the same parser
+     * {@link #detectPartitions} uses. The page does not re-detect the schema.
+     */
+    public static FileList pageFileListOf(
+        List<StorageEntry> entries,
+        String pattern,
+        @Nullable PartitionMetadata schema,
+        @Nullable PartitionConfig partitionConfig,
+        boolean truncated
+    ) {
+        FileList names = truncated ? truncatedFileListOf(entries, pattern) : fileListOf(entries, pattern);
+        // An empty page must not inherit the resolver sample's fileCount: valuedOver returns
+        // that sample unchanged, and GenericFileList then fails coversFileCount. The fit
+        // warning also treats missing metadata as "listing agrees with none".
+        if (schema == null || schema.isEmpty() || entries.isEmpty()) {
+            return names;
+        }
+        PartitionMetadata values = schema.valuedOver(names, partitionConfig);
+        return truncated ? truncatedFileListOf(entries, pattern, values) : fileListOf(entries, pattern, values);
     }
 
     /**
@@ -189,8 +221,13 @@ public final class GlobExpander {
         private final BooleanSupplier cancelled;
         private final int maxListedObjects;
         private final int maxDiscoveredFiles;
+        /** Prior files that still count toward {@code max_discovered_files}: cumulative kept, or resident unclaimed. */
+        private final int capPrior;
+        private final boolean midStream;
         @Nullable
         private final WalkDiagnostics walkDiagnostics;
+        @Nullable
+        private final AtomicInteger sharedListedCount;
 
         final List<StorageEntry> matched = new ArrayList<>();
         final List<StorageEntry> valueExcluded = new ArrayList<>();
@@ -221,7 +258,44 @@ public final class GlobExpander {
             int maxDiscoveredFiles,
             @Nullable WalkDiagnostics walkDiagnostics,
             int listedSoFar,
-            int keptSoFar
+            int keptSoFar,
+            int discoveredCapPrior
+        ) {
+            this(
+                prefixStr,
+                matcher,
+                nameFilter,
+                valueFilter,
+                fileHints,
+                postFilter,
+                memory,
+                cancelled,
+                maxListedObjects,
+                maxDiscoveredFiles,
+                walkDiagnostics,
+                listedSoFar,
+                keptSoFar,
+                discoveredCapPrior,
+                null
+            );
+        }
+
+        ListingDrain(
+            String prefixStr,
+            GlobMatcher matcher,
+            ExclusionConfig.NameFilter nameFilter,
+            PartitionValueFilter valueFilter,
+            FileMetadataFilter fileHints,
+            FolderPostFilter postFilter,
+            PlanningMemory memory,
+            BooleanSupplier cancelled,
+            int maxListedObjects,
+            int maxDiscoveredFiles,
+            @Nullable WalkDiagnostics walkDiagnostics,
+            int listedSoFar,
+            int keptSoFar,
+            int discoveredCapPrior,
+            @Nullable AtomicInteger sharedListedCount
         ) {
             this.prefixStr = prefixStr;
             this.matcher = matcher;
@@ -233,7 +307,10 @@ public final class GlobExpander {
             this.cancelled = cancelled;
             this.maxListedObjects = maxListedObjects;
             this.maxDiscoveredFiles = maxDiscoveredFiles;
+            this.capPrior = discoveredCapPrior;
+            this.midStream = listedSoFar > 0;
             this.walkDiagnostics = walkDiagnostics;
+            this.sharedListedCount = sharedListedCount;
             this.listed = listedSoFar;
             this.keptPrior = keptSoFar;
         }
@@ -242,9 +319,14 @@ public final class GlobExpander {
             return keptPrior + matched.size() - postFilterDropped;
         }
 
+        int discoveredForCap() {
+            return capPrior + matched.size() - postFilterDropped;
+        }
+
         void accept(StorageEntry entry) {
             listed++;
-            checkListedObjectsLimit(listed, maxListedObjects, walkDiagnostics);
+            int countForLimit = sharedListedCount != null ? sharedListedCount.incrementAndGet() : listed;
+            checkListedObjectsLimit(countForLimit, maxListedObjects, walkDiagnostics, midStream);
             String entryPath = entry.path().toString();
             String relativePath;
             if (entryPath.startsWith(prefixStr)) {
@@ -280,7 +362,7 @@ public final class GlobExpander {
                 if (postFilter.dropsAlone(entry)) {
                     postFilterDropped++;
                 } else {
-                    checkDiscoveredFilesLimit(keptFiles(), maxDiscoveredFiles, walkDiagnostics);
+                    checkDiscoveredFilesLimit(discoveredForCap(), maxDiscoveredFiles, walkDiagnostics, midStream);
                 }
             } else if (fileHintAnchor == null) {
                 fileHintAnchor = entry;
@@ -291,15 +373,18 @@ public final class GlobExpander {
     /**
      * Files one LIST page keeps, plus the counters a later page resumes from. Not a cacheable listing.
      */
-    public record FilteredListing(List<StorageEntry> kept, int listed, int keptCount, @Nullable String nextToken) {
+    public record FilteredListing(List<StorageEntry> kept, int listed, int keptCount, @Nullable String nextToken, List<String> warnings) {
         public FilteredListing {
             kept = List.copyOf(kept);
+            warnings = warnings == null ? List.of() : List.copyOf(warnings);
         }
     }
 
     /**
      * Applies the eager drain's per-entry filters to one {@link StorageProvider.ListingPage}.
-     * Caps use {@code listedSoFar} / {@code keptSoFar} from a prior page.
+     * {@code listedSoFar} is cumulative for {@code max_listed_objects}. {@code keptSoFar} is the
+     * resume counter. {@code discoveredCapPrior} is what {@code max_discovered_files} already
+     * counts: cumulative kept on eager/LIMIT paging, resident unclaimed under streamed reducers.
      */
     public static FilteredListing filterListingPage(
         StorageProvider.ListingPage page,
@@ -313,7 +398,51 @@ public final class GlobExpander {
         int maxListedObjects,
         int maxDiscoveredFiles,
         long listedSoFar,
-        long keptSoFar
+        long keptSoFar,
+        int discoveredCapPrior
+    ) {
+        return filterListingEntries(
+            page.entries(),
+            page.nextToken(),
+            prefix,
+            glob,
+            hints,
+            partitionConfig,
+            nameFilter,
+            memory,
+            cancelled,
+            maxListedObjects,
+            maxDiscoveredFiles,
+            listedSoFar,
+            keptSoFar,
+            discoveredCapPrior,
+            null
+        );
+    }
+
+    /**
+     * Same per-entry filter as {@link #filterListingPage}, over raw entries with an optional shared
+     * {@code max_listed_objects} counter across concurrent fan-out slots. When
+     * {@code sharedListedCount} is non-null, callers must count {@link Slot.File} entries in
+     * {@code sharedListedCount} via {@link #buildFanOutSlots} rather than passing {@code skipCounting}
+     * — {@link Slot.File} batches pass {@code null} here because {@code buildSlots} already counted them.
+     */
+    public static FilteredListing filterListingEntries(
+        List<StorageEntry> entries,
+        @Nullable String nextToken,
+        StoragePath prefix,
+        String glob,
+        @Nullable List<PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        ExclusionConfig.NameFilter nameFilter,
+        PlanningMemory memory,
+        BooleanSupplier cancelled,
+        int maxListedObjects,
+        int maxDiscoveredFiles,
+        long listedSoFar,
+        long keptSoFar,
+        int discoveredCapPrior,
+        @Nullable AtomicInteger sharedListedCount
     ) {
         FolderPostFilter postFilter = FolderPostFilter.forGlob(glob, hints, partitionConfig);
         ListingDrain drain = new ListingDrain(
@@ -329,9 +458,11 @@ public final class GlobExpander {
             maxDiscoveredFiles,
             null,
             Math.toIntExact(listedSoFar),
-            Math.toIntExact(keptSoFar)
+            Math.toIntExact(keptSoFar),
+            discoveredCapPrior,
+            sharedListedCount
         );
-        for (StorageEntry entry : page.entries()) {
+        for (StorageEntry entry : entries) {
             drain.accept(entry);
         }
         reserveRetained(memory, drain.matched.size() + drain.valueExcluded.size(), drain.reserved, true);
@@ -341,7 +472,27 @@ public final class GlobExpander {
                 kept.add(entry);
             }
         }
-        return new FilteredListing(kept, drain.listed, drain.keptFiles(), page.nextToken());
+        int reportedListed = sharedListedCount != null ? sharedListedCount.get() : drain.listed;
+        return new FilteredListing(kept, reportedListed, drain.keptFiles(), nextToken, List.of());
+    }
+
+    /**
+     * Attempts to build parallel fan-out {@link Slot}s for {@code root}/{@code glob}. Returns
+     * {@code null} when {@code listChildren} is unsupported or the slot budget is exhausted.
+     */
+    @Nullable
+    public static List<Slot> buildFanOutSlots(
+        StorageProvider provider,
+        StoragePath root,
+        String glob,
+        int maxListedObjects,
+        AtomicInteger sharedListedCount
+    ) throws IOException {
+        List<Slot> slots = buildSlots(provider, root, new GlobMatcher(glob), FAN_OUT_SLOT_BUDGET, sharedListedCount);
+        if (slots != null) {
+            checkListedObjectsLimit(sharedListedCount.get(), maxListedObjects);
+        }
+        return slots;
     }
 
     /** Compresses a raw file list into a compact representation (dictionary or Hive-partitioned). */
@@ -2183,6 +2334,7 @@ public final class GlobExpander {
             maxDiscoveredFiles,
             walkDiagnostics,
             0,
+            0,
             0
         );
 
@@ -3793,7 +3945,8 @@ public final class GlobExpander {
 
     /**
      * True when listing this glob would walk or fan out instead of one prefix LIST.
-     * Paged discovery declines those shapes.
+     * Paged discovery declines those shapes. A leading globstar with a literal prefix is
+     * one recursive LIST, not a walk: {@link #needsRecursiveListing} already sets that flag.
      */
     public static boolean wouldWalkOrFanOut(
         @Nullable StoragePath prefix,
@@ -3801,23 +3954,41 @@ public final class GlobExpander {
         @Nullable List<PartitionFilterHint> hints,
         PartitionConfig partitionConfig
     ) {
-        if (globstarLeads(glob) || wouldWalk(prefix, glob, hints, partitionConfig, null)) {
+        return wouldWalkOrFanOut(prefix, glob, hints, partitionConfig, null);
+    }
+
+    /**
+     * Same as {@link #wouldWalkOrFanOut(StoragePath, String, List, PartitionConfig)}, with a
+     * folder range that wouldWalk treats as a closed prune over the whole listing.
+     */
+    public static boolean wouldWalkOrFanOut(
+        @Nullable StoragePath prefix,
+        String glob,
+        @Nullable List<PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        @Nullable FolderRangePredicate folderRange
+    ) {
+        if (wouldWalk(prefix, glob, hints, partitionConfig, folderRange)) {
             return true;
         }
-        return new GlobMatcher(glob).enumerateKeys(1) != null;
+        return wouldFanOut(glob);
+    }
+
+    /**
+     * Brace / fully-concrete expansion that lists by probing keys or prefix fan-out rather than
+     * one prefix LIST. A globstar or wildcard after a single literal prefix is not fan-out.
+     */
+    static boolean wouldFanOut(String glob) {
+        GlobMatcher matcher = new GlobMatcher(glob);
+        if (matcher.enumerateKeys(1) != null) {
+            return true;
+        }
+        return matcher.enumeratesMultiplePrefixes();
     }
 
     /** Whether a prefix LIST must recurse to satisfy {@code glob}. */
     public static boolean needsRecursiveListing(String glob) {
         return new GlobMatcher(glob).needsRecursion();
-    }
-
-    /**
-     * True when {@code glob} names a Hive {@code key=} folder. Finish-listing (detectPartitions,
-     * folder post-filter, value filter) still needs the whole prefix, so paged discovery declines.
-     */
-    public static boolean needsHivePartitionListing(String glob) {
-        return hiveKeyedGlob(glob);
     }
 
     /**
@@ -4102,8 +4273,12 @@ public final class GlobExpander {
     }
 
     static void checkDiscoveredFilesLimit(int discoveredCount, int maxDiscoveredFiles, @Nullable WalkDiagnostics walk) {
+        checkDiscoveredFilesLimit(discoveredCount, maxDiscoveredFiles, walk, false);
+    }
+
+    static void checkDiscoveredFilesLimit(int discoveredCount, int maxDiscoveredFiles, @Nullable WalkDiagnostics walk, boolean midStream) {
         if (discoveredCount > maxDiscoveredFiles) {
-            throw new DiscoveredFilesLimitException(discoveredCount, maxDiscoveredFiles, walk);
+            throw new DiscoveredFilesLimitException(discoveredCount, maxDiscoveredFiles, walk, midStream);
         }
     }
 
@@ -4112,8 +4287,12 @@ public final class GlobExpander {
     }
 
     static void checkListedObjectsLimit(int listedCount, int maxListedObjects, @Nullable WalkDiagnostics walk) {
+        checkListedObjectsLimit(listedCount, maxListedObjects, walk, false);
+    }
+
+    static void checkListedObjectsLimit(int listedCount, int maxListedObjects, @Nullable WalkDiagnostics walk, boolean midStream) {
         if (listedCount > maxListedObjects) {
-            throw new ListedObjectsLimitException(listedCount, maxListedObjects, walk);
+            throw new ListedObjectsLimitException(listedCount, maxListedObjects, walk, midStream);
         }
     }
 

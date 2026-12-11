@@ -1,6 +1,6 @@
 version: 9.6.0
-released: false
-generated: 2026-12-01T11:45:02.121156Z
+released: true
+generated: 2026-12-07T14:04:38.024942816Z
 changelogs:
   - pr: 3078
     summary: Reject TorchScript custom state hooks before load and forbid inductor::_reinterpret_tensor

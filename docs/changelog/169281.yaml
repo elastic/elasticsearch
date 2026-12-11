@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169281
+summary: Fan out unfiltered scan listing across matching folders
+type: enhancement

@@ -194,6 +194,12 @@ tasks.register("updateCIBwcVersions") {
     writeVersions(projectDir.file(".ci/bwcVersions").asFile, filterIntermediatePatches(indexCompatible))
     writeVersions(projectDir.file(".ci/snapshotBwcVersions").asFile, filterIntermediatePatches(unreleasedIndexCompatible))
     expandList(
+      ".buildkite/pipelines/lucene-snapshot/run-tests.yml",
+      ".buildkite/pipelines/lucene-snapshot/run-tests.template.yml",
+      "BWC_LIST",
+      filterIntermediatePatches(unreleasedIndexCompatible)
+    )
+    expandList(
       ".buildkite/pipelines/intake.yml",
       ".buildkite/pipelines/intake.template.yml",
       "BWC_LIST",
@@ -642,6 +648,7 @@ tasks.register("checkBuildLogic").configure {
     // Explicit task path — runs only the REST variants (csvSpecTests runs in its own Qa1 job).
     ':x-pack:plugin:esql:qa:server:single-node:releaseTestCheckRest',
     ':x-pack:plugin:esql:qa:server:multi-clusters',
+    ':x-pack:plugin:esql:qa:server:arrow-interop',
   ],
   releaseTestCheckEsqlDatasourceCore: [
     ':x-pack:plugin:esql-datasource-azure',

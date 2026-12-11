@@ -499,6 +499,7 @@ public class FileDataSourceValidator implements DataSourceValidator {
             }
             return null;
         } catch (Exception e) {
+            // The factory throws for stored settings that resolve no auth (for example a data source stored empty).
             return null;
         }
     }
@@ -524,10 +525,8 @@ public class FileDataSourceValidator implements DataSourceValidator {
 
     @Override
     public Map<String, DataSourceSetting> validateDatasource(Map<String, Object> datasourceSettings, Set<String> existingSecretKeys) {
-        if (datasourceSettings == null || datasourceSettings.isEmpty()) {
-            return Map.of();
-        }
-        DataSourceConfiguration config = configFactory.apply(datasourceSettings, existingSecretKeys);
+        Map<String, Object> settings = datasourceSettings == null ? Map.of() : datasourceSettings;
+        DataSourceConfiguration config = configFactory.apply(settings, existingSecretKeys);
         if (config instanceof FileDataSourceConfiguration fc && fc.isManagedIdentity() && managedIdentityEnabled.getAsBoolean() == false) {
             throw new ValidationException().addValidationError(FileDataSourceConfiguration.MANAGED_IDENTITY_DISABLED_MESSAGE);
         }
@@ -539,7 +538,7 @@ public class FileDataSourceValidator implements DataSourceValidator {
             datasourceCheck.accept(config, errors);
             errors.throwIfValidationErrorsExist();
         }
-        warnDeprecatedDatasourceKeys(datasourceSettings);
+        warnDeprecatedDatasourceKeys(settings);
         return config != null ? config.toStoredSettings() : Map.of();
     }
 
@@ -762,7 +761,8 @@ public class FileDataSourceValidator implements DataSourceValidator {
     }
 
     private boolean isFederatedIdentityUsed(DataSourceConfiguration config) {
-        return (config instanceof FileDataSourceConfiguration fc && fc.isFederatedIdentity()) || config.hasFederatedAuth();
+        return config != null
+            && ((config instanceof FileDataSourceConfiguration fc && fc.isFederatedIdentity()) || config.hasFederatedAuth());
     }
 
     /**

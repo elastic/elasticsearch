@@ -34,6 +34,10 @@ Known issues are significant defects or limitations that may impact your impleme
 
   Refer to [#163402](https://github.com/elastic/elasticsearch/issues/163402) for further details.
 
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
+
 * On `dense_vector` fields with no `index_options`, the HNSW graph is built with `ef_construction` set to 16 instead of the documented default of 100. A lower `ef_construction` builds a lower quality graph, which can reduce recall at a given `num_candidates`. This affects {{es}} 9.3.0 through 9.5.8 and 9.6.0. Which segments are affected depends on the version that writes the segment. The following fields are affected:
 
   * Fields with `element_type: bit`.
@@ -64,6 +68,10 @@ Known issues are significant defects or limitations that may impact your impleme
   This defect was introduced in [#147151](https://github.com/elastic/elasticsearch/pull/147151), released in Elasticsearch v9.5.0, and is fixed in [#158235](https://github.com/elastic/elasticsearch/pull/158235), released in Elasticsearch v9.5.3. We recommend all users of earlier versions in the 9.5 series to upgrade to at least v9.5.3 as soon as possible.
 
   Refer to [#158212](https://github.com/elastic/elasticsearch/issues/158212) for further details, including information about determining whether your cluster has been affected by this issue and our recommended workarounds should any be needed.
+
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
 
 * On `dense_vector` fields with no `index_options`, the HNSW graph is built with `ef_construction` set to 16 instead of the documented default of 100. A lower `ef_construction` builds a lower quality graph, which can reduce recall at a given `num_candidates`. This affects {{es}} 9.3.0 through 9.5.8 and 9.6.0. Which segments are affected depends on the version that writes the segment. The following fields are affected:
 
@@ -107,6 +115,10 @@ Known issues are significant defects or limitations that may impact your impleme
 
   Refer to [#158212](https://github.com/elastic/elasticsearch/issues/158212) for further details, including information about determining whether your cluster has been affected by this issue and our recommended workarounds should any be needed.
 
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
+
 * On `dense_vector` fields with no `index_options`, the HNSW graph is built with `ef_construction` set to 16 instead of the documented default of 100. A lower `ef_construction` builds a lower quality graph, which can reduce recall at a given `num_candidates`. This affects {{es}} 9.3.0 through 9.5.8 and 9.6.0. Which segments are affected depends on the version that writes the segment. The following fields are affected:
 
   * Fields with `element_type: bit`.
@@ -148,6 +160,10 @@ Known issues are significant defects or limitations that may impact your impleme
 
   Refer to [#155678](https://github.com/elastic/elasticsearch/issues/155678) for further details.
 
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
+
 * On `dense_vector` fields with no `index_options`, the HNSW graph is built with `ef_construction` set to 16 instead of the documented default of 100. A lower `ef_construction` builds a lower quality graph, which can reduce recall at a given `num_candidates`. This affects {{es}} 9.3.0 through 9.5.8 and 9.6.0. Which segments are affected depends on the version that writes the segment. The following fields are affected:
 
   * Fields with `element_type: bit`.
@@ -162,6 +178,10 @@ Known issues are significant defects or limitations that may impact your impleme
   This issue is fixed in [#155693](https://github.com/elastic/elasticsearch/pull/155693), released in {{es}} 9.4.5. To avoid the issue on an affected version, remove `max_merge_count` from your index templates and indices, or set `max_thread_count` explicitly to a value that is less than or equal to `max_merge_count`.
 
   Refer to [#155678](https://github.com/elastic/elasticsearch/issues/155678) for further details.
+
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
 
 * On `dense_vector` fields with no `index_options`, the HNSW graph is built with `ef_construction` set to 16 instead of the documented default of 100. A lower `ef_construction` builds a lower quality graph, which can reduce recall at a given `num_candidates`. This affects {{es}} 9.3.0 through 9.5.8 and 9.6.0. Which segments are affected depends on the version that writes the segment. The following fields are affected:
 
@@ -181,6 +201,10 @@ Known issues are significant defects or limitations that may impact your impleme
 * The [create trained model API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ml-put-trained-model) enforces overly restrictive input limits that may reject valid requests. Version 9.3.6 introduced caps on `description`, `tags`, `prefix_strings.ingest_prefix`, `prefix_strings.search_prefix`, `input.field_names`, `default_field_map` and `metadata`. These limits are too low for some existing use cases.
 
   The [fix](https://github.com/elastic/elasticsearch/pull/152000) is included in 9.3.7.
+
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
 
 * On `dense_vector` fields with no `index_options`, the HNSW graph is built with `ef_construction` set to 16 instead of the documented default of 100. A lower `ef_construction` builds a lower quality graph, which can reduce recall at a given `num_candidates`. This affects {{es}} 9.3.0 through 9.5.8 and 9.6.0. Which segments are affected depends on the version that writes the segment. The following fields are affected:
 
@@ -206,6 +230,10 @@ Known issues are significant defects or limitations that may impact your impleme
     ```
     -Des.entitlements.policy.repository-gcs=dmVyc2lvbnM6CiAgLSA5LjMuMwpwb2xpY3k6CiAgQUxMLVVOTkFNRUQ6CiAgICAtIHNldF9odHRwc19jb25uZWN0aW9uX3Byb3BlcnRpZXMKICAgIC0gb3V0Ym91bmRfbmV0d29yawogICAgLSBmaWxlczoKICAgICAgICAtIHJlbGF0aXZlX3BhdGg6ICIuY29uZmlnL2djbG91ZCIKICAgICAgICAgIHJlbGF0aXZlX3RvOiBob21lCiAgICAgICAgICBtb2RlOiByZWFkCg==
     ```
+
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
 
 * On `dense_vector` fields with no `index_options`, the HNSW graph is built with `ef_construction` set to 16 instead of the documented default of 100. A lower `ef_construction` builds a lower quality graph, which can reduce recall at a given `num_candidates`. This affects {{es}} 9.3.0 through 9.5.8 and 9.6.0. Which segments are affected depends on the version that writes the segment. The following fields are affected:
 
@@ -243,6 +271,10 @@ Known issues are significant defects or limitations that may impact your impleme
 
   This bug is fixed in version 9.3.2.
 
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
+
 * On `dense_vector` fields with no `index_options`, the HNSW graph is built with `ef_construction` set to 16 instead of the documented default of 100. A lower `ef_construction` builds a lower quality graph, which can reduce recall at a given `num_candidates`. This affects {{es}} 9.3.0 through 9.5.8 and 9.6.0. Which segments are affected depends on the version that writes the segment. The following fields are affected:
 
   * Fields with `element_type: bit`.
@@ -277,6 +309,10 @@ Known issues are significant defects or limitations that may impact your impleme
     -Des.entitlements.policy.repository-gcs=dmVyc2lvbnM6CiAgLSA5LjIuOApwb2xpY3k6CiAgQUxMLVVOTkFNRUQ6CiAgICAtIHNldF9odHRwc19jb25uZWN0aW9uX3Byb3BlcnRpZXMKICAgIC0gb3V0Ym91bmRfbmV0d29yawogICAgLSBmaWxlczoKICAgICAgICAtIHJlbGF0aXZlX3BhdGg6ICIuY29uZmlnL2djbG91ZCIKICAgICAgICAgIHJlbGF0aXZlX3RvOiBob21lCiAgICAgICAgICBtb2RlOiByZWFkCg==
     ```
 
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
+
 ## 9.2.4 [elasticsearch-9.2.4-known-issues]
 
 * A `simple_pattern` tokenizer whose regex does not compile to a Deterministic Finite Automaton (DFA) fails to instantiate on 9.x with `java.lang.IllegalArgumentException: please determinize the incoming automaton first`. Indices whose analyzers reference such a tokenizer cannot open their shards on 9.x nodes, so during a rolling upgrade from 8.x their replicas fail to allocate on upgraded nodes, and once all nodes are on 9.x their primaries cannot open either. Simple regexes (e.g. `[a-z]+`, `foo|bar`) are unaffected; patterns such as `ab|ac` or `[0-9]{2}/[0-9]{2}/[0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2}` fail. The sibling `simple_pattern_split` tokenizer is not affected.
@@ -295,6 +331,10 @@ Known issues are significant defects or limitations that may impact your impleme
 
   This bug is addressed in version 9.2.5.
 
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
+
 ## 9.2.0 [elasticsearch-9.2.0-known-issues]
 
 * A `simple_pattern` tokenizer whose regex does not compile to a Deterministic Finite Automaton (DFA) fails to instantiate on 9.x with `java.lang.IllegalArgumentException: please determinize the incoming automaton first`. Indices whose analyzers reference such a tokenizer cannot open their shards on 9.x nodes, so during a rolling upgrade from 8.x their replicas fail to allocate on upgraded nodes, and once all nodes are on 9.x their primaries cannot open either. Simple regexes (e.g. `[a-z]+`, `foo|bar`) are unaffected; patterns such as `ab|ac` or `[0-9]{2}/[0-9]{2}/[0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2}` fail. The sibling `simple_pattern_split` tokenizer is not affected.
@@ -306,6 +346,10 @@ Known issues are significant defects or limitations that may impact your impleme
 * The `bbq_disk` index format, licensed under the [Enterprise subscription tier](https://www.elastic.co/subscriptions) was introduced in 9.2.0 without appropriate license enforcement. This allowed users to create and use `bbq_disk` indices without an Enterprise license. This will be addressed in version 9.3.0. Upon upgrading to 9.3+ indices created on 9.2 will still be available for updates and queries, but new indices created on 9.3+ will require an Enterprise license.
 
   This will be addressed in version 9.3.0.
+
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
 
 ## 9.1.1 [elasticsearch-9.1.1-known-issues]
 
@@ -323,6 +367,10 @@ Known issues are significant defects or limitations that may impact your impleme
     * *Important:* Remove this property when upgrading to the fixed version to re-enable merge optimization. Otherwise, merges will be slower.
 
 The bug is addressed in version 9.1.2.
+
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
 
 ## 9.1.0 [elasticsearch-9.1.0-known-issues]
 
@@ -347,6 +395,10 @@ The bug is addressed in version 9.1.2.
 
 * Prior to 9.1, the vector type had to be explicitly set to `bbq_hnsw`. Starting with 9.1, `bbq_hnsw` is the default vector type for dense vectors with more than 384 dimensions in new indices, unless another type is specified.
 
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
+
 ## 9.0.3 [elasticsearch-9.0.3-known-issues]
 
 * A `simple_pattern` tokenizer whose regex does not compile to a Deterministic Finite Automaton (DFA) fails to instantiate on 9.x with `java.lang.IllegalArgumentException: please determinize the incoming automaton first`. Indices whose analyzers reference such a tokenizer cannot open their shards on 9.x nodes, so during a rolling upgrade from 8.x their replicas fail to allocate on upgraded nodes, and once all nodes are on 9.x their primaries cannot open either. Simple regexes (e.g. `[a-z]+`, `foo|bar`) are unaffected; patterns such as `ab|ac` or `[0-9]{2}/[0-9]{2}/[0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2}` fail. The sibling `simple_pattern_split` tokenizer is not affected.
@@ -368,6 +420,10 @@ To mitigate this issue, the disk space checker is disabled by default in 9.0.3 b
   Possible workarounds include:
   * switching the order of the grouping keys (eg. `STATS ... BY keyword2, keyword1`, if the `keyword2` has a lower cardinality)
   * reducing the grouping key cardinality, by filtering out values before STATS
+
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
 
 ## 9.0.0 [elasticsearch-9.0.0-known-issues]
 
@@ -437,3 +493,7 @@ This issue will be fixed in a future patch release (see [PR #126990](https://git
   To avoid the issue on an affected version, send floating-point values with a decimal point (for example `2.0`), or raise `index.mapping.total_fields.limit` so that dynamic fields are not dropped.
 
   Refer to [#162209](https://github.com/elastic/elasticsearch/issues/162209) for further details.
+
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.

@@ -225,7 +225,9 @@ public class ParquetLimitIoClipTests extends ESTestCase {
     public void testOffsetIndexLimitClipsFirstWindowAndUnlimitedFetchesNoPageIndex() throws Exception {
         // Payload must exceed DEFAULT_WINDOW_SIZE. Files that fit in the window are filled with one
         // GET of [0, length), which overlaps OffsetIndex and would make both unlimited and LIMIT 1
-        // look like they fetched page-index bytes.
+        // look like they fetched page-index bytes. Cold sync footer loading also reads a single
+        // FOOTER_TAIL_PREFETCH_BYTES suffix [length - FOOTER_TAIL_PREFETCH_BYTES, length), which
+        // overlaps OffsetIndex adjacent to the footer, so indexGetCount excludes that EOF tail GET.
         byte[] parquetData = createTallFile(800, 8192, true);
         assertThat(parquetData.length, greaterThan(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE));
         IndexLayout layout = indexLayout(parquetData);
@@ -233,10 +235,12 @@ public class ParquetLimitIoClipTests extends ESTestCase {
         long firstGroupSpan = firstRowGroupSpan(parquetData);
         assertThat(firstGroupSpan, greaterThan(16 * 1024L));
 
+        // Use NO_FOOTER_BYTE_CACHE so the cold footer tail read cannot satisfy a regressive
+        // OffsetIndex preload from FooterByteCache without a storage GET.
         RecordingStorageObject unlimited = new RecordingStorageObject(parquetData);
         int unlimitedRows = 0;
         try (
-            CloseableIterator<Page> iter = new ParquetFormatReader(blockFactory).read(
+            CloseableIterator<Page> iter = new ParquetFormatReader(NO_FOOTER_BYTE_CACHE, blockFactory).read(
                 unlimited,
                 FormatReadContext.of(List.of("id", "payload"), 256)
             )
@@ -248,7 +252,51 @@ public class ParquetLimitIoClipTests extends ESTestCase {
             }
         }
         assertThat(unlimitedRows, equalTo(800));
-        assertThat("unlimited scan must not fetch page-index bytes", indexGetCount(unlimited, layout), equalTo(0L));
+        assertThat(
+            "cold sync footer load must issue exactly 1 EOF tail GET",
+            footerTailGetCount(unlimited, parquetData.length),
+            equalTo(1L)
+        );
+        assertThat("unlimited scan must not fetch page-index bytes", indexGetCount(unlimited, layout, parquetData.length), equalTo(0L));
+
+        // Use NO_FOOTER_BYTE_CACHE so the cold footer tail read does not also serve OffsetIndex
+        // from FooterByteCache, letting us observe the LIMIT 1 OffsetIndex fetch directly.
+        RecordingStorageObject limited = new RecordingStorageObject(parquetData);
+        try (
+            CloseableIterator<Page> iter = new ParquetFormatReader(NO_FOOTER_BYTE_CACHE, blockFactory).read(
+                limited,
+                FormatReadContext.builder().projectedColumns(List.of("id", "payload")).batchSize(32).rowLimit(1).build()
+            )
+        ) {
+            assertTrue(iter.hasNext());
+            Page page = iter.next();
+            assertThat(page.getPositionCount(), equalTo(1));
+            page.releaseBlocks();
+            assertFalse(iter.hasNext());
+        }
+        long indexGets = indexGetCount(limited, layout, parquetData.length);
+        assertThat("LIMIT 1 should fetch OffsetIndex for the first covering group", indexGets, greaterThan(0L));
+        long dataBytes = dataGetBytes(limited, parquetData, layout);
+        assertThat(dataBytes, greaterThan(0L));
+        long prefixPages = prefixPageBytes(parquetData, 1);
+        assertThat(
+            "LIMIT 1 data GETs must stay within prefix pages plus one coalesce gap, not the full first group",
+            dataBytes,
+            lessThanOrEqualTo(prefixPages + CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP)
+        );
+        assertThat(firstGroupSpan, greaterThan(CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP));
+    }
+
+    /**
+     * Positive pin for the cached footer tail: with {@link FooterByteCache} enabled, cold sync
+     * footer loading caches the 64 KiB EOF tail and serves the LIMIT 1 {@code OffsetIndex} read
+     * from memory with zero extra index GETs.
+     */
+    public void testCachedFooterTailServesLimitOffsetIndexWithoutExtraGet() throws Exception {
+        byte[] parquetData = createTallFile(800, 8192, true);
+        assertThat(parquetData.length, greaterThan(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE));
+        IndexLayout layout = indexLayout(parquetData);
+        assertThat(layout.offsetIndex.length, greaterThan(0));
 
         RecordingStorageObject limited = new RecordingStorageObject(parquetData);
         try (
@@ -263,17 +311,15 @@ public class ParquetLimitIoClipTests extends ESTestCase {
             page.releaseBlocks();
             assertFalse(iter.hasNext());
         }
-        long indexGets = indexGetCount(limited, layout);
-        assertThat("LIMIT 1 should fetch OffsetIndex for the first covering group", indexGets, greaterThan(0L));
+        assertThat("cold sync footer load must issue 1 EOF tail GET", footerTailGetCount(limited, parquetData.length), equalTo(1L));
+        assertThat(
+            "cached 64 KiB footer tail must serve LIMIT 1 OffsetIndex with no extra GET",
+            indexGetCount(limited, layout, parquetData.length),
+            equalTo(0L)
+        );
         long dataBytes = dataGetBytes(limited, parquetData, layout);
         assertThat(dataBytes, greaterThan(0L));
-        long prefixPages = prefixPageBytes(parquetData, 1);
-        assertThat(
-            "LIMIT 1 data GETs must stay within prefix pages plus one coalesce gap, not the full first group",
-            dataBytes,
-            lessThanOrEqualTo(prefixPages + CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP)
-        );
-        assertThat(firstGroupSpan, greaterThan(CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP));
+        assertThat(dataBytes, lessThanOrEqualTo(prefixPageBytes(parquetData, 1) + CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP));
     }
 
     public void testLimitWithoutOffsetIndexStillCorrect() throws Exception {
@@ -524,14 +570,32 @@ public class ParquetLimitIoClipTests extends ESTestCase {
         return bytes;
     }
 
-    private static long indexGetCount(RecordingStorageObject storage, IndexLayout layout) {
+    private static long indexGetCount(RecordingStorageObject storage, IndexLayout layout, long fileLength) {
         long count = 0;
         for (long[] get : storage.gets) {
+            if (isFooterTailGet(get[0], get[1], fileLength)) {
+                continue;
+            }
             if (overlapsAny(get[0], get[1], layout.all())) {
                 count++;
             }
         }
         return count;
+    }
+
+    private static long footerTailGetCount(RecordingStorageObject storage, long fileLength) {
+        long count = 0;
+        for (long[] get : storage.gets) {
+            if (isFooterTailGet(get[0], get[1], fileLength)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static boolean isFooterTailGet(long offset, long length, long fileLength) {
+        long expectedStart = Math.max(0L, fileLength - ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES);
+        return offset == expectedStart && offset + length == fileLength;
     }
 
     private List<BlockMetaData> rowGroupsOf(byte[] parquetData) throws IOException {

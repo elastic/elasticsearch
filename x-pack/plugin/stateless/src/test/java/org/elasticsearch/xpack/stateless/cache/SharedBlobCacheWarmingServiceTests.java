@@ -54,6 +54,7 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.env.TestEnvironment;
+import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.MapperTestUtils;
 import org.elasticsearch.index.codec.CodecService;
@@ -2714,7 +2715,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
     public void testIdLookupPreWarmingOfIdTermsDictionary() throws Exception {
         final var indexVersion = randomFrom(
             IndexVersionUtils.getPreviousVersion(IndexVersions.ID_FIELD_OWN_POSTINGS_FILES),
-            IndexVersions.ID_FIELD_OWN_POSTINGS_FILES
+            IndexVersion.current()
         );
         final var indexSettings = Settings.builder().put(IndexMetadata.SETTING_VERSION_CREATED, indexVersion).build();
         // With the `_id` bloom filter disabled, an older version (before `ID_FIELD_OWN_POSTINGS_FILES`)

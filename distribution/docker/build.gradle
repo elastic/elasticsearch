@@ -244,11 +244,24 @@ def exportDockerImages = tasks.register("exportDockerImages")
 def exportCompressedDockerImages = tasks.register("exportCompressedDockerImages")
 def exportDockerContexts = tasks.register("exportDockerContexts")
 
-void addBuildDockerContextTask(Architecture architecture, DockerBase base, String taskSuffix = 'DockerContext', String classifier = "docker-build-context") {
+/**
+ * Registers a task that archives a Docker build context. Published contexts are written to `build/distributions`, from where
+ * they are picked up as release artifacts. Unpublished contexts are only used to build images within this build.
+ */
+void addBuildDockerContextTask(
+  Architecture architecture,
+  DockerBase base,
+  String taskSuffix = 'DockerContext',
+  String classifier = "docker-build-context",
+  boolean published = true
+) {
   DockerVariant variant = new DockerVariant(architecture, base)
 
   final TaskProvider<Tar> buildDockerContextTask =
     tasks.register(variant.camelName('build', taskSuffix), Tar) {
+      if (published == false) {
+        destinationDirectory = layout.buildDirectory.dir('docker-image-build-contexts')
+      }
       archiveExtension = 'tar.gz'
       compression = Compression.GZIP
       archiveClassifier = "${classifier}${variant.architectureSuffix()}"
@@ -296,8 +309,10 @@ void addBuildDockerContextTask(Architecture architecture, DockerBase base, Strin
       onlyIf("$architecture supported") { serviceProvider.get().isArchitectureSupported(architecture) }
     }
 
-  exportDockerContexts.configure {
-    dependsOn buildDockerContextTask
+  if (published) {
+    exportDockerContexts.configure {
+      dependsOn buildDockerContextTask
+    }
   }
 
   if (base == DockerBase.IRON_BANK) {
@@ -310,13 +325,15 @@ void addBuildDockerContextTask(Architecture architecture, DockerBase base, Strin
 void addTransformDockerContextTask(Architecture architecture, DockerBase base) {
   DockerVariant variant = new DockerVariant(architecture, base)
   def transformTask = tasks.register(variant.camelName("transform", "DockerContext"), Sync) {
-    TaskProvider<Tar> buildContextTask = tasks.named(variant.camelName("build", "DockerContext"))
+    // The default image is built from its internal context, which splits rarely changing paths into layers of their own
+    String contextTaskSuffix = base == DockerBase.DEFAULT ? "DockerImageContext" : "DockerContext"
+    TaskProvider<Tar> buildContextTask = tasks.named(variant.camelName("build", contextTaskSuffix))
     dependsOn(buildContextTask)
 
     String archiveName = variant.buildContextName(VersionProperties.elasticsearch)
     String distributionFolderName = "elasticsearch-${VersionProperties.elasticsearch}"
 
-    from(tarTree("${project.buildDir}/distributions/${archiveName}.tar.gz")) {
+    from(tarTree(buildContextTask.flatMap { it.archiveFile })) {
       if (base != DockerBase.IRON_BANK && base != DockerBase.DEFAULT) {
         // iron bank always needs a COPY with the tarball file path
         eachFile { FileCopyDetails details ->
@@ -530,8 +547,11 @@ for (final Architecture architecture : Architecture.values()) {
       addBuildDockerImageTask(architecture, base)
     }
     if(base == DockerBase.DEFAULT) {
-      // Add additional docker hub specific context which we use solely for publishing to docker hub.
-      // At the moment it is exactly the same as the default context.
+      // The published `docker-build-context` of the default image is what unified-release submits to Docker Hub. The image we
+      // build and publish ourselves is built from this internal context instead, which also splits rarely changing paths into
+      // layers of their own. That only pays off in our builds, which normalize timestamps; Docker Hub asked us not to do it.
+      addBuildDockerContextTask(architecture, base, 'DockerImageContext', "docker-image-build-context", false)
+      // Kept for compatibility with the release-manager config, which still lists it. Identical to `docker-build-context`.
       addBuildDockerContextTask(architecture, base, 'DockerHubContext', "docker-hub-build-context")
     }
   }

@@ -179,11 +179,11 @@ public class FieldNameUtils {
         }
 
         Holder<Boolean> projectAll = new Holder<>(false);
-        parsed.forEachExpressionDown(UnresolvedStar.class, us -> {// explicit "*" fields selection
-            if (projectAll.get()) {
+        parsed.forEachDown(p -> { // explicit "*" fields selection
+            if (projectAll.get() || p instanceof Highlight) {
                 return;
             }
-            projectAll.set(true);
+            p.forEachExpression(UnresolvedStar.class, us -> projectAll.set(true));
         });
 
         // DEDUP dedupes on the full row, so it implicitly needs every field of its child --
@@ -396,10 +396,13 @@ public class FieldNameUtils {
                 sj.left().forEachDownMayReturnEarly(forEachDownProcessor.get());
                 breakEarly.set(true);
                 return;
-            } else if (p instanceof Highlight highlight && highlight.fields().isEmpty()) {
-                // No-ON HIGHLIGHT has empty references(); collect query field names, or all fields if the query cannot be narrowed.
-                boolean narrowed = highlight.query() != null && collectHighlightQueryReferences(highlight.query(), referencesBuilder.get());
-                if (narrowed == false && highlight.anyMatch(sub -> shouldCollectReferencedFields(sub, inlinestatsAggs)) == false) {
+            } else if (p instanceof Highlight highlight && (highlight.fields().isEmpty() || isHighlightOnStar(highlight))) {
+                // No-ON and ON * HIGHLIGHT derive their target fields during analysis instead of listing them in references().
+                // No-ON narrows to the query's fields when possible; ON * always highlights all text/keyword columns of its input.
+                boolean narrowed = highlight.fields().isEmpty()
+                    && highlight.query() != null
+                    && collectHighlightQueryReferences(highlight.query(), referencesBuilder.get());
+                if (narrowed == false && isInputSchemaNarrowed(highlight.child(), inlinestatsAggs) == false) {
                     projectAll.set(true);
                     breakEarly.set(true);
                     return;
@@ -603,6 +606,35 @@ public class FieldNameUtils {
             }
         });
         return requireFieldCollection.get();
+    }
+
+    private static boolean isHighlightOnStar(Highlight highlight) {
+        return highlight.fields().size() == 1 && highlight.fields().getFirst() instanceof UnresolvedStar;
+    }
+
+    /**
+     * Returns {@code true} when every input branch feeding {@code plan} has already narrowed its schema
+     * (e.g. via {@code KEEP} or a non-inline {@code STATS}) before reaching an underlying relation or {@code LOOKUP JOIN}.
+     */
+    private static boolean isInputSchemaNarrowed(LogicalPlan plan, Set<Aggregate> inlinestatsAggs) {
+        if (shouldCollectReferencedFields(plan, inlinestatsAggs)) {
+            return true;
+        }
+        if (plan instanceof LookupJoin) {
+            return false;
+        }
+        if (plan instanceof IndependentSubqueryJoin subqueryJoin) {
+            return isInputSchemaNarrowed(subqueryJoin.left(), inlinestatsAggs);
+        }
+        if (plan.children().isEmpty()) {
+            return false;
+        }
+        for (LogicalPlan child : plan.children()) {
+            if (isInputSchemaNarrowed(child, inlinestatsAggs) == false) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

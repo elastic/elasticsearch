@@ -3817,6 +3817,100 @@ public class FieldNameUtilsTests extends ESTestCase {
         assertFieldNames("FROM idx | HIGHLIGHT MATCH(title, \"foo\") AND NOT MATCH(body, \"bar\") | KEEP highlight_title", ALL_FIELDS);
     }
 
+    public void testHighlightOnStarAfterKeepDoesNotForceAllFields() {
+        assumeHighlightImplicitQueryAndFieldsEnabled();
+        assertFieldNames("FROM idx | KEEP title | HIGHLIGHT \"foo\" ON *", Set.of("_index", "title", "title.*"));
+        assertFieldNames("FROM idx | KEEP title | HIGHLIGHT MATCH(title, \"foo\") ON *", Set.of("_index", "title", "title.*"));
+        assertFieldNames("FROM idx | KEEP title | WHERE MATCH(title, \"foo\") | HIGHLIGHT ON *", Set.of("_index", "title", "title.*"));
+        assertFieldNames(
+            "FROM test* | KEEP bar.baz | HIGHLIGHT \"foo\" ON *",
+            includePrefixFields ? Set.of("_index", "bar", "bar.baz", "bar.baz.*") : Set.of("_index", "bar.baz", "bar.baz.*")
+        );
+        assertFieldNames(
+            "FROM idx | KEEP title | HIGHLIGHT \"foo\" ON * | KEEP highlight_title",
+            Set.of("_index", "title", "title.*", "highlight_title", "highlight_title.*")
+        );
+        assertFieldNames("FROM idx | STATS c = COUNT(*) BY title | HIGHLIGHT \"foo\" ON *", Set.of("_index", "title", "title.*"));
+        assertFieldNames("FROM idx | FORK (KEEP a) (KEEP b) | HIGHLIGHT \"foo\" ON *", Set.of("_index", "a", "a.*", "b", "b.*"));
+        assertFieldNames(
+            "FROM idx | FORK (KEEP a | HIGHLIGHT \"foo\" ON *) (KEEP b | HIGHLIGHT \"foo\" ON *)",
+            Set.of("_index", "a", "a.*", "b", "b.*")
+        );
+        assertFieldNames(
+            "FROM idx | KEEP id, a | LOOKUP JOIN lookup_idx ON id | KEEP id, a, lookup_col | HIGHLIGHT \"foo\" ON *",
+            Set.of("_index", "id", "id.*", "a", "a.*", "lookup_col", "lookup_col.*")
+        );
+        assertFieldNames("FROM idx | KEEP * | HIGHLIGHT \"foo\" ON *", ALL_FIELDS);
+        assertFieldNames("FROM idx | KEEP title | HIGHLIGHT \"foo\" ON * | KEEP *", ALL_FIELDS);
+    }
+
+    public void testHighlightOnStarWithoutUpstreamNarrowingRequestsAllFields() {
+        assumeHighlightImplicitQueryAndFieldsEnabled();
+        assertFieldNames("FROM idx | HIGHLIGHT \"foo\" ON * | KEEP highlight_bar", ALL_FIELDS);
+        assertFieldNames("FROM idx | HIGHLIGHT \"foo\" ON * | KEEP id, highlight_bar", ALL_FIELDS);
+        assertFieldNames("FROM idx | HIGHLIGHT \"foo\" ON * | KEEP highlight_*", ALL_FIELDS);
+        assertFieldNames("FROM idx | HIGHLIGHT MATCH(title, \"foo\") ON * | KEEP highlight_bar", ALL_FIELDS);
+        assertFieldNames("FROM idx | WHERE MATCH(title, \"foo\") | HIGHLIGHT ON * | KEEP highlight_bar", ALL_FIELDS);
+        assertFieldNames("FROM idx | INLINE STATS c = COUNT(*) BY title | HIGHLIGHT \"foo\" ON * | KEEP highlight_bar", ALL_FIELDS);
+        assertFieldNames("FROM idx | FORK (KEEP a) (WHERE b > 1) | HIGHLIGHT \"foo\" ON *", ALL_FIELDS);
+        assertFieldNames("FROM idx | FORK (KEEP a) (WHERE b > 1) | HIGHLIGHT \"foo\" ON * | KEEP highlight_c", ALL_FIELDS);
+        assertFieldNames("FROM idx | FORK (KEEP a) (WHERE b > 1) | HIGHLIGHT \"foo\" ON * | STATS c = COUNT(*) BY highlight_c", ALL_FIELDS);
+        assertFieldNames(
+            "FROM idx | FORK (KEEP a | HIGHLIGHT \"foo\" ON *) (WHERE b > 1 | HIGHLIGHT \"foo\" ON * | KEEP highlight_c)",
+            ALL_FIELDS
+        );
+        assertFieldNames(
+            "FROM idx | KEEP id, a | LOOKUP JOIN lookup_idx ON id | HIGHLIGHT \"foo\" ON * | KEEP highlight_lookup_col",
+            ALL_FIELDS
+        );
+    }
+
+    public void testHighlightOnStarWithSubqueryJoin() {
+        assumeHighlightImplicitQueryAndFieldsEnabled();
+        assumeSubqueryJoinGrammar();
+        assertFieldNames("""
+            FROM employees
+            | LEFT OUTER JOIN (FROM languages | KEEP language_id) ON language_id
+            | HIGHLIGHT "foo" ON *
+            | KEEP highlight_first_name""", ALL_FIELDS);
+        assertFieldNames("""
+            FROM employees
+            | LEFT OUTER JOIN (FROM languages | KEEP language_id) ON language_id
+            | HIGHLIGHT "foo"
+            | KEEP highlight_first_name""", ALL_FIELDS);
+        assertFieldNames("""
+            FROM employees
+            | KEEP emp_no
+            | LEFT OUTER JOIN (FROM languages | HIGHLIGHT "foo" ON * | KEEP language_id, highlight_language_name) ON language_id
+            | KEEP emp_no, highlight_language_name""", ALL_FIELDS);
+        assertFieldNames(
+            """
+                FROM employees
+                | KEEP emp_no, first_name
+                | LEFT OUTER JOIN (FROM languages | KEEP language_id) ON language_id
+                | HIGHLIGHT "foo" ON *""",
+            Set.of("_index", "emp_no", "emp_no.*", "first_name", "first_name.*", "language_id", "language_id.*")
+        );
+        assertFieldNames(
+            """
+                FROM employees
+                | KEEP emp_no
+                | LEFT OUTER JOIN (FROM languages | KEEP language_id, language_name | HIGHLIGHT "foo" ON *) ON language_id
+                | KEEP emp_no, highlight_language_name""",
+            Set.of(
+                "_index",
+                "emp_no",
+                "emp_no.*",
+                "language_id",
+                "language_id.*",
+                "language_name",
+                "language_name.*",
+                "highlight_language_name",
+                "highlight_language_name.*"
+            )
+        );
+    }
+
     // JOIN on a subquery tests
 
     public void testLeftOuterJoinSubquery() {

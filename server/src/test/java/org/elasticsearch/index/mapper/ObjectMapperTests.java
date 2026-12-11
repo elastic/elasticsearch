@@ -1535,6 +1535,27 @@ public class ObjectMapperTests extends MapperServiceTestCase {
         }
     }
 
+    /** Indices created before {@code enabled: false} was ignored keep treating the object as a disabled prefix. */
+    public void testStrictColumnarOlderIndexKeepsEnabledFalse() throws Exception {
+        IndexVersion olderVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_IGNORES_ENABLED_FALSE);
+        for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
+            MapperService mapperService = createMapperService(olderVersion, settings, mapping(b -> {
+                b.startObject("attributes");
+                {
+                    b.field("enabled", false);
+                    b.startObject("properties");
+                    b.startObject("host").field("type", "keyword").endObject();
+                    b.endObject();
+                }
+                b.endObject();
+            }));
+            assertNull(mapperService.fieldType("attributes.host"));
+            RootObjectMapper root = mapperService.mappingLookup().getMapping().getRoot();
+            assertEquals(Boolean.FALSE, root.getPrefixProperties().get("attributes").enabled());
+        }
+    }
+
     public void testNonColumnarSubobjectsFalseStillRejectsEnabledFalse() {
         // Regression: plain subobjects:false (non-columnar) must still throw for enabled:false
         MapperBuilderContext rootContext = MapperBuilderContext.root(false, false);

@@ -1107,6 +1107,35 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
         }
     }
 
+    /** Indices created before {@code enabled: false} was ignored keep honoring the {@code prefix_properties} entry they stored. */
+    public void testOlderIndexKeepsEnabledFalseByPrefix() throws Exception {
+        IndexVersion olderVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_IGNORES_ENABLED_FALSE);
+        for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
+            MapperService mapperService = createMapperService(olderVersion, settings, topMapping(b -> {
+                b.startObject("prefix_properties");
+                b.startObject("attributes").field("enabled", false).endObject();
+                b.endObject();
+            }));
+            RootObjectMapper root = mapperService.documentMapper().mapping().getRoot();
+            assertEquals(Boolean.FALSE, root.getPrefixProperties().get("attributes").enabled());
+            assertThat(mapperService.documentMapper().mappingSource().string(), containsString("\"enabled\":false"));
+        }
+    }
+
+    /** Indices created before {@code enabled: false} was ignored still reject it on the root object. */
+    public void testOlderIndexRejectsRootEnabledFalse() {
+        IndexVersion olderVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_IGNORES_ENABLED_FALSE);
+        for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
+            MapperParsingException e = expectThrows(
+                MapperParsingException.class,
+                () -> createMapperService(olderVersion, settings, topMapping(b -> b.field("enabled", false)))
+            );
+            assertThat(e.getMessage(), containsString("[enabled] cannot be set to [false] on the root object"));
+        }
+    }
+
     public void testPrefixPropertiesEnabledParseValidation() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();

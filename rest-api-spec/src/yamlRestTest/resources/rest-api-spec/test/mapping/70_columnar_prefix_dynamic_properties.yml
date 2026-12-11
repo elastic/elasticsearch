@@ -469,6 +469,7 @@ setup:
 "columnar: sub-object with enabled false is ignored and not serialized":
   - requires:
       test_runner_features: [ warnings ]
+      cluster_features: ["mapper.columnar.ignores_enabled_false"]
       reason: "strict columnar modes ignore enabled:false instead of rejecting it"
   - do:
       warnings:
@@ -494,6 +495,7 @@ setup:
 "columnar: explicitly declared field under enabled:false is indexed once the setting is ignored":
   - requires:
       test_runner_features: [ warnings ]
+      cluster_features: ["mapper.columnar.ignores_enabled_false"]
       reason: "strict columnar modes ignore enabled:false instead of rejecting it"
   - do:
       warnings:
@@ -539,6 +541,7 @@ setup:
 "columnar: prefix_properties.enabled false in mapping body is ignored":
   - requires:
       test_runner_features: [ warnings ]
+      cluster_features: ["mapper.columnar.ignores_enabled_false"]
       reason: "strict columnar modes ignore enabled:false instead of storing it"
   - do:
       warnings:
@@ -561,6 +564,7 @@ setup:
 "columnar: put_mapping with enabled false is ignored":
   - requires:
       test_runner_features: [ warnings ]
+      cluster_features: ["mapper.columnar.ignores_enabled_false"]
       reason: "strict columnar modes ignore enabled:false instead of rejecting it"
   - do:
       warnings:
@@ -594,6 +598,7 @@ setup:
 "logsdb_columnar: sub-object with enabled false is ignored and not serialized":
   - requires:
       test_runner_features: [ warnings ]
+      cluster_features: ["mapper.columnar.ignores_enabled_false"]
       reason: "strict columnar modes ignore enabled:false instead of rejecting it"
   - do:
       warnings:
@@ -619,6 +624,7 @@ setup:
 "logsdb_columnar: explicitly declared field under enabled:false is indexed once the setting is ignored":
   - requires:
       test_runner_features: [ warnings ]
+      cluster_features: ["mapper.columnar.ignores_enabled_false"]
       reason: "strict columnar modes ignore enabled:false instead of rejecting it"
   - do:
       warnings:
@@ -665,6 +671,7 @@ setup:
 "logsdb_columnar: prefix_properties.enabled false in mapping body is ignored":
   - requires:
       test_runner_features: [ warnings ]
+      cluster_features: ["mapper.columnar.ignores_enabled_false"]
       reason: "strict columnar modes ignore enabled:false instead of storing it"
   - do:
       warnings:
@@ -687,6 +694,7 @@ setup:
 "logsdb_columnar: put_mapping with enabled false is ignored":
   - requires:
       test_runner_features: [ warnings ]
+      cluster_features: ["mapper.columnar.ignores_enabled_false"]
       reason: "strict columnar modes ignore enabled:false instead of rejecting it"
   - do:
       warnings:
@@ -720,6 +728,7 @@ setup:
 "columnar: root enabled:false is ignored":
   - requires:
       test_runner_features: [ warnings ]
+      cluster_features: ["mapper.columnar.ignores_enabled_false"]
       reason: "strict columnar modes ignore enabled:false instead of rejecting it"
   - do:
       warnings:
@@ -739,6 +748,7 @@ setup:
 "logsdb_columnar: root enabled:false is ignored":
   - requires:
       test_runner_features: [ warnings ]
+      cluster_features: ["mapper.columnar.ignores_enabled_false"]
       reason: "strict columnar modes ignore enabled:false instead of rejecting it"
   - do:
       warnings:
@@ -758,6 +768,7 @@ setup:
 "columnar: nested enabled:false is ignored and children are indexed":
   - requires:
       test_runner_features: [ warnings ]
+      cluster_features: ["mapper.columnar.ignores_enabled_false"]
       reason: "strict columnar modes ignore enabled:false instead of rejecting it"
   - do:
       warnings:

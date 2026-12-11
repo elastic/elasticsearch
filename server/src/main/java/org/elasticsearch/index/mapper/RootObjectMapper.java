@@ -837,7 +837,7 @@ public class RootObjectMapper extends ObjectMapper {
     @Nullable
     private static Boolean parsePrefixEnabled(String key, Object value, MappingParserContext parserContext) {
         boolean enabled = nodeBooleanValue(value, "prefix_properties." + key + ".enabled");
-        if (enabled == false && parserContext.getIndexSettings().getMode().isStrictColumnar()) {
+        if (enabled == false && ObjectMapper.TypeParser.ignoreEnabledFalse(parserContext)) {
             DEPRECATION_LOGGER.warn(
                 DeprecationCategory.MAPPINGS,
                 "columnar_enabled_false",

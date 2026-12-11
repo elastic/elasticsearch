@@ -13,8 +13,7 @@ import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.benchmark.internal.BenchmarkLogging;
-import org.elasticsearch.columnar.string.AdaptivePlainSkip;
-import org.elasticsearch.columnar.string.SkipEligibility;
+import org.openjdk.jmh.annotations.AuxCounters;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -30,14 +29,12 @@ import org.openjdk.jmh.annotations.Threads;
 import org.openjdk.jmh.annotations.Warmup;
 
 import java.io.IOException;
-import java.util.Locale;
-import java.util.Random;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Writes one plain segment, to separate the cost of collecting chunk bounds from the cost of deciding whether to keep
- * them. {@code COLLECT} collects the bounds and decides from one sampled value, which is close to no decision at all.
- * {@code COLLECT_AND_DECIDE} is the default.
+ * Writes one plain segment, to measure what chunk bounds cost at flush, whether they are kept or not. {@code COLLECT}
+ * minus {@code OFF} is the cost of collecting, {@code REJECT} minus {@code COLLECT} of assessing, {@code KEEP} minus
+ * {@code REJECT} of writing them, and {@code REJECT} minus {@code OFF} is what a rejected column pays.
  */
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.MILLISECONDS)
@@ -52,29 +49,11 @@ public class ColumnarPlainSkipWriteBenchmark {
         BenchmarkLogging.configure();
     }
 
-    public enum Arm {
-        OFF,
-        COLLECT,
-        COLLECT_AND_DECIDE
-    }
+    @Param({ "OFF", "COLLECT", "REJECT", "KEEP" })
+    PlainSkipArm arm;
 
-    /** {@code LONG_PREFIX} makes every comparison of two bounds read more than 256 bytes. */
-    public enum Values {
-        SHORT(""),
-        LONG_PREFIX("p".repeat(300));
-
-        private final String prefix;
-
-        Values(String prefix) {
-            this.prefix = prefix;
-        }
-    }
-
-    @Param({ "OFF", "COLLECT", "COLLECT_AND_DECIDE" })
-    Arm arm;
-
-    @Param({ "SHORT", "LONG_PREFIX" })
-    Values values;
+    @Param({ "RANDOM", "CLUSTERED", "SORTED_BATCHES", "OVERLAPPING", "LONG_PREFIX" })
+    PlainSkipValues values;
 
     @Param({ "SMALL_32K_128", "DEFAULT_512K_16384" })
     PlainSkipChunks chunks;
@@ -84,42 +63,29 @@ public class ColumnarPlainSkipWriteBenchmark {
 
     private BytesRef[] column;
 
-    @Setup(Level.Trial)
-    public void setup() {
-        final Random random = new Random(42);
-        column = new BytesRef[numDocs];
-        for (int doc = 0; doc < numDocs; doc++) {
-            final int group = Math.floorMod(doc / 20_000 * 7919, 50_000);
-            column[doc] = new BytesRef(values.prefix + String.format(Locale.ROOT, "%05d", group + random.nextInt(8)));
+    /** Bytes of the skip index file; reported by JMH as a secondary metric. */
+    @AuxCounters(AuxCounters.Type.EVENTS)
+    @State(Scope.Thread)
+    public static class Bytes {
+        public double skipBytes;
+
+        @Setup(Level.Iteration)
+        public void reset() {
+            skipBytes = 0;
         }
     }
 
-    AdaptivePlainSkip skip() {
-        final SkipEligibility defaults = SkipEligibility.DEFAULT;
-        return switch (arm) {
-            case OFF -> AdaptivePlainSkip.of(false);
-            case COLLECT -> AdaptivePlainSkip.DEFAULT.withEligibility(
-                new SkipEligibility(
-                    1,
-                    defaults.minEntriesToKeep(),
-                    defaults.maxScoreToKeep(),
-                    defaults.minEntriesToReject(),
-                    defaults.minScoreToReject()
-                )
-            );
-            case COLLECT_AND_DECIDE -> AdaptivePlainSkip.DEFAULT;
-        };
+    @Setup(Level.Trial)
+    public void setup() {
+        column = values.generate(numDocs, 42);
     }
 
     @Benchmark
-    public long write() throws IOException {
+    public long write(Bytes bytes) throws IOException {
         try (Directory directory = new ByteBuffersDirectory()) {
-            chunks.write(directory, column, skip());
-            long bytes = 0;
-            for (String file : directory.listAll()) {
-                bytes += directory.fileLength(file);
-            }
-            return bytes;
+            chunks.write(directory, column, arm.skip());
+            bytes.skipBytes = PlainSkipChunks.skipBytes(directory);
+            return directory.listAll().length;
         }
     }
 }

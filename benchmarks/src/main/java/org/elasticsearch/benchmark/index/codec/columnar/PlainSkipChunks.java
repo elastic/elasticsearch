@@ -17,6 +17,7 @@ import org.apache.lucene.document.FieldType;
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.LogByteSizeMergePolicy;
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BytesRef;
@@ -52,12 +53,57 @@ public enum PlainSkipChunks {
 
     /** Writes {@code values} as one plain segment with these chunks and the given chunk bound settings. */
     void write(Directory directory, BytesRef[] values, AdaptivePlainSkip skip) throws IOException {
+        writeSegments(directory, values, 1, skip);
+    }
+
+    /** Writes {@code values} as {@code segments} plain segments of equal size, in order. */
+    void writeSegments(Directory directory, BytesRef[] values, int segments, AdaptivePlainSkip skip) throws IOException {
+        final IndexWriterConfig config = config(skip).setMergePolicy(NoMergePolicy.INSTANCE)
+            .setMaxBufferedDocs(Integer.MAX_VALUE)
+            .setRAMBufferSizeMB(IndexWriterConfig.DISABLE_AUTO_FLUSH);
+        final FieldType type = new FieldType();
+        type.setDocValuesType(DocValuesType.BINARY);
+        type.freeze();
+        final int perSegment = Math.ceilDiv(values.length, segments);
+        try (IndexWriter writer = new IndexWriter(directory, config)) {
+            for (int i = 0; i < values.length; i++) {
+                final Document document = new Document();
+                document.add(new Field(StringFormat.FIELD, StringFormat.payload(values[i]), type));
+                writer.addDocument(document);
+                if (i % perSegment == perSegment - 1) {
+                    writer.flush();
+                }
+            }
+        }
+    }
+
+    /** Merges the segments in {@code directory} into one, keeping the order of their documents. */
+    void merge(Directory directory, AdaptivePlainSkip skip) throws IOException {
+        final LogByteSizeMergePolicy policy = new LogByteSizeMergePolicy();
+        policy.setNoCFSRatio(0.0);
+        try (IndexWriter writer = new IndexWriter(directory, config(skip).setMergePolicy(policy))) {
+            writer.forceMerge(1);
+        }
+    }
+
+    /** The bytes of the skip index files in {@code directory}. */
+    static long skipBytes(Directory directory) throws IOException {
+        long bytes = 0;
+        for (String file : directory.listAll()) {
+            if (file.endsWith(".cns")) {
+                bytes += directory.fileLength(file);
+            }
+        }
+        return bytes;
+    }
+
+    private IndexWriterConfig config(AdaptivePlainSkip skip) {
         final StringColumnOptions.Sizes defaults = StringColumnOptions.DEFAULT_SIZES;
         final StringColumnOptions options = StringColumnOptions.DEFAULT.withPolicies(DictionaryPolicy.NONE, SummaryPolicy.NONE)
             .withSizes(
                 new StringColumnOptions.Sizes(
                     defaults.valuesPerBlock(),
-                    new ChunkBounds(bytes, this.values),
+                    new ChunkBounds(bytes, values),
                     defaults.escapeChunks(),
                     defaults.packedOrdinalBlockSize(),
                     defaults.compressedOrdinalBlockSize(),
@@ -80,20 +126,6 @@ public enum PlainSkipChunks {
                 return format;
             }
         };
-        final FieldType type = new FieldType();
-        type.setDocValuesType(DocValuesType.BINARY);
-        type.freeze();
-        final IndexWriterConfig config = new IndexWriterConfig().setCodec(codec)
-            .setUseCompoundFile(false)
-            .setMergePolicy(NoMergePolicy.INSTANCE)
-            .setMaxBufferedDocs(Integer.MAX_VALUE)
-            .setRAMBufferSizeMB(IndexWriterConfig.DISABLE_AUTO_FLUSH);
-        try (IndexWriter writer = new IndexWriter(directory, config)) {
-            for (BytesRef value : values) {
-                final Document document = new Document();
-                document.add(new Field(StringFormat.FIELD, StringFormat.payload(value), type));
-                writer.addDocument(document);
-            }
-        }
+        return new IndexWriterConfig().setCodec(codec).setUseCompoundFile(false);
     }
 }

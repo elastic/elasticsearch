@@ -19,6 +19,8 @@ import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.compress.CompressorFactory;
+import org.elasticsearch.common.logging.DeprecationCategory;
+import org.elasticsearch.common.logging.DeprecationLogger;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Setting.Property;
 import org.elasticsearch.common.xcontent.LoggingDeprecationHandler;
@@ -50,6 +52,7 @@ import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -161,22 +164,63 @@ public class MapperService extends AbstractIndexComponent implements Closeable {
         Property.ServerlessPublic
     );
 
+    private static final DeprecationLogger deprecationLogger = DeprecationLogger.getLogger(MapperService.class);
+
     public static final Setting<Boolean> INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING = Setting.boolSetting(
         "index.mapping.total_fields.ignore_dynamic_beyond_limit",
         settings -> {
             IndexMode mode = IndexSettings.MODE.get(settings);
-            boolean isLogsDBLikeIndexMode = mode == IndexMode.LOGSDB || mode == IndexMode.LOGSDB_COLUMNAR;
             final IndexVersion indexVersionCreated = IndexMetadata.SETTING_INDEX_VERSION_CREATED.get(settings);
+            if (isIgnoreDynamicBeyondLimitIgnored(mode, indexVersionCreated)) {
+                return Boolean.FALSE.toString();
+            }
+            boolean isLogsDBLikeIndexMode = mode == IndexMode.LOGSDB || mode == IndexMode.LOGSDB_COLUMNAR;
             boolean isNewIndexVersion = indexVersionCreated.between(
                 IndexVersions.LOGSDB_DEFAULT_IGNORE_DYNAMIC_BEYOND_LIMIT_BACKPORT,
                 IndexVersions.UPGRADE_TO_LUCENE_10_0_0
             ) || indexVersionCreated.onOrAfter(IndexVersions.LOGSDB_DEFAULT_IGNORE_DYNAMIC_BEYOND_LIMIT);
             return String.valueOf(isLogsDBLikeIndexMode && isNewIndexVersion);
         },
+        new Setting.Validator<>() {
+            @Override
+            public void validate(Boolean value) {}
+
+            @Override
+            public void validate(Boolean value, Map<Setting<?>, Object> settings, boolean isPresent) {
+                if (isPresent
+                    && value
+                    && isIgnoreDynamicBeyondLimitIgnored(
+                        (IndexMode) settings.get(IndexSettings.MODE),
+                        (IndexVersion) settings.get(IndexMetadata.SETTING_INDEX_VERSION_CREATED)
+                    )) {
+                    // Fixed key so the logger deduplicates repeated validations of the same setting.
+                    deprecationLogger.warn(
+                        DeprecationCategory.SETTINGS,
+                        "ignore_dynamic_beyond_limit_ignored_in_columnar",
+                        "[index.mapping.total_fields.ignore_dynamic_beyond_limit: true] is ignored in columnar index modes, because "
+                            + "fields beyond the limit can't be kept in _source. Documents that exceed the limit are rejected instead."
+                    );
+                }
+            }
+
+            @Override
+            public Iterator<Setting<?>> settings() {
+                return List.<Setting<?>>of(IndexSettings.MODE, IndexMetadata.SETTING_INDEX_VERSION_CREATED).iterator();
+            }
+        },
         Property.Dynamic,
         Property.IndexScope,
         Property.ServerlessPublic
     );
+
+    /**
+     * Whether {@code index.mapping.total_fields.ignore_dynamic_beyond_limit} must be ignored: strict columnar modes can't keep the
+     * dropped fields in {@code _source}. Older indices keep honoring it.
+     */
+    public static boolean isIgnoreDynamicBeyondLimitIgnored(IndexMode mode, IndexVersion indexVersionCreated) {
+        return mode.isStrictColumnar() && indexVersionCreated.onOrAfter(IndexVersions.COLUMNAR_IGNORES_DYNAMIC_BEYOND_LIMIT);
+    }
+
     /**
      * Whether a bulk request that needs several dynamic mapping updates sends the updates of consecutive documents together
      * instead of one update per document.

@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.optimizer;
 
+import org.elasticsearch.Build;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.mapper.MappedFieldType;
@@ -16,14 +17,21 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
+import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.core.util.TestUtils;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.CarryLoadedColumnsToSource;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushResidualToSourcePass;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsStatsQueryExec;
+import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
@@ -242,11 +250,208 @@ public class LocalPhysicalPlanOptimizerSourcePassTests extends AbstractLocalPhys
         assertTrue(plan.anyMatch(TopNExec.class::isInstance));
     }
 
-    public void testAFilterAboveAnEvalStaysInThePlan() {
-        PhysicalPlan plan = withPass.plan("from test | eval x = salary + 1 | where emp_no > x | keep emp_no");
+    public void testAFilterOnAComputedColumnMovesIntoTheSourceWithTheColumnsDefinition() {
+        PhysicalPlan plan = withPass.plan("from test | eval x = salary + 1 | where emp_no > x | keep emp_no, x");
+
+        assertFalse(plan.anyMatch(FilterExec.class::isInstance));
+        assertThat(residualReads(plan), containsInAnyOrder("emp_no", "salary"));
+        assertThat(carried(plan), contains("salary"));
+        assertThat(extracted(plan), contains("emp_no"));
+        assertTrue(plan.anyMatch(EvalExec.class::isInstance));
+    }
+
+    public void testAColumnComputedFromAnotherComputedColumnIsReplacedInTurn() {
+        PhysicalPlan plan = withPass.plan("from test | eval x = salary + 1, y = x * 2 | where emp_no > y | keep emp_no, y");
+
+        assertFalse(plan.anyMatch(FilterExec.class::isInstance));
+        assertThat(residualReads(plan), containsInAnyOrder("emp_no", "salary"));
+    }
+
+    public void testTheConjunctsOfAFilterOnAComputedColumnSplitBetweenTheQueryAndTheResidual() {
+        PhysicalPlan plan = withPass.plan("from test | eval x = salary + 1 | where first_name == \"foo\" and emp_no > x | keep emp_no, x");
+
+        assertThat(source(plan).query().toString(), containsString("first_name"));
+        assertThat(residualReads(plan), containsInAnyOrder("emp_no", "salary"));
+        assertFalse(plan.anyMatch(FilterExec.class::isInstance));
+    }
+
+    public void testWithoutThePragmaAFilterOnAComputedColumnStaysInThePlan() {
+        PhysicalPlan plan = plannerOptimizer.plan("from test | eval x = salary + 1 | where emp_no > x | keep emp_no");
 
         assertTrue(plan.anyMatch(FilterExec.class::isInstance));
         assertThat(source(plan).residualFilter(), nullValue());
+    }
+
+    public void testAFilterOnAMetadataFieldMovesIntoTheSource() {
+        PhysicalPlan plan = withPass.plan("from test metadata _index, _version | where length(_index) > _version | keep emp_no");
+
+        assertFalse(plan.anyMatch(FilterExec.class::isInstance));
+        assertThat(source(plan).residualFilter().toString(), is("length(_index) > _version"));
+    }
+
+    public void testAFilterOnATextFieldMovesIntoTheSource() {
+        PhysicalPlan plan = withPass.plan("from test | where concat(job, first_name) != last_name | keep emp_no");
+
+        assertFalse(plan.anyMatch(FilterExec.class::isInstance));
+        assertThat(source(plan).residualFilter().toString(), is("concat(job, first_name) != last_name"));
+    }
+
+    public void testAFilterOnAGeoPointMovesIntoTheSource() {
+        PhysicalPlan plan = withPass.withAnalyzer(makeAnalyzer("mapping-airports.json"))
+            .plan("from test | where st_x(location) > scalerank | keep abbrev", EsqlTestUtils.TEST_SEARCH_STATS);
+
+        assertFalse(plan.anyMatch(FilterExec.class::isInstance));
+        assertThat(source(plan).residualFilter().toString(), is("st_x(location) > scalerank"));
+    }
+
+    public void testAFilterOnFieldsOfEveryLoadableTypeMovesIntoTheSource() {
+        for (String field : List.of(
+            "boolean",
+            "byte",
+            "date",
+            "date_nanos",
+            "double",
+            "float",
+            "half_float",
+            "scaled_float",
+            "integer",
+            "ip",
+            "keyword",
+            "long",
+            "unsigned_long",
+            "short",
+            "text",
+            "version",
+            "wildcard"
+        )) {
+            String query = "from test | where mv_count(" + field + ") > integer | keep integer";
+            PhysicalPlan plan = withPass.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, EsqlTestUtils.TEST_SEARCH_STATS);
+            assertFalse(query, plan.anyMatch(FilterExec.class::isInstance));
+            assertThat(query, source(plan).residualFilter(), notNullValue());
+        }
+    }
+
+    public void testAFullTextFunctionBesideAResidualInAnOrMovesIntoTheSource() {
+        for (String where : List.of(
+            "match(first_name, \"foo\") or emp_no > salary",
+            "first_name : \"foo\" or emp_no > salary",
+            "match_phrase(first_name, \"foo\") or emp_no > salary",
+            "qstr(\"first_name: foo\") or emp_no > salary",
+            "kql(\"first_name: foo\") or emp_no > salary"
+        )) {
+            PhysicalPlan plan = withPass.plan("from test | where " + where + " | keep emp_no");
+            assertFalse(where, plan.anyMatch(FilterExec.class::isInstance));
+            assertTrue(where, source(plan).residualFilter().anyMatch(FullTextFunction.class::isInstance));
+        }
+    }
+
+    public void testAFullTextFunctionOverAFieldThatIsNotIndexedStaysInThePlan() {
+        SearchStats notIndexed = new EsqlTestUtils.TestSearchStats() {
+            @Override
+            public boolean isIndexed(FieldAttribute.FieldName field) {
+                return field.string().equals("first_name") == false;
+            }
+        };
+        PhysicalPlan plan = withPass.plan("from test | where match(first_name, \"foo\") or emp_no > salary | keep emp_no", notIndexed);
+
+        assertTrue(plan.anyMatch(FilterExec.class::isInstance));
+        assertThat(source(plan).residualFilter(), nullValue());
+    }
+
+    public void testAFullTextFunctionThatSearchesTheValuesOfARowStaysInThePlan() {
+        PhysicalPlan plan = withPass.plan(
+            "from test | eval n = concat(first_name, last_name) | where match(n, \"foo\") or emp_no > salary | keep emp_no"
+        );
+
+        assertTrue(plan.anyMatch(FilterExec.class::isInstance));
+        assertThat(source(plan).residualFilter(), nullValue());
+    }
+
+    public void testAScoreOrKnnBesideAResidualStaysInThePlan() {
+        for (String pipeline : List.of(
+            "eval s = score(match(text, \"foo\")) | where s > 1.0 or integer > long",
+            "where knn(dense_vector, [0, 1, 2]) or integer > long"
+        )) {
+            PhysicalPlan plan = withPass.withAnalyzer(makeAnalyzer("mapping-all-types.json"))
+                .plan("from test | " + pipeline + " | keep integer", EsqlTestUtils.TEST_SEARCH_STATS);
+            assertTrue(pipeline, plan.anyMatch(FilterExec.class::isInstance));
+            assertThat(pipeline, source(plan).residualFilter(), nullValue());
+        }
+    }
+
+    public void testAColumnSomeIndicesMayNotMapOrOfAnUnsupportedTypeKeepsTheFilterInThePlan() {
+        for (FieldAttribute field : List.of(
+            new FieldAttribute(Source.EMPTY, "unmapped", new PotentiallyUnmappedKeywordEsField("unmapped")),
+            new FieldAttribute(Source.EMPTY, "unsupported", new UnsupportedEsField("unsupported", List.of("x")))
+        )) {
+            FilterExec filter = new FilterExec(Source.EMPTY, sourceHolding(field), new IsNotNull(Source.EMPTY, field));
+
+            assertThat(field.name(), new PushResidualToSourcePass().apply(filter, contextWithThePassOn()), is(filter));
+        }
+    }
+
+    public void testARelationColumnIsReplacedByItsValueAndNeverLoaded() {
+        PhysicalPlan plan = withPass.plan("from test metadata _class, _name | where _class == \"index\" and emp_no > salary | keep emp_no");
+
+        assertFalse(plan.anyMatch(FilterExec.class::isInstance));
+        assertThat(residualReads(plan), containsInAnyOrder("emp_no", "salary"));
+    }
+
+    public void testARelationColumnTheFilterReadsDirectlyKeepsTheFilterInThePlan() {
+        for (String name : List.of(MetadataAttribute.RELATION_CLASS, MetadataAttribute.RELATION_NAME)) {
+            MetadataAttribute relation = new MetadataAttribute(Source.EMPTY, name, DataType.KEYWORD, false);
+            FilterExec filter = new FilterExec(Source.EMPTY, sourceHolding(relation), new IsNotNull(Source.EMPTY, relation));
+
+            assertThat(name, new PushResidualToSourcePass().apply(filter, contextWithThePassOn()), is(filter));
+        }
+    }
+
+    public void testAFunctionTheFieldLoadComputesKeepsTheFilterInThePlan() {
+        PhysicalPlan plan = withPass.plan("from test | where length(first_name) > salary | keep emp_no");
+
+        assertTrue(plan.anyMatch(FilterExec.class::isInstance));
+        assertThat(source(plan).residualFilter(), nullValue());
+    }
+
+    public void testAMetadataColumnALoaderReadsMovesIntoTheSourceButScoresDoNot() {
+        MetadataAttribute id = new MetadataAttribute(Source.EMPTY, "_id", DataType.KEYWORD, false);
+        MetadataAttribute score = new MetadataAttribute(Source.EMPTY, MetadataAttribute.SCORE, DataType.DOUBLE, false);
+        FilterExec onId = new FilterExec(Source.EMPTY, sourceHolding(id), new IsNotNull(Source.EMPTY, id));
+        FilterExec onScore = new FilterExec(Source.EMPTY, sourceHolding(score), new IsNotNull(Source.EMPTY, score));
+
+        assertThat(new PushResidualToSourcePass().apply(onId, contextWithThePassOn()), instanceOf(EsQueryExec.class));
+        assertThat(new PushResidualToSourcePass().apply(onScore, contextWithThePassOn()), is(onScore));
+    }
+
+    public void testInASnapshotBuildThePassIsOnWithoutThePragma() {
+        assumeTrue("the pass is on by default only in snapshot builds", Build.current().isSnapshot());
+        Configuration defaults = EsqlTestUtils.configuration(QueryPragmas.EMPTY);
+        PhysicalPlan plan = new TestPlannerOptimizer(defaults, makeAnalyzer("mapping-basic.json")).plan(
+            "from test | where emp_no > salary | keep emp_no"
+        );
+
+        assertFalse(plan.anyMatch(FilterExec.class::isInstance));
+        assertThat(source(plan).residualFilter(), notNullValue());
+    }
+
+    public void testWithThePragmaOnAFilterLuceneRunsEntirelyKeepsTheSortAndLimitInTheSource() {
+        String query = "from test | where emp_no > 10 | sort emp_no | limit 5 | keep emp_no";
+        PhysicalPlan on = withPass.plan(query);
+
+        assertThat(shape(on), equalTo(shape(plannerOptimizer.plan(query))));
+        EsQueryExec source = source(on);
+        assertThat(source.sorts(), hasSize(1));
+        assertThat(source.limit().fold(FoldContext.small()), is(5));
+        assertThat(source.runsPass(), is(false));
+    }
+
+    public void testWithThePragmaOnAFilterLuceneRunsEntirelyKeepsTheLimitInTheSource() {
+        String query = "from test | where emp_no > 10 | limit 5 | keep emp_no";
+        PhysicalPlan on = withPass.plan(query);
+
+        assertThat(shape(on), equalTo(shape(plannerOptimizer.plan(query))));
+        assertThat(source(on).limit().fold(FoldContext.small()), is(5));
+        assertThat(source(on).runsPass(), is(false));
     }
 
     public void testAFilterThatReadsScoreStaysInThePlan() {
@@ -300,7 +505,7 @@ public class LocalPhysicalPlanOptimizerSourcePassTests extends AbstractLocalPhys
     }
 
     public void testANegatedFunctionLuceneCannotRunRunsInTheResidual() {
-        PhysicalPlan plan = withPass.plan("from test | where NOT (length(first_name) > salary) | keep emp_no");
+        PhysicalPlan plan = withPass.plan("from test | where NOT (concat(first_name, last_name) == job) | keep emp_no");
 
         assertThat(source(plan).query(), nullValue());
         assertThat(source(plan).residualFilter(), notNullValue());
@@ -329,11 +534,8 @@ public class LocalPhysicalPlanOptimizerSourcePassTests extends AbstractLocalPhys
     }
 
     public void testANegatedRecheckTranslationLeavesNothingNativeAndRunsInTheResidual() {
-        PhysicalPlan plan = withPass.plan(
-            "from test | where NOT mv_in_range(double, 1.0, 2.0) | keep integer",
-            singleValueStats(),
-            makeAnalyzer("mapping-all-types.json")
-        );
+        PhysicalPlan plan = withPass.withAnalyzer(makeAnalyzer("mapping-all-types.json"))
+            .plan("from test | where NOT mv_in_range(double, 1.0, 2.0) | keep integer", singleValueStats());
 
         assertThat(source(plan).query(), nullValue());
         assertThat(source(plan).residualFilter().toString(), is("NOT mv_in_range(double, 1.0, 2.0)"));
@@ -341,11 +543,8 @@ public class LocalPhysicalPlanOptimizerSourcePassTests extends AbstractLocalPhys
     }
 
     public void testARecheckTranslationKeepsItsRangeInTheQueryAndRechecksInTheResidual() {
-        PhysicalPlan plan = withPass.plan(
-            "from test | where mv_in_range(double, 1.0, 2.0) | keep integer",
-            singleValueStats(),
-            makeAnalyzer("mapping-all-types.json")
-        );
+        PhysicalPlan plan = withPass.withAnalyzer(makeAnalyzer("mapping-all-types.json"))
+            .plan("from test | where mv_in_range(double, 1.0, 2.0) | keep integer", singleValueStats());
 
         assertThat(source(plan).query().toString(), containsString("range"));
         assertThat(source(plan).residualFilter().toString(), is("mv_in_range(double, 1.0, 2.0)"));
@@ -353,15 +552,22 @@ public class LocalPhysicalPlanOptimizerSourcePassTests extends AbstractLocalPhys
     }
 
     public void testANegatedExactRangeTranslationIsEntirelyNative() {
-        PhysicalPlan plan = withPass.plan(
-            "from test | where NOT mv_in_range(integer, 1, 2) | keep integer",
-            singleValueStats(),
-            makeAnalyzer("mapping-all-types.json")
-        );
+        PhysicalPlan plan = withPass.withAnalyzer(makeAnalyzer("mapping-all-types.json"))
+            .plan("from test | where NOT mv_in_range(integer, 1, 2) | keep integer", singleValueStats());
 
         assertThat(source(plan).query().toString(), containsString("must_not"));
         assertThat(source(plan).residualFilter(), nullValue());
         assertFalse(plan.anyMatch(FilterExec.class::isInstance));
+    }
+
+    private static LocalPhysicalOptimizerContext contextWithThePassOn() {
+        return new LocalPhysicalOptimizerContext(
+            PlannerSettings.DEFAULTS,
+            new EsqlFlags(true),
+            EsqlTestUtils.configuration(new QueryPragmas(Settings.builder().put("source_pass", true).build())),
+            FoldContext.small(),
+            EsqlTestUtils.TEST_SEARCH_STATS
+        );
     }
 
     private static SearchStats singleValueStats() {
@@ -397,6 +603,10 @@ public class LocalPhysicalPlanOptimizerSourcePassTests extends AbstractLocalPhys
         plan.forEachDown(EsQueryExec.class, sources::add);
         assertThat(sources, hasSize(1));
         return sources.get(0);
+    }
+
+    private static List<String> residualReads(PhysicalPlan plan) {
+        return source(plan).residualFilter().references().stream().map(Attribute::name).toList();
     }
 
     private static List<String> carried(PhysicalPlan plan) {

@@ -93,6 +93,11 @@ public final class Batch implements Releasable {
         }
     }
 
+    /** The doc ids of the docs in play, as a doc block, see {@link DocColumns#docs}. The caller closes the block. */
+    public Block docs() {
+        return source.docs(window.leaf(), selection.docs());
+    }
+
     /** {@code field} for each doc in play, one block position per doc. The caller closes the block. The selection must not be empty. */
     public Block column(String field) throws IOException {
         int[] docs = selection.docs();

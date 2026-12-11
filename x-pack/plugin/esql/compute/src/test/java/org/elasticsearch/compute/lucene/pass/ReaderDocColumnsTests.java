@@ -12,6 +12,8 @@ import org.apache.lucene.index.LeafReaderContext;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.DocBlock;
+import org.elasticsearch.compute.data.DocVector;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.lucene.IndexedByShardIdFromSingleton;
@@ -103,6 +105,23 @@ public class ReaderDocColumnsTests extends ComputeTestCase {
                         assertThat(quantities.getLong(quantities.getFirstValueIndex(position)), equalTo(expected));
                     }
                 }
+            }
+        }
+    }
+
+    public void testItHandsOverTheDocIdsOfItsShardAndTheSegment() throws IOException {
+        LeafReaderContext leaf = index.reader.leaves().get(1);
+        int[] docs = sortedSample(leaf.reader().maxDoc());
+        try (
+            ReaderDocColumns columns = new ReaderDocColumns(driverContext, 3, Map.of());
+            DocBlock block = (DocBlock) columns.docs(leaf, docs)
+        ) {
+            DocVector vector = block.asVector();
+            assertThat(vector.getPositionCount(), equalTo(docs.length));
+            for (int position = 0; position < docs.length; position++) {
+                assertThat(vector.shards().getInt(position), equalTo(3));
+                assertThat(vector.segments().getInt(position), equalTo(leaf.ord));
+                assertThat(vector.docs().getInt(position), equalTo(docs[position]));
             }
         }
     }

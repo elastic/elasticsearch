@@ -7,10 +7,12 @@
 
 package org.elasticsearch.compute.lucene.pass;
 
+import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BooleanVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
+import org.elasticsearch.core.Releasables;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -20,16 +22,23 @@ import java.util.List;
  * An ordinary {@link ExpressionEvaluator} used as a stage of the pass. It loads only the columns it reads, and only for
  * the docs still in play, evaluates them as one page, and keeps the docs whose result is a single true value. A false,
  * null or multivalued result rejects the doc, as in {@link org.elasticsearch.compute.operator.FilterOperator}. Closing
- * the stage closes the evaluator.
+ * the stage closes the evaluator. An evaluator that reads the index itself, such as the Lucene query of a full-text function, also
+ * gets the doc ids of the docs in play, as the last block of the page.
  */
 public final class ExpressionStage implements PassStage {
     private final ExpressionEvaluator evaluator;
     private final List<String> fields;
+    private final boolean readsDocs;
     private int[] kept = new int[0];
 
     public ExpressionStage(ExpressionEvaluator evaluator, List<String> fields) {
+        this(evaluator, fields, false);
+    }
+
+    public ExpressionStage(ExpressionEvaluator evaluator, List<String> fields, boolean readsDocs) {
         this.evaluator = evaluator;
         this.fields = List.copyOf(fields);
+        this.readsDocs = readsDocs;
     }
 
     @Override
@@ -39,7 +48,7 @@ public final class ExpressionStage implements PassStage {
         if (count == 0) {
             return;
         }
-        try (Page page = new Page(count, batch.columns(fields)); BooleanBlock result = (BooleanBlock) evaluator.eval(page)) {
+        try (Page page = new Page(count, columns(batch)); BooleanBlock result = (BooleanBlock) evaluator.eval(page)) {
             BooleanVector vector = result.asVector();
             if (vector != null && vector.isConstant()) {
                 if (vector.getBoolean(0) == false) {
@@ -66,6 +75,24 @@ public final class ExpressionStage implements PassStage {
             }
             if (passing < count) {
                 selection.narrowTo(Arrays.copyOf(kept, passing));
+            }
+        }
+    }
+
+    private Block[] columns(Batch batch) throws IOException {
+        Block[] columns = batch.columns(fields);
+        if (readsDocs == false) {
+            return columns;
+        }
+        Block[] withDocs = Arrays.copyOf(columns, columns.length + 1);
+        boolean built = false;
+        try {
+            withDocs[columns.length] = batch.docs();
+            built = true;
+            return withDocs;
+        } finally {
+            if (built == false) {
+                Releasables.closeWhileHandlingException(columns);
             }
         }
     }

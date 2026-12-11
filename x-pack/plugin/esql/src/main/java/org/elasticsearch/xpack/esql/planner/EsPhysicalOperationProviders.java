@@ -101,6 +101,7 @@ import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
 import org.elasticsearch.xpack.esql.expression.function.BlockLoaderWarnings;
 import org.elasticsearch.xpack.esql.expression.function.blockloader.BlockLoaderExpression;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlScalarFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.AbstractConvertFunction;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
@@ -591,8 +592,11 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         }).toList();
     }
 
-    /** An expression a pass evaluates: how to evaluate it, and the fields it reads, in the order the evaluator expects them. */
-    private record PassExpression(ExpressionEvaluator.Factory evaluator, List<String> fields) {}
+    /**
+     * An expression a pass evaluates: how to evaluate it, the fields it reads, in the order the evaluator expects them, and whether it
+     * also reads the doc ids, as the Lucene query of a full-text function does.
+     */
+    private record PassExpression(ExpressionEvaluator.Factory evaluator, List<String> fields, boolean readsDocs) {}
 
     /**
      * The pass a source runs over the docs its Lucene query matches: it evaluates the residual filter, if the source has one, on each
@@ -629,14 +633,14 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             PassStage[] stages = new PassStage[conjunctStages.size()];
             for (int i = 0; i < stages.length; i++) {
                 PassExpression conjunct = conjunctStages.get(i);
-                stages[i] = new ExpressionStage(conjunct.evaluator().get(driverContext), conjunct.fields());
+                stages[i] = new ExpressionStage(conjunct.evaluator().get(driverContext), conjunct.fields(), conjunct.readsDocs());
             }
             return new SourcePass(new AndStage(stages), reader, carriedNames, carriedTypes);
         }, SOURCE_PASS_WINDOW_SIZE, residual == null ? "no residual filter" : residual.toString());
     }
 
     /** Registers, once, the reader that loads {@code attribute} for a pass, and returns the name the pass asks for it by. */
-    private String registerReader(FieldAttribute attribute, Map<String, Operator.OperatorFactory> readers, Set<String> nullsFiltered) {
+    private String registerReader(Attribute attribute, Map<String, Operator.OperatorFactory> readers, Set<String> nullsFiltered) {
         var fieldInfos = extractFields(List.of(attribute), attr -> MappedFieldType.FieldExtractPreference.NONE, nullsFiltered);
         String name = fieldInfos.get(0).name();
         readers.computeIfAbsent(
@@ -659,11 +663,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         LocalExecutionPlannerContext context
     ) {
         Layout.Builder layout = new Layout.Builder();
-        List<FieldAttribute> fieldAttributes = new ArrayList<>();
-        for (Attribute attribute : expression.references()) {
-            FieldAttribute field = (FieldAttribute) attribute;
-            fieldAttributes.add(field);
-            layout.append(field);
+        List<Attribute> attributes = new ArrayList<>(expression.references());
+        for (Attribute attribute : attributes) {
+            layout.append(attribute);
         }
         ExpressionEvaluator.Factory evaluatorFactory = EvalMapper.toEvaluator(
             context.foldCtx(),
@@ -674,10 +676,10 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             context.plannerSettings()
         );
         List<String> fieldNames = new ArrayList<>();
-        for (FieldAttribute attribute : fieldAttributes) {
+        for (Attribute attribute : attributes) {
             fieldNames.add(registerReader(attribute, readers, nullsFiltered));
         }
-        return new PassExpression(evaluatorFactory, fieldNames);
+        return new PassExpression(evaluatorFactory, fieldNames, expression.anyMatch(FullTextFunction.class::isInstance));
     }
 
     /**

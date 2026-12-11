@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
+import org.elasticsearch.Build;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.test.ESTestCase;
@@ -40,9 +41,13 @@ public class QueryPragmasTests extends ESTestCase {
         assertThat(pragmas.timeSeriesTargetChunkRows(clusterDefault), equalTo(clusterDefault));
     }
 
-    public void testSourcePassIsOffUnlessTheQuerySetsIt() {
-        assertThat(new QueryPragmas(Settings.EMPTY).sourcePass(), equalTo(false));
+    public void testSourcePassIsOnByDefaultOnlyInSnapshotBuilds() {
+        assertThat(new QueryPragmas(Settings.EMPTY).sourcePass(), equalTo(Build.current().isSnapshot()));
+    }
+
+    public void testAQueryCanTurnTheSourcePassEitherWay() {
         assertThat(new QueryPragmas(Settings.builder().put("source_pass", true).build()).sourcePass(), equalTo(true));
+        assertThat(new QueryPragmas(Settings.builder().put("source_pass", false).build()).sourcePass(), equalTo(false));
     }
 
     public void testSourcePassIsValidPragmaName() {

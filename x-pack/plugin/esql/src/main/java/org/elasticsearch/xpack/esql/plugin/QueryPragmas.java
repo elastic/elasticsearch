@@ -302,10 +302,10 @@ public final class QueryPragmas implements Writeable {
 
     /**
      * Lets the source of a query evaluate the part of a {@code WHERE} that Lucene cannot run on each batch of docs the Lucene
-     * query matches, instead of in a separate filter after the source. It does not change how Lucene scans the shard. Off unless
-     * the query turns it on.
+     * query matches, instead of in a separate filter after the source. It does not change how Lucene scans the shard. On by default
+     * in snapshot builds and off in release builds; a query can turn it either way.
      */
-    public static final Setting<Boolean> SOURCE_PASS = Setting.boolSetting("source_pass", false);
+    public static final Setting<Boolean> SOURCE_PASS = Setting.boolSetting("source_pass", Build.current().isSnapshot());
 
     public static final QueryPragmas EMPTY = new QueryPragmas(Settings.EMPTY);
 

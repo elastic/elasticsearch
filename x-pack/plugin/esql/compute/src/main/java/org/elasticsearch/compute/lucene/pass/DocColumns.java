@@ -21,6 +21,14 @@ public interface DocColumns extends Releasable {
      */
     Block load(String field, LeafReaderContext leaf, int[] docs) throws IOException;
 
+    /**
+     * The doc ids of {@code docs}, which are ascending doc ids of {@code leaf}, as a doc block of this shard, for an evaluator that
+     * reads the index itself, such as the Lucene query of a full-text function. The caller closes the block.
+     */
+    default Block docs(LeafReaderContext leaf, int[] docs) {
+        throw new UnsupportedOperationException("these columns have no doc ids");
+    }
+
     @Override
     default void close() {}
 }

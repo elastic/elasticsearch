@@ -62,6 +62,11 @@ public final class ReaderDocColumns implements DocColumns {
         }
     }
 
+    @Override
+    public Block docs(LeafReaderContext leaf, int[] docs) {
+        return docPage(leaf, docs).getBlock(0);
+    }
+
     private Page docPage(LeafReaderContext leaf, int[] docs) {
         BlockFactory blockFactory = driverContext.blockFactory();
         int count = docs.length;

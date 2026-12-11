@@ -7,10 +7,15 @@
 
 package org.elasticsearch.compute.lucene.pass;
 
+import org.apache.lucene.index.LeafReaderContext;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BooleanBlock;
+import org.elasticsearch.compute.data.DocBlock;
+import org.elasticsearch.compute.data.DocVector;
+import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
+import org.elasticsearch.compute.lucene.AlwaysReferencedIndexedByShardId;
 import org.elasticsearch.compute.test.ComputeTestCase;
 
 import java.io.IOException;
@@ -18,7 +23,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.is;
 
 /**
  * Which docs {@link ExpressionStage} keeps for each shape of Boolean result. The rule is the one
@@ -59,6 +67,89 @@ public class ExpressionStageTests extends ComputeTestCase {
         );
 
         assertThat(passing(results), equalTo(List.of(0, 2, 5)));
+    }
+
+    public void testAStageThatReadsDocsGetsTheDocsStillInPlayAsTheLastBlock() throws IOException {
+        List<Boolean[]> firstVerdicts = Arrays.asList(
+            new Boolean[] { true },
+            new Boolean[] { false },
+            new Boolean[] { true },
+            new Boolean[] { false },
+            new Boolean[] { true }
+        );
+        List<int[]> docsSeen = new ArrayList<>();
+        try (
+            Batch batch = new Batch(firstVerdicts.size(), withDocs());
+            ExpressionStage first = new ExpressionStage(new Fixed(firstVerdicts), List.of());
+            ExpressionStage readsDocs = new ExpressionStage(new RecordsDocs(docsSeen), List.of(), true)
+        ) {
+            batch.reset(new DocWindow(null, 0, firstVerdicts.size()), null);
+            first.run(batch);
+            readsDocs.run(batch);
+        }
+
+        assertThat(docsSeen, hasSize(1));
+        assertThat(docsSeen.get(0), equalTo(new int[] { 0, 2, 4 }));
+    }
+
+    public void testAStageThatDoesNotReadDocsGetsOnlyItsColumns() throws IOException {
+        List<int[]> docsSeen = new ArrayList<>();
+        try (Batch batch = new Batch(3, withDocs()); ExpressionStage stage = new ExpressionStage(new RecordsDocs(docsSeen), List.of())) {
+            batch.reset(new DocWindow(null, 0, 3), null);
+            stage.run(batch);
+        }
+
+        assertThat(docsSeen, is(empty()));
+    }
+
+    private DocColumns withDocs() {
+        return new DocColumns() {
+            @Override
+            public Block load(String field, LeafReaderContext leaf, int[] docs) {
+                throw new AssertionError("no column is read for [" + field + "]");
+            }
+
+            @Override
+            public Block docs(LeafReaderContext leaf, int[] docs) {
+                return new DocVector(
+                    AlwaysReferencedIndexedByShardId.INSTANCE,
+                    blockFactory().newConstantIntVector(0, docs.length),
+                    blockFactory().newConstantIntVector(0, docs.length),
+                    blockFactory().newIntArrayVector(docs.clone(), docs.length),
+                    DocVector.config().singleSegmentNonDecreasing(true)
+                ).asBlock();
+            }
+        };
+    }
+
+    /** Keeps every doc, and records the doc ids it finds in the last block of the page, if that block holds docs. */
+    private final class RecordsDocs implements ExpressionEvaluator {
+        private final List<int[]> docsSeen;
+
+        private RecordsDocs(List<int[]> docsSeen) {
+            this.docsSeen = docsSeen;
+        }
+
+        @Override
+        public Block eval(Page page) {
+            if (page.getBlockCount() > 0 && page.getBlock(page.getBlockCount() - 1) instanceof DocBlock docBlock) {
+                IntVector docs = docBlock.asVector().docs();
+                int[] ids = new int[docs.getPositionCount()];
+                for (int i = 0; i < ids.length; i++) {
+                    ids[i] = docs.getInt(i);
+                }
+                docsSeen.add(ids);
+            }
+            return blockFactory().newConstantBooleanBlockWith(true, page.getPositionCount());
+        }
+
+        @Override
+        public long baseRamBytesUsed() {
+            return 0;
+        }
+
+        @Override
+        public void close() {}
     }
 
     private static List<Boolean[]> one(Boolean... values) {

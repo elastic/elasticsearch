@@ -929,6 +929,18 @@ public class PreloadedRowGroupMetadataTests extends ESTestCase {
                 }
             }
 
+            boolean[] alternating = new boolean[rgCount];
+            for (int rg = 0; rg < rgCount; rg += 2) {
+                alternating[rg] = true;
+            }
+            try (PreloadedRowGroupMetadata metadata = preloadForSurvivors(reader, storage, alternating)) {
+                for (int rg = 0; rg < rgCount; rg++) {
+                    boolean survives = alternating[rg];
+                    assertEquals("column index of group [" + rg + "]", survives, metadata.getColumnIndex(rg, "a") != null);
+                    assertEquals("offset index of group [" + rg + "]", survives, metadata.getOffsetIndex(rg, "a") != null);
+                }
+            }
+
             try (PreloadedRowGroupMetadata metadata = preloadForSurvivors(reader, storage, new boolean[rgCount])) {
                 assertFalse("no group survives, so no column index is fetched", metadata.hasColumnIndexes());
                 for (int rg = 0; rg < rgCount; rg++) {

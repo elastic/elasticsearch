@@ -177,6 +177,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     private ActionListener<ChunkedRestResponseBodyPart> nextBodyPartListener;
     private ChunkedRestResponseBodyPart pendingTerminalPart;
     private ChunkedRestResponseBodyPart pendingPagePart;
+    private boolean released = false;
 
     private volatile PageStreamPublisher publisher;
     private volatile List<ColumnInfoImpl> columns;
@@ -530,6 +531,10 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         if (deferredSendState.compareAndSet(SendState.IN_PROGRESS, SendState.RELEASED_IN_PROGRESS) == false) {
             recordMetrics();
         }
+        synchronized (continuationMonitor) {
+            released = true;
+            nextBodyPartListener = null;
+        }
         Flow.Subscription subscription = subscriber.subscription;
         try {
             if (subscription != null && writer == null) {
@@ -707,8 +712,12 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             }
             ActionListener<ChunkedRestResponseBodyPart> next;
             synchronized (continuationMonitor) {
-                next = nextBodyPartListener;
+                next = released ? null : nextBodyPartListener;
                 nextBodyPartListener = null;
+                if (next != null) {
+                    Page previous = inFlightPage.getAndSet(page);
+                    assert previous == null : "a page is already in flight; demand must be one page at a time";
+                }
             }
             if (next == null) {
                 if (writer != null) {
@@ -720,8 +729,6 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 }
                 return;
             }
-            Page previous = inFlightPage.getAndSet(page);
-            assert previous == null : "a page is already in flight; demand must be one page at a time";
             next.onResponse(new NdjsonPageBodyPart(page, columns, nullColumns, zoneId));
         }
 

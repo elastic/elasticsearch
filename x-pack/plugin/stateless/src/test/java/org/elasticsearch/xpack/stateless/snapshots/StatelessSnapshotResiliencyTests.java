@@ -413,6 +413,7 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
             res.add(SearchCommitPrefetcher.PREFETCH_NON_UPLOADED_COMMITS_SETTING);
             res.add(SearchCommitPrefetcher.PREFETCH_REQUEST_SIZE_LIMIT_INDEX_NODE_SETTING);
             res.add(SearchCommitPrefetcher.FORCE_PREFETCH_SETTING);
+            res.add(SearchCommitPrefetcherDynamicSettings.FORCE_PREFETCH_MERGE_BLOBS_SETTING);
             res.add(SharedBlobCacheWarmingService.PREWARMING_RANGE_MINIMIZATION_STEP);
             res.add(SharedBlobCacheWarmingService.UPLOAD_PREWARM_MAX_SIZE_SETTING);
             res.add(SharedBlobCacheWarmingService.WARM_BYTE_RANGE_THROTTLE_RATIO_SETTING);

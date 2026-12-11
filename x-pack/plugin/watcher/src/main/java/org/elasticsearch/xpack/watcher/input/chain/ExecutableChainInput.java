@@ -8,6 +8,7 @@ package org.elasticsearch.xpack.watcher.input.chain;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.xpack.core.watcher.execution.WatchExecutionContext;
 import org.elasticsearch.xpack.core.watcher.input.ExecutableInput;
@@ -41,7 +42,14 @@ public class ExecutableChainInput extends ExecutableInput<ChainInput, ChainInput
             for (Tuple<String, ExecutableInput<?, ?>> tuple : inputs) {
                 Input.Result result = tuple.v2().execute(ctx, new Payload.Simple(payloads));
                 results.add(new Tuple<>(tuple.v1(), result));
-                payloads.put(tuple.v1(), result.payload().data());
+                Payload resultPayload = result.payload();
+                if (resultPayload == null) {
+                    // e.g. a transform input whose transform failed. Fail the chain with a meaningful error rather than a
+                    // NullPointerException that hides which input has a problem.
+                    Exception cause = result.status() == Input.Result.Status.FAILURE ? result.getException() : null;
+                    throw new ElasticsearchException("input [{}] of type [{}] did not return a payload", cause, tuple.v1(), result.type());
+                }
+                payloads.put(tuple.v1(), resultPayload.data());
             }
 
             return new ChainInput.Result(results, new Payload.Simple(payloads));

@@ -147,7 +147,8 @@ public class EsqlDatafeedJobsIT extends MlNativeAutodetectIntegTestCase {
             assertFalse(item.getFailureMessage(), item.isFailed());
         }
 
-        putJob(createJob(jobId));
+        // The job analyses value, so the projected preview rows keep the column that the assertions read.
+        putJob(createJob(jobId, BUCKET_SPAN, "value"));
         putDatafeed(
             createDatafeed(datafeedId, jobId, "FROM " + index + " | KEEP event_time, value", ChunkingConfig.newManual(BUCKET_SPAN))
         );
@@ -303,8 +304,12 @@ public class EsqlDatafeedJobsIT extends MlNativeAutodetectIntegTestCase {
     }
 
     private Job.Builder createJob(String jobId, TimeValue bucketSpan) {
+        return createJob(jobId, bucketSpan, null);
+    }
+
+    private Job.Builder createJob(String jobId, TimeValue bucketSpan, String byFieldName) {
         AnalysisConfig.Builder analysisConfig = new AnalysisConfig.Builder(
-            Collections.singletonList(new Detector.Builder("count", null).build())
+            Collections.singletonList(new Detector.Builder("count", null).setByFieldName(byFieldName).build())
         );
         analysisConfig.setBucketSpan(bucketSpan);
         DataDescription.Builder dataDescription = new DataDescription.Builder().setTimeField("event_time");

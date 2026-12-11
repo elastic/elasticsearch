@@ -23,7 +23,7 @@ setup:
             "results_index_name": "esql-ccs-job",
             "analysis_config": {
               "bucket_span": "1h",
-              "detectors": [{"function": "count"}]
+              "detectors": [{"function": "count", "by_field_name": "user"}]
             },
             "data_description": {
               "time_field": "date"

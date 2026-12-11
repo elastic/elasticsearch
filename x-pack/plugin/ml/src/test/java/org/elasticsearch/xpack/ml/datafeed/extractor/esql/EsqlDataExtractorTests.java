@@ -206,6 +206,29 @@ public class EsqlDataExtractorTests extends ESTestCase {
         verify(timingStatsReporter).reportSearchDuration(any());
     }
 
+    public void testQueryWithProjectionShouldKeepTheJobColumnsBeforeTimeSortAndCapAndBindOneParamPerColumn() throws IOException {
+        EsqlColumnProjection projection = new EsqlColumnProjection(List.of("timestamp", "value"));
+        RecordingSyncQuery extractor = createExtractor(1000L, 2000L, DEFAULT_QUERY, "timestamp", null, null, projection);
+        extractor.enqueueRow(List.of(column("timestamp", DATE), column("value", LONG)), isoAtEpochMillis(1500L), 42L);
+
+        extractor.next();
+
+        assertThat(
+            extractor.capturedOrderedQuery,
+            equalTo(DEFAULT_QUERY + "\n| KEEP ??keepColumn0, ??keepColumn1\n| SORT ??timeField ASC\n| LIMIT 10000")
+        );
+        assertThat(
+            extractor.capturedParams,
+            equalTo(
+                List.of(
+                    new EsqlQueryParam("timeField", "timestamp", IDENTIFIER),
+                    new EsqlQueryParam("keepColumn0", "timestamp", IDENTIFIER),
+                    new EsqlQueryParam("keepColumn1", "value", IDENTIFIER)
+                )
+            )
+        );
+    }
+
     public void testNextPathShouldBuildEsqlRequestWithoutIndicesOptions() throws IOException {
         EsqlQueryRequestBuilder<EsqlQueryRequest, EsqlQueryResponse> builder = mock();
         when(builder.query(any())).thenReturn(builder);
@@ -819,11 +842,33 @@ public class EsqlDataExtractorTests extends ESTestCase {
     }
 
     private static EsqlDataExtractorContext context(long start, long end) {
-        return new EsqlDataExtractorContext(JOB_ID, DEFAULT_QUERY, TIME_FIELD, start, end, Map.of(), null, null, null);
+        return new EsqlDataExtractorContext(
+            JOB_ID,
+            DEFAULT_QUERY,
+            TIME_FIELD,
+            start,
+            end,
+            Map.of(),
+            null,
+            null,
+            null,
+            EsqlColumnProjection.NONE
+        );
     }
 
     private static EsqlDataExtractorContext contextWithHeaders(long start, long end, Map<String, String> headers) {
-        return new EsqlDataExtractorContext(JOB_ID, DEFAULT_QUERY, TIME_FIELD, start, end, headers, null, null, null);
+        return new EsqlDataExtractorContext(
+            JOB_ID,
+            DEFAULT_QUERY,
+            TIME_FIELD,
+            start,
+            end,
+            headers,
+            null,
+            null,
+            null,
+            EsqlColumnProjection.NONE
+        );
     }
 
     private RecordingSyncQuery createExtractor(long start, long end, String esqlQuery, String timeField, String requiredSummaryCountField) {
@@ -838,6 +883,18 @@ public class EsqlDataExtractorTests extends ESTestCase {
         String requiredSummaryCountField,
         QueryBuilder extraFilters
     ) {
+        return createExtractor(start, end, esqlQuery, timeField, requiredSummaryCountField, extraFilters, EsqlColumnProjection.NONE);
+    }
+
+    private RecordingSyncQuery createExtractor(
+        long start,
+        long end,
+        String esqlQuery,
+        String timeField,
+        String requiredSummaryCountField,
+        QueryBuilder extraFilters,
+        EsqlColumnProjection projection
+    ) {
         EsqlDataExtractorContext context = new EsqlDataExtractorContext(
             JOB_ID,
             esqlQuery,
@@ -847,7 +904,8 @@ public class EsqlDataExtractorTests extends ESTestCase {
             Collections.emptyMap(),
             requiredSummaryCountField,
             null,
-            extraFilters
+            extraFilters,
+            projection
         );
         return new RecordingSyncQuery(client, context, timingStatsReporter);
     }

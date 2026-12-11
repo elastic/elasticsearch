@@ -308,9 +308,8 @@ public class Cache<K, V> {
          *
          * @param key the key of the entry to remove from the cache
          * @param value the value expected to be associated with the key
-         * @param notify whether to trigger a removal notification if the entry has been removed
          */
-        void remove(K key, V value, boolean notify) {
+        void remove(K key, V value) {
             CompletableFuture<Entry<K, V>> future;
             boolean removed = false;
             writeLock.lock();
@@ -318,7 +317,7 @@ public class Cache<K, V> {
                 future = map == null ? null : map.get(key);
                 try {
                     if (future != null) {
-                        if (future.isDone()) {
+                        if (future.isDone() && future.isCompletedExceptionally() == false) {
                             Entry<K, V> entry = future.get();
                             if (Objects.equals(value, entry.value)) {
                                 removed = map.remove(key, future);
@@ -337,9 +336,34 @@ public class Cache<K, V> {
 
             if (future != null && removed) {
                 evictions.increment();
-                if (notify) {
-                    notifyWithInvalidated(future);
+                notifyWithInvalidated(future);
+            }
+        }
+
+        /**
+         * remove an entry from the segment iff the future is done and holds the exact entry instance
+         *
+         * @param expectedEntry the exact entry instance to remove from the cache
+         */
+        void remove(Entry<K, V> expectedEntry) {
+            boolean removed = false;
+            writeLock.lock();
+            try {
+                CompletableFuture<Entry<K, V>> future = map == null ? null : map.get(expectedEntry.key);
+                if (future != null && future.isDone() && future.isCompletedExceptionally() == false) {
+                    if (future.join() == expectedEntry) {
+                        removed = map.remove(expectedEntry.key, future);
+                        if (map.isEmpty()) {
+                            map = null;
+                        }
+                    }
                 }
+            } finally {
+                writeLock.unlock();
+            }
+
+            if (removed) {
+                evictions.increment();
             }
         }
 
@@ -432,6 +456,11 @@ public class Cache<K, V> {
 
     // lock protecting mutations to the LRU list
     private final ReentrantLock lruLock = new ReentrantLock();
+
+    // pkg-private for testing
+    ReentrantLock getLruLock() {
+        return lruLock;
+    }
 
     /**
      * Returns the value to which the specified key is mapped, or null if this map contains no mapping for the key.
@@ -593,7 +622,7 @@ public class Cache<K, V> {
         boolean replaced = false;
         lruLock.lock();
         try {
-            if (tuple.v2() != null && tuple.v2().state == State.EXISTING) {
+            if (tuple.v2() != null) {
                 if (unlink(tuple.v2())) {
                     replaced = true;
                 }
@@ -646,7 +675,7 @@ public class Cache<K, V> {
      */
     public void invalidate(K key, V value) {
         CacheSegment segment = getCacheSegment(key);
-        segment.remove(key, value, true);
+        segment.remove(key, value);
     }
 
     /**
@@ -857,7 +886,7 @@ public class Cache<K, V> {
             Entry<K, V> entry = current;
             if (entry != null) {
                 CacheSegment segment = getCacheSegment(entry.key);
-                segment.remove(entry.key, entry.value, false);
+                segment.remove(entry);
                 lruLock.lock();
                 try {
                     current = null;
@@ -933,7 +962,7 @@ public class Cache<K, V> {
 
         CacheSegment segment = getCacheSegment(entry.key);
         if (segment != null) {
-            segment.remove(entry.key, entry.value, false);
+            segment.remove(entry);
         }
         delete(entry, RemovalNotification.RemovalReason.EVICTED);
     }
@@ -994,6 +1023,9 @@ public class Cache<K, V> {
 
             count--;
             weight -= weigher.applyAsLong(entry.key, entry.value);
+            entry.state = State.DELETED;
+            return true;
+        } else if (entry.state == State.NEW) {
             entry.state = State.DELETED;
             return true;
         } else {

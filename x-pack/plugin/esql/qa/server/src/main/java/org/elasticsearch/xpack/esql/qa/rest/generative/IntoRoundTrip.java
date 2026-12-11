@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.qa.rest.generative;
 import org.apache.http.HttpEntity;
 import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexMode;
@@ -17,47 +18,51 @@ import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xcontent.XContentType;
-import org.elasticsearch.xpack.esql.CsvTestsDataLoader;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.generator.AllowedGeneratorFailureException;
 import org.elasticsearch.xpack.esql.generator.Column;
-import org.elasticsearch.xpack.esql.generator.EsqlQueryGenerator;
-import org.elasticsearch.xpack.esql.generator.GenerativeFeature;
-import org.elasticsearch.xpack.esql.generator.LookupIdx;
 import org.elasticsearch.xpack.esql.generator.QueryExecuted;
 import org.elasticsearch.xpack.esql.generator.command.CommandGenerator;
 import org.elasticsearch.xpack.esql.generator.command.source.FromGenerator;
-import org.elasticsearch.xpack.esql.qa.rest.RestEsqlTestCase;
-import org.junit.Before;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Collection;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.function.ToIntFunction;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import static org.elasticsearch.test.ESTestCase.randomFrom;
+import static org.elasticsearch.test.ESTestCase.randomIntBetween;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.fail;
+
 /**
- * Differential generative test for {@code INTO}: every step of a random pipeline is run as a plain query, then again with
- * {@code | INTO target} writing its rows to a fresh, dynamically mapped index of a random mode, and the target is read
- * back with {@code FROM target}. The rows read back must be the rows the plain query returned, and the statistics row
+ * The differential check of {@code INTO} that a generative test runs on some of the steps of its pipelines: the step is run as a
+ * plain query, then again with {@code | INTO target} writing its rows to a fresh, dynamically mapped index of a random mode, and the
+ * target is read back with {@code FROM target}. The rows read back must be the rows the plain query returned, and the statistics row
  * {@code INTO} answers with must account for every one of them.
  */
-public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestTest {
+final class IntoRoundTrip {
 
-    private static final Logger logger = LogManager.getLogger(IntoGenerativeRestRunner.class);
+    private static final Logger logger = LogManager.getLogger(IntoRoundTrip.class);
 
-    /** Every step runs three queries and builds an index, so a run has half the pipelines of the plain generative test. */
-    static final int INTO_ITERATIONS = Integer.getInteger("tests.into.generative.iterations", ITERATIONS / 2);
+    /**
+     * One step in this many is round-tripped, as a round trip runs three more queries and builds an index. 10 is about as often as
+     * {@code rarely()}.
+     */
+    private static final int ONE_STEP_IN = 10;
 
     /** Time series needs dimensions and a routing path, so it is out. */
     private static final List<IndexMode> MODES = List.of(
@@ -97,23 +102,59 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
         DataType.DATE_NANOS
     );
 
-    /**
-     * Refusals a dynamically mapped destination can legitimately produce for a random pipeline: two rows mapping a field to
-     * different shapes, an ID collision, a time series index without a timestamp, or a pipeline that ends in an unbounded
-     * {@code SORT}. Anything else that stops the write is a failure of the test.
-     */
-    private static final List<Pattern> ALLOWED_INTO_FAILURES = Stream.of(
-        "failed to parse field",
-        "mapper_parsing_exception|document_parsing_exception|strict_dynamic_mapping_exception",
-        "can't merge|mapping update|Could not dynamically add mapping|object mapping|Limit of total fields",
-        "version conflict, document already exists",
-        "timestamp field \\[@timestamp\\] is missing",
-        "INTO cannot be preceded by an unbounded SORT",
-        "INTO column \\[_id\\] must be of type"
-    ).map(Pattern::compile).toList();
+    /** What a round trip was asked to write: the plain query, the columns it writes, its rows, and the mode of the target. */
+    record Attempt(QueryExecuted ref, List<Column> written, IndexMode mode) {}
 
-    /** A FORK, or a subquery in FROM: the shapes that INTO writes through a merge of branches. */
-    private static final Pattern BRANCHING = Pattern.compile("\\|\\s*fork\\b|\\(\\s*from\\b", Pattern.CASE_INSENSITIVE);
+    /** Whether the destination's {@code error} is one of the refusals that the rows of the {@code attempt} explain. */
+    static boolean refusalIsExplained(String error, Attempt attempt) {
+        return REFUSALS.stream().anyMatch(refusal -> refusal.explains(error, attempt));
+    }
+
+    /**
+     * INTO's own rule, not the destination's: a query cannot write to an index that it also reads. The target is created before the
+     * write, so a wildcard source such as {@code FROM *} reads it. This is not a refusal to write, so it counts separately.
+     */
+    private static final Pattern DESTINATION_IS_READ = Pattern.compile("INTO destination \\[[^\\]]+] is also read by the query");
+    private static final Pattern SOURCE_PATTERNS = Pattern.compile("\\b(?:from|ts)\\s+([^\\s|()]+)", Pattern.CASE_INSENSITIVE);
+
+    /**
+     * A way a dynamically mapped destination can legitimately refuse a write: the error it answers with, and a check that the rows
+     * themselves explain it. An error that matches but that the rows do not explain is a failure of the test, so that a regression
+     * that makes writes fail with the same error cannot hide behind it.
+     */
+    private record Refusal(Pattern message, Predicate<Attempt> explainedByRows) {
+        Refusal(String message, Predicate<Attempt> explainedByRows) {
+            this(Pattern.compile(message), explainedByRows);
+        }
+
+        boolean explains(String error, Attempt attempt) {
+            return message.matcher(error).find() && explainedByRows.test(attempt);
+        }
+    }
+
+    private static final List<Refusal> REFUSALS = List.of(
+        // A column and a dotted child of it (such as languages and languages.byte) cannot both be mapped: one is a value and the other
+        // an object.
+        new Refusal(
+            "failed to parse field|mapper_parsing_exception|document_parsing_exception|can't merge|mapping update|object mapping",
+            attempt -> hasDottedConflict(attempt.written())
+        ),
+        // Dynamic mapping types a whole number as long, which cannot take an unsigned long above Long.MAX_VALUE.
+        new Refusal("failed to parse field|document_parsing_exception", attempt -> hasUnsignedLong(attempt.written())),
+        new Refusal("version conflict, document already exists", IntoRoundTrip::hasDuplicateIds),
+        new Refusal(
+            "timestamp field \\[@timestamp\\] is missing",
+            attempt -> LOGSDB_MODES.contains(attempt.mode()) && hasNullTimestamp(attempt.ref())
+        ),
+        new Refusal("INTO column \\[_id\\] must be of type", IntoRoundTrip::idIsNotAString)
+    );
+
+    /** The fewest writes that reached the destination for which the share of refusals is checked, and the most refusals tolerated. */
+    private static final int MIN_WRITES_FOR_REFUSAL_BOUND = 20;
+    private static final int MAX_REFUSED_PERCENT = 50;
+
+    /** The row counts at which the implicit limit of a plain query, or the truncation of a time series aggregation, may have cut it. */
+    private static final Set<Integer> IMPLICIT_LIMITS = Set.of(1000, 10_000);
 
     /**
      * Calls whose result differs from one run to the next: random draws and the clock; {@code FIRST} and {@code LAST} (which also
@@ -141,97 +182,54 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
     /** Commands that sample, or that label the row of a tie in their sort key ({@code CHANGE_POINT}) differently from one run to the next. */
     private static final Set<String> NONDETERMINISTIC_COMMANDS = Set.of("sample", "change_point");
 
-    /** The row counts at which the implicit limit of a plain query, or the truncation of a time series aggregation, may have cut it. */
-    private static final Set<Integer> IMPLICIT_LIMITS = Set.of(1000, 10_000);
+    /**
+     * The most rows one write takes: the largest explicit {@code LIMIT} a query can ask for (the default of
+     * {@code esql.query.result_truncation_max_size}), which is also what a result can be read back with. A write this large is
+     * checked only by its statistics, as the limit may have kept arbitrary rows of a larger result.
+     * <p>
+     * The producer of every write ends in this {@code LIMIT}, for two reasons:
+     * <ul>
+     * <li>The implicit limit of the plain query does not apply to {@code INTO}, which would write every row a wildcard source
+     * matches. Hundreds of thousands of rows in one shard are more than a test cluster can take: it runs with assertions on, the
+     * translog then remembers every operation it wrote, and the node runs out of heap. That is a bulk indexing matter, and changing
+     * it is out of scope here.</li>
+     * <li>{@code INTO} refuses a pipeline that ends in an unbounded {@code SORT}, and a {@code LIMIT} bounds it. Without one, about
+     * four in five of the steps that {@code INTO} refused were this.</li>
+     * </ul>
+     */
+    private static final int MAX_RESULT_ROWS = 10_000;
 
     private static final Pattern SAMPLES_OR_TRUNCATES = Pattern.compile("\\b(SAMPLE|LIMIT)\\b", Pattern.CASE_INSENSITIVE);
 
-    protected IntoGenerativeRestRunner(GenerativeFeature feature) {
-        super(feature);
-    }
-
+    private final GenerativeRestTest test;
     private int targets = 0;
-    private int compared = 0;
-    private int comparedBranching = 0;
-    private int skippedNondeterministic = 0;
-    private int skippedRefused = 0;
     private boolean deterministic = true;
+    private int writesAtDestination = 0;
+    private int refused = 0;
+    private int refusedByRule = 0;
+    private int compared = 0;
 
-    @Before
-    public void requiresInto() throws IOException {
-        assumeFalse("INTO does not support EQL as a source yet", isFeatureEnabled(GenerativeFeature.EQL));
-        assumeFalse("INTO does not support external datasets as a source yet", isFeatureEnabled(GenerativeFeature.PARQUET_DATASET));
-        assumeFalse(
-            "the analyzer rejects INTO with unmapped_fields=\"load_all\", which it says is not supported yet",
-            isFeatureEnabled(GenerativeFeature.UNMAPPED_FIELDS_LOAD_ALL)
-        );
-        assumeTrue("INTO is behind the esql_into feature flag", RestEsqlTestCase.hasCapabilities(client(), List.of("into_command")));
+    IntoRoundTrip(GenerativeRestTest test) {
+        this.test = test;
     }
 
-    @Override
-    public void test() throws IOException {
-        List<String> indices = availableIndices();
-        List<LookupIdx> lookupIndices = lookupIndices();
-        Collection<CsvTestsDataLoader.EnrichConfig> policies = CsvTestsDataLoader.ENRICH_POLICIES.values();
-        Set<String> viewNames = CsvTestsDataLoader.VIEW_CONFIGS.keySet();
-        CommandGenerator.QuerySchema mappingInfo = new CommandGenerator.QuerySchema(indices, lookupIndices, policies, viewNames);
-
-        IntStream.range(0, INTO_ITERATIONS).forEach(i -> generatePipeline(mappingInfo));
-        logger.info(
-            "INTO generative run: compared [{}] steps, [{}] of them with a FORK or a subquery, skipped [{}] nondeterministic and [{}] "
-                + "refused by the destination",
-            compared,
-            comparedBranching,
-            skippedNondeterministic,
-            skippedRefused
-        );
-        assertTrue("the run compared nothing, so it tested nothing", compared > 0);
-    }
-
-    private void generatePipeline(CommandGenerator.QuerySchema mappingInfo) {
-        var exec = executor();
-        try {
-            EsqlQueryGenerator.generatePipeline(
-                MAX_DEPTH,
-                sourceCommand(),
-                mappingInfo,
-                exec,
-                requiresTimeSeries(),
-                this,
-                rootGenerationContext()
-            );
-        } catch (Exception e) {
-            if (e instanceof AllowedGeneratorFailureException == false && isAllowedError(e.getMessage()) == false) {
-                String previousQuery = exec.previousResult == null ? null : exec.previousResult.query();
-                throw new AssertionError(
-                    "Generative tests, error generating new command\n" + failureReport(previousQuery, e.getMessage()),
-                    e
-                );
-            }
-        }
-    }
-
-    @Override
-    protected QueryExecuted runCommand(QueryExecuted prev, CommandGenerator.CommandDescription current) {
+    /**
+     * Called with the result of every step, after the plain query ran: tracks whether the pipeline so far is deterministic and, for
+     * some of the steps that are, round-trips the rows through {@code INTO}.
+     *
+     * @param prev the result of the previous step, or {@code null} for the source command
+     */
+    void afterStep(@Nullable QueryExecuted prev, CommandGenerator.CommandDescription current, QueryExecuted ref) throws IOException {
         // INTO refuses approximation, and an estimate could not be compared with an exact read-back anyway.
         deterministic = prev == null ? FromGenerator.hasApproximationSettings(current.commandString()) == false : deterministic;
-        QueryExecuted ref = prev == null
-            ? execute(current.commandString(), 0)
-            : execute(prev.query() + current.commandString(), prev.depth());
         deterministic = updateDeterminismGate(deterministic, current, ref, prev);
-        if (ref.exception() != null || ref.result() == null || ref.outputSchema() == null) {
-            return ref;
-        }
-        if (deterministic == false) {
-            skippedNondeterministic++;
-            return ref;
-        }
-        try {
+        if (deterministic
+            && ref.exception() == null
+            && ref.result() != null
+            && ref.outputSchema() != null
+            && randomIntBetween(1, ONE_STEP_IN) == 1) {
             roundTrip(current, ref);
-        } catch (IOException e) {
-            throw new AssertionError(failureReport(ref.query(), e.getMessage()), e);
         }
-        return ref;
     }
 
     /**
@@ -254,20 +252,20 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
         // A subquery in FROM can hold any command, including one of the nondeterministic ones.
         boolean branchesHoldNondeterministicCommand = "from".equals(commandName)
             && NONDETERMINISTIC_COMMANDS.stream().anyMatch(command -> cmdText.contains(command.toUpperCase(Locale.ROOT)));
+        // An explicit limit keeps arbitrary rows if it cuts any. The previous result may itself have been cut by the implicit limit, so
+        // when it has a size at which that could be, there is no telling what this limit leaves out.
         boolean truncatedRows = Set.of("limit", "limit_by").contains(commandName)
-            && prevRef != null
-            && prevRef.result() != null
-            && refResult.result() != null
-            && refResult.result().size() < prevRef.result().size();
+            && (prevRef == null
+                || prevRef.result() == null
+                || refResult.result() == null
+                || IMPLICIT_LIMITS.contains(prevRef.result().size())
+                || refResult.result().size() < prevRef.result().size());
         return currentGate
             && NONDETERMINISTIC_CALLS.stream().noneMatch(cmdText::contains)
             && NONDETERMINISTIC_COMMANDS.contains(commandName) == false
             && branchesSampleOrTruncate == false
             && branchesHoldNondeterministicCommand == false
-            && truncatedRows == false
-            // The implicit LIMIT 1000 may have kept an arbitrary 1000 rows, and so may the 10000 rows that a time series aggregation
-            // returns by default (INTO itself is not truncated, so it would write more).
-            && (refResult.result() == null || IMPLICIT_LIMITS.contains(refResult.result().size()) == false);
+            && truncatedRows == false;
     }
 
     /** Writes the rows of {@code ref} to a fresh target and checks the statistics row and what is read back. */
@@ -279,7 +277,7 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
         }
         IndexMode mode = randomMode(written);
         String target = "into_target_" + (targets++);
-        createIndex(target, targetSettings(mode), """
+        test.createIntoTarget(target, targetSettings(mode), """
             {"dynamic": true, "date_detection": false, "numeric_detection": false}
             """);
         try {
@@ -287,33 +285,58 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
                 .stream()
                 .map(c -> "`" + c.name().replace("`", "``") + "`")
                 .collect(Collectors.joining(", "));
-            String producer = ref.query() + (dropColumns.isEmpty() ? "" : " | DROP " + dropColumns);
-            QueryExecuted into = execute(producer + " | INTO " + target, ref.depth());
+            String producer = ref.query() + (dropColumns.isEmpty() ? "" : " | DROP " + dropColumns) + " | LIMIT " + MAX_RESULT_ROWS;
+            QueryExecuted into = test.execute(producer + " | INTO " + target, ref.depth());
             if (into.exception() != null) {
                 String message = into.exception().getMessage();
-                if (isAllowedError(message) || ALLOWED_INTO_FAILURES.stream().anyMatch(p -> p.matcher(message).find())) {
-                    skippedRefused++;
+                Attempt attempt = new Attempt(ref, written, mode);
+                if (DESTINATION_IS_READ.matcher(message).find() && sourcesMatch(ref.query(), target)) {
+                    refusedByRule++;
+                    return;
+                }
+                writesAtDestination++;
+                if (GenerativeRestTest.isAllowedError(message) || refusalIsExplained(message, attempt)) {
+                    refused++;
                     logger.info("INTO [{}] refused {}: {}", mode, ref.query(), shortReason(into.exception()));
                     return;
                 }
                 throw new AssertionError(
                     Strings.format(
-                        "INTO failed where the plain query succeeded\n  mode: %s\n%s",
+                        "INTO failed where the plain query succeeded, and nothing in the rows explains it\n  mode: %s\n%s",
                         mode.getName(),
-                        failureReport(into.query(), message)
+                        test.failureReport(into.query(), message)
                     )
                 );
             }
+            writesAtDestination++;
             long totalWritten = ((Number) into.result().get(0).get(0)).longValue();
-            if (totalWritten != ref.result().size()) {
+            checkStats(into, (int) totalWritten, mode);
+            if (totalWritten >= MAX_RESULT_ROWS) {
+                // The write was cut at the limit, so which rows were kept is arbitrary, and one row more than was written cannot be
+                // asked for.
+                return;
+            }
+            // The plain query carries the implicit limit while INTO does not, so the rows to compare with are asked for explicitly,
+            // one more than were written so that a write that lost rows (or invented them) shows in the count.
+            QueryExecuted reference = test.execute(ref.query() + " | LIMIT " + (totalWritten + 1), ref.depth());
+            if (reference.exception() != null) {
+                throw new AssertionError(
+                    Strings.format(
+                        "the plain query failed when asked for all the rows INTO wrote\n  mode: %s\n%s",
+                        mode.getName(),
+                        test.failureReport(reference.query(), reference.exception().getMessage())
+                    )
+                );
+            }
+            if (totalWritten != reference.result().size()) {
                 // Tell INTO apart from the plain query: does the producer alone return the rows?
-                QueryExecuted withoutInto = execute(producer, ref.depth());
+                QueryExecuted withoutInto = test.execute(producer, ref.depth());
                 throw new AssertionError(
                     Strings.format(
                         "INTO wrote [%d] rows, the plain query returned [%d], and the same query without INTO returned [%s]\n"
                             + "  mode: %s\n  query: %s",
                         totalWritten,
-                        ref.result().size(),
+                        reference.result().size(),
                         withoutInto.result() == null ? "an error: " + withoutInto.exception() : withoutInto.result().size(),
                         mode.getName(),
                         into.query()
@@ -321,10 +344,6 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
                 );
             }
             compared++;
-            if (BRANCHING.matcher(ref.query()).find()) {
-                comparedBranching++;
-            }
-            checkStats(into, ref.result().size(), mode);
             if (totalWritten == 0) {
                 // Nothing was written, so nothing is mapped, and reading an index without fields back only answers with a placeholder
                 // column.
@@ -333,13 +352,13 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
 
             // One row more than was reported, so that a destination that holds extra documents shows in the row count.
             boolean hasId = written.stream().anyMatch(c -> c.name().equals(IdFieldMapper.NAME));
-            QueryExecuted back = execute(
+            QueryExecuted back = test.execute(
                 "FROM " + target + (hasId ? " METADATA " + IdFieldMapper.NAME : "") + " | LIMIT " + (totalWritten + 1),
                 ref.depth()
             );
             if (back.exception() != null
                 && back.exception().getMessage().contains("missing references [<no-fields>")
-                && allNull(ref, written)) {
+                && allNull(reference, written)) {
                 // Nothing was mapped, since every value was null, and FROM on an index that holds documents but no
                 // fields trips an ES|QL planner check in every index mode. That has nothing to do with INTO.
                 logger.info("skipping the read-back of field-less [{}] target for {}", mode, ref.query());
@@ -350,14 +369,82 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
                     Strings.format(
                         "reading the INTO target back failed\n  mode: %s\n%s",
                         mode.getName(),
-                        failureReport(back.query(), back.exception().getMessage())
+                        test.failureReport(back.query(), back.exception().getMessage())
                     )
                 );
             }
-            compareRows(current, ref, written, back, mode);
+            compareRows(current, reference, written, back, mode);
         } finally {
-            deleteIndex(target);
+            test.deleteIntoTarget(target);
         }
+    }
+
+    /**
+     * Fails if the destination refused too many of the writes that reached it, which would leave a run that checks little while it
+     * passes.
+     */
+    void assertRefusalsBounded() {
+        logger.info(
+            "INTO round trips: [{}] compared, [{}] refused by the destination out of [{}] writes, [{}] stopped because the query reads "
+                + "its target",
+            compared,
+            refused,
+            writesAtDestination,
+            refusedByRule
+        );
+        assertBounded(refused, writesAtDestination);
+    }
+
+    static void assertBounded(int refused, int writes) {
+        if (writes >= MIN_WRITES_FOR_REFUSAL_BOUND && refused * 100 > writes * MAX_REFUSED_PERCENT) {
+            fail(
+                Strings.format(
+                    "the destination refused [%d] of [%d] INTO writes, more than [%d] percent, so the run checks too little",
+                    refused,
+                    writes,
+                    MAX_REFUSED_PERCENT
+                )
+            );
+        }
+    }
+
+    /** Whether a source of the query, a {@code FROM} or {@code TS} (also of a subquery), has a pattern that matches the index. */
+    static boolean sourcesMatch(String query, String index) {
+        return SOURCE_PATTERNS.matcher(query)
+            .results()
+            .flatMap(source -> Arrays.stream(source.group(1).split(",")))
+            .anyMatch(pattern -> Regex.simpleMatch(pattern, index));
+    }
+
+    /** Whether a written column is also the prefix of a dotted written column, such as {@code languages} and {@code languages.byte}. */
+    private static boolean hasDottedConflict(List<Column> written) {
+        Set<String> names = written.stream().map(Column::name).collect(Collectors.toSet());
+        return names.stream().anyMatch(name -> names.stream().anyMatch(other -> other.startsWith(name + ".")));
+    }
+
+    private static boolean hasUnsignedLong(List<Column> written) {
+        return written.stream().anyMatch(column -> dataType(column) == DataType.UNSIGNED_LONG);
+    }
+
+    private static boolean hasDuplicateIds(Attempt attempt) {
+        int id = indexOf(attempt.ref().outputSchema(), IdFieldMapper.NAME);
+        if (id < 0) {
+            return false;
+        }
+        List<Object> ids = attempt.ref().result().stream().map(row -> row.get(id)).filter(Objects::nonNull).toList();
+        return ids.size() != new HashSet<>(ids).size();
+    }
+
+    private static boolean hasNullTimestamp(QueryExecuted ref) {
+        int timestamp = indexOf(ref.outputSchema(), "@timestamp");
+        return timestamp >= 0 && ref.result().stream().anyMatch(row -> row.get(timestamp) == null);
+    }
+
+    private static boolean idIsNotAString(Attempt attempt) {
+        return attempt.written()
+            .stream()
+            .filter(column -> column.name().equals(IdFieldMapper.NAME))
+            .anyMatch(column -> dataType(column) != DataType.KEYWORD && dataType(column) != DataType.TEXT);
     }
 
     /** The reason out of a REST error body, which is otherwise a screenful of JSON (or binary) and stack trace. */
@@ -579,7 +666,7 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
             return Float.isFinite(narrowed) ? Double.valueOf(narrowed) : null;
         }
         if (value instanceof List<?> values) {
-            List<Object> narrowed = values.stream().map(IntoGenerativeRestRunner::narrowToFloat).filter(Objects::nonNull).toList();
+            List<Object> narrowed = values.stream().map(IntoRoundTrip::narrowToFloat).filter(Objects::nonNull).toList();
             return narrowed.isEmpty() ? null : narrowed.size() == 1 ? narrowed.get(0) : narrowed;
         }
         return value;

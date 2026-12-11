@@ -157,7 +157,6 @@ tasks.named('javaRestTest') {
   filter {
     // Runs on a schedule instead, via the generativeTests task below.
     excludeTestsMatching 'org.elasticsearch.xpack.esql.qa.single_node.GenerativeIT'
-    excludeTestsMatching 'org.elasticsearch.xpack.esql.qa.single_node.IntoGenerativeIT'
   }
 }
 
@@ -169,7 +168,6 @@ restTests.register('generativeTests') {
   classpath = generatedParquetFixtures + sourceSets.javaRestTest.runtimeClasspath
   filter {
     includeTestsMatching 'org.elasticsearch.xpack.esql.qa.single_node.GenerativeIT'
-    includeTestsMatching 'org.elasticsearch.xpack.esql.qa.single_node.IntoGenerativeIT'
   }
 }
 

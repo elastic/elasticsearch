@@ -1447,6 +1447,102 @@ std_dev:double | step:datetime            | pod:keyword
 450.5833552    | 2024-05-11T00:00:00.000Z | two
 ;
 
+DefaultMetricWithTSImplicitCastingPromqlBinaryOperatorSameMetric
+required_capability: ts_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: time_series_translation_in_analyzer
+required_capability: fix_promql_binary_operators_over_downsampled
+PROMQL index=k8s,k8s-downsampled step=2d spread=(max by (pod) (network.eth0.tx) - min by (pod) (network.eth0.tx))
+| SORT pod
+;
+
+spread:double | step:datetime            | pod:keyword
+1204.0        | 2024-05-11T00:00:00.000Z | one
+1002.0        | 2024-05-11T00:00:00.000Z | three
+1278.0        | 2024-05-11T00:00:00.000Z | two
+;
+
+DefaultMetricWithTSImplicitCastingPromqlBinaryOperatorTwoMetrics
+required_capability: ts_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: time_series_translation_in_analyzer
+required_capability: fix_promql_binary_operators_over_downsampled
+PROMQL index=k8s,k8s-downsampled step=2d ratio=(round(max by (pod) (network.eth0.rx) / max by (pod) (network.eth0.tx), 0.0001))
+| SORT pod
+;
+
+ratio:double | step:datetime            | pod:keyword
+1.013        | 2024-05-11T00:00:00.000Z | one
+0.9041       | 2024-05-11T00:00:00.000Z | three
+0.6649       | 2024-05-11T00:00:00.000Z | two
+;
+
+DefaultMetricWithTSImplicitCastingPromqlVectorMatchingOn
+required_capability: ts_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: time_series_translation_in_analyzer
+required_capability: fix_promql_binary_operators_over_downsampled
+PROMQL index=k8s,k8s-downsampled step=2d ratio=(round(max by (pod) (network.eth0.rx) / on (pod) max by (pod) (network.eth0.tx), 0.0001))
+| SORT pod
+;
+
+ratio:double | step:datetime            | pod:keyword
+1.013        | 2024-05-11T00:00:00.000Z | one
+0.9041       | 2024-05-11T00:00:00.000Z | three
+0.6649       | 2024-05-11T00:00:00.000Z | two
+;
+
+DefaultMetricWithTSImplicitCastingPromqlVectorMatchingIgnoring
+required_capability: ts_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: time_series_translation_in_analyzer
+required_capability: fix_promql_binary_operators_over_downsampled
+PROMQL index=k8s,k8s-downsampled step=2d ratio=(round(max by (pod) (network.eth0.rx) / ignoring (cluster) max by (pod) (network.eth0.tx), 0.0001))
+| SORT pod
+;
+
+ratio:double | step:datetime            | pod:keyword
+1.013        | 2024-05-11T00:00:00.000Z | one
+0.9041       | 2024-05-11T00:00:00.000Z | three
+0.6649       | 2024-05-11T00:00:00.000Z | two
+;
+
+DefaultMetricWithTSImplicitCastingPromqlVectorMatchingGroupLeft
+required_capability: ts_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: time_series_translation_in_analyzer
+required_capability: fix_promql_binary_operators_over_downsampled
+PROMQL index=k8s,k8s-downsampled step=2d ratio=(round(max by (cluster, pod) (network.eth0.rx) / on (pod) group_left max by (pod) (network.eth0.tx), 0.0001))
+| SORT cluster, pod
+;
+
+ratio:double | step:datetime            | cluster:keyword | pod:keyword
+0.7884       | 2024-05-11T00:00:00.000Z | prod            | one
+0.7502       | 2024-05-11T00:00:00.000Z | prod            | three
+0.4283       | 2024-05-11T00:00:00.000Z | prod            | two
+1.013        | 2024-05-11T00:00:00.000Z | qa              | one
+0.8896       | 2024-05-11T00:00:00.000Z | qa              | three
+0.6649       | 2024-05-11T00:00:00.000Z | qa              | two
+0.4855       | 2024-05-11T00:00:00.000Z | staging         | one
+0.9041       | 2024-05-11T00:00:00.000Z | staging         | three
+0.5816       | 2024-05-11T00:00:00.000Z | staging         | two
+;
+
+DefaultMetricWithTSImplicitCastingPromqlOr
+required_capability: ts_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: time_series_translation_in_analyzer
+required_capability: fix_promql_binary_operators_over_downsampled
+PROMQL index=k8s,k8s-downsampled step=2d bytes=(max by (pod) (network.eth0.tx{pod="one"}) or max by (pod) (network.eth0.rx))
+| SORT pod
+;
+
+bytes:double | step:datetime            | pod:keyword
+1380.0       | 2024-05-11T00:00:00.000Z | one
+1122.0       | 2024-05-11T00:00:00.000Z | three
+1141.0       | 2024-05-11T00:00:00.000Z | two
+;
+
 Case statement for Aggregate Metric Double (Standard Mode)
 required_capability: case_support_for_summary_fields
 

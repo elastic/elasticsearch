@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.function.Function;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -338,18 +339,22 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         }
 
         IntermediateResult right = context.translate(right());
-        Expression rightExpr = new ToDouble(right.value().source(), right.value());
-        Expression binaryExpr = binaryOp().asFunction().create(source(), leftExpr, rightExpr, context.configuration());
+        Expression rightValue = right.value();
 
         LogicalPlan plan;
         Expression filter;
         if (left.kind().afterInitialAggregation && right.kind().afterInitialAggregation) {
-            plan = emitBinaryOperatorAggregateExpression(left, right);
+            FoldedOperands folded = emitBinaryOperatorAggregateExpression(context.cmd(), left, right);
+            plan = folded.plan();
+            leftExpr = new ToDouble(folded.leftValue().source(), folded.leftValue());
+            rightValue = folded.rightValue();
             filter = null;
         } else {
             plan = left.kind().afterInitialAggregation ? left.plan() : right.plan();
             filter = combineAndNullable(Arrays.asList(left.pendingFilter(), right.pendingFilter()));
         }
+        Expression rightExpr = new ToDouble(rightValue.source(), rightValue);
+        Expression binaryExpr = binaryOp().asFunction().create(source(), leftExpr, rightExpr, context.configuration());
         TranslationSchema shape = left.schema().equals(TranslationSchema.EMPTY) == false ? left.schema() : right.schema();
         Kind kind = left.kind().afterInitialAggregation || right.kind().afterInitialAggregation
             ? Kind.AFTER_INITIAL_AGGREGATE
@@ -587,6 +592,9 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
 
     /** Renames an attribute or alias in a re-identification pass; other expressions pass through unchanged. */
     private static Expression renamed(Expression e, String from, String to) {
+        if (e instanceof UnresolvedAttribute u && u.name().equals(from)) {
+            return copy(u, to, u.id());
+        }
         if (e instanceof Attribute a && a.name().equals(from)) {
             return a.withName(to);
         }
@@ -598,6 +606,9 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
 
     /** Re-ids a single attribute/alias (leaving other expressions untouched), reusing the shared map for consistency. */
     private static Expression reidExpr(Expression e, Map<NameId, NameId> ids) {
+        if (e instanceof UnresolvedAttribute u) {
+            return copy(u, u.name(), ids.computeIfAbsent(u.id(), k -> new NameId()));
+        }
         if (e instanceof Attribute a) {
             return a.withId(ids.computeIfAbsent(a.id(), k -> new NameId()));
         }
@@ -607,9 +618,89 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         return e;
     }
 
+    /**
+     * An unresolved reference under a new name or id. An operand's value stays unresolved during translation when its
+     * type is not known yet, e.g. a metric mapped as {@code double} in some backing indices and as
+     * {@code aggregate_metric_double} in a downsampled one. {@link UnresolvedAttribute#withName} returns the reference
+     * unchanged, and {@link UnresolvedAttribute#withId} marks the copy as already failed, so the analyzer would never
+     * bind it.
+     */
+    private static UnresolvedAttribute copy(UnresolvedAttribute unresolved, String name, NameId id) {
+        String message = unresolved.customMessage() ? unresolved.unresolvedMessage() : null;
+        return new UnresolvedAttribute(unresolved.source(), unresolved.qualifier(), name, id, message);
+    }
+
+    /** Both operands folded into a single plan, with each operand's value bound to the column that now carries it. */
+    private record FoldedOperands(LogicalPlan plan, Expression leftValue, Expression rightValue) {}
+
+    /**
+     * Tracks the columns of one operand renamed while folding both operands into a single plan, and rebinds the
+     * operand's references to them. A reference binds by id once resolved, but by name only while unresolved (see
+     * {@link #copy}). Both forms are rebound.
+     */
+    private static final class OperandRenames {
+        private final Map<NameId, String> byId = new HashMap<>();
+        private final Map<String, String> byName = new HashMap<>();
+
+        void rename(NamedExpression column, String newName) {
+            byId.put(column.id(), newName);
+            byName.put(column.name(), newName);
+        }
+
+        Expression rebind(Expression expression) {
+            return expression.transformUp(Attribute.class, attribute -> {
+                if (attribute instanceof UnresolvedAttribute unresolved) {
+                    String newName = byName.get(unresolved.name());
+                    return newName == null ? unresolved : copy(unresolved, newName, unresolved.id());
+                }
+                String newName = byId.get(attribute.id());
+                return newName == null ? attribute : attribute.withName(newName);
+            });
+        }
+    }
+
+    /**
+     * Rebinds the chain of {@link Eval}s an operand stacks above its aggregate (e.g. {@code ceil(sum(x))}) bottom-up:
+     * each reads the column below it under its new name, and its own value column takes a fresh name, so that it
+     * cannot shadow the other operand's value once both chains are stacked over the shared aggregate.
+     */
+    private static LogicalPlan rebindEvals(
+        LogicalPlan plan,
+        OperandRenames renames,
+        String valueColumnName,
+        TemporaryNameGenerator.Monotonic names
+    ) {
+        if (plan instanceof Eval eval) {
+            return rebindEval(eval, rebindEvals(eval.child(), renames, valueColumnName, names), renames, valueColumnName, names);
+        }
+        return plan;
+    }
+
+    private static Eval rebindEval(
+        Eval eval,
+        LogicalPlan child,
+        OperandRenames renames,
+        String valueColumnName,
+        TemporaryNameGenerator.Monotonic names
+    ) {
+        List<Alias> fields = new ArrayList<>(eval.fields().size());
+        for (Alias field : eval.fields()) {
+            Expression value = renames.rebind(field.child());
+            String name = field.name();
+            if (name.equals(valueColumnName)) {
+                name = names.next(name);
+                renames.rename(field, name);
+            }
+            fields.add(new Alias(field.source(), name, value, field.id(), field.synthetic()));
+        }
+        return new Eval(eval.source(), child, fields);
+    }
+
     /** Fold left and right aggregates into a single plan. */
-    private LogicalPlan emitBinaryOperatorAggregateExpression(IntermediateResult left, IntermediateResult right) {
+    private FoldedOperands emitBinaryOperatorAggregateExpression(PromqlCommand cmd, IntermediateResult left, IntermediateResult right) {
         var names = new TemporaryNameGenerator.Monotonic();
+        var leftRenames = new OperandRenames();
+        var rightRenames = new OperandRenames();
         var rightAgg = right.plan().collect(Aggregate.class).getFirst();
 
         var result = left.plan().transformDown(Aggregate.class, leftAgg -> {
@@ -632,28 +723,46 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
                 throw new VerificationException("binary operations between vectors with mismatched grouping keys are not yet supported");
             }
 
+            var leftAggregates = withFilter(leftAgg.aggregates(), left.pendingFilter());
+            var rightAggregates = withFilter(rightAgg.aggregates(), right.pendingFilter());
             var uniqueAggregates = new LinkedHashSet<Expression>();
-            uniqueAggregates.addAll(withFilter(leftAgg.aggregates(), left.pendingFilter()));
-            uniqueAggregates.addAll(withFilter(rightAgg.aggregates(), right.pendingFilter()));
+            uniqueAggregates.addAll(leftAggregates);
+            uniqueAggregates.addAll(rightAggregates);
 
             // Only the aggregate functions need fresh names: both operands define `value`. Grouping columns keep their
             // own names - the command projection finds a passthrough label (`labels.pod`) by its canonical name when the
             // analyzer bound the declared output to the bare attribute instead, and a renamed column would not map.
+            Map<Expression, NamedExpression> renamed = new HashMap<>();
             var newAggregates = uniqueAggregates.stream().map(e -> (NamedExpression) e).map(e -> {
-                if (e instanceof Alias a) {
-                    return (NamedExpression) new Alias(a.source(), names.next(a.name()), a.child(), a.id());
-                }
-                return e;
+                NamedExpression newAggregate = e instanceof Alias a ? new Alias(a.source(), names.next(a.name()), a.child(), a.id()) : e;
+                renamed.put(e, newAggregate);
+                return newAggregate;
             }).toList();
+            recordRenames(leftAggregates, renamed, leftRenames);
+            recordRenames(rightAggregates, renamed, rightRenames);
 
             return leftAgg.with(leftAgg.child(), leftAgg.groupings(), newAggregates);
         });
+        result = rebindEvals(result, leftRenames, cmd.valueColumnName(), names);
 
         var rightEvals = right.plan().collect(Eval.class);
         for (Eval eval : rightEvals.reversed()) {
-            result = new Eval(eval.source(), result, eval.fields());
+            result = rebindEval(eval, result, rightRenames, cmd.valueColumnName(), names);
         }
-        return result;
+        return new FoldedOperands(result, leftRenames.rebind(left.value()), rightRenames.rebind(right.value()));
+    }
+
+    /** Records the operand's aggregates that took a new name in the shared aggregate. */
+    private static void recordRenames(
+        List<? extends Expression> aggregates,
+        Map<Expression, NamedExpression> renamed,
+        OperandRenames renames
+    ) {
+        for (Expression aggregate : aggregates) {
+            if (aggregate instanceof Alias alias) {
+                renames.rename(alias, renamed.get(aggregate).name());
+            }
+        }
     }
 
     private static boolean anyMatchVectorBinaryOperator(LogicalPlan plan) {

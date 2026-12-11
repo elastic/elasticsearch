@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
@@ -78,6 +79,10 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
      * A branch column that is never a merge column does not count: the no-fields marker and IN-subquery marks. Neither does a
      * synthetic attribute that appears in a branch once the merge has columns; it only becomes a merge column if a rule that owns it
      * puts it in the output explicitly (e.g. a union-type conversion pushed into the branches).
+     * <p>
+     * An unresolved output column is not a column yet. A merge built before its branches resolved can have one, e.g. the value of a
+     * PromQL {@code or} over a metric that a downsampled index maps as {@code aggregate_metric_double}. The analyzer then re-derives
+     * the column from the branches, keeping its id.
      */
     @Override
     public boolean expressionsResolved() {
@@ -86,7 +91,9 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
         }
         Set<String> outputNames = new HashSet<>(output.size());
         for (Attribute attr : output) {
-            outputNames.add(attr.name());
+            if (attr instanceof UnresolvedAttribute == false) {
+                outputNames.add(attr.name());
+            }
         }
         for (LogicalPlan child : children()) {
             for (Attribute attr : child.output()) {

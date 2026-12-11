@@ -70,7 +70,7 @@ public class GroupableTypesTests extends AnalyzerTestCase {
 
     public void testStatsByTypeMatchesIsGroupable() {
         for (DataType type : matrixTypes()) {
-            boolean accepted = type.isGroupable() && type != DataType.DENSE_VECTOR;
+            boolean accepted = type.isGroupable() && type != DataType.DENSE_VECTOR && type != DataType.TSID_DATA_TYPE;
             check(type, "FROM t | STATS c = count(*) BY f", accepted, groupingError(type));
         }
     }
@@ -78,7 +78,7 @@ public class GroupableTypesTests extends AnalyzerTestCase {
     public void testInlineStatsByTypeMatchesIsGroupable() {
         assumeTrue("INLINE STATS must be enabled", EsqlCapabilities.Cap.INLINE_STATS.isEnabled());
         for (DataType type : matrixTypes()) {
-            boolean accepted = type.isGroupable() && type != DataType.DENSE_VECTOR;
+            boolean accepted = type.isGroupable() && type != DataType.DENSE_VECTOR && type != DataType.TSID_DATA_TYPE;
             check(type, "FROM t | INLINE STATS c = count(*) BY f", accepted, groupingError(type));
         }
     }
@@ -255,6 +255,10 @@ public class GroupableTypesTests extends AnalyzerTestCase {
         // The dense_vector STATS exception does not advise converting, since the type is groupable elsewhere.
         if (type == DataType.DENSE_VECTOR) {
             return "cannot group by on [dense_vector] type for grouping [f]";
+        }
+        // _tsid stays groupable for LIMIT BY, but a STATS rejects it because _tsid values can only be returned.
+        if (type == DataType.TSID_DATA_TYPE) {
+            return "cannot group by [f], values of type [_tsid] can only be returned";
         }
         return "cannot group by on [" + type.typeName() + "] type for grouping [f]; use a groupable type or drop it";
     }

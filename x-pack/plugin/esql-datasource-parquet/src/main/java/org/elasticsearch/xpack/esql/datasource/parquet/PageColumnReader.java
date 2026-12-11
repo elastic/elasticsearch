@@ -2085,7 +2085,10 @@ final class PageColumnReader implements Releasable {
         BytesRefVector toRelease = cachedDictVector;
         cachedDictVector = null;
         cachedDictVectorSource = null;
-        if (toRelease != null) {
+        if (toRelease instanceof AbstractBlockRefCounted counted) {
+            // Lets driver buffers still holding page releases count it towards their byte cap.
+            counted.releaseOwnerReference();
+        } else if (toRelease != null) {
             toRelease.decRef();
         }
     }

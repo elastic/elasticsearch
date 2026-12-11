@@ -64,6 +64,8 @@ public abstract class AbstractBlockRefCounted implements RefCounted, Releasable 
      * A reader that misses the flag releases one reference at a time, which is still correct.
      */
     private volatile boolean batchedReleases;
+    /** Set once by {@link #releaseOwnerReference()}; never cleared. */
+    private volatile boolean ownerReleased;
     private Releasable onClose;
 
     /**
@@ -109,6 +111,20 @@ public abstract class AbstractBlockRefCounted implements RefCounted, Releasable 
     /** Whether {@link #enableBatchedReleases()} has been called. */
     final boolean batchedReleases() {
         return batchedReleases;
+    }
+
+    /**
+     * Drops the owner's reference to a shared object. Any references left belong to consumers, so a
+     * {@link SharedDictionaryReleases} buffer holding one keeps the object, and its bytes, alive.
+     */
+    public final void releaseOwnerReference() {
+        ownerReleased = true;
+        decRef();
+    }
+
+    /** Whether {@link #releaseOwnerReference()} has been called. */
+    final boolean ownerReleased() {
+        return ownerReleased;
     }
 
     /**

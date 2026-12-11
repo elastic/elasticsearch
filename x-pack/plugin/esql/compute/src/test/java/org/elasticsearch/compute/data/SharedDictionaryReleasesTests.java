@@ -9,16 +9,18 @@ package org.elasticsearch.compute.data;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.BytesRefArray;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.common.util.PageCacheRecycler;
-import org.elasticsearch.indices.breaker.NoneCircuitBreakerService;
 import org.elasticsearch.test.ESTestCase;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.lessThan;
 
 public class SharedDictionaryReleasesTests extends ESTestCase {
 
@@ -116,7 +118,7 @@ public class SharedDictionaryReleasesTests extends ESTestCase {
     }
 
     public void testOrdinalBlockDefersSharedDictionaryUntilFlush() {
-        BlockFactory factory = newBlockFactory();
+        BlockFactory factory = newBlockFactory(ByteSizeValue.ofMb(1));
         BytesRefArray values = new BytesRefArray(1, factory.bigArrays());
         values.append(new BytesRef("a"));
         BytesRefVector dictionary = factory.newBytesRefArrayVector(values, 1);
@@ -135,7 +137,7 @@ public class SharedDictionaryReleasesTests extends ESTestCase {
     }
 
     public void testOrdinalBlockWithoutBufferReleasesImmediately() {
-        BlockFactory factory = newBlockFactory();
+        BlockFactory factory = newBlockFactory(ByteSizeValue.ofMb(1));
         BytesRefArray values = new BytesRefArray(1, factory.bigArrays());
         values.append(new BytesRef("b"));
         BytesRefVector dictionary = factory.newBytesRefArrayVector(values, 1);
@@ -145,9 +147,66 @@ public class SharedDictionaryReleasesTests extends ESTestCase {
         assertTrue(dictionary.isReleased());
     }
 
-    private static BlockFactory newBlockFactory() {
-        BigArrays bigArrays = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, new NoneCircuitBreakerService())
-            .withCircuitBreaking();
+    /**
+     * Each page holds the last reference to its dictionary (the reader already released its own).
+     * Without the byte cap all of them would stay charged until the
+     * {@link SharedDictionaryReleases#FLUSH_INTERVAL} flush, well over the breaker limit, so building
+     * a later dictionary in the loop would trip it.
+     */
+    public void testPendingBytesCapKeepsBreakerHeadroom() {
+        ByteSizeValue limit = ByteSizeValue.ofKb(16);
+        long cap = ByteSizeValue.ofKb(4).getBytes();
+        BlockFactory factory = newBlockFactory(limit);
+        long uncapped = 0;
+
+        SharedDictionaryReleases.activate(new SharedDictionaryReleases(cap));
+        try {
+            for (int i = 0; i < SharedDictionaryReleases.FLUSH_INTERVAL - 1; i++) {
+                BytesRefVector dictionary = batchedDictionary(factory);
+                uncapped += dictionary.ramBytesUsed();
+                Block page = pageOf(factory, dictionary);
+                ((AbstractBlockRefCounted) dictionary).releaseOwnerReference();
+                page.close();
+                assertThat(factory.breaker().getUsed(), lessThan(cap));
+            }
+        } finally {
+            SharedDictionaryReleases.deactivate();
+        }
+        assertThat("uncapped retention must exceed the limit", uncapped, greaterThan(limit.getBytes()));
+        assertThat(factory.breaker().getUsed(), equalTo(0L));
+    }
+
+    /** A dictionary its owner still holds does not count towards the cap: flushing it would free nothing. */
+    public void testOwnedDictionaryDoesNotCountTowardsCap() {
+        BlockFactory factory = newBlockFactory(ByteSizeValue.ofMb(1));
+        BytesRefVector dictionary = batchedDictionary(factory);
+        SharedDictionaryReleases.activate(new SharedDictionaryReleases(1));
+        try {
+            pageOf(factory, dictionary).close();
+            ((AbstractBlockRefCounted) dictionary).releaseOwnerReference();
+            assertFalse("the page release is still pending", dictionary.isReleased());
+        } finally {
+            SharedDictionaryReleases.deactivate();
+        }
+        assertTrue(dictionary.isReleased());
+    }
+
+    private static BytesRefVector batchedDictionary(BlockFactory factory) {
+        BytesRefArray values = new BytesRefArray(1, factory.bigArrays());
+        values.append(new BytesRef(new byte[256]));
+        BytesRefVector dictionary = factory.newBytesRefArrayVector(values, 1);
+        ((AbstractBlockRefCounted) dictionary).enableBatchedReleases();
+        return dictionary;
+    }
+
+    /** An ordinal page holding its own reference to {@code dictionary}. */
+    private static Block pageOf(BlockFactory factory, BytesRefVector dictionary) {
+        dictionary.incRef();
+        return new OrdinalBytesRefBlock(factory.newIntArrayVector(new int[] { 0 }, 1).asBlock(), dictionary);
+    }
+
+    private static BlockFactory newBlockFactory(ByteSizeValue limit) {
+        BigArrays bigArrays = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, limit).withCircuitBreaking();
         return BlockFactory.builder(bigArrays).breaker(bigArrays.breakerService().getBreaker(CircuitBreaker.REQUEST)).build();
     }
 

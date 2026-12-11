@@ -3080,7 +3080,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                     bufferedInformationalWarningSink(state.buffer),
                     sourceReaderRowLimit(),
                     splitBudget,
-                    state.formatCounters
+                    state.formatCounters,
+                    fileSplit.parquetRowWindowStart(),
+                    fileSplit.parquetRowWindowEnd()
                 );
                 if (fileContext != null) {
                     rangeCtx.setFileContext(fileContext);

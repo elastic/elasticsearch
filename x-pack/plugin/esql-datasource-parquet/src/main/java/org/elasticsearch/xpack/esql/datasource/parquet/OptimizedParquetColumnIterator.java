@@ -338,6 +338,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     @Nullable
     private IntConsumer listColumnSink;
     private long rowsRemainingInGroup;
+    private final long rowWindowStart;
+    private final long rowWindowEnd;
+    /** In-group index where this window starts, or {@code -1} when the group is not one contiguous window. */
+    private long sourceOrigin = -1;
+    private long sourceSpan;
     private long rowsBeforeCurrentGroup;
     private long currentGroupRowsForBudget;
     private boolean exhausted = false;
@@ -530,8 +535,12 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         @Nullable ParquetReaderCounters counters,
         ErrorPolicy errorPolicy,
         @Nullable Consumer<String> warningSink,
-        @Nullable SharedErrorBudget sharedErrorBudget
+        @Nullable SharedErrorBudget sharedErrorBudget,
+        long rowWindowStart,
+        long rowWindowEnd
     ) {
+        this.rowWindowStart = rowWindowStart;
+        this.rowWindowEnd = rowWindowEnd;
         this.errorPolicy = errorPolicy;
         this.warningSink = warningSink;
         this.listCorruptionHandler = new ParquetColumnDecoding.ListCorruptionHandler(
@@ -609,16 +618,18 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         this.listColumnPaths = buildListColumnPaths(columnInfos);
         this.predicateColumnPaths = buildColumnPaths(columnInfos, isPredicateColumn, true);
         this.projectionOnlyColumnPaths = buildColumnPaths(columnInfos, isPredicateColumn, false);
-        this.useTwoPhase = shouldUseTwoPhase(
-            lateMaterialization,
-            storageObject,
-            columnInfos,
-            reader.getRowGroups(),
-            projectedColumnPaths,
-            predicateColumnPaths,
-            projectionOnlyColumnPaths,
-            fileLocation
-        );
+        // A window is a partition of one group. Two-phase decodes the whole group, so it must not run for one.
+        this.useTwoPhase = rowWindowStart < 0
+            && shouldUseTwoPhase(
+                lateMaterialization,
+                storageObject,
+                columnInfos,
+                reader.getRowGroups(),
+                projectedColumnPaths,
+                predicateColumnPaths,
+                projectionOnlyColumnPaths,
+                fileLocation
+            );
         this.prefetchDepthFloor = computePrefetchDepth(reader.getRowGroups(), this.projectedColumnPaths);
         this.prefetchDepth = this.prefetchDepthFloor;
 
@@ -2169,14 +2180,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
 
                 RowRanges currentRowRanges = resolveCurrentRowRanges(block);
-                if (currentRowRanges != null && currentRowRanges.isEmpty()) {
-                    // Close before refilling: try-with-resources would otherwise keep skipped
-                    // reservations live while triggerNextRowGroupPrefetch allocates replacements.
-                    prefetch.close();
-                    releaseHeldGroup();
-                    triggerNextRowGroupPrefetch();
-                    continue;
-                }
+                // An empty column index drops the group even under late materialization: the predicate
+                // cannot match. Checked before the window is applied, so a window does not resurrect it.
+                boolean columnIndexMiss = currentRowRanges != null && currentRowRanges.isEmpty();
                 // When late materialization is active, skip ColumnIndex page filtering — late-mat
                 // handles row-level filtering itself via the survivor mask. Applying both
                 // ColumnIndex RowRanges AND late-mat evaluation causes double-filtering that
@@ -2186,6 +2192,20 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 RowRanges buildRowRanges = lateMaterialization ? null : currentRowRanges;
                 if (buildRowRanges != null && canSynchronizeListRows(rowGroupOrdinal) == false) {
                     buildRowRanges = null;
+                }
+                // The window is a partition, not a predicate. Late materialization still evaluates
+                // every row inside it, and the list-sync null-out above must not drop it.
+                RowRanges window = columnIndexMiss || repeatedProjection() ? null : rowWindowRanges(block.getRowCount());
+                if (window != null) {
+                    buildRowRanges = buildRowRanges == null ? window : buildRowRanges.intersect(window);
+                }
+                if (columnIndexMiss || (buildRowRanges != null && buildRowRanges.isEmpty())) {
+                    // Close before refilling: try-with-resources would otherwise keep skipped
+                    // reservations live while triggerNextRowGroupPrefetch allocates replacements.
+                    prefetch.close();
+                    releaseHeldGroup();
+                    triggerNextRowGroupPrefetch();
+                    continue;
                 }
                 if (syncFallback) {
                     switch (retryOrFailRequiredGroupMiss(prefetch)) {
@@ -2256,10 +2276,29 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     breaker,
                     decodeBudgetOrNoop()
                 );
-                rowsRemainingInGroup = buildRowRanges != null ? buildRowRanges.selectedRowCount() : rowGroup.getRowCount();
+                sourceOrigin = -1;
+                sourceSpan = 0;
+                // A window is a partition: skip to its first selected row even when page pruning left
+                // several ranges inside it. PageColumnReader only drops whole pages, so an unset origin
+                // would emit the prefix of the first kept page (the previous window's tail).
+                if (window != null && buildRowRanges != null) {
+                    sourceOrigin = buildRowRanges.rangeStart(0);
+                    sourceSpan = buildRowRanges.selectedRowCount();
+                    rowsRemainingInGroup = sourceSpan;
+                } else {
+                    rowsRemainingInGroup = buildRowRanges != null ? buildRowRanges.selectedRowCount() : rowGroup.getRowCount();
+                }
                 currentGroupRowsForBudget = rowsRemainingInGroup;
                 triggerNextRowGroupPrefetch();
                 initColumnReaders(buildRowRanges);
+                if (sourceOrigin > 0 && pageColumnReaders != null) {
+                    int skip = (int) sourceOrigin;
+                    for (PageColumnReader pageReader : pageColumnReaders) {
+                        if (pageReader != null) {
+                            pageReader.skipRows(skip);
+                        }
+                    }
+                }
                 if (rowsRemainingInGroup == 0 && validateListExhaustion) {
                     validateListColumnsExhausted();
                 }
@@ -3276,6 +3315,38 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         }
     }
 
+    /** A projected repeated column cannot share a flat row window. */
+    private boolean repeatedProjection() {
+        for (ColumnInfo info : columnInfos) {
+            if (info != null && info.maxRepLevel() > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** The split's row window clipped to this group, or {@code null} when the split reads the group whole. */
+    @Nullable
+    private RowRanges rowWindowRanges(long rowCount) {
+        if (rowWindowStart < 0 || rowCount <= 0) {
+            return null;
+        }
+        long start = Math.min(Math.max(rowWindowStart, 0), rowCount);
+        long end = Math.min(Math.max(rowWindowEnd, 0), rowCount);
+        if (start >= end || start > Integer.MAX_VALUE) {
+            return RowRanges.of(start, start, rowCount);
+        }
+        return RowRanges.of(start, end, rowCount);
+    }
+
+    /** In-group index of the next source row. A window's origin is not {@code rowCount - remaining}. */
+    private int firstSourceRowOfBatch() {
+        if (sourceOrigin >= 0) {
+            return (int) (sourceOrigin + (sourceSpan - rowsRemainingInGroup));
+        }
+        return (int) (reader.getRowGroups().get(rowGroupOrdinal).getRowCount() - rowsRemainingInGroup);
+    }
+
     private void initColumnReaders(RowRanges currentRowRanges) {
         // Close any readers from the previous row group before discarding the array — each reader
         // holds a ref-counted BytesRefVector (the cached dictionary) that must be released here.
@@ -3939,7 +4010,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         int rowsToRead = (int) Math.min(effectiveBatch, rowsRemainingInGroup);
         // Captured before the row counts are subtracted: the in-block index of the first row this
         // batch is about to emit. The row-position injector uses it to compute file-global ids.
-        int firstRowOfBatchInRG = (int) (reader.getRowGroups().get(rowGroupOrdinal).getRowCount() - rowsRemainingInGroup);
+        int firstRowOfBatchInRG = firstSourceRowOfBatch();
 
         boolean useLateMaterialization = lateMaterialization && currentRowGroupTriviallyPasses == false;
         Page result = useLateMaterialization

@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169588
+summary: "ESQL:DS: Read a pruned Parquet row group on more drivers"
+type: enhancement

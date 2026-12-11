@@ -2588,7 +2588,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             resolveErrorPolicy(context.errorPolicy()),
             context.informationalWarningSink(),
             context.sharedErrorBudget(),
-            counters
+            counters,
+            -1,
+            -1
         );
     }
 
@@ -2673,6 +2675,60 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             return null;
         }
         return loadSplitRanges(object, parsed);
+    }
+
+    /**
+     * One cached row group in {@code [rangeStart, rangeEnd)}, counted the same way {@link #filterBlocksByRange}
+     * selects blocks (midpoint, not start). Remote objects are refused: their read path drops row ranges, so a
+     * window there would be emitted once per split. A repeated column is refused because a v1 page header counts
+     * values, not rows. No storage read.
+     */
+    @Override
+    public long cachedSingleRowGroupRows(StorageObject object, long rangeStart, long rangeEnd) {
+        if (object.supportsNativeAsync()) {
+            return -1;
+        }
+        final FooterByteCache.Key cacheKey;
+        try {
+            cacheKey = FooterByteCache.Key.keyFor(object);
+        } catch (Exception e) {
+            return -1;
+        }
+        if (cacheKey == null) {
+            return -1;
+        }
+        ParsedParquetFooter parsed = parsedFooters.get(cacheKey);
+        if (parsed == null) {
+            return -1;
+        }
+        try {
+            ParquetMetadata footer = parsed.metadata();
+            for (ColumnDescriptor column : footer.getFileMetaData().getSchema().getColumns()) {
+                if (column.getMaxRepetitionLevel() > 0) {
+                    return -1;
+                }
+            }
+            BlockMetaData only = null;
+            for (BlockMetaData block : footer.getBlocks()) {
+                long midpoint = block.getStartingPos() + block.getCompressedSize() / 2;
+                if (midpoint >= rangeStart && midpoint < rangeEnd) {
+                    if (only != null) {
+                        return -1;
+                    }
+                    only = block;
+                }
+            }
+            if (only == null) {
+                return -1;
+            }
+            long rows = only.getRowCount();
+            if (rows <= 0 || rows > Integer.MAX_VALUE) {
+                return -1;
+            }
+            return rows;
+        } catch (Exception e) {
+            return -1;
+        }
     }
 
     /**
@@ -3224,7 +3280,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             resolveErrorPolicy(context.errorPolicy()),
             context.informationalWarningSink(),
             context.sharedErrorBudget(),
-            counters
+            counters,
+            context.rowWindowStart(),
+            context.rowWindowEnd()
         );
     }
 
@@ -3284,7 +3342,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         ErrorPolicy errorPolicy,
         @Nullable Consumer<String> warningSink,
         @Nullable SharedErrorBudget sharedErrorBudget,
-        @Nullable ParquetReaderCounters counters
+        @Nullable ParquetReaderCounters counters,
+        long rowWindowStart,
+        long rowWindowEnd
     ) throws IOException {
         if (counters != null) {
             counters.setLateMaterializationEnabled(true);
@@ -3334,7 +3394,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 && filterPredicate == null
                 && pushedExpressions == null
                 && FilterCompat.isFilteringRequired(recordFilter) == false) {
-                return new ParquetCountOnlyIterator(reader, batchSize, rowLimit);
+                return new ParquetCountOnlyIterator(reader, batchSize, rowLimit, rowWindowStart, rowWindowEnd);
             }
             List<Attribute> projectedAttributes = buildProjectedAttributes(projectedColumns, attributes);
 
@@ -3359,7 +3419,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     errorPolicy,
                     warningSink,
                     sharedErrorBudget,
-                    counters
+                    counters,
+                    rowWindowStart,
+                    rowWindowEnd
                 );
             }
             return new ParquetColumnIterator(
@@ -3379,7 +3441,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 declaredTypeColumns,
                 errorPolicy,
                 warningSink,
-                sharedErrorBudget
+                sharedErrorBudget,
+                rowWindowStart,
+                rowWindowEnd
             );
         } catch (Throwable t) {
             reader.close();
@@ -3403,7 +3467,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         ErrorPolicy errorPolicy,
         @Nullable Consumer<String> warningSink,
         @Nullable SharedErrorBudget sharedErrorBudget,
-        @Nullable ParquetReaderCounters counters
+        @Nullable ParquetReaderCounters counters,
+        long rowWindowStart,
+        long rowWindowEnd
     ) {
         if (inputFile instanceof ParquetStorageObjectAdapter == false) {
             throw new ElasticsearchException(
@@ -3428,7 +3494,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             ColumnarRowDropHelper.dropWholeRead(sharedErrorBudget, errorPolicy, fileLocation, rowCount(reader), dropReason);
             // Nothing of this file reaches the page, so nothing is decoded: a zero-limit count-only walk yields no
             // page and owns (and closes) the reader.
-            return new ParquetCountOnlyIterator(reader, batchSize, 0);
+            return new ParquetCountOnlyIterator(reader, batchSize, 0, -1, -1);
         }
 
         // Pass the predicate column names so the metadata preload also batch-fetches dictionary
@@ -3642,7 +3708,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 counters,
                 errorPolicy,
                 warningSink,
-                sharedErrorBudget
+                sharedErrorBudget,
+                rowWindowStart,
+                rowWindowEnd
             );
             // Constructor succeeded — iterator now owns preloadedMetadata. Set the flag after
             // construction so that a throw inside the constructor does not suppress cleanup.
@@ -4968,6 +5036,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         /** Per-column uncompressed byte size for the current row group (0 if unknown). */
         private long[] columnUncompressedBytes;
         private long rowsRemainingInGroup;
+        private final long rowWindowStart;
+        private final long rowWindowEnd;
+        /** In-group index where this window starts, or {@code -1} when the group is read whole. */
+        private long sourceOrigin = -1;
+        private long sourceSpan;
         private long rowsBeforeCurrentGroup;
         private boolean validateListExhaustion;
         private boolean exhausted = false;
@@ -5075,8 +5148,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             Set<String> declaredTypeColumns,
             ErrorPolicy errorPolicy,
             @Nullable Consumer<String> warningSink,
-            @Nullable SharedErrorBudget sharedErrorBudget
+            @Nullable SharedErrorBudget sharedErrorBudget,
+            long rowWindowStart,
+            long rowWindowEnd
         ) {
+            this.rowWindowStart = rowWindowStart;
+            this.rowWindowEnd = rowWindowEnd;
             this.errorPolicy = errorPolicy;
             this.warningSink = warningSink;
             this.listCorruptionHandler = new ParquetColumnDecoding.ListCorruptionHandler(
@@ -5208,9 +5285,15 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             rowGroupOrdinal++;
             pageBatchIndexInRowGroup = 0;
             rowsRemainingInGroup = rowGroup.getRowCount();
+            sourceOrigin = -1;
+            sourceSpan = 0;
+            RowRanges windowRanges = clipToRowWindow();
+            if (rowsRemainingInGroup == 0) {
+                return false;
+            }
 
             if (hasRecordFilter == false) {
-                RowRanges allRows = RowRanges.all(rowsRemainingInGroup);
+                RowRanges pageRanges = windowRanges != null ? windowRanges : RowRanges.all(rowGroup.getRowCount());
                 pageColumnReaders = new PageColumnReader[columnInfos.length];
                 for (int i = 0; i < columnInfos.length; i++) {
                     ColumnInfo ci = columnInfos[i];
@@ -5220,7 +5303,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                             pageReader,
                             ci.descriptor(),
                             ci,
-                            allRows,
+                            pageRanges,
                             coercionWarnings(),
                             warningSink
                         );
@@ -5289,10 +5372,69 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 listColumnReaders = null;
                 columnUncompressedBytes = null;
             }
+            if (sourceOrigin > 0) {
+                if (pageColumnReaders != null) {
+                    int skip = (int) sourceOrigin;
+                    for (PageColumnReader reader : pageColumnReaders) {
+                        if (reader != null) {
+                            reader.skipRows(skip);
+                        }
+                    }
+                } else if (columnReaders != null) {
+                    discardPrefixRows((int) sourceOrigin);
+                }
+            }
             if (rowsRemainingInGroup == 0 && validateListExhaustion) {
                 validateListColumnsExhausted();
             }
             return rowsRemainingInGroup > 0;
+        }
+
+        /**
+         * Clips this group to the split window in physical row coordinates. A page-index filtered
+         * store reports the selected count from {@link PageReadStore#getRowCount()}, so clipping
+         * against that would skip a prefix of the selected sequence, not of the row group.
+         */
+        @Nullable
+        private RowRanges clipToRowWindow() {
+            if (rowWindowStart < 0 || hasListColumns) {
+                return null;
+            }
+            var indexes = rowGroup.getRowIndexes();
+            if (indexes.isPresent()) {
+                int skip = 0;
+                int keep = 0;
+                var it = indexes.get();
+                while (it.hasNext()) {
+                    long physical = it.nextLong();
+                    if (physical < rowWindowStart) {
+                        skip++;
+                    } else if (physical < rowWindowEnd) {
+                        keep++;
+                    } else {
+                        break;
+                    }
+                }
+                if (keep > 0) {
+                    sourceOrigin = skip;
+                    sourceSpan = keep;
+                    rowsRemainingInGroup = keep;
+                } else {
+                    rowsRemainingInGroup = 0;
+                }
+                return null;
+            }
+            long groupRows = rowGroup.getRowCount();
+            long start = Math.min(Math.max(rowWindowStart, 0), groupRows);
+            long end = Math.min(Math.max(rowWindowEnd, 0), groupRows);
+            if (start >= end || start > Integer.MAX_VALUE) {
+                rowsRemainingInGroup = 0;
+                return null;
+            }
+            sourceOrigin = start;
+            sourceSpan = end - start;
+            rowsRemainingInGroup = sourceSpan;
+            return RowRanges.of(start, end, groupRows);
         }
 
         @Override
@@ -5309,7 +5451,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             // synthesise the {@code _rowPosition} block when present in the projection. The
             // baseline path requires hasRecordFilter==false (enforced in the constructor), so
             // rowGroupOrdinal is always the physical block index here.
-            int firstRowOfBatchInRG = (int) (rowGroup.getRowCount() - rowsRemainingInGroup);
+            int firstRowOfBatchInRG = sourceOrigin >= 0
+                ? (int) (sourceOrigin + (sourceSpan - rowsRemainingInGroup))
+                : (int) (rowGroup.getRowCount() - rowsRemainingInGroup);
 
             if (rowDropHelper != null) {
                 rowDropHelper.beginBatch(rowsToRead);
@@ -5428,6 +5572,30 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 if (listReader != null) {
                     listReader.validateExhausted();
                 }
+            }
+        }
+
+        /** Drops the rows before a window on the record-filter path, which has no page reader to skip with. */
+        private void discardPrefixRows(int rows) {
+            int left = rows;
+            while (left > 0) {
+                int count = Math.min(left, batchSize);
+                for (int col = 0; col < columnInfos.length; col++) {
+                    ColumnInfo info = columnInfos[col];
+                    if (info == null || info.isRowPosition() || columnReaders[col] == null) {
+                        continue;
+                    }
+                    Block block = readColumnBlock(
+                        columnReaders[col],
+                        listColumnReaders != null ? listColumnReaders[col] : null,
+                        info,
+                        count,
+                        col,
+                        null
+                    );
+                    block.close();
+                }
+                left -= count;
             }
         }
 

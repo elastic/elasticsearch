@@ -37,13 +37,18 @@ final class ParquetCountOnlyIterator implements CloseableIterator<Page> {
     private final ParquetFileReader reader;
     private final int batchSize;
     private final List<BlockMetaData> rowGroups;
+    private final long rowWindowStart;
+    private final long rowWindowEnd;
 
     private int rowGroupIndex = 0;
     private long rowsRemainingInGroup = 0L;
     private int rowBudget;
 
-    ParquetCountOnlyIterator(ParquetFileReader reader, int batchSize, int rowLimit) {
+    /** {@code rowWindowStart} / {@code rowWindowEnd} clip each group to a split's row window; {@code -1} reads it whole. */
+    ParquetCountOnlyIterator(ParquetFileReader reader, int batchSize, int rowLimit, long rowWindowStart, long rowWindowEnd) {
         this.reader = reader;
+        this.rowWindowStart = rowWindowStart;
+        this.rowWindowEnd = rowWindowEnd;
         this.batchSize = batchSize;
         this.rowBudget = rowLimit;
         this.rowGroups = reader.getRowGroups();
@@ -55,7 +60,8 @@ final class ParquetCountOnlyIterator implements CloseableIterator<Page> {
             return false;
         }
         while (rowsRemainingInGroup == 0L && rowGroupIndex < rowGroups.size()) {
-            rowsRemainingInGroup = rowGroups.get(rowGroupIndex).getRowCount();
+            long rows = rowGroups.get(rowGroupIndex).getRowCount();
+            rowsRemainingInGroup = rowWindowStart < 0 ? rows : Math.max(0L, Math.min(rowWindowEnd, rows) - Math.min(rowWindowStart, rows));
             rowGroupIndex++;
         }
         return rowsRemainingInGroup > 0L;

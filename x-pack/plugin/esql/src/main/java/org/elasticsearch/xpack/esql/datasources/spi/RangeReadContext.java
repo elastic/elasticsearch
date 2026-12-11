@@ -46,6 +46,10 @@ public final class RangeReadContext {
      */
     @Nullable
     private final FormatReadCounters readCounters;
+    /** Inclusive row index inside the one row group this byte range selects, or {@code -1} for the whole group. */
+    private final long rowWindowStart;
+    /** Exclusive row index inside that group, or {@code -1} for the whole group. */
+    private final long rowWindowEnd;
     /**
      * Opaque file-level context, single-writer/single-reader, carried by the owning producer across successive readRange calls.
      */
@@ -151,6 +155,40 @@ public final class RangeReadContext {
         @Nullable SharedErrorBudget sharedErrorBudget,
         @Nullable FormatReadCounters readCounters
     ) {
+        this(
+            projectedColumns,
+            batchSize,
+            rangeStart,
+            rangeEnd,
+            resolvedAttributes,
+            errorPolicy,
+            informationalWarningSink,
+            rowLimit,
+            sharedErrorBudget,
+            readCounters,
+            -1,
+            -1
+        );
+    }
+
+    /**
+     * As the above, plus a row window {@code [rowWindowStart, rowWindowEnd)} inside the one row group the byte
+     * range selects. Both {@code -1}, or an empty window, means the whole group.
+     */
+    public RangeReadContext(
+        List<String> projectedColumns,
+        int batchSize,
+        long rangeStart,
+        long rangeEnd,
+        List<Attribute> resolvedAttributes,
+        ErrorPolicy errorPolicy,
+        @Nullable Consumer<String> informationalWarningSink,
+        int rowLimit,
+        @Nullable SharedErrorBudget sharedErrorBudget,
+        @Nullable FormatReadCounters readCounters,
+        long rowWindowStart,
+        long rowWindowEnd
+    ) {
         this.projectedColumns = projectedColumns;
         this.batchSize = batchSize;
         this.rangeStart = rangeStart;
@@ -161,6 +199,33 @@ public final class RangeReadContext {
         this.rowLimit = rowLimit;
         this.sharedErrorBudget = sharedErrorBudget;
         this.readCounters = readCounters;
+        if (rowWindowStart < 0 || rowWindowEnd <= rowWindowStart) {
+            this.rowWindowStart = -1;
+            this.rowWindowEnd = -1;
+        } else {
+            this.rowWindowStart = rowWindowStart;
+            this.rowWindowEnd = rowWindowEnd;
+        }
+    }
+
+    /** A copy that reads {@code [startInclusive, endExclusive)} of the single row group in this byte range. */
+    public RangeReadContext withRowWindow(long startInclusive, long endExclusive) {
+        RangeReadContext copy = new RangeReadContext(
+            projectedColumns,
+            batchSize,
+            rangeStart,
+            rangeEnd,
+            resolvedAttributes,
+            errorPolicy,
+            informationalWarningSink,
+            rowLimit,
+            sharedErrorBudget,
+            readCounters,
+            startInclusive,
+            endExclusive
+        );
+        copy.fileContext = fileContext;
+        return copy;
     }
 
     public List<String> projectedColumns() {
@@ -204,6 +269,16 @@ public final class RangeReadContext {
 
     public int rowLimit() {
         return rowLimit;
+    }
+
+    /** Inclusive row index of the window inside the selected row group, or {@code -1} when the split is the whole group. */
+    public long rowWindowStart() {
+        return rowWindowStart;
+    }
+
+    /** Exclusive row index of the window, or {@code -1} when the split is the whole group. */
+    public long rowWindowEnd() {
+        return rowWindowEnd;
     }
 
     @Nullable

@@ -367,7 +367,11 @@ public class Top extends AggregateFunction
 
     @Override
     public DataType dataType() {
-        return outputField() == null ? field().dataType().noText() : outputField().dataType().noText();
+        // A NULL-typed output field (e.g. a field nullified by unmapped_fields="nullify") makes TOP evaluate to null.
+        // Keep the type of the aggregated field so the result has a usable type instead of NULL.
+        return outputField() == null || DataType.isNull(outputField().dataType())
+            ? field().dataType().noText()
+            : outputField().dataType().noText();
     }
 
     @Override

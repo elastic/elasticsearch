@@ -26,7 +26,9 @@ import java.util.function.Consumer;
  * attribute. The counter trips for different reasons even if the underlying reason is "too much memory usage". Aggregating them together
  * results in losing the ability to understand where the underlying issue is (too much field data, too many concurrent requests, too large
  * concurrent requests?). As a result we advise in aggregations queries not to "aggregate away" the type attribute so that you treat each
- * circuit breaker as a separate counter.
+ * circuit breaker as a separate counter. The trip counter also carries the bounded {@code es_breaker_category} of the charge that
+ * tripped the breaker (see {@link org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker#categoryFor(String)}), so that trips
+ * can be attributed to the feature that made the charge.
  *
  * <p>In addition to {@link #ES_BREAKER_TRIP_COUNT_TOTAL}, this class exposes:
  * <ul>

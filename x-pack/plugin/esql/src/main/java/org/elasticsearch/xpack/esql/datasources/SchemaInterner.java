@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.action.ExternalPlanningReservation;
-import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 
@@ -51,7 +50,7 @@ public final class SchemaInterner {
     private long retained;
     private long extraCharged;
 
-    private final Map<ColumnKey, DatasetField> columns = new HashMap<>();
+    private final Map<DatasetField, DatasetField> columns = new HashMap<>();
     private final Map<List<DatasetField>, List<DatasetField>> shapes = new HashMap<>();
     private final Map<ColumnMapping, ColumnMapping> mappings = new HashMap<>();
     private final Map<List<DatasetField>, ExternalSchema> schemas = new HashMap<>();
@@ -99,8 +98,8 @@ public final class SchemaInterner {
     }
 
     /**
-     * Returns the canonical attribute list for {@code raw}: each column is the first instance kept for its key
-     * (name, type, nullability), and the sequence itself is the first list kept
+     * Returns the canonical attribute list for {@code raw}: each column is the first instance kept that equals it,
+     * and the sequence itself is the first list kept
      * for that series of instances.
      */
     public synchronized List<DatasetField> canonicalize(List<DatasetField> raw) {
@@ -151,13 +150,12 @@ public final class SchemaInterner {
     }
 
     private DatasetField internColumn(DatasetField raw) {
-        ColumnKey key = new ColumnKey(raw.name(), raw.dataType(), raw.nullable());
-        DatasetField existing = columns.get(key);
+        DatasetField existing = columns.get(raw);
         if (existing != null) {
             return existing;
         }
         retain(HeapEstimates.columnBytes(raw.name().length()));
-        columns.put(key, raw);
+        columns.put(raw, raw);
         return raw;
     }
 
@@ -188,6 +186,4 @@ public final class SchemaInterner {
         extraCharged += charge;
         retained += cost;
     }
-
-    private record ColumnKey(String name, DataType type, boolean nullable) {}
 }

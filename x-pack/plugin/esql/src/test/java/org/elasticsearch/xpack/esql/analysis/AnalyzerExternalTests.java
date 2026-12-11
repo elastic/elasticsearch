@@ -18,8 +18,10 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -800,7 +802,7 @@ public class AnalyzerExternalTests extends ESTestCase {
      * One dataset read twice in one query: the two relations share their attributes.
      */
     public void testSameDatasetTwiceSharesAttributes() {
-        LogicalPlan analyzed = analyzeUnionOf("sales", "sales");
+        LogicalPlan analyzed = analyzeUnionOf("sales");
 
         List<ExternalRelation> relations = new ArrayList<>();
         analyzed.forEachDown(ExternalRelation.class, relations::add);
@@ -813,36 +815,42 @@ public class AnalyzerExternalTests extends ESTestCase {
     }
 
     /**
-     * One read of each of {@code first} and {@code second}, both with columns {@code id} and {@code name}, under one
-     * {@link UnionAll}, analyzed.
+     * DESCRIBE reports a column that both reads of one dataset have as that dataset's column.
      */
-    private LogicalPlan analyzeUnionOf(String first, String second) {
+    public void testDescribeSameDatasetTwice() {
+        LogicalPlan analyzed = analyzeUnionOf("sales");
+
+        Map<NameId, ColumnDescription> descriptions = ColumnDescription.collect(analyzed, List.of(), FoldContext.small());
+
+        for (Attribute column : analyzed.output()) {
+            assertThat(descriptions.get(column.id()).origin(), equalTo("dataset"));
+            assertThat(descriptions.get(column.id()).field(), equalTo(column.name()));
+        }
+    }
+
+    /**
+     * Two reads of {@code dataset}, with columns {@code id} and {@code name}, under one {@link UnionAll}, analyzed.
+     */
+    private LogicalPlan analyzeUnionOf(String dataset) {
         assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
-        Map<String, Object> firstConfig = datasetConfig(first);
-        Map<String, Object> secondConfig = datasetConfig(second);
-        Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
-        for (Map<String, Object> config : List.of(firstConfig, secondConfig)) {
-            sources.put(
+        Map<String, Object> config = Map.of("format", "csv", ExternalSourceResolver.DATASET_CONTEXT_KEY, Map.of("dataset", dataset));
+        ExternalSourceResolution resolution = new ExternalSourceResolution(
+            Map.of(
                 new ExternalSourceSpec(S3_PATH, config),
                 resolvedSourceWith(List.of(datasetColumn("id", LONG, false), datasetColumn("name", KEYWORD, false)))
-            );
-        }
-        ExternalSourceResolution resolution = new ExternalSourceResolution(sources);
+            )
+        );
         LogicalPlan plan = TEST_PARSER.parseQuery("FROM sales")
             .transformUp(
                 UnresolvedRelation.class,
                 r -> new UnionAll(
                     r.source(),
-                    List.of(externalRelation(r.source(), firstConfig, first), externalRelation(r.source(), secondConfig, second)),
+                    List.of(externalRelation(r.source(), config, dataset), externalRelation(r.source(), config, dataset)),
                     List.of()
                 )
             );
 
         return analyzer().externalSourceResolution(resolution).buildAnalyzer().analyze(plan);
-    }
-
-    private static Map<String, Object> datasetConfig(String dataset) {
-        return Map.of("format", "csv", ExternalSourceResolver.DATASET_CONTEXT_KEY, Map.of("dataset", dataset));
     }
 
     public void testDatasetFieldsAsAttributes() {

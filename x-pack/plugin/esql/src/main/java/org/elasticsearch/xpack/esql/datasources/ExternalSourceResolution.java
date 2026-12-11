@@ -54,9 +54,8 @@ public record ExternalSourceResolution(Map<ExternalSourceSpec, ResolvedSource> r
         }
 
         /**
-         * Reads of one dataset share these attributes, as they did when the reader's attributes went straight into the
-         * plan: DESCRIBE's dataset provenance ({@code ColumnSemantics#datasetColumns}) still matches merged branches by
-         * attribute identity. Temporary; see https://github.com/elastic/esql-planning/issues/3005.
+         * Reads of one dataset share these attributes because DESCRIBE's dataset provenance
+         * ({@code ColumnSemantics#datasetColumns}) matches merged branches by attribute identity. Temporary.
          */
         public ResolvedSource(
             ExternalSourceMetadata metadata,

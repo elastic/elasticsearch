@@ -790,6 +790,20 @@ public class CloneSnapshotIT extends AbstractSnapshotIntegTestCase {
         assertEquals(getSnapshot(repoName, cloneName).state(), SnapshotState.SUCCESS);
     }
 
+    /// Exercises a specific scenario where numeric `ShardGenerations` from a pre-7.6 repository were interpreted as UUID generations.
+    ///
+    /// The bug was that snapshot finalization puts `ShardGenerations` in its output [RepositoryData] even if numeric, but clones treat
+    /// the presence of `ShardGenerations` as an indication that they're UUID-based. It'd be better not to make the bogus `ShardGenerations`
+    /// in the first place, but this is a bigger change, see #169429.
+    ///
+    /// To get this to happen requires:
+    ///
+    /// 1. a snapshot finalizes in a pre-7.6 repository, creating a [RepositoryData] with fake `ShardGenerations`.
+    /// 2. a delete fails to update the [RepositoryData], leaving it unchanged
+    /// 3. a clone decides to start with UUID-based shard generations based on this bogus [RepositoryData].
+    ///
+    /// All three have to happen back-to-back, or else the [RepositoryData] goes through the [BlobStoreRepository] cache which (correctly)
+    /// strips the `ShardGenerations` out.
     public void testQueuedCloneUsesNumericGenerationAfterFailedDelete() throws Exception {
         final String masterNode = internalCluster().startMasterOnlyNode(LARGE_SNAPSHOT_POOL_SETTINGS);
         final String dataNode = internalCluster().startDataOnlyNode();

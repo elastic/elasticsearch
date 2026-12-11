@@ -62,3 +62,28 @@ teardown:
   - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.datasets: { type: keyword, ignore_above: 2048 } }
   - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.data_sources: { type: keyword, ignore_above: 2048 } }
   - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.views: { type: keyword, ignore_above: 2048 } }
+
+---
+"Time range filter and view settings are mapped under esql":
+  - do:
+      index:
+        index: logs-elasticsearch.querylog-default
+        op_type: create
+        refresh: true
+        body:
+          "@timestamp": "2026-12-03T00:00:00Z"
+          elasticsearch.querylog.esql.time_range_filter.from: "2026-12-02T00:00:00.000Z"
+          elasticsearch.querylog.esql.time_range_filter.to: "2026-12-03T00:00:00.000Z"
+          elasticsearch.querylog.esql.view_settings: { "my_view": { "unmapped_fields": "NULLIFY" } }
+
+  - do:
+      indices.get_data_stream:
+        name: logs-elasticsearch.querylog-default
+  - set: { data_streams.0.indices.0.index_name: idx }
+
+  - do:
+      indices.get_mapping:
+        index: logs-elasticsearch.querylog-default
+  - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.time_range_filter.properties.from: { type: date } }
+  - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.time_range_filter.properties.to: { type: date } }
+  - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.view_settings: { type: flattened, ignore_above: 256 } }

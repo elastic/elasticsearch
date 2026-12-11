@@ -1,5 +1,5 @@
 env:
-  JAVA_EA_VERSION: "${JAVA_EA_VERSION:-27}"
+  JAVA_EA_VERSION: "${JAVA_EA_VERSION:-next}"
   EXTRA_GRADLE_ARGS: "${EXTRA_GRADLE_ARGS:---continue}"
 
 steps:

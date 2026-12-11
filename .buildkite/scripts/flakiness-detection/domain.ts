@@ -247,7 +247,7 @@ export const DEFAULT_AGENT_CONFIG: AgentConfig = {
 // ---------------------------------------------------------------------------
 
 /** Makes proven flakiness fail every PR build; BLOCKING_LABELS is then a no-op. */
-export const BLOCK_ALL_PRS = false;
+export const BLOCK_ALL_PRS = true;
 
 /**
  * PR labels that make flakiness detection blocking. A team opts in by adding its GitHub label here.
@@ -256,6 +256,61 @@ export const BLOCKING_LABELS: readonly string[] = [
   "Team:Core/Infra",
   "Team:Distributed",
 ];
+
+export interface NonBlockingTest {
+  /** Fully qualified class name, matched exactly against the JUnit `classname` attribute. */
+  className: string;
+  /** Without it, the entry covers every method of the class. */
+  method?: string;
+  /** Why the entry exists; shown in the annotation's table, so one line without `|`. */
+  reason: string;
+}
+
+/**
+ * Tests whose failures never fail the build, for any reason, including a detection bug nobody understands
+ * yet. Their failures are counted as exempted rather than real, so a job whose only failures are exempted is
+ * never `flaky_detected`, and nothing about blocking has to know about this list.
+ *
+ * Remove an entry once the test survives repeated runs.
+ */
+export const NON_BLOCKING_TESTS: readonly NonBlockingTest[] = [
+  {
+    className: "org.elasticsearch.search.aggregations.metrics.TopHitsIT",
+    method: "testSortOnFieldMappedInOneIndexWithIncompatibleUnmappedType",
+    reason:
+      "Creates `top_hits_sort_mapped` and `top_hits_sort_unmapped` in a suite-scoped cluster and never deletes them, so every repeat fails because they already exist.",
+  },
+  {
+    className: "org.elasticsearch.xpack.rank.rrf.RRFRankCoordinatorCanMatchIT",
+    method: "testCanMatchCoordinator",
+    reason: "Creates `time_index` in a suite-scoped cluster and never deletes it, so every repeat fails because it already exists.",
+  },
+  {
+    className: "org.elasticsearch.search.aggregations.metrics.StatsIT",
+    method: "testScriptCaching",
+    reason: "Creates `cache_test_idx` in a suite-scoped cluster and never deletes it, so every repeat fails because it already exists.",
+  },
+  {
+    className: "org.elasticsearch.compute.operator.FailureCollectorTests",
+    method: "testTransportExceptions",
+    reason: "Asserts transport address port 1, which only the first iteration gets from ESTestCase's static port counter.",
+  },
+];
+
+/**
+ * The {@link NON_BLOCKING_TESTS} entry covering a test, if any. `method` is the seed-stripped testcase name; an
+ * entry's `method` also matches its parameterised variants (`testFoo {p0=x}`), but not another method sharing
+ * its prefix (`testFooBar`).
+ */
+export function findNonBlockingTest(
+  className: string,
+  method: string,
+  list: readonly NonBlockingTest[] = NON_BLOCKING_TESTS
+): NonBlockingTest | undefined {
+  return list.find(
+    (e) => e.className === className && (e.method === undefined || method === e.method || method.startsWith(`${e.method} {`))
+  );
+}
 
 /**
  * The exit code the analyze step uses to report proven flakiness, and the only one never-fail.sh

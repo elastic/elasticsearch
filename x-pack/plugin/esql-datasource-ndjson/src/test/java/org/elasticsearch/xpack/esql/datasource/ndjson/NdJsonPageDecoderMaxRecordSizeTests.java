@@ -11,6 +11,7 @@ import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -23,6 +24,7 @@ import org.junit.Before;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -37,8 +39,10 @@ import java.util.List;
  *   <li><b>Strict:</b> an oversized record fails with a {@code record exceeds [N]} message.</li>
  *   <li><b>Lenient byte-array:</b> the oversized record is dropped and decoding continues, without compacting
  *       the buffer (so later rows keep their file offsets — see {@code NdJsonPageIteratorTests}).</li>
- *   <li><b>Lenient streaming:</b> there is no cheap resumption point, so the read truncates at the oversized
- *       record (matching the segmentator) and flags {@link NdJsonPageDecoder#truncated()}.</li>
+ *   <li><b>Lenient streaming, line within the chunk buffer:</b> the line is whole in memory, so it is dropped and
+ *       decoding continues, as on the byte-array path ({@link NdJsonPageDecoder#capDropped()}).</li>
+ *   <li><b>Lenient streaming, line longer than the chunk buffer:</b> there is no resumption point, so the read
+ *       truncates at the line and flags {@link NdJsonPageDecoder#truncated()}.</li>
  * </ul>
  */
 public class NdJsonPageDecoderMaxRecordSizeTests extends ESTestCase {
@@ -134,40 +138,152 @@ public class NdJsonPageDecoderMaxRecordSizeTests extends ESTestCase {
                 page.releaseBlocks();
             }
             assertFalse("byte-array drop is resumable, not a truncation", decoder.truncated());
+            assertWarnings(
+                "Some rows in [test] cannot be read; skipping them",
+                "record exceeds [" + ByteSizeValue.ofBytes(cap) + "]; skipped"
+            );
             assertNull("stream fully drained", decoder.decodePage());
         }
         assertEquals("dropped row must not count toward rowsEmitted (totalRowCount-- on drop)", 2L, counters.snapshot().rowsEmitted());
     }
 
-    public void testLenientStreamingTruncatesAtOversizedRecord() throws IOException {
+    public void testLenientStreamingDropsOversizedAndContinues() throws IOException {
         int cap = 16;
-        // r1 "{\"id\":1}\n" = 9 bytes; r2's opening brace is at byte 9. The record anchor is the offset just
-        // past that brace (10), matching the byte-array offset convention pinned in NdJsonPageIteratorTests.
-        long expectedTruncationAnchor = "{\"id\":1}\n".length() + 1;
         byte[] data = ndjson("{\"id\":1}", "{\"id\":2,\"text\":\"" + "x".repeat(cap) + "\"}", "{\"id\":3}");
+        try (NdJsonPageDecoder decoder = streamingDecoder(data, ErrorPolicy.LENIENT)) {
+            decoder.setMaxRecordBytes(cap);
+            assertTrue(decoder.capEnforced());
+            Page page = decoder.decodePage();
+            assertNotNull(page);
+            try {
+                assertEquals("oversized record dropped, surrounding rows kept", 2, page.getPositionCount());
+            } finally {
+                page.releaseBlocks();
+            }
+            assertFalse("a line within the chunk is skipped, not a truncation", decoder.truncated());
+            assertTrue("the drop keeps the scan out of the stats cache", decoder.capDropped());
+            assertWarnings(
+                "Some rows in [test] cannot be read; skipping them",
+                "record exceeds [" + ByteSizeValue.ofBytes(cap) + "]; skipped"
+            );
+            assertNull("stream fully drained", decoder.decodePage());
+        }
+        assertEquals("dropped row must not count toward rowsEmitted", 2L, counters.snapshot().rowsEmitted());
+    }
+
+    public void testLenientStreamingDropsFirstOversizedRecord() throws IOException {
+        int cap = 16;
+        byte[] data = ndjson("{\"id\":1,\"text\":\"" + "x".repeat(cap) + "\"}", "{\"id\":2}");
         try (NdJsonPageDecoder decoder = streamingDecoder(data, ErrorPolicy.LENIENT)) {
             decoder.setMaxRecordBytes(cap);
             Page page = decoder.decodePage();
             assertNotNull(page);
             try {
-                assertEquals("only rows before the oversized record are emitted", 1, page.getPositionCount());
+                assertEquals(1, page.getPositionCount());
             } finally {
                 page.releaseBlocks();
             }
-            assertTrue("streaming read truncates at the oversized record", decoder.truncated());
-            assertEquals("truncation anchor is the oversized record's file offset", expectedTruncationAnchor, decoder.truncatedAtByte());
-            assertNull("no further pages after truncation", decoder.decodePage());
+            assertFalse(decoder.truncated());
+            assertTrue(decoder.capDropped());
+            assertWarnings(
+                "Some rows in [test] cannot be read; skipping them",
+                "record exceeds [" + ByteSizeValue.ofBytes(cap) + "]; skipped"
+            );
         }
-        assertEquals("only the pre-truncation row counts toward rowsEmitted", 1L, counters.snapshot().rowsEmitted());
     }
 
-    public void testLenientStreamingTruncatesWhenFirstRecordOversized() throws IOException {
+    /** The skip must hold across chunk boundaries: oversized lines that fit a chunk are dropped wherever they fall. */
+    public void testLenientStreamingDropsOversizedLinesAcrossChunks() throws IOException {
         int cap = 16;
-        byte[] data = ndjson("{\"id\":1,\"text\":\"" + "x".repeat(cap) + "\"}", "{\"id\":2}");
+        int records = 40;
+        String[] lines = new String[records];
+        for (int i = 0; i < records; i++) {
+            lines[i] = i % 3 == 1 ? "{\"id\":" + i + ",\"text\":\"" + "x".repeat(cap) + "\"}" : "{\"id\":" + i + "}";
+        }
+        byte[] data = ndjson(lines);
+        List<Integer> expected = new ArrayList<>();
+        for (int i = 0; i < records; i++) {
+            if (i % 3 != 1) {
+                expected.add(i);
+            }
+        }
+        List<Integer> emitted = new ArrayList<>();
         try (NdJsonPageDecoder decoder = streamingDecoder(data, ErrorPolicy.LENIENT)) {
+            decoder.setChunkSizeForTesting(64);
             decoder.setMaxRecordBytes(cap);
-            assertNull("first record oversized: no rows emitted, immediate truncation", decoder.decodePage());
+            Page page;
+            while ((page = decoder.decodePage()) != null) {
+                IntBlock ids = page.getBlock(0);
+                for (int p = 0; p < page.getPositionCount(); p++) {
+                    emitted.add(ids.getInt(ids.getFirstValueIndex(p)));
+                }
+                page.releaseBlocks();
+            }
+            assertFalse(decoder.truncated());
+            assertTrue(decoder.capDropped());
+        }
+        assertEquals(expected, emitted);
+    }
+
+    /**
+     * A line longer than the cap with no terminator inside the chunk buffer cannot be held, so the read stops there
+     * before any parser sees it. Rows before it are kept and the truncation is flagged, as for a record the parser
+     * measured itself.
+     */
+    public void testLenientStreamingTruncatesAtLineLongerThanBuffer() throws IOException {
+        int cap = 16;
+        byte[] data = ndjson("{\"id\":1}", "{\"id\":2,\"text\":\"" + "x".repeat(4 * cap) + "\"}", "{\"id\":3}");
+        try (NdJsonPageDecoder decoder = streamingDecoder(data, ErrorPolicy.LENIENT)) {
+            decoder.setChunkSizeForTesting(8);
+            decoder.setMaxRecordBytes(cap);
+            Page page = decoder.decodePage();
+            assertNotNull(page);
+            try {
+                assertEquals("only the row before the oversized line is emitted", 1, page.getPositionCount());
+            } finally {
+                page.releaseBlocks();
+            }
             assertTrue(decoder.truncated());
+            assertNull("no further pages after truncation", decoder.decodePage());
+        }
+    }
+
+    public void testStrictThrowsAtLineLongerThanBuffer() throws IOException {
+        int cap = 16;
+        byte[] data = ndjson("{\"id\":1}", "{\"id\":2,\"text\":\"" + "x".repeat(4 * cap) + "\"}");
+        try (NdJsonPageDecoder decoder = streamingDecoder(data, ErrorPolicy.STRICT)) {
+            decoder.setChunkSizeForTesting(8);
+            decoder.setMaxRecordBytes(cap);
+            IOException ex = expectThrows(IOException.class, () -> consumeAll(decoder));
+            assertThat(ex.getMessage(), Matchers.containsString("record exceeds [" + ByteSizeValue.ofBytes(cap) + "]"));
+        }
+    }
+
+    public void testStreamingPaddingAfterRecordDoesNotCountTowardsRecordSize() throws IOException {
+        int cap = 16;
+        for (ErrorPolicy policy : new ErrorPolicy[] { ErrorPolicy.STRICT, ErrorPolicy.LENIENT }) {
+            byte[] data = ndjson(
+                "{\"id\":1}" + " ".repeat(8 * cap),
+                "{\"id\":2}",
+                "\t".repeat(8 * cap) + "{\"id\":3}" + " ".repeat(8 * cap)
+            );
+            try (NdJsonPageDecoder decoder = streamingDecoder(data, policy)) {
+                decoder.setChunkSizeForTesting(8);
+                decoder.setMaxRecordBytes(cap);
+                Page page = decoder.decodePage();
+                assertNotNull(page);
+                try {
+                    assertEquals(policy.toString(), 3, page.getPositionCount());
+                    IntBlock ids = page.getBlock(0);
+                    assertEquals(1, ids.getInt(0));
+                    assertEquals(2, ids.getInt(1));
+                    assertEquals(3, ids.getInt(2));
+                } finally {
+                    page.releaseBlocks();
+                }
+                assertFalse(decoder.truncated());
+                assertFalse(decoder.capDropped());
+            }
         }
     }
 

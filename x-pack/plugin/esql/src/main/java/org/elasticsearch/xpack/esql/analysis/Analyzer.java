@@ -96,6 +96,7 @@ import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.datasources.ExternalMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSpec;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.eql.EqlPageConverter;
 import org.elasticsearch.xpack.esql.expression.NamedExpressions;
 import org.elasticsearch.xpack.esql.expression.Order;
@@ -791,6 +792,20 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         return list;
     }
 
+    /**
+     * The attributes a query plans with for a dataset's columns, one per top-level field, in order: the dataset counterpart
+     * of {@link #mappingAsAttributes}. A field's children are not mapped yet.
+     */
+    public static List<Attribute> datasetFieldsAsAttributes(Source source, List<DatasetField> fields) {
+        List<Attribute> attributes = new ArrayList<>(fields.size());
+        for (DatasetField field : fields) {
+            Nullability nullability = field.nullable() ? Nullability.TRUE : Nullability.FALSE;
+            // Not synthetic: dataset columns are user-addressable, and name resolution skips synthetic attributes.
+            attributes.add(new ReferenceAttribute(source, null, field.name(), field.dataType(), nullability, null, false));
+        }
+        return attributes;
+    }
+
     private static FieldAttribute fieldAttribute(Source source, String parentName, String name, EsField field, boolean synthetic) {
         if (field instanceof UnsupportedEsField uef) {
             return UnsupportedAttribute.ofUnsupportedType(source, name, uef);
@@ -1127,7 +1142,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
 
             var metadata = resolvedSource.metadata();
-            MetadataBindResult bindResult = bindMetadataFields(plan, metadata.schema(), context);
+            MetadataBindResult bindResult = bindMetadataFields(plan, resolvedSource.attributes(), context);
             ExternalRelation relation = new ExternalRelation(
                 plan.source(),
                 tablePath,

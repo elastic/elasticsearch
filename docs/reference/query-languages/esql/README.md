@@ -10,6 +10,7 @@ This README covers how the ES|QL docs are structured, what's hand-written vs. au
 - [Add a new function](#add-a-new-function)
 - [Add version metadata](#add-version-metadata)
 - [Publish your docs](#publish-your-docs)
+- If you add a cluster setting, see [Settings](#settings)
 
 **Promoting an existing command or function to GA:**
 - [Promote a feature to GA](#promote-a-feature-to-ga)
@@ -428,7 +429,9 @@ To regenerate everything for all functions and operators in a module:
 
 ### Settings
 
-Query settings (see [SET](directives/set.md)) are documented in [`_snippets/generated/x-pack-esql/commands/settings/`](https://github.com/elastic/elasticsearch/tree/main/docs/reference/query-languages/esql/_snippets/generated/x-pack-esql/commands/settings). To regenerate, run `QuerySettingsTests` in the `x-pack/plugin/esql` module. The "Can also be set in" list of each setting (request body, cluster setting, view definition) is generated from the setting declarations. The versions that introduced those places are not part of the declarations, so they are constants in `DocsV3Support.SettingsDocsSupport`, next to the one setting that joined the request body late. The general description of the places in [`_snippets/commands/layout/set.md`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/_snippets/commands/layout/set.md) deliberately states no versions, so that they are kept in one place. Markdown docs and the table of contents only include non-snapshot settings; Kibana definitions are generated for all settings, with snapshot-only ones carrying `"snapshotOnly": true`.
+**Query settings** (see [SET](directives/set.md)) are documented in [`_snippets/generated/x-pack-esql/commands/settings/`](https://github.com/elastic/elasticsearch/tree/main/docs/reference/query-languages/esql/_snippets/generated/x-pack-esql/commands/settings). To regenerate, run `QuerySettingsTests` in the `x-pack/plugin/esql` module. The "Can also be set in" list of each setting (request body, cluster setting, view definition) is generated from the setting declarations. The versions that introduced those places are not part of the declarations, so they are constants in `DocsV3Support.SettingsDocsSupport`, next to the one setting that joined the request body late. The general description of the places in [`_snippets/commands/layout/set.md`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/_snippets/commands/layout/set.md) deliberately states no versions, so that they are kept in one place. Markdown docs and the table of contents only include non-snapshot settings; Kibana definitions are generated for all settings, with snapshot-only ones carrying `"snapshotOnly": true`.
+
+**Cluster settings** are documented in [`docs/reference/elasticsearch/configuration-reference/esql-settings.yml`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/elasticsearch/configuration-reference/esql-settings.yml), which [`esql-settings.md`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/elasticsearch/configuration-reference/esql-settings.md) includes. That page is the configuration-reference definition: what the setting does, that it is dynamic, its default, and its allowed range. Feature pages (command layouts, limitations) should not restate those facts; they can describe task-level behavior and link the setting. Mark `serverless: unavailable` unless users can actually change the setting on serverless. For more information about this YML file, see the [automated settings](https://github.com/elastic/docs-builder/blob/main/docs/syntax/automated_settings.md) schema.
 
 ### Time series implicit conversions
 

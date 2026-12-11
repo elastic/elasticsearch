@@ -16,6 +16,7 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
@@ -1133,6 +1134,136 @@ public class ExternalSliceQueueTests extends ESTestCase {
         failed.setRefill((cont, cancelled, listener) -> listener.onFailure(new RuntimeException("slot failed")));
         assertNotNull(failureOf(failed.refill(() -> false)));
         assertEquals(1, closedOnFailure.get());
+    }
+
+    public void testAppendedPagesRecordRefillScanStats() {
+        ExternalPlanningIo io = new ExternalPlanningIo();
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "csv", "s3://bucket/*.csv"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        ListingContinuation cont = new ListingContinuation(seed, new ListingResume("tok-1", 0, 0), io);
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(fileSplit("s3://bucket/p1.csv")), cont);
+
+        FileSplit knownChild = new FileSplit("test", StoragePath.of("s3://bucket/p2a.csv"), 0, 256, "csv", Map.of(), Map.of());
+        FileSplit unknownChild = new FileSplit("test", StoragePath.of("s3://bucket/p2b.csv"), 0, -1, "csv", Map.of(), Map.of());
+        CoalescedSplit coalesced = new CoalescedSplit("test", List.of(knownChild, unknownChild));
+        assertEquals(-1L, coalesced.estimatedSizeInBytes());
+        SplitDiscoveryResult page2 = new SplitDiscoveryResult(List.of(coalesced), 2, false, 0L, null, null, List.of()).withResume(
+            new ListingResume("tok-2", 2, 2)
+        );
+
+        FileSplit page3Split = new FileSplit("test", StoragePath.of("s3://bucket/p3.csv"), 0, 512, "csv", Map.of(), Map.of());
+        // filesScanned == 0 proves appendPage uses result.filesScanned() directly without fileCount(page) fallback.
+        SplitDiscoveryResult page3 = new SplitDiscoveryResult(List.of(page3Split), 0, false, 0L, null, null, List.of());
+
+        AtomicInteger calls = new AtomicInteger();
+        queue.setRefill((c, cancelled, listener) -> listener.onResponse(calls.getAndIncrement() == 0 ? page2 : page3));
+
+        assertNotNull(queue.nextSplit());
+        assertNull(queue.nextSplit());
+        assertTrue(queue.refill(() -> false).isDone());
+        assertSame(coalesced, queue.nextSplit());
+        assertNull(queue.nextSplit());
+        assertTrue(queue.refill(() -> false).isDone());
+        assertSame(page3Split, queue.nextSplit());
+
+        assertEquals(new ExternalPlanningIo.RefillScanStats(2, 3, 768L), io.snapshotAndResetRefillScanStats());
+        assertEquals(new ExternalPlanningIo.RefillScanStats(0, 0, 0L), io.snapshotAndResetRefillScanStats());
+    }
+
+    public void testAppendPageComputesRefillStatsOutsideQueueLock() throws Exception {
+        ExternalPlanningIo io = new ExternalPlanningIo();
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "csv", "s3://bucket/*.csv"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        ListingContinuation cont = new ListingContinuation(seed, new ListingResume("tok-1", 0, 0), io);
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(fileSplit("s3://bucket/p1.csv")), cont, 1, 0);
+
+        AtomicBoolean armed = new AtomicBoolean();
+        CountDownLatch enteredSum = new CountDownLatch(1);
+        CountDownLatch releaseSum = new CountDownLatch(1);
+        CountDownLatch driverClaimed = new CountDownLatch(1);
+        AtomicBoolean heldLockDuringSum = new AtomicBoolean();
+        AtomicBoolean releaseTimedOut = new AtomicBoolean();
+        AtomicReference<ExternalSplit> claimed = new AtomicReference<>();
+        FileSplit baseSplit = fileSplit("s3://bucket/p2.csv");
+        ExternalSplit blockingSizeSplit = new ExternalSplit() {
+            @Override
+            public String sourceType() {
+                return baseSplit.sourceType();
+            }
+
+            @Override
+            public long estimatedSizeInBytes() {
+                if (armed.get()) {
+                    heldLockDuringSum.set(queue.holdsLockForTest());
+                    enteredSum.countDown();
+                    try {
+                        releaseTimedOut.set(releaseSum.await(30, TimeUnit.SECONDS) == false);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return baseSplit.estimatedSizeInBytes();
+            }
+
+            @Override
+            public void writeTo(org.elasticsearch.common.io.stream.StreamOutput out) {}
+
+            @Override
+            public String getWriteableName() {
+                return baseSplit.getWriteableName();
+            }
+        };
+        CoalescedSplit coalesced = new CoalescedSplit("test", List.of(blockingSizeSplit));
+        SplitDiscoveryResult page2 = new SplitDiscoveryResult(List.of(coalesced), 1, false, 0L, null, null, List.of());
+        armed.set(true);
+
+        queue.setRefill((c, cancelled, listener) -> listener.onResponse(page2));
+
+        AtomicReference<Exception> refillFailure = new AtomicReference<>();
+        Thread refillThread = new Thread(() -> {
+            try {
+                queue.refill(() -> false).addListener(ActionListener.wrap(v -> {}, refillFailure::set));
+            } catch (Exception e) {
+                refillFailure.set(e);
+            }
+        }, "test-refill");
+        Thread claimThread = new Thread(() -> {
+            claimed.set(queue.nextSplit());
+            driverClaimed.countDown();
+        }, "test-claim");
+        refillThread.start();
+        try {
+            assertTrue("refill must enter sumPreCoalesceSplits", enteredSum.await(30, TimeUnit.SECONDS));
+            assertFalse("sumPreCoalesceSplits must not hold queue lock", heldLockDuringSum.get());
+            claimThread.start();
+            assertTrue(
+                "driver must claim page-1 split while sumPreCoalesceSplits runs outside queue lock",
+                driverClaimed.await(30, TimeUnit.SECONDS)
+            );
+            assertNotNull("driver must claim page-1 split", claimed.get());
+            releaseSum.countDown();
+            refillThread.join(30_000);
+            claimThread.join(30_000);
+            assertFalse("refill thread must finish", refillThread.isAlive());
+            assertFalse("claim thread must finish", claimThread.isAlive());
+            assertFalse("refill must not time out waiting for releaseSum", releaseTimedOut.get());
+            assertNull(refillFailure.get());
+            assertEquals(new ExternalPlanningIo.RefillScanStats(1, 1, 1024L), io.snapshotAndResetRefillScanStats());
+        } finally {
+            releaseSum.countDown();
+            refillThread.join(5_000);
+            claimThread.join(5_000);
+        }
     }
 
     private static ListingContinuation fanOutContinuation(int slotIndex, Releasable fanOut) {

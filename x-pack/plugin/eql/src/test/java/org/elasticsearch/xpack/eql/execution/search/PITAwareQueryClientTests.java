@@ -16,6 +16,7 @@ import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.search.ClosePointInTimeRequest;
 import org.elasticsearch.action.search.ClosePointInTimeResponse;
 import org.elasticsearch.action.search.MultiSearchRequest;
+import org.elasticsearch.action.search.MultiSearchResponse;
 import org.elasticsearch.action.search.OpenPointInTimeRequest;
 import org.elasticsearch.action.search.OpenPointInTimeResponse;
 import org.elasticsearch.action.search.SearchContextId;
@@ -39,13 +40,20 @@ import org.elasticsearch.search.SearchHits;
 import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.search.SearchSortValues;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
+import org.elasticsearch.search.sort.ShardDocSortField;
+import org.elasticsearch.search.sort.SortBuilders;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.client.NoOpClient;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.core.async.AsyncExecutionId;
+import org.elasticsearch.xpack.eql.EqlIllegalArgumentException;
 import org.elasticsearch.xpack.eql.action.EqlSearchAction;
+import org.elasticsearch.xpack.eql.action.EqlSearchResponse.Event;
+import org.elasticsearch.xpack.eql.action.EqlSearchResponse.Sequence;
 import org.elasticsearch.xpack.eql.action.EqlSearchTask;
+import org.elasticsearch.xpack.eql.action.EventDocReference;
+import org.elasticsearch.xpack.eql.action.ExternalPointInTime;
 import org.elasticsearch.xpack.eql.analysis.PostAnalyzer;
 import org.elasticsearch.xpack.eql.analysis.PreAnalyzer;
 import org.elasticsearch.xpack.eql.analysis.Verifier;
@@ -72,13 +80,17 @@ import org.elasticsearch.xpack.ql.tree.Source;
 import org.elasticsearch.xpack.ql.type.DataTypes;
 import org.elasticsearch.xpack.ql.type.DefaultDataTypeRegistry;
 import org.elasticsearch.xpack.ql.type.EsField;
+import org.elasticsearch.xpack.ql.util.DateUtils;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
 
 import static java.util.Collections.emptyList;
@@ -92,8 +104,12 @@ import static org.elasticsearch.index.query.QueryBuilders.rangeQuery;
 import static org.elasticsearch.index.query.QueryBuilders.termQuery;
 import static org.elasticsearch.index.query.QueryBuilders.termsQuery;
 import static org.elasticsearch.xpack.eql.EqlTestUtils.booleanArrayOf;
+import static org.elasticsearch.xpack.eql.EqlTestUtils.pitId;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 
 public class PITAwareQueryClientTests extends ESTestCase {
 
@@ -242,7 +258,8 @@ public class PITAwareQueryClientTests extends ESTestCase {
             null,
             null,
             ccsMinimizeRoundtrips,
-            fetchSource
+            fetchSource,
+            null
         );
         return new EqlSession(
             client,
@@ -278,6 +295,480 @@ public class PITAwareQueryClientTests extends ESTestCase {
         assertThat(eqlSession.skippedClusters(), equalTo(Map.of("remote1", List.of(openFailure), "remote2", List.of(searchFailure))));
     }
 
+    public void testAnExternalPointInTimeIsOnlySearchedAndSequencesReferenceTheMatchedDocuments() {
+        try (var threadPool = createThreadPool()) {
+            int stages = randomIntBetween(2, 5);
+            PitClient esClient = new PitClient(threadPool);
+            BytesReference initialId = esClient.latestPitId;
+            List<BytesReference> ids = new ArrayList<>();
+            ExternalPointInTime external = new ExternalPointInTime(initialId, ids::add);
+            PITAwareQueryClient eqlClient = new PITAwareQueryClient(session(esClient, false, external));
+            assertTrue(eqlClient.usesExternalPointInTime());
+
+            List<Payload> payloads = new ArrayList<>();
+            executeSequence(eqlClient, stages, NoopCircuitBreaker.INSTANCE, wrap(payloads::add, e -> fail("Shouldn't have failed")));
+
+            assertThat(esClient.multiSearches, equalTo(0));
+            assertThat(payloads.getFirst().clusterShards(), equalTo(List.of()));
+            assertThat(ids, equalTo(esClient.handedOutIds));
+            List<BytesReference> expectedSent = new ArrayList<>();
+            expectedSent.add(initialId);
+            expectedSent.addAll(esClient.handedOutIds.subList(0, esClient.handedOutIds.size() - 1));
+            assertThat(esClient.sentIds, equalTo(expectedSent));
+            Sequence sequence = (Sequence) payloads.getFirst().values().getFirst();
+            assertThat(sequence.events().size(), equalTo(stages));
+            for (int i = 0; i < stages; i++) {
+                Event event = sequence.events().get(i);
+                assertThat(event.id(), equalTo(String.valueOf(i)));
+                assertThat(event.docReference(), equalTo(new EventDocReference(PitClient.matchedShard(i), PitClient.matchedDoc(i))));
+            }
+
+            List<Boolean> closed = new ArrayList<>();
+            eqlClient.close(wrap(closed::add, e -> fail("Shouldn't have failed")));
+            assertThat(closed, equalTo(List.of(false)));
+        }
+    }
+
+    public void testAnEventQueryOnAnExternalPointInTimeIsSortedByShardDocAndCarriesDocReferences() {
+        try (var threadPool = createThreadPool()) {
+            PitClient esClient = new PitClient(threadPool);
+            List<BytesReference> ids = new ArrayList<>();
+            EqlSession eqlSession = session(esClient, false, new ExternalPointInTime(esClient.latestPitId, ids::add));
+            List<Payload> payloads = new ArrayList<>();
+            new EsQueryExec(Source.EMPTY, emptyList(), new QueryContainer()).execute(
+                eqlSession,
+                wrap(payloads::add, e -> fail("Shouldn't have failed"))
+            );
+
+            assertThat(esClient.lastSearch.source().sorts().getLast(), equalTo(SortBuilders.pitTiebreaker()));
+            assertFalse(esClient.lastSearch.source().fetchSource().fetchSource());
+            assertNull(esClient.lastSearch.source().fetchFields());
+            assertThat(ids, equalTo(esClient.handedOutIds));
+            assertThat(payloads.getFirst().clusterShards(), equalTo(List.of()));
+            Event event = (Event) payloads.getFirst().values().getFirst();
+            assertThat(event.docReference(), equalTo(new EventDocReference(PitClient.matchedShard(0), PitClient.matchedDoc(0))));
+        }
+    }
+
+    public void testAnExternalPointInTimeOnMoreIndicesIsSearchedOnlyOnTheResolvedOnes() {
+        try (var threadPool = createThreadPool()) {
+            PitClient esClient = new PitClient(threadPool, "test1", "test2", "test3", "other");
+            ExternalPointInTime external = new ExternalPointInTime(esClient.latestPitId, id -> {});
+            EqlSession eqlSession = session(esClient, false, external, Set.of("test1", "test3"));
+            new EsQueryExec(Source.EMPTY, emptyList(), new QueryContainer()).execute(
+                eqlSession,
+                wrap(p -> {}, e -> fail("Shouldn't have failed"))
+            );
+
+            assertFilteredBy(esClient.lastSearch.source().query(), termsQuery("_index", List.of("test1", "test3")));
+        }
+    }
+
+    public void testTheIndexFilterOfAnExternalPointInTimeKeepsToTheResolvedIndices() {
+        BytesReference id = pitId("logs-1", "logs-2", "logs-old", "other");
+        assertNull(PITAwareQueryClient.indexFilter(new ExternalPointInTime(id, i -> {}, Set.of("logs-1", "logs-2", "logs-old", "other"))));
+        assertNull(
+            PITAwareQueryClient.indexFilter(new ExternalPointInTime(id, i -> {}, Set.of("logs-1", "logs-2", "logs-old", "other", "x")))
+        );
+        assertThat(
+            PITAwareQueryClient.indexFilter(new ExternalPointInTime(id, i -> {}, Set.of("logs-1"))),
+            equalTo(termQuery("_index", "logs-1"))
+        );
+        assertThat(
+            PITAwareQueryClient.indexFilter(new ExternalPointInTime(id, i -> {}, Set.of("logs-1", "logs-2", "logs-3"))),
+            equalTo(termsQuery("_index", List.of("logs-1", "logs-2")))
+        );
+        assertThat(
+            PITAwareQueryClient.indexFilter(new ExternalPointInTime(id, i -> {}, Set.of("logs-3"))),
+            equalTo(termsQuery("_index", List.of()))
+        );
+        expectThrows(EqlIllegalArgumentException.class, () -> PITAwareQueryClient.indexFilter(new ExternalPointInTime(id, i -> {})));
+    }
+
+    public void testShardFailuresOfIndicesOutsideThePatternAreNotEqls() {
+        try (var threadPool = createThreadPool()) {
+            PitClient esClient = new PitClient(threadPool, "test1", "other");
+            ExternalPointInTime external = new ExternalPointInTime(esClient.latestPitId, id -> {});
+            PITAwareQueryClient eqlClient = new PITAwareQueryClient(session(esClient, false, external, Set.of("test1")));
+            ShardSearchFailure searched = shardFailure("test1");
+            ShardSearchFailure noShard = new ShardSearchFailure(new IllegalStateException("lost"));
+            SearchResponse response = PitClient.response(esClient.latestPitId, List.of(searched, shardFailure("other"), noShard), false);
+            try {
+                assertThat(eqlClient.searchFailures(response), equalTo(List.of(searched, noShard)));
+            } finally {
+                response.decRef();
+            }
+        }
+    }
+
+    public void testWithoutPartialResultsOnlyAShardFailureOfThePatternFailsTheSearch() {
+        try (var threadPool = createThreadPool()) {
+            PitClient esClient = new PitClient(threadPool, "test1", "other");
+            ExternalPointInTime external = new ExternalPointInTime(esClient.latestPitId, id -> {});
+            EsQueryExec query = new EsQueryExec(Source.EMPTY, emptyList(), new QueryContainer());
+
+            esClient.searchShardFailures = List.of(shardFailure("other"));
+            List<Payload> payloads = new ArrayList<>();
+            query.execute(session(esClient, false, external, Set.of("test1"), false), wrap(payloads::add, e -> fail(e.getMessage())));
+            assertThat(payloads.size(), equalTo(1));
+            assertTrue(esClient.lastSearch.allowPartialSearchResults());
+
+            esClient.searchShardFailures = List.of(shardFailure("test1"));
+            List<Exception> failures = new ArrayList<>();
+            query.execute(
+                session(esClient, false, external, Set.of("test1"), false),
+                wrap(p -> fail("Shouldn't have succeeded"), failures::add)
+            );
+            assertThat(failures.size(), equalTo(1));
+            assertThat(failures.getFirst(), instanceOf(EqlIllegalArgumentException.class));
+            assertThat(failures.getFirst().getMessage(), containsString("test1 lost"));
+        }
+    }
+
+    public void testWithoutPartialResultsATimedOutSearchOnMoreIndicesThanThePatternFails() {
+        try (var threadPool = createThreadPool()) {
+            PitClient esClient = new PitClient(threadPool, "test1", "other");
+            esClient.timedOut = true;
+            ExternalPointInTime external = new ExternalPointInTime(esClient.latestPitId, id -> {});
+            EsQueryExec query = new EsQueryExec(Source.EMPTY, emptyList(), new QueryContainer());
+
+            List<Exception> failures = new ArrayList<>();
+            query.execute(
+                session(esClient, false, external, Set.of("test1"), false),
+                wrap(p -> fail("Shouldn't have succeeded"), failures::add)
+            );
+            assertThat(failures.size(), equalTo(1));
+            assertThat(failures.getFirst().getMessage(), containsString("Time exceeded"));
+
+            List<Payload> payloads = new ArrayList<>();
+            query.execute(session(esClient, false, external, Set.of("test1"), true), wrap(payloads::add, e -> fail(e.getMessage())));
+            assertThat(payloads.size(), equalTo(1));
+        }
+    }
+
+    public void testAPointInTimeOnThePatternsIndicesOnlyLeavesPartialResultsToCore() {
+        try (var threadPool = createThreadPool()) {
+            PitClient esClient = new PitClient(threadPool, "test1");
+            ExternalPointInTime external = new ExternalPointInTime(esClient.latestPitId, id -> {});
+            new EsQueryExec(Source.EMPTY, emptyList(), new QueryContainer()).execute(
+                session(esClient, false, external, Set.of("test1"), false),
+                wrap(p -> {}, e -> fail(e.getMessage()))
+            );
+            assertFalse(esClient.lastSearch.allowPartialSearchResults());
+        }
+    }
+
+    private static ShardSearchFailure shardFailure(String index) {
+        return new ShardSearchFailure(
+            new IllegalStateException(index + " lost"),
+            new SearchShardTarget("n1", new ShardId(index, "_na_", 0), null)
+        );
+    }
+
+    public void testAFailedSearchDoesNotCloseAnExternalPointInTime() {
+        try (var threadPool = createThreadPool()) {
+            PitClient esClient = new PitClient(threadPool);
+            esClient.failingSearch = 1;
+            List<BytesReference> ids = new ArrayList<>();
+            EqlSession eqlSession = session(esClient, false, new ExternalPointInTime(esClient.latestPitId, ids::add));
+            List<Exception> failures = new ArrayList<>();
+            new EsQueryExec(Source.EMPTY, emptyList(), new QueryContainer()).execute(
+                eqlSession,
+                wrap(p -> fail("Shouldn't have succeeded"), failures::add)
+            );
+
+            assertThat(failures, equalTo(List.of(esClient.searchFailure)));
+            assertThat(ids, equalTo(List.of()));
+        }
+    }
+
+    public void testIdsHandedOutBeforeALaterSearchFailsReachTheCaller() {
+        try (var threadPool = createThreadPool()) {
+            int stages = randomIntBetween(2, 5);
+            PitClient esClient = new PitClient(threadPool);
+            esClient.failingSearch = randomIntBetween(2, stages);
+            List<BytesReference> ids = new ArrayList<>();
+            PITAwareQueryClient eqlClient = new PITAwareQueryClient(
+                session(esClient, false, new ExternalPointInTime(esClient.latestPitId, ids::add))
+            );
+            List<Exception> failures = new ArrayList<>();
+            executeSequence(eqlClient, stages, NoopCircuitBreaker.INSTANCE, wrap(p -> fail("Shouldn't have succeeded"), failures::add));
+
+            assertThat(failures, equalTo(List.of(esClient.searchFailure)));
+            assertThat(ids.size(), equalTo(esClient.failingSearch - 1));
+            assertThat(ids, equalTo(esClient.handedOutIds));
+        }
+    }
+
+    public void testTheIdOfASuccessfulItemReachesTheOwnerWhenASiblingFails() {
+        try (var threadPool = createThreadPool()) {
+            PitClient esClient = new PitClient(threadPool);
+            List<BytesReference> ids = new ArrayList<>();
+            PITAwareQueryClient eqlClient = new PITAwareQueryClient(
+                session(esClient, false, new ExternalPointInTime(esClient.latestPitId, ids::add))
+            );
+            BytesReference relocated = esClient.relocated();
+            esClient.itemIds = Arrays.asList(null, relocated);
+            List<Exception> failures = new ArrayList<>();
+            eqlClient.multiQuery(List.of(search(), search()), wrap(r -> fail("Shouldn't have succeeded"), failures::add));
+
+            assertThat(failures, equalTo(List.of(esClient.itemFailure)));
+            assertThat(ids, equalTo(List.of(relocated)));
+            eqlClient.query(() -> SearchSourceBuilder.searchSource().query(matchAllQuery()), ActionListener.noop());
+            assertThat(esClient.sentIds.getLast(), equalBytes(relocated));
+        }
+    }
+
+    public void testTheIdsOfEveryItemThatMovedAShardReachTheOwner() {
+        try (var threadPool = createThreadPool()) {
+            PitClient esClient = new PitClient(threadPool);
+            BytesReference sent = esClient.latestPitId;
+            List<BytesReference> ids = new ArrayList<>();
+            PITAwareQueryClient eqlClient = new PITAwareQueryClient(session(esClient, false, new ExternalPointInTime(sent, ids::add)));
+            BytesReference first = esClient.relocated();
+            BytesReference second = esClient.relocated();
+            esClient.itemIds = List.of(sent, first, sent, second, second);
+            List<MultiSearchResponse> responses = new ArrayList<>();
+            eqlClient.multiQuery(
+                List.of(search(), search(), search(), search(), search()),
+                wrap(responses::add, e -> fail("Shouldn't have failed"))
+            );
+
+            assertThat(responses.size(), equalTo(1));
+            assertThat(ids, equalTo(List.of(first, second)));
+            eqlClient.query(() -> SearchSourceBuilder.searchSource().query(matchAllQuery()), ActionListener.noop());
+            assertThat(esClient.sentIds.getLast(), equalBytes(second));
+        }
+    }
+
+    private static SearchRequest search() {
+        return new SearchRequest().source(SearchSourceBuilder.searchSource().query(matchAllQuery()));
+    }
+
+    private static void assertFilteredBy(QueryBuilder query, QueryBuilder filter) {
+        if (query.equals(filter)) {
+            return;
+        }
+        assertThat(query, instanceOf(BoolQueryBuilder.class));
+        assertThat(((BoolQueryBuilder) query).filter(), hasItem(filter));
+    }
+
+    public void testAPointInTimeOfEqlsOwnGoesOnWithTheIdOfTheLastItemThatMovedAShard() {
+        try (var threadPool = createThreadPool()) {
+            PitClient esClient = new PitClient(threadPool);
+            esClient.opensPointInTime = true;
+            BytesReference opened = esClient.latestPitId;
+            PITAwareQueryClient eqlClient = new PITAwareQueryClient(session(esClient, false, null));
+            BytesReference first = esClient.relocated();
+            BytesReference second = esClient.relocated();
+            esClient.itemIds = List.of(opened, first, second, opened);
+            List<MultiSearchResponse> responses = new ArrayList<>();
+            eqlClient.multiQuery(List.of(search(), search(), search(), search()), wrap(responses::add, e -> fail("Shouldn't have failed")));
+
+            assertThat(responses.size(), equalTo(1));
+            assertThat(esClient.sentIds, equalTo(List.of(opened, opened, opened, opened)));
+            eqlClient.query(() -> SearchSourceBuilder.searchSource().query(matchAllQuery()), ActionListener.noop());
+            assertThat(esClient.sentIds.getLast(), equalBytes(second));
+        }
+    }
+
+    private EqlSession session(NoOpClient esClient, boolean ccsMinimizeRoundtrips, ExternalPointInTime external) {
+        return session(esClient, ccsMinimizeRoundtrips, external, Set.of(INDICES));
+    }
+
+    private EqlSession session(NoOpClient esClient, boolean ccsMinimizeRoundtrips, ExternalPointInTime external, Set<String> resolved) {
+        return session(esClient, ccsMinimizeRoundtrips, external, resolved, true);
+    }
+
+    private EqlSession session(
+        NoOpClient esClient,
+        boolean ccsMinimizeRoundtrips,
+        ExternalPointInTime external,
+        Set<String> resolvedIndices,
+        boolean allowPartialSearchResults
+    ) {
+        EqlConfiguration eqlConfiguration = new EqlConfiguration(
+            INDICES,
+            INDICES,
+            DateUtils.UTC,
+            "nobody",
+            "cluster",
+            null,
+            emptyMap(),
+            null,
+            TimeValue.timeValueSeconds(30),
+            null,
+            123,
+            1,
+            allowPartialSearchResults,
+            true,
+            null,
+            "",
+            new TaskId("test", 123),
+            new EqlSearchTask(
+                randomLong(),
+                "transport",
+                EqlSearchAction.NAME,
+                "",
+                null,
+                emptyMap(),
+                emptyMap(),
+                new AsyncExecutionId("", new TaskId(randomAlphaOfLength(10), 1)),
+                TimeValue.timeValueDays(5)
+            ),
+            false,
+            null,
+            null,
+            ccsMinimizeRoundtrips,
+            true,
+            external == null ? null : external.withIndices(resolvedIndices)
+        );
+        return new EqlSession(
+            esClient,
+            eqlConfiguration,
+            new IndexResolver(esClient, "cluster", DefaultDataTypeRegistry.INSTANCE, () -> emptySet()),
+            new PreAnalyzer(),
+            new PostAnalyzer(),
+            new EqlFunctionRegistry(),
+            new Verifier(new Metrics()),
+            new Optimizer(),
+            new Planner(),
+            NoopCircuitBreaker.INSTANCE
+        );
+    }
+
+    // stands in for the search actions, so a test sets the id each search and each multi-search item hands back
+    private static class PitClient extends NoOpClient {
+        private final String[] pitIndices;
+        private int relocations;
+        private BytesReference latestPitId;
+        private final List<BytesReference> handedOutIds = new ArrayList<>();
+        private final List<BytesReference> sentIds = new ArrayList<>();
+        private int searches;
+        private int multiSearches;
+        private SearchRequest lastSearch;
+        private int failingSearch = -1;
+        private boolean opensPointInTime;
+        private List<ShardSearchFailure> searchShardFailures = List.of();
+        private boolean timedOut;
+        private List<BytesReference> itemIds = List.of();
+        private final Exception searchFailure = new IllegalStateException("search failed");
+        private final Exception itemFailure = new IllegalStateException("item failed");
+
+        PitClient(ThreadPool threadPool, String... pitIndices) {
+            super(threadPool);
+            this.pitIndices = pitIndices.length == 0 ? INDICES : pitIndices;
+            this.latestPitId = relocated();
+        }
+
+        BytesReference relocated() {
+            String node = "node_" + relocations++;
+            Map<ShardId, String> nodeByShard = new LinkedHashMap<>();
+            for (String index : pitIndices) {
+                nodeByShard.put(new ShardId(index, "_na_", 0), node);
+            }
+            return pitId(nodeByShard);
+        }
+
+        static String index(int ordinal) {
+            return INDICES[ordinal % INDICES.length];
+        }
+
+        static ShardId matchedShard(int ordinal) {
+            return new ShardId(index(ordinal), "_na_", ordinal % 3);
+        }
+
+        static int matchedDoc(int ordinal) {
+            return 100 + ordinal;
+        }
+
+        @SuppressWarnings("unchecked")
+        @Override
+        protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+            ActionType<Response> action,
+            Request request,
+            ActionListener<Response> listener
+        ) {
+            if (request instanceof OpenPointInTimeRequest && opensPointInTime) {
+                listener.onResponse((Response) new OpenPointInTimeResponse(latestPitId, 1, 1, 0, 0, SearchResponse.Clusters.EMPTY));
+            } else if (request instanceof ClosePointInTimeRequest && opensPointInTime) {
+                listener.onResponse((Response) new ClosePointInTimeResponse(true, 1));
+            } else if (request instanceof OpenPointInTimeRequest || request instanceof ClosePointInTimeRequest) {
+                fail("an external point in time must not be opened or closed, but got [" + request + "]");
+            } else if (request instanceof MultiSearchRequest multi) {
+                multiSearches++;
+                MultiSearchResponse.Item[] items = new MultiSearchResponse.Item[multi.requests().size()];
+                for (int i = 0; i < items.length; i++) {
+                    sentIds.add(multi.requests().get(i).source().pointInTimeBuilder().getEncodedId());
+                    BytesReference id = itemIds.get(i);
+                    items[i] = id == null
+                        ? new MultiSearchResponse.Item(null, itemFailure)
+                        : new MultiSearchResponse.Item(response(id), null);
+                }
+                ActionListener.respondAndRelease(listener, (Response) new MultiSearchResponse(items, 0));
+            } else if (request instanceof SearchRequest search) {
+                lastSearch = search;
+                sentIds.add(search.source().pointInTimeBuilder().getEncodedId());
+                if (++searches == failingSearch) {
+                    listener.onFailure(searchFailure);
+                    return;
+                }
+                int ordinal = search.source().terminateAfter();
+                SearchHit hit = new SearchHit(ordinal, String.valueOf(ordinal));
+                hit.shard(new SearchShardTarget("n1", matchedShard(ordinal), null));
+                long shardDoc = ShardDocSortField.encodeShardAndDoc(randomIntBetween(0, 10), matchedDoc(ordinal));
+                hit.sortValues(
+                    new SearchSortValues(
+                        new Long[] { (long) ordinal, shardDoc },
+                        new DocValueFormat[] { DocValueFormat.RAW, DocValueFormat.RAW }
+                    )
+                );
+                latestPitId = relocated();
+                handedOutIds.add(latestPitId);
+                ActionListener.respondAndRelease(listener, (Response) response(latestPitId, searchShardFailures, timedOut, hit));
+            } else {
+                super.doExecute(action, request, listener);
+            }
+        }
+
+        private static SearchResponse response(BytesReference pitId, SearchHit... hits) {
+            return response(pitId, List.of(), false, hits);
+        }
+
+        private static SearchResponse response(
+            BytesReference pitId,
+            List<ShardSearchFailure> failures,
+            boolean timedOut,
+            SearchHit... hits
+        ) {
+            SearchHits searchHits = new SearchHits(hits, new TotalHits(hits.length, TotalHits.Relation.EQUAL_TO), 0.0f);
+            try {
+                return new SearchResponse(
+                    searchHits,
+                    null,
+                    null,
+                    timedOut,
+                    false,
+                    null,
+                    0,
+                    null,
+                    1,
+                    1,
+                    0,
+                    0,
+                    failures,
+                    List.of(),
+                    SearchResponse.Clusters.EMPTY,
+                    pitId,
+                    null,
+                    null
+                );
+            } finally {
+                searchHits.decRef();
+            }
+        }
+    }
+
     private static SearchResponse.Clusters clusters(SearchResponse.Cluster... clusters) {
         Map<String, SearchResponse.Cluster> byAlias = new HashMap<>();
         for (SearchResponse.Cluster cluster : clusters) {
@@ -307,7 +798,7 @@ public class PITAwareQueryClientTests extends ESTestCase {
 
             EqlConfiguration eqlConfiguration = new EqlConfiguration(
                 INDICES,
-                org.elasticsearch.xpack.ql.util.DateUtils.UTC,
+                DateUtils.UTC,
                 "nobody",
                 "cluster",
                 filter,
@@ -370,42 +861,45 @@ public class PITAwareQueryClientTests extends ESTestCase {
                     listener.onResponse(searchHits);
                 }
             };
-
-            List<SequenceCriterion> criteria = new ArrayList<>(stages);
-            for (int i = 0; i < stages; i++) {
-                final int j = i;
-                criteria.add(
-                    new SequenceCriterion(
-                        i,
-                        new BoxedQueryRequest(
-                            () -> SearchSourceBuilder.searchSource().size(10).query(matchAllQuery()).terminateAfter(j),
-                            "@timestamp",
-                            emptyList(),
-                            emptySet()
-                        ),
-                        keyExtractors,
-                        TimestampExtractor.INSTANCE,
-                        null,
-                        ImplicitTiebreakerHitExtractor.INSTANCE,
-                        false,
-                        false
-                    )
-                );
-            }
-
-            SequenceMatcher matcher = new SequenceMatcher(stages, false, TimeValue.MINUS_ONE, null, booleanArrayOf(stages, false), cb);
-            TumblingWindow window = new TumblingWindow(
-                eqlClient,
-                criteria,
-                null,
-                matcher,
-                Collections.emptyList(),
-                randomBoolean(),
-                randomBoolean()
-            );
-            window.execute(wrap(response -> payloadConsumer.accept(response), ex -> { fail("Shouldn't have failed"); }));
+            executeSequence(eqlClient, stages, cb, wrap(payloadConsumer::accept, e -> fail("Shouldn't have failed")));
             return eqlSession;
         }
+    }
+
+    private void executeSequence(QueryClient eqlClient, int stages, CircuitBreaker cb, ActionListener<Payload> listener) {
+        List<SequenceCriterion> criteria = new ArrayList<>(stages);
+        for (int i = 0; i < stages; i++) {
+            final int j = i;
+            criteria.add(
+                new SequenceCriterion(
+                    i,
+                    new BoxedQueryRequest(
+                        () -> SearchSourceBuilder.searchSource().size(10).query(matchAllQuery()).terminateAfter(j),
+                        "@timestamp",
+                        emptyList(),
+                        emptySet()
+                    ),
+                    keyExtractors,
+                    TimestampExtractor.INSTANCE,
+                    null,
+                    ImplicitTiebreakerHitExtractor.INSTANCE,
+                    false,
+                    false
+                )
+            );
+        }
+
+        SequenceMatcher matcher = new SequenceMatcher(stages, false, TimeValue.MINUS_ONE, null, booleanArrayOf(stages, false), cb);
+        TumblingWindow window = new TumblingWindow(
+            eqlClient,
+            criteria,
+            null,
+            matcher,
+            Collections.emptyList(),
+            randomBoolean(),
+            randomBoolean()
+        );
+        window.execute(listener);
     }
 
     /**

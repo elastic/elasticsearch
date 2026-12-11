@@ -449,6 +449,13 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
         Setting.Property.NodeScope
     );
 
+    public static final Setting<Boolean> USE_DEDICATED_RESTORE_POOL = Setting.boolSetting(
+        "snapshot.use_dedicated_restore_pool",
+        false,
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
     public static final Setting<ByteSizeValue> MAX_RESTORE_BYTES_PER_SEC = Setting.byteSizeSetting(
         "max_restore_bytes_per_sec",
         ByteSizeValue.ZERO,
@@ -2502,6 +2509,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
         assert ThreadPool.assertCurrentThreadPool(
             ThreadPool.Names.SNAPSHOT,
             ThreadPool.Names.SNAPSHOT_META,
+            ThreadPool.Names.SNAPSHOT_RESTORE,
             ThreadPool.Names.GENERIC,
             STATELESS_SHARD_READ_THREAD_NAME,
             STATELESS_TRANSLOG_THREAD_NAME,
@@ -3900,7 +3908,10 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
         final ActionListener<Void> restoreListener = listener.delegateResponse(
             (l, e) -> l.onFailure(new IndexShardRestoreFailedException(shardId, "failed to restore snapshot [" + snapshotId + "]", e))
         );
-        final Executor executor = threadPool.executor(ThreadPool.Names.SNAPSHOT);
+        final String poolName = USE_DEDICATED_RESTORE_POOL.get(clusterService.state().metadata().settings(), clusterService.getSettings())
+            ? ThreadPool.Names.SNAPSHOT_RESTORE
+            : ThreadPool.Names.SNAPSHOT;
+        final Executor executor = threadPool.executor(poolName);
         final BlobContainer container = shardContainer(indexId, snapshotShardId);
         if (store.isClosing()) {
             restoreListener.onFailure(new AlreadyClosedException("store is closing"));
@@ -3927,11 +3938,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                     if (filesToRecover.isEmpty()) {
                         listener.onResponse(null);
                     } else {
-                        // Start as many workers as fit into the snapshot pool at once at the most
-                        final int workers = Math.min(
-                            threadPool.info(ThreadPool.Names.SNAPSHOT).getMax(),
-                            snapshotFiles.indexFiles().size()
-                        );
+                        final int workers = Math.min(threadPool.info(poolName).getMax(), filesToRecover.size());
                         final BlockingQueue<BlobStoreIndexShardSnapshot.FileInfo> files = new LinkedBlockingQueue<>(filesToRecover);
                         final ActionListener<Void> allFilesListener = fileQueueListener(files, workers, listener.map(v -> null));
                         // restore the files from the snapshot to the Lucene store

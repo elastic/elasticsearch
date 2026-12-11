@@ -1,0 +1,6 @@
+area: Aggregations
+issues:
+ - 138757
+pr: 169656
+summary: Fix `date_histogram` failing on a one-sided date range query against a shard without values
+type: bug

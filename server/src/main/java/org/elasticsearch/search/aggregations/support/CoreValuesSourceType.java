@@ -384,8 +384,8 @@ public enum CoreValuesSourceType implements ValuesSourceType {
                         log.trace("Bounds after query bound date rounding: {}, {}", range[0], range[1]);
                     }
 
-                    if (range[0] == Long.MIN_VALUE && range[1] == Long.MAX_VALUE) {
-                        // Didn't find any bounds
+                    if (range[0] == Long.MIN_VALUE || range[1] == Long.MAX_VALUE) {
+                        // Didn't find bounds on at least one side, e.g. an empty shard and a query that bounds one side only
                         log.trace("Unable to find rounding bounds");
                         return Rounding::prepareForUnknown;
                     }

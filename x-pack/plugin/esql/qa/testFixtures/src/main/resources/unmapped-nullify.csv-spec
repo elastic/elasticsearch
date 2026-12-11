@@ -15,6 +15,7 @@ null
 
 topWithNullOutputField
 required_capability: agg_top_with_output_field
+required_capability: fn_top_fix_null_output_field
 required_capability: optional_fields_nullify_tech_preview
 
 SET unmapped_fields="nullify"\;

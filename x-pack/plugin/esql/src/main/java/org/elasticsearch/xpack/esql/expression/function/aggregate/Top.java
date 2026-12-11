@@ -99,6 +99,8 @@ public class Top extends AggregateFunction
     public static final FunctionDefinition DEFINITION = FunctionDefinition.def(Top.class)
         .quaternary(Top::new)
         .capabilities("output_field_string")
+        // Fix the type of TOP when the output field is null, it must stay the type of the aggregated field.
+        .capabilities("fix_null_output_field")
         .name("top");
 
     private static final String ORDER_ASC = "ASC";

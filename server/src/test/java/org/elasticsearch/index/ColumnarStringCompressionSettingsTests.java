@@ -40,10 +40,10 @@ public class ColumnarStringCompressionSettingsTests extends ESTestCase {
         assumeAvailable(true);
         final String columnar = IndexSettings.MODE.getKey();
         validate(Settings.builder().put(columnar, "columnar").put(CHUNK_SIZE, "4kb").put(LEVEL, 1).build());
-        validate(Settings.builder().put(columnar, "columnar").put(CHUNK_SIZE, "64mb").put(LEVEL, 9).build());
+        validate(Settings.builder().put(columnar, "columnar").put(CHUNK_SIZE, "8mb").put(LEVEL, 9).build());
         validate(Settings.builder().put(columnar, "standard").put(LEVEL, 3).build());
         assertRejected(Settings.builder().put(CHUNK_SIZE, "4095b").build(), "must be >= [4kb]");
-        assertRejected(Settings.builder().put(CHUNK_SIZE, "65mb").build(), "must be <= [64mb]");
+        assertRejected(Settings.builder().put(CHUNK_SIZE, "9mb").build(), "must be <= [8mb]");
         assertRejected(Settings.builder().put(CHUNK_SIZE, "large").build(), "failed to parse");
         assertRejected(Settings.builder().put(LEVEL, 0).build(), "must be >= 1");
         assertRejected(Settings.builder().put(LEVEL, 10).build(), "must be <= 9");

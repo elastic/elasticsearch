@@ -1515,12 +1515,17 @@ public final class IndexSettings {
      * applies. The {@code vectordb_columnar} mode caps chunks at 32kb, so a larger value does not raise them there. Indices that
      * are not in a strict columnar mode write no ColumNAR columns and ignore it. Only registered while
      * {@link #columnarStringCompressionAvailable()}.
+     *
+     * <p>The maximum is 8mb. The Session Replay prototype used 4mb chunks, and nothing needs more. A chunk is compressed and
+     * decompressed in one native call that holds off safepoints until it returns, and a reader keeps a buffer as large as the
+     * largest chunk it has read, outside any circuit breaker. A larger maximum lengthens the call and grows the buffer. The limit
+     * constrains both. It does not guarantee that the call is short.
      */
     public static final Setting<ByteSizeValue> COLUMNAR_STRING_COMPRESSION_CHUNK_SIZE_SETTING = Setting.byteSizeSetting(
         "index.columnar.string.compression.chunk_size",
         ByteSizeValue.ofBytes(StringColumnOptions.DEFAULT_PLAIN_CHUNKS.targetBytes()),
         ByteSizeValue.ofKb(4),
-        ByteSizeValue.ofMb(64),
+        ByteSizeValue.ofMb(8),
         Property.IndexScope
     );
 

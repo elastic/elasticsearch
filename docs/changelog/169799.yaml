@@ -1,5 +1,0 @@
-area: ES|QL
-issues: []
-pr: 169799
-summary: "ES|QL|DS: Skip page-index GETs for dropped Parquet row groups"
-type: enhancement

@@ -41,8 +41,8 @@ import java.util.stream.Stream;
  * and product origin flag.
  *
  * <p>One interesting implementation detail is that a managed SystemDataStreamDescriptor manages its own templates for the data stream,
- * so although they have names, they are never listed in the index template or component template APIs. An unmanaged descriptor has no
- * templates, the data stream uses the matching composable template from the cluster state instead.
+ * so although they have names, they are never listed in the index template or component template APIs. For an unmanaged descriptor, the
+ * owning product installs a composable template whose only index pattern is the data stream name.
  *
  * <p>The descriptor also provides names for the thread pools that Elasticsearch should use to read, search, or modify the descriptor’s
  * indices.
@@ -195,9 +195,9 @@ public class SystemDataStreamDescriptor implements SystemResourceDescriptor {
     }
 
     /**
-     * Internal data streams are only accessed through the owning feature's APIs, external ones through the data stream APIs with an
-     * allowed product origin. Managed data streams use the template defined by the descriptor, unmanaged ones resolve their template
-     * from the cluster state like any other data stream, so the owning product is responsible for installing it.
+     * Internal data streams are only accessed through the APIs of their feature, external ones also through the data stream APIs with an
+     * allowed product origin. Managed data streams use the templates of their descriptor, unmanaged ones use the composable template
+     * whose only index pattern is their name, which their owning product installs.
      */
     public enum Type {
         INTERNAL(false, true),

@@ -733,7 +733,13 @@ class NodeConstruction {
         );
         modules.bindToInstance(
             MetadataDataStreamsService.class,
-            new MetadataDataStreamsService(clusterService, indicesService, dataStreamLifecycleSettings, indexSettingProviders)
+            new MetadataDataStreamsService(
+                clusterService,
+                indicesService,
+                dataStreamLifecycleSettings,
+                indexSettingProviders,
+                metadataCreateIndexService.getSystemIndices()
+            )
         );
         return dataStreamLifecycleSettings;
     }

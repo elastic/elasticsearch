@@ -71,6 +71,7 @@ import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.VersionType;
 import org.elasticsearch.index.mapper.SeqNoFieldMapper;
+import org.elasticsearch.indices.SystemDataStreamDescriptor;
 import org.elasticsearch.indices.SystemIndexDescriptorUtils;
 import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.test.ClusterServiceUtils;
@@ -111,6 +112,8 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 public class TransportBulkActionTests extends ESTestCase {
+
+    private static final String UNMANAGED_SYSTEM_DATA_STREAM = ".transport-bulk-tests-unmanaged";
 
     private final ClusterSettings clusterSettings = ClusterSettings.createBuiltInClusterSettings();
 
@@ -164,7 +167,19 @@ public class TransportBulkActionTests extends ESTestCase {
                         new SystemIndices.Feature(
                             "plugin",
                             "test feature",
-                            List.of(SystemIndexDescriptorUtils.createUnmanaged(".transport_bulk_tests_system*", ""))
+                            List.of(SystemIndexDescriptorUtils.createUnmanaged(".transport_bulk_tests_system*", "")),
+                            List.of(
+                                new SystemDataStreamDescriptor(
+                                    UNMANAGED_SYSTEM_DATA_STREAM,
+                                    "unmanaged system data stream",
+                                    SystemDataStreamDescriptor.Type.EXTERNAL_UNMANAGED,
+                                    null,
+                                    Map.of(),
+                                    List.of("test"),
+                                    "test",
+                                    null
+                                )
+                            )
                         )
                     )
                 ),
@@ -999,6 +1014,30 @@ public class TransportBulkActionTests extends ESTestCase {
         );
         // An index template should not be considered for failure storage
         assertThat(bulkAction.resolveFailureInternal(indexTemplate + "-1", projectMetadata, testTime), is(nullValue()));
+    }
+
+    public void testResolveFailureStoreFromTemplateOfUnmanagedSystemDataStream() {
+        ProjectMetadata projectMetadata = ProjectMetadata.builder(randomProjectIdOrDefault())
+            .indexTemplates(
+                Map.of(
+                    "broader",
+                    ComposableIndexTemplate.builder()
+                        .indexPatterns(List.of(".transport-bulk-tests-*"))
+                        .priority(500L)
+                        .template(Template.builder().dataStreamOptions(DataStreamTestHelper.createDataStreamOptionsTemplate(true)))
+                        .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
+                        .build(),
+                    "system",
+                    ComposableIndexTemplate.builder()
+                        .indexPatterns(List.of(UNMANAGED_SYSTEM_DATA_STREAM))
+                        .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
+                        .build()
+                )
+            )
+            .build();
+
+        // The broader template enables the failure store, but the data stream uses the template for its name
+        assertThat(bulkAction.resolveFailureInternal(UNMANAGED_SYSTEM_DATA_STREAM, projectMetadata, randomMillisUpToYear9999()), is(false));
     }
 
     /**

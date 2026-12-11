@@ -39,6 +39,7 @@ import org.elasticsearch.index.IndexSettingProviders;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.InvalidIndexTemplateException;
+import org.elasticsearch.indices.SystemDataStreamDescriptor;
 import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.reservedstate.ActionWithReservedState;
 import org.elasticsearch.reservedstate.ReservedProjectStateHandler;
@@ -57,6 +58,7 @@ import org.mockito.Mockito;
 
 import java.io.IOException;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -673,6 +675,57 @@ public class ReservedComposableIndexTemplateActionTests extends ESTestCase {
         prevState = updatedState;
         updatedState = processJSON(action, prevState, emptyJSON);
         assertThat(updatedState.keys(), empty());
+    }
+
+    public void testReservedTemplateDoesNotOverlapTemplateOfUnmanagedSystemDataStream() throws Exception {
+        final String dataStreamName = ".test-unmanaged";
+        final SystemIndices systemIndices = new SystemIndices(
+            List.of(
+                new SystemIndices.Feature(
+                    "test",
+                    "test feature",
+                    List.of(),
+                    List.of(
+                        new SystemDataStreamDescriptor(
+                            dataStreamName,
+                            "unmanaged system data stream",
+                            SystemDataStreamDescriptor.Type.EXTERNAL_UNMANAGED,
+                            null,
+                            Map.of(),
+                            List.of("test"),
+                            "test",
+                            null
+                        )
+                    )
+                )
+            )
+        );
+        var action = new ReservedComposableIndexTemplateAction(
+            new MetadataIndexTemplateService(
+                mock(ClusterService.class),
+                mock(MetadataCreateIndexService.class),
+                indicesService,
+                indexScopedSettings,
+                xContentRegistry,
+                systemIndices,
+                new IndexSettingProviders(Set.of()),
+                dataStreamLifecycleSettings
+            )
+        );
+        ProjectMetadata project = ProjectMetadata.builder(projectId)
+            .put("system", ComposableIndexTemplate.builder().indexPatterns(List.of(dataStreamName)).build())
+            .build();
+
+        // The template of the data stream only applies to it, so a matching template with the same priority doesn't overlap with it
+        TransformState updatedState = processJSON(action, transformState(project), """
+            {
+              "composable_index_templates": {
+                "broader": {
+                  "index_patterns": [".test-*"]
+                }
+              }
+            }""");
+        assertThat(updatedState.keys(), containsInAnyOrder(reservedComposableIndexName("broader")));
     }
 
     public void testHandlerCorrectness() {

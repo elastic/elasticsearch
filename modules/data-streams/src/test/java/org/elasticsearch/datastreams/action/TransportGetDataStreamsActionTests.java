@@ -89,7 +89,8 @@ public class TransportGetDataStreamsActionTests extends ESTestCase {
             clusterService,
             indicesService,
             DataStreamLifecycleSettings.create(ClusterSettings.createBuiltInClusterSettings()),
-            IndexSettingProviders.EMPTY
+            IndexSettingProviders.EMPTY,
+            systemIndices
         );
     }
 

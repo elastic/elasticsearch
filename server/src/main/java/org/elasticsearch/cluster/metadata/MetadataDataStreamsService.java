@@ -36,6 +36,7 @@ import org.elasticsearch.index.IndexSettingProviders;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.indices.IndicesService;
+import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.snapshots.SnapshotInProgressException;
@@ -66,17 +67,20 @@ public class MetadataDataStreamsService {
     private final MasterServiceTaskQueue<UpdateSettingsTask> updateSettingsTaskQueue;
     private final MasterServiceTaskQueue<UpdateMappingsTask> updateMappingsTaskQueue;
     private final IndexSettingProviders indexSettingProviders;
+    private final SystemIndices systemIndices;
 
     public MetadataDataStreamsService(
         ClusterService clusterService,
         IndicesService indicesService,
         DataStreamLifecycleSettings dataStreamLifecycleSettings,
-        IndexSettingProviders indexSettingProviders
+        IndexSettingProviders indexSettingProviders,
+        SystemIndices systemIndices
     ) {
         this.clusterService = clusterService;
         this.indicesService = indicesService;
         this.dataStreamLifecycleSettings = dataStreamLifecycleSettings;
         this.indexSettingProviders = indexSettingProviders;
+        this.systemIndices = systemIndices;
         ClusterStateTaskExecutor<UpdateLifecycleTask> updateLifecycleExecutor = new SimpleBatchedAckListenerTaskExecutor<>() {
 
             @Override
@@ -508,13 +512,14 @@ public class MetadataDataStreamsService {
         });
         Settings mergedDataStreamSettings = mergedSettingsBuilder.build();
 
-        final ComposableIndexTemplate template = lookupTemplateForDataStream(dataStreamName, projectMetadata);
+        final ComposableIndexTemplate template = lookupTemplateForDataStream(dataStreamName, projectMetadata, systemIndices);
         Settings templateSettings = MetadataIndexTemplateService.resolveSettings(template, projectMetadata.componentTemplates());
         Settings mergedEffectiveSettings = templateSettings.merge(mergedDataStreamSettings);
         DataStream updatedDataStream = dataStream.copy().setSettings(mergedDataStreamSettings).build();
         // The effective mappings depend on the data stream's settings, so compute them with the new settings, not the current ones.
         CompressedXContent effectiveMappings = updatedDataStream.getEffectiveMappings(
             projectMetadata,
+            systemIndices,
             indicesService,
             indexSettingProviders
         );
@@ -560,7 +565,7 @@ public class MetadataDataStreamsService {
         Map<String, DataStream> dataStreamMap = projectMetadata.dataStreams();
         DataStream dataStream = dataStreamMap.get(dataStreamName);
 
-        final ComposableIndexTemplate template = lookupTemplateForDataStream(dataStreamName, projectMetadata);
+        final ComposableIndexTemplate template = lookupTemplateForDataStream(dataStreamName, projectMetadata, systemIndices);
         CompressedXContent effectiveMappings = DataStream.getEffectiveMappings(
             projectMetadata,
             template,
@@ -605,7 +610,7 @@ public class MetadataDataStreamsService {
      */
     public Settings getEffectiveSettings(ProjectMetadata projectMetadata, DataStream dataStream, CompressedXContent mappingOverrides)
         throws IOException {
-        ComposableIndexTemplate template = lookupTemplateForDataStream(dataStream.getName(), projectMetadata);
+        ComposableIndexTemplate template = lookupTemplateForDataStream(dataStream.getName(), projectMetadata, systemIndices);
         Settings templateSettings = MetadataIndexTemplateService.resolveSettings(template, projectMetadata.componentTemplates());
         CompressedXContent effectiveMappings = DataStream.getEffectiveMappings(
             projectMetadata,

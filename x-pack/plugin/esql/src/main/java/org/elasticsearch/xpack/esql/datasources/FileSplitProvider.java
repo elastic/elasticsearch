@@ -5446,7 +5446,7 @@ public class FileSplitProvider implements SplitProvider {
      * When pruning left fewer splits than this node can run, cut an ambiguous single Parquet row group into row
      * windows so the driver count is not capped by the surviving group count. Only a local file whose footer is
      * already cached is cut: a remote read would ignore the window, and a cache miss must not GET during discovery.
-     * A group that min/max can fold exactly is left whole.
+     * A group that min/max can fold exactly is left whole, and so is any read with an error budget.
      */
     private List<ExternalSplit> subdivideFewParquetGroups(
         SplitDiscoveryContext context,
@@ -5478,11 +5478,15 @@ public class FileSplitProvider implements SplitProvider {
                 // Resolving the reader is optional. A failure leaves every split whole.
                 return splits;
             }
-            if (reader instanceof RangeAwareFormatReader rangeReader) {
+            // A skip_row / null_field budget is charged per split, so windows would multiply it.
+            if (reader instanceof RangeAwareFormatReader rangeReader
+                && ErrorPolicy.forReader(context.config(), reader).mode() == ErrorPolicy.Mode.FAIL_FAST) {
                 for (int i = 0; i < splits.size(); i++) {
                     if (splits.get(i) instanceof FileSplit fileSplit
                         && fileSplit.splitStats() != null
-                        && FormatNameResolver.FORMAT_PARQUET.equals(fileSplit.format())
+                        && FormatNameResolver.FORMAT_PARQUET.equals(
+                            FormatNameResolver.resolveFormatNameForIdentity(context.config(), fileSplit.path().objectName(), formatRegistry)
+                        )
                         && SplitFilterClassifier.classifyRewritten(
                             rewritten,
                             fileSplit.splitStats(),

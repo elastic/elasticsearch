@@ -3264,7 +3264,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 && filterPredicate == null
                 && pushedExpressions == null
                 && FilterCompat.isFilteringRequired(recordFilter) == false) {
-                return new ParquetCountOnlyIterator(reader, batchSize, rowLimit);
+                return new ParquetCountOnlyIterator(reader, batchSize, rowLimit, rowWindowStart, rowWindowEnd);
             }
             List<Attribute> projectedAttributes = buildProjectedAttributes(projectedColumns, attributes);
 
@@ -3364,7 +3364,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             ColumnarRowDropHelper.dropWholeRead(sharedErrorBudget, errorPolicy, fileLocation, rowCount(reader), dropReason);
             // Nothing of this file reaches the page, so nothing is decoded: a zero-limit count-only walk yields no
             // page and owns (and closes) the reader.
-            return new ParquetCountOnlyIterator(reader, batchSize, 0);
+            return new ParquetCountOnlyIterator(reader, batchSize, 0, -1, -1);
         }
 
         // Pass the predicate column names so the metadata preload also batch-fetches dictionary

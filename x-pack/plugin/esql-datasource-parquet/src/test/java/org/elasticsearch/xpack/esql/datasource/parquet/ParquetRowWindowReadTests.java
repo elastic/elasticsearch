@@ -109,6 +109,16 @@ public class ParquetRowWindowReadTests extends ESTestCase {
         assertWindows(new ParquetFormatReader(blockFactory, false).withPushedFilter(filter), object, data.length);
     }
 
+    /** An empty projection is read by the count-only iterator, which must count only the window's rows. */
+    public void testCountOnlyWindowsCountTheGroupOnce() throws Exception {
+        byte[] data = writeIds();
+        StorageObject object = memory(data, false);
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        assertThat(countRows(reader, object, data.length, 0, CUT), equalTo((long) CUT));
+        assertThat(countRows(reader, object, data.length, CUT, ROWS), equalTo((long) ROWS - CUT));
+        assertThat(countRows(reader, object, data.length, -1, -1), equalTo((long) ROWS));
+    }
+
     public void testCachedSingleGroupRowCountRefusesRemote() throws Exception {
         byte[] data = writeIds();
         StorageObject local = memory(data, false);
@@ -125,6 +135,19 @@ public class ParquetRowWindowReadTests extends ESTestCase {
         windows.addAll(readIds(reader, object, length, CUT, ROWS));
         assertThat(windows, equalTo(full));
         assertThat(full.isEmpty(), equalTo(false));
+    }
+
+    private long countRows(ParquetFormatReader reader, StorageObject object, int length, long start, long end) throws IOException {
+        RangeReadContext context = new RangeReadContext(List.of(), 64, 0, length, List.of(), ErrorPolicy.STRICT).withRowWindow(start, end);
+        long rows = 0;
+        try (CloseableIterator<Page> pages = reader.readRange(object, context)) {
+            while (pages.hasNext()) {
+                Page page = pages.next();
+                rows += page.getPositionCount();
+                page.releaseBlocks();
+            }
+        }
+        return rows;
     }
 
     private List<Long> readIds(ParquetFormatReader reader, StorageObject object, int length, long start, long end) throws IOException {

@@ -149,12 +149,14 @@ tasks.register("copyPainless", Copy) {
 tasks.named("run").configure {
   executable = "${buildParams.runtimeJavaHome.get()}/bin/java" + (OS.current() == OS.WINDOWS ? '.exe' : '')
   dependsOn "copyExpression", "copyPainless", configurations.nativeLib
-  // The test framework reaches this classpath through the stateless test artifacts. With the randomized testing runner present,
-  // Randomness.get() (called by IndexShardRoutingTable, for example) looks for a RandomizedContext, which a JMH worker thread
-  // never has, and fails. Without it Randomness takes its non-test path, as in a node.
-  classpath = classpath.filter { it.name.startsWith('randomizedtesting-runner') == false }
   systemProperty 'plugins.dir', "${buildDir}/plugins"
   systemProperty 'tests.index', "${buildDir}/index"
+  // The test framework reaches this classpath through the test artifacts of other projects, but no benchmark runs under its runner, so
+  // Randomness.get() must not look for a RandomizedContext, which a JMH thread never has. Like the native library path, the property must
+  // also reach the forks of the benchmarks that replace their JVM options, in -jvmArgsAppend. That one goes in an argument provider,
+  // which, unlike args, survives --args, and --args 'jvmArgs=...' also replaces the JVM options the forks inherit from this task.
+  jvmArgs '-Des.randomness.ignore_test_framework=true'
+  argumentProviders.add({ ['-jvmArgsAppend', '-Des.randomness.ignore_test_framework=true'] } as CommandLineArgumentProvider)
   // Six benchmarks replace the JVM options of their fork with @Fork(jvmArgs = ...), so they do not inherit the
   // ones of this task: the native library path must also reach the forks in -jvmArgsAppend, as it did before.
   // On JDK 21 and later this task passes another -jvmArgsAppend (see below), which also stops JMH from splitting

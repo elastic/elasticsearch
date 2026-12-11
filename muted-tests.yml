@@ -69,19 +69,11 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testForceCommitPrefetch
   issue: https://github.com/elastic/elasticsearch/issues/147847
-- class: org.elasticsearch.xpack.esql.qa.multi_node.GenerativeIT
-  method: test {feature:UNMAPPED_FIELDS_LOAD}
-  issue: https://github.com/elastic/elasticsearch/issues/148619
 - class: org.elasticsearch.xpack.ml.integration.RevertModelSnapshotIT
   tasks:
   - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest
   method: testRevertModelSnapshot
   issue: https://github.com/elastic/elasticsearch/issues/147383
-- class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:single-node:generativeTests
-  method: test {feature:UNMAPPED_FIELDS_LOAD}
-  issue: https://github.com/elastic/elasticsearch/issues/148619
 - class: org.elasticsearch.repositories.gcs.GoogleCloudStorageBlobContainerRetriesTests
   tasks:
   - :modules:repository-gcs:test
@@ -315,9 +307,6 @@ tests:
 - class: org.elasticsearch.xpack.downsample.DownsampleResilienceIT
   method: testInterruptedRunResumesFromLastTimeSeries
   issue: https://github.com/elastic/elasticsearch/issues/164609
-- class: org.elasticsearch.xpack.downsample.DownsampleResilienceIT
-  method: testSecondRequestDoesNotRetryCompletedShards
-  issue: https://github.com/elastic/elasticsearch/issues/164609
 - class: org.elasticsearch.xpack.stateless.StatelessResizeIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -328,11 +317,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testRetryWhileFirstTryStillReadsUploadsCorrectBcc
   issue: https://github.com/elastic/elasticsearch/issues/163111
-- class: org.elasticsearch.xpack.esql.action.EsqlStreamDisruptionIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testSlowConsumerUnderNetworkDelay
-  issue: https://github.com/elastic/elasticsearch/issues/163264
 - class: org.elasticsearch.upgrades.UpgradeXpackClusterClientYamlTestSuiteIT
   tasks:
   - :x-pack:qa:rolling-upgrade:v9.0.8#yamlBwcTest
@@ -344,10 +328,6 @@ tests:
   - :qa:mixed-cluster:v8.19.24#yamlRestTest
   method: test {yaml=msearch/10_basic/Search with new response format}
   issue: https://github.com/elastic/elasticsearch/issues/163546
-- class: org.elasticsearch.xpack.esql.qa.mixed.SparklineWithEveryAggIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:bcUpgradeTest
-  issue: https://github.com/elastic/elasticsearch/issues/163562
 - class: org.elasticsearch.xpack.test.rest.XPackRestIT
   method: "test {yaml=security/authz/90_tsdb_fls_hidden_timestamp_id/GET with the _id returned by search when field level security hides @timestamp}"
   issue: https://github.com/elastic/elasticsearch/issues/163725
@@ -366,11 +346,6 @@ tests:
   - :x-pack:plugin:ml:qa:multi-cluster-tests-with-security:yamlRestTest
   method: "test {yaml=multi_cluster/40_text_expansion/*}"
   issue: https://github.com/elastic/elasticsearch/issues/164050
-- class: org.elasticsearch.test.cluster.local.RolledLogReaderTests
-  tasks:
-  - :test:test-clusters:test
-  method: testNeverLosesOrDuplicatesLinesDuringRepeatedRollovers
-  issue: https://github.com/elastic/elasticsearch/issues/163277
 - class: org.elasticsearch.xpack.esql.heap_attack.ManyRequestsIT
   tasks:
   - :test:external-modules:test-esql-heap-attack:javaRestTest
@@ -391,16 +366,6 @@ tests:
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.0#csvSpecTestsCurrentCoordinator
   method: test {csv-spec:k8s-timeseries-increase.increase_of_expression_promql}
   issue: https://github.com/elastic/elasticsearch/issues/164423
-- class: org.elasticsearch.xpack.stateless.commits.VirtualBatchedCompoundCommitsIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testGetVirtualBatchedCompoundCommitChunkFailureWhenIndexCloses
-  issue: https://github.com/elastic/elasticsearch/issues/164538
-- class: org.elasticsearch.test.cluster.local.RolledLogReaderTests
-  tasks:
-  - :test:test-clusters:test
-  method: testWaitsForLiveFileRecreatedAfterRename
-  issue: https://github.com/elastic/elasticsearch/issues/164549
 - class: org.elasticsearch.xpack.esql.qa.single_node.PushQueriesStringIT
   tasks:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
@@ -416,14 +381,10 @@ tests:
   - :x-pack:plugin:sql:qa:server:single-node:javaRestTest
   method: testNestedFieldsHierarchy
   issue: https://github.com/elastic/elasticsearch/issues/165099
-- class: org.elasticsearch.xpack.esql.optimizer.LocalPhysicalPlanOptimizerTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testTranslateMetricsGroupedByTwoDimension {default}
-  issue: https://github.com/elastic/elasticsearch/issues/165196
 - class: org.elasticsearch.xpack.esql.qa.mixed.EsqlClientYamlIT
   tasks:
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.0#yamlRestTest
+  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#yamlRestTest
   method: test {yaml=esql/40_tsdb/PromQL time range params as range selector duration}
   issue: https://github.com/elastic/elasticsearch/issues/165214
 - class: org.elasticsearch.xpack.esql.action.ComputeExecutorIT
@@ -431,26 +392,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testWokenDriverRunsBeforeQueuedDrivers
   issue: https://github.com/elastic/elasticsearch/issues/165298
-- class: org.elasticsearch.xpack.esql.CsvLoadAllFromLoadIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:unmapped-type-conflicts.typeConflictPartiallyUnmappedTextFieldNotLoadedWithDrop}
-  issue: https://github.com/elastic/elasticsearch/issues/165306
-- class: org.elasticsearch.compute.operator.exchange.ExchangeServiceTests
-  tasks:
-  - :x-pack:plugin:esql:compute:test
-  method: testSourcesFinishedUnregistersSink
-  issue: https://github.com/elastic/elasticsearch/issues/165591
-- class: org.elasticsearch.xpack.vectortile.feature.FeatureFactoryTests
-  tasks:
-  - :x-pack:plugin:vector-tile:test
-  method: testDegeneratedPolygon
-  issue: https://github.com/elastic/elasticsearch/issues/165844
-- class: org.elasticsearch.snapshots.DedicatedClusterSnapshotRestoreIT
-  tasks:
-  - :server:internalClusterTest
-  method: testSnapshotWithStuckNode
-  issue: https://github.com/elastic/elasticsearch/issues/165929
 - class: org.elasticsearch.xpack.stateless.engine.translog.StatelessTranslogIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -478,9 +419,6 @@ tests:
 - class: org.elasticsearch.search.heappressure.AggregationBitsetHeapPressureIT
   method: testSignificantTermsBackgroundFilters
   issue: https://github.com/elastic/elasticsearch/issues/166396
-- class: org.elasticsearch.search.heappressure.AggregationBitsetHeapPressureIT
-  method: testTermsIncludeLists
-  issue: https://github.com/elastic/elasticsearch/issues/166396
 - class: org.elasticsearch.join.heappressure.HasChildHeapPressureIT
   method: testHasChildClausesWithoutScores
   issue: https://github.com/elastic/elasticsearch/issues/166396
@@ -507,26 +445,11 @@ tests:
   - :modules:repository-gcs:test
   method: testResumableWrite
   issue: https://github.com/elastic/elasticsearch/issues/156513
-- class: org.elasticsearch.xpack.stateless.reshard.StatelessReshardIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testSplitCopyOutlivingSourceRelocationAwayAndBack
-  issue: https://github.com/elastic/elasticsearch/issues/167505
 - class: org.elasticsearch.datastreams.TSDBPassthroughIndexingIT
   tasks:
   - :modules:data-streams:internalClusterTest
   method: testIndexingGettingAndSearching
   issue: https://github.com/elastic/elasticsearch/issues/167611
-- class: org.elasticsearch.xpack.stateless.snapshots.StatelessSnapshotResiliencyTests
-  tasks:
-  - :x-pack:plugin:stateless:test
-  method: testSnapshotPrimaryRelocations
-  issue: https://github.com/elastic/elasticsearch/issues/167619
-- class: org.elasticsearch.xpack.stateless.snapshots.StatelessSnapshotResiliencyWithReadFromObjectStoreTests
-  tasks:
-  - :x-pack:plugin:stateless:test
-  method: testSnapshotPrimaryRelocations
-  issue: https://github.com/elastic/elasticsearch/issues/167626
 - class: org.elasticsearch.xpack.stateless.commits.UploadQueueControllerServiceIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -537,16 +460,6 @@ tests:
   - :x-pack:plugin:stateless:test
   method: testNextUploadProceedsWhileCopyToSplitTargetIsSlow
   issue: https://github.com/elastic/elasticsearch/issues/167871
-- class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeRandomMappingIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
-  method: test
-  issue: https://github.com/elastic/elasticsearch/issues/156415
-- class: org.elasticsearch.xpack.esql.CsvFillNullIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:exponential_histogram.timeseriesAvgOverTimeWithInlineFilterGroupByAll}
-  issue: https://github.com/elastic/elasticsearch/issues/168201
 - class: org.elasticsearch.xpack.esql.qa.multi_node.EsqlSpecSubqueryWithTsSourceIT
   tasks:
   - :x-pack:plugin:esql:qa:server:multi-node:csvSpecTests
@@ -567,10 +480,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testDirectCancellationOfSnapshotRecoveryBeforeRestore
   issue: https://github.com/elastic/elasticsearch/issues/168402
-- class: org.elasticsearch.xpack.security.BasicLicenseIT
-  tasks:
-  - :x-pack:qa:multi-cluster-search-security:yamlRestTest
-  issue: https://github.com/elastic/elasticsearch/issues/168418
 - class: org.elasticsearch.discovery.ec2.DiscoveryEc2SpecialNetworkAddressesIT
   tasks:
   - :plugins:discovery-ec2:internalClusterTest
@@ -585,11 +494,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testDeleteAndRecreateIndexDuringReshard
   issue: https://github.com/elastic/elasticsearch/issues/168587
-- class: org.elasticsearch.search.telemetry.SearchCoordinatorPhaseShardBytesMetricsIT
-  tasks:
-  - :server:internalClusterTest
-  method: testCanMatchRecordsNonZeroBytes
-  issue: https://github.com/elastic/elasticsearch/issues/168647
 - class: org.elasticsearch.xpack.downsample.ILMDownsampleDisruptionIT
   tasks:
   - :x-pack:plugin:downsample:internalClusterTest
@@ -605,11 +509,6 @@ tests:
   - :x-pack:plugin:downsample:internalClusterTest
   method: testDataStreamLifecycleMultiRoundDownsampleNodeRestart
   issue: https://github.com/elastic/elasticsearch/issues/168818
-- class: org.elasticsearch.xpack.esql.streaming.TransportReadStreamPagesActionIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testReadChargesRequestBreaker
-  issue: https://github.com/elastic/elasticsearch/issues/168834
 - class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
   tasks:
   - :qa:mixed-cluster:v9.5.8#yamlRestTest
@@ -628,26 +527,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testDeleteRemovesMetadataAndPages
   issue: https://github.com/elastic/elasticsearch/issues/168915
-- class: org.elasticsearch.index.codec.vectors.cluster.ByteHierarchicalKMeansTests
-  tasks:
-  - :server:test
-  method: testHKmeans
-  issue: https://github.com/elastic/elasticsearch/issues/168917
-- class: org.elasticsearch.xpack.esql.datasources.StreamingParallelParsingCoordinatorTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testTryAdvanceOrParkDoesNotDropRowsAcrossDeterministicPoisonGap
-  issue: https://github.com/elastic/elasticsearch/issues/168952
-- class: org.elasticsearch.xpack.esql.action.ExternalLimitReadCountIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testStopWhileParkedOnRefill
-  issue: https://github.com/elastic/elasticsearch/issues/168954
-- class: org.elasticsearch.xpack.stateless.StatelessHollowIndexShardsIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testStressWithRelocationFailures
-  issue: https://github.com/elastic/elasticsearch/issues/168956
 - class: org.elasticsearch.get.MultiGetCircuitBreakerIT
   tasks:
   - :server:internalClusterTest
@@ -658,16 +537,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testTripFailsQueryWithoutPartialResults
   issue: https://github.com/elastic/elasticsearch/issues/169008
-- class: org.elasticsearch.xpack.downsample.DataStreamLifecycleDownsampleIT
-  tasks:
-  - :x-pack:plugin:downsample:internalClusterTest
-  method: testDownsamplingTriggersOnlyUpToMaxIndices
-  issue: https://github.com/elastic/elasticsearch/issues/169027
-- class: org.elasticsearch.xpack.downsample.DataStreamLifecycleDownsampleIT
-  tasks:
-  - :x-pack:plugin:downsample:internalClusterTest
-  method: testUpdateDownsampleSamplingMode
-  issue: https://github.com/elastic/elasticsearch/issues/169031
 - class: org.elasticsearch.multiproject.test.CoreWithMultipleProjectsClientYamlTestSuiteIT
   tasks:
   - :x-pack:qa:multi-project:core-rest-tests-with-multiple-projects:yamlRestTest
@@ -685,48 +554,6 @@ tests:
   method: "test {yaml=mapping/90_columnar_ignore_dynamic_beyond_limit/columnar: dynamic field beyond the limit is dropped and recorded in _ignored with
     ignore_dynamic_beyond_limit}"
   issue: https://github.com/elastic/elasticsearch/issues/169144
-- class: org.elasticsearch.packaging.test.ArchiveGenerateInitialCredentialsTests
-  tasks:
-  - :qa:packaging:destructiveDistroTest.default-linux-archive
-  method: test30NoAutogenerationWhenDaemonized
-  issue: https://github.com/elastic/elasticsearch/issues/169153
-- class: org.elasticsearch.packaging.test.BootstrapCheckTests
-  tasks:
-  - :qa:packaging:destructiveDistroTest.default-docker
-  - :qa:packaging:destructiveDistroTest.default-dockerIronBank
-  - :qa:packaging:destructiveDistroTest.default-dockerWolfi
-  - :qa:packaging:destructiveDistroTest.default-rpm
-  method: test10Install
-  issue: https://github.com/elastic/elasticsearch/issues/169155
-- class: org.elasticsearch.packaging.test.DockerTests
-  tasks:
-  - :qa:packaging:destructiveDistroTest.default-dockerCloudEss
-  - :qa:packaging:destructiveDistroTest.default-dockerIronBank
-  method: test010Install
-  issue: https://github.com/elastic/elasticsearch/issues/169160
-- class: org.elasticsearch.packaging.test.CertGenCliTests
-  tasks:
-  - :qa:packaging:destructiveDistroTest.default-deb
-  method: test10Install
-  issue: https://github.com/elastic/elasticsearch/issues/169157
-- class: org.elasticsearch.packaging.test.DockerTests
-  tasks:
-  - :qa:packaging:destructiveDistroTest.default-docker
-  - :qa:packaging:destructiveDistroTest.default-dockerCloudEss
-  - :qa:packaging:destructiveDistroTest.default-dockerIronBank
-  - :qa:packaging:destructiveDistroTest.default-dockerWolfi
-  method: test011SecurityEnabledStatus
-  issue: https://github.com/elastic/elasticsearch/issues/169165
-- class: org.elasticsearch.packaging.test.ArchiveGenerateInitialCredentialsTests
-  tasks:
-  - :qa:packaging:destructiveDistroTest.default-linux-archive
-  method: test10Install
-  issue: https://github.com/elastic/elasticsearch/issues/169172
-- class: org.elasticsearch.packaging.test.BootstrapCheckTests
-  tasks:
-  - :qa:packaging:destructiveDistroTest.default-docker
-  method: test20RunWithBootstrapChecks
-  issue: https://github.com/elastic/elasticsearch/issues/169176
 - class: org.elasticsearch.get.MultiGetCircuitBreakerIT
   tasks:
   - :server:internalClusterTest
@@ -742,38 +569,96 @@ tests:
   - :modules:data-streams:internalClusterTest
   method: testSyntheticId
   issue: https://github.com/elastic/elasticsearch/issues/169184
-- class: org.elasticsearch.xpack.remotecluster.RemoteClusterSecurityEsqlIT
-  tasks:
-  - :x-pack:plugin:security:qa:multi-cluster:javaRestTest
-  method: testCrossClusterAsyncQuery
-  issue: https://github.com/elastic/elasticsearch/issues/169188
-- class: org.elasticsearch.xpack.esql.qa.mixed.EsqlClientYamlIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#yamlRestTest
-  method: test {yaml=esql/280_unmapped_load_fork/two-branches-multi-index-wildcard}
-  issue: https://github.com/elastic/elasticsearch/issues/169190
-- class: org.elasticsearch.xpack.esql.qa.mixed.EsqlClientYamlIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#yamlRestTest
-  method: test {yaml=esql/40_tsdb/load a document}
-  issue: https://github.com/elastic/elasticsearch/issues/169194
-- class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
-  tasks:
-  - :qa:mixed-cluster:v9.6.1#yamlRestTest
-  method: test {yaml=search/340_flattened/Prefix and case-insensitive queries on keyed flattened fields in columnar}
-  issue: https://github.com/elastic/elasticsearch/issues/169198
 - class: org.elasticsearch.xpack.test.rest.XPackRestIT
   tasks:
   - :x-pack:plugin:yamlRestTest
   method: test {yaml=esql/281_unmapped_load_subqueries_views/load warns when a view's output null-fills a field the view would have loaded}
   issue: https://github.com/elastic/elasticsearch/issues/169200
-- class: org.elasticsearch.xpack.esql.action.StoredStreamPageProducerIT
+- class: org.elasticsearch.xpack.ml.inference.ingest.IngestModelMemoryServiceTests
+  tasks:
+  - :x-pack:plugin:ml:test
+  method: testDeletedResolvedDfaModelShouldZeroOnPeriodicRevalidation
+  issue: https://github.com/elastic/elasticsearch/issues/169309
+- class: org.elasticsearch.xpack.esql.action.IntoIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
-  method: testAFailedStreamIsNotReportedAsFailedBeforeItsRowsAreReadable
-  issue: https://github.com/elastic/elasticsearch/issues/169130
+  method: testRefreshFalseLeavesRowsInvisibleUntilRefreshed
+  issue: https://github.com/elastic/elasticsearch/issues/169324
+- class: org.elasticsearch.xpack.esql.streaming.SystemIndexStreamDeleterIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testDeleteIsOneDeleteThenOneRoutedBulk
+  issue: https://github.com/elastic/elasticsearch/issues/169509
+- class: org.elasticsearch.xpack.esql.usage.UsageReportingSmokeTests
+  tasks:
+  - :x-pack:plugin:esql-usage-reporting:test
+  issue: https://github.com/elastic/elasticsearch/issues/169512
+- class: org.elasticsearch.xpack.esql.usage.testfixture.FakeUsageApiTests
+  tasks:
+  - :x-pack:plugin:esql-usage-reporting:test
+  issue: https://github.com/elastic/elasticsearch/issues/169514
+- class: org.elasticsearch.index.codec.vectors.ES814HnswScalarQuantizedVectorsFormatTests
+  tasks:
+  - :server:test
+  method: testRandomWithUpdatesAndGraph
+  issue: https://github.com/elastic/elasticsearch/issues/160957
+- class: org.elasticsearch.index.codec.vectors.es816.ES816HnswBinaryQuantizedVectorsFormatTests
+  tasks:
+  - :server:test
+  method: testRandomWithUpdatesAndGraph
+  issue: https://github.com/elastic/elasticsearch/issues/160958
+- class: org.elasticsearch.index.codec.vectors.es818.ES818HnswBinaryQuantizedVectorsFormatTests
+  tasks:
+  - :server:test
+  method: testRandomWithUpdatesAndGraph
+  issue: https://github.com/elastic/elasticsearch/issues/160380
 - class: org.elasticsearch.xpack.esql.action.ExternalLimitReadCountIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
-  method: testStopWhileParkedOnFilteredRefill
-  issue: https://github.com/elastic/elasticsearch/issues/169207
+  method: testWhereLimitPushedAndUnpushedPredicatesPage
+  issue: https://github.com/elastic/elasticsearch/issues/169540
+- class: org.elasticsearch.xpack.esql.action.ExternalPagedReducerIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testCancelWhileParkedOnStatsRefill
+  issue: https://github.com/elastic/elasticsearch/issues/169561
+- class: org.elasticsearch.xpack.esql.action.ExternalPagedReducerIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testStreamedStatsReturnsPlanningBreakerToBaseline
+  issue: https://github.com/elastic/elasticsearch/issues/169563
+- class: org.elasticsearch.xpack.esql.action.ExternalLimitReadCountIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testHiveWhereRejectKeepLimitTenListsOnePage
+  issue: https://github.com/elastic/elasticsearch/issues/169574
+- class: org.elasticsearch.xpack.esql.action.EsqlFetchCancellationIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testCancelAtARandomMoment
+  issue: https://github.com/elastic/elasticsearch/issues/169670
+- class: org.elasticsearch.xpack.esql.streaming.SystemIndexStreamDeleterIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testBulkFailureStopsLaterBulks
+  issue: https://github.com/elastic/elasticsearch/issues/169677
+- class: org.elasticsearch.xpack.esql.action.ExternalListingPassCountIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testPagedSortFansOutAcrossMatchingFolders
+  issue: https://github.com/elastic/elasticsearch/issues/169681
+- class: org.elasticsearch.action.admin.cluster.node.tasks.TasksIT
+  tasks:
+  - :server:internalClusterTest
+  method: testListTasksWaitForCompletion
+  issue: https://github.com/elastic/elasticsearch/issues/169707
+- class: org.elasticsearch.xpack.ml.integration.EsqlDatafeedJobsIT
+  tasks:
+  - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest
+  method: testRealtimeAfterSparseLookbackShouldSkipEmptyBuckets
+  issue: https://github.com/elastic/elasticsearch/issues/169710
+- class: org.elasticsearch.xpack.esql.action.DatasetFolderResourceIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testTrailingSlashWithoutFormatIsNotAFolder
+  issue: https://github.com/elastic/elasticsearch/issues/169714

@@ -10,8 +10,11 @@ import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.AbstractMultiClustersTestCase;
+import org.elasticsearch.test.transport.MockTransportService;
+import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.core.LocalStateCompositeXPackPlugin;
 import org.elasticsearch.xpack.core.XPackSettings;
+import org.elasticsearch.xpack.core.termsenum.action.AllowPartialNotSupportedException;
 import org.elasticsearch.xpack.core.termsenum.action.TermsEnumAction;
 import org.elasticsearch.xpack.core.termsenum.action.TermsEnumRequest;
 import org.elasticsearch.xpack.core.termsenum.action.TermsEnumResponse;
@@ -22,6 +25,7 @@ import java.util.List;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
 
 public class CCSTermsEnumIT extends AbstractMultiClustersTestCase {
 
@@ -105,5 +109,44 @@ public class CCSTermsEnumIT extends AbstractMultiClustersTestCase {
         assertThat(response.getTerms().get(0), equalTo("foo"));
         assertThat(response.getTerms().get(1), equalTo("foobar"));
         assertThat(response.getTerms().get(2), equalTo("zar"));
+    }
+
+    /**
+     * A remote cluster that predates {@code allow_partial} cannot be sent the flag, and sending the request fails while it is
+     * serialized. Other remote failures are tolerated as one unavailable cluster, but this one would leave the whole cluster's
+     * terms out of a response that does not say so, so the request must fail instead.
+     */
+    public void testRemoteClusterThatPredatesAllowPartialFailsTheRequest() {
+        final Settings indexSettings = Settings.builder().put("index.number_of_replicas", 0).build();
+        assertAcked(client(LOCAL_CLUSTER).admin().indices().prepareCreate("local_test").setSettings(indexSettings));
+        client(LOCAL_CLUSTER).prepareIndex("local_test").setSource("foo", "foo").get();
+        client(LOCAL_CLUSTER).admin().indices().prepareRefresh("local_test").get();
+        assertAcked(client("remote_cluster").admin().indices().prepareCreate("remote_test").setSettings(indexSettings));
+        client("remote_cluster").prepareIndex("remote_test").setSource("foo", "bar").get();
+        client("remote_cluster").admin().indices().prepareRefresh("remote_test").get();
+
+        // Fail the send as the request's own serialization does for a connection to a node that predates the flag.
+        for (TransportService transportService : cluster(LOCAL_CLUSTER).getInstances(TransportService.class)) {
+            ((MockTransportService) transportService).addSendBehavior((connection, requestId, action, request, options) -> {
+                if (TermsEnumAction.REMOTE_TYPE.name().equals(action)) {
+                    throw new AllowPartialNotSupportedException();
+                }
+                connection.sendRequest(requestId, action, request, options);
+            });
+        }
+        try {
+            final TermsEnumRequest req = new TermsEnumRequest("remote_cluster:remote_test", "local_test").field("foo.keyword")
+                .allowPartial(true);
+            final Exception e = expectThrows(Exception.class, () -> client().execute(TermsEnumAction.INSTANCE, req).actionGet());
+            assertThat(e, instanceOf(AllowPartialNotSupportedException.class));
+
+            // A request that never reaches the remote cluster is unaffected by the blocked send.
+            final TermsEnumRequest withoutFlag = new TermsEnumRequest("local_test").field("foo.keyword");
+            assertTrue(client().execute(TermsEnumAction.INSTANCE, withoutFlag).actionGet().isComplete());
+        } finally {
+            for (TransportService transportService : cluster(LOCAL_CLUSTER).getInstances(TransportService.class)) {
+                ((MockTransportService) transportService).clearAllRules();
+            }
+        }
     }
 }

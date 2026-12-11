@@ -1152,7 +1152,8 @@ public final class KeywordFieldMapper extends FieldMapper {
                                 + name()
                                 + "] because it is not indexed and stores its values as binary doc values, which keep no complete"
                                 + " list of terms. Set [allow_partial] to true to get the most frequent terms with an incomplete"
-                                + " result, or map the field with [index: true]"
+                                + " result, which works only for fields stored in the ColumNAR layout, or map the field with"
+                                + " [index: true]"
                         );
                     }
                     terms = ColumnarVocabularyTerms.getTerms(reader, name());

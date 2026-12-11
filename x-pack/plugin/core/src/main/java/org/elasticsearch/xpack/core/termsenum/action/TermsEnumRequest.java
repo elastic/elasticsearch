@@ -123,7 +123,7 @@ public final class TermsEnumRequest extends BroadcastRequest<TermsEnumRequest> i
         if (out.getTransportVersion().supports(TERMS_ENUM_ALLOW_PARTIAL)) {
             out.writeBoolean(allowPartial);
         } else if (allowPartial) {
-            throw new IllegalArgumentException("[allow_partial] is not supported by all nodes in the cluster");
+            throw new AllowPartialNotSupportedException();
         }
     }
 

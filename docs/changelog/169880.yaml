@@ -1,0 +1,4 @@
+area: Search
+pr: 169880
+summary: Support `allow_partial` in the terms enum API for keyword fields stored as binary doc values
+type: enhancement

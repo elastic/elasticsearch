@@ -61,8 +61,8 @@ final class ColumnarVocabularyTerms extends Terms {
             final BinaryDocValues values = ctx.reader().getBinaryDocValues(field);
             if (values instanceof StringColumnSource source) {
                 final StringColumnReader column = source.reader();
-                add(column.dictionaryTerms(), terms, slices, ctx, reader, leafIdx);
-                add(column.summaryTerms(), terms, slices, ctx, reader, leafIdx);
+                add(column.dictionaryTerms(), terms, slices, ctx, leafIdx);
+                add(column.summaryTerms(), terms, slices, ctx, leafIdx);
             }
         }
         if (terms.isEmpty()) {
@@ -101,17 +101,10 @@ final class ColumnarVocabularyTerms extends Terms {
         return true;
     }
 
-    private static void add(
-        ValueStream.Reader list,
-        List<Terms> terms,
-        List<ReaderSlice> slices,
-        LeafReaderContext ctx,
-        IndexReader reader,
-        int leafIdx
-    ) {
+    private static void add(ValueStream.Reader list, List<Terms> terms, List<ReaderSlice> slices, LeafReaderContext ctx, int leafIdx) {
         if (list != null && list.numValues() > 0) {
             terms.add(new ColumnarVocabularyTerms(list));
-            slices.add(new ReaderSlice(ctx.docBase, reader.maxDoc(), leafIdx));
+            slices.add(new ReaderSlice(ctx.docBase, ctx.reader().maxDoc(), leafIdx));
         }
     }
 

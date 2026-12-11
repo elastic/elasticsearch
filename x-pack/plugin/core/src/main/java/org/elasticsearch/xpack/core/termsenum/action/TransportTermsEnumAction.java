@@ -171,6 +171,12 @@ public class TransportTermsEnumAction extends HandledTransportAction<TermsEnumRe
         if (ccsCheckCompatibility) {
             checkCCSVersionCompatibility(request);
         }
+        if (request.allowPartial()
+            && clusterService.state().getMinTransportVersion().supports(TermsEnumRequest.TERMS_ENUM_ALLOW_PARTIAL) == false) {
+            // Reject up front: otherwise nodes that predate the flag fail to receive the request and their shards' terms go missing.
+            listener.onFailure(new AllowPartialNotSupportedException());
+            return;
+        }
         // log any errors that occur in a successful partial results scenario
         ActionListener<TermsEnumResponse> loggingListener = listener.delegateFailureAndWrap((l, termsEnumResponse) -> {
             // Deduplicate failures by exception message and index
@@ -396,7 +402,9 @@ public class TransportTermsEnumAction extends HandledTransportAction<TermsEnumRe
                 context.setAllowUnmappedFields(true);
                 final MappedFieldType mappedFieldType = context.getFieldType(request.field());
                 if (mappedFieldType != null) {
-                    mayBePartial |= request.allowPartial() && mappedFieldType.termsEnumIsComplete(searcher.getIndexReader()) == false;
+                    // Once one shard is known to be partial the answer is, so later shards skip the completeness scan.
+                    mayBePartial = mayBePartial
+                        || (request.allowPartial() && mappedFieldType.termsEnumIsComplete(searcher.getIndexReader()) == false);
                     TermsEnum terms = mappedFieldType.getTerms(
                         searcher.getIndexReader(),
                         request.string() == null ? "" : request.string(),
@@ -734,6 +742,9 @@ public class TransportTermsEnumAction extends HandledTransportAction<TermsEnumRe
 
         private void onNodeFailure(String nodeId, int opsIndex, Exception exc) {
             logger.trace("received failure {} for node {}", exc, nodeId);
+            if (failIfAllowPartialUnsupported(exc)) {
+                return;
+            }
             // TODO: Handle exceptions in the atomic response array
             if (expectedOps == counterOps.incrementAndGet()) {
                 finishHim(true);
@@ -742,12 +753,32 @@ public class TransportTermsEnumAction extends HandledTransportAction<TermsEnumRe
 
         private void onRemoteClusterFailure(String clusterAlias, int opsIndex, Exception exc) {
             logger.trace("received failure {} for cluster {}", exc, clusterAlias);
+            if (failIfAllowPartialUnsupported(exc)) {
+                return;
+            }
             if (exc != null && resolveCrossProject) {
                 remoteExceptions.put(clusterAlias, exc);
             }
             if (expectedOps == counterOps.incrementAndGet()) {
                 finishHim(true);
             }
+        }
+
+        /**
+         * Fails the whole request when {@code exc} says a node or remote cluster predates {@code allow_partial}. Every other failure
+         * is tolerated as one unavailable target, but this one would leave that target's terms out of a response that does not say so.
+         *
+         * @return whether the request was failed
+         */
+        private synchronized boolean failIfAllowPartialUnsupported(Exception exc) {
+            if (exc == null || ExceptionsHelper.unwrap(exc, AllowPartialNotSupportedException.class) == null) {
+                return false;
+            }
+            if (listener != null) {
+                listener.onFailure(new AllowPartialNotSupportedException());
+                listener = null;
+            }
+            return true;
         }
 
         // Can be called multiple times - either for early time-outs or for fully-completed collections.

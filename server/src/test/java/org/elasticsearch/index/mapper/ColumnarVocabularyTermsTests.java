@@ -18,6 +18,7 @@ import org.elasticsearch.index.IndexSettings;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -89,10 +90,17 @@ public class ColumnarVocabularyTermsTests extends MapperServiceTestCase {
         );
         withLuceneIndex(mapperService, iw -> {
             for (int i = 0; i < 30_000; i++) {
-                String value = String.format(java.util.Locale.ROOT, "value-%08d-%s", i, "x".repeat(40));
+                String value = String.format(Locale.ROOT, "value-%08d-%s", i, "x".repeat(40));
                 iw.addDocuments(mapperService.documentMapper().parse(source(b -> b.field("field", value))).docs());
             }
-        }, reader -> assertFalse(mapperService.fieldType("field").termsEnumIsComplete(reader)));
+            // The writer may leave several segments that each list everything they hold; one segment makes the summary truncate.
+            iw.forceMerge(1);
+        }, reader -> {
+            MappedFieldType ft = mapperService.fieldType("field");
+            // The lists exist and are usable, so a false answer comes from the summary falling short rather than from it being absent.
+            assertNotNull(ft.getTerms(reader, "", false, null, true));
+            assertFalse(ft.termsEnumIsComplete(reader));
+        });
     }
 
     /** A field this shard has no values for leaves nothing out. */
@@ -108,7 +116,6 @@ public class ColumnarVocabularyTermsTests extends MapperServiceTestCase {
 
     public void testRefusesWithoutAllowPartial() throws IOException {
         withColumnarKeywords(false, (ft, reader) -> {
-
             IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> ft.getTerms(reader, "", false, null, false));
             assertThat(e.getMessage(), containsString("[field]"));
             assertThat(e.getMessage(), containsString("allow_partial"));

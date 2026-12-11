@@ -534,6 +534,69 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
         );
     }
 
+    /** A dictionary that leaves no value to escape names every value, with no summary to consult. */
+    public void testNamesEveryValueWhenNothingEscapes() throws IOException {
+        final String[] terms = { "DEBUG", "ERROR", "INFO" };
+        final BytesRef[] docValues = new BytesRef[600];
+        for (int d = 0; d < docValues.length; d++) {
+            docValues[d] = new BytesRef(terms[d % terms.length]);
+        }
+        withDictionary(docValues, (metadata, reader) -> {
+            assertEquals("layout", StringColumnLayout.DICTIONARY, metadata.layout());
+            assertFalse("nothing escaped", dictionaryOf(metadata).hasEscapes());
+            assertTrue(reader.namesEveryValue());
+        });
+    }
+
+    /** Values that escaped the dictionary are still named by the summary's terms, whose counts then add up to every value. */
+    public void testNamesEveryValueWhenEscapedValuesAreInTheSummary() throws IOException {
+        final String[] terms = { "DEBUG", "ERROR", "INFO", "TRACE", "WARN" };
+        final BytesRef[] docValues = new BytesRef[between(400, 1200)];
+        for (int d = 0; d < docValues.length; d++) {
+            // Rare enough to escape a dictionary built from what the column repeats.
+            docValues[d] = d % 11 == 5 ? new BytesRef("escaped-" + d) : new BytesRef(terms[d % terms.length]);
+        }
+        withColumn(docValues, randomValidBlockSize(), randomChunkCodec(), randomTargetChunkBytes(), ROOMY, (metadata, reader) -> {
+            assertTrue("expected values to have escaped", dictionaryOf(metadata).hasEscapes());
+            assertTrue("the summary carries the terms the dictionary does not", reader.hasSummaryTerms());
+            assertTrue(reader.namesEveryValue());
+        });
+    }
+
+    /** A plain column's summary holds every term it saw, so its counts add up to every value and prove nothing is missing. */
+    public void testNamesEveryValueWhenThePlainSummaryCountsEveryValue() throws IOException {
+        final BytesRef[] docValues = new BytesRef[600];
+        for (int d = 0; d < docValues.length; d++) {
+            docValues[d] = new BytesRef("value-" + (d / 2));
+        }
+        withDictionary(docValues, (metadata, reader) -> {
+            assertEquals("layout", StringColumnLayout.PLAIN, metadata.layout());
+            assertTrue("the proof reads the summary's terms", reader.hasSummaryTerms());
+            assertTrue(reader.namesEveryValue());
+        });
+    }
+
+    /** Null slots are not values, so a plain column that is mostly nulls is still proven complete by counts over its real values. */
+    public void testNamesEveryValueWhenMostSlotsAreNull() throws IOException {
+        final BytesRef[][] docSlots = new BytesRef[600][];
+        for (int d = 0; d < docSlots.length; d++) {
+            // Every term twice, so the column stays plain and its summary holds them all.
+            docSlots[d] = d % 3 == 0 ? new BytesRef[] { new BytesRef("value-" + (d / 6)) } : new BytesRef[] { null };
+        }
+        withColumn(
+            docSlots,
+            randomValidBlockSize(),
+            randomChunkCodec(),
+            randomTargetChunkBytes(),
+            new DictionaryPolicy(64, 0.5, 0.2),
+            (metadata, reader) -> {
+                assertTrue("expected null slots", metadata.hasNullSlots());
+                assertTrue("the proof reads the summary's terms", reader.hasSummaryTerms());
+                assertTrue(reader.namesEveryValue());
+            }
+        );
+    }
+
     /** What a column recorded of its survey survives the round trip through its metadata. */
     public void testSummaryRoundTrip() throws IOException {
         final BytesRef[] docValues = new BytesRef[800];

@@ -101,7 +101,7 @@ public class NodeTermsEnumRequest extends AbstractTransportRequest implements In
         if (out.getTransportVersion().supports(TermsEnumRequest.TERMS_ENUM_ALLOW_PARTIAL)) {
             out.writeBoolean(allowPartial);
         } else if (allowPartial) {
-            throw new IllegalArgumentException("[allow_partial] is not supported by all nodes in the cluster");
+            throw new AllowPartialNotSupportedException();
         }
         out.writeString(nodeId);
         out.writeVInt(shardIds.size());

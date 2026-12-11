@@ -34,7 +34,11 @@ CHANGE_POINT value [ON key] [AS type_name, pvalue_name] [BY grouping_expression1
 :   The column with the metric in which you want to detect a change point.
 
 `key`
-:   The column with the key to order the values by. If not specified, `@timestamp` is used.
+:   The column with the key to order the values by. `CHANGE_POINT` orders by this column, so a preceding `SORT` is optional.
+    The output is sorted by the key, ascending, so add a `SORT` after `CHANGE_POINT` only when you need another order.
+    If you omit `ON`, `@timestamp` is used. If the table has no `@timestamp` column, for example after a `STATS` that groups by a named bucket, the query fails with an unknown column error.
+
+    {applies_to}`stack: ga 9.5` {applies_to}`serverless: ga` With `BY`, the output is sorted by the `BY` columns first, then by the key.
 
 `group` {applies_to}`stack: ga 9.5` {applies_to}`serverless: ga`
 :   The column to group values by. When specified, change point detection is performed independently for each group.
@@ -65,6 +69,16 @@ When a `BY` clause is provided, these rules apply per group. {applies_to}`stack:
 ::::
 
 ## Examples
+
+The following example detects a spike in aggregated data. [`STATS`](/reference/query-languages/esql/commands/stats-by.md) doesn't keep `@timestamp` here, so the example names the [`BUCKET`](/reference/query-languages/esql/functions-operators/grouping-functions/bucket.md) column and passes that name to `ON`:
+
+:::{include} ../../generated/x-pack-esql/commands/examples/change_point.csv-spec/changePointForDocsAfterStats.md
+:::
+
+{applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga` `BUCKET` returns only buckets that contain documents. To count minutes with no events as zero, use the range form of `BUCKET` with the `include_empty_buckets` option, and replace the `null` sums of the empty buckets with `0` using [`COALESCE`](/reference/query-languages/esql/functions-operators/conditional-functions-and-expressions/coalesce.md):
+
+:::{include} ../../generated/x-pack-esql/commands/examples/change_point.csv-spec/changePointForDocsEmptyBuckets.md
+:::
 
 The following example detects a step change in a metric:
 

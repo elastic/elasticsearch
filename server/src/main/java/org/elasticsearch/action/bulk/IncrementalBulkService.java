@@ -194,7 +194,10 @@ public class IncrementalBulkService {
         private final WriteRequest.RefreshPolicy refreshPolicy;
 
         private final ArrayList<Releasable> releasables = new ArrayList<>(4);
-        private final ArrayList<BulkResponse> responses = new ArrayList<>(2);
+        // The responses to the sub-requests so far, with their failed items serialized and accounted for in the indexing pressure.
+        // This handler holds a reference until it is closed, and so does the completion of the request once the last items have been
+        // received, since that outlives this handler, which is closed as soon as the request body has been fully read.
+        private final SerializedFailuresBulkResponse.Builder responses;
         private final IndexingPressure.Incremental incrementalOperation;
         private final Releasable requestContextReservation;
         // Ideally this should be in RestBulkAction, but it's harder to inject the metric registry there
@@ -230,6 +233,7 @@ public class IncrementalBulkService {
             this.refreshPolicy = refreshPolicy;
             this.paramsUsed = paramsUsed;
             this.chunkWaitTimeMillisHistogram = chunkWaitTimeMillisHistogram;
+            this.responses = new SerializedFailuresBulkResponse.Builder(indexingPressure);
             // The REST request's context (headers and transient security metadata) is retained until this handler closes, which
             // outlives the coordinating operations that are split off per sub-request. Reserve it once for the handler's lifetime.
             this.requestContextReservation = indexingPressure.markCoordinatingOperationStarted(
@@ -376,6 +380,8 @@ public class IncrementalBulkService {
 
         public void lastItems(List<DocWriteRequest<?>> items, Releasable releasable, ActionListener<BulkResponse> listener) {
             assert bulkInProgress == false;
+            // released by completing the listener, see errorResponse and combinedResponse
+            responses.incRef();
             ActionListener<BulkResponse> finalListener = ActionListener.runBefore(listener, () -> {
                 cancelTimeout();
                 taskManager.unregister(bulkSessionTask);
@@ -401,7 +407,7 @@ public class IncrementalBulkService {
                         @Override
                         public void onResponse(BulkResponse bulkResponse) {
                             handleBulkSuccess(bulkResponse);
-                            finalListener.onResponse(BulkResponse.combine(responses));
+                            combinedResponse(finalListener);
                         }
 
                         @Override
@@ -428,6 +434,7 @@ public class IncrementalBulkService {
                 requestContextReservation.close();
                 releasables.forEach(Releasable::close);
                 releasables.clear();
+                responses.decRef();
                 if (taskManager.getCancellableTask(bulkSessionTask.getId()) != null) {
                     cancel("handler closed", () -> taskManager.unregister(bulkSessionTask));
                 }
@@ -446,9 +453,25 @@ public class IncrementalBulkService {
 
         private void errorResponse(ActionListener<BulkResponse> listener) {
             if (globalFailure) {
+                responses.decRef();
                 listener.onFailure(bulkActionLevelFailure);
             } else {
-                listener.onResponse(BulkResponse.combine(responses));
+                combinedResponse(listener);
+            }
+        }
+
+        /**
+         * Completes the listener with the combination of the responses to all the sub-requests. The combined response takes over the
+         * reference to the responses that {@link #lastItems} acquired, which keeps the indexing pressure that accounts for its
+         * serialized failures until its last reference is released, so a listener that holds
+         * on to the response for longer than this call, such as one that writes it to a REST channel, must acquire its own reference.
+         */
+        private void combinedResponse(ActionListener<BulkResponse> listener) {
+            final BulkResponse response = responses.build();
+            try {
+                listener.onResponse(response);
+            } finally {
+                response.decRef();
             }
         }
 
@@ -463,7 +486,10 @@ public class IncrementalBulkService {
             bulkActionLevelFailure = e instanceof TaskCancelledException tce
                 ? new ElasticsearchStatusException(tce.getMessage(), RestStatus.TOO_MANY_REQUESTS, tce)
                 : e;
-            addItemLevelFailures(items);
+            if (globalFailure == false) {
+                // a global failure fails the request as a whole, without a response to put item level failures in
+                addItemLevelFailures(items);
+            }
             bulkRequest = null;
         }
 

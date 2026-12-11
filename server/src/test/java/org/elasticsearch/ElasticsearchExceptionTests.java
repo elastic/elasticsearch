@@ -71,9 +71,11 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertToXC
 import static org.hamcrest.CoreMatchers.hasItem;
 import static org.hamcrest.CoreMatchers.hasItems;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasEntry;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.startsWith;
@@ -1695,5 +1697,38 @@ public class ElasticsearchExceptionTests extends ESTestCase {
               "reason": "some exception"
             }""";
         assertEquals(XContentHelper.stripWhitespace(expected), Strings.toString(builder));
+    }
+
+    /**
+     * Writing an exception without its stack trace drops the stack traces of the exception, of its causes and of its suppressed
+     * exceptions, and nothing else: it renders the same as the original, as long as stack traces are not rendered.
+     */
+    public void testWriteExceptionWithoutStackTrace() throws IOException {
+        final Exception rootCause = randomBoolean()
+            ? new IllegalArgumentException("root cause")
+            : new ElasticsearchException("root cause", RestStatus.BAD_GATEWAY);
+        final ElasticsearchException exception = new ElasticsearchException("message", rootCause);
+        exception.addMetadata("es.custom", "value");
+        exception.addSuppressed(new IllegalStateException("suppressed", new IllegalArgumentException("suppressed cause")));
+
+        final BytesStreamOutput withStackTrace = new BytesStreamOutput();
+        withStackTrace.writeException(exception);
+        final BytesStreamOutput withoutStackTrace = new BytesStreamOutput();
+        ElasticsearchException.writeExceptionWithoutStackTrace(exception, withoutStackTrace);
+        assertThat(withoutStackTrace.size(), lessThan(withStackTrace.size() / 2));
+
+        final ElasticsearchException read = withoutStackTrace.bytes().streamInput().readException();
+        assertThat(read.getStackTrace().length, equalTo(0));
+        assertThat(read.getCause().getStackTrace().length, equalTo(0));
+        assertThat(read.getSuppressed().length, equalTo(1));
+        assertThat(read.getSuppressed()[0].getStackTrace().length, equalTo(0));
+        assertThat(read.getSuppressed()[0].getCause().getStackTrace().length, equalTo(0));
+        assertThat(read.getMetadata("es.custom"), equalTo(List.of("value")));
+        assertThat(read.status(), equalTo(exception.status()));
+        assertThat(Strings.toString(read), equalTo(Strings.toString(exception)));
+
+        // the original is left as it is
+        assertThat(exception.getStackTrace().length, greaterThan(0));
+        assertThat(rootCause.getStackTrace().length, greaterThan(0));
     }
 }

@@ -204,7 +204,7 @@ It’s possible to have multiple rules in a ruleset match a single [rule query](
 * If multiple documents are specified in a single rule, in the order they are specified
 * If a document is matched by both a `pinned` rule and an `exclude` rule, the `exclude` rule will take precedence
 
-Updating a rule with the [Create or update query rule](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-query-rules-put-rule) call moves it to the end of the ruleset. If the order of rules without a `priority` matters, set a `priority` on them.
+If a rule has no `priority`, updating it with the [Create or update query rule](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-query-rules-put-rule) call moves it to the end of the ruleset. If the order of these rules matters, set a `priority` on them.
 
 You can specify reranking retrievers such as [rrf](/reference/elasticsearch/rest-apis/retrievers/rrf-retriever.md) or [text_similarity_reranker](/reference/elasticsearch/rest-apis/retrievers/text-similarity-reranker-retriever.md) in the rule query to apply query rules on already-reranked results. Here is an example:
 

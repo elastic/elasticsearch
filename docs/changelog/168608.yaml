@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 168606
+pr: 168608
+summary: Charge runtime `MATCH` queries to the circuit breaker
+type: enhancement

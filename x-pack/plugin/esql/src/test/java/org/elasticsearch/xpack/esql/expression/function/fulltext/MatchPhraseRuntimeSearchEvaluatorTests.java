@@ -174,14 +174,20 @@ public class MatchPhraseRuntimeSearchEvaluatorTests extends AbstractRuntimeSearc
 
     public void testTextWithOptionsUsesLuceneQueryEvaluator() {
         MatchPhrase matchPhrase = runtimeMatchPhraseWithOptions("brown fox", mapOptions("slop", "1"));
-        assertThat(matchPhrase.toEvaluator(toEvaluator()), instanceOf(RuntimeSearchTextWithLuceneQueryEvaluator.Factory.class));
+        assertThat(
+            asInstanceOf(MemoryChargingEvaluatorFactory.class, matchPhrase.toEvaluator(toEvaluator())).delegate(),
+            instanceOf(RuntimeSearchTextWithLuceneQueryEvaluator.Factory.class)
+        );
     }
 
     public void testAQueryWhoseTermsLeaveAGapUsesLuceneQueryEvaluator() {
         // The stopword between them leaves the query's terms two positions apart, which the fast matcher asks for
         // adjacent and cannot express.
         MatchPhrase matchPhrase = runtimeMatchPhraseOnToText("stop", "brown the fox", null);
-        assertThat(matchPhrase.toEvaluator(toEvaluator()), instanceOf(RuntimeSearchTextWithLuceneQueryEvaluator.Factory.class));
+        assertThat(
+            asInstanceOf(MemoryChargingEvaluatorFactory.class, matchPhrase.toEvaluator(toEvaluator())).delegate(),
+            instanceOf(RuntimeSearchTextWithLuceneQueryEvaluator.Factory.class)
+        );
     }
 
     /**

@@ -37,6 +37,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
 /**
@@ -48,6 +49,11 @@ import java.util.stream.Collectors;
  * is created with {@code lenientFields}, such names resolve to an empty set instead, so the referencing clause becomes a
  * match-none query rather than failing; implicit HIGHLIGHT queries borrowed from an upstream WHERE use this. Direct
  * {@link #getFieldType} lookups return {@code null} for unmapped names, as required by the base contract.
+ *
+ * <p>No request breaker exists where these contexts are created, and {@link #getCircuitBreaker} returns {@code null}.
+ * The context records the bytes that building a query charges through {@link #addCircuitBreakerMemory} instead:
+ * {@link #getQueryConstructionMemoryUsed} returns them, and a caller that keeps the query charges a real breaker for as
+ * long as it holds the query.
  */
 public final class RuntimeSearchExecutionContext extends SearchExecutionContext {
 
@@ -65,6 +71,7 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
     private final Map<String, MappedFieldType> fields;
     private final IndexAnalyzers indexAnalyzers;
     private final boolean lenientFields;
+    private final AtomicLong queryConstructionMemory = new AtomicLong();
 
     public static RuntimeSearchExecutionContext create(List<String> fieldNames) {
         return create(fieldNames, Lucene.STANDARD_ANALYZER);
@@ -158,6 +165,32 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
         this.fields = fields;
         this.indexAnalyzers = indexAnalyzers;
         this.lenientFields = lenientFields;
+    }
+
+    @Override
+    public void addCircuitBreakerMemory(long bytes, String label) {
+        addCircuitBreakerMemory(bytes, 0L, label);
+    }
+
+    @Override
+    public void addCircuitBreakerMemory(long bytes, long heldBreakerBytes, String label) {
+        queryConstructionMemory.addAndGet(bytes - Math.max(heldBreakerBytes, 0L));
+    }
+
+    @Override
+    public long getQueryConstructionMemoryUsed() {
+        return queryConstructionMemory.get();
+    }
+
+    @Override
+    public void releaseQueryConstructionMemory(long bytes, String label) {
+        queryConstructionMemory.addAndGet(-bytes);
+    }
+
+    @Override
+    public void releaseQueryConstructionMemory() {
+        clearQueryConstructionState();
+        queryConstructionMemory.set(0);
     }
 
     @Override

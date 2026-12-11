@@ -10,6 +10,10 @@ package org.elasticsearch.xpack.esql.expression.function.fulltext;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.index.memory.MemoryIndex;
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
+import org.apache.lucene.search.BoostQuery;
+import org.apache.lucene.search.FuzzyQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
@@ -20,6 +24,7 @@ import org.apache.lucene.search.similarities.Similarity;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.common.lucene.Lucene;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.ann.Evaluator;
 import org.elasticsearch.compute.ann.Fixed;
 import org.elasticsearch.compute.ann.Position;
@@ -33,12 +38,14 @@ import org.elasticsearch.index.analysis.NamedAnalyzer;
 import org.elasticsearch.index.mapper.CandidateValues;
 import org.elasticsearch.index.mapper.TextFieldMapper;
 import org.elasticsearch.index.mapper.TokenStreamMatching;
+import org.elasticsearch.lucene.search.FuzzyQueries;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.planner.RuntimeSearchExecutionContext;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -61,6 +68,15 @@ public final class RuntimeSearch {
     public static final String CONTENT_FIELD = "content_field";
 
     private static final Similarity BOOLEAN_SIMILARITY = new BooleanSimilarity();
+
+    /**
+     * Budget in bytes for the automata that {@link #prebuildFuzzyAutomata} keeps for one compiled query. The filter
+     * and the score evaluator of a {@code match} each compile their own query, so each has its own budget. The
+     * automata live as long as the query runs and are only charged to the circuit breaker once an evaluator of the
+     * query evaluates its first page, so the budget is small relative to the heap. It still fits 32 distinct 20-character
+     * terms at {@code fuzziness: AUTO} (two edits, about 360 KB of automata each) with room to spare.
+     */
+    static final long PREBUILT_FUZZY_AUTOMATA_BUDGET_BYTES = ByteSizeValue.ofMb(16).getBytes();
 
     private RuntimeSearch() {}
 
@@ -146,7 +162,8 @@ public final class RuntimeSearch {
         @Nullable NamedAnalyzer queryAnalyzer,
         @Nullable NamedAnalyzer valuesAnalyzer
     ) {
-        Query luceneQuery = compileQuery(query, queryAnalyzer == null ? Lucene.STANDARD_ANALYZER : queryAnalyzer);
+        CompiledQuery compiled = compileQuery(query, queryAnalyzer == null ? Lucene.STANDARD_ANALYZER : queryAnalyzer);
+        Query luceneQuery = compiled.query();
         if (luceneQuery instanceof MatchAllDocsQuery) {
             return ConstantEvaluators.CONSTANT_TRUE_FACTORY;
         }
@@ -156,16 +173,19 @@ public final class RuntimeSearch {
         final NamedAnalyzer values = valuesAnalyzer == null ? Lucene.STANDARD_ANALYZER : valuesAnalyzer;
         // The position increment gap does not change the tokens, so the prefilter is built from the unwrapped
         // analyzer.
-        return new RuntimeSearchTextWithLuceneQueryEvaluator.Factory(
-            source,
-            fieldEvaluator,
-            withPositionIncrementGap(values),
-            luceneQuery,
-            CandidateValues.valuesSpellTheirTokens(values)
-                ? CandidateValues.of(luceneQuery, CONTENT_FIELD).readingTokensOf(values)
-                : CandidateValues.ANY,
-            context -> new MemoryIndex(),
-            context -> new BytesRef()
+        return new MemoryChargingEvaluatorFactory(
+            new RuntimeSearchTextWithLuceneQueryEvaluator.Factory(
+                source,
+                fieldEvaluator,
+                withPositionIncrementGap(values),
+                luceneQuery,
+                CandidateValues.valuesSpellTheirTokens(values)
+                    ? CandidateValues.of(luceneQuery, CONTENT_FIELD).readingTokensOf(values)
+                    : CandidateValues.ANY,
+                context -> new MemoryIndex(),
+                context -> new BytesRef()
+            ),
+            compiled.ramBytes()
         );
     }
 
@@ -183,33 +203,120 @@ public final class RuntimeSearch {
         @Nullable NamedAnalyzer queryAnalyzer,
         @Nullable NamedAnalyzer valuesAnalyzer
     ) {
-        Query luceneQuery = compileQuery(query, queryAnalyzer == null ? Lucene.STANDARD_ANALYZER : queryAnalyzer);
+        CompiledQuery compiled = compileQuery(query, queryAnalyzer == null ? Lucene.STANDARD_ANALYZER : queryAnalyzer);
+        Query luceneQuery = compiled.query();
         if (luceneQuery instanceof MatchAllDocsQuery) {
             return ConstantEvaluators.constantDouble(1.0);
         }
         if (luceneQuery instanceof MatchNoDocsQuery) {
             return ConstantEvaluators.constantDouble(0.0);
         }
-        return new RuntimeSearchScoreLuceneQueryEvaluator.Factory(
-            source,
-            fieldEvaluator,
-            withPositionIncrementGap(valuesAnalyzer == null ? Lucene.STANDARD_ANALYZER : valuesAnalyzer),
-            luceneQuery,
-            context -> new MemoryIndex(),
-            context -> new BytesRef()
+        return new MemoryChargingEvaluatorFactory(
+            new RuntimeSearchScoreLuceneQueryEvaluator.Factory(
+                source,
+                fieldEvaluator,
+                withPositionIncrementGap(valuesAnalyzer == null ? Lucene.STANDARD_ANALYZER : valuesAnalyzer),
+                luceneQuery,
+                context -> new MemoryIndex(),
+                context -> new BytesRef()
+            ),
+            compiled.ramBytes()
         );
     }
 
     /**
      * Compiles an ES|QL query into a Lucene {@link Query} on {@link #CONTENT_FIELD} against a synthetic
      * {@link RuntimeSearchExecutionContext} using the given analyzer, which must be the analyzer the per-row
-     * evaluator indexes with so tokenization stays consistent.
+     * evaluator indexes with so tokenization stays consistent. Fuzzy clauses come back with their automata
+     * prebuilt, see {@link #prebuildFuzzyAutomata}.
      */
-    private static Query compileQuery(org.elasticsearch.xpack.esql.core.querydsl.query.Query query, NamedAnalyzer namedAnalyzer) {
+    static CompiledQuery compileQuery(org.elasticsearch.xpack.esql.core.querydsl.query.Query query, NamedAnalyzer namedAnalyzer) {
+        RuntimeSearchExecutionContext context = RuntimeSearchExecutionContext.create(List.of(CONTENT_FIELD), namedAnalyzer);
+        Query luceneQuery;
         try {
-            return query.toQueryBuilder().toQuery(RuntimeSearchExecutionContext.create(List.of(CONTENT_FIELD), namedAnalyzer));
+            luceneQuery = query.toQueryBuilder().toQuery(context);
         } catch (IOException e) {
             throw new RuntimeException(e);
+        }
+        FuzzyAutomataPrebuilder prebuilder = new FuzzyAutomataPrebuilder(PREBUILT_FUZZY_AUTOMATA_BUDGET_BYTES);
+        return new CompiledQuery(prebuilder.rewrite(luceneQuery), context.getQueryConstructionMemoryUsed() + prebuilder.bytesOverEstimate);
+    }
+
+    /**
+     * A compiled Lucene query and the bytes to charge the circuit breaker for holding it.
+     *
+     * @param ramBytes what building the query charged the {@link RuntimeSearchExecutionContext}, which is what
+     *                 {@code _search} charges for the same query on an index of unknown segment count, plus the bytes
+     *                 by which prebuilt fuzzy automata exceed the estimate included in that charge. It is at least the
+     *                 {@link PrebuiltFuzzyQuery#ramBytesUsed} of the query's prebuilt clauses.
+     */
+    record CompiledQuery(Query query, long ramBytes) {}
+
+    /**
+     * Replaces each {@link FuzzyQuery} with edits in a compiled query by a {@link PrebuiltFuzzyQuery}, so the
+     * automata are built once instead of on every per-row rewrite against the {@link MemoryIndex}. Equal clauses,
+     * such as a repeated word, share one instance. Clauses that don't fit in what is left of
+     * {@link #PREBUILT_FUZZY_AUTOMATA_BUDGET_BYTES} stay plain {@link FuzzyQuery}s and keep rebuilding their automata
+     * per row. The walk covers the {@link BooleanQuery} and {@link BoostQuery} wrappers a compiled {@code match} query can
+     * contain and returns the same instance for any subtree it leaves unchanged.
+     */
+    static Query prebuildFuzzyAutomata(Query query) {
+        return prebuildFuzzyAutomata(query, PREBUILT_FUZZY_AUTOMATA_BUDGET_BYTES);
+    }
+
+    /** Like {@link #prebuildFuzzyAutomata(Query)} with an explicit budget, for tests. */
+    static Query prebuildFuzzyAutomata(Query query, long budgetBytes) {
+        return new FuzzyAutomataPrebuilder(budgetBytes).rewrite(query);
+    }
+
+    private static final class FuzzyAutomataPrebuilder {
+        private final Map<FuzzyQuery, FuzzyQuery> prebuilt = new HashMap<>();
+        private long remainingBytes;
+        /** Bytes by which the prebuilt automata exceed the estimates that building the query charged for their clauses. */
+        private long bytesOverEstimate;
+
+        FuzzyAutomataPrebuilder(long budgetBytes) {
+            this.remainingBytes = budgetBytes;
+        }
+
+        Query rewrite(Query query) {
+            if (query instanceof FuzzyQuery fuzzy && fuzzy.getMaxEdits() > 0) {
+                return prebuilt.computeIfAbsent(fuzzy, this::prebuild);
+            }
+            if (query instanceof BooleanQuery bool) {
+                BooleanQuery.Builder builder = new BooleanQuery.Builder().setMinimumNumberShouldMatch(bool.getMinimumNumberShouldMatch());
+                boolean changed = false;
+                for (BooleanClause clause : bool.clauses()) {
+                    Query rewritten = rewrite(clause.query());
+                    changed |= rewritten != clause.query();
+                    builder.add(rewritten, clause.occur());
+                }
+                return changed ? builder.build() : bool;
+            }
+            if (query instanceof BoostQuery boost) {
+                Query rewritten = rewrite(boost.getQuery());
+                return rewritten == boost.getQuery() ? boost : new BoostQuery(rewritten, boost.getBoost());
+            }
+            return query;
+        }
+
+        private FuzzyQuery prebuild(FuzzyQuery fuzzy) {
+            // Skips building automata that the estimate already rules out. The estimate scales with the segment count,
+            // and the per-row MemoryIndex has one segment.
+            if (FuzzyQueries.estimateBytes(fuzzy, 1) > remainingBytes) {
+                return fuzzy;
+            }
+            PrebuiltFuzzyQuery query = new PrebuiltFuzzyQuery(fuzzy);
+            // The estimate charges nothing for the prefix, but the automata hold it, so they can be larger than estimated
+            if (query.ramBytesUsed() > remainingBytes) {
+                return fuzzy;
+            }
+            remainingBytes -= query.ramBytesUsed();
+            bytesOverEstimate += Math.max(
+                0,
+                query.ramBytesUsed() - FuzzyQueries.estimateBytes(fuzzy, FuzzyQueries.DEFAULT_SEGMENT_COUNT_WHEN_UNKNOWN)
+            );
+            return query;
         }
     }
 

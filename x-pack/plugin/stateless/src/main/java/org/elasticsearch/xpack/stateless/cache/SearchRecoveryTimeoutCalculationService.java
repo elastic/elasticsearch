@@ -22,7 +22,6 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.IndexShard;
-import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -181,10 +180,7 @@ public class SearchRecoveryTimeoutCalculationService {
         SearchRecoveryTimeout latestPlan,
         TimeValue elapsed
     ) {
-        if (searchRecoveryWarmingTimeoutReevaluationEnabled == false
-            || latestPlan.extendable() == false
-            || shard.state() == IndexShardState.CLOSED
-            || shard.isRecoveryCancellationRequested()) {
+        if (searchRecoveryWarmingTimeoutReevaluationEnabled == false || latestPlan.extendable() == false) {
             return SearchRecoveryTimeout.skip();
         }
         final var remainingBytesToWarm = Math.max(0L, totalBytesToWarm - bytesWarmedSoFar);

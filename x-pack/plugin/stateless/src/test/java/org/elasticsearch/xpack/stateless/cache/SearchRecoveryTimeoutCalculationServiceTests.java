@@ -39,7 +39,6 @@ import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.shard.IndexShard;
-import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.recovery.DataNodeRecoveryThrottlingSettings;
 import org.elasticsearch.telemetry.InstrumentType;
@@ -1378,30 +1377,6 @@ public class SearchRecoveryTimeoutCalculationServiceTests extends ESTestCase {
 
             assertThat(service.extendedTimeout(1_000L, 0L, latestPlan, TimeValue.ZERO).awaitWarming(), is(false));
             assertThat("the plan was recalculated against the latest plan", service.previousPlansSeen, equalTo(List.of(latestPlan)));
-        }
-    }
-
-    /// A closed shard, or one whose recovery was cancelled, ends the wait instead of extending it.
-    public void testExtendedTimeoutSkipsWhenShardIsClosedOrRecoveryCancelled() {
-        try (var threadPool = new TestThreadPool(getTestName())) {
-            final var settings = reevaluationSettings(true, TimeValue.timeValueSeconds(10), TimeValue.timeValueMillis(50));
-            final var service = new FixedPlanCalculationService(threadPool, settings, extendablePlan(200));
-
-            final var closedShard = Mockito.mock(IndexShard.class);
-            when(closedShard.state()).thenReturn(IndexShardState.CLOSED);
-            assertThat(service.extendedTimeout(closedShard, 1_000L, 0L, extendablePlan(200), TimeValue.ZERO).awaitWarming(), is(false));
-
-            final var cancelledShard = Mockito.mock(IndexShard.class);
-            when(cancelledShard.state()).thenReturn(IndexShardState.RECOVERING);
-            when(cancelledShard.isRecoveryCancellationRequested()).thenReturn(true);
-            assertThat(service.extendedTimeout(cancelledShard, 1_000L, 0L, extendablePlan(200), TimeValue.ZERO).awaitWarming(), is(false));
-
-            assertThat(service.bytesToWarmSeen, is(empty()));
-
-            // control: the same plan does extend for a live recovering shard
-            final var liveShard = Mockito.mock(IndexShard.class);
-            when(liveShard.state()).thenReturn(IndexShardState.RECOVERING);
-            assertThat(service.extendedTimeout(liveShard, 1_000L, 0L, extendablePlan(200), TimeValue.ZERO).awaitWarming(), is(true));
         }
     }
 

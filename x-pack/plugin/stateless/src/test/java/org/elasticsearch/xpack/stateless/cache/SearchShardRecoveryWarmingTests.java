@@ -26,6 +26,7 @@ import org.elasticsearch.common.util.concurrent.EsThreadPoolExecutor;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.IndexShard;
+import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.telemetry.InstrumentType;
 import org.elasticsearch.telemetry.Measurement;
@@ -630,6 +631,52 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 STARTED,
                 ShardRouting.Role.SEARCH_ONLY
             )
+        );
+    }
+
+    /// When the scheduled command fires for a shard that was closed or whose recovery was cancelled, the wait ends with the matching
+    /// outcome instead of `TIMEOUT_NOT_EXTENDED`, recovery is resumed, and no "timed out" warning is logged.
+    public void testSearchRecoveryWarmingListenerRecordsShardLifecycleOutcome() {
+        final boolean closed = randomBoolean();
+        final var shard = randomMockIndexShard();
+        // the mock shard is stubbed because the lifecycle state is what the expiring task must react to
+        if (closed) {
+            when(shard.state()).thenReturn(IndexShardState.CLOSED);
+        } else {
+            when(shard.state()).thenReturn(IndexShardState.RECOVERING);
+            when(shard.isRecoveryCancellationRequested()).thenReturn(true);
+        }
+        final var meterRegistry = new RecordingMeterRegistry();
+        try (var threadPool = new CapturingScheduleThreadPool(getTestName())) {
+            var service = newWarmingService(threadPool, telemetryProvider(meterRegistry));
+            var resume = new PlainActionFuture<Void>();
+            service.searchRecoveryWarmingListener(
+                new SearchRecoveryTimeout(TimeValue.timeValueMillis(randomLongBetween(1, 100_000)), TimeoutContext.RESHARD_SPLIT_TARGET),
+                () -> null, // unused in this test case: the shard lifecycle check precedes any re-evaluation
+                shard,
+                mockDirectory(),
+                randomNonNegativeLong(),
+                resume
+            );
+            assertThatLogger(() -> {
+                threadPool.scheduledCommand.get().run();
+                safeGet(resume);
+            },
+                SharedBlobCacheWarmingService.class,
+                new MockLog.UnseenEventExpectation(
+                    "no timeout warning for a shard that is going away",
+                    SharedBlobCacheWarmingService.class.getCanonicalName(),
+                    WARN,
+                    "Search shard recovery cache warming timed out*"
+                )
+            );
+        }
+        List<Measurement> measurements = meterRegistry.getRecorder()
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+        assertThat(measurements, hasSize(1));
+        assertWaitOutcome(
+            measurements.getFirst(),
+            closed ? SearchRecoveryWaitOutcome.SHARD_CLOSED : SearchRecoveryWaitOutcome.RECOVERY_CANCELLED
         );
     }
 

@@ -187,6 +187,7 @@ public class SearchEngine extends Engine {
         StatelessSharedBlobCacheService statelessSharedBlobCacheService,
         ClusterSettings clusterSettings,
         Executor prefetchExecutor,
+        StatelessSharedBlobCacheService.RegionFetchScheduler mergeBlobRegionScheduler,
         SearchCommitPrefetcherDynamicSettings prefetcherDynamicSettings,
         CircuitBreaker readerHeapBreaker,
         StatelessReaderHeapMetrics readerHeapMetrics,
@@ -386,6 +387,7 @@ public class SearchEngine extends Engine {
                 searchDirectory::resolveRegionTimestampMillis,
                 config.getThreadPool(),
                 prefetchExecutor,
+                mergeBlobRegionScheduler,
                 clusterSettings,
                 prefetcherDynamicSettings,
                 prefetcherMetrics

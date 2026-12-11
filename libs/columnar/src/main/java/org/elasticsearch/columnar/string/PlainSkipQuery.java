@@ -10,7 +10,9 @@ package org.elasticsearch.columnar.string;
 
 import org.apache.lucene.util.BytesRef;
 
+import java.util.Comparator;
 import java.util.NavigableSet;
+import java.util.TreeSet;
 
 /**
  * What a term, range, prefix or term-set query asks of a plain column, for a skip region to rule entries out. The terms
@@ -33,7 +35,18 @@ record PlainSkipQuery(
         return new PlainSkipQuery(null, false, null, false, prefix, null);
     }
 
+    /** Takes {@code terms} in any order. A set in another order is copied, because a reader searches it by byte order. */
     static PlainSkipQuery terms(NavigableSet<BytesRef> terms) {
-        return new PlainSkipQuery(null, false, null, false, null, terms);
+        return new PlainSkipQuery(null, false, null, false, null, inByteOrder(terms));
+    }
+
+    private static NavigableSet<BytesRef> inByteOrder(NavigableSet<BytesRef> terms) {
+        final Comparator<? super BytesRef> comparator = terms.comparator();
+        if (comparator == null || comparator.equals(Comparator.naturalOrder())) {
+            return terms;
+        }
+        final NavigableSet<BytesRef> sorted = new TreeSet<>();
+        sorted.addAll(terms);
+        return sorted;
     }
 }

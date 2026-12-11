@@ -61,7 +61,8 @@ interleaved. Use `SORT _fork` to group results by branch.
 :::::{applies-switch}
 
 ::::{applies-item} { "stack": "ga 9.6+", "serverless": "ga" }
-- `FORK` supports at most 8 execution branches by default. The limit is the `esql.query.max_branch_count_per_merge` cluster setting.
+
+- `FORK` supports at most 8 execution branches by default. The limit is the [`esql.query.max_branch_count_per_merge`](/reference/elasticsearch/configuration-reference/esql-settings.md#esql-query-max-branch-count-per-merge) cluster setting.
 - Multiple user-written `FORK` commands can't occur along the same uninterrupted
   pipeline. A query can contain multiple `FORK` commands when a view or
   multi-source `FROM` combines branches between them, or when separate source

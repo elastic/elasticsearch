@@ -76,10 +76,8 @@ import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.internal.SearchContext;
 import org.elasticsearch.search.lookup.SearchLookup;
 import org.elasticsearch.search.lookup.SourceFilter;
-import org.elasticsearch.search.sort.FieldSortBuilder;
 import org.elasticsearch.search.sort.SortAndFormats;
 import org.elasticsearch.search.sort.SortBuilder;
-import org.elasticsearch.search.sort.SortOrder;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -100,7 +98,6 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.convert.AbstractC
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsPattern;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
-import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec.Missing;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec.Sort;
 import org.elasticsearch.xpack.esql.plan.physical.EstimatesRowSize;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
@@ -1066,21 +1063,10 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         @Override
         public Optional<SortAndFormats> buildSort(List<SortBuilder<?>> sorts, boolean matchesAllDocs) throws IOException {
             Optional<SortAndFormats> sort = buildSort(sorts);
-            if (matchesAllDocs && sort.isPresent() && hasMatchTailSortShape(sorts)) {
+            if (matchesAllDocs && sort.isPresent()) {
                 LongValuesComparatorSource.maybeMarkAsMatchTail(ctx.getIndexSettings().getIndexSortConfig(), sort.get().sort);
             }
             return sort;
-        }
-
-        /**
-         * A single ascending key with nulls last. Other sorts can need documents outside the tail. The index sort is checked in
-         * {@link LongValuesComparatorSource#maybeMarkAsMatchTail}.
-         */
-        private static boolean hasMatchTailSortShape(List<SortBuilder<?>> sorts) {
-            return sorts.size() == 1
-                && sorts.get(0) instanceof FieldSortBuilder field
-                && field.order() == SortOrder.ASC
-                && (field.missing() == null || Missing.LAST.searchOrder().equals(field.missing()));
         }
 
         @Override

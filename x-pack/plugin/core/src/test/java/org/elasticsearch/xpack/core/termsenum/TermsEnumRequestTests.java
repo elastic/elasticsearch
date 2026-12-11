@@ -24,6 +24,7 @@ import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xpack.core.termsenum.action.AllowPartialNotSupportedException;
 import org.elasticsearch.xpack.core.termsenum.action.TermsEnumAction;
 import org.elasticsearch.xpack.core.termsenum.action.TermsEnumRequest;
 import org.junit.Before;
@@ -192,6 +193,6 @@ public class TermsEnumRequestTests extends AbstractXContentSerializingTestCase<T
         TermsEnumRequest withoutFlag = createTestInstance().allowPartial(false);
         assertEquals(withoutFlag, copyInstance(withoutFlag, older));
         TermsEnumRequest withFlag = createTestInstance().allowPartial(true);
-        expectThrows(IllegalArgumentException.class, () -> copyInstance(withFlag, older));
+        expectThrows(AllowPartialNotSupportedException.class, () -> copyInstance(withFlag, older));
     }
 }

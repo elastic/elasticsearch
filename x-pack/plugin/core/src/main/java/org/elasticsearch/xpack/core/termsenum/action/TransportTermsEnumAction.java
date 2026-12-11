@@ -771,7 +771,7 @@ public class TransportTermsEnumAction extends HandledTransportAction<TermsEnumRe
          * @return whether the request was failed
          */
         private synchronized boolean failIfAllowPartialUnsupported(Exception exc) {
-            if (exc == null || ExceptionsHelper.unwrap(exc, AllowPartialNotSupportedException.class) == null) {
+            if (AllowPartialNotSupportedException.isCausedBy(exc) == false) {
                 return false;
             }
             if (listener != null) {

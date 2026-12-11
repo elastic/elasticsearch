@@ -41,6 +41,12 @@ import java.util.List;
  * string column contributes nothing. {@link #isComplete} says whether a given reader is in fact missing nothing.
  * Callers must only ask for this when the user opted in, and must report the result as incomplete unless it is.
  *
+ * <p>The lists can also hold terms that no live document has. The columnar merge reuses its inputs' dictionaries before
+ * it considers deletions, so a term whose last document was deleted stays in the dictionary, and in the ones merged from
+ * it, even after a force merge. An inverted index or sorted-set field drops such a term when it merges, so this differs
+ * from them. A deleted value can therefore still be suggested. Extra terms never hide a live one, so {@link #isComplete}
+ * is unaffected, and the result is already one the caller accepted as approximate.
+ *
  * <p>Built on {@link MultiTerms} for the same reason as {@link SortedSetDocValuesTerms}: it merges the segments'
  * sorted lists lazily and drops terms that several of them hold, so no global structure is built up front. Prefix
  * matching and {@code search_after} come from the default {@link Terms#intersect}, which seeks into each list by

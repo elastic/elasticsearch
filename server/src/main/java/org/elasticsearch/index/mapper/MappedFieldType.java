@@ -678,6 +678,9 @@ public abstract class MappedFieldType {
      * A field type that can only list some of its terms cheaply answers from that list when {@code allowPartial} is
      * true, and otherwise behaves exactly as the four argument method does. The default ignores the flag.
      *
+     * <p>A partial list is approximate in two ways: it may leave out live terms, and it may still hold terms whose
+     * documents were all deleted, since some stores do not prune those when they merge.
+     *
      * @param allowPartial whether the caller accepts a list that may leave terms out; see {@link #termsEnumIsComplete}
      */
     public TermsEnum getTerms(IndexReader reader, String prefix, boolean caseInsensitive, String searchAfter, boolean allowPartial)

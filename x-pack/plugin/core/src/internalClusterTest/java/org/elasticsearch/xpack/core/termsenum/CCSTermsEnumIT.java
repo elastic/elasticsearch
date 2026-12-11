@@ -149,4 +149,36 @@ public class CCSTermsEnumIT extends AbstractMultiClustersTestCase {
             }
         }
     }
+
+    /**
+     * A remote cluster whose own coordinator rejects {@code allow_partial}, because it contains nodes that predate the flag, reports
+     * that as a failure response. The exception crosses the cluster boundary serialized, which turns it into a generic one, but the
+     * request must still fail rather than return a response that leaves that cluster's terms out and says it is complete.
+     */
+    public void testRemoteClusterRejectingAllowPartialFailsTheRequest() {
+        final Settings indexSettings = Settings.builder().put("index.number_of_replicas", 0).build();
+        assertAcked(client(LOCAL_CLUSTER).admin().indices().prepareCreate("local_test").setSettings(indexSettings));
+        client(LOCAL_CLUSTER).prepareIndex("local_test").setSource("foo", "foo").get();
+        client(LOCAL_CLUSTER).admin().indices().prepareRefresh("local_test").get();
+        assertAcked(client("remote_cluster").admin().indices().prepareCreate("remote_test").setSettings(indexSettings));
+        client("remote_cluster").prepareIndex("remote_test").setSource("foo", "bar").get();
+        client("remote_cluster").admin().indices().prepareRefresh("remote_test").get();
+
+        for (TransportService transportService : cluster("remote_cluster").getInstances(TransportService.class)) {
+            ((MockTransportService) transportService).addRequestHandlingBehavior(
+                TermsEnumAction.REMOTE_TYPE.name(),
+                (handler, request, channel, task) -> channel.sendResponse(new AllowPartialNotSupportedException())
+            );
+        }
+        try {
+            final TermsEnumRequest req = new TermsEnumRequest("remote_cluster:remote_test", "local_test").field("foo.keyword")
+                .allowPartial(true);
+            final Exception e = expectThrows(Exception.class, () -> client().execute(TermsEnumAction.INSTANCE, req).actionGet());
+            assertTrue("unexpected failure: " + e, AllowPartialNotSupportedException.isCausedBy(e));
+        } finally {
+            for (TransportService transportService : cluster("remote_cluster").getInstances(TransportService.class)) {
+                ((MockTransportService) transportService).clearAllRules();
+            }
+        }
+    }
 }

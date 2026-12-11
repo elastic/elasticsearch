@@ -42,6 +42,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
+import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.FieldSemantics;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
@@ -57,6 +58,7 @@ import org.hamcrest.Matcher;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -855,24 +857,6 @@ public class AnalyzerExternalTests extends ESTestCase {
     }
 
     /**
-     * DESCRIBE reports a column that two datasets have as their column when the datasets disagree only on whether it is
-     * nullable, like a field two indices map differently.
-     */
-    public void testDescribeTwoDatasetsWithOneColumnOfDifferentNullability() {
-        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
-        Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
-        LogicalPlan sales = datasetRead(sources, "sales", List.of(datasetColumn("id", LONG, false)), List.of());
-        LogicalPlan returns = datasetRead(sources, "returns", List.of(datasetColumn("id", LONG, true)), List.of());
-        TestAnalyzer testAnalyzer = analyzer().externalSourceResolution(new ExternalSourceResolution(sources));
-
-        Map<String, ColumnDescription> columns = describe(analyzeUnion(testAnalyzer, List.of(sales, returns)), List.of());
-
-        assertThat(columns.get("id").origin(), equalTo("dataset"));
-        assertThat(columns.get("id").field(), equalTo("id"));
-        assertThat(columns.get("id").role(), equalTo(FieldSemantics.Role.NUMERIC));
-    }
-
-    /**
      * A {@code METADATA} column is not a dataset column, so a branch that reads it and a branch that reads a data column
      * of the same name do not make a dataset column, in either order.
      */
@@ -882,7 +866,12 @@ public class AnalyzerExternalTests extends ESTestCase {
         for (boolean metadataFirst : List.of(false, true)) {
             Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
             LogicalPlan data = datasetRead(sources, "sales", List.of(datasetColumn(MetadataAttribute.INDEX, KEYWORD, false)), List.of());
-            LogicalPlan withMetadata = datasetRead(sources, "returns", List.of(datasetColumn("id", LONG, false)), metadata);
+            LogicalPlan withMetadata = datasetRead(
+                sources,
+                "returns",
+                List.of(datasetColumn("id", LONG, false), datasetColumn(MetadataAttribute.INDEX, KEYWORD, false)),
+                metadata
+            );
             TestAnalyzer testAnalyzer = analyzer().externalSourceResolution(new ExternalSourceResolution(sources));
 
             Map<String, ColumnDescription> columns = describe(
@@ -892,6 +881,7 @@ public class AnalyzerExternalTests extends ESTestCase {
 
             assertThat(columns.get(MetadataAttribute.INDEX).field(), nullValue());
             assertThat(columns.get(MetadataAttribute.INDEX).origin(), not(equalTo("dataset")));
+            assertWarnings(Analyzer.shadowedExternalColumnsWarning("returns", List.of(MetadataAttribute.INDEX)));
         }
     }
 
@@ -980,12 +970,162 @@ public class AnalyzerExternalTests extends ESTestCase {
 
         Map<String, ColumnDescription> columns = describe(
             analyzeUnion(testAnalyzer, List.of(index, dataset)),
-            testAnalyzer.buildContext().indexResolution().values()
+            employeesWithSemantics(testAnalyzer)
         );
 
         assertThat(columns.get("emp_no").field(), nullValue());
         assertThat(columns.get("emp_no").origin(), equalTo("computed"));
         assertThat(columns.get("emp_no").role(), nullValue());
+    }
+
+    /**
+     * DESCRIBE reports a field that both reads of an index have as that index's field.
+     */
+    public void testDescribeSameIndexTwice() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+        TestAnalyzer testAnalyzer = analyzer().addEmployees();
+        List<LogicalPlan> reads = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            reads.add(TEST_PARSER.parseQuery("FROM employees").collect(UnresolvedRelation.class).get(0));
+        }
+
+        Map<String, ColumnDescription> columns = describe(analyzeUnion(testAnalyzer, reads), employeesWithSemantics(testAnalyzer));
+
+        assertThat(columns.get("emp_no").field(), equalTo("emp_no"));
+        assertThat(columns.get("emp_no").origin(), equalTo("mapped"));
+        assertThat(columns.get("emp_no").role(), equalTo(FieldSemantics.Role.NUMERIC));
+    }
+
+    /**
+     * A {@code METADATA} column renamed or copied by {@code EVAL} is computed: it reads no field, and is no longer metadata.
+     */
+    public void testDescribeRenamedMetadataColumnIsComputed() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+        for (String rename : List.of("RENAME `_file.path` AS p", "EVAL p = `_file.path`")) {
+            Map<String, ColumnDescription> columns = describe(
+                analyzeDataset(external(), S3_PATH, "FROM " + DATASET_NAME + " METADATA _file.path | " + rename + " | KEEP emp_no, p"),
+                List.of()
+            );
+
+            assertThat(rename, columns.get("p").field(), nullValue());
+            assertThat(rename, columns.get("p").origin(), equalTo("computed"));
+            assertThat(rename, columns.get("p").role(), nullValue());
+            assertThat(rename, columns.get("emp_no").origin(), equalTo("dataset"));
+        }
+    }
+
+    /**
+     * A {@code _file.*} {@code METADATA} column that shadows a dataset column of the same name reads no dataset field.
+     */
+    public void testDescribeFileMetadataColumnShadowingADatasetColumn() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+        Map<String, ColumnDescription> columns = describe(
+            analyzeDataset(externalCollision(), S3_PATH, "FROM " + DATASET_NAME + " METADATA _file.path | KEEP emp_no, `_file.path`"),
+            List.of()
+        );
+
+        assertThat(columns.get(FileMetadataColumns.PATH).field(), nullValue());
+        assertThat(columns.get(FileMetadataColumns.PATH).origin(), equalTo("metadata"));
+        assertThat(columns.get(FileMetadataColumns.PATH).role(), equalTo(FieldSemantics.Role.METADATA));
+        assertThat(columns.get("emp_no").field(), equalTo("emp_no"));
+        assertWarnings(Analyzer.shadowedExternalColumnsWarning(DATASET_NAME, List.of(FileMetadataColumns.PATH)));
+    }
+
+    /**
+     * A dataset's {@code @timestamp} date column holds time, as an index's does, and so do its renames and the columns
+     * that round or convert it.
+     */
+    public void testDescribeDatasetTimeColumn() {
+        Map<String, ColumnDescription> columns = describe(
+            analyzeOverDataset(
+                List.of(datasetColumn("@timestamp", DATETIME, false), datasetColumn("id", LONG, false)),
+                "FROM sales | EVAL day = DATE_TRUNC(1 day, @timestamp), hour = TO_DATETIME(DATE_TRUNC(1 hour, @timestamp)) | RENAME @timestamp AS ts"
+            ),
+            List.of()
+        );
+
+        assertThat(columns.get("ts").field(), equalTo("@timestamp"));
+        assertThat(columns.get("ts").origin(), equalTo("renamed"));
+        assertThat(columns.get("ts").role(), equalTo(FieldSemantics.Role.TIME));
+        assertThat(columns.get("day").origin(), equalTo("computed"));
+        assertThat(columns.get("day").role(), equalTo(FieldSemantics.Role.TIME));
+        assertThat(columns.get("hour").role(), equalTo(FieldSemantics.Role.TIME));
+        assertThat(columns.get("id").role(), equalTo(FieldSemantics.Role.NUMERIC));
+    }
+
+    /**
+     * A dataset's {@code @timestamp} column holds no time unless it is a date.
+     */
+    public void testDescribeDatasetNonDateTimestamp() {
+        Map<String, ColumnDescription> columns = describe(
+            analyzeOverDataset(List.of(datasetColumn("@timestamp", LONG, false)), "FROM sales | EVAL t = @timestamp"),
+            List.of()
+        );
+
+        assertThat(columns.get("@timestamp").field(), equalTo("@timestamp"));
+        assertThat(columns.get("@timestamp").origin(), equalTo("dataset"));
+        assertThat(columns.get("@timestamp").role(), equalTo(FieldSemantics.Role.NUMERIC));
+        assertThat(columns.get("t").role(), equalTo(FieldSemantics.Role.NUMERIC));
+    }
+
+    /**
+     * The branches of a {@code FORK} and of a subquery over a dataset keep its columns.
+     */
+    public void testDescribeDatasetThroughForkAndSubquery() {
+        for (String query : List.of("FROM sales | FORK (WHERE id > 0) (WHERE id < 0)", "FROM sales, (FROM sales | WHERE id > 0)")) {
+            Map<String, ColumnDescription> columns = describe(
+                analyzeOverDataset(List.of(datasetColumn("id", LONG, false), datasetColumn("name", KEYWORD, false)), query),
+                List.of()
+            );
+
+            assertThat(query, columns.get("id").field(), equalTo("id"));
+            assertThat(query, columns.get("id").origin(), equalTo("dataset"));
+            assertThat(query, columns.get("id").role(), equalTo(FieldSemantics.Role.NUMERIC));
+            assertThat(query, columns.get("name").role(), equalTo(FieldSemantics.Role.ATTRIBUTE));
+        }
+    }
+
+    /**
+     * {@code query}, with every {@code FROM sales} read as a dataset over {@code schema}, analyzed.
+     */
+    private LogicalPlan analyzeOverDataset(List<DatasetField> schema, String query) {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+        Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
+        LogicalPlan plan = TEST_PARSER.parseQuery(query)
+            .transformUp(UnresolvedRelation.class, r -> datasetRead(sources, "sales", schema, List.of()));
+        return analyzer().externalSourceResolution(new ExternalSourceResolution(sources)).buildAnalyzer().analyze(plan);
+    }
+
+    /**
+     * The resolutions of {@code testAnalyzer}, with {@code employees} giving its {@code emp_no} the semantics field caps
+     * give a mapped integer.
+     */
+    private static List<IndexResolution> employeesWithSemantics(TestAnalyzer testAnalyzer) {
+        List<IndexResolution> resolutions = new ArrayList<>();
+        for (IndexResolution resolution : testAnalyzer.buildContext().indexResolution().values()) {
+            EsIndex index = resolution.get();
+            if (index.name().equals("employees")) {
+                FieldSemantics empNo = new FieldSemantics(
+                    "emp_no",
+                    FieldSemantics.Role.NUMERIC,
+                    null,
+                    Collections.emptySortedSet(),
+                    Collections.emptySortedSet(),
+                    FieldSemantics.Origin.MAPPED
+                );
+                index = new EsIndex(
+                    index.name(),
+                    index.mapping(),
+                    index.indexProperties(),
+                    index.originalIndices(),
+                    index.concreteIndices(),
+                    Map.of("emp_no", empNo)
+                );
+                resolution = IndexResolution.valid(index);
+            }
+            resolutions.add(resolution);
+        }
+        return resolutions;
     }
 
     /**

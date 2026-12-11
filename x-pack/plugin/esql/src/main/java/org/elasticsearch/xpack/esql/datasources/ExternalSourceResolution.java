@@ -55,7 +55,7 @@ public record ExternalSourceResolution(Map<ExternalSourceSpec, ResolvedSource> r
 
         /**
          * Reads of one dataset share these attributes, as they did before plan attributes were built from schema fields.
-         * Nothing depends on the sharing any more; it is removed in favour of one set of attributes per read.
+         * Nothing depends on the sharing any more; it is to be removed in favour of one set of attributes per read.
          */
         public ResolvedSource(
             ExternalSourceMetadata metadata,

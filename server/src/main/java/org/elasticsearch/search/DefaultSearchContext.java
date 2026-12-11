@@ -877,10 +877,6 @@ final class DefaultSearchContext extends SearchContext {
             || scrollContext() != null) {
             return;
         }
-        // The data stream timestamp mapper makes sure that new documents have exactly one @timestamp value
-        if (indexService.mapperService().mappingLookup().isDataStreamTimestampFieldEnabled() == false) {
-            return;
-        }
         // A runtime field can shadow @timestamp. Its values are not in index sort order, so the sort must read the indexed field.
         if (searchExecutionContext.getFieldType(DataStream.TIMESTAMP_FIELD_NAME) instanceof DateFieldMapper.DateFieldType == false) {
             return;
@@ -889,7 +885,11 @@ final class DefaultSearchContext extends SearchContext {
         if (sort == null) {
             return;
         }
-        LongValuesComparatorSource.maybeMarkAsMatchTail(indexService.getIndexSettings().getIndexSortConfig(), sort.sort);
+        LongValuesComparatorSource.maybeMarkAsMatchTail(
+            indexService.getIndexSettings().getIndexSortConfig(),
+            indexService.mapperService().mappingLookup(),
+            sort.sort
+        );
     }
 
     @Override

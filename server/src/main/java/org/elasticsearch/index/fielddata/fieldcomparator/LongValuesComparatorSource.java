@@ -44,6 +44,7 @@ import org.elasticsearch.index.fielddata.SortedNumericLongValues;
 import org.elasticsearch.index.fielddata.plain.MultiValuedBinaryDocValuesSortField;
 import org.elasticsearch.index.fielddata.plain.SortedNumericIndexFieldData;
 import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
+import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.mapper.MultiValuedBinaryDocValuesField;
 import org.elasticsearch.lucene.comparators.XLongComparator;
 import org.elasticsearch.lucene.comparators.XNumericComparator;
@@ -101,12 +102,17 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
     }
 
     /**
-     * Enables the match tail optimization if {@code sort} has one key that is ascending on {@code @timestamp} and the index is sorted
-     * by descending {@code @timestamp}. The caller must check that the query matches all documents and has no {@code search_after}.
-     * The tail is set before the first hit, so the caller must also check that the collector does not filter or count hits.
+     * Enables the match tail optimization if {@code sort} has one key that is ascending on {@code @timestamp}, the index is sorted
+     * by descending {@code @timestamp}, and the data stream timestamp mapper is enabled. The caller must check that the query matches
+     * all documents and has no {@code search_after}. The tail is set before the first hit, so the caller must also check that the
+     * collector does not filter or count hits.
      */
-    public static void maybeMarkAsMatchTail(IndexSortConfig indexSortConfig, @Nullable Sort sort) {
+    public static void maybeMarkAsMatchTail(IndexSortConfig indexSortConfig, MappingLookup mappingLookup, @Nullable Sort sort) {
         if (sort == null || indexSortConfig.containsDescendingTimestampSort() == false) {
+            return;
+        }
+        // The data stream timestamp mapper makes sure that new documents have exactly one @timestamp value
+        if (mappingLookup.isDataStreamTimestampFieldEnabled() == false) {
             return;
         }
         // Documents with the same timestamp come in any order, so a second sort key can prefer documents before the tail. A point

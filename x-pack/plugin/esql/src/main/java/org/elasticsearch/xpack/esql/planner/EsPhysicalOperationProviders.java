@@ -1064,7 +1064,11 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         public Optional<SortAndFormats> buildSort(List<SortBuilder<?>> sorts, boolean matchesAllDocs) throws IOException {
             Optional<SortAndFormats> sort = buildSort(sorts);
             if (matchesAllDocs && sort.isPresent()) {
-                LongValuesComparatorSource.maybeMarkAsMatchTail(ctx.getIndexSettings().getIndexSortConfig(), sort.get().sort);
+                LongValuesComparatorSource.maybeMarkAsMatchTail(
+                    ctx.getIndexSettings().getIndexSortConfig(),
+                    ctx.getMappingLookup(),
+                    sort.get().sort
+                );
             }
             return sort;
         }

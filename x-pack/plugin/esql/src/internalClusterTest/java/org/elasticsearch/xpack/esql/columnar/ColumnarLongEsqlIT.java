@@ -152,35 +152,6 @@ public class ColumnarLongEsqlIT extends AbstractEsqlIntegTestCase {
             | LIMIT 100""");
     }
 
-    public void testAscSortOnDescIndexSortWithMinValue() {
-        assertAcked(
-            prepareCreate(WITH_CODEC).setSettings(
-                Settings.builder()
-                    .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
-                    .put(IndexSettings.BINARY_NUMERIC_DOC_VALUES_ENABLED_SETTING.getKey(), randomBoolean())
-                    .put("index.number_of_shards", 1)
-                    .put("index.number_of_replicas", 0)
-                    .put("index.sort.field", "@timestamp")
-                    .put("index.sort.order", "desc")
-            ).setMapping("@timestamp", "type=long", "id", "type=integer")
-        );
-        final BulkRequestBuilder bulk = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
-        for (int id = 0; id < 30; id++) {
-            bulk.add(prepareIndex(WITH_CODEC).setId(Integer.toString(id)).setSource(Map.of("@timestamp", 1_000L + id, "id", id)));
-        }
-        for (int id = 30; id < 60; id++) {
-            bulk.add(prepareIndex(WITH_CODEC).setId(Integer.toString(id)).setSource(Map.of("id", id)));
-        }
-        // Indexed last, so it is last of the documents with the same sort key
-        bulk.add(prepareIndex(WITH_CODEC).setId("60").setSource(Map.of("@timestamp", Long.MIN_VALUE, "id", 60)));
-        assertNoFailures(bulk.get());
-
-        assertEquals(
-            List.of(List.of(60), List.of(0), List.of(1), List.of(2), List.of(3)),
-            rows(WITH_CODEC, "| SORT @timestamp ASC | LIMIT 5 | KEEP id")
-        );
-    }
-
     /** The column's skip index gives the field's exact bounds and whether it's single-valued. */
     public void testSearchStats() throws IOException {
         assertAcked(

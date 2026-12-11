@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.action;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xcontent.XContentFactory;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -78,6 +79,7 @@ public class EsqlAscTimestampSortOnDescIndexSortIT extends AbstractEsqlIntegTest
         assertNoFailures(bulk.get());
         client().admin().indices().prepareRefresh(INDEX).get();
         assertNoFailures(client().admin().indices().prepareForceMerge(INDEX).setMaxNumSegments(1).get());
+        enableDataStreamTimestamp(INDEX);
 
         try (EsqlQueryResponse response = run("FROM " + INDEX + " | SORT @timestamp ASC, id ASC | LIMIT 3 | KEEP id")) {
             List<Object> ids = new ArrayList<>();
@@ -86,7 +88,7 @@ public class EsqlAscTimestampSortOnDescIndexSortIT extends AbstractEsqlIntegTest
         }
     }
 
-    public void testAscSortWithMultiValuedTimestamp() {
+    public void testAscSortWithMultiValuedTimestamp() throws IOException {
         createSingleShardIndex();
         BulkRequestBuilder bulk = client().prepareBulk();
         bulk.add(client().prepareIndex(INDEX).setId("0").setSource(Map.of("id", 0, "@timestamp", List.of(1_000_000L, 90_000_000L))));
@@ -100,6 +102,7 @@ public class EsqlAscTimestampSortOnDescIndexSortIT extends AbstractEsqlIntegTest
         assertNoFailures(bulk.get());
         client().admin().indices().prepareRefresh(INDEX).get();
         assertNoFailures(client().admin().indices().prepareForceMerge(INDEX).setMaxNumSegments(1).get());
+        enableDataStreamTimestamp(INDEX);
 
         try (EsqlQueryResponse response = run("FROM " + INDEX + " | SORT @timestamp ASC | LIMIT 10 | KEEP id")) {
             List<Object> ids = new ArrayList<>();
@@ -143,6 +146,44 @@ public class EsqlAscTimestampSortOnDescIndexSortIT extends AbstractEsqlIntegTest
                         .put("index.sort.order", "desc")
                 )
                 .setMapping("@timestamp", "type=date", "id", "type=integer")
+        );
+    }
+
+    public void testAscSortWithMinValueTimestamp() throws IOException {
+        createSingleShardIndex();
+        BulkRequestBuilder bulk = client().prepareBulk();
+        for (int id = 0; id < 30; id++) {
+            bulk.add(client().prepareIndex(INDEX).setId(Integer.toString(id)).setSource(Map.of("id", id, "@timestamp", 1_000_000L + id)));
+        }
+        for (int id = 30; id < 60; id++) {
+            bulk.add(client().prepareIndex(INDEX).setId(Integer.toString(id)).setSource(Map.of("id", id)));
+        }
+        // Indexed last, so it is after the documents without a timestamp, which have the same key in the index sort
+        bulk.add(client().prepareIndex(INDEX).setId("60").setSource(Map.of("id", 60, "@timestamp", Long.MIN_VALUE)));
+        assertNoFailures(bulk.get());
+        client().admin().indices().prepareRefresh(INDEX).get();
+        enableDataStreamTimestamp(INDEX);
+
+        assertThat(
+            timestamps("SORT @timestamp ASC | LIMIT 5"),
+            equalTo(List.of(Long.MIN_VALUE, 1_000_000L, 1_000_001L, 1_000_002L, 1_000_003L))
+        );
+    }
+
+    /** Enabling the mapper does not check the documents that are in the index already. */
+    private void enableDataStreamTimestamp(String index) throws IOException {
+        assertAcked(
+            client().admin()
+                .indices()
+                .preparePutMapping(index)
+                .setSource(
+                    XContentFactory.jsonBuilder()
+                        .startObject()
+                        .startObject("_data_stream_timestamp")
+                        .field("enabled", true)
+                        .endObject()
+                        .endObject()
+                )
         );
     }
 
@@ -221,6 +262,7 @@ public class EsqlAscTimestampSortOnDescIndexSortIT extends AbstractEsqlIntegTest
         if (randomBoolean()) {
             assertNoFailures(client().admin().indices().prepareForceMerge(index).setMaxNumSegments(1).get());
         }
+        enableDataStreamTimestamp(index);
         return remaining;
     }
 }

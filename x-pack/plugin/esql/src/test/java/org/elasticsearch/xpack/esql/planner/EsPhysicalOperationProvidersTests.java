@@ -673,14 +673,28 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
     }
 
     public void testAscTimestampSortReadsOnlySegmentTail() throws IOException {
-        MapperService mapperService = createMapperService(
-            Settings.builder().put("index.sort.field", "@timestamp").put("index.sort.order", "desc").build(),
-            mapping(b -> b.startObject("@timestamp").field("type", "date").endObject())
-        );
         // Also at least 2048 documents, where a dense match-all scorer can collect the whole segment in one call
         int numDocs = between(1000, 5000);
         int limit = between(1, 10);
         DataPartitioning partitioning = randomFrom(DataPartitioning.SHARD, DataPartitioning.SEGMENT, DataPartitioning.DOC);
+        int docsRead = docsReadByAscTimestampSort(true, numDocs, limit, partitioning);
+        assertThat(partitioning + " with " + numDocs + " docs", docsRead, lessThanOrEqualTo(limit + 1));
+    }
+
+    public void testAscTimestampSortWithoutDataStreamTimestampReadsEveryDocument() throws IOException {
+        int numDocs = between(1000, 5000);
+        int limit = between(1, 10);
+        assertThat(docsReadByAscTimestampSort(false, numDocs, limit, DataPartitioning.SHARD), greaterThan(limit + 1));
+    }
+
+    /** Each document is smaller than the ones before, so without the tail each one is competitive. */
+    private int docsReadByAscTimestampSort(boolean dataStreamTimestamp, int numDocs, int limit, DataPartitioning partitioning)
+        throws IOException {
+        MapperService mapperService = createMapperService(
+            Settings.builder().put("index.sort.field", "@timestamp").put("index.sort.order", "desc").build(),
+            timestampMapping(dataStreamTimestamp)
+        );
+        int[] docsRead = new int[1];
         withLuceneIndex(mapperService, iw -> {
             for (int i = 0; i < numDocs; i++) {
                 long timestamp = 1_000_000_000L + i * 1000L;
@@ -688,19 +702,30 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
             }
             iw.forceMerge(1);
         }, reader -> {
-            Set<Integer> docsRead = new HashSet<>();
-            IndexSearcher searcher = new IndexSearcher(new TimestampReadCountingReader(reader, docsRead));
+            Set<Integer> read = new HashSet<>();
+            IndexSearcher searcher = new IndexSearcher(new TimestampReadCountingReader(reader, read));
             assertThat(searcher.getIndexReader().leaves().size(), equalTo(1));
             TopNResult result = runAscTimestampTopN(mapperService, searcher, partitioning, 1, limit);
             assertThat(result.rows(), equalTo(limit));
-            assertThat(partitioning + " with " + numDocs + " docs", docsRead.size(), lessThanOrEqualTo(limit + 1));
+            docsRead[0] = read.size();
+        });
+        return docsRead[0];
+    }
+
+    /** The mapping of a backing index of a data stream, or of a plain index. */
+    private static XContentBuilder timestampMapping(boolean dataStreamTimestamp) throws IOException {
+        return topMapping(b -> {
+            if (dataStreamTimestamp) {
+                b.startObject("_data_stream_timestamp").field("enabled", true).endObject();
+            }
+            b.startObject("properties").startObject("@timestamp").field("type", "date").endObject().endObject();
         });
     }
 
     public void testAscTimestampSortReadsOnlySegmentTailOfSplitSegment() throws IOException {
         MapperService mapperService = createMapperService(
             Settings.builder().put("index.sort.field", "@timestamp").put("index.sort.order", "desc").build(),
-            mapping(b -> b.startObject("@timestamp").field("type", "date").endObject())
+            timestampMapping(true)
         );
         // The slices have at least MIN_DOCS_PER_SLICE documents, and a segment of less than about 1.5 slices stays whole
         int taskConcurrency = 4;

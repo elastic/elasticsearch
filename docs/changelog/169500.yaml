@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169500
+summary: Stream reducer pages with refundable memory
+type: enhancement

@@ -15,15 +15,16 @@ import org.apache.arrow.vector.types.pojo.FieldType;
 import org.elasticsearch.common.io.stream.RecyclerBytesStreamOutput;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.DoubleBlock;
+import org.elasticsearch.compute.data.DoubleVector;
 import org.elasticsearch.compute.data.ExponentialHistogramBlock;
 import org.elasticsearch.compute.data.ExponentialHistogramScratch;
+import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.LongVector;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.exponentialhistogram.BucketIterator;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 
 import java.io.IOException;
-import java.util.BitSet;
 import java.util.List;
 
 /**
@@ -39,8 +40,8 @@ import java.util.List;
  * sum(negative.counts)}. Multivalued columns are encoded as a list of structs.
  */
 class ExponentialHistogramArrowFormatter extends BlockArrowFormatter {
-    ExponentialHistogramArrowFormatter(DataType esqlType) {
-        super(esqlType, Types.MinorType.STRUCT);
+    ExponentialHistogramArrowFormatter(ArrowResponseState state, DataType esqlType) {
+        super(state, esqlType, Types.MinorType.STRUCT);
     }
 
     @Override
@@ -84,19 +85,25 @@ class ExponentialHistogramArrowFormatter extends BlockArrowFormatter {
         List<Releasable> releasables
     ) {
         ExponentialHistogramBlock block = (ExponentialHistogramBlock) b;
-        int[] indexes = itemIndexes(block, asList);
-        int items = indexes.length;
+        int items = arrowValueCount(block, asList);
 
-        int[] scales = new int[items];
-        long[] zeroCounts = new long[items];
-        double[] zeroThresholds = new double[items];
-        int[] positiveOffsets = new int[items + 1];
-        int[] negativeOffsets = new int[items + 1];
+        // What the histograms hold is needed by several buffers, and reading it decodes the histograms. It is kept in vectors
+        // instead of arrays so that the circuit breaker accounts for the memory it uses, which grows with the number of rows.
+        IntVector scales;
+        LongVector zeroCounts;
+        DoubleVector zeroThresholds;
+        IntVector positiveOffsets;
+        IntVector negativeOffsets;
         LongVector positiveIndices;
         LongVector positiveCounts;
         LongVector negativeIndices;
         LongVector negativeCounts;
         try (
+            IntVector.Builder scalesBuilder = block.blockFactory().newIntVectorBuilder(items);
+            LongVector.Builder zeroCountsBuilder = block.blockFactory().newLongVectorBuilder(items);
+            DoubleVector.Builder zeroThresholdsBuilder = block.blockFactory().newDoubleVectorBuilder(items);
+            IntVector.Builder positiveOffsetsBuilder = block.blockFactory().newIntVectorBuilder(items + 1);
+            IntVector.Builder negativeOffsetsBuilder = block.blockFactory().newIntVectorBuilder(items + 1);
             LongVector.Builder positiveIndicesBuilder = block.blockFactory().newLongVectorBuilder(items);
             LongVector.Builder positiveCountsBuilder = block.blockFactory().newLongVectorBuilder(items);
             LongVector.Builder negativeIndicesBuilder = block.blockFactory().newLongVectorBuilder(items);
@@ -105,15 +112,18 @@ class ExponentialHistogramArrowFormatter extends BlockArrowFormatter {
             ExponentialHistogramScratch scratch = new ExponentialHistogramScratch();
             int positiveTotal = 0;
             int negativeTotal = 0;
-            for (int item = 0; item < items; item++) {
-                int index = indexes[item];
+            positiveOffsetsBuilder.appendInt(0);
+            negativeOffsetsBuilder.appendInt(0);
+            Items cursor = new Items(block, asList);
+            while (cursor.next()) {
+                int index = cursor.valueIndex();
                 if (index >= 0) {
                     var histogram = block.getExponentialHistogram(index, scratch);
-                    scales[item] = histogram.scale();
+                    scalesBuilder.appendInt(histogram.scale());
                     var zero = histogram.zeroBucket();
-                    zeroCounts[item] = zero.count();
+                    zeroCountsBuilder.appendLong(zero.count());
                     double threshold = zero.zeroThreshold();
-                    zeroThresholds[item] = Double.isNaN(threshold) ? 0 : threshold;
+                    zeroThresholdsBuilder.appendDouble(Double.isNaN(threshold) ? 0 : threshold);
                     positiveTotal = appendBuckets(
                         histogram.positiveBuckets().iterator(),
                         positiveIndicesBuilder,
@@ -126,10 +136,24 @@ class ExponentialHistogramArrowFormatter extends BlockArrowFormatter {
                         negativeCountsBuilder,
                         negativeTotal
                     );
+                } else {
+                    scalesBuilder.appendInt(0);
+                    zeroCountsBuilder.appendLong(0);
+                    zeroThresholdsBuilder.appendDouble(0);
                 }
-                positiveOffsets[item + 1] = positiveTotal;
-                negativeOffsets[item + 1] = negativeTotal;
+                positiveOffsetsBuilder.appendInt(positiveTotal);
+                negativeOffsetsBuilder.appendInt(negativeTotal);
             }
+            scales = scalesBuilder.build();
+            releasables.add(scales);
+            zeroCounts = zeroCountsBuilder.build();
+            releasables.add(zeroCounts);
+            zeroThresholds = zeroThresholdsBuilder.build();
+            releasables.add(zeroThresholds);
+            positiveOffsets = positiveOffsetsBuilder.build();
+            releasables.add(positiveOffsets);
+            negativeOffsets = negativeOffsetsBuilder.build();
+            releasables.add(negativeOffsets);
             positiveIndices = positiveIndicesBuilder.build();
             releasables.add(positiveIndices);
             positiveCounts = positiveCountsBuilder.build();
@@ -143,9 +167,9 @@ class ExponentialHistogramArrowFormatter extends BlockArrowFormatter {
         DoubleBlock sumBlock = block.getSumBlock();
         DoubleBlock minBlock = block.getMinBlock();
         DoubleBlock maxBlock = block.getMaxBlock();
-        int sumAbsent = absentCount(sumBlock, indexes);
-        int minAbsent = absentCount(minBlock, indexes);
-        int maxAbsent = absentCount(maxBlock, indexes);
+        int sumAbsent = absentCount(block, asList, sumBlock);
+        int minAbsent = absentCount(block, asList, minBlock);
+        int maxAbsent = absentCount(block, asList, maxBlock);
 
         addSimpleFieldNodes(block, asList, nodes);
         if (asList) {
@@ -157,13 +181,13 @@ class ExponentialHistogramArrowFormatter extends BlockArrowFormatter {
         addIntChild(bufs, bufWriters, scales);
 
         nodes.add(new ArrowFieldNode(items, sumAbsent)); // sum
-        addDoubleSubBlockChild(bufs, bufWriters, sumBlock, indexes, sumAbsent);
+        addDoubleSubBlockChild(bufs, bufWriters, block, asList, sumBlock, sumAbsent);
 
         nodes.add(new ArrowFieldNode(items, minAbsent)); // min
-        addDoubleSubBlockChild(bufs, bufWriters, minBlock, indexes, minAbsent);
+        addDoubleSubBlockChild(bufs, bufWriters, block, asList, minBlock, minAbsent);
 
         nodes.add(new ArrowFieldNode(items, maxAbsent)); // max
-        addDoubleSubBlockChild(bufs, bufWriters, maxBlock, indexes, maxAbsent);
+        addDoubleSubBlockChild(bufs, bufWriters, block, asList, maxBlock, maxAbsent);
 
         nodes.add(new ArrowFieldNode(items, 0)); // zero
         nodes.add(new ArrowFieldNode(items, 0)); // zero.count
@@ -197,10 +221,10 @@ class ExponentialHistogramArrowFormatter extends BlockArrowFormatter {
         nodes.add(new ArrowFieldNode(buckets, 0)); // counts
     }
 
-    private static void addBucketBuffers(
+    private void addBucketBuffers(
         List<ArrowBuf> bufs,
         List<BufWriter> bufWriters,
-        int[] offsets,
+        IntVector offsets,
         LongVector indices,
         LongVector counts
     ) {
@@ -209,15 +233,18 @@ class ExponentialHistogramArrowFormatter extends BlockArrowFormatter {
         addNonNullableListBuffers(bufs, bufWriters, offsets, Long.BYTES, out -> writeLongs(out, counts));
     }
 
-    private static int absentCount(DoubleBlock subBlock, int[] indexes) {
+    private static int absentCount(Block block, boolean asList, DoubleBlock subBlock) {
         if (subBlock.mayHaveNulls() == false) {
             return 0;
         }
+        int items = arrowValueCount(block, asList);
         if (subBlock.areAllValuesNull()) {
-            return indexes.length;
+            return items;
         }
         int count = 0;
-        for (int index : indexes) {
+        Items cursor = new Items(block, asList);
+        while (cursor.next()) {
+            int index = cursor.valueIndex();
             if (index < 0 || subBlock.isNull(index)) {
                 count++;
             }
@@ -225,39 +252,41 @@ class ExponentialHistogramArrowFormatter extends BlockArrowFormatter {
         return count;
     }
 
-    private static void addDoubleSubBlockChild(
+    private void addDoubleSubBlockChild(
         List<ArrowBuf> bufs,
         List<BufWriter> bufWriters,
+        Block block,
+        boolean asList,
         DoubleBlock subBlock,
-        int[] indexes,
         int absentCount
     ) {
-        int items = indexes.length;
+        int items = arrowValueCount(block, asList);
         if (absentCount == 0) {
             addEmptyValidity(bufs, bufWriters);
         } else {
-            bufs.add(dummyArrowBuf(bitSetLength(items)));
+            bufs.add(sizeHandle(bitSetLength(items)));
             bufWriters.add(out -> {
                 if (subBlock.areAllValuesNull()) {
                     return writeAllFalseValidity(out, items);
                 }
-                BitSet valid = new BitSet(items);
-                for (int item = 0; item < items; item++) {
-                    int index = indexes[item];
-                    if (index >= 0 && subBlock.isNull(index) == false) {
-                        valid.set(item);
-                    }
+                BitPacker valid = new BitPacker(out);
+                Items cursor = new Items(block, asList);
+                while (cursor.next()) {
+                    int index = cursor.valueIndex();
+                    valid.add(index >= 0 && subBlock.isNull(index) == false);
                 }
-                return writeBitSet(out, valid, items);
+                return valid.finish();
             });
         }
         long bytes = (long) items * Double.BYTES;
-        bufs.add(dummyArrowBuf(bytes));
+        bufs.add(sizeHandle(bytes));
         bufWriters.add(out -> {
             if (subBlock.areAllValuesNull()) {
                 return writeZeroes(out, bytes);
             }
-            for (int index : indexes) {
+            Items cursor = new Items(block, asList);
+            while (cursor.next()) {
+                int index = cursor.valueIndex();
                 if (index < 0 || subBlock.isNull(index)) {
                     out.writeDoubleLE(0);
                 } else {
@@ -268,37 +297,34 @@ class ExponentialHistogramArrowFormatter extends BlockArrowFormatter {
         });
     }
 
-    private static void addIntChild(List<ArrowBuf> bufs, List<BufWriter> bufWriters, int[] values) {
+    private void addIntChild(List<ArrowBuf> bufs, List<BufWriter> bufWriters, IntVector values) {
         addEmptyValidity(bufs, bufWriters);
-        long bytes = (long) values.length * Integer.BYTES;
-        bufs.add(dummyArrowBuf(bytes));
+        int count = values.getPositionCount();
+        long bytes = (long) count * Integer.BYTES;
+        bufs.add(sizeHandle(bytes));
         bufWriters.add(out -> {
-            for (int value : values) {
-                out.writeIntLE(value);
+            for (int i = 0; i < count; i++) {
+                out.writeIntLE(values.getInt(i));
             }
             return bytes;
         });
     }
 
-    private static void addLongChild(List<ArrowBuf> bufs, List<BufWriter> bufWriters, long[] values) {
+    private void addLongChild(List<ArrowBuf> bufs, List<BufWriter> bufWriters, LongVector values) {
         addEmptyValidity(bufs, bufWriters);
-        long bytes = (long) values.length * Long.BYTES;
-        bufs.add(dummyArrowBuf(bytes));
-        bufWriters.add(out -> {
-            for (long value : values) {
-                out.writeLongLE(value);
-            }
-            return bytes;
-        });
+        long bytes = (long) values.getPositionCount() * Long.BYTES;
+        bufs.add(sizeHandle(bytes));
+        bufWriters.add(out -> writeLongs(out, values));
     }
 
-    private static void addDoubleChild(List<ArrowBuf> bufs, List<BufWriter> bufWriters, double[] values) {
+    private void addDoubleChild(List<ArrowBuf> bufs, List<BufWriter> bufWriters, DoubleVector values) {
         addEmptyValidity(bufs, bufWriters);
-        long bytes = (long) values.length * Double.BYTES;
-        bufs.add(dummyArrowBuf(bytes));
+        int count = values.getPositionCount();
+        long bytes = (long) count * Double.BYTES;
+        bufs.add(sizeHandle(bytes));
         bufWriters.add(out -> {
-            for (double value : values) {
-                out.writeDoubleLE(value);
+            for (int i = 0; i < count; i++) {
+                out.writeDoubleLE(values.getDouble(i));
             }
             return bytes;
         });

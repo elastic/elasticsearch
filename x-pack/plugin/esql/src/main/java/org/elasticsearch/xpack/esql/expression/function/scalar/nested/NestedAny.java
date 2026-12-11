@@ -32,13 +32,15 @@ import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isBoo
  * True when a predicate holds for at least one of a parent's nested objects. Analysis lowers it to
  * {@link NestedPredicate} before the plan is serialized.
  * <p>
- * The result is two-valued: it is never {@code null}. A parent with no nested objects, or whose nested objects all evaluate the
- * predicate to {@code null}, is {@code false}.
+ * The result is the three-valued OR of the predicate over the nested objects: {@code true} when one is, else {@code null} when
+ * one evaluates the predicate to {@code null}, else {@code false}. A parent with no nested objects, whether the collection is
+ * empty, {@code null} or missing, is {@code false}.
  * </p>
  */
 public final class NestedAny extends Function implements OptionalArgument {
     public static final FunctionDefinition DEFINITION = FunctionDefinition.def(NestedAny.class)
         .unaryVariadic(NestedAny::new)
+        .capabilities("partial_pushdown", "three_valued")
         .name("nested_any");
 
     @FunctionInfo(
@@ -46,7 +48,8 @@ public final class NestedAny extends Function implements OptionalArgument {
         returnType = "boolean",
         briefSummary = "Returns true when a predicate holds for any nested object.",
         description = "Returns, for each input parent row, whether at least one of its nested objects matches the predicate. "
-            + "A parent without nested objects does not match."
+            + "A parent without nested objects does not match. The result is null when no nested object matches and "
+            + "the predicate is null for at least one of them."
     )
     public NestedAny(
         Source source,

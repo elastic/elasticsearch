@@ -1049,7 +1049,7 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
     private static String prefixEnabledWarning(String prefix, IndexMode indexMode) {
         return String.format(
             Locale.ROOT,
-            "[enabled: false] is not supported on prefix [{}] in [{}] index mode and is ignored; "
+            "[enabled: false] is not supported on prefix [%s] in [%s] index mode and is ignored; "
                 + "the setting is removed from the mapping",
             prefix,
             indexMode

@@ -280,7 +280,9 @@ public class TBucket extends GroupingFunction.EvaluatableGroupingFunction
         TypeResolution timestampResolution = isType(timestamp, DataType::isMillisOrNanos, sourceText(), IMPLICIT, "date_nanos or datetime");
         TypeResolution bucketsResolution = isType(
             buckets,
-            dt -> dt.isWholeNumber() || DataType.isTemporalAmount(dt),
+            // unsigned_long is a whole number, but BUCKET folds the count as a signed long, which for an unsigned_long is
+            // its sortable encoding and not its value. Reject it, as for double.
+            dt -> (dt.isWholeNumber() && dt != DataType.UNSIGNED_LONG) || DataType.isTemporalAmount(dt),
             sourceText(),
             DEFAULT,
             "integer",

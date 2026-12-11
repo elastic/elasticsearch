@@ -520,12 +520,12 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
      * The lingering node warning must run even after the node has shut down its thread pool, and must not keep the process alive, so it
      * runs on a daemon thread of its own. That thread must stop once the warning has run.
      */
-    public void testRunOnOwnTimerRunsOnceOnDaemonThreadThenStopsIt() {
+    public void testScheduleOnDaemonTimerRunsOnceOnDaemonThreadThenStopsIt() {
         final String threadName = randomAlphaOfLength(10);
         final var ranOn = new AtomicReference<Thread>();
         final var ran = new CountDownLatch(1);
 
-        LingeringNodeWatchdog.runOnOwnTimer(threadName, () -> {
+        LingeringNodeWatchdog.scheduleOnDaemonTimer(threadName, () -> {
             ranOn.set(Thread.currentThread());
             ran.countDown();
         }, TimeValue.timeValueMillis(randomIntBetween(0, 100)));

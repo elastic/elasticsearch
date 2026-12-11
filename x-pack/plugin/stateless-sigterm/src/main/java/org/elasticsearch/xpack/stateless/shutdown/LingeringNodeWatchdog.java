@@ -17,6 +17,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.monitor.jvm.HotThreads;
+import org.elasticsearch.node.ShutdownPrepareService;
 import org.elasticsearch.xpack.shutdown.SingleNodeShutdownStatus;
 
 import java.util.Map;
@@ -26,16 +27,16 @@ import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 
 /**
- * Logs a warning when a node is still running a set time after its shard migration for shutdown completed. The threshold and the
- * scheduler that applies it only make sense together, so they live in one place.
+ * Logs a warning when a node is still running a set time after its shard migration for shutdown completed.
  */
 class LingeringNodeWatchdog {
     private static final Logger logger = LogManager.getLogger(LingeringNodeWatchdog.class);
 
     /**
      * How long a node may keep running after its shard migration completed before it logs a warning. Once the shard migration is
-     * complete we would expect the node to shutdown soon, so each such warning needs investigating. The default allows for a reindex
-     * hook, which can keep a node up for up to 10 minutes.
+     * complete we would expect the node to shutdown soon, so each such warning needs investigating. The default must be larger than
+     * {@link ShutdownPrepareService#MAXIMUM_REINDEXING_TIMEOUT_SETTING}, because the reindex shutdown hook can keep a node up for that
+     * long.
      */
     static final Setting<TimeValue> WARN_THRESHOLD_SETTING = Setting.timeSetting(
         "stateless.sigterm.lingering_node_warn_threshold",
@@ -60,7 +61,7 @@ class LingeringNodeWatchdog {
         final var threadName = EsExecutors.threadName(settings, "sigterm_lingering_node_watchdog");
         return new LingeringNodeWatchdog(
             WARN_THRESHOLD_SETTING.get(settings),
-            (command, delay) -> runOnOwnTimer(threadName, command, delay)
+            (command, delay) -> scheduleOnDaemonTimer(threadName, command, delay)
         );
     }
 
@@ -95,7 +96,7 @@ class LingeringNodeWatchdog {
      * so it still runs after the node thread pool and the plugins have closed. A daemon thread does not block the process exit, and the
      * timer stops its thread once the command has run.
      */
-    static void runOnOwnTimer(String threadName, Runnable command, TimeValue delay) {
+    static void scheduleOnDaemonTimer(String threadName, Runnable command, TimeValue delay) {
         final var timer = new Timer(threadName, true);
         timer.schedule(new TimerTask() {
             @Override

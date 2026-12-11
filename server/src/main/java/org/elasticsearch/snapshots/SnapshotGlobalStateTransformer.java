@@ -38,7 +38,8 @@ public interface SnapshotGlobalStateTransformer {
      * @param password the snapshot password, or {@code null} to drop the encrypted data
      * @return the metadata to restore, or the same instance if unchanged
      * @throws IllegalArgumentException if the password is wrong or the data is malformed
-     * @throws org.elasticsearch.ElasticsearchException with status {@code SERVICE_UNAVAILABLE} if this cluster's encryption is unavailable
+     * @throws org.elasticsearch.ElasticsearchException if this cluster's encryption is unavailable; {@code SERVICE_UNAVAILABLE} if a retry
+     *         can succeed, otherwise the status of a condition an operator must fix
      */
     default Metadata transformForRestore(ProjectId projectId, Metadata metadata, @Nullable SecureString password) {
         return metadata;

@@ -21,15 +21,11 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
-import org.elasticsearch.index.fielddata.FieldDataContext;
-import org.elasticsearch.index.fielddata.IndexFieldDataCache;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.index.mapper.flattened.UnmappedSinkFieldMapper;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.index.query.SearchExecutionContext;
-import org.elasticsearch.indices.breaker.NoneCircuitBreakerService;
 import org.elasticsearch.plugins.internal.XContentParserDecorator;
-import org.elasticsearch.search.lookup.LeafFieldLookupProvider;
 import org.elasticsearch.search.lookup.SearchLookup;
 import org.elasticsearch.search.lookup.Source;
 import org.elasticsearch.xcontent.XContentLocation;
@@ -191,21 +187,10 @@ public final class DocumentParser {
         if (indexTimeScriptMappers.isEmpty()) {
             return;
         }
-        SearchLookup searchLookup = new SearchLookup(
-            context.mappingLookup().indexTimeLookup()::get,
-            fieldName -> context.mappingLookup().getMapper(fieldName) == null,
-            (ft, lookup, fto) -> ft.fielddataBuilder(
-                new FieldDataContext(
-                    context.indexSettings().getIndex().getName(),
-                    context.indexSettings(),
-                    lookup,
-                    context.mappingLookup()::sourcePaths,
-                    () -> false,
-                    fto
-                )
-            ).build(new IndexFieldDataCache.None(), new NoneCircuitBreakerService()),
-            (ctx, doc) -> Source.fromBytes(context.sourceToParse().source().originalBytes()),
-            LeafFieldLookupProvider.fromStoredFields()
+        SearchLookup searchLookup = IndexTimeScripts.searchLookup(
+            context.mappingLookup(),
+            context.indexSettings(),
+            (ctx, doc) -> Source.fromBytes(context.sourceToParse().source().originalBytes())
         );
         // field scripts can be called both by the loop at the end of this method and via
         // the document reader, so to ensure that we don't run them multiple times we

@@ -768,12 +768,27 @@ public class BooleanFieldMapper extends FieldMapper {
     }
 
     @Override
+    protected boolean doSupportsColumnarScript(IndexSettings indexSettings) {
+        return doSupportsColumnarParse(indexSettings, Set.of());
+    }
+
+    @Override
+    protected FieldValues<?> indexTimeScriptValues() {
+        return scriptValues;
+    }
+
+    @Override
     protected boolean shouldEnforceSingleValueBatch() {
         return docValuesParameters.multiValue() == false;
     }
 
     @Override
     protected void doMapColumnBatch(BatchMappingContext ctx, EscfColumn source) {
+        doMapColumnBatch(ctx, source, ColumnOrigin.SOURCE);
+    }
+
+    @Override
+    protected void doMapColumnBatch(BatchMappingContext ctx, EscfColumn source, ColumnOrigin origin) {
         switch (source.kind()) {
             case EscfColumnKind.BOOL, EscfColumnKind.STRING, EscfColumnKind.ARRAY, EscfColumnKind.UNION, EscfColumnKind.LONG,
                 EscfColumnKind.DOUBLE -> {
@@ -789,7 +804,8 @@ public class BooleanFieldMapper extends FieldMapper {
         // Outside strict columnar the row path may keep array source as-is, either as offsets (even for a one-element array) or in
         // _ignored_source when this field has no offsets, and the batch path writes neither. Boolean arrays arrive as UNION, so the
         // generic ARRAY-only check in mapColumnBatch misses them.
-        if (indexSettings.getMode().isStrictColumnar() == false
+        if (origin == ColumnOrigin.SOURCE
+            && indexSettings.getMode().isStrictColumnar() == false
             && FallbackPostMapper.mayKeepArraySource(
                 syntheticSourceMode() == SyntheticSourceMode.FALLBACK,
                 FallbackPostMapper.effectiveKeepMode(sourceKeepMode(), indexSettings)
@@ -823,7 +839,8 @@ public class BooleanFieldMapper extends FieldMapper {
                 ctx.addColumn(LuceneBinaryColumn.of(termsData, fieldType().name(), BOOL_STORED_FIELD_TYPE));
             }
         }
-        if (offsetsFieldName != null && outData.kind() == EscfColumnKind.ARRAY) {
+        // As for numbers, the row path records array element positions for source values only.
+        if (origin == ColumnOrigin.SOURCE && offsetsFieldName != null && outData.kind() == EscfColumnKind.ARRAY) {
             LuceneBinaryColumn offsets = ColumnarOffsetsBuilder.build(
                 EscfColumn.from(outData),
                 offsetsFieldName,

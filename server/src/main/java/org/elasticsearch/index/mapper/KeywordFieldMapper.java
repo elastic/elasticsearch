@@ -1714,10 +1714,23 @@ public final class KeywordFieldMapper extends FieldMapper {
 
     @Override
     protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
+        return supportsColumnarKeyword(indexSettings);
+    }
+
+    @Override
+    protected boolean doSupportsColumnarScript(IndexSettings indexSettings) {
+        return supportsColumnarKeyword(indexSettings);
+    }
+
+    @Override
+    protected FieldValues<?> indexTimeScriptValues() {
+        return fieldType().scriptValues;
+    }
+
+    private boolean supportsColumnarKeyword(IndexSettings indexSettings) {
         final IndexMode mode = indexSettings.getMode();
         return (mode.isStrictColumnar() || mode.isTsdb())
             && supportsColumnarDocValues(mode)
-            && hasScript() == false
             && copyTo().copyToFields().isEmpty()
             && getOffsetFieldName() == null
             && dimensionAllowsColumnarParse(fieldType(), writeDimensionRouting)
@@ -1812,6 +1825,12 @@ public final class KeywordFieldMapper extends FieldMapper {
 
     @Override
     protected void doMapColumnBatch(BatchMappingContext ctx, EscfColumn source) {
+        doMapColumnBatch(ctx, source, ColumnOrigin.SOURCE);
+    }
+
+    /** The origin only matters for {@code empty_keyword_string_as_null}, which applies to a source {@code ""} but not to a script's. */
+    @Override
+    protected void doMapColumnBatch(BatchMappingContext ctx, EscfColumn source, ColumnOrigin origin) {
         final boolean emitTerms = fieldType.indexOptions() != IndexOptions.NONE || fieldType.stored();
         final boolean checkIgnoreAbove = fieldType().ignoreAbove().valuesPotentiallyIgnored();
         final boolean emitFallback = storeIgnoredValuesForSyntheticSource() && checkIgnoreAbove;
@@ -1819,6 +1838,7 @@ public final class KeywordFieldMapper extends FieldMapper {
         if (emitTerms == false && emitDvs == false && emitFallback == false) {
             return;
         }
+        final boolean emptyAsNull = emptyStringAsNull && origin == ColumnOrigin.SOURCE;
 
         // These paths build a scan cursor that converts all ESCF column kinds to BytesRef strings:
         // longs/doubles via canonical toString, booleans as "true"/"false", strings as-is, arrays
@@ -1831,9 +1851,9 @@ public final class KeywordFieldMapper extends FieldMapper {
         // strings. This is possible as an eventual user option.
 
         if (fieldType().storesArrayOrderInline()) {
-            mapColumnBatchOrdered(ctx, source, emitTerms, emitDvs, emitFallback, checkIgnoreAbove);
+            mapColumnBatchOrdered(ctx, source, emitTerms, emitDvs, emitFallback, checkIgnoreAbove, emptyAsNull);
         } else {
-            mapColumnBatchUnordered(ctx, source, emitTerms, emitDvs, emitFallback, checkIgnoreAbove);
+            mapColumnBatchUnordered(ctx, source, emitTerms, emitDvs, emitFallback, checkIgnoreAbove, emptyAsNull);
         }
     }
 
@@ -1848,7 +1868,8 @@ public final class KeywordFieldMapper extends FieldMapper {
         boolean emitTerms,
         boolean emitDvs,
         boolean emitFallback,
-        boolean checkIgnoreAbove
+        boolean checkIgnoreAbove,
+        boolean emptyAsNull
     ) {
         final int docCount = ctx.docCount();
 
@@ -1902,7 +1923,7 @@ public final class KeywordFieldMapper extends FieldMapper {
                         // produced.
                         final boolean bareNull = strictColumnar
                             && hasNonNull == false
-                            && (source.isNull(currentDoc) || readsAsBareNull(source, currentDoc));
+                            && (source.isNull(currentDoc) || (emptyAsNull && readsAsBareNull(source, currentDoc)));
                         if (columnar) {
                             if (bareNull == false) {
                                 // An all-null document is a payload like any other, which is why no companion count
@@ -1936,7 +1957,7 @@ public final class KeywordFieldMapper extends FieldMapper {
                 }
 
                 BytesRef binaryValue = cursor.value();
-                if (emptyStringAsNull && binaryValue != null && binaryValue.length == 0) {
+                if (emptyAsNull && binaryValue != null && binaryValue.length == 0) {
                     binaryValue = null;
                 }
 
@@ -2058,7 +2079,8 @@ public final class KeywordFieldMapper extends FieldMapper {
         boolean emitTerms,
         boolean emitDvs,
         boolean emitFallback,
-        boolean checkIgnoreAbove
+        boolean checkIgnoreAbove,
+        boolean emptyAsNull
     ) {
         final int docCount = ctx.docCount();
         boolean valuesProduced = false;
@@ -2107,7 +2129,7 @@ public final class KeywordFieldMapper extends FieldMapper {
                     elementsThisDoc = 0;
                 }
                 BytesRef binaryValue = cursor.value();
-                final boolean emptyStringReadAsNull = emptyStringAsNull && binaryValue != null && binaryValue.length == 0;
+                final boolean emptyStringReadAsNull = emptyAsNull && binaryValue != null && binaryValue.length == 0;
                 if (emptyStringReadAsNull) {
                     binaryValue = null;
                 }

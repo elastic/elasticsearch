@@ -40,7 +40,7 @@ import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isBoo
 public final class NestedAny extends Function implements OptionalArgument {
     public static final FunctionDefinition DEFINITION = FunctionDefinition.def(NestedAny.class)
         .unaryVariadic(NestedAny::new)
-        .capabilities("three_valued")
+        .capabilities("partial_pushdown", "three_valued")
         .name("nested_any");
 
     @FunctionInfo(

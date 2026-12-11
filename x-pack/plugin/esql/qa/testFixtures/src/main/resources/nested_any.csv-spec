@@ -115,6 +115,43 @@ id:keyword
 1
 ;
 
+aConditionLucenePushesBesideOneItDoesNot
+required_capability: fn_nested_any
+
+FROM nested_orders
+| WHERE NESTED_ANY(items.sku == "c" AND items.qty > LENGTH(items.sku))
+| KEEP id
+;
+
+id:keyword
+3
+;
+
+aPushedConditionIsRecheckedAgainstTheOneItDoesNotPush
+required_capability: fn_nested_any
+
+FROM nested_orders
+| WHERE NESTED_ANY(items.sku == "a" AND items.qty > LENGTH(items.sku))
+| KEEP id
+;
+
+id:keyword
+;
+
+aNegatedPartiallyPushableConditionKeepsEveryParentWithoutAMatchingChild
+required_capability: fn_nested_any
+
+FROM nested_orders
+| WHERE NOT NESTED_ANY(items.sku IN ("a", "c") AND items.qty > LENGTH(items.sku))
+| KEEP id
+| SORT id
+;
+
+id:keyword
+1
+2
+;
+
 stackedFiltersEachReadTheChildren
 required_capability: fn_nested_any
 

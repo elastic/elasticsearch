@@ -1042,6 +1042,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     /**
      * Drops the private nested schema from the relation once {@code NESTED_EXPAND} has bound its columns. The attributes
      * are synthetic, so name resolution already ignores them; removing them keeps them from being extracted as parent columns.
+     * A {@code Project} that a {@code RENAME} or {@code DROP} placed above the relation lists them too, so they leave its
+     * projections as well; otherwise it would reference attributes its child no longer outputs.
      */
     private static class HideNestedScopeFields extends Rule<LogicalPlan, LogicalPlan> {
         @Override
@@ -1052,11 +1054,14 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             return plan.transformUp(EsRelation.class, relation -> {
                 List<Attribute> visible = relation.output().stream().filter(a -> isNestedScope(a) == false).toList();
                 return visible.size() == relation.output().size() ? relation : relation.withAttributes(visible);
+            }).transformUp(Project.class, project -> {
+                List<? extends NamedExpression> visible = project.projections().stream().filter(p -> isNestedScope(p) == false).toList();
+                return visible.size() == project.projections().size() ? project : project.withProjections(visible);
             });
         }
 
-        private static boolean isNestedScope(Attribute attribute) {
-            return attribute instanceof FieldAttribute field && field.field() instanceof NestedScopeField;
+        private static boolean isNestedScope(NamedExpression expression) {
+            return expression instanceof FieldAttribute field && field.field() instanceof NestedScopeField;
         }
     }
 

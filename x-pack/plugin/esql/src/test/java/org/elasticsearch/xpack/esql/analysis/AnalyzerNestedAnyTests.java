@@ -86,6 +86,16 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         );
     }
 
+    public void testDropBeforePredicateIsConsistent() {
+        AnalyzerNestedExpandTests.assertConsistent(nestedAnalyzer().query("FROM ne | DROP id | WHERE NESTED_ANY(items.sku == \"a\")"));
+    }
+
+    public void testRenameBeforePredicateIsConsistent() {
+        AnalyzerNestedExpandTests.assertConsistent(
+            nestedAnalyzer().query("FROM ne | RENAME id AS x | WHERE NESTED_ANY(items.sku == \"a\") | KEEP x")
+        );
+    }
+
     public void testChildNamesAreNotColumns() {
         nestedAnalyzer().error(
             "FROM ne | WHERE NESTED_ANY(items.sku == \"a\") | KEEP items.sku",

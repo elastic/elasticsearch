@@ -193,6 +193,36 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         assertConsistent(plan);
     }
 
+    public void testKeepBeforeExpansionIsConsistent() {
+        assertConsistent(nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | KEEP id, items.sku"));
+    }
+
+    public void testRenameBeforeExpansionIsConsistent() {
+        assertConsistent(nestedAnalyzer().query("FROM ne | RENAME id AS x | NESTED_EXPAND items | KEEP x, items.sku"));
+    }
+
+    public void testDropBeforeExpansionIsConsistent() {
+        assertConsistent(nestedAnalyzer().query("FROM ne | DROP id | NESTED_EXPAND items | KEEP items.sku"));
+    }
+
+    public void testRenameBeforeExpansionKeepsExpandedChildren() {
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne | RENAME id AS x | NESTED_EXPAND items | KEEP x, items.sku");
+        assertThat(names(plan.output()), contains("x", "items.sku"));
+        assertThat(names(expand(plan).expanded()), contains("items.loc", "items.qty", "items.sku"));
+    }
+
+    public void testDropBeforeTwoExpansionsIsConsistent() {
+        assertConsistent(nestedAnalyzer().query("FROM ne | DROP id | NESTED_EXPAND items | NESTED_EXPAND events | KEEP items.sku"));
+    }
+
+    public void testDropBeforeExpansionInForkBranchIsConsistent() {
+        assertConsistent(
+            nestedAnalyzer().query(
+                "FROM ne | FORK (RENAME id AS x | NESTED_EXPAND items | KEEP x, items.sku) (RENAME id AS x | NESTED_EXPAND items | KEEP x, items.sku)"
+            )
+        );
+    }
+
     public void testMatchOnExpandedChildIsRejected() {
         nestedAnalyzer().error(
             "FROM ne | NESTED_EXPAND items | WHERE MATCH(items.sku, \"a\") | KEEP id",
@@ -550,7 +580,7 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         assertThat(nullified.getFirst().dataType(), equalTo(DataType.NULL));
     }
 
-    private static void assertConsistent(LogicalPlan plan) {
+    static void assertConsistent(LogicalPlan plan) {
         Failures failures = new Failures();
         plan.forEachDown(node -> PlanConsistencyChecker.checkPlan(node, failures));
         assertThat(failures.failures(), is(empty()));

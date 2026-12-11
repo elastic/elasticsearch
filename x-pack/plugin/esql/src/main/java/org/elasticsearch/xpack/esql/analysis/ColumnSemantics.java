@@ -77,11 +77,8 @@ public final class ColumnSemantics {
                 return;
             }
             for (Attribute attribute : relation.output()) {
-                if (isMetadata(attribute)) {
-                    continue;
-                }
-                String name = attribute instanceof FieldAttribute field ? field.fieldName().string() : attribute.name();
-                FieldSemantics fieldSemantics = fields.get(name);
+                String name = fieldName(relation, attribute);
+                FieldSemantics fieldSemantics = name == null ? null : fields.get(name);
                 if (fieldSemantics != null) {
                     semantics.put(attribute.id(), fieldSemantics);
                 }
@@ -108,6 +105,18 @@ public final class ColumnSemantics {
             return fields;
         }
         return null;
+    }
+
+    /**
+     * The name of the field {@code column} of {@code relation} reads, or null if it reads none: a mapped field for an index,
+     * and any column but a {@code METADATA} one for a dataset.
+     */
+    @Nullable
+    private static String fieldName(LeafPlan relation, Attribute column) {
+        if (relation instanceof EsRelation) {
+            return column instanceof FieldAttribute field ? field.fieldName().string() : null;
+        }
+        return isMetadata(column) ? null : column.name();
     }
 
     /**

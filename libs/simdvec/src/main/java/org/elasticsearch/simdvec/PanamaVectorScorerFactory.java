@@ -24,8 +24,8 @@ import org.elasticsearch.lucene.store.MemorySegmentAccessInputAccess;
 import org.elasticsearch.simdvec.internal.MemorySegmentES92PanamaInt7VectorsScorer;
 import org.elasticsearch.simdvec.internal.PanamaFlatVectorScorer;
 import org.elasticsearch.simdvec.internal.vectorization.AshFastScanScorer;
-import org.elasticsearch.simdvec.internal.vectorization.AshInt4RowScorer;
 import org.elasticsearch.simdvec.internal.vectorization.BBQDotProduct;
+import org.elasticsearch.simdvec.internal.vectorization.D4Q8PackedScorer;
 import org.elasticsearch.simdvec.internal.vectorization.DefaultES93BinaryQuantizedVectorScorer;
 import org.elasticsearch.simdvec.internal.vectorization.ES970AshBBQVectorsScorer;
 import org.elasticsearch.simdvec.internal.vectorization.MemorySegmentES91OSQVectorsScorer;
@@ -130,8 +130,8 @@ final class PanamaVectorScorerFactory implements VectorScorerFactory {
     }
 
     @Override
-    public AshBlockScorer newAshInt4RowScorer(IndexInput input, int nDims) {
-        return new AshInt4RowScorer(input, nDims);
+    public AshBlockScorer newAshD4Q8Scorer(IndexInput input, int nDims) {
+        return new D4Q8PackedScorer(input, nDims);
     }
 
     @Override

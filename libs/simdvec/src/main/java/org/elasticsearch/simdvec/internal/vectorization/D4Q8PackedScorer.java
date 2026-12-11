@@ -11,7 +11,7 @@ package org.elasticsearch.simdvec.internal.vectorization;
 
 import org.apache.lucene.store.IndexInput;
 import org.elasticsearch.simdvec.AshBlockScorer;
-import org.elasticsearch.simdvec.AshInt4Row;
+import org.elasticsearch.simdvec.AshD4Q8;
 import org.elasticsearch.simdvec.BulkMask;
 import org.elasticsearch.simdvec.ScoringQuery;
 import org.elasticsearch.simdvec.internal.HeapBufferScratch;
@@ -19,32 +19,29 @@ import org.elasticsearch.simdvec.internal.HeapBufferScratch;
 import java.io.IOException;
 
 /**
- * Scores the rows of the {@link AshInt4Row} layout against an int8 query, returning the raw score
+ * Scores the rows of the {@link AshD4Q8} layout against an int8 query, returning the raw score
  * {@code sum_j q8[j] * level[j]} of each row.
  */
-public final class AshInt4RowScorer implements AshBlockScorer {
+public final class D4Q8PackedScorer implements AshBlockScorer {
 
     private final IndexInput in;
     private final int paddedDims;
     private final int rowBytes;
     private final HeapBufferScratch heapScratch = new HeapBufferScratch();
 
-    public AshInt4RowScorer(IndexInput in, int nDims) {
+    public D4Q8PackedScorer(IndexInput in, int nDims) {
         this.in = in;
-        this.paddedDims = AshInt4Row.paddedDims(nDims);
-        this.rowBytes = AshInt4Row.rowBytes(nDims);
+        this.paddedDims = AshD4Q8.paddedDims(nDims);
+        this.rowBytes = AshD4Q8.rowBytes(nDims);
     }
 
     private int dot(byte[] q, byte[] rows, int offset) {
         assert q.length == paddedDims : "query of " + q.length + " bytes for " + paddedDims + " dims";
         int sum = 0;
-        for (int chunk = 0; chunk < paddedDims; chunk += AshInt4Row.CHUNK_DIMS) {
-            int half = AshInt4Row.chunkHalf(paddedDims, chunk);
-            // the low nibble of byte i of the chunk is dimension chunk + i, the high nibble chunk + half + i
-            for (int i = 0; i < half; i++) {
-                int b = rows[offset + chunk / 2 + i] & 0xFF;
-                sum += q[chunk + i] * (b & 0x0F) + q[chunk + half + i] * (b >>> 4);
-            }
+        // the high nibble of byte i is dimension i, the low nibble rowBytes + i
+        for (int i = 0; i < rowBytes; i++) {
+            int b = rows[offset + i] & 0xFF;
+            sum += q[i] * (b >>> 4) + q[rowBytes + i] * (b & 0x0F);
         }
         return sum;
     }

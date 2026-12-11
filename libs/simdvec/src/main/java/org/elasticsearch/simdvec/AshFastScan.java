@@ -10,7 +10,7 @@
 package org.elasticsearch.simdvec;
 
 /**
- * FastScan encoding and scoring of 1 and 2 bit ASH document codes ({@link AshInt4Row} holds 4 bit ones): a query is turned
+ * FastScan encoding and scoring of 1 and 2 bit ASH document codes ({@link AshD4Q8} holds 4 bit ones): a query is turned
  * into small per-query lookup tables, and a block of up to {@link #BLOCK_SIZE} vectors is scored by table lookups
  * ({@code pshufb} on x86, {@code tbl} on ARM).
  *

@@ -85,9 +85,9 @@ public class ESVectorUtil {
         return SCORERS.newAshFastScanScorer(input, nDims, bitsPerDim);
     }
 
-    /** Creates an ASH scorer for 4-bit codes in the {@link AshInt4Row} layout. */
-    public static AshBlockScorer getAshInt4RowScorer(IndexInput input, int nDims) throws IOException {
-        return SCORERS.newAshInt4RowScorer(input, nDims);
+    /** Creates an ASH scorer for 4-bit codes in the {@link AshD4Q8} layout. */
+    public static AshBlockScorer getAshD4Q8Scorer(IndexInput input, int nDims) throws IOException {
+        return SCORERS.newAshD4Q8Scorer(input, nDims);
     }
 
     public static ES93BinaryQuantizedVectorScorer getES93BinaryQuantizedVectorScorer(

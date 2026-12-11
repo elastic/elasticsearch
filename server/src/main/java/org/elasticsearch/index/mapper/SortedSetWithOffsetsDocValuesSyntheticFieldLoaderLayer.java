@@ -25,7 +25,7 @@ import java.util.function.Function;
  * in sorted order and the latter the offsets for each instance of the values. This allows synthesizing array elements in order as was
  * specified at index time. Note that this works only for leaf arrays.
  */
-final class SortedSetWithOffsetsDocValuesSyntheticFieldLoaderLayer implements CompositeSyntheticFieldLoader.DocValuesLayer {
+public final class SortedSetWithOffsetsDocValuesSyntheticFieldLoaderLayer implements CompositeSyntheticFieldLoader.DocValuesLayer {
 
     private final String name;
     private final String offsetsFieldName;
@@ -48,7 +48,11 @@ final class SortedSetWithOffsetsDocValuesSyntheticFieldLoaderLayer implements Co
      *                          format that can be serialized as utf8 string. For example IP field mapper doc values can't directly be
      *                          serialized as utf8 string.
      */
-    SortedSetWithOffsetsDocValuesSyntheticFieldLoaderLayer(String name, String offsetsFieldName, Function<BytesRef, BytesRef> converter) {
+    public SortedSetWithOffsetsDocValuesSyntheticFieldLoaderLayer(
+        String name,
+        String offsetsFieldName,
+        Function<BytesRef, BytesRef> converter
+    ) {
         this.name = Objects.requireNonNull(name);
         this.offsetsFieldName = Objects.requireNonNull(offsetsFieldName);
         this.converter = Objects.requireNonNull(converter);

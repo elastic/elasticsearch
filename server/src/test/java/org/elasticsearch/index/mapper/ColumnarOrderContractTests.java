@@ -18,7 +18,6 @@ import java.util.List;
 public class ColumnarOrderContractTests extends AbstractColumnarContractTestCase {
 
     // The reconstructed _source returns the values of the field sorted, not in the order of the input, or without a repeated value.
-    private static final String GEO_POINT_NOT_PRESERVED = "https://github.com/elastic/elasticsearch/issues/168074";
     private static final String RANGE_NOT_PRESERVED = "https://github.com/elastic/elasticsearch/issues/168072";
 
     private static final List<String> NUMBERS = List.of("long", "integer", "short", "byte", "double", "float", "half_float");
@@ -94,12 +93,10 @@ public class ColumnarOrderContractTests extends AbstractColumnarContractTestCase
         assertAllKept(TYPES, IndexingStrategy.BATCH, this::assertSequenceKeptAroundNulls);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = GEO_POINT_NOT_PRESERVED)
     public void testGeoPointOrderKeptDocument() throws IOException {
         assertOrderKept(scenario("geo_point"), IndexingStrategy.DOCUMENT);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = GEO_POINT_NOT_PRESERVED)
     public void testGeoPointOrderKeptBatch() throws IOException {
         assertOrderKept(scenario("geo_point"), IndexingStrategy.BATCH);
     }
@@ -112,22 +109,18 @@ public class ColumnarOrderContractTests extends AbstractColumnarContractTestCase
         assertDuplicatesKept(scenario("geo_point"), IndexingStrategy.BATCH);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = GEO_POINT_NOT_PRESERVED)
     public void testGeoPointSequenceKeptDocument() throws IOException {
         assertSequenceKept(scenario("geo_point"), IndexingStrategy.DOCUMENT);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = GEO_POINT_NOT_PRESERVED)
     public void testGeoPointSequenceKeptAroundNullsDocument() throws IOException {
         assertSequenceKeptAroundNulls(scenario("geo_point"), IndexingStrategy.DOCUMENT);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = GEO_POINT_NOT_PRESERVED)
     public void testGeoPointSequenceKeptBatch() throws IOException {
         assertSequenceKept(scenario("geo_point"), IndexingStrategy.BATCH);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = GEO_POINT_NOT_PRESERVED)
     public void testGeoPointSequenceKeptAroundNullsBatch() throws IOException {
         assertSequenceKeptAroundNulls(scenario("geo_point"), IndexingStrategy.BATCH);
     }

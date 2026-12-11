@@ -471,6 +471,8 @@ After changing an Arrow formatter or adding an output type, run:
 
 This updates `_snippets/generated/x-pack-esql/syntax/arrow-types.md` through the existing snippet generation pipeline.
 CI compares the generated Markdown with the committed snippet.
+The detailed mappings embed Arrow Java `Schema.toJson()` output using `{schema} arrow`; update the
+generator, not the generated snippet, if the schema presentation changes.
 
 ### Reserved keywords
 

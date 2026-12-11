@@ -10,13 +10,16 @@ package org.elasticsearch.xpack.esql.formatter.arrow;
 import org.apache.arrow.vector.types.Types;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.FieldType;
+import org.apache.arrow.vector.types.pojo.Schema;
 import org.elasticsearch.core.PathUtils;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.DocsV3Support;
 
 import java.io.IOException;
 import java.util.Comparator;
-import java.util.Map;
+import java.util.List;
+import java.util.TreeMap;
 
 /** Generates the Arrow reference through the same write/assert callbacks as ES|QL function docs. */
 final class ArrowDocsSupport {
@@ -113,36 +116,23 @@ final class ArrowDocsSupport {
     }
 
     private static void appendSchema(StringBuilder reference, Field field) {
-        // Disabled until actually supported by docs-builder
-        // reference.append(":::{schema-tree} Arrow schema\n\n");
-        appendField(reference, field, 0);
-        // reference.append(":::\n\n");
+        reference.append(":::{schema} arrow\n\n```json\n");
+        reference.append(schemaJson(field));
+        reference.append("\n```\n:::\n\n");
     }
 
-    private static void appendField(StringBuilder reference, Field field, int depth) {
-        reference.append("  ".repeat(depth)).append("* ");
-        if (depth == 0) {
-            reference.append("Type: `");
-        } else {
-            reference.append("`").append(field.getName()).append("`: `");
-        }
-        renderField(reference, field, 0, false);
-        reference.append("` ").append(field.isNullable() ? "nullable" : "non-null").append("\n\n");
-        field.getMetadata()
-            .entrySet()
-            .stream()
-            .sorted(Map.Entry.comparingByKey())
-            .forEach(
-                entry -> reference.append("  ".repeat(depth + 1))
-                    .append("Metadata: `")
-                    .append(entry.getKey())
-                    .append(" = \"")
-                    .append(entry.getValue())
-                    .append("\"`\n\n")
-            );
-        for (var child : field.getChildren()) {
-            appendField(reference, child, depth + 1);
-        }
+    static String schemaJson(Field field) {
+        return new Schema(List.of(sortedMetadata(field))).toJson();
+    }
+
+    // Arrow metadata is a map; sort it so regenerated documentation does not depend on map iteration order.
+    private static Field sortedMetadata(Field field) {
+        var type = field.getFieldType();
+        return new Field(
+            field.getName(),
+            new FieldType(field.isNullable(), field.getType(), field.getDictionary(), new TreeMap<>(type.getMetadata())),
+            field.getChildren().stream().map(ArrowDocsSupport::sortedMetadata).toList()
+        );
     }
 
     private static void renderField(StringBuilder str, Field field, int depth, boolean renderChildren) {

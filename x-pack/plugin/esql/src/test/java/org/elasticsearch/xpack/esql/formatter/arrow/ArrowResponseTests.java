@@ -34,6 +34,7 @@ import org.apache.arrow.vector.ipc.ArrowStreamWriter;
 import org.apache.arrow.vector.ipc.message.ArrowFieldNode;
 import org.apache.arrow.vector.types.Types;
 import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.arrow.vector.util.VectorSchemaRootAppender;
 import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.util.BytesRef;
@@ -136,6 +137,19 @@ public class ArrowResponseTests extends ESTestCase {
     public static void afterClass() throws Exception {
         ALLOCATOR.close();
         ArrowDocsSupport.renderDocs();
+    }
+
+    public void testArrowSchemaJsonPreservesNestedFieldsAndMetadata() throws IOException {
+        try (var state = new ArrowResponseState()) {
+            var formatter = ArrowResponse.ESQL_FORMATTERS.get(DataType.DATE_RANGE).create(state);
+            var field = ArrowResponse.arrowField(formatter, "value", true);
+            var schema = new Schema(List.of(field));
+            assertEquals(schema, Schema.fromJSON(schema.toJson()));
+            assertEquals(schema, Schema.fromJSON(ArrowDocsSupport.schemaJson(field)));
+            assertEquals("date_range", field.getMetadata().get(BlockArrowFormatter.ESQL_TYPE_METADATA));
+            assertEquals("$data$", field.getChildren().get(0).getName());
+            assertFalse(field.getChildren().get(0).isNullable());
+        }
     }
 
     // ---------------------------------------------------------------------------------------------

@@ -7,27 +7,27 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-// ASH kernels, "2nd tier" (AVX-512 with VNNI). See org.elasticsearch.simdvec.AshFastScan and AshInt4Row for the layouts,
-// and vec_ash_1.cpp for the tier 1 versions of the same functions.
+// ASH FastScan kernels, "2nd tier" (AVX-512). See org.elasticsearch.simdvec.AshFastScan for the layout, and vec_ash_1.cpp
+// for the tier 1 version.
 
-#include <stddef.h>
 #include <stdint.h>
 #include <immintrin.h>
 #include <algorithm>
 #include "vec.h"
+#include "amd64/amd64_ash_common.h"
 
-// FastScan over a block of 32 vectors. A 64-byte load holds two pairs (lanes 0-1: pair p for vectors 0-15 and
-// 16-31; lanes 2-3: pair p + 1), so the tables of the two pairs are shuffled into the matching lanes. The accumulation is the
-// tier 1 one, on twice the width; lanes 0 + 2 and 1 + 3 are folded at each flush. Per two pairs a vector's even/odd byte sums
-// grow by at most 2 * 254, so 128 iterations (256 pairs) keep the folded sums below 65536. The raw scores of all 32 vectors
-// are written to results, however many vectors the block holds.
+// The tier 1 kernel on twice the width. A 64-byte load holds two pairs (lanes 0-1: pair p for vectors 0-15 and 16-31; lanes
+// 2-3: pair p + 1), so the tables of the two pairs are shuffled into the matching lanes, and lanes 0 + 2 and 1 + 3 are
+// folded at each flush. Per two pairs a vector's even/odd byte sums grow by at most 2 * 254, so 128 iterations (256 pairs)
+// keep the folded sums below 65536; an odd last pair is added at tier 1 width. The raw scores of all 32 vectors are written
+// to results, however many vectors the block holds.
 EXPORT void vec_ash_fastscan_bulk_2(const int8_t* codes, const int8_t* tables, const int32_t pairs, f32_t* results) {
     const uint8_t* c8 = (const uint8_t*)codes;
     const uint8_t* t8 = (const uint8_t*)tables;
     const __m512i mask = _mm512_set1_epi8(0x0F);
-    const __m256i mask256 = _mm256_set1_epi8(0x0F);
     // u32 sums of vectors 0,2..14 / 16,18..30 / 1,3..15 / 17,19..31
-    __m256i acc32[4] = {_mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256()};
+    __m256i acc32[4];
+    apply_indexed<4>([&](auto K) { acc32[K] = _mm256_setzero_si256(); });
     constexpr int flush_pairs = 256;
 
     int p = 0;
@@ -50,23 +50,10 @@ EXPORT void vec_ash_fastscan_bulk_2(const int8_t* codes, const int8_t* tables, c
         __m256i e256 = _mm256_add_epi16(_mm512_castsi512_si256(e), _mm512_extracti64x4_epi64(e, 1));
         __m256i o256 = _mm256_add_epi16(_mm512_castsi512_si256(o), _mm512_extracti64x4_epi64(o, 1));
         if (p < pend) {
-            // an odd last pair, at tier 1 width
-            const __m256i c = _mm256_loadu_si256((const __m256i*)(c8 + p * 32));
-            const __m256i tl = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)(t8 + p * 32)));
-            const __m256i th = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)(t8 + p * 32 + 16)));
-            const __m256i r = _mm256_add_epi8(
-                _mm256_shuffle_epi8(tl, _mm256_and_si256(c, mask256)),
-                _mm256_shuffle_epi8(th, _mm256_and_si256(_mm256_srli_epi16(c, 4), mask256))
-            );
-            e256 = _mm256_add_epi16(e256, r);
-            o256 = _mm256_add_epi16(o256, _mm256_srli_epi16(r, 8));
+            ash_fastscan_step(c8, t8, p, e256, o256);
             p++;
         }
-        const __m256i even = _mm256_sub_epi16(e256, _mm256_slli_epi16(o256, 8));
-        acc32[0] = _mm256_add_epi32(acc32[0], _mm256_cvtepu16_epi32(_mm256_castsi256_si128(even)));
-        acc32[1] = _mm256_add_epi32(acc32[1], _mm256_cvtepu16_epi32(_mm256_extracti128_si256(even, 1)));
-        acc32[2] = _mm256_add_epi32(acc32[2], _mm256_cvtepu16_epi32(_mm256_castsi256_si128(o256)));
-        acc32[3] = _mm256_add_epi32(acc32[3], _mm256_cvtepu16_epi32(_mm256_extracti128_si256(o256, 1)));
+        ash_fastscan_flush(acc32, e256, o256);
     }
     // permute the even and odd vectors back into vector order
     const __m512i evens = _mm512_inserti64x4(_mm512_castsi256_si512(acc32[0]), acc32[1], 1);

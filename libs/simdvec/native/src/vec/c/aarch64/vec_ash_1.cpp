@@ -9,19 +9,17 @@
 
 // ASH FastScan kernels, "1st tier" (NEON). See org.elasticsearch.simdvec.AshFastScan for the layout.
 
-#include <stddef.h>
 #include <arm_neon.h>
 #include <algorithm>
 #include "vec.h"
 #include "vec_common.h"
 #include "aarch64/aarch64_vec_common.h"
 
-// Scores a block of 32 vectors, in the terms of org.elasticsearch.simdvec.AshFastScan: codes holds 32 bytes per pair
-// (vector i at byte i, group 2p in the low nibble, 2p+1 in the high one) and tables 32 bytes per pair (the 16 entries of
-// the table of group 2p, then those of 2p+1), each entry at most 127. The two lookups of a pair are added in u8 (at most
-// 254), widened into u16 accumulators, and those are flushed to u32 before they can overflow. Two sets of u16 accumulators,
-// for even and odd pairs, keep the add chains independent. The raw scores of all 32 vectors are written to results, however
-// many vectors the block holds.
+// Scores a block of 32 vectors whose codes and tables are in the org.elasticsearch.simdvec.AshFastScan layout, 32 bytes of
+// each per pair. Each table entry is at most 127, so the two lookups of a pair are added in u8 (at most 254), then widened
+// into u16 accumulators, which are flushed to u32 before they can overflow. Two sets of u16 accumulators, for even and odd
+// pairs, keep the add chains independent. The raw scores of all 32 vectors are written to results, however many vectors
+// the block holds.
 EXPORT void vec_ash_fastscan_bulk(const int8_t* codes, const int8_t* tables, const int32_t pairs, f32_t* results) {
     const uint8_t* c8 = (const uint8_t*)codes;
     const uint8_t* t8 = (const uint8_t*)tables;

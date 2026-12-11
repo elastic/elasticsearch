@@ -135,7 +135,7 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
         for (int i = 0; i < schema.size(); i++) {
             assertThat(output.get(i).id(), not(equalTo(schema.get(i).id())));
         }
-        SimpleSourceMetadata metadata = new SimpleSourceMetadata(schema, "parquet", "s3://bucket/x.parquet", null, null, Map.of(), Map.of());
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(schema, "csv", "s3://bucket/x.csv", null, null, Map.of(), Map.of());
         ExternalRelation original = new ExternalRelation(
             randomSource(),
             metadata.location(),

@@ -30,11 +30,11 @@ import static org.hamcrest.Matchers.is;
 public class ColumnarPlainSkipIndexRollingUpgradeIT extends AbstractRollingUpgradeTestCase {
 
     private static final String DATA_STREAM = "rolling-columnar-plain-skip-index";
-    private static final int DOCS_PER_BULK = 500;
+    private static final int DOCS_PER_BULK = 2000;
     private static final int OLD_CLUSTER_BULKS = 3;
     private static final int NEW_INDEX_BULKS = 3;
     private static final Instant BASE_TIMESTAMP = Instant.parse("2024-01-01T00:00:00Z");
-    private static final String REQUEST_ID_PADDING = "x".repeat(4096);
+    private static final String REQUEST_ID_PADDING = "x".repeat(900);
 
     private final int upgradedNodes;
 
@@ -165,7 +165,10 @@ public class ColumnarPlainSkipIndexRollingUpgradeIT extends AbstractRollingUpgra
         );
     }
 
-    /** Distinct and long, so that the column stays plain and fills enough chunks to get bounds on them. */
+    /**
+     * Distinct and long, so that the column stays plain and fills enough chunks to get bounds on them. Below 1000 bytes,
+     * the longest term a {@code terms} query takes on an index of an older version.
+     */
     private static String requestId(int doc) {
         return Strings.format("%08d-", doc) + REQUEST_ID_PADDING;
     }

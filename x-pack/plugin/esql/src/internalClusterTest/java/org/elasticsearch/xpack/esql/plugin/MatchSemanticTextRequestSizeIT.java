@@ -37,7 +37,7 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
  * Tests that a {@code MATCH} on a {@code semantic_text} field with dense embeddings matches as many documents as the
  * query's {@code LIMIT} asks for. The field runs a kNN search, which matches its {@code k} nearest documents and takes
  * {@code k} from the request size of the shard's search context, 10 by default. The data node sets that request size from
- * the plan it runs: see {@link org.elasticsearch.xpack.esql.planner.PlannerUtils#requestSize}.
+ * the plan it runs: see {@link org.elasticsearch.xpack.esql.planner.PlannerUtils#requestSizeForDataNodeRequest}.
  * <p>
  * The index has a single shard that holds more documents than any limit used here, so the number of rows a query returns
  * is the {@code k} the search ran with. The embeddings of the test service carry no meaning, which is fine: the tests

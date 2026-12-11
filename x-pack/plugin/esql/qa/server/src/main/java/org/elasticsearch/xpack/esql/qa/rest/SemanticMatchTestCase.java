@@ -212,6 +212,32 @@ public abstract class SemanticMatchTestCase extends ESRestTestCase {
     }
 
     /**
+     * Like subqueries, each branch of a {@code FORK} runs its search with its own limit.
+     */
+    public void testDenseSemanticTextForkBranchesWithDifferentLimits() throws IOException {
+        assumeTrue("semantic text capability not available", EsqlCapabilities.Cap.SEMANTIC_TEXT_FIELD_CAPS.isEnabled());
+        assumeTrue("Requires FORK support", EsqlCapabilities.Cap.FORK_V9.isEnabled());
+        createDenseIndexWithManyDocuments();
+
+        Map<String, Object> result = runEsqlQuery("""
+            FROM test-semantic-many
+            | FORK (WHERE MATCH(semantic_text_field, "document")
+                    | LIMIT 15)
+                   (WHERE MATCH(semantic_text_field, "document")
+                    | SORT id
+                    | LIMIT 25)
+            | STATS c = COUNT(*) BY _fork
+            | SORT _fork
+            """);
+        assertResultMap(
+            result,
+            matchesList().item(matchesMap().entry("name", "c").entry("type", "long"))
+                .item(matchesMap().entry("name", "_fork").entry("type", "keyword")),
+            List.of(List.of(15, "fork1"), List.of(25, "fork2"))
+        );
+    }
+
+    /**
      * An aggregation has no limit to ask the shard for, so the kNN search matches its default of 10 documents. This pins the
      * behaviour down rather than endorses it.
      */

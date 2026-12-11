@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.telemetry.Metrics;
@@ -52,9 +53,10 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.nullValue;
 
 /**
- * Tests the request size {@link PlannerUtils#requestSize} reads from the plan of a data node request. The queries are
- * planned as the coordinator plans them and split as {@link org.elasticsearch.xpack.esql.plugin.ComputeService} splits
- * them, so that the plans read here have the shape of the ones a data node receives.
+ * Tests the request size {@link PlannerUtils#requestSizeForDataNodeRequest} reads from the plan of a data node request.
+ * The queries are planned as the coordinator plans them and split as
+ * {@link org.elasticsearch.xpack.esql.plugin.ComputeService} splits them, so that the plans read here have the shape of
+ * the ones a data node receives. The plans built by hand are put below the sink of an exchange for the same reason.
  */
 public class PlannerUtilsRequestSizeTests extends ESTestCase {
 
@@ -84,7 +86,7 @@ public class PlannerUtilsRequestSizeTests extends ESTestCase {
     }
 
     public void testLimit() {
-        assertThat(requestSize("""
+        assertThat(buildPlanAndGetDataNodeRequestSize("""
             FROM test
             | WHERE MATCH(last_name, "doe")
             | LIMIT 20
@@ -95,14 +97,14 @@ public class PlannerUtilsRequestSizeTests extends ESTestCase {
      * A query without a {@code LIMIT} gets the default one, which the shards are asked for like any other.
      */
     public void testDefaultLimit() {
-        assertThat(requestSize("""
+        assertThat(buildPlanAndGetDataNodeRequestSize("""
             FROM test
             | WHERE MATCH(last_name, "doe")
             """), equalTo(TEST_CFG.resultTruncationDefaultSize(false)));
     }
 
     public void testLimitAboveRowPreservingCommands() {
-        assertThat(requestSize("""
+        assertThat(buildPlanAndGetDataNodeRequestSize("""
             FROM test
             | WHERE MATCH(last_name, "doe")
             | EVAL double_salary = salary * 2
@@ -115,7 +117,7 @@ public class PlannerUtilsRequestSizeTests extends ESTestCase {
      * The fragment sent to the data nodes ends with the top N that a {@code SORT} followed by a {@code LIMIT} becomes.
      */
     public void testTopNOnScore() {
-        assertThat(requestSize("""
+        assertThat(buildPlanAndGetDataNodeRequestSize("""
             FROM test METADATA _score
             | WHERE MATCH(last_name, "doe")
             | SORT _score DESC
@@ -124,25 +126,11 @@ public class PlannerUtilsRequestSizeTests extends ESTestCase {
     }
 
     public void testTopNOnField() {
-        assertThat(requestSize("""
+        assertThat(buildPlanAndGetDataNodeRequestSize("""
             FROM test
             | WHERE MATCH(last_name, "doe")
             | SORT emp_no
             | LIMIT 20
-            """), equalTo(20));
-    }
-
-    /**
-     * Only the limit nearest to the relation is sent to the data nodes: the rest of the query runs on the coordinator.
-     */
-    public void testNearestLimit() {
-        assertThat(requestSize("""
-            FROM test
-            | WHERE MATCH(last_name, "doe")
-            | SORT emp_no
-            | LIMIT 20
-            | WHERE salary > 1000
-            | LIMIT 5
             """), equalTo(20));
     }
 
@@ -150,10 +138,24 @@ public class PlannerUtilsRequestSizeTests extends ESTestCase {
      * The plan sent to the data nodes ends at the first limit above the relation. A filter and a second limit above it
      * run on the coordinator, so the larger, inner limit is the one the shards are asked for.
      */
-    public void testInnerLimitBelowFilterAndSmallerLimit() {
-        assertThat(requestSize("""
+    public void testNearestLimit() {
+        assertThat(buildPlanAndGetDataNodeRequestSize("""
             FROM test
             | WHERE MATCH(last_name, "doe")
+            | LIMIT 200
+            | WHERE salary > 1
+            | LIMIT 100
+            """), equalTo(200));
+    }
+
+    /**
+     * Variation of {@code testNearestLimit} with a {@code SORT} between the two limits, which becomes a {@code TopN} on the data nodes.
+     */
+    public void testNearestLimitTopN() {
+        assertThat(buildPlanAndGetDataNodeRequestSize("""
+            FROM test
+            | WHERE MATCH(last_name, "doe")
+            | SORT emp_no
             | LIMIT 200
             | WHERE salary > 1
             | LIMIT 100
@@ -164,7 +166,7 @@ public class PlannerUtilsRequestSizeTests extends ESTestCase {
      * Two limits with nothing between them that drops rows are combined into the smaller one before the plan is sent.
      */
     public void testCombinedLimits() {
-        assertThat(requestSize("""
+        assertThat(buildPlanAndGetDataNodeRequestSize("""
             FROM test
             | WHERE MATCH(last_name, "doe")
             | LIMIT 200
@@ -174,7 +176,7 @@ public class PlannerUtilsRequestSizeTests extends ESTestCase {
     }
 
     public void testLimitAboveLookupJoin() {
-        assertThat(requestSize("""
+        assertThat(buildPlanAndGetDataNodeRequestSize("""
             FROM test
             | WHERE MATCH(last_name, "doe")
             | RENAME languages AS language_code
@@ -187,7 +189,7 @@ public class PlannerUtilsRequestSizeTests extends ESTestCase {
      * An aggregation reads every row its input matches, so the shards are not asked for any number of them.
      */
     public void testAggregationHasNoRequestSize() {
-        assertThat(requestSize("""
+        assertThat(buildPlanAndGetDataNodeRequestSize("""
             FROM test
             | WHERE MATCH(last_name, "doe")
             | STATS c = COUNT(*)
@@ -198,7 +200,7 @@ public class PlannerUtilsRequestSizeTests extends ESTestCase {
      * A limit above an aggregation bounds the groups the query returns, not the rows the aggregation reads.
      */
     public void testLimitAboveAggregationHasNoRequestSize() {
-        assertThat(requestSize("""
+        assertThat(buildPlanAndGetDataNodeRequestSize("""
             FROM test
             | WHERE MATCH(last_name, "doe")
             | STATS c = COUNT(*) BY gender
@@ -208,7 +210,7 @@ public class PlannerUtilsRequestSizeTests extends ESTestCase {
     }
 
     public void testAggregationAboveLimit() {
-        assertThat(requestSize("""
+        assertThat(buildPlanAndGetDataNodeRequestSize("""
             FROM test
             | WHERE MATCH(last_name, "doe")
             | LIMIT 20
@@ -220,7 +222,7 @@ public class PlannerUtilsRequestSizeTests extends ESTestCase {
      * Each branch of a {@code FORK} is sent to the data nodes in a request of its own, with its own limit.
      */
     public void testForkBranchesWithDifferentLimits() {
-        assertThat(branchRequestSizes("""
+        assertThat(buildPlanAndGetDataNodeRequestSizes("""
             FROM test
             | FORK (WHERE MATCH(last_name, "doe") | LIMIT 15)
                    (WHERE MATCH(last_name, "smith") | LIMIT 25)
@@ -232,7 +234,7 @@ public class PlannerUtilsRequestSizeTests extends ESTestCase {
      */
     public void testSubqueriesWithDifferentLimits() {
         assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
-        assertThat(branchRequestSizes("""
+        assertThat(buildPlanAndGetDataNodeRequestSizes("""
             FROM (FROM test | WHERE MATCH(last_name, "doe") | LIMIT 15),
                  (FROM test | WHERE MATCH(last_name, "smith") | LIMIT 25)
             """), contains(15, 25));
@@ -240,7 +242,7 @@ public class PlannerUtilsRequestSizeTests extends ESTestCase {
 
     public void testSubqueriesWithLimitAndTopNAndAggregation() {
         assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
-        assertThat(branchRequestSizes("""
+        assertThat(buildPlanAndGetDataNodeRequestSizes("""
             FROM (FROM test | WHERE MATCH(last_name, "doe") | LIMIT 15 | KEEP emp_no),
                  (FROM test | WHERE MATCH(last_name, "smith") | SORT emp_no | LIMIT 25 | KEEP emp_no),
                  (FROM test | WHERE MATCH(last_name, "jones") | STATS emp_no = MAX(emp_no))
@@ -248,36 +250,31 @@ public class PlannerUtilsRequestSizeTests extends ESTestCase {
     }
 
     /**
-     * The shards' search contexts take a single size, so a plan that has not been split into its branches has none.
-     */
-    public void testPlanWithSeveralFragmentsHasNoRequestSize() {
-        PhysicalPlan unsplit = planner.distributedPlan("""
-            FROM test
-            | FORK (WHERE MATCH(last_name, "doe") | LIMIT 15)
-                   (WHERE MATCH(last_name, "smith") | LIMIT 25)
-            """);
-        assertThat(PlannerUtils.requestSize(unsplit), nullValue());
-    }
-
-    /**
-     * A fragment can hold more than one limit, as when a join that runs on the data nodes sits between them. The limit
-     * nearest to the relation is the one that bounds the rows read from the shard, whatever the limits above it are.
+     * A fragment can hold more than one limit, the limit nearest to the relation is the
+     * one that bounds the rows read from the shard, whatever the limits above it are.
      */
     public void testSeveralLimitsInTheSameFragment() {
-        LogicalPlan inner = new Limit(Source.EMPTY, of(200), new Filter(Source.EMPTY, relation(), Literal.TRUE));
-        assertThat(PlannerUtils.requestSize(new Limit(Source.EMPTY, of(100), new Filter(Source.EMPTY, inner, Literal.TRUE))), equalTo(200));
+        LogicalPlan inner =
+            new Limit(Source.EMPTY, of(200),
+              new Filter(Source.EMPTY, relation(), Literal.TRUE));
+        LogicalPlan plan =
+            new Limit(Source.EMPTY, of(100),
+              new Filter(Source.EMPTY, inner, Literal.TRUE));
+        assertThat(wrapInExchangeSinkAndGetRequestSize(plan), equalTo(200));
 
-        LogicalPlan smallerInner = new Limit(Source.EMPTY, of(50), new Filter(Source.EMPTY, relation(), Literal.TRUE));
-        assertThat(
-            PlannerUtils.requestSize(new Limit(Source.EMPTY, of(100), new Filter(Source.EMPTY, smallerInner, Literal.TRUE))),
-            equalTo(50)
-        );
+        LogicalPlan smallerInner =
+            new Limit(Source.EMPTY, of(50),
+              new Filter(Source.EMPTY, relation(), Literal.TRUE));
+        plan =
+            new Limit(Source.EMPTY, of(100),
+                new Filter(Source.EMPTY, smallerInner, Literal.TRUE));
+        assertThat(wrapInExchangeSinkAndGetRequestSize(plan), equalTo(50));
     }
 
     public void testLimitAboveAggregationInTheSameFragment() {
         EsRelation relation = relation();
         LogicalPlan fragment = new Limit(Source.EMPTY, of(5), new Aggregate(Source.EMPTY, relation, List.of(), List.of()));
-        assertThat(PlannerUtils.requestSize(fragment), nullValue());
+        assertThat(wrapInExchangeSinkAndGetRequestSize(fragment), nullValue());
     }
 
     /**
@@ -286,42 +283,54 @@ public class PlannerUtilsRequestSizeTests extends ESTestCase {
     public void testLimitByHasNoRequestSize() {
         EsRelation relation = relation();
         LogicalPlan limitBy = new LimitBy(Source.EMPTY, of(3), relation, List.of());
-        assertThat(PlannerUtils.requestSize(limitBy), nullValue());
-        assertThat(PlannerUtils.requestSize(new Limit(Source.EMPTY, of(20), limitBy)), nullValue());
-        assertThat(
-            PlannerUtils.requestSize(new LimitBy(Source.EMPTY, of(3), new Limit(Source.EMPTY, of(20), relation), List.of())),
-            equalTo(20)
-        );
+        assertThat(wrapInExchangeSinkAndGetRequestSize(limitBy), nullValue());
+        assertThat(wrapInExchangeSinkAndGetRequestSize(new Limit(Source.EMPTY, of(20), limitBy)), nullValue());
+        assertThat(wrapInExchangeSinkAndGetRequestSize(new LimitBy(Source.EMPTY, of(3), new Limit(Source.EMPTY, of(20), relation), List.of())), equalTo(20));
     }
 
     public void testLimitThatIsNotAnIntegerLiteral() {
         LogicalPlan fragment = new Limit(Source.EMPTY, Literal.keyword(Source.EMPTY, "20"), relation());
-        assertThat(PlannerUtils.requestSize(fragment), nullValue());
+        assertThat(wrapInExchangeSinkAndGetRequestSize(fragment), nullValue());
     }
 
     public void testPlanWithoutFragmentHasNoRequestSize() {
         PhysicalPlan coordinatorOnly = planner.distributedPlan("ROW a = 1 | LIMIT 20");
-        assertThat(PlannerUtils.requestSize(coordinatorOnly), nullValue());
+        assertThat(coordinatorOnly.collect(FragmentExec.class), hasSize(0));
+        assertThat(PlannerUtils.requestSizeForDataNodeRequest(belowSink(coordinatorOnly)), nullValue());
     }
 
-    private Integer requestSize(String query) {
+    private Integer buildPlanAndGetDataNodeRequestSize(String query) {
         SubPlan subPlan = PlannerUtils.buildSubPlan(planner.distributedPlan(query));
         assertThat("expected a query with a single branch", subPlan, instanceOf(SubPlan.Leaf.class));
-        return PlannerUtils.requestSize(dataNodePlan(subPlan.plan()));
+        return PlannerUtils.requestSizeForDataNodeRequest(dataNodePlan(subPlan.plan()));
     }
 
     /**
      * The request size of each branch of a query that has several, in the order of the branches.
      */
-    private List<Integer> branchRequestSizes(String query) {
+    private List<Integer> buildPlanAndGetDataNodeRequestSizes(String query) {
         SubPlan subPlan = PlannerUtils.buildSubPlan(planner.distributedPlan(query));
         assertThat("expected a query with several branches", subPlan, instanceOf(SubPlan.Merge.class));
         List<Integer> sizes = new ArrayList<>();
         for (SubPlan branch : ((SubPlan.Merge) subPlan).children()) {
             assertThat("expected a branch without branches of its own", branch, instanceOf(SubPlan.Leaf.class));
-            sizes.add(PlannerUtils.requestSize(dataNodePlan(branch.plan())));
+            sizes.add(PlannerUtils.requestSizeForDataNodeRequest(dataNodePlan(branch.plan())));
         }
         return sizes;
+    }
+
+    /**
+     * The request size of a data node request that runs {@code fragment}.
+     */
+    private static Integer wrapInExchangeSinkAndGetRequestSize(LogicalPlan fragment) {
+        return PlannerUtils.requestSizeForDataNodeRequest(belowSink(new FragmentExec(fragment)));
+    }
+
+    /**
+     * Puts {@code plan} below the sink of an exchange, which is what the plan of a data node request starts with.
+     */
+    private static PhysicalPlan belowSink(PhysicalPlan plan) {
+        return new ExchangeSinkExec(Source.EMPTY, plan.output(), false, plan);
     }
 
     /**

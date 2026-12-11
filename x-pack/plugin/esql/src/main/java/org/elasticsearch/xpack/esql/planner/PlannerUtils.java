@@ -57,7 +57,6 @@ import org.elasticsearch.xpack.esql.optimizer.LocalLogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalLogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalPlanOptimizer;
-import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushLimitToKnn;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
 import org.elasticsearch.xpack.esql.plan.PlanJsonLog;
 import org.elasticsearch.xpack.esql.plan.QueryPlan;
@@ -374,23 +373,16 @@ public class PlannerUtils {
      * plan does not bound the rows it reads from a shard, as when it aggregates them.
      */
     @Nullable
-    public static Integer requestSize(PhysicalPlan plan) {
-        List<FragmentExec> fragments = new ArrayList<>();
-        plan.forEachDown(FragmentExec.class, fragments::add);
-        // The shards' search contexts are shared by the whole plan, so they can only take the size of a single fragment.
-        // A data node request has one: the branches of a FORK or of subqueries are sent in requests of their own.
-        return fragments.size() == 1 ? requestSize(fragments.getFirst().fragment()) : null;
-    }
+    public static Integer requestSizeForDataNodeRequest(PhysicalPlan physicalPlan) {
+        assert physicalPlan instanceof ExchangeSinkExec : "should be called only for data-node request's plan";
 
-    /**
-     * The request size for the shards that {@code fragment} reads: the limit of the {@code LIMIT} or top N nearest to the
-     * relation it reads. There is none if a plan that does not pass its limit on to its input is nearer still. These are
-     * the plans that {@link PushLimitToKnn} stops at.
-     */
-    @Nullable
-    static Integer requestSize(LogicalPlan fragment) {
+        List<FragmentExec> fragments = physicalPlan.collect(FragmentExec.class);
+        // The shards' search contexts are shared by the whole plan, so they can only take the size of a single fragment.
+        if (fragments.size() != 1) {
+            return null;
+        }
         Integer size = null;
-        LogicalPlan plan = fragment;
+        LogicalPlan plan = fragments.getFirst().fragment();
         while (true) {
             if (plan instanceof Limit limit) {
                 size = limitValue(limit.limit());

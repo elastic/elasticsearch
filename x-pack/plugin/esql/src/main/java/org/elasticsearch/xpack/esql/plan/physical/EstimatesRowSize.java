@@ -67,6 +67,17 @@ public interface EstimatesRowSize {
                         return packDims.estimateRowSize();
                     }
                 }
+                // a key packed by an aggregate (PACKDIMSAGG) and read downstream, e.g. grouped by again: size it by what it packs,
+                // not as a whole _source
+                for (AggregateExec aggregate : plan.collect(AggregateExec.class)) {
+                    for (NamedExpression output : aggregate.aggregates()) {
+                        if (output instanceof Alias alias
+                            && alias.id().equals(named.id())
+                            && alias.child() instanceof PackDimsAgg packDims) {
+                            return packDims.estimateRowSize();
+                        }
+                    }
+                }
             }
             if (Alias.unwrap(expr) instanceof PackDimsAgg packDims) {
                 return packDims.estimateRowSize();

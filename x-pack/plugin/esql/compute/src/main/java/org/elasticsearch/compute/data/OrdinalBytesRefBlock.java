@@ -25,6 +25,22 @@ import java.io.IOException;
 public final class OrdinalBytesRefBlock extends AbstractBlockRefCounted implements BytesRefBlock {
     private final IntBlock ordinals;
     private final BytesRefVector bytes;
+    /** See {@link OrdinalBytesRefVector#isRetained()}. */
+    private boolean retained;
+
+    public OrdinalBytesRefBlock retain() {
+        this.retained = true;
+        return this;
+    }
+
+    public boolean isRetained() {
+        return retained;
+    }
+
+    /** Whether operators should keep this dictionary rather than copy its values out: retained, or large entries. */
+    public static boolean keepDictionary(OrdinalBytesRefVector vector) {
+        return vector.isRetained() || hasLargeEntries(vector.getDictionaryVector());
+    }
 
     public OrdinalBytesRefBlock(IntBlock ordinals, BytesRefVector bytes) {
         this.ordinals = ordinals;
@@ -58,6 +74,18 @@ public final class OrdinalBytesRefBlock extends AbstractBlockRefCounted implemen
         return isDense(ordinals.getTotalValueCount(), bytes.getPositionCount());
     }
 
+    /**
+     * Entries at least this large on average are worth keeping dictionary encoded through operators that would copy them out
+     * to the rows, such as label containers and packed keys. Smaller ones are cheaper to copy than to carry ordinals for.
+     */
+    public static final int LARGE_ENTRY_BYTES = 64;
+
+    /** Whether the entries of {@code dictionary} are large on average, see {@link #LARGE_ENTRY_BYTES}. */
+    public static boolean hasLargeEntries(BytesRefVector dictionary) {
+        int entries = dictionary.getPositionCount();
+        return entries > 0 && dictionary.estimateTotalValueBytes() / entries >= LARGE_ENTRY_BYTES;
+    }
+
     public static boolean isDense(long totalPositions, long dictionarySize) {
         return totalPositions >= 10 && totalPositions >= dictionarySize * 2L;
     }
@@ -84,7 +112,8 @@ public final class OrdinalBytesRefBlock extends AbstractBlockRefCounted implemen
     public OrdinalBytesRefVector asVector() {
         IntVector vector = ordinals.asVector();
         if (vector != null) {
-            return new OrdinalBytesRefVector(vector, bytes);
+            OrdinalBytesRefVector v = new OrdinalBytesRefVector(vector, bytes);
+            return retained ? v.retain() : v;
         } else {
             return null;
         }
@@ -110,7 +139,8 @@ public final class OrdinalBytesRefBlock extends AbstractBlockRefCounted implemen
         }
         IntBlock slicedOrdinals = ordinals.slice(beginInclusive, endExclusive);
         bytes.incRef();
-        return new OrdinalBytesRefBlock(slicedOrdinals, bytes);
+        OrdinalBytesRefBlock sliced = new OrdinalBytesRefBlock(slicedOrdinals, bytes);
+        return retained ? sliced.retain() : sliced;
     }
 
     @Override
@@ -163,6 +193,9 @@ public final class OrdinalBytesRefBlock extends AbstractBlockRefCounted implemen
         IntBlock filteredOrdinals = ordinals.keepMask(mask);
         try {
             result = new OrdinalBytesRefBlock(filteredOrdinals, bytes);
+            if (retained) {
+                result.retain();
+            }
             bytes.incRef();
         } finally {
             if (result == null) {

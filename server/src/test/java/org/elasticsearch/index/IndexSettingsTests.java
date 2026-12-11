@@ -945,8 +945,12 @@ public class IndexSettingsTests extends ESTestCase {
                     .put(setting.getKey(), randomBoolean())
                     .build();
                 IllegalArgumentException error = expectThrows(IllegalArgumentException.class, () -> setting.get(explicit));
-                var expectedErrorMessage = String.format(Locale.ROOT, "The setting [%s] cannot be used with [index.mode=%s], " +
-                    "which always uses the columnar doc values format.", setting.getKey(), columnarMode.getName());
+                var expectedErrorMessage = String.format(
+                    Locale.ROOT,
+                    "The setting [%s] cannot be used with [index.mode=%s], " + "which always uses the columnar doc values format.",
+                    setting.getKey(),
+                    columnarMode.getName()
+                );
                 assertThat(error.getMessage(), equalTo(expectedErrorMessage));
             }
         }

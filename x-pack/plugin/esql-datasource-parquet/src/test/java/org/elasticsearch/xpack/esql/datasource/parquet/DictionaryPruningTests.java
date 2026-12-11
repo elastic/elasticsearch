@@ -438,6 +438,29 @@ public class DictionaryPruningTests extends ESTestCase {
         assertEquals(Map.of("a", 1), scans);
     }
 
+    public void testScannedLeavesFoldBeforeTheLeftoverPass() {
+        // bytes has no min/max, so both ranges are left for DictionaryFilter. They come first, yet id is scanned first.
+        IntStatistics stats = new IntStatistics();
+        stats.setNumNulls(0);
+        BlockMetaData block = block(
+            chunk("bytes", PrimitiveType.PrimitiveTypeName.INT32, stats, PURE, 100L, 1L, 200L),
+            longCol("id", 0L, 100L)
+        );
+        FilterPredicate pred = FilterApi.and(
+            FilterApi.or(FilterApi.gt(FilterApi.intColumn("bytes"), 10), FilterApi.lt(FilterApi.intColumn("bytes"), 0)),
+            FilterApi.eq(FilterApi.longColumn("id"), 9L)
+        );
+        Map<String, Supplier<DictionaryPage>> hit = Map.of("bytes", () -> ints(0, 1), "id", () -> longs(9L));
+        RecordingStore folded = store(hit);
+        assertTrue(DictionaryFilter.canDrop(pred, block.getColumns(), store(hit)));
+        assertTrue(dropScanning(pred, block, folded, "id"));
+        assertEquals(List.of("id", "bytes", "bytes"), folded.reads);
+
+        RecordingStore missed = store(Map.of("bytes", () -> ints(0, 1), "id", () -> longs(1L)));
+        assertTrue(dropScanning(pred, block, missed, "id"));
+        assertEquals(List.of("id"), missed.reads);
+    }
+
     public void testDoubleSignedZeroProbesBits() {
         // No min/max. Double.compare treats +0 and -0 as equal, so a range of -0 would skip the read.
         DoubleStatistics stats = new DoubleStatistics();

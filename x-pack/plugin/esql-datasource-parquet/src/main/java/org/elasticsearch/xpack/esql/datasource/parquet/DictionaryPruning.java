@@ -80,24 +80,27 @@ final class DictionaryPruning {
      * set, so a page that is probed was fetched and a page that was not fetched is not probed.
      */
     static Set<String> columns(FilterPredicate predicate, BlockMetaData block) {
-        Decision decision = walk(predicate, block);
+        Decision decision = walk(predicate, new Walker(block));
         return decision.kind == Kind.PROBE ? decision.columns : Set.of();
     }
 
     /**
      * {@code true} when no row in {@code block} can match {@code predicate}. Reads only columns
      * {@link #columns} would return, through {@code store}. Equality and a small {@code IN} scan
-     * those pages; other leaves use {@link DictionaryFilter}.
+     * those pages first; the leaves left over go to one {@link DictionaryFilter} call per row group.
      */
     static boolean canDrop(FilterPredicate predicate, BlockMetaData block, DictionaryPageReadStore store) {
-        Decision decision = walk(predicate, block);
+        Walker walker = new Walker(block);
+        Decision decision = walk(predicate, walker);
         if (decision.kind == Kind.DROP) {
             return true;
         }
         if (decision.kind != Kind.PROBE) {
             return false;
         }
-        return decision.predicate.accept(new Probe(block.getColumns(), new SelectedStore(store, decision.columns)));
+        SelectedStore selected = new SelectedStore(store, decision.columns);
+        FilterPredicate rest = decision.predicate.accept(new Probe(walker.columns, selected));
+        return rest == MUST_DROP || (rest != MUST_KEEP && DictionaryFilter.canDrop(rest, block.getColumns(), selected));
     }
 
     private static void noteDirectScan(String path) {
@@ -107,8 +110,8 @@ final class DictionaryPruning {
         }
     }
 
-    private static Decision walk(FilterPredicate predicate, BlockMetaData block) {
-        return LogicalInverseRewriter.rewrite(predicate).accept(new Walker(block));
+    private static Decision walk(FilterPredicate predicate, Walker walker) {
+        return LogicalInverseRewriter.rewrite(predicate).accept(walker);
     }
 
     private enum Kind {
@@ -542,148 +545,153 @@ final class DictionaryPruning {
     }
 
     /**
-     * Byte scan for fixed-width numeric {@code Eq} and small {@code In}. Other leaves are
-     * {@link DictionaryFilter#canDrop}. {@code true} means the row group can be dropped.
+     * Byte scan for fixed-width numeric {@code Eq} and small {@code In}. Returns what is left for
+     * {@link DictionaryFilter}: {@link #MUST_DROP} or {@link #MUST_KEEP} once decided, otherwise a
+     * tree of the leaves it did not scan. Scanned leaves run before those leaves, which changes only
+     * which selected pages are read, and so which unchecked read failures surface.
      */
-    private static final class Probe implements FilterPredicate.Visitor<Boolean> {
+    private static final class Probe implements FilterPredicate.Visitor<FilterPredicate> {
 
-        private final List<ColumnChunkMetaData> columnsList;
         private final Map<ColumnPath, ColumnChunkMetaData> columns;
         private final DictionaryPageReadStore store;
 
-        Probe(List<ColumnChunkMetaData> columnsList, DictionaryPageReadStore store) {
-            this.columnsList = columnsList;
+        Probe(Map<ColumnPath, ColumnChunkMetaData> columns, DictionaryPageReadStore store) {
+            this.columns = columns;
             this.store = store;
-            this.columns = new HashMap<>();
-            for (ColumnChunkMetaData column : columnsList) {
-                columns.put(column.getPath(), column);
-            }
         }
 
         @Override
-        public <T extends Comparable<T>> Boolean visit(Operators.Eq<T> eq) {
+        public <T extends Comparable<T>> FilterPredicate visit(Operators.Eq<T> eq) {
             T value = eq.getValue();
             if (value == null) {
-                return false;
+                return MUST_KEEP;
             }
             ColumnChunkMetaData meta = columns.get(eq.getColumn().getColumnPath());
             if (meta == null) {
-                return true;
+                return MUST_DROP;
             }
             long[] needles = literals(meta, List.of(value));
-            if (needles == null) {
-                return delegate(eq);
-            }
-            return scan(eq, meta, needles);
+            return needles == null ? eq : scan(eq, meta, needles);
         }
 
         @Override
-        public <T extends Comparable<T>> Boolean visit(Operators.In<T> in) {
+        public <T extends Comparable<T>> FilterPredicate visit(Operators.In<T> in) {
             Set<T> values = in.getValues();
             ColumnChunkMetaData meta = columns.get(in.getColumn().getColumnPath());
             if (meta == null || values == null || values.size() > DIRECT_IN_LIMIT) {
-                return delegate(in);
+                return in;
             }
             long[] needles = literals(meta, values);
-            if (needles == null) {
-                return delegate(in);
+            return needles == null ? in : scan(in, meta, needles);
+        }
+
+        @Override
+        public <T extends Comparable<T>> FilterPredicate visit(Operators.NotEq<T> notEq) {
+            return notEq;
+        }
+
+        @Override
+        public <T extends Comparable<T>> FilterPredicate visit(Operators.Lt<T> lt) {
+            return lt;
+        }
+
+        @Override
+        public <T extends Comparable<T>> FilterPredicate visit(Operators.LtEq<T> ltEq) {
+            return ltEq;
+        }
+
+        @Override
+        public <T extends Comparable<T>> FilterPredicate visit(Operators.Gt<T> gt) {
+            return gt;
+        }
+
+        @Override
+        public <T extends Comparable<T>> FilterPredicate visit(Operators.GtEq<T> gtEq) {
+            return gtEq;
+        }
+
+        @Override
+        public <T extends Comparable<T>> FilterPredicate visit(Operators.NotIn<T> notIn) {
+            return notIn;
+        }
+
+        @Override
+        public <T extends Comparable<T>> FilterPredicate visit(Operators.Contains<T> contains) {
+            return contains;
+        }
+
+        @Override
+        public FilterPredicate visit(Operators.And and) {
+            FilterPredicate left = and.getLeft().accept(this);
+            if (left == MUST_DROP) {
+                return MUST_DROP;
             }
-            return scan(in, meta, needles);
+            FilterPredicate right = and.getRight().accept(this);
+            if (left == MUST_KEEP || right == MUST_DROP) {
+                return right;
+            }
+            return right == MUST_KEEP ? left : FilterApi.and(left, right);
         }
 
         @Override
-        public <T extends Comparable<T>> Boolean visit(Operators.NotEq<T> notEq) {
-            return delegate(notEq);
+        public FilterPredicate visit(Operators.Or or) {
+            FilterPredicate left = or.getLeft().accept(this);
+            if (left == MUST_KEEP) {
+                return MUST_KEEP;
+            }
+            FilterPredicate right = or.getRight().accept(this);
+            if (left == MUST_DROP || right == MUST_KEEP) {
+                return right;
+            }
+            return right == MUST_DROP ? left : FilterApi.or(left, right);
         }
 
         @Override
-        public <T extends Comparable<T>> Boolean visit(Operators.Lt<T> lt) {
-            return delegate(lt);
-        }
-
-        @Override
-        public <T extends Comparable<T>> Boolean visit(Operators.LtEq<T> ltEq) {
-            return delegate(ltEq);
-        }
-
-        @Override
-        public <T extends Comparable<T>> Boolean visit(Operators.Gt<T> gt) {
-            return delegate(gt);
-        }
-
-        @Override
-        public <T extends Comparable<T>> Boolean visit(Operators.GtEq<T> gtEq) {
-            return delegate(gtEq);
-        }
-
-        @Override
-        public <T extends Comparable<T>> Boolean visit(Operators.NotIn<T> notIn) {
-            return delegate(notIn);
-        }
-
-        @Override
-        public <T extends Comparable<T>> Boolean visit(Operators.Contains<T> contains) {
-            return delegate(contains);
-        }
-
-        @Override
-        public Boolean visit(Operators.And and) {
-            return and.getLeft().accept(this) || and.getRight().accept(this);
-        }
-
-        @Override
-        public Boolean visit(Operators.Or or) {
-            return or.getLeft().accept(this) && or.getRight().accept(this);
-        }
-
-        @Override
-        public Boolean visit(Operators.Not not) {
+        public FilterPredicate visit(Operators.Not not) {
             throw new IllegalArgumentException("dictionary probe saw Not after LogicalInverseRewriter [" + not + "]");
         }
 
         @Override
-        public <T extends Comparable<T>, U extends UserDefinedPredicate<T>> Boolean visit(Operators.UserDefined<T, U> ud) {
-            return delegate(ud);
+        public <T extends Comparable<T>, U extends UserDefinedPredicate<T>> FilterPredicate visit(Operators.UserDefined<T, U> ud) {
+            return ud;
         }
 
         @Override
-        public <T extends Comparable<T>, U extends UserDefinedPredicate<T>> Boolean visit(Operators.LogicalNotUserDefined<T, U> ud) {
-            return delegate(ud);
-        }
-
-        private boolean delegate(FilterPredicate leaf) {
-            return DictionaryFilter.canDrop(leaf, columnsList, store);
+        public <T extends Comparable<T>, U extends UserDefinedPredicate<T>> FilterPredicate visit(
+            Operators.LogicalNotUserDefined<T, U> ud
+        ) {
+            return ud;
         }
 
         /**
-         * {@code true} when none of {@code needles} occurs. Float and double needles are
+         * {@link #MUST_DROP} when none of {@code needles} occurs. Float and double needles are
          * {@code floatToIntBits} / {@code doubleToLongBits}, so {@code +0} and {@code -0} do not match.
-         * A null page or a failed read keeps the group. A short page or a non-plain encoding is
-         * answered by {@link DictionaryFilter}, including its unchecked decode failures.
+         * A null page or a failed read keeps the group. A short page or a non-plain encoding returns
+         * {@code leaf}, so {@link DictionaryFilter} answers it, including its unchecked decode failures.
          */
-        private boolean scan(FilterPredicate leaf, ColumnChunkMetaData meta, long[] needles) {
+        private FilterPredicate scan(FilterPredicate leaf, ColumnChunkMetaData meta, long[] needles) {
             try {
                 ColumnDescriptor descriptor = new ColumnDescriptor(meta.getPath().toArray(), meta.getPrimitiveType(), -1, -1);
                 DictionaryPage page = store.readDictionaryPage(descriptor);
                 if (page == null) {
-                    return false;
+                    return MUST_KEEP;
                 }
                 Encoding encoding = page.getEncoding();
                 if (encoding != Encoding.PLAIN && encoding != Encoding.PLAIN_DICTIONARY) {
-                    return delegate(leaf);
+                    return leaf;
                 }
                 int width = width(meta.getPrimitiveType().getPrimitiveTypeName());
                 int count = page.getDictionarySize();
                 ByteBuffer buf = page.getBytes().toByteBuffer().duplicate().order(ByteOrder.LITTLE_ENDIAN);
                 long needed = (long) count * width;
                 if (count < 0 || needed > buf.remaining()) {
-                    return delegate(leaf);
+                    return leaf;
                 }
                 noteDirectScan(meta.getPath().toDotString());
-                return found(buf, count, width, needles) == false;
+                return found(buf, count, width, needles) ? MUST_KEEP : MUST_DROP;
             } catch (IOException e) {
                 logger.debug("dictionary probe failed; keeping the row group", e);
-                return false;
+                return MUST_KEEP;
             }
         }
 

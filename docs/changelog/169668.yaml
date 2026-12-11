@@ -1,5 +1,5 @@
 area: ES|QL
 issues: []
 pr: 169668
-summary: Fold paged refill stats into query profile
+summary: Count all pages of streamed external file listings in the ES|QL query profile
 type: bug

@@ -357,7 +357,8 @@ public class EstimatedHeapUsageMonitorTests extends ESTestCase {
         // Once the interval has elapsed since the last reroute, the monitor retries.
         currentTimeMillis.addAndGet(rerouteInterval.millis());
         monitor.onNewInfo(ClusterInfo.builder().nodeHeapMetrics(usages).build());
-        verify(rerouteService, times(3)).reroute(eq("estimated heap usages exceeded high watermark"), eq(Priority.NORMAL), any());
+        verify(rerouteService, times(2)).reroute(eq("estimated heap usages exceeded high watermark"), eq(Priority.NORMAL), any());
+        verify(rerouteService, times(1)).reroute(eq("estimated heap usages remain above high watermark"), eq(Priority.NORMAL), any());
         verifyNoMoreInteractions(rerouteService);
     }
 

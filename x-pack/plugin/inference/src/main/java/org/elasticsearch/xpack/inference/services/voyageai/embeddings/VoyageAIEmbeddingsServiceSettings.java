@@ -13,6 +13,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.inference.ModelConfigurations;
@@ -20,6 +21,7 @@ import org.elasticsearch.inference.SimilarityMeasure;
 import org.elasticsearch.xcontent.ObjectParser;
 import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xpack.inference.common.parser.EnumParser;
 import org.elasticsearch.xpack.inference.common.parser.ServiceSettingsOPBuilder;
@@ -34,6 +36,7 @@ import java.io.IOException;
 import java.util.EnumSet;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.BiConsumer;
 
 import static org.elasticsearch.xpack.inference.common.parser.NumberParser.validatePositiveInteger;
 import static org.elasticsearch.xpack.inference.common.parser.StatefulValue.applyUpdate;
@@ -76,18 +79,48 @@ public class VoyageAIEmbeddingsServiceSettings extends VoyageAIServiceSettings {
             Builder::setRateLimitSettings
         ).build();
         parser.declareString(Builder::setModelId, new ParseField(MODEL_ID));
-        parser.declareString(
+        // An explicit null for an optional creation setting is treated as absent, so the setting stays unset or uses its default.
+        declareNullable(
+            parser,
             Builder::setEmbeddingType,
-            VoyageAIEmbeddingsServiceSettings::parseEmbeddingType,
-            new ParseField(EMBEDDING_TYPE)
+            p -> parseEmbeddingType(p.text()),
+            EMBEDDING_TYPE,
+            ObjectParser.ValueType.STRING_OR_NULL
         );
-        parser.declareString(Builder::setSimilarity, EnumParser::parseSimilarity, new ParseField(SIMILARITY));
-        parser.declareInt(Builder::setDimensions, new ParseField(DIMENSIONS));
-        parser.declareInt(Builder::setMaxInputTokens, new ParseField(MAX_INPUT_TOKENS));
+        declareNullable(
+            parser,
+            Builder::setSimilarity,
+            p -> EnumParser.parseSimilarity(p.text()),
+            SIMILARITY,
+            ObjectParser.ValueType.STRING_OR_NULL
+        );
+        declareNullable(parser, Builder::setDimensions, XContentParser::intValue, DIMENSIONS, ObjectParser.ValueType.INT_OR_NULL);
+        declareNullable(parser, Builder::setMaxInputTokens, XContentParser::intValue, MAX_INPUT_TOKENS, ObjectParser.ValueType.INT_OR_NULL);
         if (context == ConfigurationParseContext.PERSISTENT) {
-            parser.declareBoolean(Builder::setDimensionsSetByUser, new ParseField(DIMENSIONS_SET_BY_USER));
+            declareNullable(
+                parser,
+                Builder::setDimensionsSetByUser,
+                XContentParser::booleanValue,
+                DIMENSIONS_SET_BY_USER,
+                ObjectParser.ValueType.BOOLEAN_OR_NULL
+            );
         }
         return parser;
+    }
+
+    private static <T> void declareNullable(
+        ObjectParser<Builder, ConfigurationParseContext> parser,
+        BiConsumer<Builder, T> setter,
+        CheckedFunction<XContentParser, T, IOException> reader,
+        String field,
+        ObjectParser.ValueType type
+    ) {
+        parser.declareField(
+            setter,
+            p -> p.currentToken() == XContentParser.Token.VALUE_NULL ? null : reader.apply(p),
+            new ParseField(field),
+            type
+        );
     }
 
     static VoyageAIEmbeddingType parseEmbeddingType(String value) {
@@ -322,7 +355,7 @@ public class VoyageAIEmbeddingsServiceSettings extends VoyageAIServiceSettings {
             this.maxInputTokens = maxInputTokens;
         }
 
-        public void setDimensionsSetByUser(boolean dimensionsSetByUser) {
+        public void setDimensionsSetByUser(@Nullable Boolean dimensionsSetByUser) {
             this.dimensionsSetByUser = dimensionsSetByUser;
         }
 

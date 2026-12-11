@@ -296,6 +296,32 @@ public class VoyageAIEmbeddingsServiceSettingsTests extends AbstractBWCWireSeria
         assertThat(serviceSettings.rateLimitSettings(), is(new RateLimitSettings(DEFAULT_RATE_LIMIT)));
     }
 
+    public void testFromMap_ExplicitNullOptionalFields_TreatedAsAbsent() {
+        var map = new HashMap<String, Object>();
+        map.put(ServiceFields.MODEL_ID, TEST_MODEL_ID);
+        map.put(ServiceFields.MAX_INPUT_TOKENS, null);
+        map.put(ServiceFields.DIMENSIONS, null);
+        map.put(ServiceFields.SIMILARITY, null);
+        map.put(ServiceFields.EMBEDDING_TYPE, null);
+
+        var serviceSettings = VoyageAIEmbeddingsServiceSettings.fromMap(map, randomFrom(ConfigurationParseContext.values()));
+
+        assertThat(
+            serviceSettings,
+            is(
+                new VoyageAIEmbeddingsServiceSettings(
+                    TEST_MODEL_ID,
+                    new RateLimitSettings(DEFAULT_RATE_LIMIT),
+                    DEFAULT_EMBEDDING_TYPE,
+                    null,
+                    null,
+                    null,
+                    false
+                )
+            )
+        );
+    }
+
     public void testFromMap_UnknownField_RequestContext_ThrowsError() {
         var map = buildServiceSettingsMap(TEST_MODEL_ID, null, null, null, null, null, null);
         map.put("unknown_field", "value");

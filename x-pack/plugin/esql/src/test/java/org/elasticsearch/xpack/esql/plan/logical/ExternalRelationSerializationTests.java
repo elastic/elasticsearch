@@ -408,5 +408,6 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
         );
         assertThat(slot, everyItem(instanceOf(ReferenceAttribute.class)));
         assertThat("a column in output is written as that output attribute", slot.get(0).id(), equalTo(outputRead.get(0).id()));
+        assertSame("a column in output reads back as the output's own instance", outputRead.get(0), slot.get(0));
     }
 }

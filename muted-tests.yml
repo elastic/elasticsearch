@@ -381,11 +381,6 @@ tests:
   - :x-pack:plugin:sql:qa:server:single-node:javaRestTest
   method: testNestedFieldsHierarchy
   issue: https://github.com/elastic/elasticsearch/issues/165099
-- class: org.elasticsearch.xpack.esql.optimizer.LocalPhysicalPlanOptimizerTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testTranslateMetricsGroupedByTwoDimension {default}
-  issue: https://github.com/elastic/elasticsearch/issues/165196
 - class: org.elasticsearch.xpack.esql.qa.mixed.EsqlClientYamlIT
   tasks:
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.0#yamlRestTest
@@ -604,11 +599,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testRefreshFalseLeavesRowsInvisibleUntilRefreshed
   issue: https://github.com/elastic/elasticsearch/issues/169324
-- class: org.elasticsearch.columnar.string.PlainStringColumnSkipperTests
-  tasks:
-  - :libs:columnar:test
-  method: testQueryKindsAgreeWhereTheyDescribeTheSameSet
-  issue: https://github.com/elastic/elasticsearch/issues/169358
 - class: org.elasticsearch.xpack.esql.streaming.SystemIndexStreamDeleterIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
@@ -622,12 +612,6 @@ tests:
   tasks:
   - :x-pack:plugin:esql-usage-reporting:test
   issue: https://github.com/elastic/elasticsearch/issues/169514
-- class: org.elasticsearch.upgrades.IndexingIT
-  tasks:
-  - :qa:rolling-upgrade:v8.19.27#bwcTest
-  - :qa:rolling-upgrade:v9.6.1#bwcTest
-  method: testIndexing {upgradedNodes=3}
-  issue: https://github.com/elastic/elasticsearch/issues/169518
 - class: org.elasticsearch.index.codec.vectors.ES814HnswScalarQuantizedVectorsFormatTests
   tasks:
   - :server:test

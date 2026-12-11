@@ -9,13 +9,14 @@ package org.elasticsearch.xpack.inference.services.voyageai.embeddings;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
-import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.inference.ModelConfigurations;
 import org.elasticsearch.inference.SimilarityMeasure;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
+import org.elasticsearch.xcontent.XContentParseException;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.core.ml.AbstractBWCWireSerializationTestCase;
 import org.elasticsearch.xpack.inference.services.ConfigurationParseContext;
@@ -29,6 +30,9 @@ import java.util.Map;
 
 import static org.elasticsearch.xpack.inference.Utils.randomSimilarityMeasure;
 import static org.elasticsearch.xpack.inference.services.ServiceFields.DIMENSIONS_SET_BY_USER;
+import static org.hamcrest.Matchers.anEmptyMap;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.is;
 
 public class VoyageAIEmbeddingsServiceSettingsTests extends AbstractBWCWireSerializationTestCase<VoyageAIEmbeddingsServiceSettings> {
@@ -193,67 +197,144 @@ public class VoyageAIEmbeddingsServiceSettingsTests extends AbstractBWCWireSeria
         );
     }
 
-    public void testFromMap_Request_DimensionsSetByUser_ThrowsValidationError() {
-        var thrownException = expectThrows(
-            ValidationException.class,
+    public void testFromMap_Request_DimensionsSetByUser_ThrowsError() {
+        var e = expectThrows(
+            XContentParseException.class,
             () -> VoyageAIEmbeddingsServiceSettings.fromMap(
                 buildServiceSettingsMap(TEST_MODEL_ID, null, null, TEST_DIMENSIONS, null, randomBoolean(), null),
                 ConfigurationParseContext.REQUEST
             )
         );
 
-        assertThat(thrownException.validationErrors().size(), is(1));
-        assertThat(
-            thrownException.validationErrors().getFirst(),
-            is(Strings.format("[service_settings] does not allow the setting [%s]", DIMENSIONS_SET_BY_USER))
-        );
+        assertThat(e.getMessage(), endsWith(Strings.format("[service_settings] unknown field [%s]", DIMENSIONS_SET_BY_USER)));
     }
 
-    public void testFromMap_InvalidSimilarity_ThrowsValidationError() {
+    public void testFromMap_MissingModelId_ThrowsException() {
+        var e = expectThrows(
+            IllegalArgumentException.class,
+            () -> VoyageAIEmbeddingsServiceSettings.fromMap(
+                buildServiceSettingsMap(null, null, null, null, null, null, null),
+                randomFrom(ConfigurationParseContext.values())
+            )
+        );
+
+        assertThat(e.getMessage(), is("[service_settings] does not contain the required setting [model_id]"));
+    }
+
+    public void testFromMap_InvalidSimilarity_ThrowsException() {
         var invalidSimilarity = "by_size";
-        var thrownException = expectThrows(
-            ValidationException.class,
+        var e = expectThrows(
+            XContentParseException.class,
             () -> VoyageAIEmbeddingsServiceSettings.fromMap(
                 buildServiceSettingsMap(TEST_MODEL_ID, null, invalidSimilarity, null, null, null, null),
                 randomFrom(ConfigurationParseContext.values())
             )
         );
 
-        assertThat(thrownException.validationErrors().size(), is(1));
-        assertThat(
-            thrownException.validationErrors().getFirst(),
-            is(
-                Strings.format(
-                    "[service_settings] Invalid value [%s] received. [similarity] must be one of [cosine, dot_product, l2_norm]",
-                    invalidSimilarity
-                )
-            )
-        );
+        assertThat(e.getCause().getMessage(), containsString("Invalid value [by_size]; expected one of [cosine, dot_product, l2_norm]"));
     }
 
-    public void testUpdateServiceSettings_AllFields_OnlyMutableFieldsAreUpdated() {
-        var initialDimensionsSetByUser = randomBoolean();
-        var originalServiceSettings = new VoyageAIEmbeddingsServiceSettings(
-            INITIAL_TEST_MODEL_ID,
-            new RateLimitSettings(INITIAL_TEST_RATE_LIMIT),
-            INITIAL_TEST_EMBEDDING_TYPE,
-            INITIAL_TEST_SIMILARITY_MEASURE,
-            INITIAL_TEST_DIMENSIONS,
-            INITIAL_TEST_MAX_INPUT_TOKENS,
-            initialDimensionsSetByUser
-        );
-
-        var updatedServiceSettings = originalServiceSettings.updateServiceSettings(
-            buildServiceSettingsMap(
-                TEST_MODEL_ID,
-                TEST_EMBEDDING_TYPE.toString(),
-                TEST_SIMILARITY_MEASURE.toString(),
-                TEST_DIMENSIONS,
-                TEST_MAX_INPUT_TOKENS,
-                initialDimensionsSetByUser == false,
-                TEST_RATE_LIMIT
+    public void testFromMap_InvalidEmbeddingType_ThrowsException() {
+        var e = expectThrows(
+            XContentParseException.class,
+            () -> VoyageAIEmbeddingsServiceSettings.fromMap(
+                buildServiceSettingsMap(TEST_MODEL_ID, "not_a_type", null, null, null, null, null),
+                randomFrom(ConfigurationParseContext.values())
             )
         );
+
+        assertThat(e.getCause().getMessage(), containsString("Invalid value [not_a_type]; expected one of"));
+    }
+
+    public void testFromMap_NonPositiveDimensions_ThrowsException() {
+        var e = expectThrows(
+            XContentParseException.class,
+            () -> VoyageAIEmbeddingsServiceSettings.fromMap(
+                buildServiceSettingsMap(TEST_MODEL_ID, null, null, 0, null, null, null),
+                randomFrom(ConfigurationParseContext.values())
+            )
+        );
+
+        assertThat(e.getCause().getMessage(), containsString("[dimensions] must be a positive integer"));
+    }
+
+    public void testFromMap_NonPositiveMaxInputTokens_ThrowsException() {
+        var e = expectThrows(
+            XContentParseException.class,
+            () -> VoyageAIEmbeddingsServiceSettings.fromMap(
+                buildServiceSettingsMap(TEST_MODEL_ID, null, null, null, -1, null, null),
+                randomFrom(ConfigurationParseContext.values())
+            )
+        );
+
+        assertThat(e.getCause().getMessage(), containsString("[max_input_tokens] must be a positive integer"));
+    }
+
+    public void testFromMap_ConsumesParsedEntries() {
+        var map = buildServiceSettingsMap(
+            TEST_MODEL_ID,
+            TEST_EMBEDDING_TYPE.toString(),
+            TEST_SIMILARITY_MEASURE.toString(),
+            TEST_DIMENSIONS,
+            TEST_MAX_INPUT_TOKENS,
+            null,
+            TEST_RATE_LIMIT
+        );
+
+        VoyageAIEmbeddingsServiceSettings.fromMap(map, ConfigurationParseContext.REQUEST);
+
+        // The caller relies on fromMap consuming the parsed entries to verify that no unknown settings remain.
+        assertThat(map, is(anEmptyMap()));
+    }
+
+    public void testFromMap_ExplicitNullRateLimit_UsesDefaultValue() {
+        var map = buildServiceSettingsMap(TEST_MODEL_ID, null, null, null, null, null, null);
+        map.put(RateLimitSettings.FIELD_NAME, null);
+
+        var serviceSettings = VoyageAIEmbeddingsServiceSettings.fromMap(map, randomFrom(ConfigurationParseContext.values()));
+
+        assertThat(serviceSettings.rateLimitSettings(), is(new RateLimitSettings(DEFAULT_RATE_LIMIT)));
+    }
+
+    public void testFromMap_UnknownField_RequestContext_ThrowsError() {
+        var map = buildServiceSettingsMap(TEST_MODEL_ID, null, null, null, null, null, null);
+        map.put("unknown_field", "value");
+
+        var e = expectThrows(
+            XContentParseException.class,
+            () -> VoyageAIEmbeddingsServiceSettings.fromMap(map, ConfigurationParseContext.REQUEST)
+        );
+
+        assertThat(e.getMessage(), containsString("unknown field [unknown_field]"));
+    }
+
+    public void testFromMap_UnknownField_PersistentContext_IsIgnored() {
+        var map = buildServiceSettingsMap(TEST_MODEL_ID, null, null, null, null, null, null);
+        map.put("unknown_field", "value");
+
+        var serviceSettings = VoyageAIEmbeddingsServiceSettings.fromMap(map, ConfigurationParseContext.PERSISTENT);
+
+        assertThat(serviceSettings.modelId(), is(TEST_MODEL_ID));
+    }
+
+    public void testFromMap_ApiKey_IsIgnored() {
+        // In REST requests api_key appears in the same JSON block as service_settings; the secret settings extract it separately, so the
+        // strict parser must accept it as a no-op.
+        var map = buildServiceSettingsMap(TEST_MODEL_ID, null, null, null, null, null, null);
+        map.put("api_key", "some-secret");
+
+        var serviceSettings = VoyageAIEmbeddingsServiceSettings.fromMap(map, ConfigurationParseContext.REQUEST);
+
+        assertThat(serviceSettings.modelId(), is(TEST_MODEL_ID));
+    }
+
+    public void testUpdateServiceSettings_OnlyMutableFields_AreUpdated() {
+        var originalServiceSettings = createInitialServiceSettings(randomBoolean());
+        var updateMap = new HashMap<String, Object>();
+        updateMap.put(ServiceFields.MAX_INPUT_TOKENS, TEST_MAX_INPUT_TOKENS);
+        updateMap.put(RateLimitSettings.FIELD_NAME, new HashMap<>(Map.of(RateLimitSettings.REQUESTS_PER_MINUTE_FIELD, TEST_RATE_LIMIT)));
+
+        var updatedServiceSettings = originalServiceSettings.updateServiceSettings(updateMap);
 
         assertThat(
             updatedServiceSettings,
@@ -265,24 +346,90 @@ public class VoyageAIEmbeddingsServiceSettingsTests extends AbstractBWCWireSeria
                     INITIAL_TEST_SIMILARITY_MEASURE,
                     INITIAL_TEST_DIMENSIONS,
                     TEST_MAX_INPUT_TOKENS,
-                    initialDimensionsSetByUser
+                    originalServiceSettings.dimensionsSetByUser()
                 )
             )
         );
+        // The caller relies on updateServiceSettings consuming the parsed entries to verify that no unknown settings remain.
+        assertThat(updateMap, is(anEmptyMap()));
     }
 
-    public void testUpdateServiceSettings_EmptyMap_DoesNotChangeSettings() {
-        var originalServiceSettings = new VoyageAIEmbeddingsServiceSettings(
+    public void testUpdateServiceSettings_AbsentFields_KeepExistingValues() {
+        var originalServiceSettings = createInitialServiceSettings(randomBoolean());
+
+        assertThat(originalServiceSettings.updateServiceSettings(new HashMap<>()), is(originalServiceSettings));
+    }
+
+    public void testUpdateServiceSettings_MaxInputTokensNull_ClearsValue() {
+        var originalServiceSettings = createInitialServiceSettings(randomBoolean());
+        var updateMap = new HashMap<String, Object>();
+        updateMap.put(ServiceFields.MAX_INPUT_TOKENS, null);
+
+        var updatedServiceSettings = originalServiceSettings.updateServiceSettings(updateMap);
+
+        assertThat(updatedServiceSettings.maxInputTokens(), is((Integer) null));
+        assertThat(updatedServiceSettings.rateLimitSettings(), is(new RateLimitSettings(INITIAL_TEST_RATE_LIMIT)));
+    }
+
+    public void testUpdateServiceSettings_RateLimitNull_ResetsToDefault() {
+        var originalServiceSettings = createInitialServiceSettings(randomBoolean());
+        var updateMap = new HashMap<String, Object>();
+        updateMap.put(RateLimitSettings.FIELD_NAME, null);
+
+        var updatedServiceSettings = originalServiceSettings.updateServiceSettings(updateMap);
+
+        assertThat(updatedServiceSettings.rateLimitSettings(), is(new RateLimitSettings(DEFAULT_RATE_LIMIT)));
+        assertThat(updatedServiceSettings.maxInputTokens(), is(INITIAL_TEST_MAX_INPUT_TOKENS));
+    }
+
+    public void testUpdateServiceSettings_NonPositiveMaxInputTokens_ThrowsException() {
+        var originalServiceSettings = createInitialServiceSettings(randomBoolean());
+
+        var e = expectThrows(
+            XContentParseException.class,
+            () -> originalServiceSettings.updateServiceSettings(new HashMap<>(Map.of(ServiceFields.MAX_INPUT_TOKENS, 0)))
+        );
+
+        assertThat(e.getCause().getMessage(), containsString("[max_input_tokens] must be a positive integer"));
+    }
+
+    public void testUpdateServiceSettings_GivenImmutableFields_ThrowsException() {
+        var originalServiceSettings = createInitialServiceSettings(randomBoolean());
+        var immutableFields = Map.<String, Object>of(
+            ServiceFields.MODEL_ID,
+            TEST_MODEL_ID,
+            ServiceFields.EMBEDDING_TYPE,
+            TEST_EMBEDDING_TYPE.toString(),
+            ServiceFields.SIMILARITY,
+            TEST_SIMILARITY_MEASURE.toString(),
+            ServiceFields.DIMENSIONS,
+            TEST_DIMENSIONS,
+            DIMENSIONS_SET_BY_USER,
+            true
+        );
+
+        for (var entry : immutableFields.entrySet()) {
+            var e = expectThrows(
+                XContentParseException.class,
+                () -> originalServiceSettings.updateServiceSettings(new HashMap<>(Map.of(entry.getKey(), entry.getValue())))
+            );
+            assertThat(
+                e.getMessage(),
+                endsWith(Strings.format("[%s] unknown field [%s]", ModelConfigurations.SERVICE_SETTINGS, entry.getKey()))
+            );
+        }
+    }
+
+    private static VoyageAIEmbeddingsServiceSettings createInitialServiceSettings(boolean dimensionsSetByUser) {
+        return new VoyageAIEmbeddingsServiceSettings(
             INITIAL_TEST_MODEL_ID,
             new RateLimitSettings(INITIAL_TEST_RATE_LIMIT),
             INITIAL_TEST_EMBEDDING_TYPE,
             INITIAL_TEST_SIMILARITY_MEASURE,
             INITIAL_TEST_DIMENSIONS,
             INITIAL_TEST_MAX_INPUT_TOKENS,
-            randomBoolean()
+            dimensionsSetByUser
         );
-
-        assertThat(originalServiceSettings.updateServiceSettings(new HashMap<>()), is(originalServiceSettings));
     }
 
     public void testToXContent_WritesAllValues() throws IOException {

@@ -46,7 +46,10 @@ import java.util.Objects;
 
 import static org.elasticsearch.test.SecurityIntegTestCase.getFastStoredHashAlgoForTests;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.startsWith;
 
 public class UsersToolTests extends CommandTestCase {
 
@@ -433,6 +436,14 @@ public class UsersToolTests extends CommandTestCase {
         assertNoUser("existing_user");
     }
 
+    public void testUserdelRolesFileDoesNotExist() throws Exception {
+        final Path rolesFilePath = confDir.resolve("users_roles");
+        Files.delete(rolesFilePath);
+        execute("userdel", pathHomeParameter, fileOrderParameter, "existing_user");
+        assertThat(Files.readAllLines(confDir.resolve("users")), not(hasItem(startsWith("existing_user:"))));
+        assertThat(rolesFilePath, not(FileMatchers.pathExists()));
+    }
+
     public void testPasswdUnknownUser() throws Exception {
         UserException e = expectThrows(UserException.class, () -> {
             execute("passwd", pathHomeParameter, fileOrderParameter, "unknown", "-p", SecuritySettingsSourceField.TEST_PASSWORD);
@@ -508,6 +519,32 @@ public class UsersToolTests extends CommandTestCase {
         );
         execute("roles", pathHomeParameter, fileOrderParameter, "existing_user", "-r", "test_admin");
         assertRole("test_admin", "username");
+    }
+
+    public void testRolesAddRolesFileDoesNotExist() throws Exception {
+        final Path rolesFilePath = confDir.resolve("users_roles");
+        Files.delete(rolesFilePath);
+        var output = execute("roles", pathHomeParameter, fileOrderParameter, "existing_user", "-a", "test_r1");
+        assertThat(output, containsString("does not exist"));
+        assertThat(output, containsString(rolesFilePath + "]"));
+        assertThat(output, containsString("attempt to create"));
+        assertRole("test_r1", "existing_user");
+    }
+
+    public void testRolesRemoveRolesFileDoesNotExist() throws Exception {
+        Files.delete(confDir.resolve("users_roles"));
+        execute("roles", pathHomeParameter, fileOrderParameter, "existing_user", "-r", "test_r1");
+        assertRole("test_r1");
+    }
+
+    public void testRolesAddUsersFileDoesNotExist() throws Exception {
+        Files.delete(confDir.resolve("users"));
+        UserException e = expectThrows(
+            UserException.class,
+            () -> execute("roles", pathHomeParameter, fileOrderParameter, "existing_user", "-a", "test_r1")
+        );
+        assertEquals(ExitCodes.CONFIG, e.exitCode);
+        assertThat(e.getMessage(), containsString("Configuration file [/work/eshome/config/users] is missing"));
     }
 
     public void testRolesNoAddOrRemove() throws Exception {

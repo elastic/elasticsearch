@@ -179,7 +179,7 @@ public class SearchEngine extends Engine {
     private final AtomicBoolean immediateRetryScheduled = new AtomicBoolean();
     private final AtomicLong refreshImmediateRetryCount = new AtomicLong();
     private final RelocatedPITReaderTracker relocatedPITReaderTracker;
-    private volatile boolean recoveryCompleted;
+    private final AtomicBoolean reshardWarmingEnabled = new AtomicBoolean();
 
     @SuppressWarnings("this-escape")
     public SearchEngine(
@@ -373,7 +373,7 @@ public class SearchEngine extends Engine {
 
                 @Override
                 public void afterRefresh(boolean didRefresh) {
-                    if (didRefresh && recoveryCompleted) {
+                    if (didRefresh && reshardWarmingEnabled.get()) {
                         warmReaderCacheAfterResharding();
                     }
                 }
@@ -1295,6 +1295,17 @@ public class SearchEngine extends Engine {
     }
 
     /**
+     * Enables resharding unowned-document bitset warming on subsequent refreshes and triggers an initial warm for the
+     * current reader. Idempotent.
+     */
+    public void enableReshardReaderWarming() {
+        // Set the flag before warming so a concurrent refresh cannot slip through unwarmed.
+        if (reshardWarmingEnabled.compareAndSet(false, true)) {
+            warmReaderCacheAfterResharding();
+        }
+    }
+
+    /**
      * Schedules warming of the current reader's resharding unowned-document bitsets when this shard is in an active split.
      */
     public void warmReaderCacheAfterResharding() {
@@ -1578,10 +1589,7 @@ public class SearchEngine extends Engine {
         } finally {
             engineReadLock.unlock();
         }
-        // Set recoveryCompleted before warming so any concurrent refresh either happens before acquireSearcher() below or sees
-        // recoveryCompleted == true in afterRefresh().
-        recoveryCompleted = true;
-        warmReaderCacheAfterResharding();
+        enableReshardReaderWarming();
     }
 
     /**

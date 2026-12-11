@@ -1236,7 +1236,15 @@ public class SearchEngineTests extends AbstractEngineTestCase {
         );
     }
 
-    public void testReshardWarmingDeferredUntilAfterRecovery() throws IOException {
+    public void testReshardWarmingDeferredUntilEnabled() throws IOException {
+        assertReshardWarmingDeferred(true);
+    }
+
+    public void testReshardWarmingDeferredUntilAfterRecoveryFallback() throws IOException {
+        assertReshardWarmingDeferred(false);
+    }
+
+    private void assertReshardWarmingDeferred(boolean enableExplicitly) throws IOException {
         reshardWarmingCalls.set(0);
         final var indexConfig = indexConfig();
         final var searchTaskQueue = new DeterministicTaskQueue();
@@ -1256,8 +1264,18 @@ public class SearchEngineTests extends AbstractEngineTestCase {
                 assertThat(getCurrentGeneration(searchEngine), not(equalTo(initialGeneration)));
                 assertThat(reshardWarmingCalls.get(), equalTo(0));
 
-                searchEngine.afterRecovery();
-                assertThat(reshardWarmingCalls.get(), equalTo(1));
+                if (enableExplicitly) {
+                    searchEngine.enableReshardReaderWarming();
+                    assertThat(reshardWarmingCalls.get(), equalTo(1));
+                    // Repeated calls and afterRecovery() are idempotent no-ops.
+                    searchEngine.enableReshardReaderWarming();
+                    searchEngine.afterRecovery();
+                    assertThat(reshardWarmingCalls.get(), equalTo(1));
+                } else {
+                    // afterRecovery() acts as a fallback if enableReshardReaderWarming() was not called earlier.
+                    searchEngine.afterRecovery();
+                    assertThat(reshardWarmingCalls.get(), equalTo(1));
+                }
 
                 final long afterRecoveryGeneration = getCurrentGeneration(searchEngine);
                 indexEngine.index(randomDoc("3"));

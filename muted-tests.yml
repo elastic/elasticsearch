@@ -527,11 +527,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testDeleteRemovesMetadataAndPages
   issue: https://github.com/elastic/elasticsearch/issues/168915
-- class: org.elasticsearch.get.MultiGetCircuitBreakerIT
-  tasks:
-  - :server:internalClusterTest
-  method: testSourceIsReleasedWhenShardFailsAfterCharging
-  issue: https://github.com/elastic/elasticsearch/issues/168997
 - class: org.elasticsearch.xpack.esql.action.CrossClusterSerializedPlanBreakerIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
@@ -554,16 +549,6 @@ tests:
   method: "test {yaml=mapping/90_columnar_ignore_dynamic_beyond_limit/columnar: dynamic field beyond the limit is dropped and recorded in _ignored with
     ignore_dynamic_beyond_limit}"
   issue: https://github.com/elastic/elasticsearch/issues/169144
-- class: org.elasticsearch.get.MultiGetCircuitBreakerIT
-  tasks:
-  - :server:internalClusterTest
-  method: testDocumentFromTranslogWithoutRoomInBreakerFailsAlone
-  issue: https://github.com/elastic/elasticsearch/issues/169181
-- class: org.elasticsearch.get.MultiGetCircuitBreakerIT
-  tasks:
-  - :server:internalClusterTest
-  method: testDocumentWithoutRoomInBreakerFailsAlone
-  issue: https://github.com/elastic/elasticsearch/issues/169026
 - class: org.elasticsearch.datastreams.TSDBSyntheticIdsIT
   tasks:
   - :modules:data-streams:internalClusterTest

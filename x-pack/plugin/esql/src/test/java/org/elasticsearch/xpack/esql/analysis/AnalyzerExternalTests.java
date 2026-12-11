@@ -850,6 +850,23 @@ public class AnalyzerExternalTests extends ESTestCase {
     }
 
     /**
+     * DESCRIBE reports a column that two datasets have as their column when the datasets disagree only on whether it is
+     * nullable, like a field two indices map differently.
+     */
+    public void testDescribeTwoDatasetsWithOneColumnOfDifferentNullability() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+        Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
+        LogicalPlan sales = datasetRead(sources, "sales", List.of(datasetColumn("id", LONG, false)), List.of());
+        LogicalPlan returns = datasetRead(sources, "returns", List.of(datasetColumn("id", LONG, true)), List.of());
+        TestAnalyzer testAnalyzer = analyzer().externalSourceResolution(new ExternalSourceResolution(sources));
+
+        Map<String, ColumnDescription> columns = describe(analyzeUnion(testAnalyzer, List.of(sales, returns)), List.of());
+
+        assertThat(columns.get("id").origin(), equalTo("dataset"));
+        assertThat(columns.get("id").field(), equalTo("id"));
+    }
+
+    /**
      * A {@code METADATA} column is not a dataset column, so a branch that reads it and a branch that reads a data column
      * of the same name do not make a dataset column, in either order.
      */

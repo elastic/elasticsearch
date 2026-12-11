@@ -41,6 +41,10 @@ public class ChunkRangeSkipTests extends ESTestCase {
             : between(AdaptivePlainSkip.MIN_BOUND_BYTES, AdaptivePlainSkip.MAX_BOUND_BYTES);
     }
 
+    public void testTheLongestBoundTheWriterCutsFitsTheFormat() {
+        assertTrue(ChunkRangeSkip.MAX_SHARED_BYTES + AdaptivePlainSkip.MAX_BOUND_BYTES <= ChunkRangeSkip.MAX_BOUND_LENGTH);
+    }
+
     public void testAnEntryIsExcludedOnlyWhenNoValueItOwnsCanMatch() throws IOException {
         for (int round = 0; round < 20; round++) {
             final Column column = clusteredColumn();

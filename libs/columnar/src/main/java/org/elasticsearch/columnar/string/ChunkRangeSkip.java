@@ -38,7 +38,12 @@ final class ChunkRangeSkip implements PlainSkipKind {
     /** The most bytes of the prefix that the smallest and the largest value share that a bound is extended by. */
     static final int MAX_SHARED_BYTES = 256;
 
-    static final int MAX_BOUND_LENGTH = MAX_SHARED_BYTES + AdaptivePlainSkip.MAX_BOUND_BYTES;
+    /**
+     * The longest bound a region can hold. A reader rejects a longer one as corrupt, so this is part of the format and may
+     * not shrink. The writer's limits, {@link #MAX_SHARED_BYTES} and {@link AdaptivePlainSkip#MAX_BOUND_BYTES}, may change
+     * as long as their sum stays within it.
+     */
+    static final int MAX_BOUND_LENGTH = 512;
 
     /** The entry owns no value, only nulls. */
     static final byte NO_VALUES = 1;

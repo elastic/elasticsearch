@@ -352,14 +352,20 @@ if (project.gradle.startParameter.taskNames.any(isCiSplitTask)) {
 // Which CI part runs each project's share of a split suite: checkPartN, v<version>#bwcTestPartN and bcUpgradeTestPartN.
 // .ci/test-parts/<suite>.json places projects by measured duration (see .ci/test-parts/README.md); a project it doesn't
 // list goes to a part picked by a stable hash of its path, so an assignment only needs regenerating to keep the parts
-// balanced, never to keep them complete.
-def ciPartAssignments = ['check', 'bwc', 'bc-upgrade'].collectEntries { suite ->
+// balanced, never to keep them complete. The part tasks exist only on CI (or with -DisCI), so local builds neither read
+// the assignments nor register the part tasks.
+def ciPartAssignments = buildParams.ci ? ['check', 'bwc', 'bc-upgrade'].collectEntries { suite ->
   [(suite): new ObjectMapper().readTree(file(".ci/test-parts/${suite}.json"))]
-}
+} : [:]
 def ciPart = { String suite, String path ->
   JsonNode assignment = ciPartAssignments[suite]
   JsonNode assigned = assignment.get('projects').get(path)
-  int part = assigned != null ? assigned.asInt() : Math.floorMod(path.hashCode(), assignment.get('parts').asInt()) + 1
+  int parts = assignment.get('parts').asInt()
+  int part = assigned != null ? assigned.asInt() : Math.floorMod(path.hashCode(), parts) + 1
+  // a part outside 1..parts would register a task no pipeline runs, silently skipping the project's tests
+  if (part < 1 || part > parts) {
+    throw new GradleException(".ci/test-parts/${suite}.json assigns ${path} to part ${part}, outside 1..${parts}")
+  }
   return "Part" + part
 }
 
@@ -432,7 +438,9 @@ allprojects {
   }
 
   plugins.withId('lifecycle-base') {
-    splitForCI(project)
+    if (buildParams.ci) {
+      splitForCI(project)
+    }
     tasks.register('functionalTests') {
       dependsOn 'check'
       withReleaseBuild {

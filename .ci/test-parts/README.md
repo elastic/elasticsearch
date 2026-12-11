@@ -12,7 +12,7 @@ In each project, `build.gradle` (next to `splitForCI`) registers each suite's pa
 suite's assignment gives the project; that task depends on the project's `check`, `v<version>#bwcTest` or
 `bcUpgradeTest`. A project an assignment doesn't list goes to a part picked by a stable hash of its path, so an
 assignment only needs regenerating to keep the parts balanced, never to keep them complete. Running every part of a
-suite runs exactly what its root task runs.
+suite runs exactly what its root task runs. The part tasks exist only on CI; to run one locally, add `-DisCI`.
 
 The assignments are generated; do not edit them. `.buildkite/scripts/ci-parts/export.ts` reads the median executed
 duration of every task in a suite's pull request part jobs from the CI stats cluster and places projects longest first

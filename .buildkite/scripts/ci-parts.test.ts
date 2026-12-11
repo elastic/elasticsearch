@@ -65,6 +65,18 @@ describe("CI parts", () => {
     return [...(named.length > 0 ? [sorted(named)] : []), ...matrices];
   };
 
+  // a hand edit or a bad merge-conflict resolution could put a project in a part no pipeline runs, or empty a part
+  test.each(["check", "bwc", "bc-upgrade"])("%s.json assigns projects only to parts 1..parts, and fills every part", (suite) => {
+    const assignment = JSON.parse(readFileSync(join(PROJECT_ROOT, ".ci", "test-parts", `${suite}.json`), "utf-8"));
+    const parts = allParts(suite);
+    const entries = Object.entries(assignment.projects as Record<string, unknown>);
+    expect(entries.length).toBeGreaterThan(0);
+    for (const [project, part] of entries) {
+      expect(parts, `${project} -> ${part}`).toContain(part);
+    }
+    expect([...new Set(entries.map(([, part]) => part))].sort((a, b) => (a as number) - (b as number))).toEqual(parts);
+  });
+
   test.each([
     ["bwc", "bwcTestPart", ".buildkite/pipelines/pull-request/bwc-snapshots.yml"],
     ["bwc", "bwcTestPart", ".buildkite/pipelines/pull-request/later-branch-bwc.yml"],

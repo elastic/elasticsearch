@@ -12,6 +12,7 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.index.EsIndex;
@@ -19,8 +20,10 @@ import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.parser.EsqlConfig;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
+import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
 import org.junit.Before;
 
@@ -36,6 +39,7 @@ import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 
 /**
  * Analysis and verification of {@code LEFT OUTER JOIN} on a subquery. The plans of queries that analyze are captured in
@@ -44,6 +48,7 @@ import static org.hamcrest.Matchers.hasSize;
 public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
 
     private static final String LEFT_JOIN_LANGUAGES = "LEFT OUTER JOIN (FROM languages) ON language_code";
+    private static final List<String> JOIN_TYPES = List.of("LEFT OUTER", "INNER");
 
     private static final String JOIN_LANGUAGES = """
         FROM test
@@ -167,19 +172,127 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
     }
 
     /**
-     * An unknown key is rejected the same way: {@code ResolveUnmapped} neither rewrites nor rejects it first.
+     * A name after the join that neither side outputs is nullified or loaded on the left side only, and nowhere in the subquery: a
+     * subquery column of that name would replace the left side's. A {@code DROP} passes on whatever its input gains, so a field
+     * added to the subquery's index would reach the join.
      */
-    public void testUnmappedFieldsMustBeDefault() {
-        for (UnmappedResolution resolution : List.of(UnmappedResolution.NULLIFY, UnmappedResolution.LOAD)) {
-            for (String key : List.of("language_code", "does_not_exist")) {
+    public void testNameAfterJoinStaysOutOfSubquery() {
+        for (String joinType : JOIN_TYPES) {
+            for (UnmappedResolution resolution : List.of(
+                UnmappedResolution.NULLIFY,
+                UnmappedResolution.LOAD,
+                UnmappedResolution.LOAD_ALL
+            )) {
+                for (String subquery : List.of("FROM languages", "FROM languages | DROP language_name", "ROW language_code = 1, v = 2")) {
+                    SubqueryJoin join = findJoin(analyzer().unmappedResolution(resolution).query(Strings.format("""
+                        FROM test
+                        | EVAL language_code = languages
+                        | %s JOIN (%s) ON language_code
+                        | KEEP emp_no, foo
+                        """, joinType, subquery)));
+                    String description = joinType + ", " + resolution.settingValue() + ": " + subquery;
+                    assertTrue(description, join.left().anyMatch(p -> p instanceof EsRelation && hasColumn(p, "foo")));
+                    assertFalse(description, join.right().anyMatch(p -> hasColumn(p, "foo")));
+                }
+            }
+        }
+    }
+
+    /**
+     * The subquery is a scope of its own, but under the setting of the query around it, unlike a view.
+     */
+    public void testNameInSubqueryFollowsTheMode() {
+        for (String joinType : JOIN_TYPES) {
+            for (var expected : Map.of(
+                UnmappedResolution.NULLIFY,
+                DataType.NULL,
+                UnmappedResolution.LOAD,
+                DataType.KEYWORD,
+                UnmappedResolution.LOAD_ALL,
+                DataType.KEYWORD
+            ).entrySet()) {
+                LogicalPlan plan = analyzer().unmappedResolution(expected.getKey()).query(Strings.format("""
+                    FROM test
+                    | EVAL language_code = languages
+                    | %s JOIN (FROM languages | KEEP language_code, foo) ON language_code
+                    | KEEP emp_no, foo
+                    """, joinType));
+                SubqueryJoin join = findJoin(plan);
+                String description = joinType + ", " + expected.getKey().settingValue();
+                assertTrue(description, join.right().anyMatch(p -> p instanceof EsRelation && hasColumn(p, "foo")));
+                assertFalse(description, join.left().anyMatch(p -> hasColumn(p, "foo")));
+                assertThat(description, plan.output().get(1).dataType(), equalTo(expected.getValue()));
+            }
+        }
+    }
+
+    /**
+     * A {@code FORK} after the join aligns the unmapped fields of its branches, which an unmapped field that the subquery drops is not
+     * one of: it is neither a column of the {@code FORK} nor loaded on the left side.
+     */
+    public void testUnmappedFieldDroppedInSubqueryBeforeFork() {
+        for (String joinType : JOIN_TYPES) {
+            for (UnmappedResolution resolution : List.of(
+                UnmappedResolution.NULLIFY,
+                UnmappedResolution.LOAD,
+                UnmappedResolution.LOAD_ALL
+            )) {
+                LogicalPlan plan = analyzer().unmappedResolution(resolution).query(Strings.format("""
+                    FROM test
+                    | EVAL language_code = languages
+                    | %s JOIN (FROM languages | EVAL right_foo = foo | DROP foo) ON language_code
+                    | FORK (WHERE true) (WHERE true)
+                    """, joinType));
+                String description = joinType + ", " + resolution.settingValue();
+                assertTrue(description, hasColumn(plan, "right_foo"));
+                assertFalse(description, hasColumn(plan, "foo"));
+                assertFalse(
+                    description,
+                    plan.anyMatch(p -> p instanceof SubqueryJoin join && join.left().anyMatch(left -> hasColumn(left, "foo")))
+                );
+            }
+        }
+    }
+
+    /**
+     * A field that one {@code FORK} branch loads after the join is loaded on the left side of a sibling branch that returns it too,
+     * rather than null-filled there: the left side's columns pass through an INNER join as through a LEFT OUTER one.
+     */
+    public void testUnmappedFieldLoadedInOneForkBranch() {
+        for (String joinType : JOIN_TYPES) {
+            for (UnmappedResolution resolution : List.of(UnmappedResolution.LOAD, UnmappedResolution.LOAD_ALL)) {
+                LogicalPlan plan = analyzer().unmappedResolution(resolution).query(Strings.format("""
+                    FROM test
+                    | EVAL language_code = languages
+                    | %s JOIN (FROM languages) ON language_code
+                    | FORK (KEEP emp_no, foo) (WHERE true)
+                    """, joinType));
+                String description = joinType + ", " + resolution.settingValue();
+                List<LogicalPlan> joins = plan.collect(SubqueryJoin.class::isInstance);
+                assertThat(description, joins, hasSize(2));
+                for (LogicalPlan join : joins) {
+                    assertTrue(description, ((SubqueryJoin) join).left().anyMatch(p -> p instanceof EsRelation && hasColumn(p, "foo")));
+                }
+            }
+        }
+    }
+
+    /**
+     * A left key missing from the left side is nullified or loaded there, as in {@code LOOKUP JOIN}. A loaded key is a keyword,
+     * which the integer key of the subquery doesn't match.
+     */
+    public void testLeftKeyMissingFromLeftSide() {
+        for (String join : JOIN_TYPES) {
+            String query = "FROM test | " + join + " JOIN (FROM languages) ON language_code";
+            SubqueryJoin subqueryJoin = findJoin(analyzer().unmappedResolution(UnmappedResolution.NULLIFY).query(query));
+            assertThat(join, subqueryJoin.config().leftFields().getFirst().dataType(), equalTo(DataType.NULL));
+            for (UnmappedResolution resolution : List.of(UnmappedResolution.LOAD, UnmappedResolution.LOAD_ALL)) {
                 analyzer().unmappedResolution(resolution)
                     .error(
-                        JOIN_LANGUAGES.replace("ON language_code", "ON " + key),
-                        allOf(
-                            containsString("Found 1 problem"),
-                            containsString(
-                                "line 3:3: JOIN on a subquery is not supported with unmapped_fields=\"" + resolution.settingValue() + "\""
-                            )
+                        query,
+                        containsString(
+                            "JOIN subquery left field [language_code] of type [KEYWORD] is incompatible with right field [language_code]"
+                                + " of type [INTEGER]"
                         )
                     );
             }
@@ -187,15 +300,126 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
     }
 
     /**
-     * A view decides the {@code unmapped_fields} mode of its own body: the join is rejected in a view that sets a mode, and allowed in
-     * a view without one, whatever mode the query reading the view sets.
+     * As in {@code LOOKUP JOIN}, a right key must be a column of the subquery's result in every mode: a key name of the join is a
+     * name of the query around the subquery, so it is not nullified or loaded in it.
+     */
+    public void testRightKeyMissingFromSubquery() {
+        for (String joinType : JOIN_TYPES) {
+            for (UnmappedResolution resolution : UnmappedResolution.values()) {
+                analyzer().unmappedResolution(resolution)
+                    .error(
+                        "FROM test | " + joinType + " JOIN (FROM languages) ON emp_no",
+                        containsString("Unknown column [emp_no] in right side of join")
+                    );
+            }
+        }
+    }
+
+    /**
+     * A left key missing from the left side too is not nullified or loaded there while the join fails on the right key anyway, so
+     * its error still names the side it is missing from.
+     */
+    public void testKeyMissingFromBothSides() {
+        for (String joinType : JOIN_TYPES) {
+            for (UnmappedResolution resolution : UnmappedResolution.values()) {
+                analyzer().unmappedResolution(resolution)
+                    .error(
+                        "FROM test | " + joinType + " JOIN (FROM languages) ON does_not_exist",
+                        allOf(
+                            containsString("Unknown column [does_not_exist] in left side of join"),
+                            containsString("Unknown column [does_not_exist] in right side of join")
+                        )
+                    );
+            }
+        }
+    }
+
+    /**
+     * A right key that the subquery nullifies is {@code null} typed, so the join could never match a row.
+     */
+    public void testNullifiedRightKeyIsRejected() {
+        analyzer().unmappedResolution(UnmappedResolution.NULLIFY)
+            .error(
+                "FROM test | LEFT OUTER JOIN (FROM languages | KEEP language_name, emp_no) ON emp_no",
+                containsString(
+                    "JOIN subquery left field [emp_no] of type [INTEGER] is incompatible with right field [emp_no] of type [NULL]"
+                )
+            );
+    }
+
+    /**
+     * Under {@code LOAD_ALL} the {@code _unmapped_fields} column comes from the left side only: the subquery's would replace it.
+     */
+    public void testUnmappedFieldsColumnFromLeftSideOnly() {
+        for (String joinType : JOIN_TYPES) {
+            LogicalPlan plan = analyzer().unmappedResolution(UnmappedResolution.LOAD_ALL)
+                .query(JOIN_LANGUAGES.replace("LEFT OUTER", joinType));
+            SubqueryJoin join = findJoin(plan);
+            assertTrue(
+                joinType,
+                join.left()
+                    .anyMatch(p -> p instanceof EsRelation && p.output().stream().anyMatch(UnmappedFieldsAttribute.class::isInstance))
+            );
+            assertFalse(joinType, join.right().anyMatch(p -> p.output().stream().anyMatch(UnmappedFieldsAttribute.class::isInstance)));
+            assertThat(joinType, plan.output().getLast(), instanceOf(UnmappedFieldsAttribute.class));
+        }
+    }
+
+    /**
+     * A view decides the {@code unmapped_fields} mode of its own body, a join on a subquery included, whatever mode the query reading
+     * the view sets.
      */
     public void testUnmappedFieldsModeOfView() {
-        String body = JOIN_LANGUAGES.strip();
-        analyzer().addView("v", "SET unmapped_fields=\"nullify\";\n" + body)
-            .statementError("FROM v", containsString("JOIN on a subquery is not supported with unmapped_fields=\"nullify\""));
-        LogicalPlan plan = analyzer().addView("v", body).statement("SET unmapped_fields=\"nullify\"; FROM v");
-        assertTrue(findJoin(plan).resolved());
+        String body = JOIN_LANGUAGES + "| KEEP emp_no, foo";
+        LogicalPlan plan = analyzer().addView("v", "SET unmapped_fields=\"nullify\";\n" + body).statement("FROM v");
+        assertThat(plan.output().get(1).dataType(), equalTo(DataType.NULL));
+        analyzer().addView("v", body).statementError("SET unmapped_fields=\"nullify\"; FROM v", containsString("Unknown column [foo]"));
+    }
+
+    /**
+     * The mode of the query reaches into the subquery, but not into a view the subquery reads, so a view gives the right side a mode
+     * of its own.
+     */
+    public void testUnmappedFieldsModeOfViewInSubquery() {
+        String viewBody = "FROM languages | KEEP language_code, foo";
+        for (String joinType : JOIN_TYPES) {
+            String query = "FROM test | EVAL language_code = languages | "
+                + joinType
+                + " JOIN (FROM v) ON language_code | KEEP emp_no, foo";
+            for (UnmappedResolution outer : List.of(UnmappedResolution.NULLIFY, UnmappedResolution.LOAD, UnmappedResolution.LOAD_ALL)) {
+                analyzer().addView("v", viewBody).statementError(set(outer) + query, containsString("Unknown column [foo]"));
+            }
+            for (var view : Map.of(UnmappedResolution.NULLIFY, DataType.NULL, UnmappedResolution.LOAD, DataType.KEYWORD).entrySet()) {
+                for (UnmappedResolution outer : UnmappedResolution.values()) {
+                    LogicalPlan plan = analyzer().addView("v", set(view.getKey()) + viewBody).statement(set(outer) + query);
+                    String description = joinType + ", view " + view.getKey().settingValue() + ", query " + outer.settingValue();
+                    assertThat(description, plan.output().get(1).dataType(), equalTo(view.getValue()));
+                }
+            }
+        }
+    }
+
+    /**
+     * A view on the left side keeps its own mode too. A name after the join that the view doesn't output is null, and it is not
+     * loaded in the subquery either, while a view that loads the field returns it whatever the mode of the query.
+     */
+    public void testUnmappedFieldsModeOfViewOnLeftSide() {
+        String query = "FROM v | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code | KEEP emp_no, foo";
+        for (var outer : Map.of(UnmappedResolution.NULLIFY, DataType.NULL, UnmappedResolution.LOAD, DataType.KEYWORD).entrySet()) {
+            LogicalPlan plan = analyzer().addView("v", "FROM test").statement(set(outer.getKey()) + query);
+            String description = outer.getKey().settingValue();
+            assertThat(description, plan.output().get(1).dataType(), equalTo(outer.getValue()));
+            assertFalse(description, findJoin(plan).right().anyMatch(p -> hasColumn(p, "foo")));
+        }
+        assertWarnings(
+            "SET unmapped_fields does not affect the contents of a view, so this field is null in its rows; to load it, "
+                + "the view definition must reference it under SET unmapped_fields=\"load\": [foo] in view [v]"
+        );
+        for (UnmappedResolution outer : UnmappedResolution.values()) {
+            LogicalPlan plan = analyzer().addView("v", "SET unmapped_fields=\"load\";\nFROM test | KEEP emp_no, languages, foo")
+                .statement(set(outer) + query);
+            assertThat(outer.settingValue(), plan.output().get(1).dataType(), equalTo(DataType.KEYWORD));
+        }
     }
 
     /**
@@ -484,6 +708,14 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
         List<LogicalPlan> joins = plan.collect(SubqueryJoin.class::isInstance);
         assertThat(joins, hasSize(1));
         return (SubqueryJoin) joins.getFirst();
+    }
+
+    private static boolean hasColumn(LogicalPlan plan, String name) {
+        return Expressions.names(plan.output()).contains(name);
+    }
+
+    private static String set(UnmappedResolution resolution) {
+        return resolution == UnmappedResolution.DEFAULT ? "" : "SET unmapped_fields=\"" + resolution.settingValue() + "\";\n";
     }
 
     /**

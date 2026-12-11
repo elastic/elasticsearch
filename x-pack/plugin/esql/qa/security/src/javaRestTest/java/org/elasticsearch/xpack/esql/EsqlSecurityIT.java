@@ -2135,7 +2135,8 @@ public class EsqlSecurityIT extends ESRestTestCase {
 
     /**
      * Field-level security hides a key of a flattened field as it hides a mapped field: it reads as null and no filter on it
-     * matches, while the other keys read as usual.
+     * matches. The flattened field's storage holds every key and cannot be filtered per key, so a role that grants only some keys
+     * loses the storage whole and the granted keys read as null too.
      */
     public void testFLS_HidesAKeyOfAFlattenedField() throws Exception {
         assumeTrue(
@@ -2155,7 +2156,7 @@ public class EsqlSecurityIT extends ESRestTestCase {
         );
         assertMap(
             entityAsMap(runESQLCommand("fls_flattened_key_user", from + " | KEEP attrs.bar, attrs.baz | LIMIT 10")),
-            matchesMap().extraOk().entry("values", List.of(Arrays.asList(null, "b")))
+            matchesMap().extraOk().entry("values", List.of(Arrays.asList(null, null)))
         );
         assertMap(
             entityAsMap(runESQLCommand("fls_flattened_key_user", from + " | WHERE attrs.bar == \"a\" | STATS c = COUNT(*)")),
@@ -2167,7 +2168,7 @@ public class EsqlSecurityIT extends ESRestTestCase {
         String load = "SET unmapped_fields=\"load\"; FROM " + INDEX_FLATTENED_KEYS + "*";
         assertMap(
             entityAsMap(runESQLCommand("fls_flattened_key_user", load + " | KEEP attrs.bar, attrs.baz | LIMIT 10")),
-            matchesMap().extraOk().entry("values", List.of(Arrays.asList(null, "b")))
+            matchesMap().extraOk().entry("values", List.of(Arrays.asList(null, null)))
         );
         assertMap(
             entityAsMap(runESQLCommand("fls_flattened_key_user", load + " | WHERE attrs.bar == \"a\" | STATS c = COUNT(*)")),

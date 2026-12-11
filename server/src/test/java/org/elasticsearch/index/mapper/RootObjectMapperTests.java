@@ -1047,8 +1047,13 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
     }
 
     private static String prefixEnabledWarning(String prefix, IndexMode indexMode) {
-        return String.format(Locale.ROOT, "[enabled: false] is not supported on prefix [{}] in [{}] index mode and is ignored; " +
-            "the setting is removed from the mapping", prefix, indexMode);
+        return String.format(
+            Locale.ROOT,
+            "[enabled: false] is not supported on prefix [{}] in [{}] index mode and is ignored; "
+                + "the setting is removed from the mapping",
+            prefix,
+            indexMode
+        );
     }
 
     /** In strict columnar modes {@code prefix_properties.<prefix>.enabled: false} is ignored, so nothing is stored or serialized for it. */

@@ -20,6 +20,7 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.SliceIndexing;
+import org.elasticsearch.index.engine.DocValuesUpdatePreImage;
 import org.elasticsearch.index.mapper.DynamicTemplate.XContentFieldType;
 import org.elasticsearch.index.mapper.MapperService.MergeReason;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -842,6 +843,13 @@ public class RootObjectMapper extends ObjectMapper {
                     + "] is a reserved field name and cannot be used when ["
                     + IndexSettings.SLICE_ENABLED.getKey()
                     + "] is true"
+            );
+        }
+        // The _dvp_v_/_dvp_p_ prefixes name the companion columns that hold a field's pre-image for in-place doc-values updates, which
+        // run only on columnar indices. A user field sharing one of those names would be pruned as a pre-image on merge, so reserve them.
+        if (mappers.getIndexMode().isStrictColumnar() && DocValuesUpdatePreImage.isPreImageField(mapper.leafName())) {
+            throw new IllegalArgumentException(
+                "[" + mapper.leafName() + "] uses a field-name prefix reserved for in-place doc-values updates on a columnar index"
             );
         }
         super.validateSubField(mapper, mappers);

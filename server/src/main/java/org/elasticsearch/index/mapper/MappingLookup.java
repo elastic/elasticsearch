@@ -735,6 +735,13 @@ public final class MappingLookup {
         return isSourceColumnarStored;
     }
 
+    /**
+     * The mode of the index this lookup belongs to.
+     */
+    public IndexMode getIndexMode() {
+        return indexMode;
+    }
+
     public boolean isColumnarId() {
         return isColumnarId;
     }

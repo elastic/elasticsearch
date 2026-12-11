@@ -2082,13 +2082,13 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     }
 
     private int randomEstimatedRowSize(boolean huge) {
-        int hugeBoundary = SourceOperator.TARGET_PAGE_SIZE / SourceOperator.MIN_TARGET_PAGE_SIZE;
+        int hugeBoundary = SourceOperator.TARGET_PAGE_SIZE / LocalExecutionPlanner.MIN_PLANNED_PAGE_SIZE;
         return huge ? between(hugeBoundary, Integer.MAX_VALUE) : between(1, hugeBoundary);
     }
 
     private Matcher<Integer> maxPageSizeMatcher(boolean estimatedRowSizeIsHuge, int estimatedRowSize) {
         if (estimatedRowSizeIsHuge) {
-            return equalTo(SourceOperator.MIN_TARGET_PAGE_SIZE);
+            return equalTo(LocalExecutionPlanner.MIN_PLANNED_PAGE_SIZE);
         }
         return equalTo(SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize);
     }

@@ -487,8 +487,8 @@ public class TermsQueryBuilderTests extends AbstractQueryTestCase<TermsQueryBuil
     }
 
     /**
-     * A lookup is charged for its values a chunk at a time while it reads them, and for the rest once it has read them all, which adds
-     * up to what the values and their serialized copy take.
+     * What a lookup charges for its values, a chunk at a time while it reads them and the rest once it has read them all, adds up to
+     * what the values and their serialized copy take.
      */
     public void testLookupValuesAreChargedWhatTheyTake() throws IOException {
         long chunk = TermsQueryBuilder.LookupValues.CHARGE_CHUNK_BYTES;
@@ -503,15 +503,11 @@ public class TermsQueryBuilderTests extends AbstractQueryTestCase<TermsQueryBuil
             TermsQueryBuilder.LookupValues values = new TermsQueryBuilder.LookupValues(Integer.MAX_VALUE, reservation);
             try (Releasable ignored = reservation.hold()) {
                 assertEquals(lookupValues.size(), TermsQueryBuilder.readLookupValues(source, termsPath, values));
-                long chargedWhileRead = breaker.getUsed();
-                values.chargeRest();
                 List<Object> read = values.list();
                 assertThat(
                     breaker.getUsed(),
                     equalTo(TermsQueryBuilder.BinaryValues.ramBytesUsed(read) + TermsQueryBuilder.BinaryValues.serializedBytes(read))
                 );
-                // less than a chunk of the values is left to charge once they are all read, besides the list that holds them
-                assertThat(breaker.getUsed() - chargedWhileRead, lessThan(2 * chunk));
             }
             assertThat(breaker.getUsed(), equalTo(0L));
         }

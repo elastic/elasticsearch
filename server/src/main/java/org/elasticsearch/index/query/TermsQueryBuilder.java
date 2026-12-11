@@ -448,7 +448,8 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
 
     /**
      * Reads the values at {@code path} from the source of a document into {@code values}, and returns how many values the path holds.
-     * No more values than the limit of {@code values} are read into it, however many the path holds.
+     * No more values than the limit of {@code values} are read into it, however many the path holds. By the time it returns, the values
+     * read into {@code values} are charged in full, see {@link LookupValues#chargeRest()}.
      * <p>
      * The values are those that {@link XContentMapValues#extractRawValues(String, Map)} returns for the parsed source. The source is not
      * parsed into a map though, which takes several times the size of the whole source on the heap whatever the path selects. Only
@@ -457,14 +458,18 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
     // Package-private for testing.
     static int readLookupValues(BytesReference source, String path, LookupValues values) throws IOException {
         final String[] pathElements = path.split("\\.");
-        if (pathElements.length == 0) {
-            return 0;
+        int count = 0;
+        if (pathElements.length > 0) {
+            // It is safe to use EMPTY here because this never uses namedObject
+            try (
+                XContentParser parser = XContentHelper.createParser(NamedXContentRegistry.EMPTY, LoggingDeprecationHandler.INSTANCE, source)
+            ) {
+                XContentParserUtils.ensureExpectedToken(XContentParser.Token.START_OBJECT, parser.nextToken(), parser);
+                count = readLookupValues(parser, pathElements, 0, values);
+            }
         }
-        // It is safe to use EMPTY here because this never uses namedObject
-        try (XContentParser parser = XContentHelper.createParser(NamedXContentRegistry.EMPTY, LoggingDeprecationHandler.INSTANCE, source)) {
-            XContentParserUtils.ensureExpectedToken(XContentParser.Token.START_OBJECT, parser.nextToken(), parser);
-            return readLookupValues(parser, pathElements, 0, values);
-        }
+        values.chargeRest();
+        return count;
     }
 
     /**
@@ -678,7 +683,6 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
                     // reject here, during rewrite, before the values are copied into every clause and serialized to the data nodes
                     throw tooManyTermsException(termsCount, maxTermsCount);
                 }
-                extractedValues.chargeRest();
                 return new BinaryValues(extractedValues.list(), true, reservation);
             }));
         }

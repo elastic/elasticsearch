@@ -207,6 +207,9 @@ $$$error-mode$$$
     `null_field` keeps a row only when the failure can be attributed to a single value. This applies to every format, including Parquet. When a failure affects the row's structure, `null_field` drops the row, as `skip_row` does. For example, an NDJSON line that isn't valid JSON is dropped, and so is a CSV row that can't be split into fields, or one with more fields than the file's header width. When the dataset's columns were inferred from another file with fewer columns, a row with more fields than that file's header is dropped too.
 
     {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview`
+    An NDJSON line that isn't exactly one record is dropped too. Examples are a line with two objects or a record that continues onto the next line, such as a pretty-printed object.
+
+    {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview`
     A CSV row with *fewer* fields than the file's header width is dropped as well; earlier versions read its missing fields as `null` and reported nothing. Setting [`pad_short_rows`](#csv-pad-short-rows) keeps that reading, with a warning naming the row.
 
     :::
@@ -571,6 +574,8 @@ $$$ndjson-schema-sample-size$$$
     {applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview` With `union_by_name` or `strict`, the sample is split across the files a query reads. For details, refer to [How the sample is shared across files](esql-data-federation-schema.md#shared-schema-sample).
 
     {applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview` NDJSON inference skips malformed lines, including lines that repeat a key in the same object, for example `{"a":1,"a":2}`. A malformed line contributes no columns, even for fields it names before parsing fails, and doesn't count toward `schema_sample_size` or `schema_max_fields`. A column that appears only on malformed lines is absent from the schema. When the file is read, those lines are handled according to the dataset's [`error_mode`](#error-mode).
+
+    {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` A line that isn't exactly one record is malformed too, for example a line with two objects or a record that continues onto the next line. Each line is sampled on its own, so the line after a malformed one is sampled as usual.
 
 ### Advanced NDJSON settings
 

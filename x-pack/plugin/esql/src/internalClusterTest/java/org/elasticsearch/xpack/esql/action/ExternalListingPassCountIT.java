@@ -477,6 +477,144 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
     }
 
     /**
+     * A coordinator-only paged SORT over a multi-folder hive glob with padding siblings after a
+     * 1-file schema sample fans out across matching folders only (skipping padding), issuing one
+     * LIST page per matching folder.
+     */
+    public void testPagedSortFansOutAcrossMatchingFolders() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        String dataset = registerCountingDataset("paged_sort_fanout", PADDING_FOLDERS, Map.of("partition_sample_size", 1));
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 0").close();
+
+        CountingStorageProvider.reset();
+        QueryPragmas paged = new QueryPragmas(
+            Settings.builder()
+                .put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), true)
+                .put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only")
+                .build()
+        );
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | SORT id", paged)) {
+            List<Integer> ids = getValuesList(response).stream().map(row -> (Integer) row.get(0)).toList();
+            assertThat(ids, equalTo(List.of(1, 2, 3, 4, 5, 6, 7, 8, 9)));
+        }
+        assertThat(
+            "one LIST page per matching folder, padding skipped",
+            CountingStorageProvider.listingPasses(),
+            equalTo((long) MATCHING_FOLDERS)
+        );
+        assertThat("all passes are LIST pages", CountingStorageProvider.listingPages(), equalTo((long) MATCHING_FOLDERS));
+        assertThat("fan-out asks for prefix children", CountingStorageProvider.childListings(), greaterThan(0L));
+    }
+
+    /**
+     * A coordinator-only paged STATS over a multi-folder hive glob with padding siblings fans out
+     * across matching folders only (skipping padding), issuing one LIST page per matching folder.
+     */
+    public void testPagedStatsFansOutAcrossMatchingFolders() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        String dataset = registerCountingDataset("paged_stats_fanout", PADDING_FOLDERS);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+
+        CountingStorageProvider.reset();
+        QueryPragmas paged = new QueryPragmas(
+            Settings.builder()
+                .put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), true)
+                .put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only")
+                .build()
+        );
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | STATS c = COUNT(*)", paged)) {
+            assertThat(getValuesList(response).get(0).get(0), equalTo((long) MATCHING_FOLDERS));
+        }
+        assertThat(
+            "one LIST page per matching folder, padding skipped",
+            CountingStorageProvider.listingPasses(),
+            equalTo((long) MATCHING_FOLDERS)
+        );
+        assertThat("all passes are LIST pages", CountingStorageProvider.listingPages(), equalTo((long) MATCHING_FOLDERS));
+        assertThat("fan-out asks for prefix children", CountingStorageProvider.childListings(), greaterThan(0L));
+    }
+
+    /**
+     * A coordinator-only paged filtered STATS ({@code WHERE ... | STATS}) keeps {@code filteredLimit}
+     * false and still fans out across matching folders only.
+     */
+    public void testPagedFilteredStatsFansOutAcrossMatchingFolders() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        String dataset = registerCountingDataset("paged_filtered_stats_fanout", PADDING_FOLDERS);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+
+        CountingStorageProvider.reset();
+        QueryPragmas paged = new QueryPragmas(
+            Settings.builder()
+                .put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), true)
+                .put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only")
+                .build()
+        );
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE id > 3 | STATS c = COUNT(*)", paged)) {
+            assertThat(getValuesList(response).get(0).get(0), equalTo(6L));
+        }
+        assertThat(
+            "one LIST page per matching folder, padding skipped",
+            CountingStorageProvider.listingPasses(),
+            equalTo((long) MATCHING_FOLDERS)
+        );
+        assertThat("all passes are LIST pages", CountingStorageProvider.listingPages(), equalTo((long) MATCHING_FOLDERS));
+        assertThat("fan-out asks for prefix children", CountingStorageProvider.childListings(), greaterThan(0L));
+    }
+
+    /**
+     * Multi-page folders under coordinator-only paged STATS page each matching folder without mixing
+     * tokens across slots and return every row.
+     */
+    public void testPagedStatsFansOutAcrossMultiPageFolders() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        Path dir = createTempDir();
+        for (int f = 0; f < PADDING_FOLDERS; f++) {
+            Path folder = dir.resolve(String.format(Locale.ROOT, "date=2023-%06d", f));
+            Files.createDirectories(folder);
+            Files.writeString(folder.resolve("part-0.csv"), "id,v\n" + f + ",pad\n");
+        }
+        int filesPerFolder = 2;
+        for (int d = 1; d <= MATCHING_FOLDERS; d++) {
+            Path folder = dir.resolve(String.format(Locale.ROOT, "date=2024-01-%02d", d));
+            Files.createDirectories(folder);
+            for (int f = 0; f < filesPerFolder; f++) {
+                Files.writeString(folder.resolve("part-" + f + ".csv"), "id,v\n" + (d * 10 + f) + ",hit\n");
+            }
+        }
+        String glob = CountingStorageProvider.location(dir) + "/date=2024-01-0*/*.csv";
+        String dataset = registerDataset(
+            "paged_stats_fanout_multipage",
+            glob,
+            Map.of("format", "csv", "schema_resolution", "first_file_wins")
+        );
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(1);
+        QueryPragmas paged = new QueryPragmas(
+            Settings.builder()
+                .put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), true)
+                .put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only")
+                .build()
+        );
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | STATS c = COUNT(*)", paged)) {
+            assertThat(getValuesList(response).get(0).get(0), equalTo((long) MATCHING_FOLDERS * filesPerFolder));
+        }
+        assertThat(
+            "two pages per matching folder, padding skipped",
+            CountingStorageProvider.listingPasses(),
+            equalTo((long) MATCHING_FOLDERS * filesPerFolder)
+        );
+        assertThat(CountingStorageProvider.listingPages(), equalTo((long) MATCHING_FOLDERS * filesPerFolder));
+        assertThat(CountingStorageProvider.childListings(), greaterThan(0L));
+    }
+
+    /**
      * An unfiltered scan whose schema listing is a {@code first_file_wins} prefix must fan out on the
      * <em>scan</em> rail, not only at schema time. {@code SORT} is reducing so it does not page today;
      * {@code external_distribution=round_robin} pins {@code requestPagedListing} false so a later Step 2

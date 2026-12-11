@@ -332,6 +332,48 @@ setup:
         body:
           index.blocks.write: true
 
+  - do:
+      indices.create:
+        index: unreadable-source
+        body:
+          settings:
+            number_of_shards: 1
+            number_of_replicas: 0
+            index:
+              mode: time_series
+              routing_path: [ metricset ]
+              time_series:
+                start_time: 2021-04-28T00:00:00Z
+                end_time: 2021-04-29T00:00:00Z
+          mappings:
+            properties:
+              "@timestamp":
+                type: date
+              metricset:
+                type: keyword
+                time_series_dimension: true
+              label:
+                type: keyword
+              gauge:
+                type: long
+                time_series_metric: gauge
+
+  - do:
+      bulk:
+        refresh: true
+        index: unreadable-source
+        body:
+          - '{"index": {}}'
+          - '{"@timestamp": "2021-04-28T18:50:04.467Z", "metricset": "pod", "label": "not-for-this-user", "gauge": 10}'
+          - '{"index": {}}'
+          - '{"@timestamp": "2021-04-28T18:50:24.467Z", "metricset": "pod", "label": "not-for-this-user", "gauge": 20}'
+
+  - do:
+      indices.put_settings:
+        index: unreadable-source
+        body:
+          index.blocks.write: true
+
 ---
 "Downsample index":
   - requires:
@@ -462,3 +504,175 @@ setup:
         index: limited-target
         filter_path: metadata.indices.limited-target.downsample
   - match: { metadata.indices.limited-target.downsample.completed_shards: "0" }
+
+---
+"Downsample is rejected when the user has more privileges on the target than on the source":
+  - requires:
+      cluster_features: ["downsample.target_index_checks"]
+      test_runner_features: [ headers ]
+      reason: "the privileges on the target index are checked against those on the source index"
+
+  # Control: the user can manage the source but not read it.
+  - do:
+      catch: forbidden
+      headers:
+        Authorization: "Basic ZG93bnNhbXBsZV91bnJlYWRhYmxlX3NvdXJjZV91c2VyOnVucmVhZGFibGUtcGFzc3dvcmQ=" # downsample_unreadable_source_user:unreadable-password
+      search:
+        index: unreadable-source
+
+  # The user can read the target, so downsampling into it would expose the data of the source.
+  - do:
+      catch: forbidden
+      headers:
+        Authorization: "Basic ZG93bnNhbXBsZV91bnJlYWRhYmxlX3NvdXJjZV91c2VyOnVucmVhZGFibGUtcGFzc3dvcmQ=" # downsample_unreadable_source_user:unreadable-password
+      indices.downsample:
+        index: unreadable-source
+        target_index: readable-target-1
+        body: >
+          {
+            "fixed_interval": "1h"
+          }
+  - match: { error.reason: "Downsampling an index is not allowed when the target index has more permissions than the source index" }
+
+  - do:
+      catch: missing
+      indices.get:
+        index: readable-target-1
+
+---
+"Downsample is allowed when the user has no privileges on the target":
+  - requires:
+      test_runner_features: [ headers ]
+      reason: "the request is sent as a user with limited privileges"
+
+  # This is what the index lifecycle management relies on: the user that stored the policy has no privileges on the generated name.
+  - do:
+      headers:
+        Authorization: "Basic ZG93bnNhbXBsZV91bnJlYWRhYmxlX3NvdXJjZV91c2VyOnVucmVhZGFibGUtcGFzc3dvcmQ=" # downsample_unreadable_source_user:unreadable-password
+      indices.downsample:
+        index: unreadable-source
+        target_index: downsample-1h-unreadable-source
+        body: >
+          {
+            "fixed_interval": "1h"
+          }
+  - is_true: acknowledged
+
+  - do:
+      catch: forbidden
+      headers:
+        Authorization: "Basic ZG93bnNhbXBsZV91bnJlYWRhYmxlX3NvdXJjZV91c2VyOnVucmVhZGFibGUtcGFzc3dvcmQ=" # downsample_unreadable_source_user:unreadable-password
+      search:
+        index: downsample-1h-unreadable-source
+
+  - do:
+      search:
+        index: downsample-1h-unreadable-source
+  - match: { hits.total.value: 1 }
+
+---
+"Downsample is rejected when the target is the name of a system index":
+  - requires:
+      cluster_features: ["downsample.target_index_checks"]
+      test_runner_features: [ headers, allowed_warnings_regex ]
+      reason: "the names of system indices are rejected as the target index"
+
+  - do:
+      catch: bad_request
+      headers:
+        Authorization: "Basic ZG93bnNhbXBsZV91bnJlYWRhYmxlX3NvdXJjZV91c2VyOnVucmVhZGFibGUtcGFzc3dvcmQ=" # downsample_unreadable_source_user:unreadable-password
+      indices.downsample:
+        index: unreadable-source
+        target_index: .security-7
+        body: >
+          {
+            "fixed_interval": "1h"
+          }
+  - match: { error.reason: "Downsampling into [.security-7] is not allowed, because the name is reserved for system indices and system data streams. Choose a different target name." }
+
+  - do:
+      catch: missing
+      allowed_warnings_regex:
+        - "this request accesses system indices.*"
+      indices.get:
+        index: .security-7
+        expand_wildcards: all
+
+---
+"Downsample a backing index is allowed when the user has the same privileges on the data stream and on the target":
+  - requires:
+      cluster_features: ["downsample.target_index_checks"]
+      test_runner_features: [ headers, allowed_warnings_regex ]
+      reason: "the privileges on the source backing index are inherited from its data stream"
+
+  - do:
+      allowed_warnings_regex:
+        - "index template \\[inherited-metrics-template\\] has index patterns .*"
+      indices.put_index_template:
+        name: inherited-metrics-template
+        body:
+          index_patterns: [ "inherited-metrics-*" ]
+          data_stream: {}
+          template:
+            settings:
+              index:
+                mode: time_series
+            mappings:
+              properties:
+                "@timestamp":
+                  type: date
+                metricset:
+                  type: keyword
+                  time_series_dimension: true
+                value:
+                  type: double
+                  time_series_metric: gauge
+
+  - do:
+      indices.create_data_stream:
+        name: inherited-metrics-foo
+  - is_true: acknowledged
+
+  - do:
+      indices.get_data_stream:
+        name: inherited-metrics-foo
+  - set: { data_streams.0.indices.0.index_name: backing-index }
+
+  - do:
+      indices.put_settings:
+        index: $backing-index
+        body:
+          index.blocks.write: true
+
+  # Control: the user can search the data stream, but its privileges do not match the name of the backing index.
+  - do:
+      headers:
+        Authorization: "Basic ZG93bnNhbXBsZV9kYXRhX3N0cmVhbV91c2VyOmRhdGEtc3RyZWFtLXBhc3N3b3Jk" # downsample_data_stream_user:data-stream-password
+      search:
+        index: inherited-metrics-foo
+  - is_true: hits
+
+  # The effective privileges on the backing index and on the target are the same, so this is what the index lifecycle management
+  # does for a policy stored by this user.
+  - do:
+      headers:
+        Authorization: "Basic ZG93bnNhbXBsZV9kYXRhX3N0cmVhbV91c2VyOmRhdGEtc3RyZWFtLXBhc3N3b3Jk" # downsample_data_stream_user:data-stream-password
+      indices.downsample:
+        index: $backing-index
+        target_index: downsample-1h-$backing-index
+        body: >
+          {
+            "fixed_interval": "1h"
+          }
+  - is_true: acknowledged
+
+---
+teardown:
+  - do:
+      indices.delete_data_stream:
+        name: inherited-metrics-foo
+        ignore: 404
+  - do:
+      indices.delete_index_template:
+        name: inherited-metrics-template
+        ignore: 404

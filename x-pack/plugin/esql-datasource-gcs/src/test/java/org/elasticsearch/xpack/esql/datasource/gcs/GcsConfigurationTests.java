@@ -77,6 +77,17 @@ public class GcsConfigurationTests extends ESTestCase {
         assertNull(GcsConfiguration.fromMap(new HashMap<>()));
     }
 
+    public void testFromMapWithPreexistingSecretsAndNoSettingsRejectsUnresolvedAuth() {
+        ValidationException forNull = expectThrows(ValidationException.class, () -> GcsConfiguration.fromMap(null, Set.of()));
+        assertThat(forNull.getMessage(), containsString(GcsConfiguration.UNRESOLVED_AUTH_MESSAGE));
+        ValidationException forEmpty = expectThrows(ValidationException.class, () -> GcsConfiguration.fromMap(Map.of(), Set.of()));
+        assertThat(forEmpty.getMessage(), containsString(GcsConfiguration.UNRESOLVED_AUTH_MESSAGE));
+    }
+
+    public void testFromMapWithNoSettingsAndCarriedForwardCredentialsBuildsConfig() {
+        assertNotNull(GcsConfiguration.fromMap(Map.of(), Set.of("credentials")));
+    }
+
     public void testFromMapWithUnknownParamsThrows() {
         expectThrows(ValidationException.class, () -> GcsConfiguration.fromMap(Map.of("other_param", "value")));
     }

@@ -16,7 +16,6 @@ import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexSettings;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.test.ESSingleNodeTestCase;
 
@@ -57,7 +56,6 @@ public class TransportValidateQueryActionTests extends ESSingleNodeTestCase {
     }
 
     public void testNoSliceRejectedWhenSliceEnabledIndex() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         createIndex("slice-enabled", Settings.builder().put(IndexSettings.SLICE_ENABLED.getKey(), true).build());
 
         SearchSliceMissingException failure = safeAwaitFailure(
@@ -69,7 +67,6 @@ public class TransportValidateQueryActionTests extends ESSingleNodeTestCase {
     }
 
     public void testRoutingRejectedWhenSliceEnabledIndex() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         createIndex("slice-enabled", Settings.builder().put(IndexSettings.SLICE_ENABLED.getKey(), true).build());
 
         ValidateQueryRequest request = new ValidateQueryRequest("slice-enabled").routing("manual");
@@ -82,7 +79,6 @@ public class TransportValidateQueryActionTests extends ESSingleNodeTestCase {
     }
 
     public void testSliceAcceptedWhenSliceDisabledIndex() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         createIndex("slice-disabled");
 
         ValidateQueryRequest request = new ValidateQueryRequest("slice-disabled").searchSlice("s1");
@@ -91,7 +87,6 @@ public class TransportValidateQueryActionTests extends ESSingleNodeTestCase {
     }
 
     public void testSliceAcceptedWhenSliceEnabledIndex() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         createIndex("slice-enabled", Settings.builder().put(IndexSettings.SLICE_ENABLED.getKey(), true).build());
 
         ValidateQueryRequest request = new ValidateQueryRequest("slice-enabled").searchSlice("s1");

@@ -226,6 +226,20 @@ public class DataStreamLifecycleDownsamplingTests extends DataStreamLifecycleSer
             // no further requests should be triggered
             assertThat(clientSeenRequests.size(), is(2));
         }, 30, TimeUnit.SECONDS);
+
+        // on the next run, the round generates the name of the downsampled backing index itself, which is a completed round
+        ProjectMetadata project = clusterService.state().metadata().getProject(projectId);
+        DataStream updatedDataStream = project.dataStreams().get(dataStreamName);
+        Index downsampleIndex = project.index(downsampleIndexName).getIndex();
+        affectedIndices = dataStreamLifecycleService.maybeExecuteDownsampling(
+            clusterService.state().projectState(projectId),
+            updatedDataStream,
+            List.of(downsampleIndex),
+            0
+        );
+        assertThat(affectedIndices, is(Set.of()));
+        assertThat(clientSeenRequests.size(), is(2));
+        assertThat(dataStreamLifecycleService.getErrorStore().getError(projectId, downsampleIndex), nullValue());
     }
 
     public void testDownsamplingWhenTargetIndexNameClashYieldsException() throws Exception {

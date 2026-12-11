@@ -181,7 +181,7 @@ public class Approximation implements ApproximationDriver {
         if (p == null) {
             return UnaryOperator.identity();
         }
-        return plan -> ApproximationPlan.substituteSampleProbability(plan, p);
+        return plan -> SampleProbability.substitute(plan, p);
     }
 
     /**

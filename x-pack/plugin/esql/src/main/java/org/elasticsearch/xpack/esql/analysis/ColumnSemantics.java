@@ -109,7 +109,7 @@ public final class ColumnSemantics {
                 }
             }
         });
-        followAliases(plan, columns, (a, b) -> a.equals(b) ? a : null);
+        followAliases(plan, columns, (a, b) -> a.name().equals(b.name()) ? a : null);
         return columns;
     }
 

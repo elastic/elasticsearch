@@ -23,6 +23,7 @@ double_pay   | integer      | null          | computed       | null
 describeDatasetFileMetadata
 required_capability: dataset_in_from_command
 required_capability: describe_command
+required_capability: describe_dataset_metadata_no_field
 dataset: employees_no_mv: "{{employees_no_mv}}"
 
 FROM employees_no_mv METADATA _file.path

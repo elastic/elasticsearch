@@ -763,6 +763,10 @@ class ClientTransformIndexer extends TransformIndexer {
                         () -> format("[%s] Search context missing, falling back to normal search; request [%s]", getJobId(), name),
                         e
                     );
+                    if (pit != null && unwrappedException instanceof SearchContextMissingNodesException) {
+                        // the pit may still hold contexts on the nodes that are available, release them; closing is best effort
+                        closePointInTime(pit, ActionListener.noop());
+                    }
                     namedPits.remove(name);
                     originalRequest.source().pointInTimeBuilder(null);
                     ClientHelper.executeWithHeadersAsync(

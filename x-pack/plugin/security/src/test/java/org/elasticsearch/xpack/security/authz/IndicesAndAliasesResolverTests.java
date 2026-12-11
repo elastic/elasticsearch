@@ -70,6 +70,7 @@ import org.elasticsearch.search.crossproject.ProjectTags;
 import org.elasticsearch.search.crossproject.TargetProjects;
 import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.ClusterSettingsLinkedProjectConfigService;
 import org.elasticsearch.transport.EmptyRequest;
 import org.elasticsearch.transport.NoSuchRemoteClusterException;
@@ -86,7 +87,7 @@ import org.elasticsearch.xpack.core.security.authz.accesscontrol.DocumentSubsetB
 import org.elasticsearch.xpack.core.security.authz.permission.FieldPermissionsCache;
 import org.elasticsearch.xpack.core.security.authz.permission.Role;
 import org.elasticsearch.xpack.core.security.authz.store.ReservedRolesStore;
-import org.elasticsearch.xpack.core.security.authz.store.RoleReference;
+import org.elasticsearch.xpack.core.security.authz.store.RoleRetrievalResult;
 import org.elasticsearch.xpack.core.security.user.InternalUser;
 import org.elasticsearch.xpack.core.security.user.InternalUsers;
 import org.elasticsearch.xpack.core.security.user.User;
@@ -164,6 +165,15 @@ public class IndicesAndAliasesResolverTests extends ESTestCase {
     private String tomorrowSuffix;
     private String[] userAuthorizedIndices;
     private CrossProjectModeDecider crossProjectModeDecider;
+
+    /** The store completes subscribers of a pending lookup on the generic pool, which runs inline here to keep lookups synchronous. */
+    private static ClusterService mockClusterService() {
+        final ThreadPool threadPool = mock(ThreadPool.class);
+        when(threadPool.generic()).thenReturn(EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        final ClusterService clusterService = mock(ClusterService.class);
+        when(clusterService.threadPool()).thenReturn(threadPool);
+        return clusterService;
+    }
 
     @Before
     public void setup() {
@@ -270,11 +280,12 @@ public class IndicesAndAliasesResolverTests extends ESTestCase {
         userNoIndices = new User("test", "test");
         final var projectResolver = TestProjectResolvers.DEFAULT_PROJECT_ONLY;
         final FieldPermissionsCache fieldPermissionsCache = new FieldPermissionsCache(Settings.EMPTY);
+        final RoleProviders roleProviders = mock(RoleProviders.class);
         rolesStore = Mockito.spy(
             new CompositeRolesStore(
                 settings,
-                mock(ClusterService.class),
-                mock(RoleProviders.class),
+                mockClusterService(),
+                roleProviders,
                 mock(NativePrivilegeStore.class),
                 new ThreadContext(settings),
                 MockLicenseState.createMock(),
@@ -386,34 +397,17 @@ public class IndicesAndAliasesResolverTests extends ESTestCase {
                 null
             )
         );
-        doAnswer((i) -> {
-            @SuppressWarnings("unchecked")
-            ActionListener<Role> callback = (ActionListener<Role>) i.getArguments()[2];
-            final RoleReference.NamedRoleReference namedRoleReference = (RoleReference.NamedRoleReference) i.getArguments()[0];
+        when(roleProviders.getProviders()).thenReturn(List.of((roleNames, listener) -> {
             Set<RoleDescriptor> roleDescriptors = new HashSet<>();
-            for (String name : namedRoleReference.getRoleNames()) {
+            for (String name : roleNames) {
                 RoleDescriptor descriptor = roleMap.get(name);
                 if (descriptor != null) {
                     roleDescriptors.add(descriptor);
                 }
             }
 
-            if (roleDescriptors.isEmpty()) {
-                callback.onResponse(Role.EMPTY);
-            } else {
-                CompositeRolesStore.buildRoleFromDescriptors(
-                    roleDescriptors,
-                    fieldPermissionsCache,
-                    null,
-                    RESTRICTED_INDICES,
-                    ActionListener.wrap(r -> callback.onResponse(r), callback::onFailure),
-                    List.of(),
-                    false
-                );
-            }
-            return Void.TYPE;
-        }).when(rolesStore)
-            .buildRoleFromRoleReference(any(RoleReference.NamedRoleReference.class), any(ProjectId.class), anyActionListener());
+            listener.onResponse(RoleRetrievalResult.success(roleDescriptors));
+        }));
 
         doAnswer(i -> {
             User user = ((Subject) i.getArguments()[0]).getUser();

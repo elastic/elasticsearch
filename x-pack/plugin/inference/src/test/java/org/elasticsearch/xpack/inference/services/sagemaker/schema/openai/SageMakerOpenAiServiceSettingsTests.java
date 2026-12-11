@@ -107,6 +107,23 @@ public class SageMakerOpenAiServiceSettingsTests extends InferenceSettingsTestCa
         assertThat(e.getMessage(), containsString("[dimensions] must be a positive integer"));
     }
 
+    public void testFromMap_NullDimensions_TreatedAsAbsent() {
+        var map = new HashMap<String, Object>();
+        map.put("dimensions", null);
+        var settings = OpenAiTextEmbeddingPayload.ApiServiceSettings.fromMap(map, ConfigurationParseContext.REQUEST);
+        assertThat(settings.dimensions(), nullValue());
+        assertThat(settings.dimensionsSetByUser(), equalTo(false));
+        assertThat(map, not(hasKey("dimensions")));
+    }
+
+    public void testFromMap_FractionalDimensions_Throws() {
+        var map = new HashMap<String, Object>(Map.of("dimensions", 1536.5));
+        expectThrows(
+            XContentParseException.class,
+            () -> OpenAiTextEmbeddingPayload.ApiServiceSettings.fromMap(map, ConfigurationParseContext.REQUEST)
+        );
+    }
+
     public void testFromMap_ConsumesParsedEntriesAndLeavesUnknown() {
         var map = new HashMap<String, Object>(Map.of("dimensions", 123, "unknown_field", "value"));
         OpenAiTextEmbeddingPayload.ApiServiceSettings.fromMap(map, ConfigurationParseContext.REQUEST);

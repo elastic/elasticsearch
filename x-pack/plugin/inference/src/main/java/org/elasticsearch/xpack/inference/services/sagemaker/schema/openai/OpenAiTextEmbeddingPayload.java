@@ -28,6 +28,7 @@ import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.ToXContentObject;
 import org.elasticsearch.xcontent.XContent;
 import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.core.inference.results.DenseEmbeddingFloatResults;
@@ -247,7 +248,13 @@ public class OpenAiTextEmbeddingPayload implements SageMakerSchemaPayload {
 
         private static ObjectParser<Builder, ConfigurationParseContext> createParser() {
             var parser = new ObjectParser<Builder, ConfigurationParseContext>(SERVICE_SETTINGS.toString(), true, Builder::new);
-            parser.declareInt(Builder::setDimensions, new ParseField(DIMENSIONS_FIELD));
+            // An explicit null behaves like an absent value, and fractional numbers are rejected rather than truncated (coerce = false).
+            parser.declareField(
+                Builder::setDimensions,
+                xContentParser -> xContentParser.currentToken() == XContentParser.Token.VALUE_NULL ? null : xContentParser.intValue(false),
+                new ParseField(DIMENSIONS_FIELD),
+                ObjectParser.ValueType.INT_OR_NULL
+            );
             parser.declareBoolean(Builder::setDimensionsSetByUser, new ParseField(ServiceFields.DIMENSIONS_SET_BY_USER));
             return parser;
         }

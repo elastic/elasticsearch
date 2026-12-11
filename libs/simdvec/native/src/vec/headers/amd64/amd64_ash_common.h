@@ -41,11 +41,11 @@ static inline void ash_fastscan_step(const uint8_t* c8, const uint8_t* t8, const
 // Widens the u16 sums of the accumulators e and o into the u32 sums acc32 of vectors 0,2..14 / 16,18..30 / 1,3..15 /
 // 17,19..31.
 static inline void ash_fastscan_flush(__m256i acc32[4], const __m256i e, const __m256i o) {
-    const __m256i sums[2] = {_mm256_sub_epi16(e, _mm256_slli_epi16(o, 8)), o};
-    apply_indexed<2>([&](auto S) {
-        acc32[2 * S] = _mm256_add_epi32(acc32[2 * S], _mm256_cvtepu16_epi32(_mm256_castsi256_si128(sums[S])));
-        acc32[2 * S + 1] = _mm256_add_epi32(acc32[2 * S + 1], _mm256_cvtepu16_epi32(_mm256_extracti128_si256(sums[S], 1)));
-    });
+    const __m256i even = _mm256_sub_epi16(e, _mm256_slli_epi16(o, 8));
+    acc32[0] = _mm256_add_epi32(acc32[0], _mm256_cvtepu16_epi32(_mm256_castsi256_si128(even)));
+    acc32[1] = _mm256_add_epi32(acc32[1], _mm256_cvtepu16_epi32(_mm256_extracti128_si256(even, 1)));
+    acc32[2] = _mm256_add_epi32(acc32[2], _mm256_cvtepu16_epi32(_mm256_castsi256_si128(o)));
+    acc32[3] = _mm256_add_epi32(acc32[3], _mm256_cvtepu16_epi32(_mm256_extracti128_si256(o, 1)));
 }
 
 #endif

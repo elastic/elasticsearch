@@ -25,7 +25,7 @@ import java.lang.foreign.ValueLayout;
  * Scores blocks of codes in the {@link AshFastScan} layout with the native {@code vec_ash_fastscan_bulk} kernel, which gives
  * the same raw scores as {@link AshFastScanScorer}. The kernel always reads {@link AshFastScan#BLOCK_SIZE} bytes per pair,
  * so a full block is scored in place, and the tail block of a posting list, which is stored with a pair stride of its own
- * size, is first spread to the full stride in a zeroed scratch segment. The kernel writes the raw scores of all 32 vectors
+ * size, is first spread to the full stride in a scratch segment. The kernel writes the raw scores of all 32 vectors
  * into a native scratch segment, of which the scores of the block's vectors are copied out.
  */
 public final class NativeAshFastScanScorer implements AshBlockScorer {
@@ -68,9 +68,9 @@ public final class NativeAshFastScanScorer implements AshBlockScorer {
                 codes -> DISTANCE_FUNCS.ashFastScanBulk(codes, tables, pairs, scoresSegment)
             );
         } else {
+            // the padding vectors are scored too and their scores dropped; whatever their bytes, the table entries keep every
+            // vector's sums within its lanes
             MemorySegment spread = tailScratch.apply(AshFastScan.BLOCK_SIZE * pairs);
-            // the scores of the padding vectors are discarded; zeroing them only keeps the kernel's input deterministic
-            spread.fill((byte) 0);
             IndexInputUtils.withVoidSlice(in, (long) blockSize * pairs, scratch, packed -> {
                 for (int p = 0; p < pairs; p++) {
                     MemorySegment.copy(packed, (long) p * blockSize, spread, (long) p * AshFastScan.BLOCK_SIZE, blockSize);

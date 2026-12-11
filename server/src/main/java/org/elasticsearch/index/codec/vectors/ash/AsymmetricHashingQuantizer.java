@@ -45,6 +45,13 @@ import java.util.function.IntUnaryOperator;
  *   <li>Per-vector scale and offset are stored for dot product reconstruction</li>
  * </ol>
  * <p>
+ * The code carries the direction of a vector and the scale its magnitude, so ASH is a gain-shape quantizer. The scale is
+ * {@code γ ‖x - μ‖ / ‖code‖}, with the gain {@code γ = C / (λ + (1 - λ) C²)}, where {@code C} is the cosine between the
+ * projected vector and its code. The weight {@code λ} runs from the unbiased gain ({@code λ = 0}, {@code γ = 1 / C}) to
+ * the projection gain ({@code λ = 1}, {@code γ = C}), and includes the stored norm ({@code γ = 1}) at the per-vector weight
+ * {@code λ = C / (1 + C)}. The code maximizes {@code C} whatever {@code λ} is, so only the scale depends on it; see
+ * {@link #GAIN_WEIGHT} for the value used.
+ * <p>
  * At query time, the query is projected via W but NOT quantized (asymmetric scoring),
  * yielding higher recall than symmetric approaches.
  * <p>
@@ -94,6 +101,17 @@ public final class AsymmetricHashingQuantizer {
      * error is as large as the quantization step, and doubles the dot product reconstruction error.
      */
     static final int MAX_INT8_PROJECTION_BITS = 4;
+
+    /**
+     * The weight {@code λ} of the gain, chosen from recall sweeps over embedding datasets at 1, 2 and 4 bits with quantized
+     * queries; see https://github.com/elastic/elasticsearch/pull/169497.
+     */
+    static final double GAIN_WEIGHT = 0.2;
+
+    /** The gain for the cosine {@code C} between a projected vector and its code, at weight {@code λ}; see the class Javadoc. */
+    static double gain(double cosine, double weight) {
+        return cosine / Math.fma(1 - weight, cosine * cosine, weight);
+    }
 
     /**
      * Creates an ASH quantizer with the given configuration.
@@ -716,8 +734,16 @@ public final class AsymmetricHashingQuantizer {
 
             for (int i = 0; i < size; i++) {
                 float[] code = codes[i];
-                float codeNorm = quantizer.quantizeExact(latent, i * nDims, code, 0, nDims);
-                float scale = codeNorm > 0 ? (float) Math.sqrt(normSqs[i]) / codeNorm : 0;
+                int base = i * nDims;
+                float codeNorm = quantizer.quantizeExact(latent, base, code, 0, nDims);
+                float latentNormSq = ESVectorUtil.dotProduct(latent, base, latent, base, nDims);
+                // a vector with no projection, one orthogonal to the subspace of W, contributes nothing to the projected
+                // inner product, so it gets no scale
+                float scale = 0;
+                if (codeNorm > 0 && latentNormSq > 0) {
+                    double cosine = ESVectorUtil.dotProduct(latent, base, code, 0, nDims) / (Math.sqrt(latentNormSq) * codeNorm);
+                    scale = (float) (gain(cosine, GAIN_WEIGHT) * Math.sqrt(normSqs[i]) / codeNorm);
+                }
                 scales[i] = scale;
                 offsets[i] = computeOffset(vecCentroidDots[i], scale, code, precomputed);
             }

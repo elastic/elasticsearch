@@ -576,15 +576,16 @@ public final class ExchangeService extends AbstractLifecycleComponent {
                 // window must still see the marker rather than a sink that was never opened.
                 if (request.sourcesFinished()) {
                     rememberSourcesFinished(request.exchangeId());
+                    // RemoteSink.close returns on this reply, so the sink must be gone by then. The buffer can be finished before
+                    // the handler completes, e.g. by a sink that has yet to notify it, so reply from the handler's completion.
+                    // Null failure: the handler is already complete.
+                    listener = ActionListener.runBefore(listener, () -> finishSinkHandler(exchangeId, null))
+                        .delegateFailure((l, response) -> {
+                            response.incRef();
+                            sinkHandler.addCompletionListener(ActionListener.running(() -> ActionListener.respondAndRelease(l, response)));
+                        });
                 }
                 sinkHandler.fetchPageAsync(request.sourcesFinished(), listener);
-                if (request.sourcesFinished()) {
-                    ExchangeSinkHandler current = sinks.get(exchangeId);
-                    // Null failure: the buffer is already finished, and onFailure would notify listeners again.
-                    if (current != null && current.isFinished()) {
-                        finishSinkHandler(exchangeId, null);
-                    }
-                }
             }
         }
     }

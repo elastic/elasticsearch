@@ -311,18 +311,20 @@ public class GoogleCloudStorageThirdPartyTests extends AbstractThirdPartyReposit
         String uploadType,
         OperationPurpose purpose
     ) throws IOException {
-        final StorageClass actualStorageClass = blobStore.client().meteredGet(purpose, BlobId.of(bucket, blobKey)).getStorageClass();
-        final String message = uploadType + " with purpose [" + purpose + "]";
-        if (expectedStorageClass != null) {
-            assertThat(message, actualStorageClass, equalTo(expectedStorageClass));
-        } else {
-            // No storage class configured for this purpose: the fixture reports no class, while a real bucket reports its default class
-            // (test buckets default to STANDARD). Either way, no colder class should have been applied to the blob.
-            assertThat(
-                message + " should not carry a colder storage class",
-                actualStorageClass,
-                anyOf(nullValue(), equalTo(StorageClass.STANDARD), equalTo(StorageClass.REGIONAL))
-            );
+        try (var clientRef = blobStore.client()) {
+            final StorageClass actualStorageClass = clientRef.storage().meteredGet(purpose, BlobId.of(bucket, blobKey)).getStorageClass();
+            final String message = uploadType + " with purpose [" + purpose + "]";
+            if (expectedStorageClass != null) {
+                assertThat(message, actualStorageClass, equalTo(expectedStorageClass));
+            } else {
+                // No storage class configured for this purpose: the fixture reports no class, while a real bucket reports its default class
+                // (test buckets default to STANDARD). Either way, no colder class should have been applied to the blob.
+                assertThat(
+                    message + " should not carry a colder storage class",
+                    actualStorageClass,
+                    anyOf(nullValue(), equalTo(StorageClass.STANDARD), equalTo(StorageClass.REGIONAL))
+                );
+            }
         }
     }
 }

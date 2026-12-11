@@ -47,12 +47,16 @@ public class GoogleCloudStoragePlugin extends Plugin implements RepositoryPlugin
 
     // Exposed for tests.
     protected GoogleCloudStorageClientsManager createClientsManager(
-        Settings nodeSettings,
         GoogleCloudStorageClientBuilder clientBuilder,
         ClusterService clusterService,
         boolean supportsMultipleProjects
     ) {
-        return new GoogleCloudStorageClientsManager(clusterService, clientBuilder, supportsMultipleProjects);
+        return new GoogleCloudStorageClientsManager(
+            clusterService,
+            clientBuilder,
+            clusterService.threadPool().generic(),
+            supportsMultipleProjects
+        );
     }
 
     // Exposed for tests.
@@ -92,11 +96,11 @@ public class GoogleCloudStoragePlugin extends Plugin implements RepositoryPlugin
         final Settings nodeSettings = clusterService.getSettings();
 
         boolean supportsMultipleProjects = services.projectResolver().supportsMultipleProjects();
-        var clientsManager = createClientsManager(nodeSettings, createClientBuilder(), clusterService, supportsMultipleProjects);
+        var clientsManager = createClientsManager(createClientBuilder(), clusterService, supportsMultipleProjects);
         storageService.set(createStorageService(nodeSettings, clientsManager));
         // eagerly load client settings so that secure settings are readable (not closed)
         reload(settings);
-        return List.of(storageService.get());
+        return List.of(clientsManager, storageService.get());
     }
 
     @Override

@@ -232,7 +232,7 @@ class GoogleCloudStorageBlobStore implements BlobStore {
     /**
      * @throws org.apache.lucene.store.AlreadyClosedException if the blob store is closed
      */
-    MeteredStorage client() throws IOException {
+    StorageReference client() {
         if (closed) {
             throw new AlreadyClosedException("blob store for repository " + repositoryName + "is closed");
         }
@@ -307,35 +307,41 @@ class GoogleCloudStorageBlobStore implements BlobStore {
     Map<String, BlobMetadata> listBlobsByPrefix(OperationPurpose purpose, String path, String prefix) throws IOException {
         final String pathPrefix = buildKey(path, prefix);
         final Map<String, BlobMetadata> mapBuilder = new HashMap<>();
-        client().meteredList(purpose, bucketName, BlobListOption.currentDirectory(), BlobListOption.prefix(pathPrefix), LIST_FIELDS)
-            .iterateAll()
-            .forEach(blob -> {
-                assert blob.getName().startsWith(path);
-                if (blob.isDirectory() == false) {
-                    final String suffixName = blob.getName().substring(path.length());
-                    mapBuilder.put(suffixName, new BlobMetadata(suffixName, blob.getSize()));
-                }
-            });
-        return Map.copyOf(mapBuilder);
+        try (var storageRef = client()) {
+            storageRef.storage()
+                .meteredList(purpose, bucketName, BlobListOption.currentDirectory(), BlobListOption.prefix(pathPrefix), LIST_FIELDS)
+                .iterateAll()
+                .forEach(blob -> {
+                    assert blob.getName().startsWith(path);
+                    if (blob.isDirectory() == false) {
+                        final String suffixName = blob.getName().substring(path.length());
+                        mapBuilder.put(suffixName, new BlobMetadata(suffixName, blob.getSize()));
+                    }
+                });
+            return Map.copyOf(mapBuilder);
+        }
     }
 
     Map<String, BlobContainer> listChildren(OperationPurpose purpose, BlobPath path) throws IOException {
         final String pathStr = path.buildAsString();
         final Map<String, BlobContainer> mapBuilder = new HashMap<>();
-        client().meteredList(purpose, bucketName, BlobListOption.currentDirectory(), BlobListOption.prefix(pathStr), LIST_FIELDS)
-            .iterateAll()
-            .forEach(blob -> {
-                if (blob.isDirectory()) {
-                    assert blob.getName().startsWith(pathStr);
-                    assert blob.getName().endsWith("/");
-                    // Strip path prefix and trailing slash
-                    final String suffixName = blob.getName().substring(pathStr.length(), blob.getName().length() - 1);
-                    if (suffixName.isEmpty() == false) {
-                        mapBuilder.put(suffixName, blobContainer(path.add(suffixName)));
+        try (var storageRef = client()) {
+            storageRef.storage()
+                .meteredList(purpose, bucketName, BlobListOption.currentDirectory(), BlobListOption.prefix(pathStr), LIST_FIELDS)
+                .iterateAll()
+                .forEach(blob -> {
+                    if (blob.isDirectory()) {
+                        assert blob.getName().startsWith(pathStr);
+                        assert blob.getName().endsWith("/");
+                        // Strip path prefix and trailing slash
+                        final String suffixName = blob.getName().substring(pathStr.length(), blob.getName().length() - 1);
+                        if (suffixName.isEmpty() == false) {
+                            mapBuilder.put(suffixName, blobContainer(path.add(suffixName)));
+                        }
                     }
-                }
-            });
-        return Map.copyOf(mapBuilder);
+                });
+            return Map.copyOf(mapBuilder);
+        }
     }
 
     /**
@@ -347,8 +353,10 @@ class GoogleCloudStorageBlobStore implements BlobStore {
      */
     boolean blobExists(OperationPurpose purpose, String blobName) throws IOException {
         final BlobId blobId = BlobId.of(bucketName, blobName);
-        final Blob blob = client().meteredGet(purpose, blobId);
-        return blob != null;
+        try (var storageRef = client()) {
+            final Blob blob = storageRef.storage().meteredGet(purpose, blobId);
+            return blob != null;
+        }
     }
 
     /**
@@ -474,10 +482,10 @@ class GoogleCloudStorageBlobStore implements BlobStore {
         StorageException storageException = null;
 
         for (int retry = 0; retry < 3; ++retry) {
-            // we start out by buffering the write to a buffer, if it exceeds the large blob threshold we start a resumable upload, flush
-            // the buffer to it and keep writing to the resumable upload. If we never exceed the large blob threshold we just write the
-            // buffer via a standard blob write
-            try (ReleasableBytesStreamOutput buffer = new ReleasableBytesStreamOutput(bigArrays)) {
+            // we start out by buffering the write to a buffer, if it exceeds the large blob threshold we start a resumable upload,
+            // flush the buffer to it and keep writing to the resumable upload.
+            // If we never exceed the large blob threshold we just write the buffer via a standard blob write.
+            try (var storageRef = client(); ReleasableBytesStreamOutput buffer = new ReleasableBytesStreamOutput(bigArrays)) {
                 final AtomicReference<WriteChannel> channelRef = new AtomicReference<>();
                 writer.accept(new OutputStream() {
 
@@ -513,7 +521,8 @@ class GoogleCloudStorageBlobStore implements BlobStore {
 
                     private void initResumableStream() throws IOException {
                         final OptionalInt resumableWriteBufferSize = getResumableWriteBufferSize();
-                        final var writeChannel = client().meteredWriter(purpose, blobInfo, resumableWriteBufferSize, writeOptions);
+                        final var writeChannel = storageRef.storage()
+                            .meteredWriter(purpose, blobInfo, resumableWriteBufferSize, writeOptions);
                         channelRef.set(writeChannel);
                         resumableStream = new FilterOutputStream(Channels.newOutputStream(new WritableBlobChannel(writeChannel))) {
                             @Override
@@ -588,11 +597,12 @@ class GoogleCloudStorageBlobStore implements BlobStore {
             writeOptions = failIfAlreadyExists ? NO_OVERWRITE_CHECK_MD5 : OVERWRITE_CHECK_MD5;
         }
         for (int retry = 0; retry < 3; ++retry) {
-            try {
-                final WriteChannel writeChannel = client().meteredWriter(purpose, blobInfo, getResumableWriteBufferSize(), writeOptions);
+            try (var storageRef = client()) {
+                final WriteChannel writeChannel = storageRef.storage()
+                    .meteredWriter(purpose, blobInfo, getResumableWriteBufferSize(), writeOptions);
                 /*
-                 * It is not enough to wrap the call to Streams#copy, we have to wrap the privileged calls too; this is because Streams#copy
-                 * is in the stacktrace and is not granted the permissions needed to close and write the channel.
+                 * It is not enough to wrap the call to Streams#copy, we have to wrap the privileged calls too; this is because
+                 * Streams#copy is in the stacktrace and is not granted the permissions needed to close and write the channel.
                  */
                 org.elasticsearch.core.Streams.copy(inputStream, Channels.newOutputStream(new WritableBlobChannel(writeChannel)), buffer);
                 writeChannel.close();
@@ -640,11 +650,11 @@ class GoogleCloudStorageBlobStore implements BlobStore {
         boolean failIfAlreadyExists
     ) throws IOException {
         assert blobSize <= getLargeBlobThresholdInBytes() : "large blob uploads should use the resumable upload method";
-        try {
+        try (var storageRef = client()) {
             final Storage.BlobTargetOption[] targetOptions = failIfAlreadyExists
                 ? new Storage.BlobTargetOption[] { Storage.BlobTargetOption.doesNotExist(), Storage.BlobTargetOption.disableGzipContent() }
                 : new Storage.BlobTargetOption[] { Storage.BlobTargetOption.disableGzipContent() };
-            client().meteredCreate(purpose, blobInfo, buffer, offset, blobSize, targetOptions);
+            storageRef.storage().meteredCreate(purpose, blobInfo, buffer, offset, blobSize, targetOptions);
         } catch (final StorageException se) {
             if (failIfAlreadyExists && se.getCode() == HTTP_PRECON_FAILED) {
                 throw new FileAlreadyExistsException(blobInfo.getBlobId().getName(), null, se.getMessage());
@@ -686,7 +696,11 @@ class GoogleCloudStorageBlobStore implements BlobStore {
         if (storageClass != null) {
             createRequestBuilder.storageClass(storageClass);
         }
-        final String uploadId = client().meteredCreateMultipartUpload(purpose, createRequestBuilder.build()).uploadId();
+
+        final String uploadId;
+        try (var storageRef = client()) {
+            uploadId = storageRef.storage().meteredCreateMultipartUpload(purpose, createRequestBuilder.build()).uploadId();
+        }
 
         boolean succeeded = false;
         try {
@@ -702,35 +716,35 @@ class GoogleCloudStorageBlobStore implements BlobStore {
                         .uploadId(uploadId)
                         .partNumber(partNum + 1)
                         .build();
-                    try (var stream = provider.apply(offset, partSize)) {
+                    try (var stream = provider.apply(offset, partSize); var storageRef = client()) {
                         final byte[] partBytes = stream.readNBytes(Math.toIntExact(partSize));
-                        final var partResponse = client().meteredUploadPart(
-                            purpose,
-                            partRequest,
-                            RequestBody.of(ByteBuffer.wrap(partBytes))
-                        );
+                        final var partResponse = storageRef.storage()
+                            .meteredUploadPart(purpose, partRequest, RequestBody.of(ByteBuffer.wrap(partBytes)));
                         completedParts[partNum] = CompletedPart.builder().partNumber(partNum + 1).eTag(partResponse.eTag()).build();
                     }
                 }
             );
-
-            client().meteredCompleteMultipartUpload(
-                purpose,
-                CompleteMultipartUploadRequest.builder()
-                    .bucket(bucketName)
-                    .key(blobName)
-                    .uploadId(uploadId)
-                    .multipartUpload(CompletedMultipartUpload.builder().parts(List.of(completedParts)).build())
-                    .build()
-            );
+            try (var storageRef = client()) {
+                storageRef.storage()
+                    .meteredCompleteMultipartUpload(
+                        purpose,
+                        CompleteMultipartUploadRequest.builder()
+                            .bucket(bucketName)
+                            .key(blobName)
+                            .uploadId(uploadId)
+                            .multipartUpload(CompletedMultipartUpload.builder().parts(List.of(completedParts)).build())
+                            .build()
+                    );
+            }
             succeeded = true;
         } finally {
             if (succeeded == false) {
-                try {
-                    client().meteredAbortMultipartUpload(
-                        purpose,
-                        AbortMultipartUploadRequest.builder().bucket(bucketName).key(blobName).uploadId(uploadId).build()
-                    );
+                try (var storageRef = client()) {
+                    storageRef.storage()
+                        .meteredAbortMultipartUpload(
+                            purpose,
+                            AbortMultipartUploadRequest.builder().bucket(bucketName).key(blobName).uploadId(uploadId).build()
+                        );
                 } catch (Exception e) {
                     logger.warn(() -> format("Failed to abort multipart upload [%s] for blob [%s]", uploadId, blobName), e);
                 }
@@ -746,29 +760,32 @@ class GoogleCloudStorageBlobStore implements BlobStore {
      */
     DeleteResult deleteDirectory(OperationPurpose purpose, String pathStr) throws IOException {
         DeleteResult deleteResult = DeleteResult.ZERO;
-        MeteredStorage.MeteredBlobPage meteredPage = client().meteredList(purpose, bucketName, BlobListOption.prefix(pathStr), LIST_FIELDS);
-        do {
-            final AtomicLong blobsDeleted = new AtomicLong(0L);
-            final AtomicLong bytesDeleted = new AtomicLong(0L);
-            var blobs = meteredPage.getValues().iterator();
-            deleteBlobs(purpose, new Iterator<>() {
-                @Override
-                public boolean hasNext() {
-                    return blobs.hasNext();
-                }
+        try (var storageRef = client()) {
+            MeteredStorage.MeteredBlobPage meteredPage = storageRef.storage()
+                .meteredList(purpose, bucketName, BlobListOption.prefix(pathStr), LIST_FIELDS);
+            do {
+                final AtomicLong blobsDeleted = new AtomicLong(0L);
+                final AtomicLong bytesDeleted = new AtomicLong(0L);
+                var blobs = meteredPage.getValues().iterator();
+                deleteBlobs(purpose, new Iterator<>() {
+                    @Override
+                    public boolean hasNext() {
+                        return blobs.hasNext();
+                    }
 
-                @Override
-                public String next() {
-                    final Blob next = blobs.next();
-                    blobsDeleted.incrementAndGet();
-                    bytesDeleted.addAndGet(next.getSize());
-                    return next.getName();
-                }
-            });
-            deleteResult = deleteResult.add(blobsDeleted.get(), bytesDeleted.get());
-            meteredPage = meteredPage.getNextPage();
-        } while (meteredPage != null);
-        return deleteResult;
+                    @Override
+                    public String next() {
+                        final Blob next = blobs.next();
+                        blobsDeleted.incrementAndGet();
+                        bytesDeleted.addAndGet(next.getSize());
+                        return next.getName();
+                    }
+                });
+                deleteResult = deleteResult.add(blobsDeleted.get(), bytesDeleted.get());
+                meteredPage = meteredPage.getNextPage();
+            } while (meteredPage != null);
+            return deleteResult;
+        }
     }
 
     private static String buildKey(String keyPath, String s) {
@@ -818,7 +835,11 @@ class GoogleCloudStorageBlobStore implements BlobStore {
 
     OptionalBytesReference getRegister(OperationPurpose purpose, String blobName, String container, String key) throws IOException {
         final var blobId = BlobId.of(bucketName, blobName);
-        try (var meteredReadChannel = client().meteredReader(purpose, blobId); var stream = Channels.newInputStream(meteredReadChannel)) {
+        try (
+            var storageRef = client();
+            var meteredReadChannel = storageRef.storage().meteredReader(purpose, blobId);
+            var stream = Channels.newInputStream(meteredReadChannel)
+        ) {
             return OptionalBytesReference.of(BlobContainerUtils.getRegisterUsingConsistentRead(stream, container, key));
         } catch (Exception e) {
             final var serviceException = unwrapServiceException(e);
@@ -842,82 +863,85 @@ class GoogleCloudStorageBlobStore implements BlobStore {
     ) throws IOException {
         BlobContainerUtils.ensureValidRegisterContent(updated);
 
-        final var blobId = BlobId.of(bucketName, blobName);
-        final var blob = client().meteredGet(purpose, blobId);
-        final long generation;
+        try (var storageRef = client()) {
+            final var blobId = BlobId.of(bucketName, blobName);
+            final var blob = storageRef.storage().meteredGet(purpose, blobId);
+            final long generation;
 
-        if (blob == null || blob.getGeneration() == null) {
-            if (expected.length() != 0) {
-                return OptionalBytesReference.EMPTY;
-            }
-            generation = 0L;
-        } else {
-            generation = blob.getGeneration();
-            try (
-                var stream = Channels.newInputStream(
-                    client().meteredReader(purpose, blobId, Storage.BlobSourceOption.generationMatch(generation))
-                )
-            ) {
-                final var witness = BlobContainerUtils.getRegisterUsingConsistentRead(stream, container, key);
-                if (witness.equals(expected) == false) {
-                    return OptionalBytesReference.of(witness);
+            if (blob == null || blob.getGeneration() == null) {
+                if (expected.length() != 0) {
+                    return OptionalBytesReference.EMPTY;
                 }
-            } catch (Exception e) {
-                final var serviceException = unwrapServiceException(e);
-                if (serviceException != null) {
-                    final var statusCode = serviceException.getCode();
-                    if (statusCode == RestStatus.NOT_FOUND.getStatus()) {
-                        return expected.length() == 0 ? OptionalBytesReference.MISSING : OptionalBytesReference.EMPTY;
-                    } else if (statusCode == RestStatus.PRECONDITION_FAILED.getStatus()) {
-                        return OptionalBytesReference.MISSING;
+                generation = 0L;
+            } else {
+                generation = blob.getGeneration();
+                try (
+                    var stream = Channels.newInputStream(
+                        storageRef.storage().meteredReader(purpose, blobId, Storage.BlobSourceOption.generationMatch(generation))
+                    )
+                ) {
+                    final var witness = BlobContainerUtils.getRegisterUsingConsistentRead(stream, container, key);
+                    if (witness.equals(expected) == false) {
+                        return OptionalBytesReference.of(witness);
                     }
-                }
-                throw e;
-            }
-        }
-
-        final var blobInfo = applyStorageClass(
-            BlobInfo.newBuilder(BlobId.of(bucketName, blobName, generation))
-                .setMd5(Base64.getEncoder().encodeToString(MessageDigests.digest(updated, MessageDigests.md5()))),
-            purpose
-        ).build();
-        final var bytesRef = updated.toBytesRef();
-
-        final Iterator<TimeValue> retries = casBackoffPolicy.iterator();
-        BaseServiceException finalException = null;
-        while (true) {
-            try {
-                client().meteredCreate(
-                    purpose,
-                    blobInfo,
-                    bytesRef.bytes,
-                    bytesRef.offset,
-                    bytesRef.length,
-                    Storage.BlobTargetOption.generationMatch(),
-                    Storage.BlobTargetOption.disableGzipContent()
-                );
-                return OptionalBytesReference.of(expected);
-            } catch (Exception e) {
-                final var serviceException = unwrapServiceException(e);
-                if (serviceException == null) {
+                } catch (Exception e) {
+                    final var serviceException = unwrapServiceException(e);
+                    if (serviceException != null) {
+                        final var statusCode = serviceException.getCode();
+                        if (statusCode == RestStatus.NOT_FOUND.getStatus()) {
+                            return expected.length() == 0 ? OptionalBytesReference.MISSING : OptionalBytesReference.EMPTY;
+                        } else if (statusCode == RestStatus.PRECONDITION_FAILED.getStatus()) {
+                            return OptionalBytesReference.MISSING;
+                        }
+                    }
                     throw e;
                 }
-                final var statusCode = serviceException.getCode();
-                if (statusCode == RestStatus.PRECONDITION_FAILED.getStatus()) {
-                    return OptionalBytesReference.MISSING;
-                }
-                if (statusCode == TOO_MANY_REQUESTS.getStatus()) {
-                    finalException = ExceptionsHelper.useOrSuppress(finalException, serviceException);
-                    if (retries.hasNext()) {
-                        try {
-                            // noinspection BusyWait
-                            Thread.sleep(retries.next().millis());
-                        } catch (InterruptedException iex) {
-                            Thread.currentThread().interrupt();
-                            finalException.addSuppressed(iex);
+            }
+
+            final var blobInfo = applyStorageClass(
+                BlobInfo.newBuilder(BlobId.of(bucketName, blobName, generation))
+                    .setMd5(Base64.getEncoder().encodeToString(MessageDigests.digest(updated, MessageDigests.md5()))),
+                purpose
+            ).build();
+            final var bytesRef = updated.toBytesRef();
+
+            final Iterator<TimeValue> retries = casBackoffPolicy.iterator();
+            BaseServiceException finalException = null;
+            while (true) {
+                try {
+                    storageRef.storage()
+                        .meteredCreate(
+                            purpose,
+                            blobInfo,
+                            bytesRef.bytes,
+                            bytesRef.offset,
+                            bytesRef.length,
+                            Storage.BlobTargetOption.generationMatch(),
+                            Storage.BlobTargetOption.disableGzipContent()
+                        );
+                    return OptionalBytesReference.of(expected);
+                } catch (Exception e) {
+                    final var serviceException = unwrapServiceException(e);
+                    if (serviceException == null) {
+                        throw e;
+                    }
+                    final var statusCode = serviceException.getCode();
+                    if (statusCode == RestStatus.PRECONDITION_FAILED.getStatus()) {
+                        return OptionalBytesReference.MISSING;
+                    }
+                    if (statusCode == TOO_MANY_REQUESTS.getStatus()) {
+                        finalException = ExceptionsHelper.useOrSuppress(finalException, serviceException);
+                        if (retries.hasNext()) {
+                            try {
+                                // noinspection BusyWait
+                                Thread.sleep(retries.next().millis());
+                            } catch (InterruptedException iex) {
+                                Thread.currentThread().interrupt();
+                                finalException.addSuppressed(iex);
+                            }
+                        } else {
+                            throw finalException;
                         }
-                    } else {
-                        throw finalException;
                     }
                 }
             }
@@ -965,59 +989,61 @@ class GoogleCloudStorageBlobStore implements BlobStore {
 
         final var batchResults = new ArrayList<DeleteResult>(MAX_DELETES_PER_BATCH);
         final var batchFailures = new ArrayList<DeleteFailure>(MAX_DELETES_PER_BATCH);
+
         while (blobNames.hasNext() || batchFailures.isEmpty() == false) {
+            try (var storageRef = client()) {
+                // create a new batch from failed and new items, failed first
+                final var batch = storageRef.storage().batch();
+                for (var failure : batchFailures) {
+                    batchResults.add(new DeleteResult(failure.blobId, batch.delete(failure.blobId)));
+                }
+                batchFailures.clear();
+                while (blobNames.hasNext() && batchResults.size() < MAX_DELETES_PER_BATCH) {
+                    final var blobId = BlobId.of(bucketName, blobNames.next());
+                    batchResults.add(new DeleteResult(blobId, batch.delete(blobId)));
+                }
 
-            // create a new batch from failed and new items, failed first
-            final var batch = client().batch();
-            for (var failure : batchFailures) {
-                batchResults.add(new DeleteResult(failure.blobId, batch.delete(failure.blobId)));
-            }
-            batchFailures.clear();
-            while (blobNames.hasNext() && batchResults.size() < MAX_DELETES_PER_BATCH) {
-                final var blobId = BlobId.of(bucketName, blobNames.next());
-                batchResults.add(new DeleteResult(blobId, batch.delete(blobId)));
-            }
-
-            // The whole batch request uses GCS client's retry logic, but individual item failures are not retried.
-            // Collect all retryable failures or terminate on non-retryable error.
-            try {
-                batch.submit();
-            } catch (Exception e) {
-                throw new IOException("Failed to execute batch", e);
-            }
-            StorageException nonRetryableException = null;
-            for (var deleteResult : batchResults) {
+                // The whole batch request uses GCS client's retry logic, but individual item failures are not retried.
+                // Collect all retryable failures or terminate on non-retryable error.
                 try {
-                    deleteResult.result.get();
-                } catch (StorageException e) {
-                    final var errCode = e.getCode();
-                    batchFailures.add(new DeleteFailure(deleteResult.blobId, e.getCode()));
-                    if (nonRetryableException == null && isRetryErrCode(errCode) == false) {
-                        nonRetryableException = e;
+                    batch.submit();
+                } catch (Exception e) {
+                    throw new IOException("Failed to execute batch", e);
+                }
+                StorageException nonRetryableException = null;
+                for (var deleteResult : batchResults) {
+                    try {
+                        deleteResult.result.get();
+                    } catch (StorageException e) {
+                        final var errCode = e.getCode();
+                        batchFailures.add(new DeleteFailure(deleteResult.blobId, e.getCode()));
+                        if (nonRetryableException == null && isRetryErrCode(errCode) == false) {
+                            nonRetryableException = e;
+                        }
                     }
                 }
-            }
-            if (nonRetryableException != null) {
-                throw new IOException(
-                    "One or more batch items failed, non-retryable exception; all batch failures: " + batchFailures,
-                    nonRetryableException
-                );
-            }
-            batchResults.clear();
-
-            // Delete single item using GCS client's retry logic.
-            // It should provide enough back-off before trying next batch.
-            if (batchFailures.isEmpty() == false) {
-                final var retryBlobId = batchFailures.getLast().blobId;
-                try {
-                    client().delete(purpose, retryBlobId);
-                    // remaining items go into the next batch
-                    batchFailures.removeLast();
-                } catch (StorageException e) {
+                if (nonRetryableException != null) {
                     throw new IOException(
-                        "Failed to retry single batch item, blobId=" + retryBlobId + "; all batch failures: " + batchFailures,
-                        e
+                        "One or more batch items failed, non-retryable exception; all batch failures: " + batchFailures,
+                        nonRetryableException
                     );
+                }
+                batchResults.clear();
+
+                // Delete single item using GCS client's retry logic.
+                // It should provide enough back-off before trying next batch.
+                if (batchFailures.isEmpty() == false) {
+                    final var retryBlobId = batchFailures.getLast().blobId;
+                    try {
+                        storageRef.storage().delete(purpose, retryBlobId);
+                        // remaining items go into the next batch
+                        batchFailures.removeLast();
+                    } catch (StorageException e) {
+                        throw new IOException(
+                            "Failed to retry single batch item, blobId=" + retryBlobId + "; all batch failures: " + batchFailures,
+                            e
+                        );
+                    }
                 }
             }
         }

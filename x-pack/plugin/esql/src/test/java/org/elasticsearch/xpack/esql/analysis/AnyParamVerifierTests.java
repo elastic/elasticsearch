@@ -11,7 +11,6 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VerificationException;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -22,7 +21,6 @@ import org.elasticsearch.xpack.esql.parser.QueryParams;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
-import org.junit.BeforeClass;
 
 import java.util.ArrayList;
 import java.util.BitSet;
@@ -45,11 +43,6 @@ import static org.hamcrest.Matchers.not;
 public class AnyParamVerifierTests extends ESTestCase {
 
     private static final String ANY = QuerySettings.PARAM_ANY_VALUE_DEFAULT;
-
-    @BeforeClass
-    public static void requireAnyParam() {
-        assumeTrue("requires the Any query parameter", EsqlCapabilities.Cap.PARAM_ANY_VALUE.isEnabled());
-    }
 
     @Override
     protected List<String> filteredWarnings() {

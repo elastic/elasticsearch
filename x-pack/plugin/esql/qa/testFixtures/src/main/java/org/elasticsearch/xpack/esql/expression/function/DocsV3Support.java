@@ -1403,9 +1403,10 @@ public abstract class DocsV3Support {
 
         /**
          * Settings that joined the {@code settings} object of the request body after it was introduced, which is the
-         * version they are tagged with instead. {@code unmapped_fields} was {@code SET}-only until 9.7.
+         * version they are tagged with instead. {@code unmapped_fields} was {@code SET}-only until 9.7, and {@code param_any_value}
+         * has been in the request body since it was released, in 9.7.
          */
-        private static final Map<String, String> BODY_STACK_SINCE_OVERRIDES = Map.of("unmapped_fields", "9.7");
+        private static final Map<String, String> BODY_STACK_SINCE_OVERRIDES = Map.of("unmapped_fields", "9.7", "param_any_value", "9.7");
 
         private final QuerySettingDef<?> setting;
 

@@ -2869,30 +2869,43 @@ public abstract class Engine implements Closeable {
         EngineConfig engineConfig
     ) {
         if (Assertions.ENABLED) {
-            referenceManager.addListener(new AssertRefreshListenerHoldsEngineReadLock(engineConfig.getEngineResetLock()));
+            referenceManager.addListener(new AssertRefreshListenerHoldsEngineLock(engineConfig.getEngineResetLock()));
         }
         return referenceManager;
     }
 
+    protected static List<ReferenceManager.RefreshListener> wrapForAssertions(
+        List<ReferenceManager.RefreshListener> listeners,
+        EngineConfig engineConfig
+    ) {
+        if (Assertions.ENABLED) {
+            final var wrapped = new ArrayList<ReferenceManager.RefreshListener>(listeners.size() + 1);
+            wrapped.add(new AssertRefreshListenerHoldsEngineLock(engineConfig.getEngineResetLock()));
+            wrapped.addAll(listeners);
+            return Collections.unmodifiableList(wrapped);
+        }
+        return listeners;
+    }
+
     /**
-     * RefreshListener that asserts that the engine read lock is held by the thread refreshing the reference.
+     * RefreshListener that asserts that the engine reset lock (read or write) is held by the thread refreshing the reference.
      */
-    private static class AssertRefreshListenerHoldsEngineReadLock implements ReferenceManager.RefreshListener {
+    private static class AssertRefreshListenerHoldsEngineLock implements ReferenceManager.RefreshListener {
 
         private final EngineResetLock engineLock;
 
-        private AssertRefreshListenerHoldsEngineReadLock(EngineResetLock engineLock) {
+        private AssertRefreshListenerHoldsEngineLock(EngineResetLock engineLock) {
             this.engineLock = Objects.requireNonNull(engineLock);
         }
 
         @Override
         public void beforeRefresh() throws IOException {
-            assert engineLock.isReadLockedByCurrentThread() : Thread.currentThread();
+            assert engineLock.isReadLockedByCurrentThread() || engineLock.isWriteLockedByCurrentThread() : Thread.currentThread();
         }
 
         @Override
         public void afterRefresh(boolean didRefresh) throws IOException {
-            assert engineLock.isReadLockedByCurrentThread() : Thread.currentThread();
+            assert engineLock.isReadLockedByCurrentThread() || engineLock.isWriteLockedByCurrentThread() : Thread.currentThread();
         }
     }
 }

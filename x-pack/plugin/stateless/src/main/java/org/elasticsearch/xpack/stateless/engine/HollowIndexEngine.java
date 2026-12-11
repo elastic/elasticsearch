@@ -103,8 +103,8 @@ public class HollowIndexEngine extends Engine {
 
         this.statelessCommitService = statelessCommitService;
         this.hollowShardsService = hollowShardsService;
-        this.externalRefreshListeners = config.getExternalRefreshListener();
-        this.internalRefreshListeners = config.getInternalRefreshListener();
+        this.externalRefreshListeners = wrapForAssertions(config.getExternalRefreshListener(), config);
+        this.internalRefreshListeners = wrapForAssertions(config.getInternalRefreshListener(), config);
 
         try {
             store.incRef();

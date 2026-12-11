@@ -1,0 +1,5 @@
+area: CRUD
+issues: []
+pr: 168207
+summary: Don't keep the update source map during the bulk
+type: bug

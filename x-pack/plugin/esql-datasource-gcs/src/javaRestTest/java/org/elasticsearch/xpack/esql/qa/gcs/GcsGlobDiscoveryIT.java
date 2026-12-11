@@ -79,7 +79,7 @@ public class GcsGlobDiscoveryIT extends ESTestCase {
 
     private static void uploadTestBlob(String key, byte[] content) {
         BlobInfo blobInfo = BlobInfo.newBuilder(BUCKET, key).build();
-        storage.create(blobInfo, content);
+        storage.create(blobInfo, content, Storage.BlobTargetOption.disableGzipContent());
     }
 
     @AfterClass

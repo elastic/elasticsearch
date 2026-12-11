@@ -11,6 +11,7 @@ import org.apache.lucene.document.LongPoint;
 import org.apache.lucene.index.DocValuesSkipper;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.IndexReader;
+import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.PointValues;
 import org.apache.lucene.index.ReaderUtil;
@@ -282,7 +283,7 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
     private PerShardCollector perShardCollector;
 
     /**
-     * The field of the first sort key, which skips the shards that can't beat the bound, or {@code null}.
+     * The field of the first sort key, which skips the shards and segments that can't beat the bound, or {@code null}.
      */
     @Nullable
     private final String boundField;
@@ -291,6 +292,21 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
     @Nullable
     private final SharedSortBound sortBound;
     private boolean skipCurrentShard;
+
+    /**
+     * The resolution of the sort field in the current shard, or {@code null} if the operator doesn't share the bound with
+     * it. Only date fields share it.
+     */
+    @Nullable
+    private DateFieldMapper.Resolution boundResolution;
+    /**
+     * The segment whose point value range is cached in {@link #boundLeafRange}.
+     */
+    private LeafReaderContext boundLeaf;
+    @Nullable
+    private long[] boundLeafRange;
+    @Nullable
+    private BlockSkipper blockSkipper;
 
     public LuceneTopNSourceOperator(
         IndexedByShardId<? extends ShardContext> contexts,
@@ -402,15 +418,22 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
 
             try {
                 if (perShardCollector == null || perShardCollector.shardContext.index() != scorer.shardContext().index()) {
-                    perShardCollector = perShardCollectorProvider.newPerShardCollector(scorer.shardContext());
+                    boundResolution = sortBound == null ? null : resolution(scorer.shardContext());
+                    perShardCollector = perShardCollectorProvider.newPerShardCollector(scorer.shardContext(), boundResolution != null);
                     skipCurrentShard = cannotBeatBound(scorer.shardContext());
                 }
-                if (skipCurrentShard) {
-                    // Collects nothing, so the shard emits like a shard without matches
+                Long bound = skipCurrentShard || boundResolution == null
+                    ? null
+                    : sortBound.bound(boundField, boundAscending, boundResolution);
+                if (skipCurrentShard || canSkipPointSegment(scorer.shardContext(), scorer.leafReaderContext(), bound)) {
                     scorer.markAsDone();
                 } else {
-                    var leafCollector = perShardCollector.getLeafCollector(scorer.leafReaderContext());
-                    scorer.scoreNextRange(leafCollector, scorer.leafReaderContext().reader().getLiveDocs(), NUM_DOCS_INTERVAL);
+                    int numDocs = skipBlocks(scorer, bound);
+                    if (scorer.isDone() == false) {
+                        var leafCollector = perShardCollector.getLeafCollector(scorer.leafReaderContext());
+                        scorer.scoreNextRange(leafCollector, scorer.leafReaderContext().reader().getLiveDocs(), numDocs);
+                        offerBottom(perShardCollector);
+                    }
                 }
             } catch (CollectionTerminatedException cte) {
                 // Lucene terminated early the collection (doing topN for an index that's sorted and the topN uses the same sorting)
@@ -421,6 +444,7 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
             driverContext.checkForEarlyTermination();
 
             if (scorer.isDone()) {
+                blockSkipper = null;
                 var nextScorer = getCurrentOrLoadNextScorer();
                 if (nextScorer != null && nextScorer.shardContext().index() != scorer.shardContext().index()) {
                     startEmitting();
@@ -564,6 +588,7 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
 
     @Override
     protected void additionalClose() {
+        blockSkipper = null;
         Releasables.close(() -> driverContext.breaker().addWithoutBreaking(-reserveSize()));
     }
 
@@ -586,22 +611,57 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
     }
 
     /**
+     * Offers the first sort key of the bottom of the collector's queue, once it is full, to the shared bound. The rows of
+     * the queue only get better, so the bound holds for the top N the operator emits.
+     */
+    private void offerBottom(PerShardCollector collector) {
+        // Documents without a value sort with the extreme values, which aren't a bound
+        if (collector.bottomValue() instanceof Long value && value != Long.MIN_VALUE && value != Long.MAX_VALUE) {
+            sortBound.offer(boundField, boundAscending, boundResolution, value);
+        }
+    }
+
+    /**
+     * Uses points to prune a whole segment. Segments with a doc values skipper are pruned by {@link #skipBlocks}.
+     */
+    private boolean canSkipPointSegment(ShardContext shardContext, LeafReaderContext leaf, @Nullable Long bound) throws IOException {
+        if (bound == null) {
+            return false;
+        }
+        if (boundLeaf != leaf) {
+            DateFieldMapper.DateFieldType fieldType = (DateFieldMapper.DateFieldType) shardContext.fieldType(boundField);
+            boundLeaf = leaf;
+            boundLeafRange = fieldType.indexType().hasPoints() ? valueRange(fieldType, leaf.reader()) : null;
+        }
+        return boundLeafRange != null && SharedSortBound.canSkip(boundAscending, boundLeafRange[0], boundLeafRange[1], bound);
+    }
+
+    /**
      * Whether no value of the sort field in the shard can beat the shared bound.
      */
     private boolean cannotBeatBound(ShardContext shardContext) throws IOException {
-        if (sortBound == null || (shardContext.fieldType(boundField) instanceof DateFieldMapper.DateFieldType) == false) {
+        if (boundResolution == null) {
             return false;
         }
         DateFieldMapper.DateFieldType fieldType = (DateFieldMapper.DateFieldType) shardContext.fieldType(boundField);
+        long[] range = valueRange(fieldType, shardContext.searcher().getIndexReader());
+        return range != null && sortBound.canSkip(boundField, boundAscending, boundResolution, range[0], range[1]);
+    }
+
+    /**
+     * The smallest and largest value of the sort field in {@code reader}, or {@code null} if documents without a value
+     * could beat a bound or the range is unknown.
+     */
+    @Nullable
+    private long[] valueRange(DateFieldMapper.DateFieldType fieldType, IndexReader reader) throws IOException {
         // An alias resolves to the field that holds the statistics
         String name = fieldType.name();
-        IndexReader reader = shardContext.searcher().getIndexReader();
         long min;
         long max;
         if (fieldType.indexType().hasPoints()) {
             // Documents without a value beat any bound when they sort first
             if (boundMissingFirst && PointValues.getDocCount(reader, name) != reader.maxDoc()) {
-                return false;
+                return null;
             }
             byte[] minPacked = PointValues.getMinPackedValue(reader, name);
             byte[] maxPacked = PointValues.getMaxPackedValue(reader, name);
@@ -610,15 +670,15 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
             max = maxPacked == null ? Long.MIN_VALUE : LongPoint.decodeDimension(maxPacked, 0);
         } else if (fieldType.indexType().hasDocValuesSkipper()) {
             if (boundMissingFirst && DocValuesSkipper.globalDocCount(reader, name) != reader.maxDoc()) {
-                return false;
+                return null;
             }
             // Unknown bounds come back as the widest range
             min = DocValuesSkipper.globalMinValue(reader, name);
             max = DocValuesSkipper.globalMaxValue(reader, name);
         } else {
-            return false;
+            return null;
         }
-        return sortBound.canSkip(boundField, boundAscending, fieldType.resolution(), min, max);
+        return new long[] { min, max };
     }
 
     @Nullable
@@ -629,6 +689,70 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
     private long reserveSize() {
         long perRowSize = FIELD_DOC_SIZE + estimatedPerRowSortSize;
         return limit * perRowSize;
+    }
+
+    private int skipBlocks(LuceneScorer scorer, @Nullable Long bound) throws IOException {
+        if (bound == null) {
+            return NUM_DOCS_INTERVAL;
+        }
+        if (blockSkipper == null || blockSkipper.matches(scorer) == false) {
+            String field = scorer.shardContext().fieldType(boundField).name();
+            if (boundMissingFirst == false && scorer.leafReaderContext().reader().getFieldInfos().fieldInfo(field) == null) {
+                // All documents in the segment sort behind the bound.
+                scorer.markAsDone();
+                return 0;
+            }
+            blockSkipper = new BlockSkipper(scorer, field, boundMissingFirst);
+        }
+        return blockSkipper.skip(boundAscending ? Long.MIN_VALUE : bound, boundAscending ? bound : Long.MAX_VALUE, NUM_DOCS_INTERVAL);
+    }
+
+    private static final class BlockSkipper {
+        private final LuceneScorer scorer;
+        private final Thread thread = Thread.currentThread();
+        @Nullable
+        private final DocValuesSkipper skipper;
+
+        BlockSkipper(LuceneScorer scorer, String field, boolean missingFirst) throws IOException {
+            this.scorer = scorer;
+            LeafReader reader = scorer.leafReaderContext().reader();
+            var newSkipper = reader.getDocValuesSkipper(field);
+            if (newSkipper == null || missingFirst && newSkipper.docCount() != reader.maxDoc()) {
+                this.skipper = null;
+            } else {
+                this.skipper = newSkipper;
+            }
+        }
+
+        boolean matches(LuceneScorer scorer) {
+            return this.scorer == scorer && thread == Thread.currentThread();
+        }
+
+        /**
+         * Advances the scorer to the next block that may contain a value in the inclusive range.
+         * Returns the number of documents to score, capped at {@code numDocs}, or zero if no block remains.
+         * If block skipping is unavailable, returns {@code numDocs}.
+         */
+        int skip(long minValue, long maxValue, int numDocs) throws IOException {
+            if (skipper == null) {
+                return numDocs;
+            }
+            if (skipper.minValue() > maxValue || skipper.maxValue() < minValue) {
+                scorer.markAsDone();
+                return 0;
+            }
+            if (scorer.position() > skipper.maxDocID(0)) {
+                skipper.advance(scorer.position());
+            }
+            skipper.advance(minValue, maxValue);
+            int firstDoc = skipper.minDocID(0);
+            if (firstDoc == DocIdSetIterator.NO_MORE_DOCS) {
+                scorer.markAsDone();
+                return 0;
+            }
+            scorer.skipTo(firstDoc);
+            return Math.min(numDocs, skipper.maxDocID(0) - scorer.position() + 1);
+        }
     }
 
     static class PerShardCollector {
@@ -650,10 +774,30 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
         private LeafCollector leafCollector;
         private Thread currentThread;
 
-        PerShardCollector(ShardContext shardContext, TopDocsCollector<?> collector, @Nullable SharedScoreBound sharedScoreBound) {
+        /**
+         * Remembers the bottom of the collector's queue, or {@code null} if the collector doesn't share it.
+         */
+        @Nullable
+        private final BottomTracker bottomTracker;
+
+        PerShardCollector(
+            ShardContext shardContext,
+            TopDocsCollector<?> collector,
+            @Nullable SharedScoreBound sharedScoreBound,
+            @Nullable BottomTracker bottomTracker
+        ) {
             this.shardContext = shardContext;
             this.collector = collector;
             this.sharedScoreBound = sharedScoreBound;
+            this.bottomTracker = bottomTracker;
+        }
+
+        /**
+         * The first sort key of the least competitive row of a full queue, or {@code null} while the queue isn't full.
+         */
+        @Nullable
+        Object bottomValue() {
+            return bottomTracker == null ? null : bottomTracker.bottomValue();
         }
 
         /**
@@ -784,6 +928,12 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
      *     not defined. With more sort keys a collector sets the lowest score itself, so ties are still collected and
      *     ordered by the other keys.
      * </p>
+     * <p>
+     *     A collector whose sort starts with a date field can remember the bottom of its queue with a {@link BottomTracker}.
+     *     The operator shares it through the {@link SharedSortBound} of the request, so a driver stops reading a segment
+     *     that can't beat the full queue of another driver. Each driver of a SEGMENT partitioned shard otherwise fills its
+     *     own queue from the segments it reads, even when the newest segment holds the whole top N.
+     * </p>
      */
     static class PerShardCollectorProvider {
         private final int limit;
@@ -814,15 +964,35 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
         }
 
         PerShardCollector newPerShardCollector(ShardContext context) throws IOException {
+            return newPerShardCollector(context, false);
+        }
+
+        /**
+         * @param shareBottom whether the operator shares the bottom of the collector's queue while it collects, so the
+         *                    collector remembers it when it can
+         */
+        PerShardCollector newPerShardCollector(ShardContext context, boolean shareBottom) throws IOException {
             Optional<SortAndFormats> sortAndFormats = context.buildSort(this.sorts);
             if (sortAndFormats.isEmpty()) {
                 throw new IllegalStateException("sorts must not be disabled in TopN");
             }
 
-            TopDocsCollector<?> collector = newTopDocsCollector(sortAndFormats.get().sort);
+            Sort sort = sortAndFormats.get().sort;
+            BottomTracker bottomTracker = null;
+            if (shareBottom && BottomTracker.canTrack(sort, indexSort(context))) {
+                bottomTracker = new BottomTracker(sort.getSort()[0]);
+                sort = bottomTracker.track(sort);
+            }
+            TopDocsCollector<?> collector = newTopDocsCollector(sort);
             // TOP_SCORES is the score mode of the collectors that set a minimum competitive score on their scorer
             boolean skipsByScore = collector.scoreMode() == ScoreMode.TOP_SCORES;
-            return new PerShardCollector(context, collector, skipsByScore ? sharedScoreBound : null);
+            return new PerShardCollector(context, collector, skipsByScore ? sharedScoreBound : null, bottomTracker);
+        }
+
+        @Nullable
+        private static Sort indexSort(ShardContext context) {
+            List<LeafReaderContext> leaves = context.searcher().getIndexReader().leaves();
+            return leaves.isEmpty() ? null : leaves.getFirst().reader().getMetaData().sort();
         }
     }
 }

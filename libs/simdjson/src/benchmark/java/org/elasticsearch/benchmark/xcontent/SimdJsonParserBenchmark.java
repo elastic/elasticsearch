@@ -10,7 +10,11 @@
 package org.elasticsearch.benchmark.xcontent;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.benchmark.internal.BenchmarkLogging;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.routing.IndexRouting;
+import org.elasticsearch.cluster.routing.RoutingExtractor;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.recycler.Recycler;
@@ -19,6 +23,9 @@ import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfEncoder;
+import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.simdjson.SimdJsonParserPool;
 import org.elasticsearch.simdjson.SimdJsonSupport;
 import org.elasticsearch.sourcebatch.LeafSink;
@@ -38,12 +45,14 @@ import org.openjdk.jmh.annotations.Threads;
 import org.openjdk.jmh.annotations.Warmup;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Locale;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 
@@ -73,9 +82,10 @@ import static java.nio.charset.StandardCharsets.UTF_8;
  *   <li>{@code docCount} spans realistic bulk sizes. The small values are the interesting ones for
  *       per-bulk overhead: at 10k documents the per-encoder work is amortized to invisibility,
  *       which is not representative of a typical bulk.</li>
- *   <li>Rows are committed round-robin across {@code shardCount} partitions and each is built
- *       separately, matching {@code BulkBatchEncoders.finalizeBatches}, which calls
- *       {@code buildPartition} once per destination shard on the same encoder.</li>
+ *   <li>Rows are committed across {@code shardCount} partitions, round-robin or, with {@code routing}, to the shard the
+ *       index's routing extractor computes, and each partition is built separately, matching
+ *       {@code BulkBatchEncoders.finalizeBatches}, which calls {@code buildPartition} once per destination shard on the
+ *       same encoder.</li>
  * </ul>
  *
  * <p>Not covered: sources are all zero-offset {@code BytesArray}, whereas bulk items are usually
@@ -104,6 +114,10 @@ import static java.nio.charset.StandardCharsets.UTF_8;
  * # All shapes, single bulk size:
  * ./gradlew :libs:simdjson:benchmark --args "SimdJsonParserBenchmark \
  *   -p shape=analytics,otel_nested,small_sparse,arrays -p docCount=1000"
+ *
+ * # An index routed on a field of the document, so the encoder has a sink:
+ * ./gradlew :libs:simdjson:benchmark --args "SimdJsonParserBenchmark \
+ *   -p routing=none,routing_path -p docCount=1000"
  *
  * # Index fan-out, which is what prices the shared field name table:
  * ../gradlew run --args "org.elasticsearch.benchmark.xcontent.SimdJsonParserBenchmark \
@@ -163,9 +177,23 @@ public class SimdJsonParserBenchmark {
     @Param({ "0" })
     private int escapePercent;
 
+    /**
+     * How the index routes documents. {@code none} routes on the id, so documents are encoded without a sink. With
+     * {@code routing_path} the index has {@code index.routing_path} set to a string field of the shape (see
+     * {@link #setUpRoutingPath}), so each document is encoded with the index's {@link RoutingExtractor} as the sink and
+     * committed to the shard it computes, as {@code BulkBatchEncoders} does. Pass {@code -p routing=none,routing_path} to
+     * compare.
+     */
+    @Param({ "none" })
+    private String routing;
+
     private static final Recycler<BytesRef> RECYCLER = new BytesRefRecycler(new PageCacheRecycler(Settings.EMPTY));
 
     private BytesReference[] docs;
+    /** Per mapping, {@code null} when {@link #routing} is {@code none}. */
+    private IndexRouting[] indexRoutings;
+    /** Per document, {@code null} when {@link #routing} is {@code none}. */
+    private IndexRequest[] requests;
 
     @Setup
     public void setUp() {
@@ -182,8 +210,51 @@ public class SimdJsonParserBenchmark {
             maxLen = Math.max(maxLen, raw.length);
             totalLen += raw.length;
         }
+        switch (routing) {
+            case "none" -> {
+                indexRoutings = null;
+                requests = null;
+            }
+            case "routing_path" -> setUpRoutingPath();
+            default -> throw new IllegalArgumentException("unknown routing: " + routing);
+        }
 
         printSetupSummary(minLen, totalLen / docCount, maxLen);
+    }
+
+    /**
+     * One index per mapping, routed on a string field that every document of the shape has, renamed for the mapping as
+     * {@link #applyMapping} renames it; and a request per document.
+     */
+    private void setUpRoutingPath() {
+        String[] keys = switch (shape) {
+            case "analytics" -> new String[] { "UserID" };
+            case "otel_nested" -> new String[] { "resource", "service.name" };
+            case "small_sparse" -> new String[] { "type" };
+            case "arrays" -> new String[] { "service" };
+            default -> throw new IllegalArgumentException("unknown shape: " + shape);
+        };
+        indexRoutings = new IndexRouting[mappingCount];
+        for (int m = 0; m < mappingCount; m++) {
+            String suffix = m == 0 ? "" : "_m" + m;
+            String path = Arrays.stream(keys).map(key -> key + suffix).collect(Collectors.joining("."));
+            Settings settings = Settings.builder()
+                .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current())
+                .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, shardCount)
+                .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                .put(IndexSettings.MODE.getKey(), IndexMode.LOGSDB)
+                .putList(IndexMetadata.INDEX_ROUTING_PATH.getKey(), path)
+                .build();
+            indexRoutings[m] = IndexRouting.fromIndexMetadata(IndexMetadata.builder(indexName(m)).settings(settings).build());
+        }
+        requests = new IndexRequest[docCount];
+        for (int i = 0; i < docCount; i++) {
+            requests[i] = new IndexRequest(indexName(i % mappingCount)).source(docs[i], XContentType.JSON);
+        }
+    }
+
+    private static String indexName(int mapping) {
+        return "bench-" + mapping;
     }
 
     @SuppressForbidden(
@@ -192,10 +263,11 @@ public class SimdJsonParserBenchmark {
     private void printSetupSummary(int minLen, long avgLen, int maxLen) {
         System.out.printf(
             Locale.ROOT,
-            "[setup] thread=%s shape=%s docCount=%d shardCount=%d mappingCount=%d docSize min=%d avg=%d max=%d "
+            "[setup] thread=%s shape=%s routing=%s docCount=%d shardCount=%d mappingCount=%d docSize min=%d avg=%d max=%d "
                 + "nativeStage1=%s maxSimdDocBytes=%d%n",
             Thread.currentThread().getName(),
             shape,
+            routing,
             docCount,
             shardCount,
             mappingCount,
@@ -224,15 +296,26 @@ public class SimdJsonParserBenchmark {
      */
     private int encodeBulk(boolean allowSimd) throws IOException {
         EscfEncoder[] encoders = new EscfEncoder[mappingCount];
+        RoutingExtractor[] extractors = indexRoutings == null ? null : new RoutingExtractor[mappingCount];
         try {
             for (int m = 0; m < mappingCount; m++) {
                 encoders[m] = new EscfEncoder(RECYCLER, allowSimd);
+                if (extractors != null) {
+                    extractors[m] = indexRoutings[m].newRoutingExtractor();
+                }
             }
 
             for (int i = 0; i < docs.length; i++) {
                 EscfEncoder encoder = encoders[i % mappingCount];
-                encoder.parseToScratch(docs[i], XContentType.JSON, LeafSink.NO_OP);
-                encoder.commitScratchTo(i % shardCount);
+                if (extractors == null) {
+                    encoder.parseToScratch(docs[i], XContentType.JSON, LeafSink.NO_OP);
+                    encoder.commitScratchTo(i % shardCount);
+                } else {
+                    RoutingExtractor extractor = extractors[i % mappingCount];
+                    extractor.reset();
+                    encoder.parseToScratch(docs[i], XContentType.JSON, extractor);
+                    encoder.commitScratchTo(extractor.computeShardId(requests[i]));
+                }
             }
 
             int leafCount = 0;

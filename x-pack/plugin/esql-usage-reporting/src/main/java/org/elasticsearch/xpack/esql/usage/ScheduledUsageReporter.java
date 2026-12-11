@@ -12,12 +12,17 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.xpack.core.esql.QueryMetricsListener.Outcome;
 
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.EnumMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -73,6 +78,18 @@ public final class ScheduledUsageReporter implements UsageReporter {
 
     private final AtomicLong recordsSent = new AtomicLong();
     private final AtomicLong ticksSkipped = new AtomicLong();
+    private final UsageReportingMetrics metrics;
+    /** A refusal repeats at every cycle until someone fixes the identity or the certificate: it is logged once per change. */
+    private final ChangeLogger refusal = new ChangeLogger(logger);
+
+    // Only used by the cycle that holds the permit.
+    /** The cycles that failed in a row, and why the last one did; {@link UsageReportingLogs#REPORTING_FAILING} is logged once. */
+    private int failedCyclesInARow;
+    private String lastFailure = "none";
+    /** The hour of the last summary line, as hours since the epoch; the next one is due when a cycle falls in a later hour. */
+    private long lastSummaryHour;
+    private Instant lastSummaryTime;
+    private UsageReportingMetrics.Totals lastSummaryTotals;
 
     public ScheduledUsageReporter(
         UsageReportingSettings settings,
@@ -82,9 +99,37 @@ public final class ScheduledUsageReporter implements UsageReporter {
         UsagePublisher publisher,
         SourceIdentity identity,
         ThreadPool threadPool,
+        Clock clock,
+        UsageReportingMetrics metrics
+    ) {
+        this(settings, accumulator, builder, store, publisher, identity, threadPool, clock, System::nanoTime, metrics);
+    }
+
+    ScheduledUsageReporter(
+        UsageReportingSettings settings,
+        UsageAccumulator accumulator,
+        UsageRecordBuilder builder,
+        PendingStore store,
+        UsagePublisher publisher,
+        SourceIdentity identity,
+        ThreadPool threadPool,
         Clock clock
     ) {
-        this(settings, accumulator, builder, store, publisher, identity, threadPool, clock, System::nanoTime);
+        this(settings, accumulator, builder, store, publisher, identity, threadPool, clock, System::nanoTime, UsageReportingMetrics.noop());
+    }
+
+    ScheduledUsageReporter(
+        UsageReportingSettings settings,
+        UsageAccumulator accumulator,
+        UsageRecordBuilder builder,
+        PendingStore store,
+        UsagePublisher publisher,
+        SourceIdentity identity,
+        ThreadPool threadPool,
+        Clock clock,
+        LongSupplier relativeNanos
+    ) {
+        this(settings, accumulator, builder, store, publisher, identity, threadPool, clock, relativeNanos, UsageReportingMetrics.noop());
     }
 
     /**
@@ -101,8 +146,10 @@ public final class ScheduledUsageReporter implements UsageReporter {
         SourceIdentity identity,
         ThreadPool threadPool,
         Clock clock,
-        LongSupplier relativeNanos
+        LongSupplier relativeNanos,
+        UsageReportingMetrics metrics
     ) {
+        this.metrics = metrics;
         this.relativeNanos = relativeNanos;
         this.accumulator = accumulator;
         this.builder = builder;
@@ -115,6 +162,13 @@ public final class ScheduledUsageReporter implements UsageReporter {
         this.threadPool = threadPool;
         this.clock = clock;
         this.windowStart = clock.instant().truncatedTo(ChronoUnit.MILLIS);
+        this.lastSummaryHour = hourOf(windowStart);
+        this.lastSummaryTime = windowStart;
+        this.lastSummaryTotals = metrics.totals();
+    }
+
+    private static long hourOf(Instant instant) {
+        return Math.floorDiv(instant.toEpochMilli(), Duration.ofHours(1).toMillis());
     }
 
     @Override
@@ -139,7 +193,17 @@ public final class ScheduledUsageReporter implements UsageReporter {
                 scheduleAfter(now.isAfter(boundary) ? now : boundary);
             } catch (Exception e) {
                 // Typically a thread pool that is shutting down; it must not replace what tick threw.
-                logger.warn("failed to schedule the next usage cycle: usage is not reported until the node restarts", e);
+                logger.error(
+                    "{}",
+                    UsageReportingLogs.line(
+                        UsageReportingLogs.SCHEDULE_FAILED,
+                        "deployment",
+                        identity.deploymentId(),
+                        "detail",
+                        "usage is not reported until the node restarts: " + e
+                    ),
+                    e
+                );
             }
         }
     }
@@ -167,14 +231,20 @@ public final class ScheduledUsageReporter implements UsageReporter {
     public void tick(Instant now) {
         if (cycle.tryAcquire() == false) {
             ticksSkipped.incrementAndGet();
+            metrics.recordCycle(UsageReportingMetrics.CycleResult.SKIPPED);
             logger.debug("skipping the usage cycle of [{}]: the previous one is still running", now);
             return;
         }
         try {
             // A cycle that races with close() must not run after the final flush, when the publisher is about to be closed.
             if (closed.get() == false) {
-                drain(now);
-                publish(() -> closed.get() == false);
+                // Both halves run whatever the first did: the pending records are published even if this period was lost.
+                boolean drained = drain(now);
+                boolean published = publish(() -> closed.get() == false);
+                boolean ok = drained && published;
+                metrics.recordCycle(ok ? UsageReportingMetrics.CycleResult.OK : UsageReportingMetrics.CycleResult.FAILED);
+                trackFailures(ok);
+                summarizeIfDue(now);
             }
         } finally {
             cycle.release();
@@ -183,23 +253,51 @@ public final class ScheduledUsageReporter implements UsageReporter {
 
     /**
      * The first half of a cycle: drains the accumulator and puts the records in the store, before anything is published. A failure is
-     * logged once, and loses that period only.
+     * logged once, and loses that period only. Returns whether nothing failed.
      */
-    private void drain(Instant now) {
-        addToStore(drainRecords(now));
+    private boolean drain(Instant now) {
+        Drained drained = drainRecords(now);
+        return addToStore(drained) && drained.failed() == false;
     }
 
-    /** Adds the records to the store; a failure is logged, and loses them only: the pending records are still published. */
-    private void addToStore(List<UsageRecord> records) {
+    /**
+     * Adds the records to the store; a failure is logged, and loses them only: the pending records are still published. Returns
+     * whether the records were kept.
+     */
+    private boolean addToStore(Drained drained) {
+        List<UsageRecord> records = drained.records();
         if (records.isEmpty()) {
-            return;
+            return true;
         }
         try {
             store.add(records);
+            return true;
         } catch (Exception e) {
-            logger.warn("failed to keep [{}] usage records: they are lost", records.size(), e);
+            metrics.recordDropped(UsageReportingMetrics.DropReason.STORE_FAILURE, records.size());
+            lastFailure = "the store failed to keep the records: " + e;
+            logger.error(
+                "{}",
+                UsageReportingLogs.loss(
+                    UsageReportingLogs.USAGE_LOST,
+                    identity.deploymentId(),
+                    records.stream().map(UsageRecord::usageType).distinct().collect(Collectors.joining(",")),
+                    "store_failure",
+                    records.size(),
+                    records.stream().mapToLong(UsageRecord::quantityMillis).sum(),
+                    UsageReportingLogs.window(drained.start(), drained.end()),
+                    records.stream().map(UsageRecord::id).toList(),
+                    String.valueOf(e)
+                ),
+                e
+            );
+            return false;
         }
     }
+
+    /**
+     * The records of a drain and the window they cover, and whether the drain or the build failed (the records are then empty).
+     */
+    private record Drained(List<UsageRecord> records, boolean failed, Instant start, Instant end) {}
 
     /**
      * Drains the accumulator and builds the records of the window, without putting them in the store; empty if anything failed. The
@@ -210,70 +308,161 @@ public final class ScheduledUsageReporter implements UsageReporter {
      * are taken for a retry and the later one is lost. Scheduled boundaries are already strictly increasing; this only bumps a call
      * that would not be later than the previous drain, which the public {@link #tick} allows.
      */
-    private List<UsageRecord> drainRecords(Instant now) {
-        try {
-            Instant drainTime = now.truncatedTo(ChronoUnit.MILLIS);
-            if (drainTime.isAfter(windowStart) == false) {
-                drainTime = windowStart.plusMillis(1);
-            }
-            UsageSnapshot snapshot = accumulator.drain(drainTime);
-            Duration window = Duration.between(windowStart, drainTime);
-            windowStart = drainTime;
-            return builder.build(snapshot, identity, window, drainTime);
-        } catch (Exception e) {
-            logger.warn("failed to build the usage records of the period ending at [{}]", now, e);
-            return List.of();
+    private Drained drainRecords(Instant now) {
+        Instant drainTime = now.truncatedTo(ChronoUnit.MILLIS);
+        if (drainTime.isAfter(windowStart) == false) {
+            drainTime = windowStart.plusMillis(1);
         }
+        UsageSnapshot snapshot;
+        try {
+            snapshot = accumulator.drain(drainTime);
+        } catch (Exception e) {
+            lastFailure = "the drain of the usage failed: " + e;
+            logger.warn(
+                "{}",
+                UsageReportingLogs.line(
+                    UsageReportingLogs.CYCLE_ERROR,
+                    "deployment",
+                    identity.deploymentId(),
+                    "stage",
+                    "drain",
+                    "detail",
+                    "nothing is lost, the next cycle covers both windows: " + e
+                ),
+                e
+            );
+            return new Drained(List.of(), true, windowStart, drainTime);
+        }
+        Instant start = windowStart;
+        Duration window = Duration.between(start, drainTime);
+        windowStart = drainTime;
+        try {
+            return new Drained(builder.build(snapshot, identity, window, drainTime), false, start, drainTime);
+        } catch (Exception e) {
+            // The sums were reset by the drain: that usage is lost, and only numbers are logged.
+            lastFailure = "the records of the period could not be built: " + e;
+            Map<Outcome, Long> nanos = nanosByOutcome(snapshot);
+            logger.error(
+                "{}",
+                UsageReportingLogs.loss(
+                    UsageReportingLogs.USAGE_LOST,
+                    identity.deploymentId(),
+                    UsageTypes.EXTERNAL_SOURCES_CPU,
+                    "build_failed",
+                    0,
+                    nanos.values().stream().mapToLong(Long::longValue).sum() / 1_000_000L,
+                    UsageReportingLogs.window(start, drainTime),
+                    List.of(),
+                    "drained nanoseconds by outcome " + nanos + ": " + e
+                ),
+                e
+            );
+            return new Drained(List.of(), true, start, drainTime);
+        }
+    }
+
+    private static Map<Outcome, Long> nanosByOutcome(UsageSnapshot snapshot) {
+        Map<Outcome, Long> nanos = new EnumMap<>(Outcome.class);
+        snapshot.byOutcome().forEach((outcome, components) -> nanos.put(outcome, components.totalNanos()));
+        return nanos;
     }
 
     /**
      * The second half of a cycle: publishes what is pending. A failure is logged once and ends the cycle; what was not published stays
-     * in the store to be sent again with the same ids.
+     * in the store to be sent again with the same ids. Returns whether nothing failed.
      */
-    private void publish(BooleanSupplier mayContinue) {
+    private boolean publish(BooleanSupplier mayContinue) {
         try {
-            publishPending(mayContinue);
+            return publishPending(mayContinue);
         } catch (Exception e) {
-            logger.warn("failed to publish usage records: they stay pending", e);
+            lastFailure = "publishing failed: " + e;
+            logger.warn(
+                "{}",
+                UsageReportingLogs.line(
+                    UsageReportingLogs.CYCLE_ERROR,
+                    "deployment",
+                    identity.deploymentId(),
+                    "stage",
+                    "publish",
+                    "detail",
+                    "the records stay pending: " + e
+                ),
+                e
+            );
+            return false;
         }
     }
 
     /**
      * Publishes batches until the store is empty, a failure says to stop, or a batch makes no progress. Progress is measured on the
      * store, not on what the publisher reports, so that a publisher that accepts nothing without a failure, or that names ids the store
-     * does not hold, cannot make this loop ask for the same batch forever.
+     * does not hold, cannot make this loop ask for the same batch forever. Returns whether the publisher reported no retryable or
+     * refusal failure.
      */
-    private void publishPending(BooleanSupplier mayContinue) {
+    private boolean publishPending(BooleanSupplier mayContinue) {
+        boolean ok = true;
         while (true) {
             List<UsageRecord> batch = store.next(batchSize);
             // Asked last, right before the hand-off to the publisher, so that a close or a deadline that came while the batch was read
             // is not missed.
-            if (batch.isEmpty() || mayContinue.getAsBoolean() == false) {
-                return;
+            if (batch.isEmpty()) {
+                return ok;
+            }
+            if (mayContinue.getAsBoolean() == false) {
+                // Records are still pending and the cycle was told to stop (the deadline of the final flush, a close): not a success.
+                lastFailure = "the cycle was stopped while records were still pending";
+                return false;
             }
             int before = store.size();
             PublishResult result = publisher.publish(batch);
             // Only ids of this batch: a record that was not sent cannot have been accepted, whatever the publisher says.
             Set<String> batchIds = Set.copyOf(batch.stream().map(UsageRecord::id).toList());
-            store.acknowledge(result.acceptedIds().stream().filter(batchIds::contains).collect(Collectors.toUnmodifiableSet()));
+            Set<String> accepted = result.acceptedIds().stream().filter(batchIds::contains).collect(Collectors.toUnmodifiableSet());
+            store.acknowledge(accepted);
             recordsSent.addAndGet(before - store.size());
+            metrics.recordSent(batch.stream().filter(record -> accepted.contains(record.id())).toList());
             boolean stop = false;
+            boolean refused = false;
             for (PublishResult.Failure failure : result.failures()) {
                 switch (failure.failureClass()) {
                     case INVALID -> store.drop(idsOf(failure, batchIds), failure.message());
                     case RETRYABLE -> {
                         logger.debug("publishing usage records failed, to be retried: {}", failure.message());
+                        lastFailure = failure.message();
                         stop = true;
+                        ok = false;
                     }
                     case AUTH -> {
-                        // Lasts until someone fixes the identity or the certificate, so it must be visible at the default level.
-                        logger.warn("the Usage API refused the usage records, which stay pending: {}", failure.message());
+                        // Lasts until someone fixes the identity or the certificate, so it must be visible at the default level,
+                        // once: the metrics count every cycle that is refused.
+                        refusal.problem(
+                            ChangeLogger.keyOf(failure.message()),
+                            UsageReportingLogs.line(
+                                UsageReportingLogs.REFUSAL_STARTED,
+                                "deployment",
+                                identity.deploymentId(),
+                                "detail",
+                                failure.message()
+                            )
+                        );
+                        lastFailure = failure.message();
                         stop = true;
+                        refused = true;
+                        ok = false;
                     }
                 }
             }
-            if (stop || store.size() >= before) {
-                return;
+            // Cleared by an answer that accepted something or had no failure: a retryable failure says nothing about the refusal.
+            if (refused == false && (accepted.isEmpty() == false || result.failures().isEmpty())) {
+                refusal.cleared(UsageReportingLogs.line(UsageReportingLogs.REFUSAL_CLEARED, "deployment", identity.deploymentId()));
+            }
+            if (stop) {
+                return ok;
+            }
+            if (store.size() >= before) {
+                // Nothing was removed and no failure said why: the batch stays pending, so this is not a success.
+                lastFailure = "the Usage API accepted none of the records and reported no failure";
+                return false;
             }
         }
     }
@@ -311,8 +500,9 @@ public final class ScheduledUsageReporter implements UsageReporter {
         try {
             acquired = cycle.tryAcquire(flushTimeout.nanos(), TimeUnit.NANOSECONDS);
             if (acquired) {
-                drain(clock.instant());
-                publish(() -> relativeNanos.getAsLong() - deadline < 0);
+                boolean drained = drain(clock.instant());
+                boolean published = publish(() -> relativeNanos.getAsLong() - deadline < 0);
+                metrics.recordCycle(drained && published ? UsageReportingMetrics.CycleResult.OK : UsageReportingMetrics.CycleResult.FAILED);
             }
         } catch (InterruptedException e) {
             interrupted = true;
@@ -323,12 +513,128 @@ public final class ScheduledUsageReporter implements UsageReporter {
             }
         }
         if (interrupted) {
-            logger.warn("usage may be lost: the close was interrupted while it waited to flush, so the final flush did not run");
+            logPendingLoss("flush_interrupted", "the close was interrupted while it waited to flush, so the final flush did not run");
         } else if (acquired == false) {
-            logger.warn("usage may be lost: the cycle that was running did not finish, so the final flush did not run");
+            logPendingLoss("flush_timeout", "the cycle that was running did not finish, so the final flush did not run");
         } else if (store.size() > 0) {
-            logger.warn("usage may be lost: [{}] records are still pending after the final flush", store.size());
+            logPendingLoss("shutdown_pending", "records are still pending after the final flush");
         }
+    }
+
+    /** One ERROR line for the records that are still pending when the node stops: they are lost with the process. */
+    private void logPendingLoss(String reason, String detail) {
+        List<UsageRecord> left = store.next(Integer.MAX_VALUE);
+        // With nothing pending the quantity lost is not known: the usage of the open window may be lost, which is a warning, not a
+        // loss line that an alert would count as zero.
+        String text = left.isEmpty() ? detail + "; the usage of the open window may be lost" : detail;
+        String line = UsageReportingLogs.loss(
+            UsageReportingLogs.USAGE_LOST,
+            identity.deploymentId(),
+            left.stream().map(UsageRecord::usageType).distinct().collect(Collectors.joining(",")),
+            reason,
+            left.size(),
+            left.stream().mapToLong(UsageRecord::quantityMillis).sum(),
+            UsageReportingLogs.windowOf(left),
+            left.stream().map(UsageRecord::id).toList(),
+            text
+        );
+        if (left.isEmpty()) {
+            logger.warn("{}", line);
+        } else {
+            logger.error("{}", line);
+        }
+    }
+
+    /**
+     * Logs {@link UsageReportingLogs#REPORTING_FAILING} when {@link UsageReportingLogs#FAILING_CYCLES} cycles failed in a row, once, and
+     * {@link UsageReportingLogs#REPORTING_RECOVERED} when a cycle succeeds after that. A single failed cycle is not news: the next one
+     * sends the same records again.
+     */
+    private void trackFailures(boolean ok) {
+        if (ok == false) {
+            failedCyclesInARow++;
+            if (failedCyclesInARow == UsageReportingLogs.FAILING_CYCLES) {
+                logger.warn(
+                    "{}",
+                    UsageReportingLogs.line(
+                        UsageReportingLogs.REPORTING_FAILING,
+                        "deployment",
+                        identity.deploymentId(),
+                        "cycles",
+                        failedCyclesInARow,
+                        "detail",
+                        lastFailure
+                    )
+                );
+            }
+            return;
+        }
+        if (failedCyclesInARow >= UsageReportingLogs.FAILING_CYCLES) {
+            logger.info(
+                "{}",
+                UsageReportingLogs.line(
+                    UsageReportingLogs.REPORTING_RECOVERED,
+                    "deployment",
+                    identity.deploymentId(),
+                    "failed_cycles",
+                    failedCyclesInARow
+                )
+            );
+        }
+        failedCyclesInARow = 0;
+    }
+
+    /**
+     * Logs the {@link UsageReportingLogs#SUMMARY} line once an hour, by the first cycle that falls in a later hour than the last
+     * summary (hours of the wall clock, like the boundaries of the cycles). It is what tells that a node is alive and how its counts
+     * compare with what was delivered, without metrics: a node that stops reporting stops writing it. The counts of
+     * records are since the previous summary, the usage in milliseconds is since the node started.
+     */
+    private void summarizeIfDue(Instant now) {
+        long hour = hourOf(now);
+        if (hour < lastSummaryHour) {
+            // The clock stepped back: follow it, or the node would write no summary until the clock catches up.
+            lastSummaryHour = hour;
+            lastSummaryTime = now;
+            return;
+        }
+        if (hour == lastSummaryHour) {
+            return;
+        }
+        UsageReportingMetrics.Totals totals = metrics.totals();
+        Optional<Instant> oldest = store.oldestUsageTimestamp();
+        long oldestAgeMillis = oldest.map(start -> Math.max(0L, Duration.between(start, clock.instant()).toMillis())).orElse(0L);
+        logger.info(
+            "{}",
+            UsageReportingLogs.line(
+                UsageReportingLogs.SUMMARY,
+                "deployment",
+                identity.deploymentId(),
+                "node",
+                identity.nodeId(),
+                "interval_s",
+                Duration.between(lastSummaryTime, now).toSeconds(),
+                "records_sent",
+                totals.sentRecords() - lastSummaryTotals.sentRecords(),
+                "records_pending",
+                store.size(),
+                "oldest_pending_age_ms",
+                oldestAgeMillis,
+                "records_dropped",
+                totals.droppedRecords() - lastSummaryTotals.droppedRecords(),
+                "failed_cycles",
+                failedCyclesInARow,
+                "last_cycle",
+                totals.lastCycle() == null ? "none" : totals.lastCycle().name().toLowerCase(Locale.ROOT),
+                "usage_recorded_ms",
+                totals.recordedMillis(),
+                "usage_sent_ms",
+                totals.sentMillis()
+            )
+        );
+        lastSummaryHour = hour;
+        lastSummaryTime = now;
+        lastSummaryTotals = totals;
     }
 
     long recordsSent() {

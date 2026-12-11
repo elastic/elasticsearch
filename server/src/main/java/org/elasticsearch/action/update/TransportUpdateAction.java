@@ -336,6 +336,15 @@ public class TransportUpdateAction extends HandledTransportAction<UpdateRequest,
                         // doc-values update; both are ReplicatedWriteRequests, and the merged source is taken from the result map so
                         // neither needs to be an IndexRequest here.
                         final ReplicatedWriteRequest<?> updatedRequest = result.action();
+                        final XContentType updatedSourceContentType = result.updateSourceContentType();
+                        // A normal update already serialized the merged source; an in-place doc-values update has none of its own.
+                        final BytesReference indexSourceBytes = updatedRequest instanceof IndexRequest indexRequest
+                            ? indexRequest.source()
+                            : null;
+                        // Retain the merged source map only when extractGetResult needs it: to apply a source filter, or to rebuild
+                        // the response source when there are no serialized bytes (an in-place doc-values update).
+                        final Map<String, Object> updatedSourceAsMap = UpdateHelper.returnsFilteredSource(request)
+                            || indexSourceBytes == null ? result.updatedSourceAsMap() : null;
                         client.bulk(
                             toSingleItemBulkRequest(updatedRequest),
                             unwrappingSingleItemBulkResponse(ActionListener.<DocWriteResponse>wrap(response -> {
@@ -361,11 +370,9 @@ public class TransportUpdateAction extends HandledTransportAction<UpdateRequest,
                                         seqNo,
                                         primaryTerm,
                                         response.getVersion(),
-                                        result.updatedSourceAsMap(),
-                                        result.updateSourceContentType(),
-                                        // A normal update already serialized the merged source; reuse it. An in-place doc-values update
-                                        // has no full-document source of its own, so the bytes are rebuilt from the map.
-                                        updatedRequest instanceof IndexRequest indexRequest ? indexRequest.source() : null
+                                        updatedSourceAsMap,
+                                        updatedSourceContentType,
+                                        indexSourceBytes
                                     )
                                 );
                                 update.setForcedRefresh(response.forcedRefresh());
@@ -375,6 +382,11 @@ public class TransportUpdateAction extends HandledTransportAction<UpdateRequest,
                     }
                     case DELETED -> {
                         DeleteRequest deleteRequest = result.action();
+                        final XContentType deletedSourceContentType = result.updateSourceContentType();
+                        // Only retain the source when the response returns a filtered source.
+                        final Map<String, Object> deletedSourceAsMap = UpdateHelper.returnsFilteredSource(request)
+                            ? result.updatedSourceAsMap()
+                            : null;
                         client.bulk(
                             toSingleItemBulkRequest(deleteRequest),
                             unwrappingSingleItemBulkResponse(ActionListener.<DeleteResponse>wrap(response -> {
@@ -395,8 +407,8 @@ public class TransportUpdateAction extends HandledTransportAction<UpdateRequest,
                                         response.getSeqNo(),
                                         response.getPrimaryTerm(),
                                         response.getVersion(),
-                                        result.updatedSourceAsMap(),
-                                        result.updateSourceContentType(),
+                                        deletedSourceAsMap,
+                                        deletedSourceContentType,
                                         null
                                     )
                                 );

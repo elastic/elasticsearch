@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor.DataSummary;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorFactory;
 import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlDataExtractor;
+import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlResult;
 import org.junit.Before;
 import org.mockito.InOrder;
 import org.mockito.Mockito;
@@ -933,7 +934,7 @@ public class ChunkedDataExtractorTests extends ESTestCase {
 
         DataExtractor.Result result = extractor.next();
 
-        assertThat(result.rowCount(), equalTo(truncated));
+        assertThat(((EsqlResult) result).rowCount(), equalTo(truncated));
         assertThat(result.data().orElseThrow(), equalTo(streams.get(streams.size() - 1)));
         long floorEnd = lengths[lengths.length - 1];
         assertThat(extractor.getIncompleteSearchInterval(), equalTo(Optional.of(new SearchInterval(0L, floorEnd))));
@@ -1000,7 +1001,7 @@ public class ChunkedDataExtractorTests extends ESTestCase {
 
         DataExtractor.Result result = extractor.next();
 
-        assertThat(result.rowCount(), equalTo(500L));
+        assertThat(((EsqlResult) result).rowCount(), equalTo(500L));
         assertThat(result.data().orElseThrow(), equalTo(completeStream));
         assertThat(extractor.getIncompleteSearchInterval(), equalTo(Optional.empty()));
         for (InputStream stream : truncatedStreams) {
@@ -1147,7 +1148,7 @@ public class ChunkedDataExtractorTests extends ESTestCase {
         InputStream truncatedStream = mock(InputStream.class);
         InputStream completeStream = mock(InputStream.class);
         stubTruncatedChunk(0L, chunkEnd, EsqlDataExtractor.INJECTED_ROW_LIMIT, truncatedStream);
-        when(dataExtractorFactory.newExtractor(0L, shrunkEnd)).thenReturn(new StubSubExtractor(new SearchInterval(0L, shrunkEnd)));
+        when(dataExtractorFactory.newExtractor(0L, shrunkEnd)).thenReturn(new StubSubExtractor(new SearchInterval(0L, shrunkEnd), 0L));
         stubTruncatedChunk(shrunkEnd, chunkEnd, 500L, completeStream);
 
         assertThat(extractor.next().data().orElseThrow(), equalTo(completeStream));
@@ -1258,7 +1259,7 @@ public class ChunkedDataExtractorTests extends ESTestCase {
         DataExtractor.Result result = extractor.next();
 
         assertThat(result.data().orElseThrow(), equalTo(completeStream));
-        assertThat(result.rowCount(), equalTo(500L));
+        assertThat(((EsqlResult) result).rowCount(), equalTo(500L));
         verify(truncatedStream).close();
         verify(dataExtractorFactory, times(1)).newExtractor(0L, windowEnd);
         verify(dataExtractorFactory, times(1)).newExtractor(0L, shrunkEnd);
@@ -1295,7 +1296,7 @@ public class ChunkedDataExtractorTests extends ESTestCase {
 
         DataExtractor.Result result = extractor.next();
 
-        assertThat(result.rowCount(), equalTo(rowCount));
+        assertThat(((EsqlResult) result).rowCount(), equalTo(rowCount));
         assertThat(result.data().orElseThrow(), equalTo(stream));
         assertThat(extractor.getIncompleteSearchInterval(), equalTo(Optional.empty()));
         verify(stream, never()).close();
@@ -1320,12 +1321,12 @@ public class ChunkedDataExtractorTests extends ESTestCase {
     }
 
     private void stubChunk(long start, long end, InputStream... streams) {
-        when(dataExtractorFactory.newExtractor(start, end)).thenReturn(new StubSubExtractor(new SearchInterval(start, end), streams));
+        when(dataExtractorFactory.newExtractor(start, end)).thenReturn(new StubSubExtractor(new SearchInterval(start, end), 0L, streams));
     }
 
     private void stubChunkWithSummary(long start, long end, DataSummary summary, InputStream... streams) {
         when(dataExtractorFactory.newExtractor(start, end)).thenReturn(
-            new StubSubExtractor(new SearchInterval(start, end), summary, streams)
+            new StubSubExtractor(new SearchInterval(start, end), summary, 0L, streams)
         );
     }
 
@@ -1491,15 +1492,17 @@ public class ChunkedDataExtractorTests extends ESTestCase {
         private final DataSummary summary;
         private final SearchInterval searchInterval;
         private final List<InputStream> streams = new ArrayList<>();
+        private static final long ROW_COUNT_UNKNOWN = -1L;
+
         private final long rowCount;
         private boolean hasNext = true;
 
         StubSubExtractor(SearchInterval searchInterval, InputStream... streams) {
-            this(searchInterval, null, Result.ROW_COUNT_UNKNOWN, streams);
+            this(searchInterval, null, ROW_COUNT_UNKNOWN, streams);
         }
 
         StubSubExtractor(SearchInterval searchInterval, DataSummary summary, InputStream... streams) {
-            this(searchInterval, summary, Result.ROW_COUNT_UNKNOWN, streams);
+            this(searchInterval, summary, ROW_COUNT_UNKNOWN, streams);
         }
 
         StubSubExtractor(SearchInterval searchInterval, long rowCount, InputStream... streams) {
@@ -1531,9 +1534,15 @@ public class ChunkedDataExtractorTests extends ESTestCase {
         public Result next() {
             if (streams.isEmpty()) {
                 hasNext = false;
-                return new Result(searchInterval, Optional.empty(), List.of());
+                // An exhausted ES|QL extractor reports zero rows. The stored count belongs to the data that was already returned.
+                return rowCount == ROW_COUNT_UNKNOWN
+                    ? new DataResult(searchInterval, Optional.empty(), List.of())
+                    : new EsqlResult(searchInterval, Optional.empty(), List.of(), 0L);
             }
-            return new Result(searchInterval, Optional.of(streams.remove(0)), List.of(), rowCount);
+            InputStream stream = streams.remove(0);
+            return rowCount == ROW_COUNT_UNKNOWN
+                ? new DataResult(searchInterval, Optional.of(stream), List.of())
+                : new EsqlResult(searchInterval, Optional.of(stream), List.of(), rowCount);
         }
 
         @Override
@@ -1572,7 +1581,7 @@ public class ChunkedDataExtractorTests extends ESTestCase {
         @Override
         public Result next() {
             Result base = super.next();
-            return new Result(base.searchInterval(), base.data(), linkedClusterStates);
+            return new DataResult(base.searchInterval(), base.data(), linkedClusterStates);
         }
     }
 

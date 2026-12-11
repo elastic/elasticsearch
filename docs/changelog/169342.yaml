@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169342
+summary: "ESQL:DS: do not serve truncated Parquet string bounds as MIN/MAX"
+type: bug

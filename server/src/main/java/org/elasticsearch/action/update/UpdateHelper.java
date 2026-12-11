@@ -49,7 +49,6 @@ import org.elasticsearch.script.UpdateScript;
 import org.elasticsearch.script.UpsertCtxMap;
 import org.elasticsearch.search.fetch.subphase.FetchSourceContext;
 import org.elasticsearch.search.lookup.Source;
-import org.elasticsearch.search.lookup.SourceFilter;
 import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
@@ -757,6 +756,14 @@ public class UpdateHelper {
     }
 
     /**
+     * Whether the response returns a filtered {@code _source}, which is the only case where {@link #extractGetResult} reads the source
+     * map. Callers use it to decide whether they need to keep the map, so they can't drift from what that method reads.
+     */
+    static boolean returnsFilteredSource(UpdateRequest request) {
+        return request.fetchSource() != null && request.fetchSource().fetchSource() && request.fetchSource().filter() != null;
+    }
+
+    /**
      * Applies {@link UpdateRequest#fetchSource()} to the _source of the updated document to be returned in a update response.
      * // TODO can we pass a Source here rather than Map, XcontentType and BytesReference?
      */
@@ -775,9 +782,8 @@ public class UpdateHelper {
             return null;
         }
         BytesReference sourceFilteredAsBytes = sourceAsBytes;
-        SourceFilter sourceFilter = request.fetchSource().filter();
-        if (sourceFilter != null) {
-            sourceFilteredAsBytes = Source.fromMap(source, sourceContentType).filter(sourceFilter).internalSourceRef();
+        if (returnsFilteredSource(request)) {
+            sourceFilteredAsBytes = Source.fromMap(source, sourceContentType).filter(request.fetchSource().filter()).internalSourceRef();
         } else if (sourceFilteredAsBytes == null && source != null) {
             // Rebuild the source bytes from the merged map when the caller has none, e.g. an in-place doc-values update carries no
             // full-document source of its own.

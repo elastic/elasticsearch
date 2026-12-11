@@ -23,13 +23,17 @@ import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.util.CollectionUtils;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.get.GetResult;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.search.builder.PointInTimeBuilder;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
+import org.elasticsearch.search.query.SearchTimeoutException;
 import org.elasticsearch.xpack.eql.EqlIllegalArgumentException;
 import org.elasticsearch.xpack.eql.action.EqlClusterShards;
+import org.elasticsearch.xpack.eql.action.ExternalPointInTime;
 import org.elasticsearch.xpack.eql.session.EqlSession;
 import org.elasticsearch.xpack.eql.util.SearchHitUtils;
 import org.elasticsearch.xpack.ql.index.IndexResolver;
@@ -38,7 +42,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.Function;
+import java.util.function.Consumer;
 
 import static org.elasticsearch.action.ActionListener.wrap;
 import static org.elasticsearch.index.query.QueryBuilders.termQuery;
@@ -59,6 +63,9 @@ public class PITAwareQueryClient extends BasicQueryClient {
     private List<ShardSearchFailure> pitFailures = List.of();
     private final TimeValue keepAlive;
     private final QueryBuilder filter;
+    private final ExternalPointInTime externalPit;
+    @Nullable
+    private final QueryBuilder externalIndexFilter;
     private List<EqlClusterShards> clusterShards = List.of();
     private Map<String, Set<String>> pitUnavailableShards = Map.of();
 
@@ -66,6 +73,32 @@ public class PITAwareQueryClient extends BasicQueryClient {
         super(eqlSession);
         this.keepAlive = eqlSession.configuration().requestTimeout();
         this.filter = eqlSession.configuration().filter();
+        this.externalPit = eqlSession.configuration().externalPointInTime();
+        if (externalPit != null) {
+            pitId = externalPit.id();
+            externalIndexFilter = indexFilter(externalPit);
+        } else {
+            externalIndexFilter = null;
+        }
+    }
+
+    // the resolved indices, as the pattern's expressions each match on their own: an exclusion such as -logs-old excludes nothing
+    @Nullable
+    static QueryBuilder indexFilter(ExternalPointInTime pit) {
+        if (pit.indices() == null) {
+            throw new EqlIllegalArgumentException("the indices of an external point in time search must be resolved before it runs");
+        }
+        String[] pitIndices = SearchContextId.decodeIndices(pit.id());
+        List<String> searched = new ArrayList<>(pitIndices.length);
+        for (String index : pitIndices) {
+            if (pit.indices().contains(index)) {
+                searched.add(index);
+            }
+        }
+        if (searched.size() == pitIndices.length) {
+            return null;
+        }
+        return searched.size() == 1 ? termQuery(GetResult._INDEX, searched.get(0)) : termsQuery(GetResult._INDEX, searched);
     }
 
     @Override
@@ -81,7 +114,7 @@ public class PITAwareQueryClient extends BasicQueryClient {
     private void searchWithPIT(SearchRequest request, ActionListener<SearchResponse> listener, boolean allowPartialSearchResults) {
         makeRequestPITCompatible(request);
         // get the pid on each response
-        super.search(request, allowPartialSearchResults, pitListener(SearchResponse::pointInTimeId, listener));
+        super.search(request, allowPartialSearchResults, pitListener(r -> updatePitId(sentPitId(request), r.pointInTimeId()), listener));
     }
 
     @Override
@@ -98,19 +131,32 @@ public class PITAwareQueryClient extends BasicQueryClient {
         for (SearchRequest request : search.requests()) {
             makeRequestPITCompatible(request);
         }
+        super.search(search, allowPartialSearchResults, pitListener(r -> {}, listener));
+    }
 
-        // get the pid on each request
-        super.search(search, allowPartialSearchResults, pitListener(r -> {
-            // get pid
-            for (MultiSearchResponse.Item item : r.getResponses()) {
-                // pick the first non-failing response
-                if (item.isFailure() == false) {
-                    return item.getResponse().pointInTimeId();
-                }
+    @Override
+    protected void onMultiSearchResponse(MultiSearchRequest request, MultiSearchResponse response) {
+        MultiSearchResponse.Item[] items = response.getResponses();
+        for (int i = 0; i < items.length; i++) {
+            if (items[i].isFailure() == false) {
+                updatePitId(sentPitId(request.requests().get(i)), items[i].getResponse().pointInTimeId());
             }
-            // no results or successful responses, preserve the current pid
-            return pitId;
-        }, listener));
+        }
+    }
+
+    private static BytesReference sentPitId(SearchRequest request) {
+        return request.source().pointInTimeBuilder().getEncodedId();
+    }
+
+    // a multi-search's items each re-encode only the shards they searched: when several move shards, the last id wins
+    private void updatePitId(BytesReference sent, BytesReference received) {
+        if (received == null || received.equals(sent) || received.equals(pitId)) {
+            return;
+        }
+        pitId = received;
+        if (externalPit != null) {
+            externalPit.idConsumer().accept(received);
+        }
     }
 
     private void makeRequestPITCompatible(SearchRequest request) {
@@ -120,7 +166,14 @@ public class PITAwareQueryClient extends BasicQueryClient {
         source.pointInTimeBuilder(new PointInTimeBuilder(pitId));
         // move the indices from the search request to a index filter - see #63132
         String[] indices = request.indices();
-        if (CollectionUtils.isEmpty(indices) == false) {
+        if (externalPit != null) {
+            request.indices(Strings.EMPTY_ARRAY);
+            if (externalIndexFilter != null) {
+                // core would also fail on the shards of other indices; EQL's listeners enforce partial results on searchFailures
+                request.allowPartialSearchResults(true);
+                RuntimeUtils.combineFilters(source, externalIndexFilter);
+            }
+        } else if (CollectionUtils.isEmpty(indices) == false) {
             request.indices(Strings.EMPTY_ARRAY);
             QueryBuilder indexQuery = indices.length == 1 ? termQuery(GetResult._INDEX, indices[0]) : termsQuery(GetResult._INDEX, indices);
             RuntimeUtils.combineFilters(source, indexQuery);
@@ -128,13 +181,10 @@ public class PITAwareQueryClient extends BasicQueryClient {
     }
 
     // listener handing the extraction of new PIT and closing in case of exceptions
-    private <Response> ActionListener<Response> pitListener(
-        Function<Response, BytesReference> pitIdExtractor,
-        ActionListener<Response> listener
-    ) {
+    private <Response> ActionListener<Response> pitListener(Consumer<Response> pitIdUpdater, ActionListener<Response> listener) {
         return wrap(r -> {
             // get pid
-            pitId = pitIdExtractor.apply(r);
+            pitIdUpdater.accept(r);
             listener.onResponse(r);
         },
             // always close PIT in case of exceptions
@@ -197,6 +247,10 @@ public class PITAwareQueryClient extends BasicQueryClient {
 
     @Override
     public void close(ActionListener<Boolean> listener) {
+        if (externalPit != null) {
+            listener.onResponse(false);
+            return;
+        }
         // the pitId could be null as a consequence of a failure on openPIT
         if (pitId != null) {
             client.execute(
@@ -214,8 +268,27 @@ public class PITAwareQueryClient extends BasicQueryClient {
     }
 
     @Override
+    public boolean usesExternalPointInTime() {
+        return externalPit != null;
+    }
+
+    @Override
     public List<ShardSearchFailure> searchFailures(SearchResponse response) {
         List<ShardSearchFailure> failures = super.searchFailures(response);
+        if (externalPit != null) {
+            // a search reaches every shard of the point in time, also those of indices outside EQL's pattern
+            List<ShardSearchFailure> searched = new ArrayList<>(failures.size());
+            for (ShardSearchFailure failure : failures) {
+                SearchShardTarget shard = failure.shard();
+                if (shard == null || shard.getShardId() == null || externalPit.indices().contains(shard.getShardId().getIndexName())) {
+                    searched.add(failure);
+                }
+            }
+            if (externalIndexFilter != null && cfg.allowPartialSearchResults() == false && response.isTimedOut()) {
+                searched.add(new ShardSearchFailure(new SearchTimeoutException(null, "Time exceeded")));
+            }
+            return searched;
+        }
         if (pitFailures.isEmpty()) {
             return failures;
         }

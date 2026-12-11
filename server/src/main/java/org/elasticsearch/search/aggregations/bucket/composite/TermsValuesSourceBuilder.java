@@ -113,6 +113,7 @@ public class TermsValuesSourceBuilder extends CompositeValuesSourceBuilder<Terms
                         IndexReader reader,
                         int size,
                         LongConsumer addRequestCircuitBreakerBytes,
+                        boolean queryMatchesNoDocs,
                         CompositeValuesSourceConfig compositeValuesSourceConfig) -> {
 
                         final ValuesSource.Numeric vs = (ValuesSource.Numeric) compositeValuesSourceConfig.valuesSource();
@@ -167,9 +168,10 @@ public class TermsValuesSourceBuilder extends CompositeValuesSourceBuilder<Terms
                     IndexReader reader,
                     int size,
                     LongConsumer addRequestCircuitBreakerBytes,
+                    boolean queryMatchesNoDocs,
                     CompositeValuesSourceConfig compositeValuesSourceConfig) -> {
 
-                    if (valuesSourceConfig.hasOrdinals() && reader instanceof DirectoryReader) {
+                    if (valuesSourceConfig.hasOrdinals() && reader instanceof DirectoryReader && queryMatchesNoDocs == false) {
                         ValuesSource.Bytes.WithOrdinals vs = (ValuesSource.Bytes.WithOrdinals) compositeValuesSourceConfig.valuesSource();
                         long maxOrd;
                         try {

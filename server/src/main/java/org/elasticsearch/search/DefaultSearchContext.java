@@ -11,7 +11,7 @@ package org.elasticsearch.search;
 
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexReader;
-import org.apache.lucene.index.OrdinalMap;
+import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.PointValues;
 import org.apache.lucene.search.BooleanClause.Occur;
 import org.apache.lucene.search.BooleanQuery;
@@ -332,18 +332,17 @@ final class DefaultSearchContext extends SearchContext {
         return getFieldCardinality(indexFieldData, directoryReader);
     }
 
+    /**
+     * Upper bound of the field's distinct values, or {@code -1} if unknown. Uses per-segment counts, not global ordinals.
+     */
     static long getFieldCardinality(IndexFieldData<?> indexFieldData, DirectoryReader directoryReader) {
         if (indexFieldData instanceof IndexOrdinalsFieldData indexOrdinalsFieldData) {
             if (indexOrdinalsFieldData.supportsGlobalOrdinalsMapping()) {
-                IndexOrdinalsFieldData global = indexOrdinalsFieldData.loadGlobal(directoryReader);
-                OrdinalMap ordinalMap = global.getOrdinalMap();
-                if (ordinalMap != null) {
-                    return ordinalMap.getValueCount();
+                long valueCount = 0;
+                for (LeafReaderContext leaf : directoryReader.leaves()) {
+                    valueCount += indexOrdinalsFieldData.load(leaf).getOrdinalsValues().getValueCount();
                 }
-                if (directoryReader.leaves().isEmpty()) {
-                    return 0;
-                }
-                return global.load(directoryReader.leaves().get(0)).getOrdinalsValues().getValueCount();
+                return valueCount;
             }
         } else if (indexFieldData instanceof IndexNumericFieldData indexNumericFieldData) {
             final IndexNumericFieldData.NumericType type = indexNumericFieldData.getNumericType();

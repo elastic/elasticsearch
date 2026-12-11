@@ -99,6 +99,7 @@ public class GeoTileGridValuesSourceBuilder extends CompositeValuesSourceBuilder
                         IndexReader reader,
                         int size,
                         LongConsumer addRequestCircuitBreakerBytes,
+                        boolean queryMatchesNoDocs,
                         CompositeValuesSourceConfig compositeValuesSourceConfig
 
                     ) -> {

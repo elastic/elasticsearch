@@ -45,6 +45,7 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_STATUS;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.notNullValue;
 
 /**
  * How {@link CancelStreamTaskService} uses the stored stream, against the real stream index: the task of a {@code RUNNING} stream is
@@ -109,18 +110,19 @@ public class CancelStreamTaskServiceIT extends AbstractEsqlIntegTestCase {
         assertThat(isStored(task.streamId().encoded()), is(false));
     }
 
-    public void testTaskIsCancelledWhenTheReadFails() throws IOException {
+    public void testTaskIsNotCancelledWhenTheReadFails() throws IOException {
         StoredStream stream = registerStoredStream();
-        assertThat(cancel(failingReads(new IllegalStateException("simulated failure of the read")), stream.task()), is(true));
-        assertThat(stream.task().isCancelled(), is(true));
+        IllegalStateException failure = new IllegalStateException("simulated failure of the read");
+        assertThat(cancelFailure(failingReads(failure), stream.task().streamId()), is(failure));
+        assertThat(stream.task().isCancelled(), is(false));
         assertThat(stored(stream.started()), equalTo(stream.started()));
     }
 
-    public void testTaskIsCancelledWhenTheStoredMetadataCannotBeParsed() throws IOException {
+    public void testTaskIsNotCancelledWhenTheStoredMetadataCannotBeParsed() throws IOException {
         EsqlStreamQueryRequestTask task = registerStreamTask();
         storeUnparsableMetadata(started(task));
-        assertThat(cancel(nodeClient, task), is(true));
-        assertThat(task.isCancelled(), is(true));
+        assertThat(cancelFailure(nodeClient, task.streamId()), notNullValue());
+        assertThat(task.isCancelled(), is(false));
         assertThat(rawGet(task.streamId().encoded()).getSourceAsMap().get(STREAM_STATUS), equalTo(UNKNOWN_STATUS));
     }
 
@@ -206,6 +208,12 @@ public class CancelStreamTaskServiceIT extends AbstractEsqlIntegTestCase {
         PlainActionFuture<Boolean> result = new PlainActionFuture<>();
         service(storeClient).cancel(streamId, result);
         return result.actionGet();
+    }
+
+    private Exception cancelFailure(Client storeClient, StreamId streamId) {
+        PlainActionFuture<Boolean> result = new PlainActionFuture<>();
+        service(storeClient).cancel(streamId, result);
+        return expectThrows(Exception.class, result::actionGet);
     }
 
     private CancelStreamTaskService service(Client client) {

@@ -79,6 +79,10 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
     private final List<String> readInProjects = new CopyOnWriteArrayList<>();
     /** The metadata the stream index holds for every stream id, or null for none. */
     private volatile StreamMetadata storedStream = null;
+    /** Runs when the stream index is read, before the answer: what happens to the task while the service waits for the metadata. */
+    private volatile Runnable onRead = () -> {};
+    /** Fails every read of the stream index with it, if not null. */
+    private volatile Exception readFailure = null;
 
     @Before
     public void setUpService() {
@@ -159,21 +163,25 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
         assertThat(cancel(task.streamId()), is(false));
     }
 
-    public void testTaskOfAStreamWithAFinalStatusIsNotCancelledWhenTheListenerThrows() {
+    public void testTaskIsNotCancelledWhenTheStoredStatusCannotBeRead() {
         EsqlStreamQueryRequestTask task = registerStreamTask(Map.of(), true);
-        storedStream = runningStreamWithoutTask().canceled();
-        PlainActionFuture<Boolean> result = new PlainActionFuture<>();
-        service.cancel(task.streamId(), new ActionListener<>() {
-            @Override
-            public void onResponse(Boolean cancelled) {
-                result.onResponse(cancelled);
-                throw new IllegalStateException("the listener of the caller throws");
-            }
+        readFailure = new IllegalStateException("simulated failure of the read");
+        expectThrows(IllegalStateException.class, equalTo("simulated failure of the read"), () -> cancel(task.streamId()));
+        assertThat(task.isCancelled(), is(false));
+        assertThat(taskManager.getTask(task.getId()), is(task));
+    }
 
-            @Override
-            public void onFailure(Exception e) {}
-        });
-        assertThat(result.actionGet(), is(false));
+    public void testTaskIsCancelledWhenNoMetadataIsStoredYet() {
+        EsqlStreamQueryRequestTask task = registerStreamTask(Map.of(), true);
+        storedStream = null;
+        assertThat(cancel(task.streamId()), is(true));
+        assertThat(task.isCancelled(), is(true));
+    }
+
+    public void testTaskThatEndsOnItsOwnWhileTheMetadataIsReadIsNotReportedAsCancelled() {
+        EsqlStreamQueryRequestTask task = registerStreamTask(Map.of(), true);
+        onRead = () -> taskManager.unregister(task);
+        assertThat(cancel(task.streamId()), is(false));
         assertThat(task.isCancelled(), is(false));
     }
 
@@ -245,6 +253,11 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
             ) {
                 assertThat(action, equalTo(TransportGetAction.TYPE));
                 readInProjects.add(String.valueOf(threadPool.getThreadContext().getHeader(Task.X_ELASTIC_PROJECT_ID_HTTP_HEADER)));
+                onRead.run();
+                if (readFailure != null) {
+                    listener.onFailure(readFailure);
+                    return;
+                }
                 GetRequest get = (GetRequest) request;
                 StreamMetadata stored = storedStream;
                 final GetResult result;

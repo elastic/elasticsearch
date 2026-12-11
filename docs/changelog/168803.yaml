@@ -2,14 +2,16 @@ area: ES|QL
 breaking:
   area: ES|QL
   details: >-
-    `_tsid` is an internal identifier of a time series. A `_tsid` loaded with `METADATA _tsid` can still be kept,
-    dropped, renamed and returned. Every other use now fails with "values of type [_tsid] can only be returned".
-    This covers passing `_tsid` to a function or operator, such as `COUNT_DISTINCT(_tsid)`, `LAST_OVER_TIME(_tsid)`,
-    `TO_BASE64(_tsid)` or `VALUES(_tsid)`, and grouping a `STATS` or `INLINE STATS` by it, also through an `EVAL`
-    or `RENAME` alias. Before, some of these queries worked and others failed to plan.
+    `_tsid` is an internal identifier of a time series. Passing a `_tsid` loaded with `METADATA _tsid` to a function
+    or operator, such as `COUNT_DISTINCT(_tsid)`, `LAST_OVER_TIME(_tsid)`, `TO_BASE64(_tsid)` or `VALUES(_tsid)`, now
+    fails with "values of type [_tsid] can only be returned". So does grouping a `STATS` or `INLINE STATS` by it, also
+    through an `EVAL` or `RENAME` alias. Before, some of these queries worked and others failed to plan. `_tsid` can
+    still be kept, dropped, renamed and returned, used as a `LIMIT ... BY` key, and compared by `DEDUP`. `SORT _tsid`
+    still fails with "cannot sort on _tsid", as before.
   impact: >-
-    Queries that pass `_tsid` to a function or group by it now fail. To count or group time series, group by their
-    dimension fields instead. To list the time series, use `TS_INFO`.
+    Queries that pass `_tsid` to a function or group a `STATS` or `INLINE STATS` by it now fail. To count or group
+    time series, group by their dimension fields instead. To list the time series, use `TS_INFO`. Queries that use
+    `_tsid` in `LIMIT ... BY` or `DEDUP` are not affected.
   notable: false
   title: Allow `_tsid` only in query output
 issues: []

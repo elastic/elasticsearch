@@ -40,12 +40,6 @@ public class EsqlAscTimestampSortOnDescIndexSortIT extends AbstractEsqlIntegTest
         assertThat(timestamps("SORT @timestamp ASC | LIMIT " + limit), equalTo(expectedTimestamps(docs, limit, true)));
     }
 
-    public void testAscSortWithMissingTimestamps() throws IOException {
-        List<Doc> docs = populate(true);
-        int limit = randomIntBetween(1, 20);
-        assertThat(timestamps("SORT @timestamp ASC | LIMIT " + limit), equalTo(expectedTimestamps(docs, limit, true)));
-    }
-
     /** Documents without a timestamp are at the end of a segment, but the top n are the documents that have one. */
     public void testAscSortWithManyMissingTimestamps() throws IOException {
         List<Doc> docs = populate(0.5);

@@ -1141,7 +1141,15 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                         ccGeneration
                     );
                     commitState.fireUploadedGenerationListeners(ccGeneration);
-                    commitState.sendNewUploadedCommitNotification(blobReference, uploadedBcc, cleanup);
+                    // notificationCleanup.close() may trigger VBCC cleanup, which involves blocking I/O (blob cache reads via
+                    // Lucene commit deletion). Fork to generic to avoid blocking the transport thread.
+                    // Treat failures the same as a successful response: the indexing node cannot meaningfully wait any longer.
+                    final var notificationCleanup = cleanup;
+                    commitState.sendNewUploadedCommitNotification(
+                        blobReference,
+                        uploadedBcc,
+                        ActionListener.releasing(() -> threadPool.generic().execute(notificationCleanup::close))
+                    );
                     cleanup = null;
                 } catch (Exception e) {
                     // TODO: we should assert false here once we fix ES-8336
@@ -1349,6 +1357,12 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
         requireNonNull(listener, "listener cannot be null");
         ShardCommitState commitState = getSafe(shardsCommitsStates, shardId);
         commitState.addListenerForUploadedGeneration(generation, listener);
+    }
+
+    public void notifySearchShardsOfUploadedCommit(ShardId shardId, long generation, ActionListener<Void> listener) {
+        requireNonNull(listener, "listener cannot be null");
+        ShardCommitState commitState = getSafe(shardsCommitsStates, shardId);
+        commitState.notifySearchShardsOfUploadedCommit(generation, listener);
     }
 
     public void ensureMaxGenerationToUploadForFlush(ShardId shardId, long generation) {
@@ -2615,17 +2629,19 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
 
         /**
          * Broadcasts notification of a new uploaded BCC to all the search nodes hosting a replica shard for the given shard commit. The
-         * {@code afterNotification} releasable is invoked exactly once, either when the search tier responds (success or failure) or when
-         * {@link #releaseFilesAfterNotificationTimeout} elapses, whichever comes first. The upload path uses this hook to delay closing
-         * the {@link VirtualBatchedCompoundCommit} (and dec-reffing the blob reference), keeping its local files available to search
-         * nodes while they catch up with the new BCC.
+         * {@code listener} is completed once the search shards have responded to the notification or failed if the notification fails.
+         * The upload path passes a listener that releases the cleanup from {@link #scheduleNotificationCleanup} when the notification
+         * completes to delay closing the {@link VirtualBatchedCompoundCommit} (and dec-reffing the blob reference), keeping its local files
+         * available to search nodes while they catch up with the new BCC. That cleanup is also scheduled to run when
+         * {@link #releaseFilesAfterNotificationTimeout} elapses, whichever comes first.
          */
         private void sendNewUploadedCommitNotification(
             BlobReference blobReference,
             BatchedCompoundCommit uploadedBcc,
-            Releasable afterNotification
+            ActionListener<Void> listener
         ) {
             assert uploadedBcc != null;
+            final var notificationListener = ActionListener.notifyOnce(listener);
 
             var notificationCommitGeneration = uploadedBcc.lastCompoundCommit().generation();
             var notificationCommitBCCDependencies = resolveReferencedBCCsForCommit(notificationCommitGeneration);
@@ -2662,8 +2678,8 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                     notificationCommitBCCDependencies,
                     Set.of()
                 );
-                // No search tier to wait for; release immediately.
-                afterNotification.close();
+                // No search tier to wait for
+                notificationListener.onResponse(null);
                 return;
             }
 
@@ -2692,9 +2708,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                 clusterService.localNode().getId(),
                 clusterService,
                 ActionListener.wrap(searchNodesAndCommitsResult -> {
-                    // afterNotification.close() may trigger VBCC cleanup, which involves blocking I/O (blob cache reads via
-                    // Lucene commit deletion). Fork to generic to avoid blocking the transport thread.
-                    threadPool.generic().execute(afterNotification::close);
+                    notificationListener.onResponse(null);
                     onNewUploadedCommitNotificationResponse(
                         // Open PITs might be transferred between search nodes during relocations, for that reason we are conservative,
                         // and we just consider responses from started or old nodes retaining commits, that way we won't delete any
@@ -2706,8 +2720,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                         searchNodesAndCommitsResult.commitsInUse()
                     );
                 }, e -> {
-                    // Treat failures the same as a successful response: the indexing node cannot meaningfully wait any longer.
-                    threadPool.generic().execute(afterNotification::close);
+                    notificationListener.onFailure(e);
                     logNotificationException(
                         notificationCommitGeneration,
                         uploadedBcc.primaryTermAndGeneration().generation(),
@@ -2781,6 +2794,21 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
         }
 
         /**
+         * Checks latest uploaded commit is at least {@code generation} and notifies search shards, completing listener on response
+         */
+        void notifySearchShardsOfUploadedCommit(long generation, ActionListener<Void> listener) {
+            final var uploadedBcc = latestUploadedBcc;
+            final var blobReference = uploadedBcc == null ? null : blobReferenceMap.get(uploadedBcc.toBccBlob());
+            if (blobReference == null || uploadedBcc.lastCompoundCommit().generation() < generation) {
+                listener.onFailure(
+                    new IllegalStateException(shardId + " has no uploaded commit at or above generation [" + generation + "]")
+                );
+                return;
+            }
+            sendNewUploadedCommitNotification(blobReference, uploadedBcc, listener);
+        }
+
+        /**
          * Asks all the search shards what commits they are still actively using for reads. Only sends out requests if the index shard is
          * still maintaining commits older than the latest one, when there is the potential to delete old commits found to be no longer in
          * use. Any old commits newly discovered to have been released by all search shards can be flagged for deletion.
@@ -2820,7 +2848,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                 logger.debug("sending new commit notifications for inactive or routing changed shard [{}]", shardId);
                 // No cleanup to defer: this is a repeated notification for an already-uploaded BCC. The original upload's VBCC was
                 // already released when its own notification cycle completed.
-                sendNewUploadedCommitNotification(latestBlobReference, latestBatchedCompoundCommitUploaded, () -> {});
+                sendNewUploadedCommitNotification(latestBlobReference, latestBatchedCompoundCommitUploaded, ActionListener.noop());
             } else {
                 lastNewCommitNotificationSentTimestamp = threadPool.relativeTimeInMillis();
             }
@@ -2870,9 +2898,9 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
 
         /**
          * Creates a once-guarded cleanup for the VBCC at {@code gen}, schedules the notification timeout, and returns the cleanup for
-         * the caller to pass to {@link #sendNewUploadedCommitNotification} as {@code afterNotification}. When first invoked (either by
-         * the caller or by the scheduled timeout), the cleanup atomically removes the VBCC from {@link #recentlyUploadedVbccs} and
-         * closes it. Subsequent invocations are no-ops. Because the removal is a single
+         * the caller to release when the listener passed to {@link #sendNewUploadedCommitNotification} completes. When first invoked
+         * (either by the caller or by the scheduled timeout), the cleanup atomically removes the VBCC from
+         * {@link #recentlyUploadedVbccs} and closes it. Subsequent invocations are no-ops. Because the removal is a single
          * {@link java.util.concurrent.ConcurrentHashMap#remove} call, at most one thread ever closes the VBCC, even if the timeout,
          * the notification response, and {@link #close()} race.
          * <p>

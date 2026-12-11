@@ -9,7 +9,6 @@
 
 package org.elasticsearch.escf;
 
-import org.apache.lucene.util.ArrayUtil;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.simdjson.JsonDocumentHandler;
 import org.elasticsearch.simdjson.JsonParsingException;
@@ -91,8 +90,7 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
     private int kvDepth;
     private KeyValueWriter[] kvWriterStack;
     private int kvWriterStackDepth;
-    /** Holds a string value of a {@code KEY_VALUE} object while {@link #kvWriter} copies it. */
-    private byte[] kvStringScratch;
+    private KeyValueWriter[] kvWriters;
     /** True while serializing an inline array field value inside a KEY_VALUE blob. */
     private boolean kvInlineArrayBuild;
     /** {@link #arrayDepth} at which the current {@link #kvInlineArrayBuild} started. */
@@ -211,11 +209,7 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
     public void rawStringField(String fieldName, Utf8Value value) {
         assert EscfColumnBuilder.StringPadding.BYTES > 0 : "raw string values need padding past each string they are copied into";
         if (kvDepth > 0) {
-            final int reserve = value.maxLength() + SimdJsonSupport.DESTINATION_PADDING;
-            if (kvStringScratch == null || kvStringScratch.length < reserve) {
-                kvStringScratch = new byte[ArrayUtil.oversize(reserve, Byte.BYTES)];
-            }
-            kvWriter.writeStringField(fieldName, kvStringScratch, 0, value.copyTo(kvStringScratch, 0));
+            kvWriter.writeStringField(fieldName, value);
             return;
         }
         int colIdx = row.utf8StringField(fieldName, value);
@@ -483,8 +477,24 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
             kvWriterStack[kvWriterStackDepth++] = kvWriter;
         }
         ensureArrayCapacity();
-        kvWriter = KeyValueWriter.forObjectPayload();
+        kvWriter = kvWriterAt(kvWriterStackDepth);
         kvDepth = kvDepth == 0 ? 1 : kvDepth + 1;
+    }
+
+    private KeyValueWriter kvWriterAt(int depth) {
+        if (kvWriters == null) {
+            kvWriters = new KeyValueWriter[4];
+        } else if (depth >= kvWriters.length) {
+            kvWriters = Arrays.copyOf(kvWriters, kvWriters.length * 2);
+        }
+        KeyValueWriter writer = kvWriters[depth];
+        if (writer == null) {
+            writer = KeyValueWriter.forObjectPayload();
+            kvWriters[depth] = writer;
+        } else {
+            writer.reset();
+        }
+        return writer;
     }
 
     @Override

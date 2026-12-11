@@ -101,6 +101,22 @@ public class EsqlStaleRoutingIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    /** The same stall, caused by the old node refusing the open as it shuts down: the coordinator leaves that node out and waits. */
+    @TestLogging(value = SENDER_LOGGER + ":DEBUG", reason = "waits for the coordinator to start its routing wait before releasing it")
+    public void testRefusedOpenOnStaleRoutingWaitsForTheNewCopy() throws Exception {
+        ParkedQuery parked = parkQueryOnStaleRouting(randomBoolean(), Stall.OLD_NODE_REFUSES);
+        try {
+            assertCompletesOnTheNewCopy(parked);
+            assertThat(
+                "the open was refused, so the node the shard left got no data request",
+                parked.dataRequestsOnOldNode.get(),
+                equalTo(0)
+            );
+        } finally {
+            parked.unblockCoordinator();
+        }
+    }
+
     private static void assertCompletesOnTheNewCopy(ParkedQuery parked) {
         parked.unblockCoordinator();
         try (EsqlQueryResponse response = parked.query.actionGet(30, TimeUnit.SECONDS)) {
@@ -115,7 +131,9 @@ public class EsqlStaleRoutingIT extends AbstractEsqlIntegTestCase {
         /** The held open is released, the old node handles it and answers for a shard it no longer has. */
         OLD_NODE_ANSWERS_MISSING_SHARD,
         /** The old node is stopped with the open held, and the coordinator sees the connection drop. */
-        OLD_NODE_STOPPED
+        OLD_NODE_STOPPED,
+        /** The old node prepares for shutdown with the open held, which closes its admission, and then refuses the released open. */
+        OLD_NODE_REFUSES
     }
 
     /**
@@ -166,8 +184,10 @@ public class EsqlStaleRoutingIT extends AbstractEsqlIntegTestCase {
      * <li>The coordinator stops applying cluster states, and the shard is moved to the new node. The old node drops its copy.</li>
      * <li>The copy on the old node fails, as {@code stall} says. With {@link Stall#OLD_NODE_ANSWERS_MISSING_SHARD} the open is
      * released: the coordinator sends the data node request to the old node, which answers for a shard it no longer has, the real
-     * answer and not a simulated one. With {@link Stall#OLD_NODE_STOPPED} the node is stopped. Either way the coordinator
-     * resolves again on its stale state, finds only the copy it has tried, and waits.</li>
+     * answer and not a simulated one. With {@link Stall#OLD_NODE_STOPPED} the node is stopped. With
+     * {@link Stall#OLD_NODE_REFUSES} the node prepares for shutdown, which closes its admission, and then refuses the released
+     * open. Either way the coordinator resolves again on its stale state, finds only the copy it has tried or that is on the node
+     * that refused, and waits.</li>
      * </ol>
      */
     private ParkedQuery parkQueryOnStaleRouting(boolean allowPartialResults, Stall stall) throws Exception {
@@ -268,6 +288,13 @@ public class EsqlStaleRoutingIT extends AbstractEsqlIntegTestCase {
                     case OLD_NODE_STOPPED -> {
                         internalCluster().stopNode(oldNode);
                         // the connection is gone; only now can the held request be let go of
+                        releaseOpen.onResponse(null);
+                    }
+                    case OLD_NODE_REFUSES -> {
+                        // nothing is admitted on the node, so its drain completes right away
+                        safeGet(
+                            EsqlNodeShutdownIT.prepareForShutdownAsync(EsqlNodeShutdownIT.shutdownServiceWithReadyHandler(oldNode), oldNode)
+                        );
                         releaseOpen.onResponse(null);
                     }
                 }

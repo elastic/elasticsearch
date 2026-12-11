@@ -457,7 +457,7 @@ public class RecyclerBytesStreamOutput extends BytesStream implements Releasable
         final int charCount = str.length();
         int bytesNeededForVInt = vIntLength(charCount);
         // maximum serialized length is 3 bytes per char + n bytes for the vInt
-        if (charCount * MAX_CHAR_BYTES + bytesNeededForVInt > maxOffset - currentOffset) {
+        if (/* beware overflow */ (long) charCount * MAX_CHAR_BYTES + bytesNeededForVInt > maxOffset - currentOffset) {
             writeStringWithBoundsChecks(charCount, str);
             return;
         }
@@ -535,7 +535,7 @@ public class RecyclerBytesStreamOutput extends BytesStream implements Releasable
         final String str = text.string();
         final int byteLength = UnicodeUtil.calcUTF16toUTF8Length(str, 0, str.length());
         final int currentOffset = this.currentOffset;
-        if (Integer.BYTES + byteLength <= maxOffset - currentOffset) {
+        if (/* beware overflow */ byteLength <= maxOffset - currentOffset - Integer.BYTES) {
             final byte[] currentBufferPool = this.currentBufferPool;
             ByteUtils.writeIntBE(byteLength, currentBufferPool, currentOffset);
             final int end = UnicodeUtil.UTF16toUTF8(str, 0, str.length(), currentBufferPool, currentOffset + Integer.BYTES);

@@ -20,8 +20,10 @@ import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.common.Failures;
+import org.elasticsearch.xpack.esql.core.expression.AnalyzedTextExpression;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
@@ -50,6 +52,7 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.startsWith;
 
 /**
@@ -62,6 +65,8 @@ import static org.hamcrest.Matchers.startsWith;
  *     <li>{@code ne_orders}: only {@code id}.</li>
  *     <li>{@code ne_lookup}: a lookup index with {@code id} and nested {@code items}.</li>
  *     <li>{@code ne_conflict}: two indices, one maps {@code items.sub} as an object and the other as nested.</li>
+ *     <li>{@code ne_text}: nested {@code items} with {@code note}, a {@code text} field that reports the {@code standard} analyzer, and
+ *     {@code legacy}, a {@code text} field that reports none.</li>
  *     <li>{@code ne_ts}: a time-series index with nested {@code items}.</li>
  *     <li>{@code ne_types}: two indices that disagree on the type of {@code v} and {@code items.v} ({@code integer} and
  *     {@code keyword}), and of {@code n} and {@code items.n} ({@code short} and {@code integer}); {@code items.small} is a
@@ -193,31 +198,122 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         assertConsistent(plan);
     }
 
-    public void testMatchOnExpandedChildIsRejected() {
+    public void testMatchOnKeywordExpandedChildIsAccepted() {
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | WHERE MATCH(items.sku, \"a\") | KEEP id");
+    }
+
+    public void testMatchPhraseOnKeywordExpandedChildIsAccepted() {
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | WHERE MATCH_PHRASE(items.sku, \"a\") | KEEP id");
+    }
+
+    public void testMatchOperatorOnKeywordExpandedChildIsAccepted() {
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | WHERE items.sku : \"a\" | KEEP id");
+    }
+
+    public void testMatchOnRenamedExpandedChildIsAccepted() {
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | RENAME items.sku AS s | WHERE MATCH(s, \"a\") | KEEP id");
+    }
+
+    public void testMatchOnTextExpandedChildWithKnownAnalyzerIsAccepted() {
+        nestedAnalyzer().query("FROM ne_text | NESTED_EXPAND items | WHERE MATCH(items.note, \"a\") | KEEP id");
+    }
+
+    public void testMatchOnTextExpandedChildWithUnreportedAnalyzerIsRejected() {
         nestedAnalyzer().error(
-            "FROM ne | NESTED_EXPAND items | WHERE MATCH(items.sku, \"a\") | KEEP id",
+            "FROM ne_text | NESTED_EXPAND items | WHERE MATCH(items.legacy, \"a\") | KEEP id",
             containsString("Full-text matching on expanded nested fields is not supported yet")
         );
     }
 
-    public void testMatchPhraseOnExpandedChildIsRejected() {
+    public void testKeywordExpandedChildIsAColumnWithoutAValuesAnalyzer() {
+        Attribute sku = expandedColumn(nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | KEEP items.sku"), "items.sku");
+        assertThat(sku, instanceOf(ReferenceAttribute.class));
+        assertThat(sku.dataType(), equalTo(DataType.KEYWORD));
+        assertThat(AnalyzedTextExpression.valuesAnalyzerOf(sku), nullValue());
+    }
+
+    public void testTextExpandedChildIsAColumnWithItsMappedAnalyzer() {
+        Attribute note = expandedColumn(nestedAnalyzer().query("FROM ne_text | NESTED_EXPAND items | KEEP items.note"), "items.note");
+        assertThat(note, instanceOf(ReferenceAttribute.class));
+        assertThat(note.dataType(), equalTo(DataType.TEXT));
+        assertThat(AnalyzedTextExpression.valuesAnalyzerOf(note), equalTo("standard"));
+    }
+
+    public void testTextExpandedChildWithUnreportedAnalyzerStaysAField() {
+        Attribute legacy = expandedColumn(nestedAnalyzer().query("FROM ne_text | NESTED_EXPAND items | KEEP items.legacy"), "items.legacy");
+        assertThat(legacy, instanceOf(FieldAttribute.class));
+    }
+
+    public void testNumericExpandedChildIsAColumn() {
+        Attribute qty = expandedColumn(nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | KEEP items.qty"), "items.qty");
+        assertThat(qty, instanceOf(ReferenceAttribute.class));
+        assertThat(qty.dataType(), equalTo(DataType.LONG));
+        assertThat(AnalyzedTextExpression.valuesAnalyzerOf(qty), nullValue());
+    }
+
+    public void testExpandedColumnKeepsTheIdOfTheField() {
+        NestedExpand expand = expand(nestedAnalyzer().query("FROM ne_text | NESTED_EXPAND items | KEEP items.note"));
+        for (Attribute field : expand.expanded()) {
+            assertThat(field, instanceOf(FieldAttribute.class));
+            Attribute column = expandedColumn(expand, field.name());
+            assertThat(column.id(), equalTo(field.id()));
+            assertThat(column.dataType(), equalTo(field.dataType()));
+        }
+    }
+
+    public void testConflictingChildStaysAField() {
+        Attribute v = expandedColumn(nestedAnalyzer().query("FROM ne_types | NESTED_EXPAND items | KEEP id"), "items.v");
+        assertThat(v, instanceOf(FieldAttribute.class));
+    }
+
+    public void testKeywordCastOfConflictingChildStaysAField() {
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne_types | NESTED_EXPAND items | EVAL x = TO_STRING(items.v) | KEEP x");
+        Attribute cast = expandedColumn(plan, "$$items.v$converted_to$keyword");
+        assertThat(cast, instanceOf(FieldAttribute.class));
+        assertThat(((FieldAttribute) cast).field(), instanceOf(UnionTypeEsField.class));
+    }
+
+    public void testMatchOnNumericExpandedChildIsAccepted() {
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | WHERE MATCH(items.qty, 1) | KEEP id");
+    }
+
+    public void testMatchOnNumericExpandedChildWithAStringValueIsAccepted() {
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | WHERE MATCH(items.qty, \"1\") | KEEP id");
+    }
+
+    public void testMatchOnNumericExpandedChildWithANonNumericValueIsLenientByDefault() {
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | WHERE MATCH(items.qty, \"abc\") | KEEP id");
+    }
+
+    public void testStrictMatchOnNumericExpandedChildWithANonNumericValueIsRejected() {
         nestedAnalyzer().error(
-            "FROM ne | NESTED_EXPAND items | WHERE MATCH_PHRASE(items.sku, \"a\") | KEEP id",
+            "FROM ne | NESTED_EXPAND items | WHERE MATCH(items.qty, \"abc\", {\"lenient\": false}) | KEEP id",
+            containsString("[MATCH] query value [\"abc\"] does not match the type ([long]) of non-index-mapped field [items.qty]")
+        );
+    }
+
+    public void testMatchOnUnionCastOfExpandedChildIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne_types | NESTED_EXPAND items | WHERE MATCH(items.v::long, 1) | KEEP id",
             containsString("Full-text matching on expanded nested fields is not supported yet")
         );
     }
 
-    public void testMatchOperatorOnExpandedChildIsRejected() {
+    public void testMatchOnKeywordCastOfExpandedChildSearchesTheConvertedValues() {
+        nestedAnalyzer().query("FROM ne_types | NESTED_EXPAND items | WHERE MATCH(items.v::keyword, \"1\") | KEEP id");
+    }
+
+    public void testQueryStringOnExpandedChildIsRejected() {
         nestedAnalyzer().error(
-            "FROM ne | NESTED_EXPAND items | WHERE items.sku : \"a\" | KEEP id",
-            containsString("Full-text matching on expanded nested fields is not supported yet")
+            "FROM ne | NESTED_EXPAND items | WHERE QSTR(\"items.sku:a\") | KEEP id",
+            containsString("[QSTR] function cannot be used after NESTED_EXPAND")
         );
     }
 
-    public void testMatchOnRenamedExpandedChildIsRejected() {
+    public void testKqlOnExpandedChildIsRejected() {
         nestedAnalyzer().error(
-            "FROM ne | NESTED_EXPAND items | RENAME items.sku AS s | WHERE MATCH(s, \"a\") | KEEP id",
-            containsString("Full-text matching on expanded nested fields is not supported yet")
+            "FROM ne | NESTED_EXPAND items | WHERE KQL(\"items.sku:a\") | KEEP id",
+            containsString("[KQL] function cannot be used after NESTED_EXPAND")
         );
     }
 
@@ -458,6 +554,7 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
                     )
                 )
             )
+            .addIndex("ne_text", resolution("ne_text", textIndex()))
             .addIndex("ne_ts", resolution("ne_ts", timeSeriesIndex()))
             .addLookupIndex(
                 "ne_lookup",
@@ -487,6 +584,19 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
             field("items.parts.pn", "keyword"),
             field("events", "nested"),
             field("events.start", "long")
+        );
+    }
+
+    private static FieldCapabilitiesIndexResponse textIndex() {
+        return index(
+            "ne_text",
+            IndexMode.STANDARD,
+            field("id", "keyword"),
+            field("items", "nested"),
+            new IndexFieldCapabilitiesBuilder("items.note", "text").indexAnalyzer("standard")
+                .indexAnalyzerPositionIncrementGap(100)
+                .build(),
+            field("items.legacy", "text")
         );
     }
 
@@ -561,6 +671,16 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         plan.forEachDown(NestedExpand.class, found::add);
         assertThat(found, not(empty()));
         return found.getFirst();
+    }
+
+    private static Attribute expandedColumn(LogicalPlan plan, String name) {
+        return expandedColumn(expand(plan), name);
+    }
+
+    private static Attribute expandedColumn(NestedExpand expand, String name) {
+        List<Attribute> columns = expand.output().stream().filter(a -> a.name().equals(name)).toList();
+        assertThat(columns, hasSize(1));
+        return columns.getFirst();
     }
 
     private static List<String> names(List<Attribute> attributes) {

@@ -16,9 +16,14 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
+import org.elasticsearch.xpack.esql.core.type.TextEsField;
+import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
+import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
+import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 
@@ -162,9 +167,43 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
                     result.add(attribute);
                 }
             }
-            output = mergeOutputAttributes(expanded, result);
+            output = mergeOutputAttributes(expanded.stream().map(NestedExpand::asColumn).toList(), result);
         }
         return output;
+    }
+
+    /**
+     * An expanded child is a column of the expanded rows, not a field of the parent document the {@link EsRelation} reads, so
+     * a full-text function over it has no index to search and takes the per-row runtime search. It is exposed as a
+     * {@link ReferenceAttribute} with the child's id, name and type, and a {@code text} child carries its mapped analyzer.
+     * These children stay {@link FieldAttribute}s: the children whose types conflict across indices and the conversions that the
+     * analyzer generates for them, which its type-conflict resolution works on; children of an unsupported type; and a
+     * {@code text} child whose analyzer is unknown, which has none to search with, so a full-text function over it is rejected.
+     */
+    private static Attribute asColumn(Attribute attribute) {
+        if (attribute instanceof FieldAttribute child
+            && child.field() instanceof UnionTypeEsField == false
+            && child.field() instanceof TypeConflictedField == false
+            && child.field() instanceof UnsupportedEsField == false) {
+            if (child.field() instanceof TextEsField text) {
+                return text.unknownAnalyzer() == TextEsField.UnknownAnalyzer.NONE ? referenceTo(child, text.analyzerName()) : attribute;
+            }
+            return referenceTo(child, null);
+        }
+        return attribute;
+    }
+
+    private static ReferenceAttribute referenceTo(FieldAttribute child, @Nullable String valuesAnalyzer) {
+        return new ReferenceAttribute(
+            child.source(),
+            child.qualifier(),
+            child.name(),
+            child.dataType(),
+            child.nullable(),
+            child.id(),
+            child.synthetic(),
+            valuesAnalyzer
+        );
     }
 
     private boolean expandedScope(Attribute attribute) {

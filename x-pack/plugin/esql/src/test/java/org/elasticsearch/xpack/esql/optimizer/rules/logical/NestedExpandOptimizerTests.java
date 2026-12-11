@@ -14,6 +14,8 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
@@ -38,6 +40,8 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.is;
 
 /**
  * The logical rules that move other commands past {@code NESTED_EXPAND} or narrow it. The index is the one
@@ -94,6 +98,21 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         var limit = asLimit(as(plan, Project.class).child(), 1000, false);
         var filter = as(limit.child(), Filter.class);
         assertThat(Expressions.name(as(filter.condition(), GreaterThan.class).left()), equalTo("items.qty"));
+        var expand = as(filter.child(), NestedExpand.class);
+        as(expand.child(), EsRelation.class);
+    }
+
+    /**
+     * A full-text function over a child column is evaluated per row, so like any condition on a child column it stays above the
+     * expansion instead of being pushed to the source of the parents.
+     */
+    public void testFullTextOnChildColumnStaysAbove() {
+        LogicalPlan plan = nestedPlan("FROM ne | NESTED_EXPAND items | WHERE MATCH(items.qty, 1)" + KEEP);
+        var limit = asLimit(as(plan, Project.class).child(), 1000, false);
+        var filter = as(limit.child(), Filter.class);
+        var match = as(filter.condition(), Match.class);
+        assertThat(match.field(), instanceOf(ReferenceAttribute.class));
+        assertThat(match.isRuntimeSearch(), is(true));
         var expand = as(filter.child(), NestedExpand.class);
         as(expand.child(), EsRelation.class);
     }

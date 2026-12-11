@@ -79,6 +79,7 @@ public class EqlSearchRequest extends UntypedActionRequest implements IndicesReq
     // because a proxied cross-cluster request must re-resolve on the executing cluster — a caller's resolution describes
     // the caller's view of the mapping.
     private transient FieldCapabilitiesResponse preResolvedFieldCaps;
+    private transient boolean fetchSource = true;
 
     // Async settings
     private TimeValue waitForCompletionTimeout = null;
@@ -366,6 +367,20 @@ public class EqlSearchRequest extends UntypedActionRequest implements IndicesReq
         return caps;
     }
 
+    /**
+     * Whether the event query and the sequence and sample hit fetch load {@code _source}; the ES|QL EQL command clears it if it reads none.
+     * Defaults to {@code true}. Coordinator-local: never serialized (see the writeTo assert), so a request from the wire always loads it.
+     */
+    public EqlSearchRequest fetchSource(boolean fetchSource) {
+        this.fetchSource = fetchSource;
+        return this;
+    }
+
+    /** See {@link #fetchSource(boolean)}. */
+    public boolean fetchSource() {
+        return fetchSource;
+    }
+
     public QueryBuilder filter() {
         return this.filter;
     }
@@ -539,6 +554,7 @@ public class EqlSearchRequest extends UntypedActionRequest implements IndicesReq
     @Override
     public void writeTo(StreamOutput out) throws IOException {
         assert preResolvedFieldCaps == null : "pre-resolved field caps are coordinator-local and must never be serialized";
+        assert fetchSource : "turning off _source is coordinator-local and must never be serialized";
         super.writeTo(out);
         out.writeStringArrayNullable(indices);
         indicesOptions.writeIndicesOptions(out);

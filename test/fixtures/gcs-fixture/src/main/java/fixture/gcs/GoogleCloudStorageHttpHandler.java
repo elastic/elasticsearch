@@ -17,6 +17,7 @@ import org.elasticsearch.common.io.Streams;
 import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.logging.LogManager;
@@ -39,7 +40,9 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.zip.GZIPInputStream;
@@ -71,6 +74,7 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
     private final AtomicInteger defaultPageLimit = new AtomicInteger(1_000);
     private final MockGcsBlobStore mockGcsBlobStore;
     private final String bucket;
+    private final ListFieldsMode listFieldsMode;
 
     // track delete failures for individual blobs to avoid unbounded retries
     private final Map<String, Integer> batchDeleteFailureCounters = new HashMap<>();
@@ -83,8 +87,26 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
     private static final DateTimeFormatter ISO_MILLIS_UTC = DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss.SSS'Z'")
         .withZone(ZoneOffset.UTC);
 
-    public GoogleCloudStorageHttpHandler(final String bucket) {
+    /**
+     * Whether a list request must have a {@code fields} parameter. Either way, any {@code fields} parameter a list request
+     * does have must ask for exactly the fields the snapshot repository asks for.
+     */
+    public enum ListFieldsMode {
+        /**
+         * A list request may leave out {@code fields} and get every field back. Some code that lists through this fixture
+         * doesn't send one, such as the ES|QL GCS data source.
+         */
+        OPTIONAL,
+        /**
+         * Every list request must have a {@code fields} parameter. Tests whose listings go through the GCS repository code use
+         * this, so that a listing that stops asking for only the fields it reads fails the test.
+         */
+        REQUIRED
+    }
+
+    public GoogleCloudStorageHttpHandler(final String bucket, final ListFieldsMode listFieldsMode) {
         this.bucket = Objects.requireNonNull(bucket);
+        this.listFieldsMode = Objects.requireNonNull(listFieldsMode);
         this.mockGcsBlobStore = new MockGcsBlobStore();
     }
 
@@ -126,6 +148,14 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
                 final int maxResults = Integer.parseInt(params.getOrDefault("maxResults", String.valueOf(defaultPageLimit.get())));
                 final String delimiter = params.getOrDefault("delimiter", "");
                 final String pageToken = params.get("pageToken");
+                final String fields = params.get("fields");
+                if (isSupportedListFields(fields, listFieldsMode) == false) {
+                    throw failAndThrow(
+                        (fields == null ? "list request has no fields parameter" : "unsupported fields parameter [" + fields + "]")
+                            + ", expected these fields in any order: "
+                            + LIST_FIELDS
+                    );
+                }
 
                 final MockGcsBlobStore.PageOfBlobs pageOfBlobs;
                 if (pageToken != null) {
@@ -134,7 +164,7 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
                     pageOfBlobs = mockGcsBlobStore.listBlobs(maxResults, delimiter, prefix);
                 }
 
-                ListBlobsResponse response = new ListBlobsResponse(bucket, pageOfBlobs);
+                ListBlobsResponse response = new ListBlobsResponse(bucket, pageOfBlobs, fields != null);
                 try (XContentBuilder builder = XContentFactory.contentBuilder(XContentType.JSON)) {
                     response.toXContent(builder, ToXContent.EMPTY_PARAMS);
                     BytesReference responseBytes = BytesReference.bytes(builder);
@@ -583,18 +613,48 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
         }).orElseThrow(() -> failAndThrow("Empty batch item"));
     }
 
-    record ListBlobsResponse(String bucket, MockGcsBlobStore.PageOfBlobs pageOfBlobs) implements ToXContent {
+    /**
+     * The {@code fields} parameter of every list request the repository sends. It asks GCS for each listed object's name
+     * and size, and the client adds the bucket, the page token and the directory prefixes. Real GCS then returns only
+     * these fields, so the fixture does the same, and code that reads any other field of a listed object sees null, just
+     * as it would against real GCS. A list request with any other {@code fields} parameter fails the test, so a change in
+     * what the repository asks for shows up here instead of being answered with the wrong fields.
+     */
+    private static final Set<String> LIST_FIELDS = Set.of("nextPageToken", "prefixes", "items/bucket", "items/name", "items/size");
+
+    /** The fields of each listed object that {@link #LIST_FIELDS} asks for. */
+    private static final Set<String> LIST_ITEM_FIELDS = Set.of("bucket", "name", "size");
+
+    /**
+     * Whether the fixture can answer a list request with this {@code fields} parameter: exactly {@link #LIST_FIELDS}, in any
+     * order, or no {@code fields} parameter at all, which asks for every field, but only when {@code listFieldsMode} is
+     * {@link ListFieldsMode#OPTIONAL}.
+     */
+    static boolean isSupportedListFields(@Nullable String fields, ListFieldsMode listFieldsMode) {
+        if (fields == null) {
+            return listFieldsMode == ListFieldsMode.OPTIONAL;
+        }
+        return LIST_FIELDS.equals(Sets.newHashSet(fields.split(",", -1)));
+    }
+
+    /**
+     * @param listFieldsOnly true if the request asked for {@link #LIST_FIELDS}, false if it had no {@code fields} parameter
+     *                       and so asked for every field
+     */
+    record ListBlobsResponse(String bucket, MockGcsBlobStore.PageOfBlobs pageOfBlobs, boolean listFieldsOnly) implements ToXContent {
 
         @Override
         public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
             builder.startObject();
-            builder.field("kind", "storage#objects");
+            if (listFieldsOnly == false) {
+                builder.field("kind", "storage#objects");
+            }
             if (pageOfBlobs.nextPageToken() != null) {
                 builder.field("nextPageToken", pageOfBlobs.nextPageToken());
             }
             builder.startArray("items");
             for (MockGcsBlobStore.BlobVersion blobVersion : pageOfBlobs().blobs()) {
-                writeBlobAsXContent(blobVersion, builder, bucket, null);
+                writeBlobAsXContent(blobVersion, builder, bucket, null, listFieldsOnly ? LIST_ITEM_FIELDS::contains : field -> true);
             }
             builder.endArray();
             builder.field("prefixes", pageOfBlobs.prefixes());
@@ -609,20 +669,36 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
         String bucket,
         @Nullable String fieldName
     ) throws IOException {
+        writeBlobAsXContent(blobVersion, builder, bucket, fieldName, field -> true);
+    }
+
+    private static void writeBlobAsXContent(
+        MockGcsBlobStore.BlobVersion blobVersion,
+        XContentBuilder builder,
+        String bucket,
+        @Nullable String fieldName,
+        Predicate<String> includeField
+    ) throws IOException {
         if (fieldName == null) {
             builder.startObject();
         } else {
             builder.startObject(fieldName);
         }
-        builder.field("kind", "storage#object");
-        builder.field("bucket", bucket);
-        builder.field("name", blobVersion.path());
-        builder.field("id", blobVersion.path());
-        builder.field("size", String.valueOf(blobVersion.contents().length()));
-        builder.field("generation", String.valueOf(blobVersion.generation()));
-        builder.field("updated", ISO_MILLIS_UTC.format(blobVersion.lastModified()));
+        final Map<String, String> fields = new LinkedHashMap<>();
+        fields.put("kind", "storage#object");
+        fields.put("bucket", bucket);
+        fields.put("name", blobVersion.path());
+        fields.put("id", blobVersion.path());
+        fields.put("size", String.valueOf(blobVersion.contents().length()));
+        fields.put("generation", String.valueOf(blobVersion.generation()));
+        fields.put("updated", ISO_MILLIS_UTC.format(blobVersion.lastModified()));
         if (blobVersion.storageClass() != null) {
-            builder.field("storageClass", blobVersion.storageClass());
+            fields.put("storageClass", blobVersion.storageClass());
+        }
+        for (Map.Entry<String, String> field : fields.entrySet()) {
+            if (includeField.test(field.getKey())) {
+                builder.field(field.getKey(), field.getValue());
+            }
         }
         builder.endObject();
     }

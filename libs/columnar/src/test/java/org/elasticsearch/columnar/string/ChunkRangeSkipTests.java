@@ -334,6 +334,40 @@ public class ChunkRangeSkipTests extends ESTestCase {
         }
     }
 
+    public void testSortedBatchesAreNotMistakenForClusteredValues() throws IOException {
+        final List<BytesRef> values = new ArrayList<>();
+        final List<Integer> owners = new ArrayList<>();
+        for (int chunk = 0; chunk < 40; chunk++) {
+            final int length = between(16, 200);
+            BytesRef previous = null;
+            for (int i = 0; i < length; i++) {
+                final String ascending = String.format(java.util.Locale.ROOT, "%07d", (long) i * 1_000_000 / length + between(0, 100));
+                final BytesRef value = previous != null && rarely() ? previous : new BytesRef(ascending + "x".repeat(between(0, 20)));
+                values.add(rarely() ? null : value);
+                owners.add(chunk);
+                previous = value;
+            }
+        }
+        final Column column = new Column(values.toArray(BytesRef[]::new), owners.stream().mapToInt(Integer::intValue).toArray());
+        try (Directory directory = newDirectory()) {
+            assertEquals(StringColumnMetadata.Plain.Skipper.REJECTION, write(directory, column));
+        }
+    }
+
+    public void testARepeatedValueIsDrawnAsOftenAsItOccurs() throws IOException {
+        final int length = 200;
+        final BytesRef common = new BytesRef("m");
+        final BytesRef[] values = new BytesRef[40 * length];
+        final int[] chunkOfSlot = new int[values.length];
+        for (int slot = 0; slot < values.length; slot++) {
+            chunkOfSlot[slot] = slot / length;
+            values[slot] = slot % length == 0 ? new BytesRef("a" + format(slot / length)) : common;
+        }
+        try (Directory directory = newDirectory()) {
+            assertEquals(StringColumnMetadata.Plain.Skipper.REJECTION, write(directory, new Column(values, chunkOfSlot)));
+        }
+    }
+
     public void testSkippingIsWorthItOnlyWhenSomeEntryIsRuledOut() throws IOException {
         final Column column = descendingChunks(12, (chunk, i) -> new BytesRef(format(chunk) + i));
         try (Directory directory = newDirectory()) {

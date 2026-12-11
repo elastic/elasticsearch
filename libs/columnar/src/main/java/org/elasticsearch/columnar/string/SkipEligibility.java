@@ -18,8 +18,8 @@ import java.util.Arrays;
  *
  * <p>The rule scores the bounds, then compares the score with thresholds. The score is the share of chunks that a value
  * of the column cannot be ruled out of, averaged over sampled values. A lower score means the bounds rule out more
- * chunks, and one minus it is the share a query for a stored value skips. The sampled values are the first value of
- * entries taken at a fixed stride, so the same column always gets the same answer.
+ * chunks, and one minus it is the share a query for a stored value skips. The sampled values come from entries taken at
+ * a fixed stride, one from each, drawn by {@link ProbeSampler}, so the same column always gets the same answer.
  *
  * <p>A column with {@code minEntriesToKeep} or more entries is kept or rejected. A column with fewer entries, but at
  * least {@code minEntriesToReject}, is rejected when its score reaches {@code minScoreToReject}. Otherwise nothing is

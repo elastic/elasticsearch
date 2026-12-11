@@ -32,6 +32,7 @@ final class ChunkRangeWriter implements PlainSkipKind.Writer {
     private final ValueOrder order = new ValueOrder();
     private final BytesRefBuilder minimum = new BytesRefBuilder();
     private final BytesRefBuilder maximum = new BytesRefBuilder();
+    private final ProbeSampler probeSampler;
 
     private long[] firstSlots = new long[16];
     private int[] firstDocs = new int[16];
@@ -49,6 +50,7 @@ final class ChunkRangeWriter implements PlainSkipKind.Writer {
         this.numValues = numValues;
         this.boundBytes = options.adaptivePlainSkip().boundBytes();
         this.eligibility = options.adaptivePlainSkip().eligibility();
+        this.probeSampler = new ProbeSampler(ChunkRangeSkip.MAX_SHARED_BYTES + boundBytes);
     }
 
     @Override
@@ -65,7 +67,11 @@ final class ChunkRangeWriter implements PlainSkipKind.Writer {
             startEntry(address, doc);
             ownerChunk = chunk;
         }
-        if (value == null || (repeat && entryHasValue)) {
+        if (value == null) {
+            return;
+        }
+        probeSampler.offer(value);
+        if (repeat && entryHasValue) {
             return;
         }
         if (repeat == false) {
@@ -74,7 +80,6 @@ final class ChunkRangeWriter implements PlainSkipKind.Writer {
         if (entryHasValue == false) {
             minimum.copyBytes(value);
             maximum.copyBytes(value);
-            probes[entries] = prefix(value, ChunkRangeSkip.MAX_SHARED_BYTES + boundBytes);
             entryHasValue = true;
         } else if (value.compareTo(minimum.get()) < 0) {
             minimum.copyBytes(value);
@@ -134,6 +139,7 @@ final class ChunkRangeWriter implements PlainSkipKind.Writer {
         }
         final int entry = entries++;
         entryOpen = false;
+        probes[entry] = probeSampler.take();
         if (entryHasValue == false) {
             flags[entry] = ChunkRangeSkip.NO_VALUES;
             return;

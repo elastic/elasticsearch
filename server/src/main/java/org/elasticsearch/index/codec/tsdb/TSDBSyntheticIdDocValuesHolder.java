@@ -416,6 +416,28 @@ class TSDBSyntheticIdDocValuesHolder {
         return hasTsId;
     }
 
+    /**
+     * Returns the number of documents that have a _tsid doc value, which is the number of documents that have a synthetic _id.
+     * NOOP tombstones don't have a _tsid and are not counted.
+     * <p>
+     * Warning: This method scans all the documents of the segment when the _tsid field has no doc values skipper.
+     * </p>
+     */
+    int countDocsWithTsId() throws IOException {
+        if (hasTsIdSkipper) {
+            var skipper = docValuesProducer.getSkipper(tsIdFieldInfo);
+            assert skipper != null;
+            return skipper.docCount();
+        }
+        // Use a dedicated instance so that the position of the shared doc values is left untouched
+        final var docsWithTsId = docValuesProducer.getSorted(tsIdFieldInfo);
+        int count = 0;
+        while (docsWithTsId.nextDoc() != DocIdSetIterator.NO_MORE_DOCS) {
+            count++;
+        }
+        return count;
+    }
+
     private boolean assertNoOpTombstone(int docID) throws IOException {
         assert isTombstone(docID) : "Document " + docID + " has no _tsid but is not a tombstone";
         assert isSoftDeleted(docID) : "Document " + docID + " has no _tsid but is not soft-deleted";

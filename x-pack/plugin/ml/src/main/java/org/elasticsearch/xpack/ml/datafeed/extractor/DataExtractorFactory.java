@@ -33,11 +33,6 @@ public interface DataExtractorFactory {
 
     DataExtractor newExtractor(long start, long end);
 
-    /** An extractor that reads {@code [start, end)} in windows aligned to {@code bucketSpanMs}. ES|QL factories only. */
-    default DataExtractor newWindowedExtractor(long start, long end, long bucketSpanMs, boolean multiBucket, long maxSpanMs) {
-        throw new UnsupportedOperationException();
-    }
-
     default void excludeProject(String projectAlias) {}
 
     default void includeProject(String projectAlias) {}
@@ -59,7 +54,7 @@ public interface DataExtractorFactory {
      * When {@link DatafeedConfig#getEsqlQuery()} is set, routing uses {@link EsqlDataExtractorFactory}
      * before rollup index-cap lookup. That path adds {@code extraFilters} to the ES|QL request filter, does not record
      * {@link DatafeedSearchTelemetry}, and does not run the DSL rollup/scroll factory probes used at start. It runs one
-     * {@code DESCRIBE}.
+     * {@code DESCRIBE}. Its extractors read windows themselves, so the factory is not wrapped in {@link ChunkedDataExtractorFactory}.
      */
     static void create(
         Client client,
@@ -83,7 +78,7 @@ public interface DataExtractorFactory {
         );
 
         if (datafeed.getEsqlQuery() != null) {
-            EsqlDataExtractorFactory.create(searchClient, datafeed, job, timingStatsReporter, extraFilters, factoryHandler);
+            EsqlDataExtractorFactory.create(searchClient, datafeed, job, timingStatsReporter, extraFilters, listener);
             return;
         }
 

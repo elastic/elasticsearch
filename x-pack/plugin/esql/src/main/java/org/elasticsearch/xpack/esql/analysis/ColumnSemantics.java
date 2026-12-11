@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.analysis;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
@@ -89,17 +90,19 @@ public final class ColumnSemantics {
     }
 
     /**
-     * Returns the dataset column that every attribute in {@code plan} reads, keyed by attribute id. A dataset has a
+     * Returns the dataset column of every attribute in {@code plan} that reads one, keyed by attribute id. A dataset has a
      * schema but no mapping, so the column is all that is known.
      */
     public static Map<NameId, Attribute> datasetColumns(LogicalPlan plan) {
         Map<NameId, Attribute> columns = new HashMap<>();
         plan.forEachUp(ExternalRelation.class, relation -> {
             for (Attribute attribute : relation.output()) {
-                columns.put(attribute.id(), attribute);
+                if (attribute instanceof ExternalMetadataAttribute == false) {
+                    columns.put(attribute.id(), attribute);
+                }
             }
         });
-        followAliases(plan, columns, (a, b) -> a.equals(b) ? a : null);
+        followAliases(plan, columns, (a, b) -> a.name().equals(b.name()) ? a : null);
         return columns;
     }
 

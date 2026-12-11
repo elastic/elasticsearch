@@ -32,7 +32,7 @@ FROM employees_no_mv METADATA _file.path
 
 name:keyword | field:keyword | origin:keyword | role:keyword
 emp_no       | emp_no        | dataset        | null
-_file.path   | _file.path    | metadata       | metadata
+_file.path   | null          | metadata       | metadata
 ;
 
 describeDatasetTimeColumn

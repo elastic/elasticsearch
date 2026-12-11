@@ -6,9 +6,6 @@
  */
 package org.elasticsearch.xpack.esql.datasources;
 
-import org.elasticsearch.xpack.esql.analysis.Analyzer;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
@@ -41,8 +38,7 @@ public record ExternalSourceResolution(Map<ExternalSourceSpec, ResolvedSource> r
         ExternalSourceMetadata metadata,
         FileList fileList,
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap,
-        DeclaredReadSpec declaredReadSpec,
-        List<Attribute> attributes
+        DeclaredReadSpec declaredReadSpec
     ) {
         /** Compact overload defaulting {@link #declaredReadSpec} to {@link DeclaredReadSpec#NONE}. */
         public ResolvedSource(
@@ -53,23 +49,9 @@ public record ExternalSourceResolution(Map<ExternalSourceSpec, ResolvedSource> r
             this(metadata, fileList, schemaMap, DeclaredReadSpec.NONE);
         }
 
-        /**
-         * Reads of one dataset share these attributes, as they did when the reader's attributes went straight into the
-         * plan: DESCRIBE's dataset provenance ({@code ColumnSemantics#datasetColumns}) still matches merged branches by
-         * attribute identity. Temporary; see https://github.com/elastic/esql-planning/issues/3005.
-         */
-        public ResolvedSource(
-            ExternalSourceMetadata metadata,
-            FileList fileList,
-            Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap,
-            DeclaredReadSpec declaredReadSpec
-        ) {
-            this(metadata, fileList, schemaMap, declaredReadSpec, Analyzer.datasetFieldsAsAttributes(Source.EMPTY, metadata.schema()));
-        }
-
         /** Returns a copy carrying the given declared read-instructions. */
         public ResolvedSource withDeclaredReadSpec(DeclaredReadSpec spec) {
-            return new ResolvedSource(metadata, fileList, schemaMap, spec, attributes);
+            return new ResolvedSource(metadata, fileList, schemaMap, spec);
         }
     }
 

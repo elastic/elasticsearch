@@ -679,10 +679,8 @@ public class StatelessReshardMixedOperationsIT extends StatelessReshardDisruptio
             for (int i = 0; i < splitRounds; i++) {
                 logger.info("--> Executing a split round");
                 client(masterNode).execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)).actionGet();
-                // the split is recorded in the cluster state when it starts,
-                awaitReshardingMetadata(masterNode, indexName, index, true);
-                // and cleared again once every shard has finished splitting
-                awaitReshardingMetadata(masterNode, indexName, index, false);
+                awaitSplitStarted(masterNode, indexName, index);
+                awaitSplitCompleted(masterNode, indexName, index);
                 logger.info("--> Split round complete");
             }
 
@@ -758,44 +756,47 @@ public class StatelessReshardMixedOperationsIT extends StatelessReshardDisruptio
     }
 
     /**
-     * Waits for the resharding metadata of {@code indexName} to be present or absent, reporting the split's state if
-     * it never reaches that condition.
+     * Waits for the split of {@code indexName} to be recorded in the cluster state.
      *
-     * <p>On timeout {@link #awaitClusterState} reports only that its predicate stayed false for 30s. That cannot
-     * distinguish a split progressing slowly under the concurrent load this test applies from one that is wedged,
-     * and the two would need different fixes. Attaching the metadata — the shard counts and the per-shard source and
-     * target states — lets them be told apart from the CI logs alone. See #157847.
+     * <p>On timeout {@link #awaitClusterState} reports only that its predicate stayed false, which cannot tell a split
+     * progressing slowly under this test's concurrent load from one that is wedged. The resharding metadata carries the
+     * shard counts and the per-shard source and target states, which tells the two apart. See #157847.
      */
-    private void awaitReshardingMetadata(String masterNode, String indexName, Index index, boolean expectPresent) {
+    private void awaitSplitStarted(String masterNode, String indexName, Index index) {
         try {
-            awaitClusterState(
-                masterNode,
-                (state) -> (state.metadata().projectFor(index).index(indexName).getReshardingMetadata() != null) == expectPresent
-            );
+            awaitClusterState(masterNode, state -> state.metadata().projectFor(index).index(indexName).getReshardingMetadata() != null);
         } catch (AssertionError e) {
-            final String reshardingMetadata;
-            try {
-                var indexMetadata = internalCluster().getInstance(ClusterService.class, masterNode)
+            throw splitTimedOut(masterNode, indexName, index, "start", e);
+        }
+    }
+
+    /**
+     * Waits for the split of {@code indexName} to finish and its resharding metadata to be cleared.
+     * See {@link #awaitSplitStarted} for why a timeout reports that metadata.
+     */
+    private void awaitSplitCompleted(String masterNode, String indexName, Index index) {
+        try {
+            awaitClusterState(masterNode, state -> state.metadata().projectFor(index).index(indexName).getReshardingMetadata() == null);
+        } catch (AssertionError e) {
+            throw splitTimedOut(masterNode, indexName, index, "complete", e);
+        }
+    }
+
+    private AssertionError splitTimedOut(String masterNode, String indexName, Index index, String goal, AssertionError cause) {
+        return new AssertionError(
+            Strings.format(
+                "timed out waiting for the split of index [%s] to %s; resharding metadata [%s]",
+                indexName,
+                goal,
+                internalCluster().getInstance(ClusterService.class, masterNode)
                     .state()
                     .metadata()
                     .projectFor(index)
-                    .index(indexName);
-                reshardingMetadata = indexMetadata == null ? "<index not found>" : String.valueOf(indexMetadata.getReshardingMetadata());
-            } catch (Exception diagnosticFailure) {
-                // a diagnostic that throws must never replace the timeout it is meant to describe
-                e.addSuppressed(diagnosticFailure);
-                throw e;
-            }
-            throw new AssertionError(
-                Strings.format(
-                    "timed out waiting for the split of index [%s] to %s; resharding metadata [%s]",
-                    indexName,
-                    expectPresent ? "start" : "complete",
-                    reshardingMetadata
-                ),
-                e
-            );
-        }
+                    .index(indexName)
+                    .getReshardingMetadata()
+            ),
+            cause
+        );
     }
 
     private interface PerThreadOperationExecutor {

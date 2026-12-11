@@ -763,12 +763,6 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
                 return;
             }
 
-            if (paginatedHitSource.hasMoreBatches() == false) {
-                // Index contains fewer matching docs than max_docs (found < max_docs <= batch size)
-                refreshAndFinish(emptyList(), emptyList(), false);
-                return;
-            }
-
             onSuccess.run();
         } catch (Exception t) {
             finishHim(t);
@@ -787,6 +781,11 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         if (asyncResponse.hasRemainingHits()) {
             // NB this means the next bulk task will be traced as a child of the current one, but it should really be a sibling
             onPaginatedSearchResponse(asyncResponse);
+            return;
+        }
+        if (paginatedHitSource.hasMoreBatches() == false) {
+            // A source with no cursor has nothing to ask for after this page.
+            refreshAndFinish(emptyList(), emptyList(), false);
             return;
         }
         if (task.isRelocationRequested()) {
@@ -1352,6 +1351,8 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
                     delete.setVersionType(VersionType.INTERNAL);
                     delete.setRouting(request.getRouting());
                     delete.setRoutingFromSlice(request.isRoutingFromSlice());
+                    delete.self().setIfSeqNo(request.self().ifSeqNo());
+                    delete.self().setIfPrimaryTerm(request.self().ifPrimaryTerm());
                     return delete;
                 }
                 case INDEX -> {

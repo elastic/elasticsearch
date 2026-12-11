@@ -13,6 +13,7 @@ import org.apache.lucene.index.IndexWriter;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.mapper.AbstractColumnarMapperCompatibilityTestCase;
 import org.elasticsearch.test.index.IndexVersionUtils;
@@ -104,9 +105,21 @@ public class FlattenedFieldMapperColumnarCompatibilityTests extends AbstractColu
         );
     }
 
-    /** A JSON null with no {@code null_value} becomes a null slot carrying its key inline. */
+    /**
+     * A JSON null with no {@code null_value} is dropped, or, in an index created before
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS}, becomes a null slot carrying its key inline.
+     */
     public void testExplicitNull() throws IOException {
+        assertExplicitNull(IndexVersion.current());
+    }
+
+    public void testExplicitNullOnLegacyIndex() throws IOException {
+        assertExplicitNull(legacyVersion());
+    }
+
+    private void assertExplicitNull(IndexVersion version) throws IOException {
         assertColumnarMatchesXContent(
+            version,
             mapping(b -> b.startObject(FIELD).field("type", "flattened").endObject()),
             columnarSettings(),
             batch(
@@ -119,17 +132,42 @@ public class FlattenedFieldMapperColumnarCompatibilityTests extends AbstractColu
         );
     }
 
-    /** An all-null document still writes a keyed blob, because null slots carry their keys. */
+    /**
+     * An all-null document writes nothing, or, in an index created before
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS}, still writes a keyed blob, because null slots carry their keys.
+     */
     public void testAllNullDocument() throws IOException {
+        assertAllNullDocument(IndexVersion.current());
+    }
+
+    public void testAllNullDocumentOnLegacyIndex() throws IOException {
+        assertAllNullDocument(legacyVersion());
+    }
+
+    private void assertAllNullDocument(IndexVersion version) throws IOException {
         assertColumnarMatchesXContent(
+            version,
             mapping(b -> b.startObject(FIELD).field("type", "flattened").endObject()),
             columnarSettings(),
             batch("all null document", 1L, doc("d1", 1L, "{\"flat\":{\"k1\":null,\"k2\":null}}"))
         );
     }
 
+    private static IndexVersion legacyVersion() {
+        return IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS);
+    }
+
     public void testNullValueSubstitution() throws IOException {
+        assertNullValueSubstitution(IndexVersion.current());
+    }
+
+    public void testNullValueSubstitutionOnLegacyIndex() throws IOException {
+        assertNullValueSubstitution(legacyVersion());
+    }
+
+    private void assertNullValueSubstitution(IndexVersion version) throws IOException {
         assertColumnarMatchesXContent(
+            version,
             mapping(b -> b.startObject(FIELD).field("type", "flattened").field("null_value", "NULL").endObject()),
             columnarSettings(),
             batch(

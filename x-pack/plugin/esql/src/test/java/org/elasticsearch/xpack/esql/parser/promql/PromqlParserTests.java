@@ -615,6 +615,22 @@ public class PromqlParserTests extends ESTestCase {
         assertWarnings("Line 1:31: duration [0.0009] is shorter than 1ms, using 1ms instead");
     }
 
+    /** A zero offset is no offset, as in Prometheus; a range or a subquery resolution must still be longer than zero. */
+    public void testZeroOffset() {
+        for (String offset : List.of("0s", "0m", "0h", "-0s", "0", "(5m - 5m)")) {
+            String query = "PROMQL index=test step=5m foo offset " + offset;
+            assertThat(query, as(parse(query).promqlPlan(), InstantSelector.class).evaluation().offset().value(), equalTo(Duration.ZERO));
+        }
+        assertThat(
+            as(parse("PROMQL index=test step=5m foo[5m] offset 0h").promqlPlan(), RangeSelector.class).evaluation().offset().value(),
+            equalTo(Duration.ZERO)
+        );
+        for (String query : List.of("foo[0s]", "foo[0m] offset 1m", "foo[5m:0s]", "rate(foo[0h])")) {
+            ParsingException e = expectThrows(ParsingException.class, () -> new PromqlParser().createStatement(query));
+            assertThat(query, e.getMessage(), containsString("zero value specified"));
+        }
+    }
+
     public void testCaseInsensitivityKeywords() {
         var promql = parse("PROMQL index=test step=5m avg(foo) BY (pod)");
         assertThat(as(promql.promqlPlan(), UnresolvedPromqlFunction.class).grouping(), equalTo(AcrossSeriesAggregate.Grouping.BY));

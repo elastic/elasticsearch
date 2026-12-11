@@ -17,7 +17,6 @@ import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
-import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.project.ProjectResolver;
@@ -157,7 +156,6 @@ import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.datasources.AsyncConnectorSourceOperatorFactory;
 import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperatorFactory;
 import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
-import org.elasticsearch.xpack.esql.datasources.DatasetConfigResolver;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.DeferredExtractionCapable;
 import org.elasticsearch.xpack.esql.datasources.ExternalFieldExtractOperator;
@@ -167,6 +165,7 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ExternalSliceQueue;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.Federation;
+import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.OperatorFactoryRegistry;
 import org.elasticsearch.xpack.esql.datasources.PhysicalNames;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
@@ -391,12 +390,6 @@ public class LocalExecutionPlanner {
     private final ProjectMetadata projectMetadata;
     private final AbstractPhysicalOperationProviders physicalOperationProviders;
     private final OperatorFactoryRegistry operatorFactoryRegistry;
-    /**
-     * Whether an external source with no registered dataset behind it may be planned (the snapshot-only inline
-     * {@code EXTERNAL} command). Injected, like {@link DatasetConfigResolver}'s, so tests that plan bare execs are not
-     * tied to the build they run under.
-     */
-    private final boolean snapshotBuild;
     private final FetchOperatorProvider fetchOperators;
     @Nullable
     private final EsqlExecutionInfo executionInfo;
@@ -448,7 +441,6 @@ public class LocalExecutionPlanner {
         ProjectMetadata projectMetadata,
         AbstractPhysicalOperationProviders physicalOperationProviders,
         OperatorFactoryRegistry operatorFactoryRegistry,
-        boolean snapshotBuild,
         FetchOperatorProvider fetchOperators,
         @Nullable Executor parallelWorkerExecutor,
         int esqlWorkerPoolSize,
@@ -480,7 +472,6 @@ public class LocalExecutionPlanner {
         this.projectMetadata = projectMetadata;
         this.physicalOperationProviders = physicalOperationProviders;
         this.operatorFactoryRegistry = operatorFactoryRegistry;
-        this.snapshotBuild = snapshotBuild;
         this.fetchOperators = fetchOperators;
         this.parallelWorkerExecutor = parallelWorkerExecutor;
         this.esqlWorkerPoolSize = esqlWorkerPoolSize;
@@ -523,6 +514,9 @@ public class LocalExecutionPlanner {
         @Nullable SharedSortBound sortBound
     ) {
         final boolean timeSeries = localPhysicalPlan.anyMatch(p -> p instanceof TimeSeriesAggregateExec);
+        final boolean reducingExternalScan = localPhysicalPlan.anyMatch(
+            p -> p instanceof AggregateExec || p instanceof TopNExec || p instanceof TopNByExec || p instanceof LimitByExec
+        );
         var context = new LocalExecutionPlannerContext(
             description,
             new ArrayList<>(),
@@ -539,7 +533,8 @@ public class LocalExecutionPlanner {
             new Holder<>(),
             new Holder<>(),
             singleNodeOptimizations,
-            sortBound
+            sortBound,
+            reducingExternalScan
         );
 
         // workaround for https://github.com/elastic/elasticsearch/issues/99782
@@ -1197,7 +1192,7 @@ public class LocalExecutionPlanner {
             ? IntoPageWriter.Factory.Indexing.DISCARD
             : IntoPageWriter.Factory.Indexing.INDEX;
         // Resolved once, so the refresh targets the index that was written to, not one that date math resolves to a moment later
-        String target = IndexNameExpressionResolver.resolveDateMathExpression(into.destination());
+        String target = IntoDestinations.resolveName(into.destination());
         return switch (into.mode()) {
             case WRITE -> {
                 boolean discard = configuration.explainOnly();
@@ -1302,15 +1297,28 @@ public class LocalExecutionPlanner {
                     context.plannerSettings.parallelTopNPromotionThresholdRows()
                 );
             }
-            // For a single keyword/text sort key directly over an external source, publish the generic
-            // TopNOperator's competitive BytesRef bound to DynamicThresholdAware format readers so they
-            // can skip row groups/stripes that cannot contain a globally competitive row. This is the
-            // BYTES_REF counterpart to the numeric NumericTopNOperator + SharedNumericThreshold path.
-            // Wiring the readers and obtaining the supplier are done together so a pre-set supplier on
-            // the TopNExec can never reach the operator without the readers also being wired to it.
+            // For a single- or multi-key sort whose leading key is a supported column on an external
+            // source, publish the generic TopNOperator's competitive bound to DynamicThresholdAware
+            // format readers so they can skip row groups/stripes that cannot contain a globally
+            // competitive row. Wiring the readers and obtaining the supplier are done together so a
+            // pre-set supplier on the TopNExec can never reach the operator without the readers also
+            // being wired to it.
             SharedMinCompetitive.Supplier minCompetitive = tryBuildExternalMinCompetitive(topNExec, source, topNExec.minCompetitive());
             TopNOperator.GlobalTopKMergeConfig globalTopKMerge = null;
-            if (minCompetitive == null && luceneMinCompetitivePilot != null) {
+            if (minCompetitive != null) {
+                if (common.limit > 1) {
+                    SharedGlobalTopK.Supplier globalTopK = new SharedGlobalTopK.Supplier(
+                        blockFactory.breaker(),
+                        common.limit,
+                        minCompetitive
+                    );
+                    globalTopKMerge = new TopNOperator.GlobalTopKMergeConfig(
+                        globalTopK,
+                        context.plannerSettings().minCompetitiveGlobalMergeBatchPages(),
+                        context.plannerSettings().minCompetitiveGlobalMergeMaxPendingKeys()
+                    );
+                }
+            } else if (luceneMinCompetitivePilot != null) {
                 minCompetitive = luceneMinCompetitivePilot.supplier();
                 if (luceneMinCompetitivePilot.globalTopK() != null && common.limit > 1) {
                     globalTopKMerge = new TopNOperator.GlobalTopKMergeConfig(
@@ -1344,18 +1352,19 @@ public class LocalExecutionPlanner {
 
     /**
      * Builds and wires a {@link SharedMinCompetitive} side-channel so the generic
-     * {@code TopNOperator} can publish a competitive {@code BYTES_REF} bound to the external source's
-     * {@code DynamicThresholdAware} format readers, or returns {@code null} when the plan shape does
-     * not qualify. The same supplier is handed back to the caller so the operator and the readers
-     * share one channel.
+     * {@code TopNOperator} can publish its leading-key competitive bound (either {@code BYTES_REF}
+     * or fixed-width numeric) to the external source's {@code DynamicThresholdAware} format
+     * readers, or returns {@code null} when the plan shape does not qualify. The same supplier is
+     * handed back to the caller so the operator and the readers share one channel.
      *
      * <p>Preconditions, all checked here:
      * <ul>
-     *     <li>Exactly one sort {@link Order} (the channel exposes a single comparable bound).</li>
-     *     <li>The sort attribute is a plain keyword/text {@link Attribute} that is a real column of
-     *         the external source (same id in {@link ExternalSourceExec#output()}). A computed sort
-     *         key would publish a bound that does not line up with the file column statistics the
-     *         reader compares against, so it is rejected.</li>
+     *     <li>At least one sort {@link Order} (the channel exposes the leading key's bound).</li>
+     *     <li>The leading sort attribute is a plain keyword/text or supported numeric
+     *         {@link Attribute} that is a real column of the external source (same id in
+     *         {@link ExternalSourceExec#output()}). A computed sort key would publish a bound that
+     *         does not line up with the file column statistics the reader compares against, so it
+     *         is rejected.</li>
      *     <li>The source operator factory is an {@link AsyncExternalSourceOperatorFactory}.</li>
      *     <li>The source carries no {@code pushedTopN} hint (the source already prunes; layering a
      *         threshold on top would be redundant).</li>
@@ -1375,15 +1384,16 @@ public class LocalExecutionPlanner {
         @Nullable SharedMinCompetitive.Supplier preexisting
     ) {
         List<Order> orders = topNExec.order();
-        if (orders.size() != 1) {
+        if (orders.isEmpty()) {
             return null;
         }
-        Order order = orders.get(0);
+        Order order = orders.getFirst();
         Attribute sortAttribute = Expressions.attribute(order.child());
         if (sortAttribute == null) {
             return null;
         }
-        if (isBytesRefThresholdSupportedSortType(sortAttribute.dataType()) == false) {
+        DataType dataType = sortAttribute.dataType();
+        if (isBytesRefThresholdSupportedSortType(dataType) == false && isNumericTopNSupportedSortType(dataType) == false) {
             return null;
         }
         if (source.sourceOperatorFactory instanceof AsyncExternalSourceOperatorFactory == false) {
@@ -1396,22 +1406,30 @@ public class LocalExecutionPlanner {
         }
         // The sort key must be a column the source reads straight from the file (matched by id), so
         // the published bound and the reader's column statistics speak about the same values.
-        boolean sortIsSourceColumn = false;
+        Attribute sourceSortAttribute = null;
         for (Attribute attribute : externalSource.output()) {
             if (attribute.id().equals(sortAttribute.id())) {
-                sortIsSourceColumn = true;
+                sourceSortAttribute = attribute;
                 break;
             }
         }
-        if (sortIsSourceColumn == false) {
+        if (sourceSortAttribute == null) {
             return null;
         }
+        // Under UNION_BY_NAME widening (e.g. DATETIME widened to DATE_NANOS), ColumnMapping casts
+        // values above the reader, so the reader's raw/file-unit bounds do not match the published
+        // unified-unit threshold. Disable side-channel pruning when the sort column needs a cast.
+        if (externalSource.reconciliationCastColumnNames(Set.of(sourceSortAttribute.name())).isEmpty() == false) {
+            return null;
+        }
+        ElementType elementType = PlannerUtils.toElementType(dataType);
         boolean asc = order.direction() == Order.OrderDirection.ASC;
         boolean nullsFirst = order.nullsPosition() == Order.NullsPosition.FIRST;
         SharedMinCompetitive.Supplier supplier = preexisting != null
             ? preexisting
             : new SharedMinCompetitive.Supplier(blockFactory.breaker(), topNExec.minCompetitiveKeyConfig());
-        externalSourceFactory.setMinCompetitiveSupplier(supplier, sortAttribute.name(), asc, nullsFirst);
+        externalSourceFactory.setMinCompetitiveSupplier(supplier, sourceSortAttribute.name(), elementType, asc, nullsFirst);
+        externalSourceFactory.reorderSplitsForThreshold();
         return supplier;
     }
 
@@ -1526,9 +1544,19 @@ public class LocalExecutionPlanner {
         boolean asc = sortOrder.direction() == Order.OrderDirection.ASC;
         boolean nullsFirst = sortOrder.nullsPosition() == Order.NullsPosition.FIRST;
         SharedNumericThreshold.Supplier thresholdSupplier = null;
-        if (source.sourceOperatorFactory instanceof AsyncExternalSourceOperatorFactory externalSourceFactory) {
+        Attribute sourceSortAttribute = sourceOutput.get(0);
+        if (source.sourceOperatorFactory instanceof AsyncExternalSourceOperatorFactory externalSourceFactory
+            && sourceSortAttribute.id().equals(sortAttribute.id())
+            && externalSource.reconciliationCastColumnNames(Set.of(sourceSortAttribute.name())).isEmpty()) {
             thresholdSupplier = new SharedNumericThreshold.Supplier(asc, nullsFirst);
-            externalSourceFactory.setNumericThresholdSupplier(thresholdSupplier, sortAttribute.name(), keyElementType, asc, nullsFirst);
+            externalSourceFactory.setNumericThresholdSupplier(
+                thresholdSupplier,
+                sourceSortAttribute.name(),
+                keyElementType,
+                asc,
+                nullsFirst
+            );
+            externalSourceFactory.reorderSplitsForThreshold();
         }
         return new NumericTopNOperator.NumericTopNOperatorFactory(limit, keyElementType, asc, nullsFirst, thresholdSupplier);
     }
@@ -1763,12 +1791,19 @@ public class LocalExecutionPlanner {
         Layout layout = source.layout;
         Layout.Builder outputLayout = layout.builder();
         Set<NameId> pendingAliases = new HashSet<>();
-        List<OperatorFactory> operatorFactories = new ArrayList<>(eval.fields().size());
+        List<OperatorFactory> operatorFactories = new ArrayList<>();
+        // Aliases evaluated against the same input layout are mutually independent, so one EvalOperator can produce
+        // their blocks and append them with a single Page#appendBlocks, instead of one EvalOperator (and one whole
+        // block-array copy) per column. The run accumulates until an alias references one produced earlier in the same
+        // EVAL, which forces the layout to be rebuilt; that boundary ends the run.
+        List<ExpressionEvaluator.Factory> runEvaluators = new ArrayList<>();
         for (Alias field : eval.fields()) {
             // don't rebuild the layout for every Alias (which comes with a memory baggage and additional operations), but only when
             // an Alias references a previous one (in the same EVAL), for example EVAL x = salary + 1, y = coalesce(x, 0), or after
             // all Aliases of the EVAL have been iterated over
             if (pendingAliases.isEmpty() == false && refersToPendingAlias(field.child(), pendingAliases)) {
+                operatorFactories.add(evalFactory(runEvaluators));
+                runEvaluators = new ArrayList<>();
                 layout = outputLayout.build();
                 pendingAliases.clear();
             }
@@ -1782,9 +1817,14 @@ public class LocalExecutionPlanner {
             );
             outputLayout.append(field.toAttribute());
             pendingAliases.add(field.id());
-            operatorFactories.add(new EvalOperatorFactory(evaluatorSupplier));
+            runEvaluators.add(evaluatorSupplier);
         }
+        operatorFactories.add(evalFactory(runEvaluators));
         return source.with(operatorFactories, outputLayout.build());
+    }
+
+    private static OperatorFactory evalFactory(List<ExpressionEvaluator.Factory> evaluators) {
+        return new EvalOperatorFactory(evaluators);
     }
 
     private static boolean refersToPendingAlias(Expression expression, Set<NameId> pendingAliases) {
@@ -2601,18 +2641,10 @@ public class LocalExecutionPlanner {
         // coordinator during a rolling restart that has not yet reached this node. An external request arriving at a
         // data node is already refused earlier, in DataNodeComputeHandler.handleExternalSourceRequest, which also
         // covers the plans this backstop cannot see because local planning folded the source away. The coordinator
-        // FROM <dataset> path is closed earlier by the DatasetResolver gate; the snapshot-only inline EXTERNAL command
-        // bypasses that gate and is stopped only here, after its planning-time source resolution and split discovery
+        // FROM <dataset> path is closed earlier by the DatasetResolver gate; a source planned from a path rather than a
+        // dataset bypasses that gate and is stopped only here, after its planning-time source resolution and split discovery
         // have run.
         Federation.ensureEnabled(settings);
-        // Credential backstop. Every path that brings an external source to this point has already rebound the exec
-        // to this node's registered dataset (DatasetConfigResolver, in PlannerUtils.localPlan and in ComputeService
-        // .runCompute), which refuses a source with no dataset behind it on a release build. Repeat that one check
-        // here: it catches a future path that builds the operator from an unbound exec, though not one that skips the
-        // rebind for a named exec, which only the rebind itself can guard.
-        if (externalSource.datasetName() == null && snapshotBuild == false) {
-            throw DatasetConfigResolver.notRegistered(null);
-        }
 
         Layout.Builder layout = new Layout.Builder();
         layout.append(externalSource.output());
@@ -2656,6 +2688,7 @@ public class LocalExecutionPlanner {
 
         FileList fileList = externalSource.fileList();
         int splitCount = externalSource.splits().size();
+        ListingContinuation listingContinuation = externalSource.listingContinuation();
         ExternalSliceQueue sliceQueue = null;
         int instanceCount = 1;
 
@@ -2667,13 +2700,14 @@ public class LocalExecutionPlanner {
          * multi-file read when splits are assigned would re-read the entire glob behind the assigned splits,
          * double-counting the rows the slice-queue instances also read. The multi-file read path is therefore
          * only for the no-splits case, where this instance owns the whole resolved FileList.
+         * <p>
+         * A paged-listing continuation keeps the slice-queue path open even when the first page produced
+         * zero splits: refill may still find survivors. instanceCount stays at least 1 so one driver starts.
          */
-        boolean useSliceQueue = splitCount > 0;
-        if (useSliceQueue) {
-            sliceQueue = new ExternalSliceQueue(externalSource.splits());
-        }
+        boolean useSliceQueue = splitCount > 0 || listingContinuation != null;
+        int taskConcurrency = context.queryPragmas().taskConcurrency(context.settings());
         if (splitCount > 1) {
-            instanceCount = limitDriverCount(pushedLimit, splitCount, context.queryPragmas().taskConcurrency(context.settings()));
+            instanceCount = limitDriverCount(pushedLimit, splitCount, taskConcurrency);
         }
         // The drivers a LIMIT without a filter starts, covering-split cap included. With a pushed filter the LIMIT cannot
         // bound the scan, so every driver starts, and the reader ramp opens this many splits first so a large LIMIT does
@@ -2686,9 +2720,30 @@ public class LocalExecutionPlanner {
         );
         // Without a filter the ramp start is already the final count; with one the scan is unbounded, so the covering-split
         // cap (scanBoundingLimit is NO_LIMIT) is a no-op and every driver starts.
-        instanceCount = filterPushed && splitCount > 1
-            ? fullScanDriverCount(splitCount, context.queryPragmas().taskConcurrency(context.settings()))
-            : filteredLimitRampStart;
+        instanceCount = filterPushed && splitCount > 1 ? fullScanDriverCount(splitCount, taskConcurrency) : filteredLimitRampStart;
+        // A paged reducing scan must fill task_concurrency from page 1, even when that page holds 0 or 1
+        // splits. limitDriverCount(splitCount<=1) would start a single driver and refill would feed it
+        // alone. LIMIT-only paging, including unpushed WHERE | LIMIT (filter not pushed so LIMIT is
+        // not either, pushedLimit == NO_LIMIT), keeps the existing driver count.
+        int lowWater = 0;
+        int coalesceFloor = 0;
+        // The scan fragment often has no AggregateExec/TopNExec (those sit above the exchange),
+        // so reducingExternalScan is false there. ListingContinuation.reducing is the coordinator
+        // stamp from requestPagedListing; the request pragma is not a reducer signal (unpushed
+        // WHERE | LIMIT also has a continuation and NO_LIMIT).
+        if (listingContinuation != null
+            && pushedLimit == FormatReader.NO_LIMIT
+            && (context.reducingExternalScan() || listingContinuation.reducing())) {
+            instanceCount = Math.max(1, taskConcurrency);
+            lowWater = instanceCount;
+            // Page 1 was coalesced with ComputeService.externalCoalesceFloor (task_concurrency
+            // times eligible workers). Refill pages use this node's instanceCount. Coordinator-only
+            // and single-node scans are the same value; a later multi-node hop is Step 3.
+            coalesceFloor = instanceCount;
+        }
+        if (useSliceQueue) {
+            sliceQueue = new ExternalSliceQueue(externalSource.splits(), listingContinuation, lowWater, coalesceFloor);
+        }
         int effectiveBufferSize = externalSourceBufferSize(scanBoundingLimit, instanceCount, pageSize);
         // Hive-style partition column names from the serialized PARTITION_COLUMNS_KEY stamp via the
         // node-safe accessor, not the fileList: on a data node the resolved FileList is not serialized
@@ -3533,7 +3588,10 @@ public class LocalExecutionPlanner {
             context.plannerSettings,
             configuration
         );
-        return source.with(new NestedExpandOperator.Factory(docChannel, children, expand.path(), types), layout.build());
+        return source.with(
+            new NestedExpandOperator.Factory(docChannel, children, expand.path(), context.pageSize(expand, expand.estimatedRowSize())),
+            layout.build()
+        );
     }
 
     private PhysicalOperation planTimeSeriesCollapse(TimeSeriesCollapseExec collapse, LocalExecutionPlannerContext context) {
@@ -3918,7 +3976,8 @@ public class LocalExecutionPlanner {
         Holder<TopNExec> lastVisitedTopN,
         Holder<LuceneMinCompetitiveTimestampTopN> luceneMinCompetitivePilot,
         boolean singleNodeOptimizations,
-        @Nullable SharedSortBound sortBound
+        @Nullable SharedSortBound sortBound,
+        boolean reducingExternalScan
     ) {
         void addDriverFactory(DriverFactory driverFactory) {
             driverFactories.add(driverFactory);

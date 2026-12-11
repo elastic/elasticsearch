@@ -3039,6 +3039,7 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
 
                 private long currentBlockIndex = -1;
                 private final long[] currentBlock = new long[numericBlockSize];
+                private long[] gatherValues;
                 private final FixedBitSet matches = new FixedBitSet(numericBlockSize);
                 // Its own NumericValues, so random access does not evict the iterator's decoded block.
                 private RandomAccessNumericValues randomAccess;
@@ -3144,17 +3145,20 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
                             decoder.decode(valuesData, currentBlock);
                         }
 
-                        int length = 1;
-                        int remainingBlockLength = Math.min(numericBlockSize - blockInIndex, docsCount - i);
-                        for (int newLength = remainingBlockLength; newLength > 1; newLength = newLength >> 1) {
-                            int lastIndex = i + newLength - 1;
-                            if (isDense(index, docs.get(lastIndex), newLength)) {
-                                length = newLength;
-                                break;
+                        final int remainingBlockLength = Math.min(numericBlockSize - blockInIndex, docsCount - i);
+                        if (isDense(index, docs.get(i + remainingBlockLength - 1), remainingBlockLength)) {
+                            builder.appendLongs(currentBlock, blockInIndex, remainingBlockLength);
+                            i += remainingBlockLength;
+                        } else {
+                            if (gatherValues == null) {
+                                gatherValues = new long[numericBlockSize];
                             }
+                            int count = 0;
+                            do {
+                                gatherValues[count++] = currentBlock[index & numericBlockMask];
+                            } while (++i < docsCount && (index = docs.get(i)) >>> numericBlockShift == blockIndex);
+                            builder.appendLongs(gatherValues, 0, count);
                         }
-                        builder.appendLongs(currentBlock, blockInIndex, length);
-                        i += length;
                     }
                     return builder.build();
                 }

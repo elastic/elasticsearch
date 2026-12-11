@@ -667,3 +667,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testPageFailuresDoNotStopLaterBulks
   issue: https://github.com/elastic/elasticsearch/issues/169861
+- class: org.elasticsearch.xpack.esql.action.ExternalWorkerLossIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testWaitForAWorkerEndsWhenTheQueryNeedsNoMore
+  issue: https://github.com/elastic/elasticsearch/issues/169867

@@ -1,12 +1,18 @@
 area: ES|QL
 breaking:
   area: ES|QL
-  details: Please describe the details of this change for the release notes. You can
-    use asciidoc.
-  impact: Please describe the impact of this change to users
+  details: >-
+    `_tsid` is an internal identifier of a time series. A `_tsid` loaded with `METADATA _tsid` can still be kept,
+    dropped, renamed and returned. Every other use now fails with "values of type [_tsid] can only be returned".
+    This covers passing `_tsid` to a function or operator, such as `COUNT_DISTINCT(_tsid)`, `LAST_OVER_TIME(_tsid)`,
+    `TO_BASE64(_tsid)` or `VALUES(_tsid)`, and grouping a `STATS` or `INLINE STATS` by it, also through an `EVAL`
+    or `RENAME` alias. Before, some of these queries worked and others failed to plan.
+  impact: >-
+    Queries that pass `_tsid` to a function or group by it now fail. To count or group time series, group by their
+    dimension fields instead. To list the time series, use `TS_INFO`.
   notable: false
   title: Allow `_tsid` only in query output
 issues: []
 pr: 168803
-summary: Support `_tsid` in VALUES
+summary: Allow `_tsid` only in query output
 type: breaking

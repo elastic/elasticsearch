@@ -34,8 +34,13 @@ public class KeyedArrayOrderInlineNullTermQuery extends AbstractBinaryDocValuesQ
     private final BytesRef term;
 
     public KeyedArrayOrderInlineNullTermQuery(String fieldName, BytesRef term) {
-        super(fieldName, term::equals, BinaryDocValuesFormat.ARRAY_ORDER_INLINE_NULL);
-        this.term = Objects.requireNonNull(term);
+        this(BytesRef.deepCopyOf(Objects.requireNonNull(term)), fieldName);
+    }
+
+    /** Takes a term this query owns, so the matcher and the field share the same copy. */
+    private KeyedArrayOrderInlineNullTermQuery(BytesRef ownedTerm, String fieldName) {
+        super(fieldName, ownedTerm::equals, BinaryDocValuesFormat.ARRAY_ORDER_INLINE_NULL);
+        this.term = ownedTerm;
     }
 
     @Override

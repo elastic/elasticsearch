@@ -33,8 +33,13 @@ public final class BinaryDocValuesContainsTermQuery extends AbstractBinaryDocVal
     private final BytesRef containsTerm;
 
     BinaryDocValuesContainsTermQuery(String fieldName, BytesRef containsTerm, BinaryDocValuesFormat binaryFormat) {
-        super(fieldName, bytes -> contains(bytes, containsTerm), binaryFormat);
-        this.containsTerm = Objects.requireNonNull(containsTerm);
+        this(BytesRef.deepCopyOf(Objects.requireNonNull(containsTerm)), fieldName, binaryFormat);
+    }
+
+    /** Takes a term this query owns, so the matcher and the field share the same copy. */
+    private BinaryDocValuesContainsTermQuery(BytesRef ownedTerm, String fieldName, BinaryDocValuesFormat binaryFormat) {
+        super(fieldName, bytes -> contains(bytes, ownedTerm), binaryFormat);
+        this.containsTerm = ownedTerm;
     }
 
     @Override

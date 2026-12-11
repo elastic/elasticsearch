@@ -40,6 +40,7 @@ import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.compute.querydsl.query.QueryWarnings;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.index.IndexSortParser;
 import org.elasticsearch.index.cache.query.TrivialQueryCachingPolicy;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MapperServiceTestCase;
@@ -49,6 +50,8 @@ import org.elasticsearch.search.internal.ContextIndexSearcher;
 import org.elasticsearch.search.sort.FieldSortBuilder;
 import org.elasticsearch.search.sort.SortBuilder;
 import org.elasticsearch.search.sort.SortOrder;
+import org.elasticsearch.xpack.esql.index.EsqlIndexSortParser;
+import org.junit.BeforeClass;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -64,21 +67,63 @@ import static org.hamcrest.Matchers.equalTo;
 public class BatchedTopNCollectorTests extends MapperServiceTestCase {
     private static final long START = 1_600_000_000_000L;
 
+    @BeforeClass
+    public static void initParser() {
+        IndexSortParser.init(new EsqlIndexSortParser());
+    }
+
     public void testTopN() throws IOException {
         String type = randomFrom("date", "date_nanos", "long");
+        boolean ascending = randomBoolean();
+        String missing = randomFrom("_first", "_last");
         Settings.Builder settings = Settings.builder();
-        if (randomBoolean()) {
-            settings.putList("index.sort.field", "v");
-            settings.putList("index.sort.order", randomFrom("asc", "desc"));
-            settings.putList("index.sort.missing", randomFrom("_first", "_last"));
+        switch (between(0, 2)) {
+            case 0 -> {
+            }
+            case 1 -> {
+                settings.putList("index.sort.field", "v");
+                settings.putList("index.sort.order", randomFrom("asc", "desc"));
+                settings.putList("index.sort.missing", randomFrom("_first", "_last"));
+            }
+            case 2 -> {
+                String key = type.equals("long") ? "v / 3" : "DATE_TRUNC(" + randomFrom("1 second", "1 minute", "1 week") + ", v)";
+                settings.put("index.sort", key + " " + randomFrom("ASC", "DESC") + " NULLS " + randomFrom("FIRST", "LAST") + ", k");
+            }
+            default -> throw new AssertionError();
         }
-        MapperService mapperService = createMapperService(settings.build(), """
+        checkTopN(type, settings.build(), between(0, 3000), randomBoolean(), randomBoolean(), between(1, 100), ascending, missing);
+    }
+
+    /**
+     * An index sorted on a key that never decreases as the sorted field grows, in the order of the query, with runs of equal
+     * keys longer than a range of the collector and values that rarely tie, so that stopping a slice too early changes the top N.
+     */
+    public void testTopNOnNonDecreasingKey() throws IOException {
+        String type = randomFrom("date", "date_nanos");
+        boolean ascending = randomBoolean();
+        String missing = randomFrom("_first", "_last");
+        String key = "DATE_TRUNC(1 hour, v)";
+        String nulls = "_first".equals(missing) ? "FIRST" : "LAST";
+        Settings settings = Settings.builder().put("index.sort", key + (ascending ? " ASC" : " DESC") + " NULLS " + nulls + ", k").build();
+        // One to three hours of seconds, in one segment
+        checkTopN(type, settings, between(10_000, 30_000), true, randomBoolean(), between(1_000, 10_000), ascending, missing);
+    }
+
+    private void checkTopN(
+        String type,
+        Settings settings,
+        int docCount,
+        boolean forceMerge,
+        boolean multiValued,
+        int distinct,
+        boolean ascending,
+        String missing
+    ) throws IOException {
+        MapperService mapperService = createMapperService(settings, """
             {"_doc": {"properties": {"v": {"type": "%s"}, "k": {"type": "keyword"}}}}""".replace("%s", type));
-        int docCount = between(0, 3000);
-        int distinct = between(1, 100);
         withLuceneIndex(mapperService, iw -> {
             for (int i = 0; i < docCount; i++) {
-                int values = randomFrom(0, 1, 1, 1, 1, 2, 3);
+                int values = multiValued ? randomFrom(0, 1, 1, 1, 1, 2, 3) : randomFrom(0, 1, 1, 1, 1);
                 iw.addDocuments(mapperService.documentMapper().parse(source(Integer.toString(i), b -> {
                     b.field("k", randomFrom("a", "b", "c"));
                     if (values == 1) {
@@ -92,6 +137,9 @@ public class BatchedTopNCollectorTests extends MapperServiceTestCase {
                     }
                 }, null)).docs());
             }
+            if (forceMerge) {
+                iw.forceMerge(1);
+            }
         }, reader -> {
             IndexSearcher searcher = new ContextIndexSearcher(
                 reader,
@@ -103,8 +151,6 @@ public class BatchedTopNCollectorTests extends MapperServiceTestCase {
             var ctx = createSearchExecutionContext(mapperService, searcher);
             ShardContext shardContext = new EsPhysicalOperationProviders.DefaultShardContext(0, () -> {}, ctx, AliasFilter.EMPTY);
             Query query = randomBoolean() ? Queries.ALL_DOCS_INSTANCE : new TermQueryBuilder("k", "a").toQuery(ctx);
-            boolean ascending = randomBoolean();
-            String missing = randomFrom("_first", "_last");
             FieldSortBuilder sort = new FieldSortBuilder("v").order(ascending ? SortOrder.ASC : SortOrder.DESC).missing(missing);
             int limit = between(1, 300);
             List<Long> expected = topN(reader, limit, ascending, "_first".equals(missing), docsOf(searcher, query));
@@ -161,7 +207,7 @@ public class BatchedTopNCollectorTests extends MapperServiceTestCase {
         long v = randomIntBetween(0, distinct);
         return switch (type) {
             case "date" -> START + v * 1000;
-            case "date_nanos" -> START + v;
+            case "date_nanos" -> (START + v * 1000) * 1_000_000;
             case "long" -> v - distinct / 2;
             default -> throw new IllegalArgumentException(type);
         };

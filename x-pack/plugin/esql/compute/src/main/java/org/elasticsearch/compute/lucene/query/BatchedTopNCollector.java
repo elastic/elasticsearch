@@ -8,6 +8,7 @@
 package org.elasticsearch.compute.lucene.query;
 
 import org.apache.lucene.document.LongPoint;
+import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.DocValuesSkipper;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
@@ -38,6 +39,8 @@ import org.elasticsearch.compute.lucene.read.ComputeBlockLoaderFactory;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.index.ComputedKeySortField;
+import org.elasticsearch.index.IndexSortParser;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
@@ -49,6 +52,7 @@ import org.elasticsearch.search.sort.SortOrder;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.List;
+import java.util.function.LongUnaryOperator;
 
 /**
  * Collects the top N documents on one long or date field, a batch of matching documents at a time.
@@ -170,6 +174,17 @@ final class BatchedTopNCollector implements TopNCollector {
      */
     private boolean leafSortedOnKey;
     /**
+     * The key the leaf is sorted on, as a function of the field's values that never decreases as they grow, when the leaf
+     * sorts on it in the same order and with documents without a key in the same place, or {@code null}.
+     */
+    @Nullable
+    private LongUnaryOperator leafKey;
+    /**
+     * Whether the last document read has a key on {@link #leafKey} that sorts after the key of the bound, so the rest of the
+     * slice can't compete.
+     */
+    private boolean pastBound;
+    /**
      * The matching documents the current scorer found.
      */
     private long scorerMatches;
@@ -280,7 +295,7 @@ final class BatchedTopNCollector implements TopNCollector {
         }
         if (batchSize >= BATCH || scorer.isDone() || batchCanChangeBound()) {
             flush();
-            if (leafSortedOnKey && scorerMatches >= limit) {
+            if (pastBound || (leafSortedOnKey && scorerMatches >= limit)) {
                 scorer.markAsDone();
             }
         }
@@ -300,11 +315,13 @@ final class BatchedTopNCollector implements TopNCollector {
         this.scorer = scorer;
         this.scorerMatches = 0;
         this.blockSkipper = null;
+        this.pastBound = false;
         if (scorer.leafReaderContext() != leaf) {
             Releasables.close(reader);
             reader = null;
             leaf = scorer.leafReaderContext();
             leafSortedOnKey = sortedOnKey(leaf.reader());
+            leafKey = leafSortedOnKey ? null : nonDecreasingKey(leaf.reader());
             points = pruningPoints(leaf.reader());
             competitiveDocs = null;
             competitiveCost = leaf.reader().maxDoc();
@@ -338,6 +355,8 @@ final class BatchedTopNCollector implements TopNCollector {
         if (size + batchSize > keys.length) {
             growCandidates(size + batchSize);
         }
+        int lastValueCount;
+        long lastValue;
         try (Block block = (Block) reader.read(loaderFactory, batchDocs, 0, false)) {
             LongBlock values = (LongBlock) block;
             for (int i = 0; i < batchSize; i++) {
@@ -348,11 +367,61 @@ final class BatchedTopNCollector implements TopNCollector {
                     size++;
                 }
             }
+            lastValueCount = values.getValueCount(batchSize - 1);
+            lastValue = lastValueCount == 1 ? values.getLong(values.getFirstValueIndex(batchSize - 1)) : 0;
         }
         batchSize = 0;
         if (size >= compactAt || (this.hasBound == false && size >= limit)) {
             compact();
         }
+        if (leafKey != null && hasBound()) {
+            pastBound = pastBound(lastValueCount, lastValue);
+        }
+    }
+
+    /**
+     * Whether a document with {@code valueCount} values, the first being {@code value}, and the documents after it in a leaf
+     * sorted on {@link #leafKey} can't beat the bound.
+     */
+    private boolean pastBound(int valueCount, long value) {
+        long bound = effectiveBoundKey();
+        // Documents without a value sort with the extreme values, which aren't a bound
+        if (bound == Long.MIN_VALUE || bound == Long.MAX_VALUE) {
+            return false;
+        }
+        if (valueCount == 0) {
+            // Documents without a value sort last, after the bound
+            return missingFirst == false;
+        }
+        if (valueCount > 1) {
+            // Documents with several values have no key, and come first
+            return false;
+        }
+        long key = leafKey.applyAsLong(value);
+        long boundKey = leafKey.applyAsLong(value(bound));
+        return ascending ? key > boundKey : key < boundKey;
+    }
+
+    /**
+     * The key the leaf is sorted on first as a function of the field's values, if it never decreases as they grow, sorts in
+     * the same order as the query, and places documents without a key where the query places documents without a value.
+     */
+    @Nullable
+    private LongUnaryOperator nonDecreasingKey(LeafReader reader) throws IOException {
+        Sort indexSort = reader.getMetaData().sort();
+        if (indexSort == null || (indexSort.getSort()[0] instanceof ComputedKeySortField) == false) {
+            return null;
+        }
+        ComputedKeySortField first = (ComputedKeySortField) indexSort.getSort()[0];
+        if (first.getReverse() == ascending || first.nullsFirst() != missingFirst) {
+            return null;
+        }
+        if (missingFirst == false && DocValues.unwrapSingleton(DocValues.getSortedNumeric(reader, field)) == null) {
+            // Documents with several values have no key, so they sort last but may beat the bound
+            return null;
+        }
+        IndexSortParser parser = IndexSortParser.get();
+        return parser == null ? null : parser.nonDecreasingKey(first.getField(), field, shardContext::fieldType);
     }
 
     private void charge(long bytes) {

@@ -510,7 +510,7 @@ public class StatelessPreFlushRelocationIT extends AbstractStatelessPluginIntegT
                 sharedBlobCacheWarmingService,
                 refreshManagerService,
                 reshardIndexService,
-                statelessCommitService.getCommitBCCResolverForShard(engineConfig.getShardId()),
+                statelessCommitService.getCommitBlobsDependenciesResolverForShard(engineConfig.getShardId()),
                 documentParsingProvider,
                 engineMetrics,
                 indexEngineDynamicSettings,

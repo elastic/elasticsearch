@@ -947,6 +947,11 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         );
     }
 
+    /// Uploads a merge blob to the object store, on the runner that the uploads of the other blobs share.
+    public void uploadMergeBlob(BlobContainer blobContainer, BlobUploadSource source, ActionListener<UploadTiming> listener) {
+        uploadBlob(blobContainer, source, Map.of(UPLOAD_KIND_ATTRIBUTE_KEY, MERGE_UPLOAD_KIND), listener);
+    }
+
     /**
      * Tracked per directory, which lives as long as one shard allocation, so that a new allocation of the same shard on this node (e.g. a
      * retried relocation) is not compared with the commits enqueued by an abandoned one, and entries do not outlive the shard.
@@ -1886,6 +1891,11 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
      * Attribute of the upload duration histogram telling whether the attempt succeeded.
      */
     static final String UPLOAD_SUCCESS_ATTRIBUTE_KEY = "es_upload_success";
+    /**
+     * Attribute of the upload duration histogram telling which kind of blob was uploaded.
+     */
+    static final String UPLOAD_KIND_ATTRIBUTE_KEY = "es_upload_kind";
+    static final String MERGE_UPLOAD_KIND = "merge";
 
     /**
      * Uploads a {@link BlobUploadSource}, whatever its kind. The listener is completed successfully only if the upload did not fail, which

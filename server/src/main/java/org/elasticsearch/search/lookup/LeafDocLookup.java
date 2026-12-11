@@ -144,7 +144,7 @@ public class LeafDocLookup implements Map<String, ScriptDocValues<?>> {
      * collected, or at the latest when the request ends. See {@link ScriptFieldMemoryEstimator}.
      */
     private void accountDecodeMemory(String fieldName, FieldFactoryWrapper wrapper) {
-        long decodeBytes = wrapper.factory.maxDecodeBytes();
+        long decodeBytes = wrapper.factory.bytesToCharge();
         if (decodeBytes > 0) {
             scriptFieldMemoryEstimator.account(decodeBytes, fieldName, reader);
         }

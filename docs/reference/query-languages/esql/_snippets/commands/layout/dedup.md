@@ -66,7 +66,11 @@ Every column in scope is part of the comparison, so `DEDUP` reads every column o
 :::{include} ../../generated/x-pack-esql/syntax/dedup-unsupported-types.md
 :::
 
-Columns of an `unsupported` type are ignored when comparing rows, and `DEDUP` does not fail because of them. This includes fields mapped to incompatible types across the indices of a `FROM` (a union type): such a field is returned as `null` until it is converted, so it cannot tell rows apart. For example, if `emp_no` is `integer` in one index and `long` in another, `FROM employees, employees_incompatible | KEEP emp_no | DEDUP` returns a single row. A later conversion such as `EVAL e = emp_no::long` does not bring the removed rows back. To deduplicate on the value of such a field, convert it first and then `DEDUP`: `EVAL e = emp_no::long | DROP emp_no | DEDUP`.
+Every column in scope is checked as if it were listed in `LIMIT 1 BY`. A column that `LIMIT 1 BY` rejects makes `DEDUP` fail, with one exception: a column that is always `null`, such as a field of a type ES|QL does not support, cannot tell rows apart, and `DEDUP` ignores it. This includes a field that one of the indices maps to an unsupported type: the field is unsupported in every index the query reads, so it is `null` in every row. {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview`
+
+A field mapped to incompatible types across the indices or subqueries a query reads (a union type) is not ignored, and neither is a column whose type differs between subqueries because one of them sets it to `null`. {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` For example, if `emp_no` is `integer` in one index and `long` in another, `FROM employees, employees_incompatible | KEEP emp_no | DEDUP` fails with the same error as `LIMIT 1 BY emp_no`. Before `DEDUP`, convert the field to a single type, as in `EVAL emp_no = emp_no::long | DEDUP`, to keep it in the comparison and the output. Drop it instead, as in `DROP emp_no | DEDUP`, when rows that differ only in that field should become one row.
+
+In 9.6, `DEDUP` ignores every column of an `unsupported` type, including union-type fields, so `FROM employees, employees_incompatible | KEEP emp_no | DEDUP` returns a single row. {applies_to}`stack: preview =9.6`
 
 Full-text searches on indexed fields (such as `MATCH` or `KQL`) can't appear after `DEDUP` in the same pipeline.
 

@@ -508,6 +508,20 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         );
     }
 
+    public void testRuntimeFieldOfAnInSubqueryIndexDoesNotRejectTheChild() {
+        LogicalPlan plan = nestedAnalyzer().query(
+            "FROM ne | WHERE id IN (FROM ne_rt_qty | KEEP id) | WHERE NESTED_ANY(items.qty > 0) | KEEP id"
+        );
+        assertThat(predicate(plan).path(), equalTo("items"));
+    }
+
+    public void testRuntimeFieldOfTheMainIndexIsRejectedNextToAnInSubquery() {
+        nestedAnalyzer().error(
+            "FROM ne_rt_qty_mix | WHERE id IN (FROM ne | KEEP id) | WHERE NESTED_ANY(items.qty > 0)",
+            containsString("NESTED_ANY cannot read [items.qty]: it is a runtime field in some indices")
+        );
+    }
+
     public void testOlderNodeIsRejected() {
         nestedAnalyzer(TransportVersionUtils.randomVersionNotSupporting(NestedPredicate.VERSION)).error(
             "FROM ne | WHERE NESTED_ANY(items.sku == \"a\")",

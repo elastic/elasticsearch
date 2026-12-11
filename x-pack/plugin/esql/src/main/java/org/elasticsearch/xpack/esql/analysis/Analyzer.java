@@ -273,6 +273,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.SequencedMap;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
@@ -2121,19 +2122,26 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 );
                 paths.add(relative);
                 FieldAttribute parentField = runtimeParents.get(childName);
+                boolean conflicted = parentField != null
+                    && (parentField.field() instanceof TypeConflictedField || expandedChild.field() instanceof TypeConflictedField);
                 boolean dates = parentField != null && parentField.dataType().isDate() && expandedChild.dataType().isDate();
-                if (parentField != null && parentField.dataType() != expandedChild.dataType() && dates == false) {
-                    // The name has two types, so it is unsupported: the expansion does not stop, and using the name is an error
+                if (parentField != null && (conflicted || (parentField.dataType() != expandedChild.dataType() && dates == false))) {
+                    // The name has more than one type, so it is unsupported: the expansion does not stop, and using the name is an error
+                    List<String> parentTypes = typeNames(parentField.field());
+                    List<String> childTypes = typeNames(expandedChild.field());
                     String message = Strings.format(
                         "NESTED_EXPAND cannot read [%s]: it is a runtime field of type [%s] in some indices and a field of "
                             + "nested [%s] of type [%s] in others",
                         childName,
-                        parentField.dataType().typeName(),
+                        String.join(", ", parentTypes),
                         path,
-                        expandedChild.dataType().typeName()
+                        String.join(", ", childTypes)
                     );
-                    List<String> types = List.of(parentField.dataType().typeName(), expandedChild.dataType().typeName());
-                    expanded.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
+                    Set<String> types = new TreeSet<>(parentTypes);
+                    types.addAll(childTypes);
+                    expanded.add(
+                        new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, List.copyOf(types)), message)
+                    );
                     continue;
                 }
                 expanded.add(expandedChild);
@@ -2158,6 +2166,14 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             // name until it is merged back: each shard has only one of the two values.
             LogicalPlan parentWithValues = new Eval(expand.source(), expand.child(), parentValues);
             return new Eval(expand.source(), new NestedExpand(expand.source(), parentWithValues, null, path, expanded, paths), merged);
+        }
+
+        /** The names of the types of {@code field}, sorted; more than one when the indices disagree on its type. */
+        private static List<String> typeNames(EsField field) {
+            if (field instanceof TypeConflictedField conflicted) {
+                return new TreeSet<>(conflicted.getTypesToIndices().keySet()).stream().toList();
+            }
+            return List.of(field.getDataType().typeName());
         }
 
         private static Expression asDateNanos(Expression value, AnalyzerContext context) {

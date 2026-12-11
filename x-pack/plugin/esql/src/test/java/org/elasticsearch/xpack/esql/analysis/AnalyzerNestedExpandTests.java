@@ -73,6 +73,10 @@ import static org.hamcrest.Matchers.startsWith;
  *     <li>{@code ne_rt_mix}: two indices, one defines {@code items.calc} as a runtime field and the other maps it as a child of
  *     nested {@code items}.</li>
  *     <li>{@code ne_rt_types}: as {@code ne_rt_mix}, but the child is a {@code keyword} and the runtime field a {@code long}.</li>
+ *     <li>{@code ne_rt_conflicts}: four indices, two define {@code items.v} as a runtime {@code long} and {@code keyword} and two
+ *     map it as a {@code long} and {@code keyword} child of nested {@code items}.</li>
+ *     <li>{@code ne_rt_qty}: {@code id} and nested {@code items}, with a runtime {@code long} {@code items.qty}.</li>
+ *     <li>{@code ne_rt_qty_mix}: {@code ne} and {@code ne_rt_qty}.</li>
  *     <li>{@code ne_rt_dates}: two indices, one defines {@code items.ts} as a runtime {@code date} and the other maps it as a
  *     {@code date_nanos} child of nested {@code items}.</li>
  *     <li>{@code ne_rt_cross}: two indices, one defines {@code items.a} as a runtime field and maps {@code items.b} as a child of
@@ -550,6 +554,28 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         }
     }
 
+    public void testRuntimeFieldAndChildEachOfTwoTypesDoNotStopAnExpansionThatDoesNotUseThem() {
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne_rt_conflicts | NESTED_EXPAND items | KEEP id");
+        assertThat(names(plan.output()), contains("id"));
+    }
+
+    public void testRuntimeFieldAndChildEachOfTwoTypesAreKeptAsUnsupported() {
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne_rt_conflicts | NESTED_EXPAND items | KEEP id, items.v");
+        assertThat(names(plan.output()), contains("id", "items.v"));
+        assertThat(types(plan.output()), contains(DataType.KEYWORD, DataType.UNSUPPORTED));
+        plan.forEachExpressionDown(Coalesce.class, coalesce -> fail("unexpected " + coalesce));
+    }
+
+    public void testRuntimeFieldAndChildEachOfTwoTypesAreAnErrorWhenUsed() {
+        nestedAnalyzer().error(
+            "FROM ne_rt_conflicts | NESTED_EXPAND items | EVAL s = TO_STRING(items.v) | KEEP s",
+            containsString(
+                "NESTED_EXPAND cannot read [items.v]: it is a runtime field of type [keyword, long] in some indices and a field of "
+                    + "nested [items] of type [keyword, long] in others"
+            )
+        );
+    }
+
     public void testNodeThatDoesNotReportRuntimeFieldsStillExpands() {
         TransportVersion beforeRuntimeFields = TransportVersionUtils.getPreviousVersion(FieldCapabilities.FIELD_CAPS_RUNTIME_FIELD);
         assumeTrue("the nested expansion is older than runtime fields in field caps", beforeRuntimeFields.supports(NestedExpand.VERSION));
@@ -651,6 +677,55 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
                         field("items", "nested"),
                         field("items.sku", "keyword"),
                         field("items.calc", "long")
+                    )
+                )
+            )
+            .addIndex(
+                "ne_rt_qty",
+                resolution(
+                    "ne_rt_qty",
+                    index(
+                        "ne_rt_qty",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        new IndexFieldCapabilitiesBuilder("items.qty", "long").isRuntimeField(true).build()
+                    )
+                )
+            )
+            .addIndex(
+                "ne_rt_conflicts",
+                resolution(
+                    "ne_rt_conflicts",
+                    runtimeVIndex("ne_rt_conflicts_rt_long", "long"),
+                    runtimeVIndex("ne_rt_conflicts_rt_keyword", "keyword"),
+                    index(
+                        "ne_rt_conflicts_long",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.v", "long")
+                    ),
+                    index(
+                        "ne_rt_conflicts_keyword",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.v", "keyword")
+                    )
+                )
+            )
+            .addIndex(
+                "ne_rt_qty_mix",
+                resolution(
+                    "ne_rt_qty_mix",
+                    nestedIndex(),
+                    index(
+                        "ne_rt_qty",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        new IndexFieldCapabilitiesBuilder("items.qty", "long").isRuntimeField(true).build()
                     )
                 )
             )
@@ -815,6 +890,16 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
             field("items.parts.pn", "keyword"),
             field("events", "nested"),
             field("events.start", "long")
+        );
+    }
+
+    private static FieldCapabilitiesIndexResponse runtimeVIndex(String name, String type) {
+        return index(
+            name,
+            IndexMode.STANDARD,
+            field("id", "keyword"),
+            field("items", "nested"),
+            new IndexFieldCapabilitiesBuilder("items.v", type).isRuntimeField(true).build()
         );
     }
 

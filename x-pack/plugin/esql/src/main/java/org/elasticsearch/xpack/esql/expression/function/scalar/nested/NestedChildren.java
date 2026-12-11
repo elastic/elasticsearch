@@ -216,7 +216,7 @@ public final class NestedChildren implements Releasable {
         if (union == null && DataType.isString(type)) {
             return ValuesSourceReaderOperator.load(keys);
         }
-        return context.convertedNestedKey(union, name, type, keys, configuration);
+        return EsPhysicalOperationProviders.convertedKey(union, Source.EMPTY, name, type, keys, configuration);
     }
 
     private final DriverContext context;
@@ -637,8 +637,7 @@ public final class NestedChildren implements Releasable {
         /**
          * Takes the rows of the next {@code maxRows} children and parents without children, and hands the children to the reader.
          * A parent is split across batches only when it has more than {@code maxRows} children. It then starts a batch of its own, and
-         * the batch holding its last children ends with it, so it never shares a batch with another parent. A runtime field under the
-         * nested path is read from the parent, and the reader keeps that value only while consecutive children share their parent.
+         * the batch holding its last children ends with it, so it never shares a batch with another parent.
          */
         private void fill() {
             boolean resumed = entered;

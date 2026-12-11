@@ -31,6 +31,7 @@ import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
@@ -144,13 +145,14 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     /**
      * Whether an index whose documents are the rows read defines {@code name} as a runtime field. This looks at the indices
      * rather than at the columns that reach the predicate, so dropping or renaming the runtime field's column does not hide it.
-     * A LOOKUP JOIN index is resolved without the nested fields, so it never has one.
+     * A LOOKUP JOIN index is resolved without the nested fields, so it never has one. The right side of an independent subquery
+     * join gives values to compare, not rows, so its indices are not looked at.
      */
     private static boolean isRuntimeFieldOfTheRows(LogicalPlan plan, String name) {
         if (plan instanceof EsRelation relation) {
             return namesAParentRuntimeField(relation.output(), name);
         }
-        for (LogicalPlan child : plan.children()) {
+        for (LogicalPlan child : IndependentSubqueryJoin.mainScopeChildren(plan)) {
             if (isRuntimeFieldOfTheRows(child, name)) {
                 return true;
             }

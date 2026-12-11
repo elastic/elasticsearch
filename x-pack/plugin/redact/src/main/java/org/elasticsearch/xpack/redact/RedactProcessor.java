@@ -10,6 +10,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.common.ReferenceDocs;
 import org.elasticsearch.grok.Grok;
 import org.elasticsearch.grok.GrokBuiltinPatterns;
 import org.elasticsearch.grok.GrokCaptureExtracter;
@@ -144,7 +145,13 @@ public class RedactProcessor extends AbstractProcessor {
             return ingestDocument;
         } catch (RuntimeException e) {
             // grok throws a RuntimeException when the watchdog interrupts the match
-            throw new ElasticsearchTimeoutException("Grok pattern matching timed out", e);
+            throw new ElasticsearchTimeoutException(
+                "Grok pattern matching timed out because a redact pattern is too expensive to evaluate against this input. "
+                    + "Simplify the pattern. As a temporary workaround, increase [ingest.grok.watchdog.max_execution_time] "
+                    + "(not configurable on Serverless). See "
+                    + ReferenceDocs.REDACT_PROCESSOR_WATCHDOG,
+                e
+            );
         }
     }
 

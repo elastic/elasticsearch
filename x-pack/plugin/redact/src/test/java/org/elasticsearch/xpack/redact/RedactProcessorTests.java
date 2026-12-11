@@ -8,6 +8,7 @@ package org.elasticsearch.xpack.redact;
 
 import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.ElasticsearchTimeoutException;
+import org.elasticsearch.common.ReferenceDocs;
 import org.elasticsearch.grok.GrokBuiltinPatterns;
 import org.elasticsearch.grok.MatcherWatchdog;
 import org.elasticsearch.index.VersionType;
@@ -209,7 +210,9 @@ public class RedactProcessorTests extends ESTestCase {
 
         var input = "Bonsuche mit folgender Anfrage: Belegart->[EINGESCHRAENKTER_VERKAUF, VERKAUF, NACHERFASSUNG] "
             + "Zustand->ABGESCHLOSSEN Kassennummer->2 Bonnummer->6362 Datum->Mon Jan 08 00:01:00 UTC 2018";
-        expectThrows(ElasticsearchTimeoutException.class, () -> processor.execute(createIngestDoc(Map.of("to_redact", input))));
+        var e = expectThrows(ElasticsearchTimeoutException.class, () -> processor.execute(createIngestDoc(Map.of("to_redact", input))));
+        assertThat(e.getMessage(), containsString("ingest.grok.watchdog.max_execution_time"));
+        assertThat(e.getMessage(), containsString(ReferenceDocs.REDACT_PROCESSOR_WATCHDOG.toString()));
     }
 
     private static class RecordingMatcherWatchdog implements MatcherWatchdog {

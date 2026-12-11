@@ -1039,15 +1039,23 @@ public class SplitSourceService {
                     monitorTargetShardsState();
                 }
                 case State.TargetShardsDone ignored -> {
-                    /// This code already runs on generic thread pool.
-                    /// We use `scheduleUnlessShuttingDown` just to implement a delay.
-                    /// See [RESHARD_SPLIT_DELETE_UNOWNED_GRACE_PERIOD] for the explanation of this delay.
-                    clusterService.threadPool()
-                        .scheduleUnlessShuttingDown(
-                            deleteUnownedDelay,
-                            clusterService.threadPool().generic(),
-                            this::changeStateToReadyForCleanup
-                        );
+                    var currentSplit = getSplit(clusterService.state(), indexShard.shardId().getIndex());
+                    var shardNum = indexShard.shardId().id();
+                    if (currentSplit != null
+                        && currentSplit.sourceStateAtLeast(shardNum, IndexReshardingState.Split.SourceShardState.READY_FOR_CLEANUP)) {
+                        // A previous instance of this shard (e.g. before a relocation) already waited out the grace period.
+                        changeStateToReadyForCleanup();
+                    } else {
+                        /// This code already runs on generic thread pool.
+                        /// We use `scheduleUnlessShuttingDown` just to implement a delay.
+                        /// See [RESHARD_SPLIT_DELETE_UNOWNED_GRACE_PERIOD] for the explanation of this delay.
+                        clusterService.threadPool()
+                            .scheduleUnlessShuttingDown(
+                                deleteUnownedDelay,
+                                clusterService.threadPool().generic(),
+                                this::changeStateToReadyForCleanup
+                            );
+                    }
                 }
                 case State.ReadyForCleanup ignored -> {
                     deleteUnownedData();

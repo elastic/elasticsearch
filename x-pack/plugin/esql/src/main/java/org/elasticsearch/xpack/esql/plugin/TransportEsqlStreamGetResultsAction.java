@@ -51,9 +51,9 @@ import java.util.List;
  * <p>
  * Streams are stored behind a feature flag: on a node that has it off, every stream is not found.
  * <p>
- * TODO (follow-up): on a cluster with security the request does not get here. {@code RBACEngine} does not know the action as one that
- *  carries no indices, as it knows the async GET, and fails the request. The action has to be added to
- *  {@code RBACEngine#isAsyncRelatedAction}.
+ * On a cluster with security the request carries no indices for {@code RBACEngine} to authorize. The engine only checks that the caller
+ * has the privilege for the action on some index, see {@code RBACEngine#isStreamRelatedAction}, and the check above decides whether
+ * the caller may read this stream.
  */
 public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStreamResultRequest, ActionResponse.Empty> {
 

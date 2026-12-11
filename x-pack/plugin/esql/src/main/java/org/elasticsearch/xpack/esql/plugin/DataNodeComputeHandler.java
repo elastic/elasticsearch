@@ -2673,7 +2673,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         }
         admitResult.addListener(ActionListener.wrap(admittedPart -> {
             try {
-                searchExecutor.execute(new AbstractRunnable() {
+                searchExecutor.execute(threadContext.preserveContext(new AbstractRunnable() {
                     @Override
                     protected void doRun() {
                         if (task.isCancelled()) {
@@ -2689,7 +2689,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                         admittedPart.close();
                         onFailed.accept(e);
                     }
-                });
+                }));
             } catch (Exception e) {
                 admittedPart.close();
                 onFailed.accept(e);

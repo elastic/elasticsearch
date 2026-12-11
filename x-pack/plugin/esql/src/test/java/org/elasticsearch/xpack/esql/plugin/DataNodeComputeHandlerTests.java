@@ -541,51 +541,68 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
     public void testSubscribeAdmitListenerRestoresContextAcrossQueuedGrant() throws Exception {
         ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
         QueryScheduler scheduler = new QueryScheduler(System::nanoTime);
-        QueryScheduler.QueryPart part = scheduler.part(new TaskId("n", 1), 1);
         CancellableTask task = new CancellableTask(1L, "transport", "test", "desc", TaskId.EMPTY_TASK_ID, Map.of());
         AtomicInteger executorSubmissions = new AtomicInteger();
+        AtomicReference<Runnable> submitted = new AtomicReference<>();
+        CountDownLatch queued = new CountDownLatch(1);
         Executor executor = command -> {
             executorSubmissions.incrementAndGet();
-            command.run();
+            submitted.set(command);
+            queued.countDown();
         };
 
         var admitResult = new SubscribableListener<QueryScheduler.QueryPart>();
         AtomicReference<String> observedHeader = new AtomicReference<>();
+        AtomicReference<String> workerHeaderAfter = new AtomicReference<>();
         AtomicReference<QueryScheduler.QueryPart> admitted = new AtomicReference<>();
         AtomicReference<Exception> failed = new AtomicReference<>();
         CountDownLatch done = new CountDownLatch(1);
 
-        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
-            threadContext.putHeader("X-Test-Query", "q2");
-            DataNodeComputeHandler.subscribeAdmitListener(admitResult, executor, threadContext, task, ActionListener.wrap(p -> {
-                observedHeader.set(threadContext.getHeader("X-Test-Query"));
-                admitted.set(p);
-                done.countDown();
-            }, e -> {
-                failed.set(e);
-                done.countDown();
-            }), e -> {
-                failed.set(e);
-                done.countDown();
-            });
-        }
-
-        // Complete from another thread carrying a different query's ThreadContext.
-        Thread releaser = new Thread(() -> {
+        try (QueryScheduler.QueryPart part = scheduler.part(new TaskId("n", 1), 1)) {
             try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
-                threadContext.putHeader("X-Test-Query", "q1");
-                admitResult.onResponse(part);
+                threadContext.putHeader("X-Test-Query", "q2");
+                DataNodeComputeHandler.subscribeAdmitListener(admitResult, executor, threadContext, task, ActionListener.wrap(p -> {
+                    observedHeader.set(threadContext.getHeader("X-Test-Query"));
+                    admitted.set(p);
+                    done.countDown();
+                }, e -> {
+                    failed.set(e);
+                    done.countDown();
+                }), e -> {
+                    failed.set(e);
+                    done.countDown();
+                });
             }
-        }, "test-admit-releaser");
-        releaser.start();
-        releaser.join(TimeUnit.SECONDS.toMillis(10));
-        assertTrue(done.await(10, TimeUnit.SECONDS));
 
-        assertThat(failed.get(), equalTo(null));
-        assertThat(executorSubmissions.get(), equalTo(1));
-        assertThat(observedHeader.get(), equalTo("q2"));
-        assertThat(admitted.get(), sameInstance(part));
-        part.close();
+            // Complete from another thread carrying a different query's ThreadContext.
+            Thread releaser = new Thread(() -> {
+                try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+                    threadContext.putHeader("X-Test-Query", "q1");
+                    admitResult.onResponse(part);
+                }
+            }, "test-admit-releaser");
+            releaser.start();
+            releaser.join(TimeUnit.SECONDS.toMillis(10));
+            assertTrue(queued.await(10, TimeUnit.SECONDS));
+            assertThat(executorSubmissions.get(), equalTo(1));
+
+            // Run the captured runnable on a separate plain worker carrying its own context after the releaser exits.
+            Thread worker = new Thread(() -> {
+                try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+                    threadContext.putHeader("X-Test-Query", "worker");
+                    submitted.get().run();
+                    workerHeaderAfter.set(threadContext.getHeader("X-Test-Query"));
+                }
+            }, "test-admit-worker");
+            worker.start();
+            worker.join(TimeUnit.SECONDS.toMillis(10));
+            assertTrue(done.await(10, TimeUnit.SECONDS));
+
+            assertThat(failed.get(), equalTo(null));
+            assertThat(observedHeader.get(), equalTo("q2"));
+            assertThat(workerHeaderAfter.get(), equalTo("worker"));
+            assertThat(admitted.get(), sameInstance(part));
+        }
     }
 
     public void testSubscribeAdmitListenerRunsInlineGrantWithoutExecutorHop() {

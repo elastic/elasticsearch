@@ -253,7 +253,7 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
     @Override
     public NumericDocValues getNumeric(FieldInfo field) throws IOException {
         NumericEntry entry = numerics.get(field.number);
-        return getNumeric(entry, AbstractTSDBDocValuesConsumer.NO_MAX_ORD, field);
+        return getNumeric(entry, AbstractTSDBDocValuesConsumer.NO_MAX_ORD, field, null);
     }
 
     @Override
@@ -1407,7 +1407,12 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
             return DocValues.emptySorted();
         }
 
-        final NumericDocValues ords = getNumeric(entry.ordsEntry, entry.termsDictEntry.termsDictSize, null);
+        final NumericDocValues ords = getNumeric(
+            entry.ordsEntry,
+            entry.termsDictEntry.termsDictSize,
+            null,
+            ordinalDecoder(entry.ordsEntry)
+        );
         return new BaseSortedDocValues(entry) {
 
             @Override
@@ -2077,7 +2082,7 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
     @Override
     public SortedNumericDocValues getSortedNumeric(FieldInfo field) throws IOException {
         SortedNumericEntry entry = sortedNumerics.get(field.number);
-        return getSortedNumeric(entry, AbstractTSDBDocValuesConsumer.NO_MAX_ORD, field);
+        return getSortedNumeric(entry, AbstractTSDBDocValuesConsumer.NO_MAX_ORD, field, null);
     }
 
     @Override
@@ -2088,7 +2093,12 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
         }
 
         SortedNumericEntry ordsEntry = entry.ordsEntry;
-        final SortedNumericDocValues ords = getSortedNumeric(ordsEntry, entry.termsDictEntry.termsDictSize, null);
+        final SortedNumericDocValues ords = getSortedNumeric(
+            ordsEntry,
+            entry.termsDictEntry.termsDictSize,
+            null,
+            ordinalDecoder(ordsEntry)
+        );
         return new BaseSortedSetDocValues(entry, data, merging, formatConfig.termsBlockLz4Shift()) {
 
             int i = 0;
@@ -2682,6 +2692,8 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
     private final class NumericPrefetch {
         private final NumericEntry entry;
         private final long maxOrd;
+        @Nullable
+        private final OrdinalFieldReader.Decoder ordinalDecoder;
         private final IndexInput in;
         private final DocRanks ranks;
         private final int blockShift;
@@ -2689,9 +2701,10 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
         private DirectMonotonicReader index;
         private NumericValues values;
 
-        NumericPrefetch(NumericEntry entry, long maxOrd) {
+        NumericPrefetch(NumericEntry entry, long maxOrd, @Nullable OrdinalFieldReader.Decoder ordinalDecoder) {
             this.entry = entry;
             this.maxOrd = maxOrd;
+            this.ordinalDecoder = ordinalDecoder;
             this.in = data.clone();
             this.ranks = ranks(
                 in,
@@ -2730,17 +2743,17 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
         /** The value at {@code rank}, from a block that was prefetched. */
         long valueAt(long rank) throws IOException {
             if (values == null) {
-                values = getValues(entry, maxOrd);
+                values = getValues(entry, maxOrd, ordinalDecoder);
             }
             return values.advance(rank);
         }
     }
 
-    private PrefetchableDocValues numericPrefetcher(NumericEntry entry, long maxOrd) {
+    private PrefetchableDocValues numericPrefetcher(NumericEntry entry, long maxOrd, @Nullable OrdinalFieldReader.Decoder ordinalDecoder) {
         if (entry.indexMeta == null) {
             return NO_PREFETCH;
         }
-        NumericPrefetch numeric = new NumericPrefetch(entry, maxOrd);
+        NumericPrefetch numeric = new NumericPrefetch(entry, maxOrd, ordinalDecoder);
         return new PrefetchSteps((docs, from, to) -> numeric.prefetchPresenceAndIndex(), numeric::prefetchBlocks);
     }
 
@@ -2754,7 +2767,9 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
         }
         final TermsDictEntry terms = entry.termsDictEntry;
         // A column of a single term stores no ordinal.
-        final NumericPrefetch ords = entry.ordsEntry.indexMeta == null ? null : new NumericPrefetch(entry.ordsEntry, terms.termsDictSize);
+        final NumericPrefetch ords = entry.ordsEntry.indexMeta == null
+            ? null
+            : new NumericPrefetch(entry.ordsEntry, terms.termsDictSize, ordinalDecoder(entry.ordsEntry));
         final IndexInput in = data.clone();
         // Without ordinals there is still the presence of a sparse column, which reading it needs.
         final DocRanks presence = ords != null
@@ -2910,12 +2925,19 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
         void decode(DataInput input, long[] values) throws IOException;
     }
 
-    private BlockDecoder blockDecoder(NumericEntry entry, long maxOrd) {
+    /**
+     * The per-block decoder of an ordinal field. The caller creates it once and passes it down to every reader of the
+     * doc values it opens, so their iterator, random-access view and prefetch share it.
+     */
+    private OrdinalFieldReader.Decoder ordinalDecoder(NumericEntry entry) {
+        return ordinalCodec.createReader(readContext).decoder(entry.blockSize);
+    }
+
+    private BlockDecoder blockDecoder(NumericEntry entry, long maxOrd, @Nullable OrdinalFieldReader.Decoder ordinalDecoder) {
         if (maxOrd != AbstractTSDBDocValuesConsumer.NO_MAX_ORD) {
+            assert ordinalDecoder != null : "an ordinal field must supply its decoder";
             final int bitsPerOrd = PackedInts.bitsRequired(maxOrd - 1);
-            var ordinalFieldReader = ordinalCodec.createReader(readContext);
-            final OrdinalFieldReader.Decoder decoder = ordinalFieldReader.decoder(entry.blockSize);
-            return (input, values) -> decoder.decodeOrdinals(input, values, bitsPerOrd);
+            return (input, values) -> ordinalDecoder.decodeOrdinals(input, values, bitsPerOrd);
         } else {
             var numericFieldReader = numericCodec.createReader(readContext);
             final NumericFieldReader.Decoder decoder = numericFieldReader.decoder(entry.pipelineDescriptor);
@@ -2966,7 +2988,12 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
         }
     }
 
-    private NumericDocValues getNumeric(NumericEntry entry, long maxOrd, @Nullable FieldInfo fieldInfo) throws IOException {
+    private NumericDocValues getNumeric(
+        NumericEntry entry,
+        long maxOrd,
+        @Nullable FieldInfo fieldInfo,
+        @Nullable OrdinalFieldReader.Decoder ordinalDecoder
+    ) throws IOException {
         if (entry.docsWithFieldOffset == -2) {
             return DocValues.emptyNumeric();
         }
@@ -3020,11 +3047,11 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
         if (entry.docsWithFieldOffset == -1) {
             // dense
             return new BaseDenseNumericValues(maxDoc) {
-                private final BlockDecoder decoder = blockDecoder(entry, maxOrd);
+                private final BlockDecoder decoder = blockDecoder(entry, maxOrd, ordinalDecoder);
 
                 @Override
                 PrefetchableDocValues newPrefetcher() throws IOException {
-                    return numericPrefetcher(entry, maxOrd);
+                    return numericPrefetcher(entry, maxOrd, ordinalDecoder);
                 }
 
                 private long currentBlockIndex = -1;
@@ -3037,7 +3064,7 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
                 @Override
                 public RandomAccessNumericValues tryRandomAccess() throws IOException {
                     if (randomAccess == null) {
-                        final NumericValues values = getValues(entry, maxOrd);
+                        final NumericValues values = getValues(entry, maxOrd, ordinalDecoder);
                         randomAccess = values::advance;
                     }
                     return randomAccess;
@@ -3189,11 +3216,11 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
                 entry.numValues
             );
             return new BaseSparseNumericValues(disi) {
-                private final BlockDecoder decoder = blockDecoder(entry, maxOrd);
+                private final BlockDecoder decoder = blockDecoder(entry, maxOrd, ordinalDecoder);
 
                 @Override
                 PrefetchableDocValues newPrefetcher() throws IOException {
-                    return numericPrefetcher(entry, maxOrd);
+                    return numericPrefetcher(entry, maxOrd, ordinalDecoder);
                 }
 
                 private IndexedDISI lookAheadDISI;
@@ -3330,7 +3357,8 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
         }
     }
 
-    private NumericValues getValues(NumericEntry entry, final long maxOrd) throws IOException {
+    private NumericValues getValues(NumericEntry entry, final long maxOrd, @Nullable OrdinalFieldReader.Decoder ordinalDecoder)
+        throws IOException {
         assert entry.numValues > 0;
         final RandomAccessInput indexSlice = data.randomAccessSlice(entry.indexOffset, entry.indexLength);
         final DirectMonotonicReader indexReader = DirectMonotonicReader.getInstance(entry.indexMeta, indexSlice, merging);
@@ -3342,7 +3370,7 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
         final int numericBlockMask = numericBlockSize - 1;
         final long[] currentBlockIndex = { -1 };
         final long[] currentBlock = new long[numericBlockSize];
-        final BlockDecoder decoder = blockDecoder(entry, maxOrd);
+        final BlockDecoder decoder = blockDecoder(entry, maxOrd, ordinalDecoder);
         return index -> {
             final long blockIndex = index >>> numericBlockShift;
             final int blockInIndex = (int) (index & numericBlockMask);
@@ -3357,10 +3385,14 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
         };
     }
 
-    private SortedNumericDocValues getSortedNumeric(SortedNumericEntry entry, long maxOrd, @Nullable FieldInfo fieldInfo)
-        throws IOException {
+    private SortedNumericDocValues getSortedNumeric(
+        SortedNumericEntry entry,
+        long maxOrd,
+        @Nullable FieldInfo fieldInfo,
+        @Nullable OrdinalFieldReader.Decoder ordinalDecoder
+    ) throws IOException {
         if (entry.numValues == entry.numDocsWithField) {
-            return DocValues.singleton(getNumeric(entry, maxOrd, fieldInfo));
+            return DocValues.singleton(getNumeric(entry, maxOrd, fieldInfo, ordinalDecoder));
         }
 
         final RandomAccessInput addressesInput = data.randomAccessSlice(entry.addressesOffset, entry.addressesLength);
@@ -3371,7 +3403,7 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
             NumericDocValues values = getRangeEncodedNumericDocValues(entry, maxOrd);
             return DocValues.singleton(values);
         }
-        final NumericValues values = getValues(entry, maxOrd);
+        final NumericValues values = getValues(entry, maxOrd, ordinalDecoder);
 
         if (entry.docsWithFieldOffset == -1) {
             // dense

@@ -2721,11 +2721,11 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         // With the `_id` bloom filter disabled, an older version (before `ID_FIELD_OWN_POSTINGS_FILES`)
         // shares its `.tim` file between `_id` and `other`. With the filter enabled, it writes a separate `.tim` for `_id`.
         final boolean bloomFilterEnabled = randomBoolean();
-        final boolean pewarmIdDictionary = randomBoolean();
+        final boolean prewarmIdDictionary = randomBoolean();
         final long regionSize = SharedBytes.PAGE_SIZE;
 
         try (
-            var node = createFakeNodeForPreWarming(ByteSizeValue.ofMb(16), regionSize, regionSize, true, pewarmIdDictionary);
+            var node = createFakeNodeForPreWarming(ByteSizeValue.ofMb(16), regionSize, regionSize, true, prewarmIdDictionary);
             var dir = newDirectory();
             var mapperService = MapperTestUtils.newMapperService(xContentRegistry(), createTempDir(), indexSettings, "test")
         ) {
@@ -2822,7 +2822,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 assertThat(
                     fileName,
                     cacheFile.tryRead(ByteBuffer.allocate(1), interiorPosition), // returns true if it is cached
-                    equalTo(pewarmIdDictionary && fileName.equals(idTermsDictionary))
+                    equalTo(prewarmIdDictionary && fileName.equals(idTermsDictionary))
                 );
             }
         }

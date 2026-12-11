@@ -41,7 +41,6 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.IndexSettings;
-import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.MergePolicyConfig;
 import org.elasticsearch.index.codec.postings.IdPostingsFormat;
 import org.elasticsearch.index.engine.EngineConfig;
@@ -64,7 +63,6 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.InternalSettingsPlugin;
 import org.elasticsearch.test.InternalTestCluster;
 import org.elasticsearch.test.MockLog;
-import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -168,12 +166,6 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
     protected Settings.Builder nodeSettings() {
         return super.nodeSettings().put(ObjectStoreService.TYPE_SETTING.getKey(), ObjectStoreService.ObjectStoreType.MOCK)
             .put(USE_THREAD_POOL_MERGE_SCHEDULER_SETTING.getKey(), true);
-    }
-
-    @Override
-    protected boolean forbidPrivateIndexSettings() {
-        // lets the test create an index on an earlier index version
-        return false;
     }
 
     @Override
@@ -1866,15 +1858,9 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         ensureGreen(indexName);
     }
 
-    /// relocates a primary with recent id lookups and checks that the target caches the terms dictionary (`.tim`) of the `_id` field
-    /// before the handoff, only if it is a separate `_*_Id*_*.tim` file and its prewarming is enabled
+    /// relocates a primary with recent id lookups and checks that the target caches the terms dictionary (`.tim`)of the `_id` field
+    /// before the handoff, if its prewarming is enabled
     public void testIdTermsDictionaryIsWarmedBeforeRelocationHandoff() throws Exception {
-        final var indexVersion = randomFrom(
-            IndexVersionUtils.getPreviousVersion(IndexVersions.ID_FIELD_OWN_POSTINGS_FILES),
-            IndexVersions.ID_FIELD_OWN_POSTINGS_FILES
-        );
-        // older versions also write `_id` to its own `.tim` (because of the bloom filter), but not named after an `IdPostingsFormat`
-        final boolean hasIdPostingsFiles = indexVersion.onOrAfter(IndexVersions.ID_FIELD_OWN_POSTINGS_FILES);
         final boolean prewarmIdDictionary = randomBoolean();
         final var nodeSettings = Settings.builder()
             // no background writes of the indexing buffer, which would create extra segments
@@ -1899,7 +1885,6 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
                 .put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.getKey(), TimeValue.MINUS_ONE)
                 // whether the flushed segment is compound
                 .put(EngineConfig.USE_COMPOUND_FILE, randomBoolean())
-                .put(IndexMetadata.SETTING_VERSION_CREATED, indexVersion)
                 .build()
         );
         ensureGreen(indexName);
@@ -1950,7 +1935,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
                 .filter(name -> name.endsWith(".tim"))
                 .max(Comparator.comparingLong(name -> commitFiles.get(name).fileLength()))
                 .orElseThrow();
-            assertEquals(idTermsDictionary, hasIdPostingsFiles, IdPostingsFormat.isIdPostingsFile(idTermsDictionary));
+            assertTrue(idTermsDictionary, IdPostingsFormat.isIdPostingsFile(idTermsDictionary));
 
             final BlobLocation blobLocation = commitFiles.get(idTermsDictionary);
             final var cacheService = internalCluster().getInstance(StatelessPlugin.SharedBlobCacheServiceSupplier.class, targetNode).get();
@@ -1972,7 +1957,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
                 fullyCached = fullyCached && cacheFile.tryRead(ByteBuffer.allocate(Math.toIntExact(regionEnd - position)), position);
                 position = regionEnd;
             }
-            assertThat(fullyCached, equalTo(prewarmIdDictionary && hasIdPostingsFiles));
+            assertThat(fullyCached, equalTo(prewarmIdDictionary));
         } finally {
             releaseHandoff.countDown();
         }

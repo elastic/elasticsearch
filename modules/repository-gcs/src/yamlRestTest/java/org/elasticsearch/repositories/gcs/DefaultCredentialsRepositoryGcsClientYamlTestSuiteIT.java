@@ -10,6 +10,7 @@
 package org.elasticsearch.repositories.gcs;
 
 import fixture.gcs.GoogleCloudStorageHttpFixture;
+import fixture.gcs.GoogleCloudStorageHttpHandler.ListFieldsMode;
 
 import com.carrotsearch.randomizedtesting.annotations.Name;
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
@@ -29,7 +30,8 @@ public class DefaultCredentialsRepositoryGcsClientYamlTestSuiteIT extends ESClie
     private static GoogleCloudStorageHttpFixture fixture = new GoogleCloudStorageHttpFixture(
         true,
         "bucket",
-        "computeMetadata/v1/instance/service-accounts/default/token"
+        "computeMetadata/v1/instance/service-accounts/default/token",
+        ListFieldsMode.REQUIRED
     );
 
     private static ElasticsearchCluster cluster = ElasticsearchCluster.local()

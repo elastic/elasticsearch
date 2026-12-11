@@ -2744,15 +2744,14 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
         if (repoMetadata.generation() != RepositoryData.UNKNOWN_REPO_GEN) {
             throw new RepositoryException(repoMetadata.name(), "Found unexpected initialized repo metadata [" + repoMetadata + "]");
         }
+        var repositoriesMetadata = RepositoriesMetadata.get(project)
+            .withUpdatedGeneration(repoMetadata.name(), repoData.getGenId(), repoData.getGenId());
+        if (repoData.getGenId() == RepositoryData.EMPTY_REPO_GEN && repoMetadata.uuid().equals(RepositoryData.MISSING_UUID) == false) {
+            // Registration can carry over a UUID from the previous location. An empty destination has no UUID yet.
+            repositoriesMetadata = repositoriesMetadata.withUuid(repoMetadata.name(), RepositoryData.MISSING_UUID);
+        }
         return ClusterState.builder(currentState)
-            .putProjectMetadata(
-                ProjectMetadata.builder(project)
-                    .putCustom(
-                        RepositoriesMetadata.TYPE,
-                        RepositoriesMetadata.get(project)
-                            .withUpdatedGeneration(repoMetadata.name(), repoData.getGenId(), repoData.getGenId())
-                    )
-            )
+            .putProjectMetadata(ProjectMetadata.builder(project).putCustom(RepositoriesMetadata.TYPE, repositoriesMetadata))
             .build();
     }
 

@@ -31,7 +31,6 @@ import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.expression.NamedExpressions.mergeOutputExpressions;
 import static org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes.LEFT;
@@ -48,7 +47,7 @@ import static org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes.LEFT;
  * This dedicated instance handles that by replacing the source of the right with a StubRelation that simplifies copies the output of the
  * source, making it easy to serialize/deserialize as well as traversing the plan.
  */
-public class InlineJoin extends Join implements SortPreserving {
+public class InlineJoin extends Join implements SubPlanJoin, SortPreserving {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         LogicalPlan.class,
         "InlineJoin",
@@ -118,21 +117,39 @@ public class InlineJoin extends Join implements SortPreserving {
     }
 
     /**
-     * @param stubReplacedSubPlan - the completed / "destubbed" right-hand side of the bottommost InlineJoin in the plan. For example:
-     *                            Aggregate[[],[MAX(x{r}#99,true[BOOLEAN]) AS y#102]]
-     *                            \_Limit[1000[INTEGER],false]
-     *                              \_LocalRelation[[x{r}#99],[IntVectorBlock[vector=ConstantIntVector[positions=1, value=1]]]]
-     * @param originalSubPlan - the original (unchanged) right-hand side of the bottommost InlineJoin in the plan. For example:
-     *                        Aggregate[[],[MAX(x{r}#99,true[BOOLEAN]) AS y#102]]
-     *                        \_StubRelation[[x{r}#99]]]
+     * The right side runs as a sub-plan while it still reads the left side through a {@link StubRelation}, and also when the optimizer
+     * replaced that stub, or the whole right side, with a {@link LocalRelation}.
      */
-    public record LogicalPlanTuple(LogicalPlan stubReplacedSubPlan, LogicalPlan originalSubPlan) {}
+    @Override
+    public boolean needsSubPlan() {
+        // TODO: INLINE STATS running a right side that is a LocalRelation is essentially an optimization similar to the one in
+        // PruneInlineJoinOnEmptyRightSide. This further supports the idea of running the optimization step again after the
+        // substitutions (see EsqlSession executeSubPlan() method where we could run the optimizer after the results are replaced in
+        // place).
+        return right().anyMatch(p -> p instanceof StubRelation || p instanceof LocalRelation);
+    }
+
+    @Override
+    public String subPlanKind() {
+        return "inline_join";
+    }
+
+    @Override
+    public boolean isSubqueryJoin() {
+        return false;
+    }
+
+    @Override
+    public boolean sendsResultToDataNodes() {
+        return true;
+    }
 
     /**
-     * Finds the "first" (closest to the source command or bottom up in the tree) {@link InlineJoin}, replaces the {@link StubRelation}
-     * of the right-hand side with left-hand side's source and returns a tuple.
+     * Replaces the {@link StubRelation} of the right-hand side with this join's left-hand side. In case the plan was optimized further
+     * and the StubRelation was replaced with a LocalRelation, or the right-hand side became a LocalRelation altogether, there is no
+     * need to replace the source of the right-hand side anymore.
      *
-     * <p>After extracting the subplan, the method ensures that all {@link LocalRelation} nodes use {@link CopyingLocalSupplier}
+     * <p>The method also ensures that all {@link LocalRelation} nodes use {@link CopyingLocalSupplier}
      * to avoid double release when the same page is reused across executions. This guarantees correctness when substituting
      * the subplan result back into the main plan.
      *
@@ -153,69 +170,27 @@ public class InlineJoin extends Join implements SortPreserving {
      * And uses the left-hand side's source as its source:
      * Aggregate[[],[MAX(x{r}#99,true[BOOLEAN]) AS y#102]]
      * \_Limit[1000[INTEGER],false]
-     *   \_LocalRelation[[x{r}#99],[IntVectorBlock[vector=ConstantIntVector[positions=1, value=1]]]]
+     *   \_LocalRelation[[x{r}#99],org.elasticsearch.xpack.esql.plan.logical.local.CopyingLocalSupplier@7c1]
      * </pre>
      *
-     * <p>In the end the method returns a tuple like this:
-     * <pre>
-     * LogicalPlanTuple[
-     *      stubReplacedSubPlan=
-     *                          Aggregate[[],[MAX(x{r}#99,true[BOOLEAN]) AS y#102]]
-     *                          \_LocalRelation[[x{r}#99],org.elasticsearch.xpack.esql.plan.logical.local.CopyingLocalSupplier@7c1]
-     *      originalSubPlan=
-     *                          Aggregate[[],[MAX(x{r}#99,true[BOOLEAN]) AS y#102]]
-     *                          \_StubRelation[[x{r}#99]]
-     *                  ]
-     * </pre>
+     * <p>The left-hand side is the one this join has when the method is called, so the sub-plan depends on every sub-plan the
+     * left-hand side still waits for, and is built again once they have results.
      */
-    public static LogicalPlanTuple firstSubPlan(LogicalPlan optimizedPlan, Set<LocalRelation> subPlansResults) {
-        final Holder<LogicalPlan> stubReplacedSubPlanHolder = new Holder<>();
-        final Holder<LogicalPlan> originalSubPlanHolder = new Holder<>();
-        // Collect the first inlinejoin (bottom up in the tree)
-        optimizedPlan.forEachUp(InlineJoin.class, ij -> {
-            // extract the right side of the plan and replace its source
-            if (stubReplacedSubPlanHolder.get() == null) {
-                if (ij.right().anyMatch(p -> p instanceof StubRelation)) {
-                    stubReplacedSubPlanHolder.set(replaceStub(ij.left(), ij.right()));
-                } else if (ij.right() instanceof LocalRelation relation
-                    && (subPlansResults.isEmpty() || subPlansResults.contains(relation) == false)
-                    || ij.right() instanceof LocalRelation == false && ij.right().anyMatch(p -> p instanceof LocalRelation)) {
-                        // In case the plan was optimized further and the StubRelation was replaced with a LocalRelation
-                        // or the right hand side became a LocalRelation alltogether, there is no need to replace the source of the
-                        // right-hand side anymore.
-                        stubReplacedSubPlanHolder.set(ij.right());
-                        // TODO: INLINE STATS this is essentially an optimization similar to the one in PruneInlineJoinOnEmptyRightSide
-                        // this further supports the idea of running the optimization step again after the substitutions (see EsqlSession
-                        // executeSubPlan() method where we could run the optimizer after the results are replaced in place).
-                    }
-                originalSubPlanHolder.set(ij.right());
+    @Override
+    public LogicalPlan subPlan(LogicalPlan rightSide) {
+        LogicalPlan plan = rightSide.anyMatch(p -> p instanceof StubRelation) ? replaceStub(left(), rightSide) : rightSide;
+        return plan.transformUp(LocalRelation.class, lr -> {
+            if (lr.supplier() instanceof CopyingLocalSupplier == false) {
+                return new LocalRelation(lr.source(), lr.output(), new CopyingLocalSupplier(lr.supplier().get()));
             }
+            return lr;
         });
-        LogicalPlanTuple tuple = null;
-        var plan = stubReplacedSubPlanHolder.get();
-        if (plan != null) {
-            plan = plan.transformUp(LocalRelation.class, lr -> {
-                if (lr.supplier() instanceof CopyingLocalSupplier == false) {
-                    return new LocalRelation(lr.source(), lr.output(), new CopyingLocalSupplier(lr.supplier().get()));
-                }
-                return lr;
-            });
-            plan.setOptimized();
-            tuple = new LogicalPlanTuple(plan, originalSubPlanHolder.get());
-        }
-        return tuple;
     }
 
-    public static LogicalPlan newMainPlan(LogicalPlan optimizedPlan, InlineJoin.LogicalPlanTuple subPlans, LocalRelation resultWrapper) {
-        LogicalPlan newLogicalPlan = optimizedPlan.transformUp(
-            InlineJoin.class,
-            // use object equality since the right-hand side shouldn't have changed in the optimizedPlan at this point
-            // and equals would have ignored name IDs anyway
-            ij -> ij.right() == subPlans.originalSubPlan() ? InlineJoin.inlineData(ij, resultWrapper) : ij
-        );
-        // TODO: INLINE STATS can we do better here and further optimize the plan AFTER one of the subplans executed?
-        newLogicalPlan.setOptimized();
-        return newLogicalPlan;
+    // TODO: INLINE STATS can we do better here and further optimize the plan AFTER one of the subplans executed?
+    @Override
+    public LogicalPlan withSubPlanResult(LocalRelation result, ResultContext context) {
+        return inlineData(this, result);
     }
 
     public InlineJoin(Source source, LogicalPlan left, LogicalPlan right, JoinConfig config) {

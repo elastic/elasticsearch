@@ -2427,6 +2427,223 @@ public class TwoPhaseReaderTests extends ESTestCase {
         }
     }
 
+    /**
+     * Regression for breaker leak when the warning callback throws an {@link AssertionError}
+     * during a staged sparse {@code DATETIME} read: Stage 0 has already allocated/compacted
+     * {@code keep} and {@link PageColumnReader#readBatchSparse} holds the first completed
+     * {@code DATETIME} chunk when run 2 throws. Both the single-batch {@code [ts, keep]}
+     * single-phase path and the multi-batch two-phase path must preserve the exact
+     * {@link AssertionError} instance and release every temporary block back to zero.
+     */
+    public void testStagedDatetimeSparseWarningErrorReleasesBreaker() throws Exception {
+        MessageType smallSchema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("ts")
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("keep")
+            .named("staged_datetime_error_small");
+
+        byte[] smallData = buildParquet(smallSchema, 3, i -> {
+            Group g = new SimpleGroupFactory(smallSchema).newGroup();
+            g.add("ts", i == 2 ? "bad" : "2026-01-01T00:00:00Z");
+            g.add("keep", i == 1 ? 0L : 1L);
+            return g;
+        });
+
+        ReferenceAttribute tsAttr = new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME);
+        ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
+        List<Attribute> smallAttrs = List.of(tsAttr, keepAttr);
+        long thresholdMillis = Instant.parse("2026-01-01T00:00:00Z").toEpochMilli();
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(
+            List.of(
+                new GreaterThanOrEqual(Source.EMPTY, tsAttr, new Literal(Source.EMPTY, thresholdMillis, DataType.DATETIME), null),
+                new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null)
+            )
+        );
+
+        AssertionError sentinel = new AssertionError("sentinel-warning-error");
+        LimitedBreaker smallBreaker = new LimitedBreaker("staged-dt-small", ByteSizeValue.ofMb(64));
+        BlockFactory smallFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(smallBreaker).build();
+        ParquetFormatReader smallReader = (ParquetFormatReader) new ParquetFormatReader(smallFactory, true).withPushedFilter(pushed)
+            .withDeclaredTypeColumns(Set.of("ts"));
+        AssertionError smallThrown = expectThrows(
+            AssertionError.class,
+            () -> readAllPagesWithContext(
+                smallReader,
+                new CountingStorageObject(smallData, false),
+                stagedContext(smallAttrs, 500, ErrorPolicy.PERMISSIVE, msg -> {
+                    throw sentinel;
+                }),
+                null
+            ).forEach(Page::releaseBlocks)
+        );
+        assertSame(sentinel, smallThrown);
+        assertEquals("breaker leak on single-batch sparse DATETIME warning Error", 0L, smallBreaker.getUsed());
+
+        // Two-phase + multi-batch case: Batch 0 enters predicateBatches, Batch 1 throws on run 2.
+        MessageType largeSchema = stagedSchema(
+            "staged_datetime_error_large",
+            PrimitiveType.PrimitiveTypeName.INT64,
+            PrimitiveType.PrimitiveTypeName.BINARY,
+            "ts",
+            false
+        );
+        byte[] largeData = buildThreeRgStagedFixture(largeSchema, 9_000, 3_000, 500, null, i -> {
+            Group g = new SimpleGroupFactory(largeSchema).newGroup();
+            long keep;
+            String ts;
+            if (i == 3_010) {
+                keep = 1L;
+                ts = "2026-01-02T00:00:00Z";
+            } else if (i == 3_500 || i == 3_502) {
+                keep = 1L;
+                ts = i == 3_500 ? "2026-01-01T00:00:00Z" : "bad";
+            } else if (i >= 3_000 && i < 6_000) {
+                keep = 0L;
+                ts = "2026-01-01T00:00:00Z";
+            } else {
+                keep = i % 2 == 0 ? 0L : 2L;
+                ts = "2026-01-01T00:00:00Z";
+            }
+            g.add("keep", keep);
+            g.add("ts", ts);
+            g.add("label", "e".repeat(512) + "_" + i);
+            return g;
+        });
+        List<Attribute> largeAttrs = List.of(keepAttr, tsAttr, new ReferenceAttribute(Source.EMPTY, "label", DataType.KEYWORD));
+        for (boolean nativeAsync : List.of(false, true)) {
+            LimitedBreaker breaker = new LimitedBreaker("staged-dt-large-" + nativeAsync, ByteSizeValue.ofMb(64));
+            BlockFactory factory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+            ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(factory, true).withPushedFilter(pushed)
+                .withDeclaredTypeColumns(Set.of("ts"));
+            AssertionError thrown = expectThrows(
+                AssertionError.class,
+                () -> readAllPagesWithContext(
+                    reader,
+                    new CountingStorageObject(largeData, nativeAsync),
+                    stagedContext(largeAttrs, 500, ErrorPolicy.PERMISSIVE, msg -> {
+                        throw sentinel;
+                    }),
+                    null
+                ).forEach(Page::releaseBlocks)
+            );
+            assertSame(sentinel, thrown);
+            assertEquals("breaker leak on sparse DATETIME warning Error (async=" + nativeAsync + ")", 0L, breaker.getUsed());
+        }
+    }
+
+    /**
+     * Regression for quadratic block copies across independent high-survival cast stages:
+     * {@code k} independent declared-{@code LONG} predicates each eliminate 1 row of a 200-row
+     * batch. Previously every stage filtered every already-decoded block ({@code O(k^2)} copies);
+     * with on-demand compaction, unrelated blocks are compacted once at output ({@code O(k)}
+     * copies). Also exercises a cross-stage reference {@code (c0 < 180 OR c29 == 999)} so
+     * {@code c0} is lazily compacted only when Stage 29 requires it.
+     */
+    public void testStagedIndependentHighSurvivalCastStagesAvoidQuadraticCopies() throws Exception {
+        final int numCols = 30;
+        final int rowCount = 200;
+
+        var schemaBuilder = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("id");
+        List<Attribute> attrs = new ArrayList<>();
+        ReferenceAttribute idAttr = new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG);
+        attrs.add(idAttr);
+        List<ReferenceAttribute> castAttrs = new ArrayList<>(numCols);
+        Set<String> declaredCols = new HashSet<>();
+        for (int c = 0; c < numCols; c++) {
+            String name = "c" + c;
+            schemaBuilder = schemaBuilder.required(PrimitiveType.PrimitiveTypeName.BINARY)
+                .as(LogicalTypeAnnotation.stringType())
+                .named(name);
+            ReferenceAttribute attr = new ReferenceAttribute(Source.EMPTY, name, DataType.LONG);
+            attrs.add(attr);
+            castAttrs.add(attr);
+            declaredCols.add(name);
+        }
+        MessageType schema = schemaBuilder.named("high_survival_staged_schema");
+
+        byte[] data = buildParquetWithPageRows(schema, rowCount, rowCount, r -> {
+            Group g = new SimpleGroupFactory(schema).newGroup();
+            g.add("id", (long) r);
+            for (int c = 0; c < numCols; c++) {
+                // Column c rejects row c (value "1" < 10); all other rows have value String.valueOf(r).
+                // For rows >= numCols, c0 holds r so c0 < 180 holds for rows 30..179.
+                String val = (r == c) ? "1" : (c == 0 ? String.valueOf(r) : "100");
+                g.add("c" + c, val);
+            }
+            return g;
+        });
+
+        List<Expression> independentExprs = new ArrayList<>(numCols);
+        Literal ten = new Literal(Source.EMPTY, 10L, DataType.LONG);
+        for (int c = 0; c < numCols; c++) {
+            independentExprs.add(new GreaterThanOrEqual(Source.EMPTY, castAttrs.get(c), ten, null));
+        }
+
+        Set<Long> expectedIndependentIds = new HashSet<>();
+        for (int r = numCols; r < rowCount; r++) {
+            expectedIndependentIds.add((long) r);
+        }
+
+        AllocationCountingBreaker breaker = new AllocationCountingBreaker("high-survival-linear", ByteSizeValue.ofMb(64));
+        BlockFactory factory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(factory, true).withPushedFilter(
+            new ParquetPushedExpressions(independentExprs)
+        ).withDeclaredTypeColumns(declaredCols);
+        List<Page> pages = readAllPagesWithContext(
+            reader,
+            new CountingStorageObject(data, false),
+            stagedContext(attrs, rowCount, ErrorPolicy.STRICT, null),
+            null
+        );
+        try {
+            assertEquals(expectedIndependentIds, collectIds(pages));
+        } finally {
+            pages.forEach(Page::releaseBlocks);
+        }
+        assertEquals(0L, breaker.getUsed());
+        // Quadratic (before fix) triggers numCols*(numCols+1)/2 = 465 per-stage filter allocations
+        // on top of decode/cast (~614 total); linear does <= 29 final compactions (~179 total).
+        assertThat(
+            "block allocations must scale linearly across independent cast stages, not quadratically",
+            breaker.totalPositiveCharges.get(),
+            lessThan(250L)
+        );
+
+        // Now add a trailing expression combining c0 and c29 so c0 is skipped by stages 1..28 and
+        // compacted on-demand in stage 29 before evaluating (c0 < 180 OR c29 == 999).
+        List<Expression> crossStageExprs = new ArrayList<>(independentExprs);
+        crossStageExprs.add(
+            new Or(
+                Source.EMPTY,
+                new LessThan(Source.EMPTY, castAttrs.get(0), new Literal(Source.EMPTY, 180L, DataType.LONG), null),
+                new Equals(Source.EMPTY, castAttrs.get(numCols - 1), new Literal(Source.EMPTY, 999L, DataType.LONG), null)
+            )
+        );
+        Set<Long> expectedCrossIds = new HashSet<>();
+        for (int r = numCols; r < 180; r++) {
+            expectedCrossIds.add((long) r);
+        }
+        LimitedBreaker crossBreaker = new LimitedBreaker("high-survival-cross", ByteSizeValue.ofMb(64));
+        BlockFactory crossFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(crossBreaker).build();
+        ParquetFormatReader crossReader = (ParquetFormatReader) new ParquetFormatReader(crossFactory, true).withPushedFilter(
+            new ParquetPushedExpressions(crossStageExprs)
+        ).withDeclaredTypeColumns(declaredCols);
+        List<Page> crossPages = readAllPagesWithContext(
+            crossReader,
+            new CountingStorageObject(data, false),
+            stagedContext(attrs, rowCount, ErrorPolicy.STRICT, null),
+            null
+        );
+        try {
+            assertEquals(expectedCrossIds, collectIds(crossPages));
+        } finally {
+            crossPages.forEach(Page::releaseBlocks);
+        }
+        assertEquals(0L, crossBreaker.getUsed());
+    }
+
     private static FormatReadContext stagedContext(
         List<Attribute> schema,
         int batchSize,
@@ -2996,6 +3213,22 @@ public class TwoPhaseReaderTests extends ESTestCase {
 
         private boolean isProjectionRead(long position) {
             return projectionRanges.stream().anyMatch(range -> position >= range[0] && position < range[1]);
+        }
+    }
+
+    private static final class AllocationCountingBreaker extends LimitedBreaker {
+        private final AtomicLong totalPositiveCharges = new AtomicLong();
+
+        private AllocationCountingBreaker(String name, ByteSizeValue limit) {
+            super(name, limit);
+        }
+
+        @Override
+        public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+            super.addEstimateBytesAndMaybeBreak(bytes, label);
+            if (bytes > 0) {
+                totalPositiveCharges.incrementAndGet();
+            }
         }
     }
 

@@ -156,11 +156,6 @@ tests:
   - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest
   method: testOverflowToDisk
   issue: https://github.com/elastic/elasticsearch/issues/157223
-- class: org.elasticsearch.xpack.inference.services.ai21.Ai21ServiceTests
-  tasks:
-  - :x-pack:plugin:inference:test
-  method: testUnifiedCompletionInfer
-  issue: https://github.com/elastic/elasticsearch/issues/157322
 - class: org.elasticsearch.xpack.ml.integration.PyTorchModelIT
   tasks:
   - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest

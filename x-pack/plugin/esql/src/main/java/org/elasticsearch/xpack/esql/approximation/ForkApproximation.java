@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.esql.session.Result;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.UnaryOperator;
 
 /**
  * Approximation for a query that contains {@code FORK} and {@code STATS} in
@@ -64,11 +65,11 @@ public final class ForkApproximation implements ApproximationDriver {
     }
 
     @Override
-    public LogicalPlan newMainPlan(LogicalPlan mainPlan, Result result) {
+    public UnaryOperator<LogicalPlan> processResult(Result result) {
         if (sourceCountDone == false) {
-            return processSourceCount(result, mainPlan);
+            return processSourceCount(result);
         } else {
-            return processCount(result, mainPlan);
+            return processCount(result);
         }
     }
 
@@ -84,19 +85,24 @@ public final class ForkApproximation implements ApproximationDriver {
      * Processes the shared source count result, feeding it to every approximable branch.
      * Branches that converge immediately (e.g. row-preserving) get their probability substituted.
      */
-    private LogicalPlan processSourceCount(Result result, LogicalPlan mainPlan) {
+    private UnaryOperator<LogicalPlan> processSourceCount(Result result) {
         sourceCountDone = true;
         long rowCount = Approximation.rowCount(result);
+        UnaryOperator<LogicalPlan> substitution = UnaryOperator.identity();
         for (int branchIndex = 0; branchIndex < branches.size(); branchIndex++) {
             Approximation branch = branches.get(branchIndex);
             if (branch != null) {
                 Double sampleProbability = branch.processResult(rowCount);
                 if (sampleProbability != null) {
-                    mainPlan = ApproximationPlan.substituteSampleProbabilityInForkBranch(mainPlan, sampleProbability, branchIndex);
+                    substitution = andThenSubstitute(substitution, sampleProbability, branchIndex);
                 }
             }
         }
-        return mainPlan;
+        return substitution;
+    }
+
+    private static UnaryOperator<LogicalPlan> andThenSubstitute(UnaryOperator<LogicalPlan> first, double sampleProbability, int branch) {
+        return plan -> ApproximationPlan.substituteSampleProbabilityInForkBranch(first.apply(plan), sampleProbability, branch);
     }
 
     /**
@@ -127,7 +133,8 @@ public final class ForkApproximation implements ApproximationDriver {
     /**
      * Processes the multi-row FORK count result.
      */
-    private LogicalPlan processCount(Result result, LogicalPlan mainPlan) {
+    private UnaryOperator<LogicalPlan> processCount(Result result) {
+        UnaryOperator<LogicalPlan> substitution = UnaryOperator.identity();
         for (Page page : result.pages()) {
             for (int position = 0; position < page.getPositionCount(); position++) {
                 int branchIndex = ((IntBlock) page.getBlock(1)).getInt(position);
@@ -138,11 +145,11 @@ public final class ForkApproximation implements ApproximationDriver {
                 };
                 Double sampleProbability = branches.get(branchIndex).processCount(rowCount);
                 if (sampleProbability != null) {
-                    mainPlan = ApproximationPlan.substituteSampleProbabilityInForkBranch(mainPlan, sampleProbability, branchIndex);
+                    substitution = andThenSubstitute(substitution, sampleProbability, branchIndex);
                 }
             }
             page.close();
         }
-        return mainPlan;
+        return substitution;
     }
 }

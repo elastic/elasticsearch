@@ -62,7 +62,6 @@ public class SystemIndexStreamDeleter {
      * <p>
      * TODO: pages left behind are never found again: they have no expiration time and their metadata is gone.
      * <ul>
-     *     <li>Store the number of pages with every final status, so the pages of failed and cancelled streams are deleted too.</li>
      *     <li>When the number of pages is unknown, as for a forced delete of a running stream, find the pages with a refresh and a
      *     search.</li>
      *     <li>Make pages left behind by a failed delete findable, for a retry or for the cleanup of expired streams.</li>
@@ -78,7 +77,7 @@ public class SystemIndexStreamDeleter {
             return;
         }
         StreamMetadata.StreamCompletionInfo completion = metadata.completionInfo();
-        long pages = completion != null && completion.pages() != null ? completion.pages() : 0;
+        long pages = completion != null ? completion.pages() : 0;
 
         ActionListener<DeleteResponse> afterMetadata = listener.delegateFailureAndWrap((l, response) -> {
             boolean deleted = response.getResult() == DocWriteResponse.Result.DELETED;

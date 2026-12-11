@@ -33,8 +33,12 @@ import static org.hamcrest.Matchers.sameInstance;
  * tests compare the instances that two parsers return with each other, not with pre-interned strings, and so the behavior here holds
  * regardless of whether names are interned in the jvm.
  * <p>
- * The guarantee is not absolute: the factory's table is emptied when it grows too large, and parsers that run at the same time can fail to
- * merge their names. These tests parse sequentially on one thread, with a handful of names, so neither should apply.
+ * The guarantee is not absolute: the factory's table is emptied when merging a parser's table would take it past a limit (6,000 names), and
+ * parsers that run at the same time can fail to merge their names. These tests parse sequentially on one thread, so the second does not
+ * apply. The first can: if the table is just under the limit when a test starts, merging the names of its first parse empties the table
+ * instead, and the second parse then makes new strings. Interning would hide that, since it hands back the same instance after the table
+ * is emptied, and not interning does not. So each test that compares separate parses parses a warm-up document first, after which the
+ * compared parses cannot add enough names to empty the table, whatever state the table was in.
  */
 public class FieldNameCanonicalizationTests extends ESTestCase {
 
@@ -96,9 +100,21 @@ public class FieldNameCanonicalizationTests extends ESTestCase {
         }
     }
 
+    /**
+     * Parses a document with the names that the test is about to compare, and throws the result away.
+     * <p>
+     * Either the table already had the names, or merging them would have taken it past its limit and emptied it, and then the names that
+     * this parse found are gone again. In both cases the parses that follow start from a table in which they can't overflow it themselves:
+     * they either find the names, or learn them into a table that is empty, well under the limit.
+     */
+    private static void warmUp(XContentType type, List<String> names) throws IOException {
+        keys(FROM_BYTES, type, document(type, names));
+    }
+
     private void assertKeysAreShared(ParserFactory parserFactory) throws IOException {
         for (XContentType type : TYPES) {
             List<String> names = randomFieldNames();
+            warmUp(type, names);
 
             List<String> first = keys(parserFactory, type, document(type, names));
             List<String> second = keys(parserFactory, type, document(type, names));
@@ -124,6 +140,7 @@ public class FieldNameCanonicalizationTests extends ESTestCase {
     public void testKeysAreSharedBetweenBytesAndStream() throws IOException {
         for (XContentType type : TYPES) {
             List<String> names = randomFieldNames();
+            warmUp(type, names);
 
             List<String> fromBytes = keys(FROM_BYTES, type, document(type, names));
             List<String> fromStream = keys(FROM_STREAM, type, document(type, names));
@@ -135,7 +152,8 @@ public class FieldNameCanonicalizationTests extends ESTestCase {
     }
 
     /**
-     * A name that occurs at two levels of one document is a single instance.
+     * A name that occurs at two levels of one document is a single instance. This is the table of the one parser, not the table of the
+     * factory, so it does not need a warm-up.
      * <p>
      * For SMILE this check does not depend on the symbol table: the format has back-references for names that repeat within a document, so
      * it passes even with canonicalization disabled. It still guards JSON and CBOR.

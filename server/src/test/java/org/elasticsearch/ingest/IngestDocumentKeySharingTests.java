@@ -38,9 +38,12 @@ import static org.hamcrest.Matchers.sameInstance;
  * shows up as a failure there, and the two are not mistaken for each other.
  * <p>
  * Like that test, it compares the instances of two documents with each other and never with an interned string. The guarantee is
- * "usually", not "always": the table that the parsers share is emptied when it grows too large, and parsers that run at the same time can
- * fail to share what they learn. The documents here are parsed one after the other, on one thread, with a handful of keys, so neither
- * should happen.
+ * "usually", not "always": the table that the parsers share is emptied when merging a parser's table would take it past a limit (6,000
+ * names), and parsers that run at the same time can fail to share what they learn. The documents here are parsed one after the other, on
+ * one thread, so the second does not apply. The first can: if the table is just under the limit when a test starts, merging the names of
+ * its first parse empties the table instead, and the next parse then makes new strings. Interning would hide that and not interning does
+ * not, so the first document of each test is a warm-up that is not compared. After it, the table either has the names or is empty, and
+ * the parses that are compared cannot overflow it themselves.
  */
 public class IngestDocumentKeySharingTests extends ESTestCase {
 
@@ -153,8 +156,9 @@ public class IngestDocumentKeySharingTests extends ESTestCase {
         }
         assertThat(ingestDocuments.size(), equalTo(documents));
 
-        Map<String, Object> first = ingestDocuments.getFirst().getSource();
-        for (int i = 1; i < documents; i++) {
+        // The first document is the warm-up and is not compared, see the class comment. At least two are left, as there are three or more.
+        Map<String, Object> first = ingestDocuments.get(1).getSource();
+        for (int i = 2; i < documents; i++) {
             assertSameKeyInstances("document " + i, first, ingestDocuments.get(i).getSource());
         }
     }
@@ -163,6 +167,8 @@ public class IngestDocumentKeySharingTests extends ESTestCase {
     public void testDocumentsOfEachFormatShareKeys() throws IOException {
         for (XContentType type : TYPES) {
             List<String> names = randomFieldNames();
+            // the warm-up, see the class comment
+            ingestDocument(new IndexRequest("index").source(serialize(type, source(names)), type));
             IngestDocument first = ingestDocument(new IndexRequest("index").source(serialize(type, source(names)), type));
             IngestDocument second = ingestDocument(new IndexRequest("index").source(serialize(type, source(names)), type));
             assertSameKeyInstances(type.toString(), first.getSource(), second.getSource());

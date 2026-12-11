@@ -3064,8 +3064,14 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
      * threshold makes a reservation before the bulk is complete, and the failure comes after it.
      */
     public void testFailureAfterAScriptGrewADocFreesTheBytesReservedForTheBulk() {
-        useBulkBudget(THREE_DOC_BUDGET);
-        useMemoryAccountingThreshold(ByteSizeValue.ofKb(1));
+        useBulkSettings(
+            Settings.builder()
+                .put(bulkSizeSettings(THREE_DOC_BUDGET))
+                .put(ReindexSettings.REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING.getKey(), ByteSizeValue.ofKb(1))
+                .build(),
+            ByteSizeValue.ofGb(1),
+            TestProjectResolvers.DEFAULT_PROJECT_ONLY
+        );
         final boolean breakerTrips = randomBoolean();
         final var reservations = new AtomicInteger();
         final var breaker = new TrackingCircuitBreaker() {
@@ -3087,8 +3093,9 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
                         .source(new BytesArray(new byte[ByteSizeValue.ofKb(2).bytesAsInt()]), XContentType.JSON)
                 );
             }
-            if (breakerTrips == false && hit.getId().equals("id-1")) {
-                throw new IllegalStateException("failed on id-1");
+            // id-5 is past the first bulk, which the grown id-0 fills on its own
+            if (breakerTrips == false && hit.getId().equals("id-5")) {
+                throw new IllegalStateException("failed on id-5");
             }
             return request;
         }, false), page);
@@ -3097,7 +3104,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         if (breakerTrips) {
             assertThat(ExceptionsHelper.unwrap(failure, CircuitBreakingException.class), notNullValue());
         } else {
-            assertThat(failure.getCause().getMessage(), equalTo("failed on id-1"));
+            assertThat(failure.getCause().getMessage(), equalTo("failed on id-5"));
         }
         assertEverythingFreed(page, breaker);
     }

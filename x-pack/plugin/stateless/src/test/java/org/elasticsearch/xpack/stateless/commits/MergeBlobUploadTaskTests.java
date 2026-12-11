@@ -20,7 +20,6 @@ import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
-import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
 import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService;
 import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService.LocalIOException;
@@ -52,7 +51,6 @@ import static org.mockito.Mockito.verify;
  * are mocks, as what is tested is how the task reacts to their outcomes, and the blob container is a mock that is only passed on to the
  * object store service. The source of the blob is a fake that counts its references.
  */
-@TestLogging(reason = "the tests assert the logs of the failed attempts", value = "org.elasticsearch.xpack.stateless.commits:INFO")
 public class MergeBlobUploadTaskTests extends ESTestCase {
 
     private static final String LOGGER_NAME = MergeBlobUploadTask.class.getCanonicalName();

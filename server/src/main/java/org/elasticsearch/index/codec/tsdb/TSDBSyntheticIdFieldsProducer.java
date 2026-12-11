@@ -16,19 +16,18 @@ import org.apache.lucene.index.FieldInfos;
 import org.apache.lucene.index.ImpactsEnum;
 import org.apache.lucene.index.PostingsEnum;
 import org.apache.lucene.index.SegmentReadState;
+import org.apache.lucene.index.SlowImpactsEnum;
 import org.apache.lucene.index.Terms;
 import org.apache.lucene.index.TermsEnum;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefBuilder;
-import org.elasticsearch.core.Assertions;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.index.mapper.TimeSeriesRoutingHashFieldMapper;
-import org.elasticsearch.index.mapper.TsidExtractingIdFieldMapper;
 import org.elasticsearch.index.mapper.Uid;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.Iterator;
 import java.util.Objects;
 import java.util.Set;
@@ -46,9 +45,20 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
 
     private static final Set<String> FIELDS_NAMES = Set.of(SYNTHETIC_ID);
 
+    /**
+     * Number of bytes that follow the _tsid in a synthetic _id: the timestamp and the routing hash.
+     */
+    private static final int SYNTHETIC_ID_SUFFIX_LENGTH = Long.BYTES + Integer.BYTES;
+
     private final DocValuesProducer docValuesProducer;
     private final FieldInfos fieldInfos;
     private final int maxDocs;
+
+    /**
+     * Number of documents that have a synthetic _id, or -1 if it has not been computed yet. Concurrent callers may compute it more than
+     * once, but they all end up with the same value.
+     */
+    private volatile int docsWithSyntheticId = -1;
 
     public TSDBSyntheticIdFieldsProducer(SegmentReadState state, DocValuesProducer docValuesProducer) {
         assert assertFieldInfosExist(state.fieldInfos, SYNTHETIC_ID, TIMESTAMP, TS_ID);
@@ -114,8 +124,9 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
             }
 
             @Override
-            public int getDocCount() {
-                return maxDocs; // All docs have a synthetic id
+            public int getDocCount() throws IOException {
+                // All docs have a synthetic id, except NOOP tombstones
+                return docsWithSyntheticId();
             }
 
             @Override
@@ -124,13 +135,15 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
             }
 
             @Override
-            public long getSumTotalTermFreq() {
-                return 0;
+            public long getSumTotalTermFreq() throws IOException {
+                // Frequencies are not indexed, in which case this must be equal to the sum of the doc frequencies
+                return getSumDocFreq();
             }
 
             @Override
-            public long getSumDocFreq() {
-                return maxDocs;
+            public long getSumDocFreq() throws IOException {
+                // Every doc that has a synthetic id has exactly one term
+                return docsWithSyntheticId();
             }
 
             @Override
@@ -156,6 +169,43 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
     }
 
     /**
+     * Returns the number of documents that have a synthetic _id in the segment. Computing it can require scanning the segment, so the
+     * value is computed on first use and then kept around.
+     */
+    private int docsWithSyntheticId() throws IOException {
+        int count = docsWithSyntheticId;
+        if (count == -1) {
+            count = new TSDBSyntheticIdDocValuesHolder(fieldInfos, docValuesProducer, maxDocs).countDocsWithTsId();
+            docsWithSyntheticId = count;
+        }
+        return count;
+    }
+
+    /**
+     * Counts the documents that have the synthetic _id term identified by the given _tsid ordinal and timestamp. Documents with the
+     * same term are adjacent in the segment, so the count stops at the first document that has a different term.
+     *
+     * @param docValues  the doc values to read from; they are left positioned on the last document read
+     * @param firstDocID the first document that has the term
+     * @return the number of documents that have the term, always greater than zero
+     */
+    private int countDocsWithTerm(TSDBSyntheticIdDocValuesHolder docValues, int firstDocID, int tsIdOrd, long timestamp)
+        throws IOException {
+        int count = 1;
+        for (int docID = firstDocID + 1; docID < maxDocs; docID++) {
+            // Skip documents without _tsid (NOOP tombstones)
+            if (docValues.hasTsIdDocValue(docID) == false) {
+                continue;
+            }
+            if (docValues.docTsIdOrdinal(docID) != tsIdOrd || docValues.docTimestamp(docID) != timestamp) {
+                break;
+            }
+            count++;
+        }
+        return count;
+    }
+
+    /**
      * {@link TermsEnum} to iterate over documents synthetic _ids.
      */
     class SyntheticIdTermsEnum extends BaseTermsEnum {
@@ -171,6 +221,12 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
         private final BytesRefBuilder scratch = new BytesRefBuilder();
 
         /**
+         * Scratch buffer to build the terms that {@link #seekCeil(BytesRef)} compares the term to seek with. It is distinct from
+         * {@link #scratch} because the term to seek can be the one that {@link #term()} returned, which is backed by that buffer.
+         */
+        private final BytesRefBuilder seekScratch = new BytesRefBuilder();
+
+        /**
          * Current document ID the enum is positioned on. The value is -1 if the terms enum has not been seek ({@link #seekCeil(BytesRef)},
          * {@link #seekExact(BytesRef)}) or step through ({@link #next}). Once the enumeration is exhausted the docID is equal to
          * {@link DocIdSetIterator#NO_MORE_DOCS}.
@@ -184,6 +240,17 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
         private @Nullable Integer docTsIdOrd;
         private @Nullable Long docTimestamp;
 
+        /**
+         * Number of documents that have the current term, or -1 if it has not been computed for the current position yet.
+         */
+        private int termDocFreq;
+
+        /**
+         * Doc values used to count the documents of the current term. Counting reads past the current document, so it uses its own
+         * doc values rather than moving {@link #docValues} forward, which would then have to be re-created to build the term.
+         */
+        private @Nullable TSDBSyntheticIdDocValuesHolder docFreqDocValues;
+
         private SyntheticIdTermsEnum() {
             this.docValues = new TSDBSyntheticIdDocValuesHolder(fieldInfos, docValuesProducer, maxDocs);
             resetDocID(-1);
@@ -193,6 +260,19 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
             this.docID = docID;
             this.docTsIdOrd = null;
             this.docTimestamp = null;
+            this.termDocFreq = -1;
+        }
+
+        /**
+         * Loads the _tsid ordinal and timestamp of the current document, if they are not known already.
+         */
+        private void ensureTermLoaded() throws IOException {
+            if (docTsIdOrd == null) {
+                docTsIdOrd = docValues.docTsIdOrdinal(docID);
+            }
+            if (docTimestamp == null) {
+                docTimestamp = docValues.docTimestamp(docID);
+            }
         }
 
         private void ensurePositioned() {
@@ -216,82 +296,171 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
                 return null;
             }
 
-            int nextDocID = docID + 1;
-            // Skip documents without _tsid (NOOP tombstones)
-            while (nextDocID < maxDocs && docValues.hasTsIdDocValue(nextDocID) == false) {
-                nextDocID++;
+            if (docID == -1) {
+                int nextDocID = 0;
+                // Skip documents without _tsid (NOOP tombstones)
+                while (nextDocID < maxDocs && docValues.hasTsIdDocValue(nextDocID) == false) {
+                    nextDocID++;
+                }
+                if (maxDocs <= nextDocID) {
+                    resetDocID(DocIdSetIterator.NO_MORE_DOCS);
+                    return null;
+                }
+                resetDocID(nextDocID);
+                return term();
             }
-            if (maxDocs <= nextDocID) {
-                resetDocID(DocIdSetIterator.NO_MORE_DOCS);
-                return null;
+
+            // Several documents can have the same term, like the copies of a document that has been updated. They are adjacent in the
+            // segment, and the enum is positioned on the first one, so skip the remaining ones in order to return each term only once.
+            ensureTermLoaded();
+            final int termTsIdOrd = docTsIdOrd;
+            final long termTimestamp = docTimestamp;
+            for (int nextDocID = docID + 1; nextDocID < maxDocs; nextDocID++) {
+                // Skip documents without _tsid (NOOP tombstones)
+                if (docValues.hasTsIdDocValue(nextDocID) == false) {
+                    continue;
+                }
+                final int nextDocTsIdOrd = docValues.docTsIdOrdinal(nextDocID);
+                final long nextDocTimestamp = docValues.docTimestamp(nextDocID);
+                if (nextDocTsIdOrd != termTsIdOrd || nextDocTimestamp != termTimestamp) {
+                    resetDocID(nextDocID);
+                    docTsIdOrd = nextDocTsIdOrd;
+                    docTimestamp = nextDocTimestamp;
+                    return term();
+                }
             }
-            resetDocID(nextDocID);
-            return term();
+            resetDocID(DocIdSetIterator.NO_MORE_DOCS);
+            return null;
         }
 
-        private static BytesRef extractTsid(BytesRef id, int tsidLength) {
-            // The synthetic id is Uid-encoded, possibly with a 0xfd escape prefix, so we need to skip that prefix
-            // when extracting the tsid. See TsidExtractingIdFieldMapper#writeSyntheticId
-            if (id.length == 0) {
-                return id;
+        /**
+         * Positions the enum on the first document of the given _tsid ordinal, which holds the smallest term of that _tsid, or
+         * exhausts the enum if there is no such _tsid.
+         */
+        private SeekStatus seekToFirstTermOfTsIdOrd(int tsIdOrd) throws IOException {
+            if (tsIdOrd < docValues.getTsIdValueCount()) {
+                int firstDocID = docValues.findFirstDocWithTsIdOrdinalEqualTo(tsIdOrd);
+                assert firstDocID != DocIdSetIterator.NO_MORE_DOCS;
+                docID = firstDocID;
+                docTsIdOrd = tsIdOrd;
+                docTimestamp = null;
+                return SeekStatus.NOT_FOUND;
             }
-            final int firstByte = Byte.toUnsignedInt(id.bytes[id.offset]);
-            if (firstByte > Uid.BASE64_ESCAPE) {
-                // Synthetic terms never start with 0xFE or 0xFF — those bytes are escaped
-                // with 0xFD, so it's safe and correct to return END.
-                return null;
-            }
-            // A valid escaped synthetic _id is [0xFD, b, ...] where b >= 0xFD, because Uid#encodeBase64Id
-            // only prepends 0xFD when the decoded first byte (i.e., b) is >= 0xFD. If the second byte (b)
-            // is < 0xFD, this is not a valid escape, so we keep the 0xFD in the tsid lookup — so that the
-            // matching term will be [0xFD, 0xFD, b, ...] which is greater than [0xFD, b, ...]. We can't
-            // return END here to keep the seekCeil contract.
-            final int escapeBytes = firstByte == Uid.BASE64_ESCAPE
-                && (id.length > 1 && Byte.toUnsignedInt(id.bytes[id.offset + 1]) >= Uid.BASE64_ESCAPE) ? 1 : 0;
-            int len = id.length - escapeBytes;
-            if (len > Long.BYTES + Integer.BYTES) {
-                len -= (Long.BYTES + Integer.BYTES);
-            }
-            // expand the lookup tsid as close to the tsid length as possible
-            if (len < tsidLength) {
-                len = Math.min(id.length - escapeBytes, tsidLength);
-            }
-            return new BytesRef(id.bytes, id.offset + escapeBytes, len);
+            // no docs/terms to iterate on
+            resetDocID(DocIdSetIterator.NO_MORE_DOCS);
+            return SeekStatus.END;
         }
 
+        /**
+         * Seeks to the smallest term that is greater than or equal to the provided one.
+         * <p>
+         * The provided term is not necessarily a synthetic _id: callers like {@link Terms#intersect}, {@link Terms#getMax()} or
+         * CheckIndex seek with arbitrary bytes, that can be shorter or longer than a synthetic _id. A synthetic _id is composed of the
+         * _tsid, followed by the timestamp and then by the routing hash, so the provided term is split along the same boundaries, as
+         * far as it goes, and each part narrows down the documents that can hold the ceiling.
+         * </p>
+         */
         @Override
         public SeekStatus seekCeil(BytesRef id) throws IOException {
             assert id != null;
-            BytesRef tsid = extractTsid(id, docValues.getTsidFixedLength());
-            if (tsid == null) {
-                resetDocID(DocIdSetIterator.NO_MORE_DOCS);
-                return SeekStatus.END;
-            }
-            int tsIdOrd = docValues.lookupTsIdTerm(tsid);
-            // _tsid not found
-            if (tsIdOrd < 0) {
-                tsIdOrd = -tsIdOrd - 1;
-                // set the terms enum on the first non-matching document
-                if (tsIdOrd < docValues.getTsIdValueCount()) {
-                    int firstDocID = docValues.findFirstDocWithTsIdOrdinalEqualOrGreaterThan(tsIdOrd);
-                    assert firstDocID != DocIdSetIterator.NO_MORE_DOCS;
-                    docID = firstDocID;
-                    docTsIdOrd = tsIdOrd;
-                    docTimestamp = null;
-                    return SeekStatus.NOT_FOUND;
+            // Every outcome below moves the enum, so what is known about the previous term no longer holds
+            termDocFreq = -1;
+
+            // The synthetic id is Uid-encoded, possibly with a 0xfd escape prefix, so we need to skip that prefix
+            // when extracting the tsid. See TsidExtractingIdFieldMapper#writeSyntheticId
+            int offset = id.offset;
+            int length = id.length;
+            if (length > 0) {
+                final int firstByte = Byte.toUnsignedInt(id.bytes[offset]);
+                if (firstByte > Uid.BASE64_ESCAPE) {
+                    // Synthetic terms never start with 0xFE or 0xFF — those bytes are escaped
+                    // with 0xFD, so it's safe and correct to return END.
+                    resetDocID(DocIdSetIterator.NO_MORE_DOCS);
+                    return SeekStatus.END;
                 }
-                // no docs/terms to iterate on
-                resetDocID(DocIdSetIterator.NO_MORE_DOCS);
-                return SeekStatus.END;
+                if (firstByte == Uid.BASE64_ESCAPE) {
+                    // A valid escaped synthetic _id is [0xFD, b, ...] where b >= 0xFD, because Uid#encodeBase64Id
+                    // only prepends 0xFD when the decoded first byte (i.e., b) is >= 0xFD.
+                    if (length > 1 && Byte.toUnsignedInt(id.bytes[offset + 1]) >= Uid.BASE64_ESCAPE) {
+                        offset++;
+                        length--;
+                    } else {
+                        // This is not a valid escape. Every escaped term is [0xFD, b, ...] with b >= 0xFD and so is greater than the
+                        // term to seek, whatever follows its first byte, while every other term is smaller. The ceiling is then the
+                        // first escaped term, which is the term of the first _tsid that starts with a byte >= 0xFD. We can't return
+                        // END here to keep the seekCeil contract.
+                        length = 1;
+                    }
+                }
             }
+
+            // Find the _tsid that the term to seek starts with, if any. The _tsid of a segment do not necessarily have the same length:
+            // it depends on the number of dimensions for indices created before IndexVersions#TSID_SINGLE_PREFIX_BYTE.
+            int tsIdOrd = -1;
+            int tsidLength = 0;
+            if (length > SYNTHETIC_ID_SUFFIX_LENGTH) {
+                // A synthetic _id ends with the timestamp and the routing hash, and what precedes them is the _tsid
+                final int ord = docValues.lookupTsIdTerm(new BytesRef(id.bytes, offset, length - SYNTHETIC_ID_SUFFIX_LENGTH));
+                if (ord >= 0) {
+                    tsIdOrd = ord;
+                    tsidLength = length - SYNTHETIC_ID_SUFFIX_LENGTH;
+                }
+            }
+            if (tsIdOrd < 0) {
+                // Not shaped like a synthetic _id, or its _tsid is not in the segment. Locate the whole term among the _tsid.
+                final BytesRef term = new BytesRef(id.bytes, offset, length);
+                final int ord = docValues.lookupTsIdTerm(term);
+                if (ord >= 0) {
+                    // The term is a _tsid, with nothing after it
+                    tsIdOrd = ord;
+                    tsidLength = length;
+                } else {
+                    final int ceilTsIdOrd = -ord - 1;
+                    // The term can still start with a _tsid, when it is longer or shorter than a synthetic _id is. Such a _tsid is
+                    // smaller than the term and, since a _tsid is never the prefix of another one, it is the greatest one that is.
+                    final int prefixLength = ceilTsIdOrd > 0 ? docValues.tsIdLengthIfPrefixOf(ceilTsIdOrd - 1, term) : -1;
+                    if (prefixLength >= 0) {
+                        tsIdOrd = ceilTsIdOrd - 1;
+                        tsidLength = prefixLength;
+                    } else {
+                        // No _tsid matches: the ceiling is the first term of the first _tsid that is greater than the term to seek
+                        if (ceilTsIdOrd < docValues.getTsIdValueCount()) {
+                            int firstDocID = docValues.findFirstDocWithTsIdOrdinalEqualOrGreaterThan(ceilTsIdOrd);
+                            assert firstDocID != DocIdSetIterator.NO_MORE_DOCS;
+                            docID = firstDocID;
+                            docTsIdOrd = ceilTsIdOrd;
+                            docTimestamp = null;
+                            return SeekStatus.NOT_FOUND;
+                        }
+                        // no docs/terms to iterate on
+                        resetDocID(DocIdSetIterator.NO_MORE_DOCS);
+                        return SeekStatus.END;
+                    }
+                }
+            }
+
+            // What follows the _tsid in the term to seek: for a synthetic _id it is the timestamp followed by the routing hash
+            final int suffixOffset = offset + tsidLength;
+            final int suffixLength = length - tsidLength;
+
+            // Extract the timestamp. It is stored as (Long.MAX_VALUE - timestamp) in big endian order, so that terms order like the
+            // documents of a _tsid do, by descending timestamp. That holds for timestamps before the epoch too: the subtraction
+            // overflows for them, which sets the first bit and sorts them after the other ones, and subtracting again below gives
+            // the timestamp back. If the term to seek stops before the end of the timestamp, the missing bytes are read as zeros:
+            // this is the smallest value that starts with the bytes we have, and so it locates the ceiling.
+            long timestampDelta = 0L;
+            for (int i = 0; i < Long.BYTES; i++) {
+                timestampDelta <<= Byte.SIZE;
+                if (i < suffixLength) {
+                    timestampDelta |= Byte.toUnsignedLong(id.bytes[suffixOffset + i]);
+                }
+            }
+            final long timestamp = Long.MAX_VALUE - timestampDelta;
 
             // Find the first document ID matching the _tsid
             int firstDocID = docValues.findFirstDocWithTsIdOrdinalEqualTo(tsIdOrd);
             assert firstDocID != DocIdSetIterator.NO_MORE_DOCS;
             assert firstDocID >= 0 : firstDocID;
-
-            // Extract the timestamp
-            final long timestamp = TsidExtractingIdFieldMapper.extractTimestampFromSyntheticId(id);
 
             // Use doc values skipper on timestamp to early exit or skip to the first document matching the timestamp
             int nextDocID;
@@ -311,16 +480,7 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
                 if (skipper.minValue() > timestamp) {
                     // timestamp is smaller than the global minimum value in the segment, so no docs matching the _tsid will also match
                     // the timestamp, so we can early exit at the position of the next _tsid (if there is such one).
-                    int nextDocTsIdOrd = tsIdOrd + 1;
-                    if (nextDocTsIdOrd < docValues.getTsIdValueCount()) {
-                        docID = docValues.findFirstDocWithTsIdOrdinalEqualTo(nextDocTsIdOrd);
-                        docTsIdOrd = nextDocTsIdOrd;
-                        docTimestamp = null;
-                        return SeekStatus.NOT_FOUND;
-                    }
-                    // no docs/terms to iterate on
-                    resetDocID(DocIdSetIterator.NO_MORE_DOCS);
-                    return SeekStatus.END;
+                    return seekToFirstTermOfTsIdOrd(tsIdOrd + 1);
                 }
                 skipper.advance(firstDocID);
                 // Within the _tsid, documents are sorted by descending timestamp, so blocks whose minimum timestamp is greater than the
@@ -374,21 +534,18 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
                     nextDocTsIdOrd = docValues.docTsIdOrdinal(nextDocID);
                 }
                 if (nextDocTsIdOrd == tsIdOrd && nextDocTimestamp == timestamp) {
-                    if (Assertions.ENABLED) {
-                        // _ts_routing_hash read from doc values
-                        var routingHashDVBytes = docValues.docRoutingHash(nextDocID);
-                        int routingHashDV = TimeSeriesRoutingHashFieldMapper.decode(
-                            Uid.decodeId(routingHashDVBytes.bytes, routingHashDVBytes.offset, routingHashDVBytes.length)
-                        );
-                        // _ts_routing_hash from the synthetic id
-                        int routingHashSyntheticId = TsidExtractingIdFieldMapper.extractRoutingHashFromSyntheticId(id);
-                        assert Objects.equals(routingHashDV, routingHashSyntheticId) : routingHashDV + "!=" + routingHashSyntheticId;
+                    // The document has the _tsid and the timestamp of the term to seek. Its term is the one sought only if the rest
+                    // matches too: the term to seek can stop before the end of the timestamp, can have another routing hash, or can
+                    // have more bytes than a synthetic _id has. Compare with the term of the document to tell these cases apart.
+                    final int compare = docValues.docSyntheticId(nextDocID, nextDocTsIdOrd, nextDocTimestamp, seekScratch).compareTo(id);
+                    if (compare < 0) {
+                        // The term to seek is greater than the term of the document, which the next documents might have as well
+                        continue;
                     }
-                    // Document is found
                     docID = nextDocID;
                     docTsIdOrd = nextDocTsIdOrd;
                     docTimestamp = nextDocTimestamp;
-                    return SeekStatus.FOUND;
+                    return compare == 0 ? SeekStatus.FOUND : SeekStatus.NOT_FOUND;
                 }
                 // Remaining docs don't match, position the enum on the last doc seeked
                 if (tsIdOrd < nextDocTsIdOrd || nextDocTimestamp < timestamp) {
@@ -405,25 +562,15 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
         @Override
         public BytesRef term() throws IOException {
             ensurePositioned();
-            if (docTsIdOrd == null) {
-                docTsIdOrd = docValues.docTsIdOrdinal(docID);
-            }
-            if (docTimestamp == null) {
-                docTimestamp = docValues.docTimestamp(docID);
-            }
+            ensureTermLoaded();
             return docValues.docSyntheticId(docID, docTsIdOrd, docTimestamp, scratch);
         }
 
         @Override
         public PostingsEnum postings(PostingsEnum reuse, int flags) throws IOException {
             ensurePositioned();
-            if (docTsIdOrd == null) {
-                docTsIdOrd = docValues.docTsIdOrdinal(docID);
-            }
-            if (docTimestamp == null) {
-                docTimestamp = docValues.docTimestamp(docID);
-            }
-            return new SyntheticIdPostingsEnum(docID, docTsIdOrd, docTimestamp);
+            ensureTermLoaded();
+            return new SyntheticIdPostingsEnum(docID, docTsIdOrd, docTimestamp, termDocFreq);
         }
 
         /**
@@ -444,19 +591,33 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
             throw unsupportedException();
         }
 
+        /**
+         * Returns the number of documents that have the current term. A term usually has a single document, but it has more when
+         * the segment also holds older copies of a document that has been updated.
+         */
         @Override
-        public int docFreq() {
-            return 0;
+        public int docFreq() throws IOException {
+            ensurePositioned();
+            if (termDocFreq == -1) {
+                ensureTermLoaded();
+                if (docFreqDocValues == null) {
+                    docFreqDocValues = new TSDBSyntheticIdDocValuesHolder(fieldInfos, docValuesProducer, maxDocs);
+                }
+                termDocFreq = countDocsWithTerm(docFreqDocValues, docID, docTsIdOrd, docTimestamp);
+            }
+            return termDocFreq;
         }
 
         @Override
-        public long totalTermFreq() {
-            return 0;
+        public long totalTermFreq() throws IOException {
+            // Frequencies are not indexed, in which case this must be equal to the doc frequency
+            return docFreq();
         }
 
         @Override
-        public ImpactsEnum impacts(int flags) {
-            return null;
+        public ImpactsEnum impacts(int flags) throws IOException {
+            // There are no frequencies nor norms to compute impacts from
+            return new SlowImpactsEnum(postings(null, flags));
         }
     }
 
@@ -480,12 +641,19 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
          */
         private int docID = -1;
 
-        private SyntheticIdPostingsEnum(int docID, int termTsIdOrd, long termTimestamp) {
+        /**
+         * Number of documents matching the synthetic term, or -1 if it is not known yet.
+         */
+        private int docFreq;
+
+        private SyntheticIdPostingsEnum(int docID, int termTsIdOrd, long termTimestamp, int docFreq) {
             assert docID < maxDocs : docID + " >= " + maxDocs;
+            assert docFreq == -1 || docFreq > 0 : docFreq;
             this.docValues = new TSDBSyntheticIdDocValuesHolder(fieldInfos, docValuesProducer, maxDocs);
             this.termTsIdOrd = termTsIdOrd;
             this.termTimestamp = termTimestamp;
             this.startDocId = docID;
+            this.docFreq = docFreq;
         }
 
         @Override
@@ -529,12 +697,25 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
 
         @Override
         public long cost() {
-            return 0L;
+            if (docFreq == -1) {
+                try {
+                    // Count with dedicated doc values so that the iteration over the postings is left undisturbed
+                    docFreq = countDocsWithTerm(
+                        new TSDBSyntheticIdDocValuesHolder(fieldInfos, docValuesProducer, maxDocs),
+                        startDocId,
+                        termTsIdOrd,
+                        termTimestamp
+                    );
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            }
+            return docFreq;
         }
 
         @Override
         public int freq() throws IOException {
-            return 0; // not supported
+            return 1; // frequencies are not indexed, in which case every matching document has a frequency of 1
         }
 
         @Override

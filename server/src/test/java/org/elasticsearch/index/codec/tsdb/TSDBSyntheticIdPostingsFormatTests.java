@@ -38,6 +38,7 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexSortConfig;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.MapperTestUtils;
 import org.elasticsearch.index.codec.ElasticsearchStoredFieldsFormat;
 import org.elasticsearch.index.codec.PerFieldMapperCodec;
@@ -58,6 +59,7 @@ import org.elasticsearch.index.mapper.Uid;
 import org.elasticsearch.index.mapper.VersionFieldMapper;
 import org.elasticsearch.indices.IndicesModule;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
@@ -68,6 +70,7 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.TreeMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -91,15 +94,23 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
 
     private static int metricHash;
 
+    /**
+     * Version the index of the test is created with. It determines the layout of the _tsid, see {@link TsidBuilder}. Other test
+     * classes use the static methods of this one to index documents, so a test that changes it must restore the current version.
+     */
+    private static IndexVersion indexVersion = IndexVersion.current();
+
     @Before
     public void setUpMetricsNameField() throws Exception {
         metricHash = randomIntBetween(1, 255);
+        indexVersion = IndexVersion.current();
     }
 
     /**
      * Represents a time-series document
      *
-     * Note: if version > 1, the document is processed as a soft-update of a previously indexed document
+     * Note: if version > 1, the document is processed as a soft-update of a previously indexed document. A null metricField leaves
+     * that dimension out of the document.
      */
     public record Doc(long timestamp, String hostName, String metricField, Integer metricValue, int version, int routing) {}
 
@@ -153,7 +164,7 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
                     assertThat(terms.hasFreqs(), equalTo(false));
 
                     assertThat(terms.size(), equalTo(-1L));
-                    assertThat(terms.getSumTotalTermFreq(), equalTo(0L));
+                    assertThat(terms.getSumTotalTermFreq(), equalTo((long) docsPerSegments[i]));
                     assertThat(terms.getSumDocFreq(), equalTo((long) docsPerSegments[i]));
                     assertThat(terms.getDocCount(), equalTo(docsPerSegments[i]));
 
@@ -163,10 +174,6 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
                     var unwrappedTermsEnum = LazyFilterTermsEnum.unwrap(lazyTermsEnum);
                     assertThat(unwrappedTermsEnum, instanceOf(SyntheticIdTermsEnum.class));
                     var termsEnum = randomFrom(lazyTermsEnum, unwrappedTermsEnum);
-
-                    assertThat(termsEnum.impacts(0), nullValue());
-                    assertThat(termsEnum.docFreq(), equalTo(0));
-                    assertThat(termsEnum.totalTermFreq(), equalTo(0L));
 
                     expectThrows(UnsupportedOperationException.class, termsEnum::ord);
                     expectThrows(UnsupportedOperationException.class, () -> termsEnum.seekExact(0L));
@@ -182,6 +189,11 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
                         // Deep copy since term() may return a reused BytesRef (scratch buffer)
                         previous = BytesRef.deepCopyOf(termsEnum.term());
 
+                        // Each term is unique within a segment
+                        assertThat(termsEnum.docFreq(), equalTo(1));
+                        assertThat(termsEnum.totalTermFreq(), equalTo(1L));
+                        assertThat(termsEnum.impacts(PostingsEnum.NONE), notNullValue());
+
                         if (randomBoolean()) {
                             var postings = termsEnum.postings(reuse);
                             assertThat(termsEnum, notNullValue());
@@ -190,8 +202,8 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
                             var docId = postings.nextDoc();
                             assertThat(postings.docID(), equalTo(docId));
 
-                            assertThat(postings.cost(), equalTo(0L));
-                            assertThat(postings.freq(), equalTo(0));
+                            assertThat(postings.cost(), equalTo(1L));
+                            assertThat(postings.freq(), equalTo(1));
                             assertThat(postings.nextPosition(), equalTo(-1));
                             assertThat(postings.startOffset(), equalTo(-1));
                             assertThat(postings.endOffset(), equalTo(-1));
@@ -269,10 +281,13 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
                         }
                         assertThat(termsEnum.term(), equalTo(docIdTerm));
 
+                        // Read the term statistics before or after pulling the postings, or not at all
+                        final boolean statsBeforePostings = randomBoolean();
+                        final int docFreqBeforePostings = statsBeforePostings ? termsEnum.docFreq() : -1;
+
                         var postings = termsEnum.postings(null);
                         assertThat(postings, notNullValue());
-                        assertThat(postings.cost(), equalTo(0L));
-                        assertThat(postings.freq(), equalTo(0));
+                        assertThat(postings.freq(), equalTo(1));
                         assertThat(postings.nextPosition(), equalTo(-1));
                         assertThat(postings.startOffset(), equalTo(-1));
                         assertThat(postings.endOffset(), equalTo(-1));
@@ -290,6 +305,20 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
                             } else {
                                 throw new AssertionError("Should have exited the loop before");
                             }
+                        }
+
+                        // The term matches every version of the document, they are all in the same segment
+                        final int expectedDocFreq = maxDocId - minDocId;
+                        assertThat(expectedDocFreq, equalTo(finalDocs.get(docIdTerm).version()));
+                        if (statsBeforePostings) {
+                            assertThat(docFreqBeforePostings, equalTo(expectedDocFreq));
+                        }
+                        if (randomBoolean()) {
+                            assertThat(postings.cost(), equalTo((long) expectedDocFreq));
+                        }
+                        if (randomBoolean()) {
+                            assertThat(termsEnum.docFreq(), equalTo(expectedDocFreq));
+                            assertThat(termsEnum.totalTermFreq(), equalTo((long) expectedDocFreq));
                         }
 
                         int docId = -1;
@@ -327,6 +356,7 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
                         }
                         assertThat(postings.nextDoc(), equalTo(DocIdSetIterator.NO_MORE_DOCS));
                         assertThat(postings.docID(), equalTo(DocIdSetIterator.NO_MORE_DOCS));
+                        assertThat(postings.cost(), equalTo((long) expectedDocFreq));
                     }
                 }
 
@@ -402,6 +432,76 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
                         }
                     }
                 }
+            }
+        });
+    }
+
+    /**
+     * Iterates over the terms of a segment where some documents have been updated, so that the segment holds several documents with
+     * the same synthetic _id, along with NOOP tombstones that have no synthetic _id at all. Verifies that each term is returned once
+     * and that the statistics of the terms add up to the statistics of the field, as Lucene requires.
+     */
+    public void testTermsAndStatisticsWithUpdatedDocsAndNoopTombstones() throws IOException {
+        runTestWithRandomDocs((writer, finalDocs) -> {
+            final int noopTombstones = randomIntBetween(0, 5);
+            for (int i = 0; i < noopTombstones; i++) {
+                var tombstone = ParsedDocument.noopTombstone(SeqNoFieldMapper.SeqNoIndexOptions.DOC_VALUES_ONLY, "test").docs().getFirst();
+                tombstone.add(Lucene.newSoftDeletesField());
+                writer.addDocument(tombstone);
+            }
+            final int docsWithSyntheticId = finalDocs.values().stream().mapToInt(Doc::version).sum();
+
+            try (var reader = DirectoryReader.open(writer)) {
+                assertThat(reader.leaves(), hasSize(1));
+                final var leafReader = reader.leaves().getFirst().reader();
+                assertThat(leafReader.maxDoc(), equalTo(docsWithSyntheticId + noopTombstones));
+
+                final Terms terms = leafReader.terms(IdFieldMapper.NAME);
+                assertNotNull(terms);
+                assertThat(terms.getDocCount(), equalTo(docsWithSyntheticId));
+                assertThat(terms.getSumDocFreq(), equalTo((long) docsWithSyntheticId));
+                assertThat(terms.getSumTotalTermFreq(), equalTo((long) docsWithSyntheticId));
+
+                final TermsEnum termsEnum = randomBoolean() ? terms.iterator() : LazyFilterTermsEnum.unwrap(terms.iterator());
+                final var expectedTerms = finalDocs.entrySet().iterator();
+                long sumDocFreq = 0L;
+                int docCount = 0;
+                BytesRef term;
+                while ((term = termsEnum.next()) != null) {
+                    assertThat("more terms than documents with distinct ids", expectedTerms.hasNext(), equalTo(true));
+                    final var expected = expectedTerms.next();
+                    assertThat(term, equalTo(expected.getKey()));
+
+                    final int expectedDocFreq = expected.getValue().version();
+                    if (randomBoolean()) {
+                        assertThat(termsEnum.docFreq(), equalTo(expectedDocFreq));
+                        assertThat(termsEnum.totalTermFreq(), equalTo((long) expectedDocFreq));
+                        // Reading the statistics must leave the enum on the same term
+                        assertThat(termsEnum.term(), equalTo(expected.getKey()));
+                    }
+                    sumDocFreq += expectedDocFreq;
+
+                    if (randomBoolean()) {
+                        final PostingsEnum postings = randomBoolean() ? termsEnum.postings(null) : termsEnum.impacts(PostingsEnum.FREQS);
+                        if (randomBoolean()) {
+                            assertThat(postings.cost(), equalTo((long) expectedDocFreq));
+                        }
+                        int docs = 0;
+                        while (postings.nextDoc() != DocIdSetIterator.NO_MORE_DOCS) {
+                            assertThat(postings.freq(), equalTo(1));
+                            docs++;
+                        }
+                        assertThat(docs, equalTo(expectedDocFreq));
+                        assertThat(postings.cost(), equalTo((long) expectedDocFreq));
+                        docCount += docs;
+                    } else {
+                        docCount += expectedDocFreq;
+                    }
+                }
+                assertThat("fewer terms than documents with distinct ids", expectedTerms.hasNext(), equalTo(false));
+                assertThat(termsEnum.next(), nullValue());
+                assertThat(sumDocFreq, equalTo(terms.getSumDocFreq()));
+                assertThat(docCount, equalTo(terms.getDocCount()));
             }
         });
     }
@@ -503,6 +603,160 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
                 }
             }
         });
+    }
+
+    /**
+     * Seeks with terms that are derived from the synthetic ids of the segment but that are not synthetic ids themselves: truncated
+     * anywhere, extended, or with some bytes changed. This is how {@link Terms#intersect} or CheckIndex seek, and the enum must
+     * land on the smallest term that is greater than or equal to the one sought, like it does for any other field.
+     */
+    public void testSeekCeilWithTermsDerivedFromSyntheticIds() throws IOException {
+        runTestWithRandomDocs((writer, finalDocs) -> assertTermsAndSeeks(writer, finalDocs));
+    }
+
+    /**
+     * Indices created before {@link IndexVersions#TSID_SINGLE_PREFIX_BYTE_FEATURE_FLAG} have a _tsid whose length depends on the
+     * number of dimensions of the document, so that a segment can hold synthetic ids of different lengths.
+     */
+    public void testTermsAndSeeksWithTsIdsOfDifferentLengths() throws IOException {
+        indexVersion = IndexVersionUtils.randomVersionBetween(
+            IndexVersions.TIME_SERIES_USE_SYNTHETIC_ID_94,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.TSID_SINGLE_PREFIX_BYTE_FEATURE_FLAG)
+        );
+        try {
+            runTest((writer, parser) -> {
+                final int routing = randomNonNegativeInt();
+                final long baseTimestamp = Instant.now().toEpochMilli();
+                final var finalDocs = new TreeMap<BytesRef, Doc>();
+                final var tsIdLengths = new HashSet<Integer>();
+                final int hosts = randomIntBetween(4, 20);
+                for (int host = 0; host < hosts; host++) {
+                    // The first hosts cover both shapes, with and without the optional dimension
+                    final String metricField = host == 0 || (host > 1 && randomBoolean()) ? "cpu-load" : null;
+                    final int docs = randomIntBetween(1, 50);
+                    for (int i = 0; i < docs; i++) {
+                        var doc = new Doc(baseTimestamp + i, "vm-legacy-" + host, metricField, randomInt(), 1, routing);
+                        writer.addDocument(parser.parse(doc));
+                        assertThat(finalDocs.put(uidEncodedSyntheticId(doc), doc), nullValue());
+                        tsIdLengths.add(buildTsId(doc).length);
+                    }
+                }
+                assertThat("the _tsid must have different lengths for this test to be meaningful", tsIdLengths, hasSize(2));
+                assertTermsAndSeeks(writer, finalDocs);
+            });
+        } finally {
+            indexVersion = IndexVersion.current();
+        }
+    }
+
+    /**
+     * Timestamps before the epoch are encoded with the first bit set in a synthetic id, which must not be mistaken for a term
+     * that is not a synthetic id.
+     */
+    public void testTermsAndSeeksWithTimestampsBeforeEpoch() throws IOException {
+        runTest((writer, parser) -> {
+            final int routing = randomNonNegativeInt();
+            final var finalDocs = new TreeMap<BytesRef, Doc>();
+            final int hosts = randomIntBetween(1, 5);
+            for (int host = 0; host < hosts; host++) {
+                final var timestamps = new HashSet<Long>();
+                // Around the epoch, where the encoding of the timestamp changes its first bit
+                timestamps.addAll(List.of(-2L, -1L, 0L, 1L));
+                final int docs = randomIntBetween(1, 50);
+                for (int i = 0; i < docs; i++) {
+                    timestamps.add(randomLongBetween(-ChronoUnit.DAYS.getDuration().toMillis() * 3650, Instant.now().toEpochMilli()));
+                }
+                for (long timestamp : timestamps) {
+                    var doc = new Doc(timestamp, "vm-old-" + host, "cpu-load", randomInt(), 1, routing);
+                    writer.addDocument(parser.parse(doc));
+                    assertThat(finalDocs.put(uidEncodedSyntheticId(doc), doc), nullValue());
+                }
+            }
+            assertTermsAndSeeks(writer, finalDocs);
+        });
+    }
+
+    /**
+     * Verifies the terms of a single segment index against the documents that were indexed, keyed by synthetic id: iterating
+     * returns them all in order, seeking a synthetic id finds it, and seeking any other term lands on its ceiling.
+     */
+    private static void assertTermsAndSeeks(IndexWriter writer, TreeMap<BytesRef, Doc> finalDocs) throws IOException {
+        try (var reader = DirectoryReader.open(writer)) {
+            assertThat(reader.leaves().size(), equalTo(1));
+            final Terms terms = reader.leaves().getFirst().reader().terms(IdFieldMapper.NAME);
+            assertNotNull(terms);
+            final TermsEnum termsEnum = randomBoolean() ? terms.iterator() : LazyFilterTermsEnum.unwrap(terms.iterator());
+
+            // Iterating returns every synthetic id once, in order
+            final var expectedTerms = finalDocs.keySet().iterator();
+            for (BytesRef term = termsEnum.next(); term != null; term = termsEnum.next()) {
+                assertThat(expectedTerms.hasNext(), equalTo(true));
+                assertThat(term, equalTo(expectedTerms.next()));
+            }
+            assertThat(expectedTerms.hasNext(), equalTo(false));
+
+            // Every synthetic id is found
+            final var ids = new ArrayList<>(finalDocs.keySet());
+            Collections.shuffle(ids, random());
+            for (BytesRef id : ids) {
+                if (randomBoolean()) {
+                    assertThat("seekExact " + id, termsEnum.seekExact(id), equalTo(true));
+                } else {
+                    assertThat("seekCeil " + id, termsEnum.seekCeil(id), equalTo(TermsEnum.SeekStatus.FOUND));
+                }
+                assertThat(termsEnum.term(), equalTo(id));
+                assertThat(termsEnum.docFreq(), equalTo(finalDocs.get(id).version()));
+            }
+
+            for (int i = 0; i < 2000; i++) {
+                final BytesRef id = randomFrom(ids);
+                final byte[] bytes;
+                switch (randomInt(3)) {
+                    case 0 -> {
+                        // Truncated: stops within the _tsid, the timestamp or the routing hash
+                        bytes = new byte[randomIntBetween(0, id.length - 1)];
+                        System.arraycopy(id.bytes, id.offset, bytes, 0, bytes.length);
+                    }
+                    case 1 -> {
+                        // Extended: longer than a synthetic id
+                        bytes = new byte[id.length + randomIntBetween(1, 4)];
+                        System.arraycopy(id.bytes, id.offset, bytes, 0, id.length);
+                        for (int b = id.length; b < bytes.length; b++) {
+                            bytes[b] = randomByte();
+                        }
+                    }
+                    case 2 -> {
+                        // One byte changed, anywhere, keeping the length of a synthetic id
+                        bytes = new byte[id.length];
+                        System.arraycopy(id.bytes, id.offset, bytes, 0, id.length);
+                        bytes[randomIntBetween(0, bytes.length - 1)] = randomByte();
+                    }
+                    case 3 -> {
+                        // Truncated then padded with random bytes, to any length
+                        bytes = randomByteArrayOfLength(randomIntBetween(1, id.length + 4));
+                        System.arraycopy(id.bytes, id.offset, bytes, 0, randomIntBetween(0, Math.min(id.length, bytes.length)));
+                    }
+                    default -> throw new AssertionError();
+                }
+                final BytesRef lookupTerm = new BytesRef(bytes);
+                final BytesRef expectedTerm = finalDocs.ceilingKey(lookupTerm);
+                final var expectedStatus = expectedTerm == null
+                    ? TermsEnum.SeekStatus.END
+                    : (expectedTerm.equals(lookupTerm) ? TermsEnum.SeekStatus.FOUND : TermsEnum.SeekStatus.NOT_FOUND);
+
+                assertThat("seekCeil status for " + lookupTerm, termsEnum.seekCeil(lookupTerm), equalTo(expectedStatus));
+                if (expectedTerm != null) {
+                    assertThat("seekCeil landed on the wrong term for " + lookupTerm, termsEnum.term(), equalTo(expectedTerm));
+                    assertThat(termsEnum.docFreq(), equalTo(finalDocs.get(expectedTerm).version()));
+                    // Iterating from there must resume right after the term the enum landed on
+                    if (randomBoolean()) {
+                        assertThat(termsEnum.next(), equalTo(finalDocs.higherKey(expectedTerm)));
+                    }
+                } else {
+                    assertThat(termsEnum.next(), nullValue());
+                }
+            }
+        }
     }
 
     public void testSoftUpdateResolvesEveryIdAcrossSegments() throws IOException {
@@ -720,10 +974,7 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
     }
 
     public void testConcurrentSeekExactRandomDirectory() throws IOException {
-        final var directory = newDirectory();
-        // Synthetic _id terms report docFreq/totalTermFreq as 0 (postings are synthesized), which CheckIndex rejects.
-        directory.setCheckIndexOnClose(false);
-        doTestConcurrentSeekExact(directory);
+        doTestConcurrentSeekExact(newDirectory());
     }
 
     private void doTestConcurrentSeekExact(Directory directory) throws IOException {
@@ -774,10 +1025,7 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
      * See {@link #runTest(CheckedBiConsumer)}.
      */
     public static void runTestWithRandomDocs(CheckedBiConsumer<IndexWriter, TreeMap<BytesRef, Doc>, IOException> test) throws IOException {
-        final var directory = newDirectory();
-        // Synthetic _id terms report docFreq/totalTermFreq as 0 (postings are synthesized), which CheckIndex rejects.
-        directory.setCheckIndexOnClose(false);
-        runTestWithRandomDocs(directory, test);
+        runTestWithRandomDocs(newDirectory(), test);
     }
 
     public static void runTestWithRandomDocs(Directory directory, CheckedBiConsumer<IndexWriter, TreeMap<BytesRef, Doc>, IOException> test)
@@ -870,10 +1118,7 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
 
     private static void runTest(boolean disableSkippers, CheckedBiConsumer<IndexWriter, TestDocParser, IOException> test)
         throws IOException {
-        final var directory = newDirectory();
-        // Synthetic _id terms report docFreq/totalTermFreq as 0 (postings are synthesized), which CheckIndex rejects.
-        directory.setCheckIndexOnClose(false);
-        runTest(disableSkippers, directory, test);
+        runTest(disableSkippers, newDirectory(), test);
     }
 
     private static void runTest(
@@ -918,7 +1163,7 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
      */
     private static IndexSettings buildIndexSettings(final String indexName, boolean disableSkippers) {
         final List<String> dimensions = List.of("hostname", "metric.field", "_metric_names_hash");
-        var settings = indexSettings(IndexVersion.current(), 1, 0).put(IndexSettings.SYNTHETIC_ID.getKey(), true)
+        var settings = indexSettings(indexVersion, 1, 0).put(IndexSettings.SYNTHETIC_ID.getKey(), true)
             .put(IndexSettings.MODE.getKey(), IndexMode.TIME_SERIES.getName())
             .putList(IndexMetadata.INDEX_DIMENSIONS.getKey(), dimensions);
         if (disableSkippers) {
@@ -1023,7 +1268,9 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
             source.field("hostname", document.hostName());
             source.startObject("metric");
             {
-                source.field("field", document.metricField());
+                if (document.metricField() != null) {
+                    source.field("field", document.metricField());
+                }
                 source.field("value", document.metricValue());
             }
             source.endObject();
@@ -1084,10 +1331,11 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
     }
 
     private static BytesRef buildTsId(Doc doc) {
-        return new TsidBuilder().addIntDimension("_metric_names_hash", metricHash)
-            .addStringDimension("hostname", doc.hostName())
-            .addStringDimension("metric.field", doc.metricField())
-            .buildTsid(IndexVersion.current());
+        var builder = new TsidBuilder().addIntDimension("_metric_names_hash", metricHash).addStringDimension("hostname", doc.hostName());
+        if (doc.metricField() != null) {
+            builder.addStringDimension("metric.field", doc.metricField());
+        }
+        return builder.buildTsid(indexVersion);
     }
 
     /**

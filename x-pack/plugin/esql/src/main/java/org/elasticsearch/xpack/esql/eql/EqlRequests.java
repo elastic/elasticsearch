@@ -323,6 +323,8 @@ public final class EqlRequests {
         if (fetchFields.isEmpty() == false) {
             request.fetchFields(fetchFields);
         }
+        // Without _source fetched, FetchPhase reads an include_unmapped field from the stored _source, which a synthetic index lacks.
+        request.fetchSource(EqlPageConverter.readsSource(schema) || loadsUnmapped(fetchFields));
         applyOptions(request, options);
         if (pushedLimit != null) {
             request.size(Math.min(pushedLimit, request.size()));
@@ -359,6 +361,15 @@ public final class EqlRequests {
             }
         }
         return fields;
+    }
+
+    private static boolean loadsUnmapped(List<FieldAndFormat> fetchFields) {
+        for (FieldAndFormat field : fetchFields) {
+            if (Boolean.TRUE.equals(field.includeUnmapped)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Applies each supported option present in {@code options}; unknown keys were already rejected by parse-time validation. */

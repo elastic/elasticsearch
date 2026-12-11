@@ -1851,6 +1851,77 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         ensureGreen(indexName);
     }
 
+    /// relocates a primary with recent id lookups and checks that id lookups on the new primary read from the object store
+    /// only if the `_id` terms dictionary is not prewarmed
+    public void testIdLookupsAfterRelocationAreServedFromCache() throws Exception {
+        final boolean prewarmIdDictionary = randomBoolean();
+        final var nodeSettings = Settings.builder()
+            // no background writes of the indexing buffer, which would create extra segments
+            .put(disableIndexingDiskAndMemoryControllersNodeSettings())
+            .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), CACHE_SIZE.getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), REGION_SIZE.getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), REGION_SIZE.getStringRep())
+            // we don't pre-warm for shards that are to be hollowed
+            .put(STATELESS_HOLLOW_INDEX_SHARDS_ENABLED.getKey(), false)
+            .put(SharedBlobCacheWarmingService.PREWARM_INDEX_SHARD_FOR_ID_LOOKUPS_SETTING.getKey(), true)
+            .put(SharedBlobCacheWarmingService.PREWARM_ID_DICTIONARY_FOR_ID_LOOKUPS_SETTING.getKey(), prewarmIdDictionary)
+            .build();
+
+        final var sourceNode = startMasterAndIndexNode(nodeSettings);
+        final var targetNode = startIndexNode(nodeSettings);
+
+        final var indexName = "index";
+        createIndex(
+            indexName,
+            indexSettings(1, 0).put("index.routing.allocation.require._name", sourceNode)
+                // no scheduled refreshes to avoid creating extra segments
+                .put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.getKey(), TimeValue.MINUS_ONE)
+                // whether the flushed segment is compound
+                .put(EngineConfig.USE_COMPOUND_FILE, randomBoolean())
+                .build()
+        );
+        ensureGreen(indexName);
+
+        // we use random ids so that `_id`s cannot compress well and `_id` terms dictionary is large enough to span many regions than
+        // what the header and footer warming would cover
+        final List<String> ids = randomList(10_000, 10_000, ESTestCase::randomUUID);
+        final var nextId = ids.iterator();
+        indexDocs(indexName, ids.size(), nextId::next);
+        // nothing wrote a segment before, so the flush writes all docs in a single segment
+        flush(indexName);
+
+        final IndexShard sourceShard = findIndexShard(indexName);
+        assertTrue(
+            getShardEngine(sourceShard, IndexEngine.class).hasRecentIdLookup(ID_LOOKUP_RECENCY_THRESHOLD_SETTING.getDefault(nodeSettings))
+        );
+
+        // the early warming (before the handoff) is what caches the files the lookups read
+        final PlainActionFuture<CompletedWarmingDetails> earlyWarmingDone = new PlainActionFuture<>();
+        runOnWarmingComplete(targetNode, Type.INDEXING_EARLY, earlyWarmingDone);
+
+        // trigger the relocation
+        updateIndexSettings(Settings.builder().put("index.routing.allocation.require._name", targetNode), indexName);
+        ensureGreen(indexName);
+        safeGet(earlyWarmingDone);
+
+        final IndexShard targetShard = findIndexShard(indexName);
+        assertThat(targetShard.routingEntry().currentNodeId(), equalTo(getNodeId(targetNode)));
+        final var directory = BlobStoreCacheDirectory.unwrapDirectory(targetShard.store().directory());
+        final long bytesReadBeforeLookups = directory.totalBytesReadFromObjectStore();
+
+        // overwriting a doc resolves its version through a Lucene `_id` lookup, as the new engine's version map does not know the id
+        final var nextIdToOverwrite = ids.iterator();
+        indexDocs(indexName, ids.size(), nextIdToOverwrite::next);
+
+        // without the prewarmed dictionary, we'll end up having misses
+        // and hence more bytes read from the object store after the `indexDocs`
+        assertThat(
+            "object store bytes read by id lookups",
+            directory.totalBytesReadFromObjectStore(),
+            prewarmIdDictionary ? equalTo(bytesReadBeforeLookups) : greaterThan(bytesReadBeforeLookups)
+        );
+    }
+
     private static double assertPrewarmWaitOutcome(String node, PrewarmWaitOutcome expectedOutcome) {
         final var telemetry = getTelemetryPlugin(node);
         telemetry.collect();

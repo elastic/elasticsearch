@@ -41,6 +41,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.codec.postings.IdPostingsFormat;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ShardId;
@@ -276,9 +277,20 @@ public class SharedBlobCacheWarmingService {
         Setting.Property.NodeScope
     );
 
+    /// used to warm the term index (`.tip`) and bloom-filter index (`.bfi`) files of the `_id` field
     public static final Setting<Boolean> PREWARM_INDEX_SHARD_FOR_ID_LOOKUPS_SETTING = Setting.boolSetting(
         "stateless.blob_cache_warming.prewarm_index_shard_for_id_lookups",
         true,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /// Used to prewarm the terms dictionary (`.tim`) of the `_id` field.
+    /// This setting is combined with [PREWARM_INDEX_SHARD_FOR_ID_LOOKUPS_SETTING] and when both are enabled, we attempt to
+    /// fully prewarm the term dictionary (`.tim`) of the `_id` field
+    public static final Setting<Boolean> PREWARM_ID_DICTIONARY_FOR_ID_LOOKUPS_SETTING = Setting.boolSetting(
+        "stateless.blob_cache_warming.prewarm_id_dictionary_for_id_lookups",
+        false,
         Setting.Property.NodeScope,
         Setting.Property.Dynamic
     );
@@ -475,6 +487,7 @@ public class SharedBlobCacheWarmingService {
     private final long prewarmingRangeMinimizationStep;
     private volatile boolean searchOfflineWarmingEarlyRegionsFirstEnabled;
     private volatile boolean prewarmIndexShardForIdLookupsEnabled;
+    private volatile boolean prewarmIdDictionary;
     private volatile long maxUploadPrewarmSize;
     private volatile int warmByteRangePerFileConcurrency;
     private final SearchRecoveryTimeoutCalculationService searchRecoveryTimeoutCalculationService;
@@ -617,6 +630,7 @@ public class SharedBlobCacheWarmingService {
             PREWARM_INDEX_SHARD_FOR_ID_LOOKUPS_SETTING,
             value -> this.prewarmIndexShardForIdLookupsEnabled = value
         );
+        clusterSettings.initializeAndWatch(PREWARM_ID_DICTIONARY_FOR_ID_LOOKUPS_SETTING, value -> this.prewarmIdDictionary = value);
         this.searchRecoveryTimeoutCalculationService = searchRecoveryTimeoutCalculationService;
         clusterSettings.initializeAndWatch(
             WARM_BYTE_RANGE_PER_FILE_CONCURRENCY_SETTING,
@@ -1494,7 +1508,8 @@ public class SharedBlobCacheWarmingService {
             filesToWarm.entrySet()
                 .stream()
                 .sorted(Map.Entry.comparingByKey(new IndexingShardWarmingComparator()))
-                .forEach(entry -> addFile(entry.getKey(), LuceneFilesExtensions.fromFile(entry.getKey()), entry.getValue()));
+                // not inside a .cfs: the Lucene file is the physical file
+                .forEach(entry -> addFile(entry.getKey(), entry.getKey(), entry.getValue()));
         }
 
         @Override
@@ -1538,11 +1553,12 @@ public class SharedBlobCacheWarmingService {
          * If the file is a Lucene metadata file or is less than 1024 bytes then it is fully requested to compute the region(s).
          * Additionally this detects and warms the CFE entries
          * </p>
-         * @param fileName      the name of the Lucene physical file (ie, for files embedded in .cfs segment this is the .cfs file name)
-         * @param fileExtension the extension of the Lucene file (ie, for files embedded in .cfs segment this is the entry's file extension)
-         * @param blobLocation  the blob location of the Lucene file
+         * @param fileName       the name of the Lucene physical file (ie, for files embedded in .cfs segment this is the .cfs file name)
+         * @param luceneFileName the name of the Lucene file (i.e., for files embedded in .cfs segment this is the entry's name)
+         * @param blobLocation   the blob location of the Lucene file
          */
-        private void addFile(String fileName, @Nullable LuceneFilesExtensions fileExtension, BlobLocation blobLocation) {
+        private void addFile(String fileName, String luceneFileName, BlobLocation blobLocation) {
+            final var fileExtension = LuceneFilesExtensions.fromFile(luceneFileName);
             if (isCancelled()) {
                 // stop warming
             } else if (fileExtension == LuceneFilesExtensions.CFE) {
@@ -1552,21 +1568,22 @@ public class SharedBlobCacheWarmingService {
                     // parse it and schedule warming of corresponding parts of CFS file
                     .andThenAccept(ignored -> addCfe(fileName))
                     .addListener(listeners.acquire());
-            } else if (shouldFullyWarmUp(fileName, fileExtension, preWarmForIdLookup) || blobLocation.fileLength() <= BUFFER_SIZE) {
-                // warm entire file when it is small or required for id lookup
-                addLocation(blobLocation, fileName, listeners.acquire());
-            } else {
-                // header
-                addLocation(blobLocation, fileName, blobLocation.offset(), BUFFER_SIZE, listeners.acquire());
-                // footer
-                addLocation(
-                    blobLocation,
-                    fileName,
-                    blobLocation.offset() + blobLocation.fileLength() - CodecUtil.footerLength(),
-                    CodecUtil.footerLength(),
-                    listeners.acquire()
-                );
-            }
+            } else if (shouldFullyWarmUp(fileName, luceneFileName, fileExtension, preWarmForIdLookup, prewarmIdDictionary)
+                || blobLocation.fileLength() <= BUFFER_SIZE) {
+                    // warm entire file when it is small or required for id lookup
+                    addLocation(blobLocation, fileName, listeners.acquire());
+                } else {
+                    // header
+                    addLocation(blobLocation, fileName, blobLocation.offset(), BUFFER_SIZE, listeners.acquire());
+                    // footer
+                    addLocation(
+                        blobLocation,
+                        fileName,
+                        blobLocation.offset() + blobLocation.fileLength() - CodecUtil.footerLength(),
+                        CodecUtil.footerLength(),
+                        listeners.acquire()
+                    );
+                }
         }
 
         private void addLocation(BlobLocation location, String fileName, ActionListener<Void> listener) {
@@ -1628,7 +1645,7 @@ public class SharedBlobCacheWarmingService {
                             .forEach(
                                 entry -> addFile(
                                     cfs,
-                                    LuceneFilesExtensions.fromFile(entry.getKey()),
+                                    entry.getKey(),
                                     new BlobLocation(
                                         cfsLocation.bccBlob(),
                                         cfsLocation.offset() + entry.getValue().offset(),
@@ -1673,16 +1690,29 @@ public class SharedBlobCacheWarmingService {
             }
         }
 
+        // whether to warm the whole file or just its header and footer (see `addFile`)
+        //
+        // - `fileName`: the name of the physical file (i.e., for files embedded in a `.cfs`, this is the `.cfs` file name)
+        // - `luceneFileName`: the name of the Lucene file (i.e., for files embedded in a `.cfs`, the entry's name)
+        // - `fileExtension`: the extension of `luceneFileName`, or `null` if it has none
+        // - `preWarmForIdLookup`: whether to fully warm the files (e.g., terms and bloom filter index) that `_id` lookups read
+        // - `prewarmIdDictionary`: whether to also fully warm the terms dictionary of `_id`; no effect without `preWarmForIdLookup`
         private static boolean shouldFullyWarmUp(
             String fileName,
+            String luceneFileName,
             @Nullable LuceneFilesExtensions fileExtension,
-            boolean preWarmForIdLookup
+            boolean preWarmForIdLookup,
+            boolean prewarmIdDictionary
         ) {
             return fileExtension == null // segments_N are fully warmed up in cache
                 || fileExtension.isMetadata() // metadata files
                 || StatelessCompoundCommit.isGenerationalFile(fileName) // generational files
                 || (preWarmForIdLookup && fileExtension == LuceneFilesExtensions.TIP) // term index for id lookup
-                || (preWarmForIdLookup && fileExtension == LuceneFilesExtensions.BFI); // bloom filter index for id lookup
+                || (preWarmForIdLookup && fileExtension == LuceneFilesExtensions.BFI) // bloom filter index for id lookup
+                || (preWarmForIdLookup
+                    && prewarmIdDictionary
+                    && fileExtension == LuceneFilesExtensions.TIM
+                    && IdPostingsFormat.isIdPostingsFile(luceneFileName)); // terms dictionary of `_id` for id lookup
         }
     }
 

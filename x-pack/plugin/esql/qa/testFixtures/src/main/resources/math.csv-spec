@@ -24,6 +24,18 @@ sum:long
 null
 ;
 
+addLongOverflowWithAnAllowedWarning
+row max = 9223372036854775807 | eval sum = max + 1 | keep sum;
+
+// The test has to return the two warnings above, and may return one that matches the regular expression.
+warning:Line 1:44: evaluation of [max + 1] failed, treating result as null. Only first 20 failures recorded.
+warning:Line 1:44: java.lang.ArithmeticException: long overflow
+warningRegex:Line \d+:\d+: a warning the query does not return
+
+sum:long
+null
+;
+
 subLongUnderflow
 row l = -9223372036854775807 | eval sub = l - 2 | keep sub;
 

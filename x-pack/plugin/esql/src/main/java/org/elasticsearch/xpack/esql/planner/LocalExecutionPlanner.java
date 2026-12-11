@@ -4038,10 +4038,16 @@ public class LocalExecutionPlanner {
             if (timeSeries && node instanceof EsQueryExec) {
                 return TimeSeriesSourceOperator.pageSize(estimatedRowSize, plannerSettings.valuesLoadingJumboSize().getBytes());
             } else {
-                return Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize);
+                return Math.max(MIN_PLANNED_PAGE_SIZE, SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize);
             }
         }
     }
+
+    /**
+     * The fewest positions the planner puts in a page. Wide rows, such as rows with hundreds of fields, would otherwise get very
+     * small pages, and much of the work on a page, such as building a reader for each field, does not depend on its row count.
+     */
+    static final int MIN_PLANNED_PAGE_SIZE = 256;
 
     record DriverSupplier(
         String description,

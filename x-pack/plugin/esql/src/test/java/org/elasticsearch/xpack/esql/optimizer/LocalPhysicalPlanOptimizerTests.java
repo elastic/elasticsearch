@@ -679,26 +679,22 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
         var expected = unscore(boolQuery().mustNot(unscore(rangeQuery("salary").from(25000, true).to(30000, true))));
         assertThat(pushedQuery(plan).toString(), equalTo(expected.toString()));
 
-        var analyzer = makeAnalyzer("mapping-all-types.json");
-        var kw = plannerOptimizer.plan("from test | where not mv_in_range(keyword, \"a\", \"m\")", IS_SV_STATS, analyzer);
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
+        var kw = planner.plan("from test | where not mv_in_range(keyword, \"a\", \"m\")", IS_SV_STATS);
         assertThat(kw.anyMatch(FilterExec.class::isInstance), is(false));
         assertThat(
             pushedQuery(kw).toString(),
             equalTo(unscore(boolQuery().mustNot(unscore(rangeQuery("keyword").from("a", true).to("m", true)))).toString())
         );
 
-        var ip = plannerOptimizer.plan("from test | where not mv_in_range(ip, \"1.1.1.1\"::ip, \"2.2.2.2\"::ip)", IS_SV_STATS, analyzer);
+        var ip = planner.plan("from test | where not mv_in_range(ip, \"1.1.1.1\"::ip, \"2.2.2.2\"::ip)", IS_SV_STATS);
         assertThat(ip.anyMatch(FilterExec.class::isInstance), is(false));
         assertThat(
             pushedQuery(ip).toString(),
             equalTo(unscore(boolQuery().mustNot(unscore(rangeQuery("ip").from("1.1.1.1", true).to("2.2.2.2", true)))).toString())
         );
 
-        var version = plannerOptimizer.plan(
-            "from test | where not mv_in_range(version, \"1.0.0\"::version, \"2.0.0\"::version)",
-            IS_SV_STATS,
-            analyzer
-        );
+        var version = planner.plan("from test | where not mv_in_range(version, \"1.0.0\"::version, \"2.0.0\"::version)", IS_SV_STATS);
         assertThat(version.anyMatch(FilterExec.class::isInstance), is(false));
         assertThat(
             pushedQuery(version).toString(),
@@ -755,15 +751,14 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
 
     /** long, date_nanos and unsigned_long are YES types with no recheck net, so pin their per-type pushed-range shape. */
     public void testMvInRangeYesTypeFormatting() {
-        var analyzer = makeAnalyzer("mapping-all-types.json");
-        var lng = plannerOptimizer.plan("from test | where mv_in_range(long, 10::long, 20::long)", IS_SV_STATS, analyzer);
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
+        var lng = planner.plan("from test | where mv_in_range(long, 10::long, 20::long)", IS_SV_STATS);
         assertThat(lng.anyMatch(FilterExec.class::isInstance), is(false));
         assertThat(pushedQuery(lng).toString(), equalTo(unscore(rangeQuery("long").from(10, true).to(20, true)).toString()));
 
-        var dn = plannerOptimizer.plan(
+        var dn = planner.plan(
             "from test | where mv_in_range(date_nanos, \"2020-01-01\"::date_nanos, \"2021-01-01\"::date_nanos)",
-            IS_SV_STATS,
-            analyzer
+            IS_SV_STATS
         );
         assertThat(dn.anyMatch(FilterExec.class::isInstance), is(false));
         var expectedDn = unscore(
@@ -773,11 +768,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
         );
         assertThat(pushedQuery(dn).toString(), equalTo(expectedDn.toString()));
 
-        var ul = plannerOptimizer.plan(
-            "from test | where mv_in_range(unsigned_long, 10::unsigned_long, 20::unsigned_long)",
-            IS_SV_STATS,
-            analyzer
-        );
+        var ul = planner.plan("from test | where mv_in_range(unsigned_long, 10::unsigned_long, 20::unsigned_long)", IS_SV_STATS);
         assertThat(ul.anyMatch(FilterExec.class::isInstance), is(false));
         var expectedUl = unscore(rangeQuery("unsigned_long").from(10, true).to(20, true));
         assertThat(pushedQuery(ul).toString(), equalTo(expectedUl.toString()));
@@ -790,9 +781,9 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
      * evaluator re-checks the surfaced documents to drop the false positives — the FilterExec stays for exactly that.
      */
     public void testMvInRangeDoubleRecheck() {
-        var analyzer = makeAnalyzer("mapping-all-types.json");
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
         for (var field : List.of("double", "float", "half_float", "scaled_float")) {
-            var plan = plannerOptimizer.plan("from test | where mv_in_range(" + field + ", 1.0, 2.0)", IS_SV_STATS, analyzer);
+            var plan = planner.plan("from test | where mv_in_range(" + field + ", 1.0, 2.0)", IS_SV_STATS);
             assertThat("field " + field + " must RECHECK (retain the FilterExec)", plan.anyMatch(FilterExec.class::isInstance), is(true));
             assertThat("field " + field + " must still push a range pre-filter", pushedQuery(plan), is(not(nullValue())));
         }
@@ -800,16 +791,12 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
 
     /** ip and version push an exact range and drop the FilterExec (YES) — same byte-faithful encoding as keyword. */
     public void testMvInRangeIpVersionPushdown() {
-        var analyzer = makeAnalyzer("mapping-all-types.json");
-        var ip = plannerOptimizer.plan("from test | where mv_in_range(ip, \"1.1.1.1\"::ip, \"2.2.2.2\"::ip)", IS_SV_STATS, analyzer);
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
+        var ip = planner.plan("from test | where mv_in_range(ip, \"1.1.1.1\"::ip, \"2.2.2.2\"::ip)", IS_SV_STATS);
         assertThat(ip.anyMatch(FilterExec.class::isInstance), is(false));
         assertThat(pushedQuery(ip).toString(), equalTo(unscore(rangeQuery("ip").from("1.1.1.1", true).to("2.2.2.2", true)).toString()));
 
-        var version = plannerOptimizer.plan(
-            "from test | where mv_in_range(version, \"1.0.0\"::version, \"2.0.0\"::version)",
-            IS_SV_STATS,
-            analyzer
-        );
+        var version = planner.plan("from test | where mv_in_range(version, \"1.0.0\"::version, \"2.0.0\"::version)", IS_SV_STATS);
         assertThat(version.anyMatch(FilterExec.class::isInstance), is(false));
         assertThat(
             pushedQuery(version).toString(),
@@ -824,9 +811,9 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
      * (integral, keyword, ip, version), whose NOT pushes must_not(range) (testMvInRangeNotPushdown).
      */
     public void testMvInRangeNotRecheckTypeNotPushed() {
-        var analyzer = makeAnalyzer("mapping-all-types.json");
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
         for (var field : List.of("double", "float", "half_float", "scaled_float")) {
-            var plan = plannerOptimizer.plan("from test | where not mv_in_range(" + field + ", 1.0, 2.0)", IS_SV_STATS, analyzer);
+            var plan = planner.plan("from test | where not mv_in_range(" + field + ", 1.0, 2.0)", IS_SV_STATS);
             assertThat("NOT over " + field + " must retain the filter", plan.anyMatch(FilterExec.class::isInstance), is(true));
             assertThat("NOT over " + field + " must not push a range", pushedQuery(plan), is(nullValue()));
         }
@@ -851,37 +838,29 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
         assertThat(pushedQuery(both).toString(), equalTo(unscore(rangeQuery("salary").from(25000, false).to(30000, false)).toString()));
 
         // DOUBLE RECHECK: the exclusive flags stay in the retained evaluator; the pushed range is the inclusive superset.
-        var dbl = plannerOptimizer.plan(
-            "from test | where mv_in_range(double, 0.0, 1.0, {\"include_lower\": false, \"include_upper\": false})",
-            IS_SV_STATS,
-            makeAnalyzer("mapping-all-types.json")
-        );
+        var dbl = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"))
+            .plan("from test | where mv_in_range(double, 0.0, 1.0, {\"include_lower\": false, \"include_upper\": false})", IS_SV_STATS);
         assertThat(dbl.anyMatch(FilterExec.class::isInstance), is(true));
         assertThat(pushedQuery(dbl).toString(), equalTo(unscore(rangeQuery("double").from(-0.0, true).to(1.0, true)).toString()));
 
         // Keyword is YES: exclusive endpoints push exactly and the FilterExec drops.
-        var kw = plannerOptimizer.plan(
-            "from test | where mv_in_range(keyword, \"a\", \"m\", {\"include_lower\": false})",
-            IS_SV_STATS,
-            makeAnalyzer("mapping-all-types.json")
-        );
+        var kw = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"))
+            .plan("from test | where mv_in_range(keyword, \"a\", \"m\", {\"include_lower\": false})", IS_SV_STATS);
         assertThat(kw.anyMatch(FilterExec.class::isInstance), is(false));
         assertThat(pushedQuery(kw).toString(), equalTo(unscore(rangeQuery("keyword").from("a", false).to("m", true)).toString()));
 
         // ip and version exclusive bounds push exactly too.
-        var analyzer = makeAnalyzer("mapping-all-types.json");
-        var ip = plannerOptimizer.plan(
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
+        var ip = planner.plan(
             "from test | where mv_in_range(ip, \"1.1.1.1\"::ip, \"2.2.2.2\"::ip, {\"include_upper\": false})",
-            IS_SV_STATS,
-            analyzer
+            IS_SV_STATS
         );
         assertThat(ip.anyMatch(FilterExec.class::isInstance), is(false));
         assertThat(pushedQuery(ip).toString(), equalTo(unscore(rangeQuery("ip").from("1.1.1.1", true).to("2.2.2.2", false)).toString()));
 
-        var version = plannerOptimizer.plan(
+        var version = planner.plan(
             "from test | where mv_in_range(version, \"1.0.0\"::version, \"2.0.0\"::version, {\"include_lower\": false})",
-            IS_SV_STATS,
-            analyzer
+            IS_SV_STATS
         );
         assertThat(version.anyMatch(FilterExec.class::isInstance), is(false));
         assertThat(
@@ -897,14 +876,14 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
      * and NOT cannot be pushed.
      */
     public void testMvInRangeFloatBoundaryRecheck() {
-        var analyzer = makeAnalyzer("mapping-all-types.json");
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
         // 1.0000001 lies between 1.0f and Math.nextUp(1.0f); the float mapper rounds the lower bound, over-matching.
         String bound = "1.0000001";
-        var plan = plannerOptimizer.plan("from test | where mv_in_range(float, " + bound + ", 2.0)", IS_SV_STATS, analyzer);
+        var plan = planner.plan("from test | where mv_in_range(float, " + bound + ", 2.0)", IS_SV_STATS);
         assertThat(plan.anyMatch(FilterExec.class::isInstance), is(true));
         assertThat(pushedQuery(plan), is(not(nullValue())));
 
-        var notPlan = plannerOptimizer.plan("from test | where not mv_in_range(float, " + bound + ", 2.0)", IS_SV_STATS, analyzer);
+        var notPlan = planner.plan("from test | where not mv_in_range(float, " + bound + ", 2.0)", IS_SV_STATS);
         assertThat(notPlan.anyMatch(FilterExec.class::isInstance), is(true));
         assertThat(pushedQuery(notPlan), is(nullValue()));
     }
@@ -937,12 +916,12 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
         assertThat(plan.anyMatch(FilterExec.class::isInstance), is(false));
         assertThat(pushedQuery(plan).toString(), equalTo(unscore(rangeQuery("first_name").from("m", false)).toString()));
 
-        var analyzer = makeAnalyzer("mapping-all-types.json");
-        var ip = plannerOptimizer.plan("from test | where mv_greater(ip, \"1.1.1.1\"::ip)", IS_SV_STATS, analyzer);
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
+        var ip = planner.plan("from test | where mv_greater(ip, \"1.1.1.1\"::ip)", IS_SV_STATS);
         assertThat(ip.anyMatch(FilterExec.class::isInstance), is(false));
         assertThat(pushedQuery(ip).toString(), equalTo(unscore(rangeQuery("ip").from("1.1.1.1", false)).toString()));
 
-        var version = plannerOptimizer.plan("from test | where mv_greater(version, \"1.0.0\"::version)", IS_SV_STATS, analyzer);
+        var version = planner.plan("from test | where mv_greater(version, \"1.0.0\"::version)", IS_SV_STATS);
         assertThat(version.anyMatch(FilterExec.class::isInstance), is(false));
         assertThat(pushedQuery(version).toString(), equalTo(unscore(rangeQuery("version").from("1.0.0", false)).toString()));
     }
@@ -996,12 +975,12 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
         assertThat(plan.anyMatch(FilterExec.class::isInstance), is(false));
         assertThat(pushedQuery(plan).toString(), equalTo(unscore(rangeQuery("first_name").to("m", false)).toString()));
 
-        var analyzer = makeAnalyzer("mapping-all-types.json");
-        var ip = plannerOptimizer.plan("from test | where mv_less(ip, \"2.2.2.2\"::ip)", IS_SV_STATS, analyzer);
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
+        var ip = planner.plan("from test | where mv_less(ip, \"2.2.2.2\"::ip)", IS_SV_STATS);
         assertThat(ip.anyMatch(FilterExec.class::isInstance), is(false));
         assertThat(pushedQuery(ip).toString(), equalTo(unscore(rangeQuery("ip").to("2.2.2.2", false)).toString()));
 
-        var version = plannerOptimizer.plan("from test | where mv_less(version, \"2.0.0\"::version)", IS_SV_STATS, analyzer);
+        var version = planner.plan("from test | where mv_less(version, \"2.0.0\"::version)", IS_SV_STATS);
         assertThat(version.anyMatch(FilterExec.class::isInstance), is(false));
         assertThat(pushedQuery(version).toString(), equalTo(unscore(rangeQuery("version").to("2.0.0", false)).toString()));
     }
@@ -1033,15 +1012,15 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
      * integral types (see testMvGreaterNotPushdown); only the double family stays RECHECK and unpushed under NOT.
      */
     public void testMvGreaterNotExactBytesRefPushdown() {
-        var analyzer = makeAnalyzer("mapping-all-types.json");
-        var kw = plannerOptimizer.plan("from test | where not mv_greater(keyword, \"m\")", IS_SV_STATS, analyzer);
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
+        var kw = planner.plan("from test | where not mv_greater(keyword, \"m\")", IS_SV_STATS);
         assertThat(kw.anyMatch(FilterExec.class::isInstance), is(false));
         assertThat(
             pushedQuery(kw).toString(),
             equalTo(unscore(boolQuery().mustNot(unscore(rangeQuery("keyword").from("m", false)))).toString())
         );
 
-        var ip = plannerOptimizer.plan("from test | where not mv_greater(ip, \"1.1.1.1\"::ip)", IS_SV_STATS, analyzer);
+        var ip = planner.plan("from test | where not mv_greater(ip, \"1.1.1.1\"::ip)", IS_SV_STATS);
         assertThat(ip.anyMatch(FilterExec.class::isInstance), is(false));
         assertThat(
             pushedQuery(ip).toString(),
@@ -1051,9 +1030,9 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
 
     /** NOT of a RECHECK-typed (double-family) mv_greater is not pushed at all. */
     public void testMvGreaterNotRecheckTypeNotPushed() {
-        var analyzer = makeAnalyzer("mapping-all-types.json");
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
         for (var field : List.of("double", "float", "half_float", "scaled_float")) {
-            var plan = plannerOptimizer.plan("from test | where not mv_greater(" + field + ", 1.0)", IS_SV_STATS, analyzer);
+            var plan = planner.plan("from test | where not mv_greater(" + field + ", 1.0)", IS_SV_STATS);
             assertThat("NOT over " + field + " must retain the filter", plan.anyMatch(FilterExec.class::isInstance), is(true));
             assertThat("NOT over " + field + " must not push a range", pushedQuery(plan), is(nullValue()));
         }
@@ -1061,15 +1040,15 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
 
     /** NOT over exact byte-encoded types for mv_less pushes must_not(range). */
     public void testMvLessNotExactBytesRefPushdown() {
-        var analyzer = makeAnalyzer("mapping-all-types.json");
-        var kw = plannerOptimizer.plan("from test | where not mv_less(keyword, \"m\")", IS_SV_STATS, analyzer);
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
+        var kw = planner.plan("from test | where not mv_less(keyword, \"m\")", IS_SV_STATS);
         assertThat(kw.anyMatch(FilterExec.class::isInstance), is(false));
         assertThat(
             pushedQuery(kw).toString(),
             equalTo(unscore(boolQuery().mustNot(unscore(rangeQuery("keyword").to("m", false)))).toString())
         );
 
-        var ip = plannerOptimizer.plan("from test | where not mv_less(ip, \"2.2.2.2\"::ip)", IS_SV_STATS, analyzer);
+        var ip = planner.plan("from test | where not mv_less(ip, \"2.2.2.2\"::ip)", IS_SV_STATS);
         assertThat(ip.anyMatch(FilterExec.class::isInstance), is(false));
         assertThat(
             pushedQuery(ip).toString(),
@@ -1079,9 +1058,9 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
 
     /** NOT of a RECHECK-typed (double-family) mv_less is not pushed at all. */
     public void testMvLessNotRecheckTypeNotPushed() {
-        var analyzer = makeAnalyzer("mapping-all-types.json");
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
         for (var field : List.of("double", "float", "half_float", "scaled_float")) {
-            var plan = plannerOptimizer.plan("from test | where not mv_less(" + field + ", 1.0)", IS_SV_STATS, analyzer);
+            var plan = planner.plan("from test | where not mv_less(" + field + ", 1.0)", IS_SV_STATS);
             assertThat("NOT over " + field + " must retain the filter", plan.anyMatch(FilterExec.class::isInstance), is(true));
             assertThat("NOT over " + field + " must not push a range", pushedQuery(plan), is(nullValue()));
         }
@@ -1092,7 +1071,8 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
      * inclusive superset, and a zero lower bound is widened outward to -0.0.
      */
     public void testMvGreaterDoubleRecheckInclusiveSuperset() {
-        var plan = plannerOptimizer.plan("from test | where mv_greater(double, 0.0)", IS_SV_STATS, makeAnalyzer("mapping-all-types.json"));
+        var plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"))
+            .plan("from test | where mv_greater(double, 0.0)", IS_SV_STATS);
         assertThat(plan.anyMatch(FilterExec.class::isInstance), is(true));
         assertThat(pushedQuery(plan).toString(), equalTo(unscore(rangeQuery("double").from(-0.0, true)).toString()));
     }
@@ -1102,7 +1082,8 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
      * superset, and a zero upper bound stays +0.0 (widened outward on the less side).
      */
     public void testMvLessDoubleRecheckInclusiveSuperset() {
-        var plan = plannerOptimizer.plan("from test | where mv_less(double, 0.0)", IS_SV_STATS, makeAnalyzer("mapping-all-types.json"));
+        var plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"))
+            .plan("from test | where mv_less(double, 0.0)", IS_SV_STATS);
         assertThat(plan.anyMatch(FilterExec.class::isInstance), is(true));
         assertThat(pushedQuery(plan).toString(), equalTo(unscore(rangeQuery("double").to(0.0, true)).toString()));
     }
@@ -1575,7 +1556,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
      *       \_EsQueryExec[test], query[{"esql_single_value":{"field":"byte","next":{"match_all":{"boost":1.0}},...}}]
      */
     private EsQueryExec doTestOutOfRangeFilterPushdown(String query, Analyzer analyzer) {
-        var plan = plannerOptimizer.plan(query, EsqlTestUtils.TEST_SEARCH_STATS, analyzer);
+        var plan = plannerOptimizer.withAnalyzer(analyzer).plan(query, EsqlTestUtils.TEST_SEARCH_STATS);
 
         var limit = as(plan, LimitExec.class);
         var exchange = as(limit.child(), ExchangeExec.class);
@@ -1905,7 +1886,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
         Collection<DataType> fieldDataTypes,
         String queryFormat
     ) {
-        var analyzer = makeAnalyzer("mapping-all-types.json");
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
         // Check for every possible query data type
         for (DataType fieldDataType : fieldDataTypes) {
             if (DataType.UNDER_CONSTRUCTION.contains(fieldDataType) || fieldDataType == NULL) {
@@ -1918,7 +1899,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             var esqlQuery = String.format(Locale.ROOT, queryFormat, fieldName, queryValueProvider.apply(queryValue, fieldDataType));
 
             try {
-                var plan = plannerOptimizer.plan(esqlQuery, IS_SV_STATS, analyzer);
+                var plan = planner.plan(esqlQuery, IS_SV_STATS);
                 var limit = as(plan, LimitExec.class);
                 var exchange = as(limit.child(), ExchangeExec.class);
                 var project = as(exchange.child(), ProjectExec.class);
@@ -2041,8 +2022,8 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
                 {"k": 10, "min_candidates": 20, "rescore_oversample": 1.5, "similarity": 0.5, "boost": 2.0, "visit_percentage": 0.25})
             | limit 50
             """;
-        var analyzer = makeAnalyzer("mapping-all-types.json");
-        var plan = plannerOptimizer.plan(query, IS_SV_STATS, analyzer);
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
+        var plan = planner.plan(query, IS_SV_STATS);
 
         AtomicReference<String> planStr = new AtomicReference<>();
         plan.forEachDown(EsQueryExec.class, result -> planStr.set(result.query().toString()));
@@ -2065,8 +2046,8 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             | where KNN(dense_vector, [0.1, 0.2, 0.3])
             | limit 10
             """;
-        var analyzer = makeAnalyzer("mapping-all-types.json");
-        var plan = plannerOptimizer.plan(query, IS_SV_STATS, analyzer);
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
+        var plan = planner.plan(query, IS_SV_STATS);
 
         AtomicReference<String> planStr = new AtomicReference<>();
         plan.forEachDown(EsQueryExec.class, result -> planStr.set(result.query().toString()));
@@ -2081,8 +2062,8 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             | where KNN(dense_vector, [0.1, 0.2, 0.3], {"k": 20})
             | limit 10
             """;
-        var analyzer = makeAnalyzer("mapping-all-types.json");
-        var plan = plannerOptimizer.plan(query, IS_SV_STATS, analyzer);
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
+        var plan = planner.plan(query, IS_SV_STATS);
 
         AtomicReference<String> planStr = new AtomicReference<>();
         plan.forEachDown(EsQueryExec.class, result -> planStr.set(result.query().toString()));
@@ -2215,7 +2196,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             from test
             | where %s
             """, testCase.esqlQuery());
-        var plan = plannerOptimizer.plan(query, IS_SV_STATS, makeAnalyzer("mapping-all-types.json"));
+        var plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, IS_SV_STATS);
 
         var limit = as(plan, LimitExec.class);
         var exchange = as(limit.child(), ExchangeExec.class);
@@ -2232,8 +2213,8 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             from test
             | where %s and cidr_match(ip, "127.0.0.1/32")
             """, testCase.esqlQuery());
-        var analyzer = makeAnalyzer("mapping-all-types.json");
-        var plan = plannerOptimizer.plan(queryText, IS_SV_STATS, analyzer);
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
+        var plan = planner.plan(queryText, IS_SV_STATS);
 
         var limit = as(plan, LimitExec.class);
         var exchange = as(limit.child(), ExchangeExec.class);
@@ -2254,8 +2235,8 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             from test
             | where %s and integer > 10010
             """, testCase.esqlQuery());
-        var analyzer = makeAnalyzer("mapping-all-types.json");
-        var plan = plannerOptimizer.plan(queryText, IS_SV_STATS, analyzer);
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
+        var plan = planner.plan(queryText, IS_SV_STATS);
 
         var limit = as(plan, LimitExec.class);
         var exchange = as(limit.child(), ExchangeExec.class);
@@ -2278,8 +2259,8 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             from test
             | where %s and %s
             """, testCase.esqlQuery(), second.esqlQuery());
-        var analyzer = makeAnalyzer("mapping-all-types.json");
-        var plan = plannerOptimizer.plan(queryText, IS_SV_STATS, analyzer);
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
+        var plan = planner.plan(queryText, IS_SV_STATS);
 
         var limit = as(plan, LimitExec.class);
         var exchange = as(limit.child(), ExchangeExec.class);
@@ -2300,8 +2281,8 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             | where %s
             | where integer > 10010
             """, testCase.esqlQuery());
-        var analyzer = makeAnalyzer("mapping-all-types.json");
-        var plan = plannerOptimizer.plan(queryText, IS_SV_STATS, analyzer);
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
+        var plan = planner.plan(queryText, IS_SV_STATS);
 
         var limit = as(plan, LimitExec.class);
         var exchange = as(limit.child(), ExchangeExec.class);
@@ -2322,7 +2303,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             from test
             | where %s and length(text) > 10
             """, testCase.esqlQuery());
-        var plan = plannerOptimizer.plan(query, IS_SV_STATS, makeAnalyzer("mapping-all-types.json"));
+        var plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, IS_SV_STATS);
 
         var limit = as(plan, LimitExec.class);
         var exchange = as(limit.child(), ExchangeExec.class);
@@ -2341,7 +2322,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             from test metadata _score
             | where %s and integer > 10000
             """, testCase.esqlQuery());
-        var plan = plannerOptimizer.plan(query, IS_SV_STATS, makeAnalyzer("mapping-all-types.json"));
+        var plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, IS_SV_STATS);
 
         var limit = as(plan, LimitExec.class);
         var exchange = as(limit.child(), ExchangeExec.class);
@@ -2359,7 +2340,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             from test
             | where %s or length(text) > 10
             """, testCase.esqlQuery());
-        var plan = plannerOptimizer.plan(query, IS_SV_STATS, makeAnalyzer("mapping-all-types.json"));
+        var plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, IS_SV_STATS);
 
         var limit = as(plan, LimitExec.class);
         var exchange = as(limit.child(), ExchangeExec.class);
@@ -2379,7 +2360,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             from test
             | where %s or integer > 10000
             """, testCase.esqlQuery());
-        var plan = plannerOptimizer.plan(query, IS_SV_STATS, makeAnalyzer("mapping-all-types.json"));
+        var plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, IS_SV_STATS);
 
         var limit = as(plan, LimitExec.class);
         var exchange = as(limit.child(), ExchangeExec.class);
@@ -2414,7 +2395,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             | eval description = concat("integer: ", to_str(integer), ", text: ", text, " ", keyword)
             | where %s
             """, testCase.esqlQuery(), second.esqlQuery(), third.esqlQuery());
-        var plan = plannerOptimizer.plan(query, IS_SV_STATS, makeAnalyzer("mapping-all-types.json"));
+        var plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, IS_SV_STATS);
 
         var eval = as(plan, EvalExec.class);
         var topNExec = as(eval.child(), TopNExec.class);
@@ -2440,7 +2421,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             | where (%s or %s) and %s
             | sort integer
             """, testCase.esqlQuery(), second.esqlQuery(), third.esqlQuery());
-        var plan = plannerOptimizer.plan(query, IS_SV_STATS, makeAnalyzer("mapping-all-types.json"));
+        var plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, IS_SV_STATS);
         var topNExec = as(plan, TopNExec.class);
         var exchange = as(topNExec.child(), ExchangeExec.class);
         var project = as(exchange.child(), ProjectExec.class);
@@ -2460,7 +2441,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             | where (%s or %s) and length(keyword) > 5
             | sort integer
             """, testCase.esqlQuery(), second.esqlQuery());
-        var plan = plannerOptimizer.plan(query, IS_SV_STATS, makeAnalyzer("mapping-all-types.json"));
+        var plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, IS_SV_STATS);
         var topNExec = as(plan, TopNExec.class);
         var exchange = as(topNExec.child(), ExchangeExec.class);
         var project = as(exchange.child(), ProjectExec.class);
@@ -2479,7 +2460,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             from test
             | stats c = count(*) where %s
             """, testCase.esqlQuery());
-        var plan = plannerOptimizer.plan(query, IS_SV_STATS, makeAnalyzer("mapping-all-types.json"));
+        var plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, IS_SV_STATS);
 
         var limit = as(plan, LimitExec.class);
         var agg = as(limit.child(), AggregateExec.class);
@@ -2495,7 +2476,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             | where length(keyword) > 10
             | stats c = count(*) where %s
             """, testCase.esqlQuery());
-        var plan = plannerOptimizer.plan(query, IS_SV_STATS, makeAnalyzer("mapping-all-types.json"));
+        var plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, IS_SV_STATS);
 
         var limit = as(plan, LimitExec.class);
         var agg = as(limit.child(), AggregateExec.class);
@@ -2516,7 +2497,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             from test
             | stats c = count(*) where %s, d = count(*) where %s
             """, testCase.esqlQuery(), second.esqlQuery());
-        var plan = plannerOptimizer.plan(query, IS_SV_STATS, makeAnalyzer("mapping-all-types.json"));
+        var plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, IS_SV_STATS);
 
         var limit = as(plan, LimitExec.class);
         var agg = as(limit.child(), AggregateExec.class);
@@ -2537,9 +2518,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             from test
             | stats count(*) where %s by keyword
             """, testCase.esqlQuery());
-        var analyzer = makeAnalyzer("mapping-default.json");
-        var plannerOptimizer = new TestPlannerOptimizer(config, analyzer);
-        var plan = plannerOptimizer.plan(query, IS_SV_STATS, makeAnalyzer("mapping-all-types.json"));
+        var plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, IS_SV_STATS);
 
         var limit = as(plan, LimitExec.class);
         var agg = as(limit.child(), AggregateExec.class);
@@ -2561,7 +2540,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             from test
             | where knn(dense_vector, [0, 1, 2]) and integer > 10
             """;
-        var plan = plannerOptimizer.plan(query, IS_SV_STATS, makeAnalyzer("mapping-all-types.json"));
+        var plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, IS_SV_STATS);
 
         var limit = as(plan, LimitExec.class);
         var exchange = as(limit.child(), ExchangeExec.class);
@@ -2594,7 +2573,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             | where integer > 10
             | where keyword == "test"
             """;
-        var plan = plannerOptimizer.plan(query, IS_SV_STATS, makeAnalyzer("mapping-all-types.json"));
+        var plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, IS_SV_STATS);
 
         var limit = as(plan, LimitExec.class);
         var exchange = as(limit.child(), ExchangeExec.class);
@@ -2627,7 +2606,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             from test
             | where knn(dense_vector, [0, 1, 2]) and integer > 10
             """;
-        var plan = plannerOptimizer.plan(query, IS_SV_STATS, makeAnalyzer("mapping-all-types.json"));
+        var plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, IS_SV_STATS);
 
         var limit = as(plan, LimitExec.class);
         var exchange = as(limit.child(), ExchangeExec.class);
@@ -2663,7 +2642,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             from test
             | where knn(dense_vector, [0, 1, 2]) and NOT integer > 10
             """;
-        var plan = plannerOptimizer.plan(query, IS_SV_STATS, makeAnalyzer("mapping-all-types.json"));
+        var plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, IS_SV_STATS);
 
         var limit = as(plan, LimitExec.class);
         var exchange = as(limit.child(), ExchangeExec.class);
@@ -2699,7 +2678,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             from test
             | where knn(dense_vector, [0, 1, 2]) or integer > 10
             """;
-        var plan = plannerOptimizer.plan(query, IS_SV_STATS, makeAnalyzer("mapping-all-types.json"));
+        var plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, IS_SV_STATS);
 
         var limit = as(plan, LimitExec.class);
         var exchange = as(limit.child(), ExchangeExec.class);
@@ -2734,7 +2713,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             from test
             | where ((knn(dense_vector, [0, 1, 2]) AND integer > 10) and ((keyword == "test") or length(text) > 10))
             """;
-        var plan = plannerOptimizer.plan(query, IS_SV_STATS, makeAnalyzer("mapping-all-types.json"));
+        var plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, IS_SV_STATS);
 
         var limit = as(plan, LimitExec.class);
         var exchange = as(limit.child(), ExchangeExec.class);
@@ -2767,7 +2746,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             | where ((knn(dense_vector, [0, 1, 2]) or NOT integer > 10)
               and NOT ((keyword == "test") or knn(dense_vector, [4, 5, 6])))
             """;
-        var plan = plannerOptimizer.plan(query, IS_SV_STATS, makeAnalyzer("mapping-all-types.json"));
+        var plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, IS_SV_STATS);
 
         var limit = as(plan, LimitExec.class);
         var exchange = as(limit.child(), ExchangeExec.class);
@@ -2814,7 +2793,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             from test
             | where ((knn(dense_vector, [0, 1, 2]) or integer > 10) and ((keyword == "test") or knn(dense_vector, [4, 5, 6])))
             """;
-        var plan = plannerOptimizer.plan(query, IS_SV_STATS, makeAnalyzer("mapping-all-types.json"));
+        var plan = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, IS_SV_STATS);
 
         var limit = as(plan, LimitExec.class);
         var exchange = as(limit.child(), ExchangeExec.class);
@@ -2886,8 +2865,8 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             from test
             | where `constant_keyword-foo` == "foo"
             """;
-        var analyzer = makeAnalyzer("mapping-all-types.json");
-        var plan = plannerOptimizer.plan(queryText, CONSTANT_K_STATS, analyzer);
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
+        var plan = planner.plan(queryText, CONSTANT_K_STATS);
 
         var limit = as(plan, LimitExec.class);
         var exchange = as(limit.child(), ExchangeExec.class);
@@ -2912,8 +2891,8 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             from test
             | where `constant_keyword-foo` == "non-matching"
             """;
-        var analyzer = makeAnalyzer("mapping-all-types.json");
-        var plan = plannerOptimizer.plan(queryText, CONSTANT_K_STATS, analyzer);
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
+        var plan = planner.plan(queryText, CONSTANT_K_STATS);
 
         var limit = as(plan, LimitExec.class);
         var exchange = as(limit.child(), ExchangeExec.class);
@@ -2937,8 +2916,8 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             | mv_expand `constant_keyword-foo`
             | where `constant_keyword-foo` == "foo"
             """;
-        var analyzer = makeAnalyzer("mapping-all-types.json");
-        var plan = plannerOptimizer.plan(queryText, CONSTANT_K_STATS, analyzer);
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
+        var plan = planner.plan(queryText, CONSTANT_K_STATS);
 
         var limit = as(plan, LimitExec.class);
         var exchange = as(limit.child(), ExchangeExec.class);
@@ -2965,8 +2944,8 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             | dissect `constant_keyword-foo` "%{bar}"
             | where `constant_keyword-foo` == "foo"
             """;
-        var analyzer = makeAnalyzer("mapping-all-types.json");
-        var plan = plannerOptimizer.plan(queryText, CONSTANT_K_STATS, analyzer);
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
+        var plan = planner.plan(queryText, CONSTANT_K_STATS);
 
         var dissect = as(plan, DissectExec.class);
         var limit = as(dissect.child(), LimitExec.class);
@@ -2984,8 +2963,8 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             | uri_parts u = `constant_keyword-foo`
             | WHERE `constant_keyword-foo` == "foo"
             """;
-        var analyzer = makeAnalyzer("mapping-all-types.json");
-        var plan = plannerOptimizer.plan(query, CONSTANT_K_STATS, analyzer);
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
+        var plan = planner.plan(query, CONSTANT_K_STATS);
 
         var uriParts = as(plan, UriPartsExec.class);
         var limit = as(uriParts.child(), LimitExec.class);
@@ -3003,8 +2982,8 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             | registered_domain rd = `constant_keyword-foo`
             | WHERE `constant_keyword-foo` == "foo"
             """;
-        var analyzer = makeAnalyzer("mapping-all-types.json");
-        var plan = plannerOptimizer.plan(query, CONSTANT_K_STATS, analyzer);
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
+        var plan = planner.plan(query, CONSTANT_K_STATS);
 
         var registeredDomain = as(plan, RegisteredDomainExec.class);
         var limit = as(registeredDomain.child(), LimitExec.class);
@@ -3343,11 +3322,8 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
     }
 
     public void testSinglePassRateOnSingleIndex() {
-        var plan = plannerOptimizerTimeSeries.plan(
-            "TS k8s | STATS sum(rate(network.total_bytes_in)) BY pod, TBUCKET(5 minute)",
-            EsqlTestUtils.TEST_SEARCH_STATS,
-            metricsAnalyzerAt(TransportVersion.current()).buildAnalyzer()
-        );
+        var plan = plannerOptimizerTimeSeries.withAnalyzer(metricsAnalyzerAt(TransportVersion.current()).buildAnalyzer())
+            .plan("TS k8s | STATS sum(rate(network.total_bytes_in)) BY pod, TBUCKET(5 minute)", EsqlTestUtils.TEST_SEARCH_STATS);
         var timeSeriesAggs = plan.collect(TimeSeriesAggregateExec.class);
         assertThat(timeSeriesAggs, hasSize(1));
         assertThat(timeSeriesAggs.getFirst().getMode(), equalTo(AggregatorMode.SINGLE));
@@ -3409,7 +3385,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
                 EsqlFlags.withTimeSeriesReducePerIndex(flagEnabled)
             )
         );
-        return new TestPlannerOptimizer(configuration, analyzer, optimizer).plan(query, EsqlTestUtils.TEST_SEARCH_STATS, analyzer);
+        return new TestPlannerOptimizer(configuration, analyzer, optimizer).plan(query, EsqlTestUtils.TEST_SEARCH_STATS);
     }
 
     public void testDisableSinglePassWindowedAggregations() {
@@ -3424,7 +3400,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
             var configuration = new ConfigurationBuilder(EsqlTestUtils.configuration(QueryPragmas.EMPTY)).resolvedSettings(resolvedSettings)
                 .build();
             var analyzer = metricsAnalyzerAt(TransportVersion.current()).buildAnalyzer();
-            var plan = new TestPlannerOptimizer(configuration, analyzer).plan(query, EsqlTestUtils.TEST_SEARCH_STATS, analyzer);
+            var plan = new TestPlannerOptimizer(configuration, analyzer).plan(query, EsqlTestUtils.TEST_SEARCH_STATS);
             var timeSeriesAggs = plan.collect(TimeSeriesAggregateExec.class);
             assertThat(timeSeriesAggs, hasSize(greaterThanOrEqualTo(1)));
             assertFalse(timeSeriesAggs.stream().anyMatch(agg -> agg.getMode() == AggregatorMode.SINGLE));
@@ -3436,8 +3412,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
         var analyzer = metricsAnalyzerAt(TransportVersion.current()).buildAnalyzer();
         var plan = new TestPlannerOptimizer(configuration, analyzer).plan(
             "TS k8s | STATS sum(rate(network.total_bytes_in)) BY pod, TBUCKET(5 minute)",
-            EsqlTestUtils.TEST_SEARCH_STATS,
-            analyzer
+            EsqlTestUtils.TEST_SEARCH_STATS
         );
         var timeSeriesAggs = plan.collect(TimeSeriesAggregateExec.class);
         assertThat(timeSeriesAggs, hasSize(greaterThanOrEqualTo(1)));
@@ -3445,11 +3420,8 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
     }
 
     public void testRateOverWindowIsNotSinglePass() {
-        var plan = plannerOptimizerTimeSeries.plan(
-            "TS k8s | STATS sum(rate(network.total_bytes_in, 10 minute)) BY TBUCKET(5 minute)",
-            EsqlTestUtils.TEST_SEARCH_STATS,
-            metricsAnalyzerAt(TransportVersion.current()).buildAnalyzer()
-        );
+        var plan = plannerOptimizerTimeSeries.withAnalyzer(metricsAnalyzerAt(TransportVersion.current()).buildAnalyzer())
+            .plan("TS k8s | STATS sum(rate(network.total_bytes_in, 10 minute)) BY TBUCKET(5 minute)", EsqlTestUtils.TEST_SEARCH_STATS);
         var timeSeriesAggs = plan.collect(TimeSeriesAggregateExec.class);
         assertThat(timeSeriesAggs, hasSize(greaterThanOrEqualTo(1)));
         assertThat(timeSeriesAggs.stream().anyMatch(agg -> agg.getMode() == AggregatorMode.SINGLE), equalTo(false));
@@ -3457,11 +3429,8 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
 
     public void testTranslateMetricsGroupedByTwoDimension() {
         var query = "TS k8s | STATS sum(rate(network.total_bytes_in)) BY cluster, pod";
-        var plan = plannerOptimizerTimeSeries.plan(
-            query,
-            EsqlTestUtils.TEST_SEARCH_STATS,
-            metricsAnalyzerAt(DimensionValues.DIMENSION_VALUES_VERSION).buildAnalyzer()
-        );
+        var plan = plannerOptimizerTimeSeries.withAnalyzer(metricsAnalyzerAt(DimensionValues.DIMENSION_VALUES_VERSION).buildAnalyzer())
+            .plan(query, EsqlTestUtils.TEST_SEARCH_STATS);
         var project = as(plan, ProjectExec.class);
         var limit = as(project.child(), LimitExec.class);
         var unpack = as(limit.child(), UnpackDimsExec.class);
@@ -3492,11 +3461,8 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
      */
     public void testTimeSeriesMetadataReadOncePerSeries() {
         assumeTrue("requires WITHOUT grouping", EsqlCapabilities.Cap.ESQL_WITHOUT_GROUPING.isEnabled());
-        var plan = plannerOptimizerTimeSeries.plan(
-            "TS k8s | STATS avg_cost = AVG(network.cost) BY WITHOUT(pod, region)",
-            EsqlTestUtils.TEST_SEARCH_STATS,
-            metricsAnalyzerAt(TransportVersion.current()).buildAnalyzer()
-        );
+        var plan = plannerOptimizerTimeSeries.withAnalyzer(metricsAnalyzerAt(TransportVersion.current()).buildAnalyzer())
+            .plan("TS k8s | STATS avg_cost = AVG(network.cost) BY WITHOUT(pod, region)", EsqlTestUtils.TEST_SEARCH_STATS);
         var readDims = plan.collect(ReadDimsExec.class);
         assertThat(readDims, hasSize(1));
         assertThat(readDims.getFirst().dims().getFirst(), instanceOf(TimeSeriesMetadataAttribute.class));
@@ -3550,7 +3516,8 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
     public void testTranslateMetricsGroupedBySameDimensionTwice() {
         var query = "TS k8s | STATS sum(rate(network.total_bytes_in)) BY cluster, c2 = cluster, pod";
         for (TransportVersion version : List.of(DimensionValues.DIMENSION_VALUES_VERSION, PackDimsAgg.PACK_DIMS_AGG_VERSION)) {
-            var plan = plannerOptimizerTimeSeries.plan(query, EsqlTestUtils.TEST_SEARCH_STATS, metricsAnalyzerAt(version).buildAnalyzer());
+            var plan = plannerOptimizerTimeSeries.withAnalyzer(metricsAnalyzerAt(version).buildAnalyzer())
+                .plan(query, EsqlTestUtils.TEST_SEARCH_STATS);
             List<ReadDimsExec> readDims = new ArrayList<>();
             plan.forEachDown(ReadDimsExec.class, readDims::add);
             assertThat(readDims, hasSize(1));
@@ -3567,11 +3534,8 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
      */
     public void testNonMultipleWindowInsertsPartialAggregate() {
         var query = "TS k8s | STATS sum(rate(network.total_bytes_in, 7 minute)) BY TBUCKET(5 minute)";
-        var plan = plannerOptimizerTimeSeries.plan(
-            query,
-            EsqlTestUtils.TEST_SEARCH_STATS,
-            metricsAnalyzerAt(DimensionValues.DIMENSION_VALUES_VERSION).buildAnalyzer()
-        );
+        var plan = plannerOptimizerTimeSeries.withAnalyzer(metricsAnalyzerAt(DimensionValues.DIMENSION_VALUES_VERSION).buildAnalyzer())
+            .plan(query, EsqlTestUtils.TEST_SEARCH_STATS);
         List<TimeSeriesAggregateExec> tsAggs = new ArrayList<>();
         plan.forEachDown(TimeSeriesAggregateExec.class, tsAggs::add);
         assertThat(tsAggs, hasSize(2));
@@ -3613,11 +3577,8 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
      * show two different hops.
      */
     public void testInsertPartialWindowAggregatesKeepsTheIdentityOfTheExchange() {
-        var analyzer = metricsAnalyzerAt(DimensionValues.DIMENSION_VALUES_VERSION).buildAnalyzer();
-        PhysicalPlan before = plannerOptimizerTimeSeries.physicalPlan(
-            "TS k8s | STATS sum(rate(network.total_bytes_in, 7 minute)) BY TBUCKET(5 minute)",
-            analyzer
-        );
+        var planner = plannerOptimizerTimeSeries.withAnalyzer(metricsAnalyzerAt(DimensionValues.DIMENSION_VALUES_VERSION).buildAnalyzer());
+        PhysicalPlan before = planner.physicalPlan("TS k8s | STATS sum(rate(network.total_bytes_in, 7 minute)) BY TBUCKET(5 minute)");
         PhysicalPlan after = new InsertPartialWindowAggregates().apply(before);
 
         List<ExchangeExec> exchangesBefore = new ArrayList<>();
@@ -3641,11 +3602,8 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
         var query = "TS k8s"
             + " | STATS sum(rate(network.total_bytes_in, 7 minute)), avg(rate(network.total_bytes_in, 12 minute))"
             + " BY TBUCKET(5 minute)";
-        var plan = plannerOptimizerTimeSeries.plan(
-            query,
-            EsqlTestUtils.TEST_SEARCH_STATS,
-            metricsAnalyzerAt(DimensionValues.DIMENSION_VALUES_VERSION).buildAnalyzer()
-        );
+        var plan = plannerOptimizerTimeSeries.withAnalyzer(metricsAnalyzerAt(DimensionValues.DIMENSION_VALUES_VERSION).buildAnalyzer())
+            .plan(query, EsqlTestUtils.TEST_SEARCH_STATS);
         List<TimeSeriesAggregateExec> tsAggs = new ArrayList<>();
         plan.forEachDown(TimeSeriesAggregateExec.class, tsAggs::add);
         assertThat(tsAggs, hasSize(2));
@@ -3686,11 +3644,8 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
         var query = "TS k8s"
             + " | STATS min(max_over_time(network.bytes_in, 2 minute)), avg(max_over_time(network.bytes_in, 7 minute))"
             + " BY TBUCKET(5 minute)";
-        var plan = plannerOptimizerTimeSeries.plan(
-            query,
-            EsqlTestUtils.TEST_SEARCH_STATS,
-            metricsAnalyzerAt(DimensionValues.DIMENSION_VALUES_VERSION).buildAnalyzer()
-        );
+        var plan = plannerOptimizerTimeSeries.withAnalyzer(metricsAnalyzerAt(DimensionValues.DIMENSION_VALUES_VERSION).buildAnalyzer())
+            .plan(query, EsqlTestUtils.TEST_SEARCH_STATS);
         List<TimeSeriesAggregateExec> tsAggs = new ArrayList<>();
         plan.forEachDown(TimeSeriesAggregateExec.class, tsAggs::add);
         assertThat(tsAggs, hasSize(2));
@@ -3722,11 +3677,8 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
      */
     public void testNonMultipleWindowWithFilteredAggregate() {
         var query = "TS k8s" + " | STATS sum(rate(network.total_bytes_in, 7 minute)) WHERE pod == \"one\"" + " BY TBUCKET(5 minute)";
-        var plan = plannerOptimizerTimeSeries.plan(
-            query,
-            EsqlTestUtils.TEST_SEARCH_STATS,
-            metricsAnalyzerAt(DimensionValues.DIMENSION_VALUES_VERSION).buildAnalyzer()
-        );
+        var plan = plannerOptimizerTimeSeries.withAnalyzer(metricsAnalyzerAt(DimensionValues.DIMENSION_VALUES_VERSION).buildAnalyzer())
+            .plan(query, EsqlTestUtils.TEST_SEARCH_STATS);
         List<TimeSeriesAggregateExec> tsAggs = new ArrayList<>();
         plan.forEachDown(TimeSeriesAggregateExec.class, tsAggs::add);
         assertThat(tsAggs, hasSize(2));
@@ -3759,11 +3711,8 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
      */
     public void testExactMultipleWindowPlansNoPartialAggregate() {
         var query = "TS k8s | STATS sum(rate(network.total_bytes_in, 10 minute)) BY TBUCKET(5 minute)";
-        var plan = plannerOptimizerTimeSeries.plan(
-            query,
-            EsqlTestUtils.TEST_SEARCH_STATS,
-            metricsAnalyzerAt(DimensionValues.DIMENSION_VALUES_VERSION).buildAnalyzer()
-        );
+        var plan = plannerOptimizerTimeSeries.withAnalyzer(metricsAnalyzerAt(DimensionValues.DIMENSION_VALUES_VERSION).buildAnalyzer())
+            .plan(query, EsqlTestUtils.TEST_SEARCH_STATS);
         List<TimeSeriesAggregateExec> tsAggs = new ArrayList<>();
         plan.forEachDown(TimeSeriesAggregateExec.class, tsAggs::add);
         assertThat(tsAggs, hasSize(2));
@@ -4059,7 +4008,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
                 var configuration = EsqlTestUtils.configuration(
                     new QueryPragmas(Settings.builder().put("field_extract_preference", preference).build())
                 );
-                var plan = new TestPlannerOptimizer(configuration, analyzer).plan(query, exactMinMaxStats(true, 1L, 2L), analyzer);
+                var plan = new TestPlannerOptimizer(configuration, analyzer).plan(query, exactMinMaxStats(true, 1L, 2L));
                 assertThat(query + " " + preference, plan.anyMatch(LocalSourceExec.class::isInstance), is(preference.equals("none")));
             }
         }
@@ -4241,10 +4190,10 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
      */
     public void testRangeWithinDateRangeFieldPushdown() {
         assumeTrue("requires DATE_RANGE_FIELD_TYPE_V6", EsqlCapabilities.Cap.DATE_RANGE_FIELD_TYPE_V6.isEnabled());
-        var plan = plannerOptimizer.plan("""
+        var plan = plannerOptimizer.withAnalyzer(mvDecadesAnalyzer()).plan("""
             FROM mv_decades
             | WHERE range_within(date_range, TO_DATE_RANGE("1960-01-01..1970-01-01"))
-            """, EsqlTestUtils.TEST_SEARCH_STATS, mvDecadesAnalyzer());
+            """, EsqlTestUtils.TEST_SEARCH_STATS);
 
         assertThat(plan.anyMatch(FilterExec.class::isInstance), is(true));
 
@@ -4268,10 +4217,10 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
      */
     public void testRangeWithinDateFieldPushdown() {
         assumeTrue("requires DATE_RANGE_FIELD_TYPE_V6", EsqlCapabilities.Cap.DATE_RANGE_FIELD_TYPE_V6.isEnabled());
-        var plan = plannerOptimizer.plan("""
+        var plan = plannerOptimizer.withAnalyzer(mvDecadesAnalyzer()).plan("""
             FROM mv_decades
             | WHERE range_within(event_dates, TO_DATE_RANGE("1960-01-01..1970-01-01"))
-            """, EsqlTestUtils.TEST_SEARCH_STATS, mvDecadesAnalyzer());
+            """, EsqlTestUtils.TEST_SEARCH_STATS);
 
         assertThat(plan.anyMatch(FilterExec.class::isInstance), is(true));
 
@@ -4294,10 +4243,10 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
      */
     public void testRangeIntersectsDateRangeFieldPushdown() {
         assumeTrue("requires DATE_RANGE_FIELD_TYPE_V6", EsqlCapabilities.Cap.DATE_RANGE_FIELD_TYPE_V6.isEnabled());
-        var plan = plannerOptimizer.plan("""
+        var plan = plannerOptimizer.withAnalyzer(mvDecadesAnalyzer()).plan("""
             FROM mv_decades
             | WHERE range_intersects(date_range, TO_DATE_RANGE("1960-01-01..1970-01-01"))
-            """, EsqlTestUtils.TEST_SEARCH_STATS, mvDecadesAnalyzer());
+            """, EsqlTestUtils.TEST_SEARCH_STATS);
 
         assertThat(plan.anyMatch(FilterExec.class::isInstance), is(true));
 
@@ -4321,10 +4270,10 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
      */
     public void testRangeIntersectsDateFieldPushdown() {
         assumeTrue("requires DATE_RANGE_FIELD_TYPE_V6", EsqlCapabilities.Cap.DATE_RANGE_FIELD_TYPE_V6.isEnabled());
-        var plan = plannerOptimizer.plan("""
+        var plan = plannerOptimizer.withAnalyzer(mvDecadesAnalyzer()).plan("""
             FROM mv_decades
             | WHERE range_intersects(event_dates, TO_DATE_RANGE("1960-01-01..1970-01-01"))
-            """, EsqlTestUtils.TEST_SEARCH_STATS, mvDecadesAnalyzer());
+            """, EsqlTestUtils.TEST_SEARCH_STATS);
 
         assertThat(plan.anyMatch(FilterExec.class::isInstance), is(true));
 
@@ -4348,10 +4297,10 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
      */
     public void testRangeContainsDateRangeFieldPushdown() {
         assumeTrue("requires DATE_RANGE_FIELD_TYPE_V6", EsqlCapabilities.Cap.DATE_RANGE_FIELD_TYPE_V6.isEnabled());
-        var plan = plannerOptimizer.plan("""
+        var plan = plannerOptimizer.withAnalyzer(mvDecadesAnalyzer()).plan("""
             FROM mv_decades
             | WHERE range_contains(date_range, TO_DATETIME("1965-06-01T00:00:00.000Z"))
-            """, EsqlTestUtils.TEST_SEARCH_STATS, mvDecadesAnalyzer());
+            """, EsqlTestUtils.TEST_SEARCH_STATS);
 
         assertThat(plan.anyMatch(FilterExec.class::isInstance), is(true));
 

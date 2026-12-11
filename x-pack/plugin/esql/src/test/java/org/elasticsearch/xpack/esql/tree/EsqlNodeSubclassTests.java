@@ -70,6 +70,7 @@ import org.elasticsearch.xpack.esql.into.IntoOptions;
 import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.CompoundOutputEval;
+import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.Dissect;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
@@ -895,7 +896,10 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
                 args[i] = nodeCtorArgs[i] == nodeCtorArgs[changedArgOffset] ? changedArgValue : nodeCtorArgs[i];
             }
 
-            T reflectionTransformed = ctor.newInstance(args);
+            T reflectionTransformed = node instanceof Dedup && changedArgValue instanceof LogicalPlan newChild
+                // DEDUP's keys are the columns of its child, so replacing the child derives them again.
+                ? subclass.cast(new Dedup(node.source(), newChild))
+                : ctor.newInstance(args);
             assertEquals(reflectionTransformed, transformed);
         }
     }

@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.qa.gcs;
 
 import fixture.gcs.GoogleCloudStorageHttpFixture;
+import fixture.gcs.GoogleCloudStorageHttpHandler.ListFieldsMode;
 import fixture.gcs.TestUtils;
 
 import com.google.auth.oauth2.ServiceAccountCredentials;
@@ -40,7 +41,12 @@ public class GcsStorageObjectIT extends ESTestCase {
     private static final String TOKEN = "test-token";
 
     @ClassRule
-    public static GoogleCloudStorageHttpFixture gcsFixture = new GoogleCloudStorageHttpFixture(true, BUCKET, TOKEN);
+    public static GoogleCloudStorageHttpFixture gcsFixture = new GoogleCloudStorageHttpFixture(
+        true,
+        BUCKET,
+        TOKEN,
+        ListFieldsMode.OPTIONAL
+    );
 
     private static GcsStorageProvider provider;
     private static Storage storage;

@@ -1,0 +1,91 @@
+---
+setup:
+  - requires:
+      cluster_features: [ "mapper.typed_pattern_text" ]
+      reason: "typed_pattern_text field type"
+
+  - do:
+      indices.create:
+        index: test
+        body:
+          settings:
+            index:
+              mode: logsdb
+          mappings:
+            properties:
+              "@timestamp":
+                type: date
+              id:
+                type: integer
+              message:
+                type: typed_pattern_text
+
+  - do:
+      bulk:
+        index: test
+        refresh: true
+        body:
+          - { "index": { "_id": "1" } }
+          - { "id": 1, "@timestamp": "2008-11-09T20:36:15Z", "message": { "message": "081109 203615 148 INFO dfs.DataNode$PacketResponder: PacketResponder 1 for block blk_38865049064139660 terminating", "id": "70ckWnd5rMM", "spans": "AA1UAQNJNAFJDxFJ", "values": "AYDYtaG468eEIg6oAgKYrqu6zOOJigE=" } }
+          - { "index": { "_id": "2" } }
+          - { "id": 2, "@timestamp": "2020-01-01T00:00:00Z", "message": "a plain 007 string" }
+
+---
+"message is rebuilt from the typed sub-fields":
+  - do:
+      get:
+        index: test
+        id: "1"
+  - match: { _source.message: "2008-11-09T20:36:15Z 148 INFO dfs.DataNode$PacketResponder: PacketResponder 1 for block blk_38865049064139660 terminating" }
+
+  - do:
+      get:
+        index: test
+        id: "2"
+  - match: { _source.message: "a plain 007 string" }
+
+---
+"ES|QL reads the message and its sub-fields":
+  - do:
+      esql.query:
+        body:
+          query: 'FROM test | SORT id | KEEP message, message.template, message.template_id, message.a.i1, message.a.i3 | LIMIT 10'
+
+  - match: { columns.0.type: "text" }
+  - match: { columns.1.type: "keyword" }
+  - match: { columns.2.type: "keyword" }
+  - match: { columns.3.type: "long" }
+  - match: { columns.4.type: "long" }
+  - length: { values: 2 }
+  - match: { values.0.0: "2008-11-09T20:36:15Z 148 INFO dfs.DataNode$PacketResponder: PacketResponder 1 for block blk_38865049064139660 terminating" }
+  - match: { values.0.1: "%t %I INFO dfs.DataNode$PacketResponder: PacketResponder %I for block blk_%I terminating" }
+  - match: { values.0.2: "70ckWnd5rMM" }
+  - match: { values.0.3: 148 }
+  - match: { values.0.4: 38865049064139660 }
+  - match: { values.1.0: "a plain 007 string" }
+  - match: { values.1.1: null }
+
+---
+"ES|QL filters on the message and on a slot":
+  - do:
+      esql.query:
+        body:
+          query: 'FROM test | WHERE message LIKE "*PacketResponder 1 *" | KEEP id | LIMIT 10'
+  - length: { values: 1 }
+  - match: { values.0.0: 1 }
+
+  - do:
+      esql.query:
+        body:
+          query: 'FROM test | WHERE message.a.i1 == 148 | KEEP id | LIMIT 10'
+  - length: { values: 1 }
+  - match: { values.0.0: 1 }
+
+---
+"values that do not match the spans reject the document":
+  - do:
+      catch: bad_request
+      index:
+        index: test
+        id: "3"
+        body: { "id": 3, "message": { "message": "a b", "id": "AAAAAAAAAAA", "spans": "AAFJAQE0", "values": "VAoAAA==" } }

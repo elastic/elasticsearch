@@ -16,6 +16,7 @@ import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.IndexType;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.StringFieldType;
+import org.elasticsearch.index.mapper.TextFieldMapper;
 import org.elasticsearch.index.mapper.TextSearchInfo;
 import org.elasticsearch.index.mapper.ValueFetcher;
 import org.elasticsearch.index.mapper.blockloader.docvalues.BytesRefsFromBinaryBlockLoader;
@@ -75,6 +76,15 @@ public final class TypedPatternTextFieldType extends StringFieldType {
     @Override
     public String typeName() {
         return CONTENT_TYPE;
+    }
+
+    /**
+     * Reported as {@code text}, as {@code pattern_text} is: ES|QL resolves a field by its family type, and treats an unknown family,
+     * and every sub-field of such a field, as unsupported.
+     */
+    @Override
+    public String familyTypeName() {
+        return TextFieldMapper.CONTENT_TYPE;
     }
 
     String indexName() {

@@ -13,8 +13,11 @@ import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn.ExecuteLocation;
 import org.elasticsearch.xpack.esql.plan.logical.Keep;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.SourceCommand;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
+import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinConfig;
+import org.elasticsearch.xpack.esql.plan.logical.join.JoinType;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
@@ -23,6 +26,7 @@ import java.util.List;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.equalToIgnoringIds;
 import static org.elasticsearch.xpack.esql.core.tree.Source.EMPTY;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.equalTo;
@@ -66,10 +70,58 @@ public class SubqueryJoinParserTests extends AbstractStatementParserTests {
         assertNull(join.config().joinOnConditions());
     }
 
+    /**
+     * {@code LEFT JOIN} is short for {@code LEFT OUTER JOIN}, and a bare {@code JOIN} for {@code INNER JOIN}.
+     */
+    public void testShortForms() {
+        assumeDevVersion();
+        for (String target : List.of("(FROM right | KEEP key)", "right")) {
+            assertSameJoin("LEFT JOIN " + target, "LEFT OUTER JOIN " + target, JoinTypes.LEFT);
+            assertSameJoin("JOIN " + target, "INNER JOIN " + target, JoinTypes.INNER);
+        }
+    }
+
+    /**
+     * A bare index pattern is short for a subquery that only reads it, whichever keywords introduce the join. The relation is the
+     * one {@code FROM} parses to, so it later resolves the same way: to an index, alias, view, dataset or named subquery.
+     */
     public void testIndexPatternTarget() {
         assumeDevVersion();
-        for (String target : List.of("right", "right*", "\"right\"", "remote:right")) {
-            expectError("FROM left | LEFT OUTER JOIN " + target + " ON key", "LEFT OUTER JOIN requires a subquery, found [");
+        for (String join : List.of("LEFT OUTER JOIN", "LEFT JOIN", "INNER JOIN", "JOIN")) {
+            for (String target : List.of(
+                "right",
+                "right*",
+                "\"right-*,-right-old\"",
+                "\"right\"",
+                "remote:right",
+                "*:right",
+                "\"right::failures\"",
+                "<right-{now/d}>"
+            )) {
+                assertSameJoin(join + " " + target, join + " (FROM " + target + ")", null);
+            }
+        }
+    }
+
+    public void testIndexPatternTargetSource() {
+        assumeDevVersion();
+        var join = as(query("FROM left | LEFT JOIN right ON key"), SubqueryJoin.class);
+        var right = as(join.right(), UnresolvedRelation.class);
+        assertThat(right.source().text(), equalTo("right"));
+        assertThat(right.sourceCommand(), equalTo(SourceCommand.FROM));
+    }
+
+    /**
+     * A bare index pattern is rejected where {@code FROM} would reject it, with the same error.
+     */
+    public void testIndexPatternTargetIsValidatedLikeFrom() {
+        assumeDevVersion();
+        for (String join : List.of("LEFT JOIN", "JOIN")) {
+            for (String target : List.of("\"right,\"", "\"right::fail\"", "\"<right-{now/x}>\"")) {
+                String expected = expectThrows(ParsingException.class, () -> query("FROM left | " + join + " (FROM " + target + ") ON key"))
+                    .getErrorMessage();
+                expectError("FROM left | " + join + " " + target + " ON key", expected);
+            }
         }
     }
 
@@ -103,11 +155,6 @@ public class SubqueryJoinParserTests extends AbstractStatementParserTests {
         );
     }
 
-    public void testInnerJoinIndexPatternTarget() {
-        assumeDevVersion();
-        expectError("FROM left | INNER JOIN right ON key", "INNER JOIN requires a subquery, found [right]; use [(FROM right)] instead");
-    }
-
     public void testInnerJoinExpressionJoinCondition() {
         assumeDevVersion();
         expectError(
@@ -118,8 +165,43 @@ public class SubqueryJoinParserTests extends AbstractStatementParserTests {
 
     public void testOuterKeyword() {
         assumeDevVersion();
-        expectError("FROM left | LEFT fake JOIN (FROM right) ON key", "no viable alternative at input 'LEFT fake'");
+        expectError("FROM left | LEFT fake JOIN (FROM right) ON key", "extraneous input 'fake' expecting {'join', 'outer'}");
         expectError("FROM left | INNER OUTER JOIN (FROM right) ON key", "extraneous input 'OUTER' expecting 'join'");
+        expectError("FROM left | OUTER JOIN (FROM right) ON key", "mismatched input 'OUTER'");
+        expectError("FROM left | JOIN JOIN (FROM right) ON key", "extraneous input 'JOIN'");
+        expectError("FROM left | LEFT OUTER OUTER JOIN (FROM right) ON key", "extraneous input 'OUTER' expecting 'join'");
+    }
+
+    /**
+     * {@code LEFT JOIN} is a join on a subquery, not a {@code LOOKUP JOIN}, so a {@code LOOKUP JOIN} qualifier doesn't parse.
+     * {@code RIGHT JOIN} is still rejected.
+     */
+    public void testLeftJoinIsNotLookupJoin() {
+        assumeDevVersion();
+        expectError("FROM left | LEFT JOIN right AS r ON key", "mismatched input 'AS'");
+        expectError("FROM left | RIGHT JOIN right ON key", "only LOOKUP JOIN available, RIGHT JOIN unsupported at the moment");
+        expectError("FROM left | RIGHT JOIN (FROM right) ON key", "mismatched input '('");
+    }
+
+    /**
+     * A bare {@code JOIN} starts a command only where a command starts, so {@code FROM join} still reads an index. After a join
+     * keyword, {@code join} is the keyword, as {@code outer} is, so an index of that name has to be quoted there.
+     */
+    public void testJoinAsIndexName() {
+        assumeDevVersion();
+        assertQuery("FROM join", relation("join"));
+        var join = as(query("FROM left | JOIN \"join\" ON key"), SubqueryJoin.class);
+        assertThat(as(join.right(), UnresolvedRelation.class).indexPattern().indexPattern(), equalTo("join"));
+        expectError("FROM left | JOIN join ON key", "mismatched input 'join' expecting {QUOTED_STRING, '(', UNQUOTED_SOURCE}");
+    }
+
+    /**
+     * The bare target is one index pattern. A list of them is a subquery, or a quoted pattern as in {@code FROM}.
+     */
+    public void testIndexPatternListTarget() {
+        assumeDevVersion();
+        expectError("FROM left | JOIN a, b ON key", "token recognition error at: ','");
+        assertSameJoin("JOIN \"a,b\"", "JOIN (FROM a, b)", JoinTypes.INNER);
     }
 
     public void testLookupJoinRejectsSubqueryTarget() {
@@ -155,6 +237,18 @@ public class SubqueryJoinParserTests extends AbstractStatementParserTests {
         var join = as(enrich.child(), SubqueryJoin.class);
         assertThat(as(join.left(), LookupJoin.class).executesOn(), equalTo(ExecuteLocation.REMOTE));
         assertThat(as(join.right(), LookupJoin.class).executesOn(), equalTo(ExecuteLocation.ANY));
+    }
+
+    /**
+     * Asserts that {@code FROM left | <join> ON key} and {@code FROM left | <expected> ON key} parse to the same plan, a join of the
+     * given type unless it is {@code null}.
+     */
+    private void assertSameJoin(String join, String expected, JoinType type) {
+        LogicalPlan actual = query("FROM left | " + join + " ON key");
+        assertThat(join, actual, equalToIgnoringIds(query("FROM left | " + expected + " ON key")));
+        if (type != null) {
+            assertThat(join, as(actual, SubqueryJoin.class).config().type(), equalTo(type));
+        }
     }
 
     private static void assumeDevVersion() {

@@ -177,6 +177,31 @@ public class ViewAndSubqueryResolverTests extends AbstractStatementParserTests {
     }
 
     /*
+     * SubqueryJoin[LEFT or INNER,[?dept_id]]
+     * |_UnresolvedRelation[employees]
+     * \_ViewSubquery[dept_view]
+     *   \_Keep[[?dept_id]]
+     *     \_UnresolvedRelation[departments]
+     *
+     * A bare name after JOIN is short for (FROM name), so it names a view as FROM does, with every join keyword form.
+     */
+    public void testViewAsBareJoinTargetIsExpanded() {
+        assumeSubqueryJoinGrammar();
+        addView("dept_view", "FROM departments | KEEP dept_id");
+        for (String join : List.of("LEFT OUTER JOIN", "LEFT JOIN", "INNER JOIN", "JOIN")) {
+            ViewResolver.ViewResolutionResult result = resolve("FROM employees | " + join + " dept_view ON dept_id");
+
+            assertEquals(join, Set.of("dept_view"), result.viewQueries().keySet());
+
+            SubqueryJoin subqueryJoin = as(result.plan(), SubqueryJoin.class);
+            assertUnresolvedRelation(subqueryJoin.left(), "employees");
+            ViewSubquery namedSubquery = as(subqueryJoin.right(), ViewSubquery.class);
+            Keep keep = as(namedSubquery.child(), Keep.class);
+            assertUnresolvedRelation(keep.child(), "departments");
+        }
+    }
+
+    /*
      * SubqueryJoin[LEFT,[?dept_id]]
      * |_UnresolvedRelation[employees]
      * \_Keep[[?dept_id]]

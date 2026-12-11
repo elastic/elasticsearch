@@ -4048,3 +4048,44 @@ emp_no:integer | m:boolean | _fork:keyword
 10002          | true      | fork1
 10003          | true      | fork1
 ;
+
+// A bare name after LEFT JOIN or JOIN is short for (FROM name), so it can name a view.
+leftJoinView
+required_capability: join_on_subquery_short_forms
+required_capability: views_with_no_branching
+required_capability: views_crud_as_index_actions
+
+FROM employees
+| WHERE emp_no <= 10005
+| EVAL language_code = languages
+| LEFT JOIN view_languages ON language_code
+| KEEP emp_no, language_code, language_name
+| SORT emp_no
+;
+
+emp_no:integer | language_code:integer | language_name:keyword
+10001          | 2                     | French
+10002          | 5                     | null
+10003          | 4                     | German
+10004          | 5                     | null
+10005          | 1                     | English
+;
+
+joinView
+required_capability: join_on_subquery_short_forms
+required_capability: views_with_no_branching
+required_capability: views_crud_as_index_actions
+
+FROM employees
+| WHERE emp_no <= 10005
+| EVAL language_code = languages
+| JOIN view_languages ON language_code
+| KEEP emp_no, language_code, language_name
+| SORT emp_no
+;
+
+emp_no:integer | language_code:integer | language_name:keyword
+10001          | 2                     | French
+10003          | 4                     | German
+10005          | 1                     | English
+;

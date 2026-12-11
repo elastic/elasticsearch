@@ -27,11 +27,13 @@ import org.elasticsearch.xpack.esql.plan.logical.Subquery;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedMetadata;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
 import org.elasticsearch.xpack.esql.view.ViewResolver;
 
 import java.util.Collections;
 import java.util.List;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.core.tree.Source.EMPTY;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
@@ -606,6 +608,38 @@ public class LetResolverTests extends ESTestCase {
         assertThat(relations, hasSize(2));
         assertThat(relations.get(1).indexMode(), is(IndexMode.LOOKUP));
         assertThat(relations.get(1).indexPattern().indexPattern(), is("lookup_idx"));
+    }
+
+    // -----------------------------------------------------------------------
+    // JOIN on a subquery: a bare name is short for FROM name
+    // -----------------------------------------------------------------------
+
+    /**
+     * {@code JOIN x} is short for {@code JOIN (FROM x)}, so a named subquery can be joined by its name, with each join keyword form.
+     */
+    public void testBindingAsSubqueryJoinTarget() {
+        assumeTrue("requires JOIN_ON_SUBQUERY capability", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled());
+        for (String join : List.of("LEFT OUTER JOIN", "LEFT JOIN", "INNER JOIN", "JOIN")) {
+            LogicalPlan result = parseAndResolveLet("LET x = (FROM base | LIMIT 3); FROM main | " + join + " x ON key");
+            SubqueryJoin subqueryJoin = as(result, SubqueryJoin.class);
+            assertUnresolvedRelation(subqueryJoin.left(), "main");
+            assertLimitOver(binding(subqueryJoin.right(), "x"), "base");
+        }
+    }
+
+    /**
+     * The bare target of {@code JOIN} is a {@code FROM} relation, so a named subquery shadows an index of the same name there
+     * too, and a name that isn't one is left for index resolution.
+     */
+    public void testSubqueryJoinTargetResolvesLikeFrom() {
+        assumeTrue("requires JOIN_ON_SUBQUERY capability", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled());
+        LogicalPlan result = parseAndResolveLet("LET languages = (FROM base | LIMIT 3); FROM main | LEFT JOIN languages ON key");
+        assertLimitOver(binding(as(result, SubqueryJoin.class).right(), "languages"), "base");
+
+        result = parseAndResolveLet("LET x = (FROM base | LIMIT 3); FROM x | JOIN other ON key");
+        SubqueryJoin subqueryJoin = as(result, SubqueryJoin.class);
+        assertLimitOver(binding(subqueryJoin.left(), "x"), "base");
+        assertUnresolvedRelation(subqueryJoin.right(), "other");
     }
 
     // -----------------------------------------------------------------------

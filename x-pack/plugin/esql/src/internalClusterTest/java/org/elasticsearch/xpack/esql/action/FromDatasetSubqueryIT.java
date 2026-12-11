@@ -19,6 +19,7 @@ import org.junit.Before;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
@@ -1577,7 +1578,39 @@ public class FromDatasetSubqueryIT extends AbstractExternalDataSourceIT {
         }
     }
 
+    /**
+     * {@code JOIN x} is short for {@code JOIN (FROM x)}, so a dataset can be joined by its name, as {@code FROM} reads it.
+     */
+    public void testDatasetAsBareJoinTarget() {
+        assumeTrue("requires JOIN on a subquery", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled());
+        createRealEmployees();
+        registerEmployees();
+
+        // real_employees emp_no {1, 3, 99, 100, 101} overlaps the employees dataset {1, 2, 3} on {1, 3}.
+        for (String join : List.of("LEFT JOIN employees", "LEFT OUTER JOIN employees", "LEFT JOIN (FROM employees)")) {
+            String query = "FROM real_employees | KEEP emp_no | " + join + " ON emp_no | KEEP emp_no, last_name | SORT emp_no";
+            try (var response = run(syncEsqlQueryRequest(query), TIMEOUT)) {
+                assertThat(query, getValuesList(response), equalTo(rows(1, "Anderson", 3, "Cox", 99, null, 100, null, 101, null)));
+            }
+        }
+        for (String join : List.of("JOIN employees", "INNER JOIN employees", "JOIN (FROM employees)")) {
+            String query = "FROM real_employees | KEEP emp_no | " + join + " ON emp_no | KEEP emp_no, last_name | SORT emp_no";
+            try (var response = run(syncEsqlQueryRequest(query), TIMEOUT)) {
+                assertThat(query, getValuesList(response), equalTo(rows(1, "Anderson", 3, "Cox")));
+            }
+        }
+    }
+
     // Helpers
+
+    /** Pairs of {@code emp_no} and {@code last_name}, in the shape of {@code getValuesList}. */
+    private static List<List<Object>> rows(Object... values) {
+        List<List<Object>> rows = new ArrayList<>();
+        for (int i = 0; i < values.length; i += 2) {
+            rows.add(Arrays.asList(values[i], values[i + 1]));
+        }
+        return rows;
+    }
 
     private void createDepartmentsLookup() {
         Settings lookupSettings = Settings.builder().put("index.number_of_shards", 1).put("index.mode", "lookup").build();

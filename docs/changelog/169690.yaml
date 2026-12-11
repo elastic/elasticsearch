@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 156465
+pr: 169690
+summary: Fix `DriverScheduler` `delayedTask` race
+type: bug

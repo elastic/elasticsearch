@@ -75,6 +75,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -1832,6 +1833,117 @@ public class DriverTests extends ESTestCase {
             throw new AssertionError(e);
         } finally {
             driver.close();
+            terminate(threadPool);
+        }
+    }
+
+    /**
+     * When a blocked future completes before the previous run returns, its stale delayed wakeup must not overwrite
+     * the next run's delayed wakeup.
+     */
+    public void testCancelWakesLatestBlockedFutureAfterImmediateUnblock() throws Exception {
+        ThreadPool threadPool = new TestThreadPool(
+            getClass().getName(),
+            new FixedExecutorBuilder(Settings.EMPTY, "esql", 3, 1000, "esql", EsExecutors.TaskTrackingConfig.DEFAULT)
+        );
+        try {
+            Executor esql = threadPool.executor("esql");
+            for (int iter = 0; iter < 500; iter++) {
+                DriverContext driverContext = driverContext();
+                SubscribableListener<Void> fut1 = new SubscribableListener<>();
+                SubscribableListener<Void> fut2 = new SubscribableListener<>();
+                AtomicBoolean blockedOnFut1 = new AtomicBoolean();
+                UsageSourceOperator source = new UsageSourceOperator(driverContext, new UsageStatus(0, 0, 0), false) {
+                    @Override
+                    public Page getOutput() {
+                        return null;
+                    }
+
+                    @Override
+                    public boolean isFinished() {
+                        return false;
+                    }
+
+                    @Override
+                    public IsBlockedResult isBlocked() {
+                        if (fut1.isDone() == false) {
+                            blockedOnFut1.set(true);
+                            return new IsBlockedResult(fut1, "blocked-1");
+                        }
+                        return new IsBlockedResult(fut2, "blocked-2");
+                    }
+                };
+                Driver driver = TestDriverFactory.create(
+                    driverContext,
+                    source,
+                    List.of(),
+                    new TestResultPageSinkOperator(page -> fail("sink should not receive output"))
+                );
+                CountDownLatch t1Done = new CountDownLatch(1);
+                CountDownLatch t2Done = new CountDownLatch(1);
+                AtomicInteger runs = new AtomicInteger();
+                DriverExecutor executor = new DriverExecutor() {
+                    @Override
+                    public void execute(Runnable task) {
+                        int runNum = runs.incrementAndGet();
+                        esql.execute(() -> {
+                            try {
+                                task.run();
+                            } finally {
+                                (runNum == 1 ? t1Done : t2Done).countDown();
+                            }
+                        });
+                    }
+
+                    @Override
+                    public void executeResumed(AbstractRunnable task) {
+                        esql.execute(() -> {
+                            try {
+                                task.run();
+                            } finally {
+                                t2Done.countDown();
+                            }
+                        });
+                        // Ensure T2 finishes registering fut2's delayed task before returning to T1.
+                        safeAwait(t2Done);
+                    }
+                };
+                CountDownLatch completerDone = new CountDownLatch(1);
+                int spin = (iter % 50) * 20;
+                esql.execute(() -> {
+                    try {
+                        while (blockedOnFut1.get() == false || driver.status().status() != DriverStatus.Status.ASYNC) {
+                            Thread.onSpinWait();
+                        }
+                        for (int s = 0; s < spin; s++) {
+                            Thread.onSpinWait();
+                        }
+                        fut1.onResponse(null);
+                    } finally {
+                        completerDone.countDown();
+                    }
+                });
+                PlainActionFuture<Void> future = new PlainActionFuture<>();
+                try {
+                    try (ThreadContext.StoredContext ignored = threadPool.getThreadContext().stashContext()) {
+                        for (int h = 0; h < 32; h++) {
+                            threadPool.getThreadContext().putTransient("k" + h, h);
+                        }
+                        Driver.start(threadPool.getThreadContext(), executor, driver, between(1, 1000), future);
+                    }
+                    safeAwait(t1Done);
+                    safeAwait(t2Done);
+                    safeAwait(completerDone);
+                    driver.cancel("cancelled");
+                    assertTrue("cancel must wake the latest blocked future", fut2.isDone());
+                    expectThrows(TaskCancelledException.class, () -> future.actionGet(5, TimeUnit.SECONDS));
+                } finally {
+                    fut1.onResponse(null);
+                    fut2.onResponse(null);
+                    driver.close();
+                }
+            }
+        } finally {
             terminate(threadPool);
         }
     }

@@ -131,11 +131,6 @@ tests:
   - :client:rest:test
   method: testRequestResetAndAbort
   issue: https://github.com/elastic/elasticsearch/issues/156177
-- class: org.elasticsearch.xpack.esql.plugin.DataNodeRequestSenderIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testSearchWhileRelocating
-  issue: https://github.com/elastic/elasticsearch/issues/156465
 - class: org.elasticsearch.xpack.inference.external.http.sender.RequestTaskTests
   tasks:
   - :x-pack:plugin:inference:test

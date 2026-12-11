@@ -768,8 +768,13 @@ public class Driver implements Releasable, Describable {
                         ),
                         this::onFailure
                     );
-                    fut.addListener(ContextPreservingActionListener.wrapPreservingContext(readyListener, threadContext));
+                    ActionListener<Void> wrappedReadyListener = ContextPreservingActionListener.wrapPreservingContext(
+                        readyListener,
+                        threadContext
+                    );
+                    // Register before subscribing so the next run cannot register its delayed task concurrently with this one.
                     driver.scheduler.addOrRunDelayedTask(() -> fut.onResponse(null));
+                    fut.addListener(wrappedReadyListener);
                 }
             }
 

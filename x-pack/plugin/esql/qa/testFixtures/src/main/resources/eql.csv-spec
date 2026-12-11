@@ -1309,3 +1309,19 @@ events:long | _fork:keyword
 1           | fork1
 2           | fork2
 ;
+
+dedupIgnoresOnlyColumnEqlCannotExtract
+required_capability: eql_command
+required_capability: eql_command_size_independent_of_limit
+required_capability: dedup_command
+
+// nanos is date_nanos, which EQL cannot extract, so it is null in every row and DEDUP keeps one row.
+EQL date_nanos "any where true" WITH {"timestamp_field": "millis", "size": 100}
+| KEEP nanos
+| DEDUP
+| STATS c = COUNT(*)
+;
+
+c:long
+1
+;

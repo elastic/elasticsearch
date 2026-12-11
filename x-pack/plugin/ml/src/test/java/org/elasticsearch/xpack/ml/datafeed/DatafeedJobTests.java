@@ -887,19 +887,17 @@ public class DatafeedJobTests extends ESTestCase {
                     "truncated chunk logged at WARN",
                     DatafeedJob.class.getCanonicalName(),
                     Level.WARN,
-                    ".*\\[" + jobId + "\\].*reached its row limit.*"
+                    ".*\\[" + jobId + "\\].*which is its row limit.*"
                 )
             );
             datafeedJob.runLookBack(0L, 1000L);
             mockLog.assertAllExpectationsMatched();
         }
 
-        String expectedMessage = "Within [1970-01-01T00:00:00.100Z, 1970-01-01T00:00:00.200Z) at least one ES|QL datafeed chunk "
-            + "reached its row limit of "
+        String expectedMessage = "Within [1970-01-01T00:00:00.100Z, 1970-01-01T00:00:00.200Z) at least one ES|QL datafeed query returned "
             + EsqlDataExtractor.INJECTED_ROW_LIMIT
-            + " rows. The datafeed stopped splitting the window, so rows beyond the limit were not retrieved. "
-            + "To avoid this in later windows, recreate the datafeed with a different query. "
-            + "Add a WHERE filter to reduce the rows per chunk. "
+            + " rows, which is its row limit. Rows beyond the limit were not retrieved. "
+            + "Add a WHERE filter to reduce the rows per window. "
             + "If the query groups by fields other than the time bucket, reduce the number of BY fields. "
             + "If the query returns raw rows, aggregate them with STATS grouped by a BUCKET of the time field.";
         verify(auditor).warning(jobId, expectedMessage);

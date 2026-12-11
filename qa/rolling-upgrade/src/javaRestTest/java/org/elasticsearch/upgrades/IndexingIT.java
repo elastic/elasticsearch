@@ -529,7 +529,7 @@ public class IndexingIT extends AbstractRollingUpgradeTestCase {
             logResponse("POST", "/" + index + "/_refresh");
             logResponse("POST", listDocuments);
         }
-        assertEquals(expected, actual);
+        assertEquals("unexpected document count in [" + index + "]", expected, actual);
     }
 
     /**

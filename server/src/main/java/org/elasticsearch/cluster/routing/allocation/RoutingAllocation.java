@@ -13,7 +13,9 @@ import org.elasticsearch.cluster.ClusterInfo;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.DiskUsage;
 import org.elasticsearch.cluster.RestoreInProgress;
+import org.elasticsearch.cluster.SearchCopyDemand;
 import org.elasticsearch.cluster.metadata.DesiredNodes;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.SingleNodeShutdownMetadata;
@@ -62,6 +64,10 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
 
     // Lazily populated; MutableRoutingAllocation invalidates entries when shard state changes.
     final Map<String, Double> nodeMaxShardWriteLoadProportionCache = new ConcurrentHashMap<>();
+
+    // Lazily populated from the original per-shard demand and number_of_replicas.
+    // This cache is never invalidated since a replacement ClusterInfo does not change the number of replicas for a shard.
+    final Map<ShardId, SearchCopyDemand> perReplicaDemandCache = new ConcurrentHashMap<>();
 
     private Map<ShardId, Set<String>> ignoredShardToNodes = null;
 
@@ -244,6 +250,30 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
 
     protected void invalidateNodeMaxShardWriteLoadProportion(String nodeId) {
         nodeMaxShardWriteLoadProportionCache.remove(nodeId);
+    }
+
+    /**
+     * Computes the per-replica share of one shard ({@code perShardDemands / number_of_replicas})
+     * <p>
+     * A shard with no demand entry returns a zero demand.
+     * An index that is gone, or whose {@code number_of_replicas} is below one, returns {@code null}
+     */
+    @Nullable
+    public SearchCopyDemand perReplicaDemand(ShardId shardId) {
+        final SearchCopyDemand cached = perReplicaDemandCache.get(shardId);
+        if (cached != null) {
+            return cached;
+        }
+        final int replicas = metadata().findIndex(shardId.getIndex()).map(IndexMetadata::getNumberOfReplicas).orElse(0);
+        if (replicas < 1) {
+            return null;
+        }
+        final SearchCopyDemand total = clusterInfo.getPerShardDemands().get(shardId);
+        final double cpu = total == null ? 0d : total.cpuDemand();
+        final double threads = total == null ? 0d : total.threadDemand();
+        final SearchCopyDemand share = new SearchCopyDemand(cpu / (double) replicas, threads / (double) replicas);
+        final SearchCopyDemand raced = perReplicaDemandCache.putIfAbsent(shardId, share);
+        return raced == null ? share : raced;
     }
 
     public SnapshotShardSizeInfo snapshotShardSizeInfo() {

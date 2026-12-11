@@ -11,15 +11,26 @@ package org.elasticsearch.cluster.routing.allocation;
 
 import org.elasticsearch.action.support.replication.ClusterStateCreationUtils;
 import org.elasticsearch.cluster.ClusterInfo;
+import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.DiskUsage;
+import org.elasticsearch.cluster.SearchCopyDemand;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.routing.allocation.decider.Decision;
+import org.elasticsearch.index.Index;
+import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.test.ESTestCase;
 
 import java.util.Map;
 
 import static org.hamcrest.CoreMatchers.equalTo;
+import static org.hamcrest.CoreMatchers.not;
+import static org.hamcrest.CoreMatchers.nullValue;
+import static org.hamcrest.CoreMatchers.sameInstance;
+import static org.hamcrest.Matchers.hasKey;
 
 public class RoutingAllocationTests extends ESTestCase {
 
@@ -87,6 +98,79 @@ public class RoutingAllocationTests extends ESTestCase {
         );
     }
 
+    public void testPerReplicaDemandIsCached() {
+        final IndexMetadata index = indexWithReplicas(2, 2);
+        final ShardId shard0 = new ShardId(index.getIndex(), 0);
+        final ShardId shard1 = new ShardId(index.getIndex(), 1);
+        final SearchCopyDemand shard0Total = new SearchCopyDemand(10d, 4d);
+        final SearchCopyDemand shard1Total = randomValueOtherThan(
+            shard0Total,
+            () -> new SearchCopyDemand(randomDoubleBetween(0d, 1_000d, true), randomDoubleBetween(0d, 1_000d, true))
+        );
+        final RoutingAllocation allocation = allocation(index, Map.of(shard0, shard0Total, shard1, shard1Total));
+
+        final SearchCopyDemand share0 = allocation.perReplicaDemand(shard0);
+        assertThat(share0, equalTo(new SearchCopyDemand(5d, 2d)));
+        assertThat(allocation.perReplicaDemand(shard0), sameInstance(share0));
+        assertThat(allocation.perReplicaDemandCache, not(hasKey(shard1)));
+
+        final SearchCopyDemand share1 = allocation.perReplicaDemand(shard1);
+        assertThat(share1.cpuDemand(), equalTo(shard1Total.cpuDemand() / 2d));
+        assertThat(share1.threadDemand(), equalTo(shard1Total.threadDemand() / 2d));
+        assertThat(allocation.perReplicaDemand(shard0), sameInstance(share0));
+    }
+
+    public void testPerReplicaDemandOmitsIndexWithNoReplicas() {
+        final IndexMetadata index = indexWithReplicas(randomIntBetween(1, 3), 0);
+        final ShardId shardId = new ShardId(index.getIndex(), 0);
+        final SearchCopyDemand total = new SearchCopyDemand(
+            randomDoubleBetween(0.1d, 1_000d, true),
+            randomDoubleBetween(0.1d, 1_000d, true)
+        );
+        final RoutingAllocation allocation = allocation(index, Map.of(shardId, total));
+
+        assertThat(allocation.perReplicaDemand(shardId), nullValue());
+        assertThat(allocation.perReplicaDemand(shardId), nullValue());
+        assertThat(allocation.perReplicaDemandCache, not(hasKey(shardId)));
+    }
+
+    public void testPerReplicaDemandOmitsMissingIndex() {
+        final IndexMetadata index = indexWithReplicas(randomIntBetween(1, 3), randomIntBetween(1, 6));
+        final ShardId missing = new ShardId(new Index(randomIdentifier(), randomUUID()), randomIntBetween(0, 3));
+        final SearchCopyDemand total = new SearchCopyDemand(
+            randomDoubleBetween(0.1d, 1_000d, true),
+            randomDoubleBetween(0.1d, 1_000d, true)
+        );
+        final RoutingAllocation allocation = allocation(index, Map.of(missing, total));
+
+        assertThat(allocation.perReplicaDemand(missing), nullValue());
+        assertThat(allocation.perReplicaDemand(missing), nullValue());
+        assertThat(allocation.perReplicaDemandCache, not(hasKey(missing)));
+    }
+
+    /** Replacing ClusterInfo does not replace a per-replica share that was already stored. */
+    public void testSimulatedClusterInfoLeavesCachedPerReplicaDemand() {
+        final IndexMetadata index = indexWithReplicas(randomIntBetween(1, 3), 2);
+        final ShardId shardId = new ShardId(index.getIndex(), 0);
+        final SearchCopyDemand original = new SearchCopyDemand(10d, 4d);
+        final RoutingAllocation allocation = TestRoutingAllocationFactory.forClusterState(clusterState(index))
+            .clusterInfo(clusterInfo(Map.of(shardId, original)))
+            .build()
+            .mutableCloneForSimulation();
+
+        final SearchCopyDemand share = allocation.perReplicaDemand(shardId);
+        assertThat(share, equalTo(new SearchCopyDemand(5d, 2d)));
+
+        final SearchCopyDemand replacement = randomValueOtherThan(
+            original,
+            () -> new SearchCopyDemand(randomDoubleBetween(0d, 1_000d, true), randomDoubleBetween(0d, 1_000d, true))
+        );
+        allocation.setSimulatedClusterInfo(clusterInfo(Map.of(shardId, replacement)));
+
+        assertThat(allocation.clusterInfo().getPerShardDemands().get(shardId), equalTo(replacement));
+        assertThat(allocation.perReplicaDemand(shardId), sameInstance(share));
+    }
+
     public void testDecisionPopulatesLabelForInterestingDecisionsWhenNotDebugging() {
         final var routingAllocation = TestRoutingAllocationFactory.forClusterState(
             ClusterStateCreationUtils.state(randomIdentifier(), 1, 1)
@@ -136,5 +220,31 @@ public class RoutingAllocationTests extends ESTestCase {
             .clusterInfo(ClusterInfo.builder().shardWriteLoads(clusterInfoWriteLoads).build())
             .build();
         assertThat(routingAllocation.maxShardWriteLoadProportionForNode(node0), equalTo(expected));
+    }
+
+    private static IndexMetadata indexWithReplicas(int shards, int replicas) {
+        return IndexMetadata.builder(randomIdentifier()).settings(indexSettings(IndexVersion.current(), shards, replicas)).build();
+    }
+
+    private static ClusterState clusterState(IndexMetadata index) {
+        return ClusterState.builder(ClusterName.DEFAULT).metadata(Metadata.builder().put(index, false)).build();
+    }
+
+    private static RoutingAllocation allocation(IndexMetadata index, Map<ShardId, SearchCopyDemand> perShardDemands) {
+        return TestRoutingAllocationFactory.forClusterState(clusterState(index)).clusterInfo(clusterInfo(perShardDemands)).build();
+    }
+
+    /** Disk totals, free bytes, and a shard size are present and unused by the assertions. */
+    private static ClusterInfo clusterInfo(Map<ShardId, SearchCopyDemand> perShardDemands) {
+        final String nodeId = randomIdentifier();
+        final long totalBytes = randomLongBetween(1L, 1_000_000_000L);
+        final long freeBytes = randomLongBetween(0L, totalBytes);
+        final DiskUsage diskUsage = new DiskUsage(nodeId, randomIdentifier(), randomIdentifier(), totalBytes, freeBytes);
+        return ClusterInfo.builder()
+            .leastAvailableSpaceUsage(Map.of(nodeId, diskUsage))
+            .mostAvailableSpaceUsage(Map.of(nodeId, diskUsage))
+            .shardSizes(Map.of(randomIdentifier(), randomLongBetween(0L, totalBytes)))
+            .perShardDemands(perShardDemands)
+            .build();
     }
 }

@@ -1325,7 +1325,7 @@ key:integer | value:integer | type:keyword | pvalue:double
 ;
 
 example for docs (after STATS with a named bucket)
-required_capability: change_point
+required_capability: change_point_multiple_events
 
 // tag::changePointForDocsAfterStats[]
 FROM k8s

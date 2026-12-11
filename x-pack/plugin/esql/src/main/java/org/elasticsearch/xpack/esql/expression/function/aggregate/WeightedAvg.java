@@ -23,7 +23,9 @@ import org.elasticsearch.xpack.esql.expression.function.FunctionDefinition;
 import org.elasticsearch.xpack.esql.expression.function.FunctionInfo;
 import org.elasticsearch.xpack.esql.expression.function.FunctionType;
 import org.elasticsearch.xpack.esql.expression.function.Param;
+import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvAvg;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Div;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Mul;
 import org.elasticsearch.xpack.esql.expression.unit.UnitAware;
@@ -39,6 +41,8 @@ import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isTyp
 public class WeightedAvg extends AggregateFunction implements OnlySurrogateExpression, AnyNullIsNull, UnitAware.PreservesUnit {
     public static final FunctionDefinition DEFINITION = FunctionDefinition.def(WeightedAvg.class)
         .binary(WeightedAvg::new)
+        // Rows with a null value no longer contribute their weight to the denominator.
+        .capabilities("ignore_weight_of_null_values")
         .name("weighted_avg");
 
     private static final String invalidWeightError = "{} argument of [{}] cannot be null or 0, received [{}]";
@@ -152,7 +156,14 @@ public class WeightedAvg extends AggregateFunction implements OnlySurrogateExpre
             return new Div(
                 s,
                 new Sum(s, new Mul(s, field, weight), filter(), window(), SummationMode.COMPENSATED_LITERAL),
-                new Sum(s, weight, filter(), window(), SummationMode.COMPENSATED_LITERAL),
+                // Rows without a value must not contribute their weight, as they do not contribute to the numerator either.
+                new Sum(
+                    s,
+                    new Case(s, new IsNotNull(s, field), List.of(weight, Literal.NULL)),
+                    filter(),
+                    window(),
+                    SummationMode.COMPENSATED_LITERAL
+                ),
                 dataType()
             );
         }

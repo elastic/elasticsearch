@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 165242
+pr: 169657
+summary: Ignore the weight of rows with a null value in `WEIGHTED_AVG`
+type: bug

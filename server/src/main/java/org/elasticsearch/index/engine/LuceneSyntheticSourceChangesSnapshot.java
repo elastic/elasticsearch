@@ -29,6 +29,7 @@ import org.elasticsearch.index.mapper.SourceFieldMetrics;
 import org.elasticsearch.index.mapper.SourceLoader;
 import org.elasticsearch.index.mapper.Uid;
 import org.elasticsearch.index.translog.Translog;
+import org.elasticsearch.search.lookup.Source;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -51,6 +52,8 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
     private final long maxMemorySizeInBytes;
     private final StoredFieldLoader storedFieldLoader;
     private final SourceLoader sourceLoader;
+    private final SourceLoader.SyntheticVectorsLoader recoveryPatchLoader;
+    private SourceLoader.SyntheticVectorsLoader.Leaf recoveryPatchLoaderLeaf;
 
     private final boolean routingDocValues;
     private int skippedOperations;
@@ -92,6 +95,7 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
         // ensure we can buffer at least one document
         this.maxMemorySizeInBytes = maxMemorySizeInBytes > 0 ? maxMemorySizeInBytes : 1;
         this.sourceLoader = mapperService.mappingLookup().newSourceLoader(null, SourceFieldMetrics.NOOP, null);
+        this.recoveryPatchLoader = mapperService.mappingLookup().syntheticRecoverySourcePatchLoader();
         Set<String> storedFields = sourceLoader.requiredStoredFields();
         String defaultCodec = EngineConfig.INDEX_CODEC_SETTING.get(mapperService.getIndexSettings().getSettings());
         // zstd best compression stores upto 2048 docs in a block, so it is likely that in this case docs are co-located in same block:
@@ -255,6 +259,27 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
             );
         }
         return operations;
+    }
+
+    @Override
+    protected void setNextSyntheticFieldsReader(LeafReaderContext context) throws IOException {
+        super.setNextSyntheticFieldsReader(context);
+        if (recoveryPatchLoader != null) {
+            recoveryPatchLoaderLeaf = recoveryPatchLoader.leaf(context);
+        }
+    }
+
+    @Override
+    protected Source addSyntheticFields(Source source, int segmentDocID) throws IOException {
+        if (recoveryPatchLoaderLeaf == null) {
+            return super.addSyntheticFields(source, segmentDocID);
+        }
+        List<SourceLoader.SyntheticVectorPatch> patches = new ArrayList<>();
+        recoveryPatchLoaderLeaf.load(segmentDocID, patches);
+        if (patches.isEmpty()) {
+            return super.addSyntheticFields(source, segmentDocID);
+        }
+        return super.addSyntheticFields(SourceLoader.applySyntheticVectors(source, patches), segmentDocID);
     }
 
     private Translog.Operation createOperation(

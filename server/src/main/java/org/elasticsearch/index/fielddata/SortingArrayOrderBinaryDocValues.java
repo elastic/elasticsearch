@@ -48,7 +48,7 @@ public final class SortingArrayOrderBinaryDocValues extends SortingBinaryDocValu
 
     public static SortingArrayOrderBinaryDocValues from(LeafReader leafReader, String valuesFieldName) throws IOException {
         // ArrayOrder expects no offsets to be stored
-        assert leafReader.getSortedDocValues(FieldArrayContext.offsetsFieldName(valuesFieldName)) == null
+        assert leafReader.getFieldInfos().fieldInfo(FieldArrayContext.offsetsFieldName(valuesFieldName)) == null
             : "ArrayOrderInlineNull field [" + valuesFieldName + "] must not have an .offsets sidecar";
         BinaryDocValues binary = DocValues.getBinary(leafReader, valuesFieldName);
         String countsFieldName = valuesFieldName + MultiValuedBinaryDocValuesField.SeparateCount.COUNT_FIELD_SUFFIX;

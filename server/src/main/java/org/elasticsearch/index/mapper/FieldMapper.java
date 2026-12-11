@@ -875,6 +875,18 @@ public abstract class FieldMapper extends Mapper {
     }
 
     /**
+     * Returns a loader of patches applied only to the synthetic {@code _source} that history snapshots replay, as in operation-based
+     * peer recovery, primary-replica resync and cross-cluster replication. Fields need one when their synthetic value would not
+     * re-index into the same Lucene fields as the original value did. Search, get and other {@code _source} readers never see these
+     * patches.
+     *
+     * @return the patch loader, or {@code null} when the synthetic value re-indexes identically
+     */
+    public SourceLoader.SyntheticVectorsLoader syntheticRecoverySourcePatchLoader() {
+        return null;
+    }
+
+    /**
      * <p>
      * Specifies the mode of synthetic source support by the mapper.
      * <br>

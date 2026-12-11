@@ -2022,7 +2022,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
      * by a {@link FieldExtractExec} above it into those pages, so it makes them smaller, as it does when loaded below.
      */
     public void testNestedExpandPageSizeCountsParentFieldsLoadedAfterIt() throws IOException {
-        assumeTrue("NESTED_EXPAND is snapshot-only", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
         NestedExpandExec childOnly = nestedExpandPlan("FROM ne | NESTED_EXPAND items | KEEP items.sku | LIMIT 10");
         NestedExpandExec parentAfter = nestedExpandPlan("FROM ne | NESTED_EXPAND items | KEEP id, items.sku | LIMIT 10");
         NestedExpandExec parentBefore = nestedExpandPlan(
@@ -2036,7 +2036,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     }
 
     public void testNestedExpandPageSizeFollowsThePageSizePragma() throws IOException {
-        assumeTrue("NESTED_EXPAND is snapshot-only", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
         NestedExpandExec expand = nestedExpandPlan("FROM ne | NESTED_EXPAND items | KEEP id, items.sku | LIMIT 10");
         int pageSize = randomValueOtherThan(nestedExpandPageSize(expand), () -> randomIntBetween(1, 10_000));
         LocalExecutionPlanner planner = planner(

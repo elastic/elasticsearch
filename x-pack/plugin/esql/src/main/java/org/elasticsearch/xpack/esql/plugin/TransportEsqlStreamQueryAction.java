@@ -500,7 +500,9 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                             result.completionInfo().planProfiles(),
                             versionedResult.minimumVersion()
                         ),
-                        executionInfo
+                        executionInfo,
+                        result.completionInfo().cpuNanos(),
+                        result.completionInfo().readCpuNanos()
                     )
                     : null;
                 computeDone.set(true);

@@ -7,11 +7,13 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.core.Predicates;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.transport.RemoteClusterService;
 
 import java.io.IOException;
@@ -107,6 +109,35 @@ public class EsqlExecutionInfoTests extends ESTestCase {
             assertNull(copy.externalPlanning());
         }
         assertNotNull(info.externalPlanning());
+    }
+
+    public void testExternalSourceIsSerialized() throws IOException {
+        EsqlExecutionInfo info = createEsqlExecutionInfo(false);
+        info.markExternalSource();
+        try (BytesStreamOutput out = new BytesStreamOutput()) {
+            info.writeTo(out);
+            assertTrue(new EsqlExecutionInfo(out.bytes().streamInput()).externalSource());
+        }
+        assertFalse(createEsqlExecutionInfo(false).externalSource());
+        try (BytesStreamOutput out = new BytesStreamOutput()) {
+            createEsqlExecutionInfo(false).writeTo(out);
+            assertFalse(new EsqlExecutionInfo(out.bytes().streamInput()).externalSource());
+        }
+    }
+
+    /** A node that predates the flag neither writes nor reads it, so the stream stays aligned and the flag reads as false. */
+    public void testExternalSourceIsNotSerializedToOlderVersions() throws IOException {
+        TransportVersion older = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("esql_execution_info_external_source"));
+        EsqlExecutionInfo info = createEsqlExecutionInfo(false);
+        info.markExternalSource();
+        try (BytesStreamOutput out = new BytesStreamOutput()) {
+            out.setTransportVersion(older);
+            info.writeTo(out);
+            var in = out.bytes().streamInput();
+            in.setTransportVersion(older);
+            assertFalse(new EsqlExecutionInfo(in).externalSource());
+            assertEquals("the whole stream was read", 0, in.available());
+        }
     }
 
     public static EsqlExecutionInfo createEsqlExecutionInfo(boolean includeCCSMetadata) {

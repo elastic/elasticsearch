@@ -48,7 +48,7 @@ public record CpuComponents(long planningNanos, long splitDiscoveryNanos, long e
 
     /** The reported quantity before its conversion to milliseconds. */
     public long totalNanos() {
-        return planningNanos + splitDiscoveryNanos + executionNanos + readNanos;
+        return QueryMetricsListener.billedCpuNanos(planningNanos, splitDiscoveryNanos, executionNanos, readNanos);
     }
 
     public boolean isZero() {

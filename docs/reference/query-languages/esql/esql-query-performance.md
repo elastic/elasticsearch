@@ -457,6 +457,8 @@ When running an {{esql}} query through the [ES|QL query API](https://www.elastic
 
 {applies_to}`stack: preview 9.6` {applies_to}`serverless: preview` An operator that reads values reports `bytes_decoded`, the bytes the values it decoded spell, next to `bytes_read`, the bytes they were read from. The ratio is how far the stored bytes expanded into values, and dividing `bytes_decoded` by that operator's `process_nanos` gives the rate they were read at. Both the field value read and an external dataset read report it.
 
+{applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` When a query reads an external source, the `profile` object has a `cost` object. It adds up the CPU time the query used on its four counted components and reports the total in `fqs`, in seconds, next to the parts: `planning_cpu_nanos`, `split_discovery_cpu_nanos`, `cpu_nanos` and `read_cpu_nanos`. The sum is the cost, not `cpu_nanos` alone: reading, decompressing, and decoding external files run on I/O threads that are counted in `read_cpu_nanos`, so for a Parquet query `cpu_nanos` can be a small fraction of the total. The time a query waits for I/O isn't counted. A query that fails or is cancelled returns an error and no `profile`.
+
 {applies_to}`stack: preview 9.6` Bytes read from indices are only measured on nodes where the `indices.store.metrics.enabled` node setting is `true`. It's `false` by default, and the bytes that aren't measured are reported as `0`. To get complete totals, enable it on every node that holds the data. This setting applies to all searches on the node, not only profiled queries.
 
 ### Query logging

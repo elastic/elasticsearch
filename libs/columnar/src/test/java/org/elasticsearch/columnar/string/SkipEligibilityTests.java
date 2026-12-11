@@ -85,6 +85,22 @@ public class SkipEligibilityTests extends ESTestCase {
         assertEquals(1.0, SkipEligibility.DEFAULT.score(new byte[3][], new byte[3][], new byte[3][], 3), 0);
     }
 
+    public void testTheScoreSeesOnlyTheValuesItDraws() {
+        final int entries = SkipEligibility.DEFAULT.sampleSize();
+        final byte[][] lowers = new byte[entries][];
+        final byte[][] uppers = new byte[entries][];
+        final byte[][] smallest = new byte[entries][];
+        final byte[][] largest = new byte[entries][];
+        for (int e = 0; e < entries; e++) {
+            lowers[e] = bytes(e, "a");
+            uppers[e] = bytes(entries, "z");
+            smallest[e] = lowers[e];
+            largest[e] = uppers[e];
+        }
+        assertEquals((entries + 1.0) / (2.0 * entries), SkipEligibility.DEFAULT.score(lowers, uppers, smallest, entries), 0);
+        assertEquals(1.0, SkipEligibility.DEFAULT.score(lowers, uppers, largest, entries), 0);
+    }
+
     public void testAColumnThatCannotReachFourChunksIsNotCaptured() {
         final ChunkBounds chunks = new ChunkBounds(1000, 1_000_000);
         assertFalse(SkipEligibility.DEFAULT.canAssess(0, 0, chunks, 128));

@@ -237,10 +237,17 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
                 docSlots[doc] = slots;
             }
             final StringColumnOptions.Sizes sizes = PlainStringColumnSkipperTests.sizes(valuesPerBlock, chunkBytes, maxValues);
-            withColumn(docSlots, PlainStringColumnSkipperTests.plain(false, sizes), (metadata, reader) -> {
+            final SkipEligibility keepEverything = new SkipEligibility(256, 1, 1.0, 1, 1.0);
+            final StringColumnOptions options = adaptive(sizes).withAdaptivePlainSkip(
+                AdaptivePlainSkip.DEFAULT.withEligibility(keepEverything)
+            );
+            withColumn(docSlots, options, (metadata, reader) -> {
                 final StringColumnMetadata.Plain plain = (StringColumnMetadata.Plain) metadata;
                 final long bound = SkipEligibility.maxEntries(plain.numValues(), plain.maxLength(), sizes.plainChunks(), valuesPerBlock);
                 assertThat((long) plain.values().chunks().numChunks(), lessThanOrEqualTo(bound));
+                if (plain.skipper() != null) {
+                    assertThat((long) plain.skipper().entryCount(), lessThanOrEqualTo(bound));
+                }
             });
         }
     }

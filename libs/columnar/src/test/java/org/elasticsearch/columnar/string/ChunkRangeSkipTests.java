@@ -241,7 +241,13 @@ public class ChunkRangeSkipTests extends ESTestCase {
                 file = new byte[(int) in.length()];
                 in.readBytes(file, 0, file.length);
             }
-            final int field = randomFrom(ChunkRangeSkip.FLAGS_FIELD, ChunkRangeSkip.SHARED_LENGTH_FIELD, ChunkRangeSkip.OFFSET_FIELD);
+            final int field = randomFrom(
+                ChunkRangeSkip.FLAGS_FIELD,
+                ChunkRangeSkip.SHARED_LENGTH_FIELD,
+                ChunkRangeSkip.LOWER_LENGTH_FIELD,
+                ChunkRangeSkip.UPPER_LENGTH_FIELD,
+                ChunkRangeSkip.OFFSET_FIELD
+            );
             file[(int) skipper.dataOffset() + field] = (byte) 0x7F;
             try (IndexOutput out = directory.createOutput("damaged", IOContext.DEFAULT)) {
                 out.writeBytes(file, file.length);
@@ -250,6 +256,93 @@ public class ChunkRangeSkipTests extends ESTestCase {
                 final PlainSkipKind.Reader reader = ChunkRangeSkip.INSTANCE.newReader(skipper, column.values.length, in);
                 final BytesRef term = new BytesRef("m");
                 expectThrows(CorruptIndexException.class, () -> reader.excludes(0, PlainSkipQuery.range(term, true, term, true)));
+            }
+        }
+    }
+
+    public void testAFirstEntryThatDoesNotStartAtTheFirstSlotIsReportedAsCorrupt() throws IOException {
+        final Column column = descendingChunks(12, (chunk, i) -> new BytesRef(format(chunk) + i));
+        try (Directory directory = newDirectory()) {
+            final StringColumnMetadata.Plain.Skipper skipper = write(directory, column);
+            final byte[] file;
+            try (IndexInput in = directory.openInput(SKIP_FILE, IOContext.DEFAULT)) {
+                file = new byte[(int) in.length()];
+                in.readBytes(file, 0, file.length);
+            }
+            file[(int) skipper.dataOffset()] = 1;
+            try (IndexOutput out = directory.createOutput("damaged", IOContext.DEFAULT)) {
+                out.writeBytes(file, file.length);
+            }
+            try (IndexInput in = directory.openInput("damaged", IOContext.DEFAULT)) {
+                final PlainSkipKind.Reader reader = ChunkRangeSkip.INSTANCE.newReader(skipper, column.values.length, in);
+                expectThrows(CorruptIndexException.class, () -> reader.firstSlot(0));
+            }
+        }
+    }
+
+    public void testTheWriterRefusesSlotsOutOfOrderOrMissing() throws IOException {
+        final ChunkRangeWriter writer = new ChunkRangeWriter(4, StringColumnOptions.DEFAULT);
+        writer.add(0, 0, 3, new BytesRef("a"), false);
+        expectThrows(IllegalStateException.class, () -> writer.add(2, 2, 3, new BytesRef("b"), false));
+        expectThrows(IllegalStateException.class, () -> writer.add(1, 1, 2, new BytesRef("b"), false));
+        try (Directory directory = newDirectory(); IndexOutput out = directory.createOutput(SKIP_FILE, IOContext.DEFAULT)) {
+            expectThrows(IllegalStateException.class, () -> writer.finish(out));
+        }
+    }
+
+    public void testAQueryThatOnlyTouchesABoundExcludesTheEntryWhenThatEndIsOpen() throws IOException {
+        final Column column = descendingChunks(12, (chunk, i) -> new BytesRef(format(chunk) + "-" + i));
+        final BytesRef smallest = column.values[0];
+        final BytesRef largest = column.values[3];
+        try (Directory directory = newDirectory()) {
+            final StringColumnMetadata.Plain.Skipper skipper = write(directory, column);
+            try (IndexInput in = directory.openInput(SKIP_FILE, IOContext.DEFAULT)) {
+                final PlainSkipKind.Reader reader = ChunkRangeSkip.INSTANCE.newReader(skipper, column.values.length, in);
+                assertFalse(reader.excludes(0, PlainSkipQuery.range(largest, true, null, false)));
+                assertTrue(reader.excludes(0, PlainSkipQuery.range(largest, false, null, false)));
+                assertFalse(reader.excludes(0, PlainSkipQuery.range(null, false, smallest, true)));
+                assertTrue(reader.excludes(0, PlainSkipQuery.range(null, false, smallest, false)));
+                assertFalse(reader.excludes(0, PlainSkipQuery.prefix(new BytesRef("500"))));
+                assertFalse(reader.excludes(0, PlainSkipQuery.prefix(largest)));
+                assertTrue(reader.excludes(0, PlainSkipQuery.prefix(new BytesRef("500-4"))));
+                assertTrue(reader.excludes(0, PlainSkipQuery.prefix(new BytesRef("499"))));
+            }
+        }
+    }
+
+    public void testACutUpperBoundCarriesPastTrailingOnes() throws IOException {
+        boundBytes = between(2, 16);
+        final byte[] largest = new byte[boundBytes + 4];
+        Arrays.fill(largest, (byte) 0xFF);
+        largest[0] = 'z';
+        largest[1] = 0x02;
+        final Column column = descendingChunks(
+            12,
+            (chunk, i) -> chunk > 0 ? new BytesRef(format(chunk) + i)
+                : i == 0 ? new BytesRef(new byte[] { 'z', 0x01 })
+                : new BytesRef(largest)
+        );
+        try (Directory directory = newDirectory()) {
+            final StringColumnMetadata.Plain.Skipper skipper = write(directory, column);
+            try (IndexInput in = directory.openInput(SKIP_FILE, IOContext.DEFAULT)) {
+                final PlainSkipKind.Reader reader = ChunkRangeSkip.INSTANCE.newReader(skipper, column.values.length, in);
+                final BytesRef roundedUp = new BytesRef(new byte[] { 'z', 0x03 });
+                assertFalse(reader.excludes(0, PlainSkipQuery.range(new BytesRef(largest), true, null, false)));
+                assertFalse(reader.excludes(0, PlainSkipQuery.range(roundedUp, true, null, false)));
+                assertTrue(reader.excludes(0, PlainSkipQuery.range(roundedUp, false, null, false)));
+            }
+        }
+    }
+
+    public void testSkippingIsWorthItOnlyWhenSomeEntryIsRuledOut() throws IOException {
+        final Column column = descendingChunks(12, (chunk, i) -> new BytesRef(format(chunk) + i));
+        try (Directory directory = newDirectory()) {
+            final StringColumnMetadata.Plain.Skipper skipper = write(directory, column);
+            try (IndexInput in = directory.openInput(SKIP_FILE, IOContext.DEFAULT)) {
+                final PlainSkipKind.Reader reader = ChunkRangeSkip.INSTANCE.newReader(skipper, column.values.length, in);
+                final BytesRef term = column.values[between(0, column.values.length - 1)];
+                assertTrue(SkipUsage.isWorthIt(reader, PlainSkipQuery.range(term, true, term, true)));
+                assertFalse(SkipUsage.isWorthIt(reader, PlainSkipQuery.range(null, false, null, false)));
             }
         }
     }

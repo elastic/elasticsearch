@@ -382,6 +382,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private final boolean useTwoPhase;
     private final boolean[] isPredicateColumn;
     private final ParquetPushedExpressions pushedExpressions;
+    private final List<EvalStage> evalStages;
+    private final boolean stagedPredicateEval;
     /**
      * The parquet-mr {@link FilterPredicate} resolved by {@code ParquetFormatReader} for this scan,
      * passed through unchanged so the trivially-passes check sees the same predicate that drove
@@ -591,6 +593,15 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         this.rowDropHelper = sharedErrorBudget != null
             ? ColumnarRowDropHelper.forSharedBudget(sharedErrorBudget)
             : ColumnarRowDropHelper.forPolicy(errorPolicy, fileLocation);
+        // Gate staging off under skip_row (rowDropHelper != null): PR0 (#3002) arms rowDropHelper
+        // in source coordinates on Phase 1, and PageColumnReader#readBatchFiltered requires
+        // castSurvivors == false || failedPositionSink == null.
+        if (rowDropHelper == null && pushedExpressions != null && pushedExpressions.expressions().size() > 1) {
+            this.evalStages = buildEvalStages(attributes, columnInfos, isPredicateColumn, pushedExpressions);
+        } else {
+            this.evalStages = List.of();
+        }
+        this.stagedPredicateEval = evalStages.size() > 1;
         this.unfilteredLimit = ParquetFormatReader.unfilteredLimit(
             rowBudget,
             survivingRowGroups != null,
@@ -1876,6 +1887,162 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         return predicate;
     }
 
+    private record EvalStage(List<Expression> expressions, int[] newColumns) {}
+
+    private record StagedPredicateResult(int[] finalPositions, int finalCount) {}
+
+    private record ExprCols(Expression expr, int[] cols) {}
+
+    private static boolean needsCastOrWarn(ColumnInfo info) {
+        return DeclaredTypeCoercions.needsBlockCast(info.fileEsqlType(), info.esqlType(), info.dateFormatter() != null)
+            || ParquetColumnDecoding.decodeCanFailOrWarn(info);
+    }
+
+    /**
+     * Partitions pushed conjuncts into ordered evaluation stages so non-cast predicates run first
+     * and each deferred scalar cast predicate column narrows survivors before the next cast column
+     * (with {@code DataType.IP} placed last). {@code LIST} predicate columns ({@code maxRepLevel() > 0})
+     * are placed in the eager decode set before the first filter mask so their casts remain
+     * deterministic across batch boundaries.
+     *
+     * <p>Note on standalone mixed {@code OR} (e.g. {@code (keep == 1 AND src_ip == ...) OR tag == "ok"}):
+     * {@code ParquetFilterPushdownSupport} pushes the whole {@code OR} as one top-level conjunct,
+     * and {@link ParquetPushedExpressions#columnNamesOf} collects every arm, so such standalone
+     * {@code OR}s are already evaluated in a single cast stage as on {@code main}; do not alter
+     * {@code columnNamesOf} without preserving that contract.
+     */
+    private static List<EvalStage> buildEvalStages(
+        List<Attribute> attributes,
+        ColumnInfo[] columnInfos,
+        boolean[] isPredicateColumn,
+        ParquetPushedExpressions pushed
+    ) {
+        boolean anyDeferredScalarCast = false;
+        for (int col = 0; col < columnInfos.length; col++) {
+            ColumnInfo info = columnInfos[col];
+            if (isPredicateColumn[col] && info != null && info.maxRepLevel() == 0 && needsCastOrWarn(info)) {
+                anyDeferredScalarCast = true;
+                break;
+            }
+        }
+        if (anyDeferredScalarCast == false) {
+            return List.of();
+        }
+
+        Map<String, Integer> predNameToCol = new HashMap<>();
+        boolean[] eagerCol = new boolean[columnInfos.length];
+        for (int col = 0; col < columnInfos.length; col++) {
+            if (isPredicateColumn[col] == false) {
+                continue;
+            }
+            predNameToCol.put(attributes.get(col).name(), col);
+            if (columnInfos[col] != null && columnInfos[col].maxRepLevel() > 0) {
+                eagerCol[col] = true;
+            }
+        }
+
+        List<Expression> stage0Exprs = new ArrayList<>();
+        List<ExprCols> nonIpCast = new ArrayList<>();
+        List<ExprCols> ipCast = new ArrayList<>();
+        for (Expression expr : pushed.expressions()) {
+            Set<String> names = ParquetPushedExpressions.columnNamesOf(expr);
+            int[] cols = new int[names.size()];
+            int count = 0;
+            boolean touchesScalarCast = false;
+            boolean touchesIp = false;
+            for (String name : names) {
+                Integer col = predNameToCol.get(name);
+                if (col == null) {
+                    continue;
+                }
+                cols[count++] = col;
+                ColumnInfo info = columnInfos[col];
+                if (info != null && info.maxRepLevel() == 0 && needsCastOrWarn(info)) {
+                    touchesScalarCast = true;
+                    if (info.esqlType() == DataType.IP) {
+                        touchesIp = true;
+                    }
+                }
+            }
+            if (count < cols.length) {
+                cols = Arrays.copyOf(cols, count);
+            }
+            if (touchesScalarCast == false) {
+                stage0Exprs.add(expr);
+                for (int col : cols) {
+                    eagerCol[col] = true;
+                }
+            } else if (touchesIp == false) {
+                nonIpCast.add(new ExprCols(expr, cols));
+            } else {
+                ipCast.add(new ExprCols(expr, cols));
+            }
+        }
+
+        boolean[] decoded = new boolean[columnInfos.length];
+        List<Integer> eagerCols = new ArrayList<>();
+        for (int col = 0; col < eagerCol.length; col++) {
+            if (eagerCol[col]) {
+                decoded[col] = true;
+                eagerCols.add(col);
+            }
+        }
+
+        List<EvalStage> stages = new ArrayList<>();
+        if (stage0Exprs.isEmpty() == false) {
+            stages.add(new EvalStage(List.copyOf(stage0Exprs), toSortedIntArray(eagerCols)));
+            eagerCols.clear();
+        }
+
+        List<ExprCols> orderedCast = new ArrayList<>(nonIpCast.size() + ipCast.size());
+        orderedCast.addAll(nonIpCast);
+        orderedCast.addAll(ipCast);
+        boolean[] assigned = new boolean[orderedCast.size()];
+        for (int i = 0; i < orderedCast.size(); i++) {
+            if (assigned[i]) {
+                continue;
+            }
+            assigned[i] = true;
+            ExprCols entry = orderedCast.get(i);
+            List<Expression> stageExprs = new ArrayList<>();
+            stageExprs.add(entry.expr());
+            List<Integer> newCols = new ArrayList<>(eagerCols);
+            eagerCols.clear();
+            for (int col : entry.cols()) {
+                if (decoded[col] == false) {
+                    decoded[col] = true;
+                    newCols.add(col);
+                }
+            }
+            for (int j = i + 1; j < orderedCast.size(); j++) {
+                if (assigned[j] == false && allColsDecoded(orderedCast.get(j).cols(), decoded)) {
+                    assigned[j] = true;
+                    stageExprs.add(orderedCast.get(j).expr());
+                }
+            }
+            stages.add(new EvalStage(List.copyOf(stageExprs), toSortedIntArray(newCols)));
+        }
+        return stages;
+    }
+
+    private static boolean allColsDecoded(int[] cols, boolean[] decoded) {
+        for (int col : cols) {
+            if (decoded[col] == false) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static int[] toSortedIntArray(List<Integer> cols) {
+        int[] arr = new int[cols.size()];
+        for (int i = 0; i < cols.size(); i++) {
+            arr[i] = cols.get(i);
+        }
+        Arrays.sort(arr);
+        return arr;
+    }
+
     private static boolean hasProjectionOnlyColumns(boolean[] isPredicateColumn, ColumnInfo[] columnInfos) {
         for (int i = 0; i < columnInfos.length; i++) {
             if (columnInfos[i] != null && isPredicateColumn[i] == false) {
@@ -2279,6 +2446,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         return bulkDecodedColumns;
     }
 
+    /** Row groups rejected completely by two-phase Phase 1 (all rows filtered). */
+    long twoPhaseRowGroupsAllFiltered() {
+        return twoPhaseRowGroupsAllFiltered;
+    }
+
     private void logIteratorDiagnostics() {
         if (rowsEliminatedByLateMaterialization > 0) {
             logger.debug("Late materialization eliminated [{}] rows in [{}]", rowsEliminatedByLateMaterialization, fileLocation);
@@ -2574,8 +2746,21 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      */
     private BatchPredicateResult decodePredicateBatch(int rowsToRead, int rowsConsumedSoFar, WordMask globalSurvivors) {
         Block[] predicateBlocks = new Block[attributes.size()];
-        Map<String, Block> predicateBlockMap = new HashMap<>();
         try {
+            if (stagedPredicateEval) {
+                StagedPredicateResult result = evaluateStagedPredicates(predicateBlocks, rowsToRead, dictionaryBitmapsForCurrentRowGroup());
+                int survivorCount = result.finalCount();
+                int[] positions = result.finalPositions();
+                if (survivorCount == rowsToRead) {
+                    globalSurvivors.setRange(rowsConsumedSoFar, rowsConsumedSoFar + rowsToRead);
+                } else if (survivorCount > 0) {
+                    for (int j = 0; j < survivorCount; j++) {
+                        globalSurvivors.set(rowsConsumedSoFar + positions[j]);
+                    }
+                }
+                return new BatchPredicateResult(predicateBlocks, positions, survivorCount);
+            }
+            Map<String, Block> predicateBlockMap = new HashMap<>();
             for (int col = 0; col < columnInfos.length; col++) {
                 if (isPredicateColumn[col] == false) {
                     continue;
@@ -2636,6 +2821,82 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             ParquetReadFailures.closePreservingCause(e, predicateBlocks);
             throw e;
         }
+    }
+
+    /**
+     * Evaluates {@link #evalStages} in order so non-cast predicates (and eager LIST columns) run
+     * before deferred scalar cast predicate columns and each cast stage narrows survivors before
+     * the next cast column is decoded. Shared by both single-phase
+     * ({@link #nextWithLateMaterialization}) and two-phase ({@link #decodePredicateBatch}) paths.
+     */
+    private StagedPredicateResult evaluateStagedPredicates(Block[] blocks, int rowsToRead, Map<Expression, boolean[]> dictCache) {
+        int survivorCount = rowsToRead;
+        int[] positions = null;
+        Map<String, Block> blockMap = new HashMap<>();
+        for (EvalStage stage : evalStages) {
+            if (survivorCount == 0) {
+                for (int col : stage.newColumns()) {
+                    if (pageColumnReaders != null && pageColumnReaders[col] != null) {
+                        pageColumnReaders[col].skipRows(rowsToRead);
+                    }
+                }
+                continue;
+            }
+            for (int col : stage.newColumns()) {
+                ColumnInfo info = columnInfos[col];
+                if (info == null) {
+                    blocks[col] = blockFactory.newConstantNullBlock(survivorCount);
+                } else if (positions == null) {
+                    blocks[col] = readColumnBlockNoCleanup(col, info, rowsToRead);
+                } else {
+                    blocks[col] = pageColumnReaders[col].readSurvivors(rowsToRead, blockFactory, positions, survivorCount);
+                }
+                blockMap.put(attributes.get(col).name(), blocks[col]);
+            }
+            WordMask stageMask = pushedExpressions.evaluateExpressions(
+                stage.expressions(),
+                blockMap,
+                survivorCount,
+                survivorMask,
+                dictCache
+            );
+            if (stageMask != null) {
+                int nextCount = stageMask.popCount();
+                if (nextCount < survivorCount) {
+                    if (nextCount == 0) {
+                        for (int col = 0; col < blocks.length; col++) {
+                            if (blocks[col] != null) {
+                                Block b = blocks[col];
+                                blocks[col] = null;
+                                b.close();
+                            }
+                        }
+                        blockMap.clear();
+                        survivorCount = 0;
+                        positions = null;
+                    } else {
+                        int[] stagePositions = stageMask.survivingPositions();
+                        if (positions == null) {
+                            positions = stagePositions;
+                        } else {
+                            int[] composed = UninitializedArrays.newIntArray(nextCount);
+                            for (int j = 0; j < nextCount; j++) {
+                                composed[j] = positions[stagePositions[j]];
+                            }
+                            positions = composed;
+                        }
+                        for (int col = 0; col < blocks.length; col++) {
+                            if (blocks[col] != null) {
+                                blocks[col] = PageColumnReader.filterBlock(blocks[col], stagePositions, nextCount, blockFactory);
+                                blockMap.put(attributes.get(col).name(), blocks[col]);
+                            }
+                        }
+                        survivorCount = nextCount;
+                    }
+                }
+            }
+        }
+        return new StagedPredicateResult(positions, survivorCount);
     }
 
     /** Result of decoding and filtering a single predicate-column batch under two-phase. */
@@ -4274,45 +4535,58 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private Page nextWithLateMaterialization(int rowsToRead, int firstRowOfBatchInRG) {
         Block[] blocks = new Block[attributes.size()];
         try {
-            // Phase 1: decode predicate columns
-            Map<String, Block> predicateBlockMap = new HashMap<>();
-            for (int col = 0; col < columnInfos.length; col++) {
-                if (isPredicateColumn[col]) {
-                    ColumnInfo info = columnInfos[col];
-                    if (info == null) {
-                        blocks[col] = blockFactory.newConstantNullBlock(rowsToRead);
-                    } else {
-                        blocks[col] = readColumnBlockNoCleanup(col, info, rowsToRead);
-                    }
-                    predicateBlockMap.put(attributes.get(col).name(), blocks[col]);
-                }
-            }
-            // _rowPosition is never a predicate column (the optimizer never references it from a
-            // pushed expression) so it's always handled below in Phase 3, where the survivor mask
-            // is already known and the values can be filled in survivor order.
-
-            // Phase 2: evaluate filter
-            WordMask mask = pushedExpressions.evaluateFilter(
-                predicateBlockMap,
-                rowsToRead,
-                survivorMask,
-                dictionaryBitmapsForCurrentRowGroup()
-            );
-
-            int survivorCount = rowsToRead;
-            int[] positions = null;
-            if (mask != null) {
-                survivorCount = mask.popCount();
+            final int survivorCount;
+            final int[] positions;
+            if (stagedPredicateEval) {
+                // Phases 1 & 2 (staged): decode and evaluate per stage, narrowing survivors before
+                // decoding deferred cast predicate columns.
+                StagedPredicateResult result = evaluateStagedPredicates(blocks, rowsToRead, dictionaryBitmapsForCurrentRowGroup());
+                survivorCount = result.finalCount();
+                positions = result.finalPositions();
                 rowsEliminatedByLateMaterialization += (rowsToRead - survivorCount);
-                if (survivorCount < rowsToRead) {
-                    positions = mask.survivingPositions();
-                    // Compact predicate blocks
-                    for (int col = 0; col < columnInfos.length; col++) {
-                        if (isPredicateColumn[col] && blocks[col] != null) {
-                            blocks[col] = PageColumnReader.filterBlock(blocks[col], positions, survivorCount, blockFactory);
+            } else {
+                // Phase 1: decode predicate columns
+                Map<String, Block> predicateBlockMap = new HashMap<>();
+                for (int col = 0; col < columnInfos.length; col++) {
+                    if (isPredicateColumn[col]) {
+                        ColumnInfo info = columnInfos[col];
+                        if (info == null) {
+                            blocks[col] = blockFactory.newConstantNullBlock(rowsToRead);
+                        } else {
+                            blocks[col] = readColumnBlockNoCleanup(col, info, rowsToRead);
+                        }
+                        predicateBlockMap.put(attributes.get(col).name(), blocks[col]);
+                    }
+                }
+                // _rowPosition is never a predicate column (the optimizer never references it from a
+                // pushed expression) so it's always handled below in Phase 3, where the survivor mask
+                // is already known and the values can be filled in survivor order.
+
+                // Phase 2: evaluate filter
+                WordMask mask = pushedExpressions.evaluateFilter(
+                    predicateBlockMap,
+                    rowsToRead,
+                    survivorMask,
+                    dictionaryBitmapsForCurrentRowGroup()
+                );
+
+                int count = rowsToRead;
+                int[] pos = null;
+                if (mask != null) {
+                    count = mask.popCount();
+                    rowsEliminatedByLateMaterialization += (rowsToRead - count);
+                    if (count < rowsToRead) {
+                        pos = mask.survivingPositions();
+                        // Compact predicate blocks
+                        for (int col = 0; col < columnInfos.length; col++) {
+                            if (isPredicateColumn[col] && blocks[col] != null) {
+                                blocks[col] = PageColumnReader.filterBlock(blocks[col], pos, count, blockFactory);
+                            }
                         }
                     }
                 }
+                survivorCount = count;
+                positions = pos;
             }
 
             // Phase 3: decode projection-only columns
@@ -4331,7 +4605,6 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 if (info == null) {
                     blocks[col] = blockFactory.newConstantNullBlock(survivorCount);
                 } else if (survivorCount == 0) {
-                    // Skip entirely
                     if (pageColumnReaders != null && pageColumnReaders[col] != null) {
                         pageColumnReaders[col].skipRows(rowsToRead);
                     } else if (columnReaders != null && columnReaders[col] != null) {

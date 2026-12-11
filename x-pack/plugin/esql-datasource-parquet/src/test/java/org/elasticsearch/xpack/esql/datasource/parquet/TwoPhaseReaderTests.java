@@ -40,6 +40,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.InvalidArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -49,8 +50,11 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
+import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorProducer;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
+import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
@@ -81,6 +85,8 @@ import java.util.Set;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.IntFunction;
 
 import static org.hamcrest.Matchers.equalTo;
@@ -1905,6 +1911,566 @@ public class TwoPhaseReaderTests extends ESTestCase {
             }
         }
         return ids;
+    }
+
+    private static MessageType stagedSchema(
+        String name,
+        PrimitiveType.PrimitiveTypeName keepType,
+        PrimitiveType.PrimitiveTypeName valType,
+        String valName,
+        boolean includeFlag
+    ) {
+        var builder = Types.buildMessage();
+        var keepCol = builder.required(keepType);
+        var afterKeep = (keepType == PrimitiveType.PrimitiveTypeName.BINARY ? keepCol.as(LogicalTypeAnnotation.stringType()) : keepCol)
+            .named("keep");
+        var afterVal = afterKeep.required(valType).as(LogicalTypeAnnotation.stringType()).named(valName);
+        var afterLabel = afterVal.required(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named("label");
+        if (includeFlag) {
+            return afterLabel.required(PrimitiveType.PrimitiveTypeName.INT64).named("flag").named(name);
+        }
+        return afterLabel.named(name);
+    }
+
+    private byte[] buildThreeRgStagedFixture(
+        MessageType schema,
+        int rowCount,
+        int rowsPerGroup,
+        int pageRows,
+        @Nullable String noDictCol,
+        IntFunction<Group> rowFactory
+    ) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        OutputFile out = buildOutputFile(baos);
+        ExampleParquetWriter.Builder builder = ExampleParquetWriter.builder(out)
+            .withType(schema)
+            .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+            .withRowGroupSize(64L * 1024 * 1024)
+            .withRowGroupRowCountLimit(rowsPerGroup)
+            .withPageRowCountLimit(pageRows)
+            .withConf(new PlainParquetConfiguration());
+        if (noDictCol == null) {
+            builder.withDictionaryEncoding(false);
+        } else {
+            builder.withDictionaryEncoding(true).withDictionaryEncoding(noDictCol, false);
+        }
+        try (ParquetWriter<Group> writer = builder.build()) {
+            for (int i = 0; i < rowCount; i++) {
+                writer.write(rowFactory.apply(i));
+            }
+        }
+        byte[] data = baos.toByteArray();
+        assertThat(data.length, greaterThan(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE));
+        return data;
+    }
+
+    private List<Long> runTwoPhaseStagedComparison(
+        byte[] data,
+        List<Attribute> schemaAttrs,
+        ParquetPushedExpressions pushed,
+        String declaredCol,
+        int valueColIdx,
+        long expectedAllFilteredRgs
+    ) throws Exception {
+        CountingStorageObject singleObj = new CountingStorageObject(data, false);
+        ParquetFormatReader singleReader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed)
+            .withDeclaredTypeColumns(Set.of(declaredCol));
+        readAllPagesWithContext(singleReader, singleObj, stagedContext(schemaAttrs, 500, ErrorPolicy.STRICT, null), null).forEach(
+            Page::releaseBlocks
+        );
+
+        CountingStorageObject twoPhaseObj = new CountingStorageObject(data, true);
+        ParquetFormatReader twoPhaseReader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed)
+            .withDeclaredTypeColumns(Set.of(declaredCol));
+        AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+        List<Long> values = new ArrayList<>();
+        List<Page> twoPhasePages = readAllPagesWithContext(
+            twoPhaseReader,
+            twoPhaseObj,
+            stagedContext(schemaAttrs, 500, ErrorPolicy.STRICT, null),
+            it -> iterRef.set((OptimizedParquetColumnIterator) it)
+        );
+        try {
+            for (Page p : twoPhasePages) {
+                LongBlock colBlock = p.getBlock(valueColIdx);
+                for (int r = 0; r < p.getPositionCount(); r++) {
+                    values.add(colBlock.getLong(r));
+                }
+            }
+        } finally {
+            twoPhasePages.forEach(Page::releaseBlocks);
+        }
+        assertEquals("expected Phase-1 all-filtered row groups", expectedAllFilteredRgs, iterRef.get().twoPhaseRowGroupsAllFiltered());
+        assertThat(
+            "two-phase staged read must read fewer bytes than single-phase",
+            twoPhaseObj.totalBytesRead.get(),
+            lessThan(singleObj.totalBytesRead.get())
+        );
+        return values;
+    }
+
+    /**
+     * Staged late-mat (Tests 1 &amp; 3, two-phase): 3 PLAIN row groups exceeding
+     * {@link ParquetStorageObjectAdapter#DEFAULT_WINDOW_SIZE}, where RG 0 &amp; RG 2 have
+     * {@code keep in {0, 2}} with {@code x = "bad"} (defeating stats/dictionary pruning on
+     * {@code keep == 1}) and RG 1 has {@code (keep=1, "41")}, {@code (keep=0, "bad")},
+     * {@code (keep=1, "43")}. Stage 0 rejects RG 0 &amp; RG 2 and row 1 of RG 1 without casting
+     * {@code x}, saving Phase-2 I/O.
+     */
+    public void testStagedCastPredicateTwoPhaseFailFastAndAllRejectedRowGroups() throws Exception {
+        MessageType schema = stagedSchema(
+            "staged_two_phase_schema",
+            PrimitiveType.PrimitiveTypeName.INT64,
+            PrimitiveType.PrimitiveTypeName.BINARY,
+            "x",
+            false
+        );
+        byte[] data = buildThreeRgStagedFixture(schema, 9_000, 3_000, 500, null, i -> {
+            Group g = new SimpleGroupFactory(schema).newGroup();
+            long keep = (i == 3_010 || i == 4_010) ? 1L : (i >= 3_000 && i < 6_000 ? 0L : (i % 2 == 0 ? 0L : 2L));
+            String x = i == 3_010 ? "41" : (i == 4_010 ? "43" : "bad");
+            g.add("keep", keep);
+            g.add("x", x);
+            g.add("label", "z".repeat(512) + "_" + i);
+            return g;
+        });
+
+        ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
+        ReferenceAttribute xAttr = new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG);
+        List<Attribute> schemaAttrs = List.of(keepAttr, xAttr, new ReferenceAttribute(Source.EMPTY, "label", DataType.KEYWORD));
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(
+            List.of(
+                new GreaterThanOrEqual(Source.EMPTY, xAttr, new Literal(Source.EMPTY, 40L, DataType.LONG), null),
+                new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null)
+            )
+        );
+        assertEquals(List.of(41L, 43L), runTwoPhaseStagedComparison(data, schemaAttrs, pushed, "x", 1, 2L));
+    }
+
+    /**
+     * Staged late-mat (Test 5): composition alignment {@code stage0Positions[stage1Positions[j]]}
+     * on non-contiguous Stage-0 survivors across non-zero {@code rowsConsumedSoFar} batches inside
+     * an oversized 3-RG fixture, verified row-by-row via both {@code label} and {@code _rowPosition}
+     * in single-phase and two-phase.
+     */
+    public void testStagedCompositionAlignmentLabelAndRowPosition() throws Exception {
+        MessageType schema = stagedSchema(
+            "composition_schema",
+            PrimitiveType.PrimitiveTypeName.INT64,
+            PrimitiveType.PrimitiveTypeName.BINARY,
+            "x",
+            false
+        );
+        // RG 0 (0..2999) and RG 2 (6000..8999) rejected in Phase 1; RG 1 batch 1 (3500..3999,
+        // rowsConsumedSoFar=500) & batch 3 (4500..4999, rowsConsumedSoFar=1500) carry survivors.
+        byte[] data = buildThreeRgStagedFixture(schema, 9_000, 3_000, 500, null, i -> {
+            Group g = new SimpleGroupFactory(schema).newGroup();
+            long keep;
+            String x;
+            if (i == 3_500 || i == 3_502 || i == 3_505 || i == 4_510 || i == 4_512) {
+                keep = 1L;
+                x = i == 3_500 ? "41" : (i == 3_502 ? "42" : (i == 3_505 ? "43" : (i == 4_510 ? "44" : "45")));
+            } else if (i == 3_503 || i == 3_507 || i == 4_511) {
+                keep = 1L;
+                x = "10";
+            } else if (i >= 3_000 && i < 6_000) {
+                keep = 0L;
+                x = "bad";
+            } else {
+                keep = (i % 2 == 0) ? 0L : 2L;
+                x = "bad";
+            }
+            g.add("keep", keep);
+            g.add("x", x);
+            g.add("label", "p".repeat(512) + "_" + i);
+            return g;
+        });
+
+        ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
+        ReferenceAttribute xAttr = new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG);
+        ReferenceAttribute labelAttr = new ReferenceAttribute(Source.EMPTY, "label", DataType.KEYWORD);
+        ReferenceAttribute rowPosAttr = new ReferenceAttribute(Source.EMPTY, ColumnExtractor.ROW_POSITION_COLUMN, DataType.LONG);
+        List<Attribute> schemaAttrs = List.of(keepAttr, xAttr, labelAttr, rowPosAttr);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(
+            List.of(
+                new GreaterThanOrEqual(Source.EMPTY, xAttr, new Literal(Source.EMPTY, 40L, DataType.LONG), null),
+                new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null)
+            )
+        );
+
+        long[] bytesRead = new long[2];
+        for (int pass = 0; pass < 2; pass++) {
+            boolean nativeAsync = pass == 1;
+            CountingStorageObject obj = new CountingStorageObject(data, nativeAsync);
+            ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed)
+                .withDeclaredTypeColumns(Set.of("x"));
+            AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+            List<Long> observedRowPositions = new ArrayList<>();
+            List<String> observedLabels = new ArrayList<>();
+            List<Page> pages = readAllPagesWithContext(reader, obj, stagedContext(schemaAttrs, 500, ErrorPolicy.STRICT, null), it -> {
+                iterRef.set((OptimizedParquetColumnIterator) it);
+                if (it instanceof ColumnExtractorProducer cep) {
+                    cep.setExtractorId(0);
+                }
+            });
+            try {
+                BytesRef scratch = new BytesRef();
+                for (Page p : pages) {
+                    BytesRefBlock labels = p.getBlock(2);
+                    LongBlock rowPositions = p.getBlock(3);
+                    for (int r = 0; r < p.getPositionCount(); r++) {
+                        String lbl = labels.getBytesRef(labels.getFirstValueIndex(r), scratch).utf8ToString();
+                        observedLabels.add(lbl.substring(lbl.lastIndexOf('_') + 1));
+                        observedRowPositions.add(rowPositions.getLong(r));
+                    }
+                }
+            } finally {
+                pages.forEach(Page::releaseBlocks);
+            }
+            bytesRead[pass] = obj.totalBytesRead.get();
+            assertEquals("label alignment (async=" + nativeAsync + ")", List.of("3500", "3502", "3505", "4510", "4512"), observedLabels);
+            assertEquals(
+                "_rowPosition alignment (async=" + nativeAsync + ")",
+                List.of(3500L, 3502L, 3505L, 4510L, 4512L),
+                observedRowPositions
+            );
+            if (nativeAsync) {
+                assertEquals(2L, iterRef.get().twoPhaseRowGroupsAllFiltered());
+                assertThat(bytesRead[1], lessThan(bytesRead[0]));
+            }
+        }
+    }
+
+    /**
+     * Staged late-mat (Test 6): a Stage-1 mixed conjunct reading a Stage-0 dictionary-encoded
+     * column ({@code flag == 1 AND keep != "drop" AND (keep == "vip" OR x >= 40)}) evaluates against
+     * the compacted Stage-0 ordinal block in single-phase and two-phase.
+     */
+    public void testStagedMixedConjunctReadsCompactedStage0OrdinalBlock() throws Exception {
+        MessageType schema = stagedSchema(
+            "mixed_stage_schema",
+            PrimitiveType.PrimitiveTypeName.BINARY,
+            PrimitiveType.PrimitiveTypeName.BINARY,
+            "x",
+            true
+        );
+        // keep stays dictionary-encoded; flag has no dictionary and holds {0, 2} in RG 0 & RG 2.
+        byte[] data = buildThreeRgStagedFixture(schema, 9_000, 3_000, 500, "flag", i -> {
+            Group g = new SimpleGroupFactory(schema).newGroup();
+            if (i >= 3_500 && i < 3_520) {
+                int mod = (i - 3_500) % 5;
+                g.add("keep", mod == 0 ? "drop" : (mod == 1 ? "vip" : "ok"));
+                g.add("x", mod == 0 ? "bad" : (mod == 2 ? "45" : "10"));
+                g.add("flag", 1L);
+            } else if (i >= 3_000 && i < 6_000) {
+                g.add("keep", "drop");
+                g.add("x", "bad");
+                g.add("flag", 0L);
+            } else {
+                g.add("keep", i % 2 == 0 ? "drop" : "ok");
+                g.add("x", "bad");
+                g.add("flag", i % 2 == 0 ? 0L : 2L);
+            }
+            g.add("label", "m".repeat(512) + "_" + i);
+            return g;
+        });
+
+        ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.KEYWORD);
+        ReferenceAttribute xAttr = new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG);
+        ReferenceAttribute labelAttr = new ReferenceAttribute(Source.EMPTY, "label", DataType.KEYWORD);
+        ReferenceAttribute flagAttr = new ReferenceAttribute(Source.EMPTY, "flag", DataType.LONG);
+        List<Attribute> schemaAttrs = List.of(keepAttr, xAttr, labelAttr, flagAttr);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(
+            List.of(
+                new Or(
+                    Source.EMPTY,
+                    new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, new BytesRef("vip"), DataType.KEYWORD), null),
+                    new GreaterThanOrEqual(Source.EMPTY, xAttr, new Literal(Source.EMPTY, 40L, DataType.LONG), null)
+                ),
+                new NotEquals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, new BytesRef("drop"), DataType.KEYWORD), null),
+                new Equals(Source.EMPTY, flagAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null)
+            )
+        );
+
+        List<String> expectedIndices = List.of("3501", "3502", "3506", "3507", "3511", "3512", "3516", "3517");
+        long[] bytesRead = new long[2];
+        for (int pass = 0; pass < 2; pass++) {
+            boolean nativeAsync = pass == 1;
+            CountingStorageObject obj = new CountingStorageObject(data, nativeAsync);
+            ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed)
+                .withDeclaredTypeColumns(Set.of("x"));
+            AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+            List<String> actualIndices = new ArrayList<>();
+            List<Page> pages = readAllPagesWithContext(
+                reader,
+                obj,
+                stagedContext(schemaAttrs, 500, ErrorPolicy.STRICT, null),
+                it -> iterRef.set((OptimizedParquetColumnIterator) it)
+            );
+            try {
+                BytesRef scratch = new BytesRef();
+                for (Page p : pages) {
+                    BytesRefBlock labels = p.getBlock(2);
+                    for (int r = 0; r < p.getPositionCount(); r++) {
+                        String lbl = labels.getBytesRef(labels.getFirstValueIndex(r), scratch).utf8ToString();
+                        actualIndices.add(lbl.substring(lbl.lastIndexOf('_') + 1));
+                    }
+                }
+            } finally {
+                pages.forEach(Page::releaseBlocks);
+            }
+            bytesRead[pass] = obj.totalBytesRead.get();
+            assertEquals("mixed Stage 0/1 parity (async=" + nativeAsync + ")", expectedIndices, actualIndices);
+            if (nativeAsync) {
+                assertEquals(2L, iterRef.get().twoPhaseRowGroupsAllFiltered());
+                assertThat(bytesRead[1], lessThan(bytesRead[0]));
+            }
+        }
+    }
+
+    /**
+     * Staged late-mat (Test 8, two-phase): fused {@code STRING_PARSE} ({@code BINARY UTF8} declared
+     * {@code datetime}) uses {@code readSurvivors -> readBatchSparse} in two-phase so
+     * {@code fail_fast} ignores unparseable rows in rejected batches/row groups and saves Phase-2 I/O.
+     */
+    public void testStagedStringParseDatetimeTwoPhaseAndAllRejectedRowGroups() throws Exception {
+        MessageType schema = stagedSchema(
+            "staged_datetime_two_phase",
+            PrimitiveType.PrimitiveTypeName.INT64,
+            PrimitiveType.PrimitiveTypeName.BINARY,
+            "ts",
+            false
+        );
+        byte[] data = buildThreeRgStagedFixture(schema, 9_000, 3_000, 500, null, i -> {
+            Group g = new SimpleGroupFactory(schema).newGroup();
+            long keep = (i == 3_010 || i == 4_010) ? 1L : (i >= 3_000 && i < 6_000 ? 0L : (i % 2 == 0 ? 0L : 2L));
+            String ts = i == 3_010 ? "2026-01-01T00:00:00Z" : (i == 4_010 ? "2026-01-02T00:00:00Z" : "not-a-date");
+            g.add("keep", keep);
+            g.add("ts", ts);
+            g.add("label", "d".repeat(512) + "_" + i);
+            return g;
+        });
+
+        ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
+        ReferenceAttribute tsAttr = new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME);
+        List<Attribute> schemaAttrs = List.of(keepAttr, tsAttr, new ReferenceAttribute(Source.EMPTY, "label", DataType.KEYWORD));
+        long thresholdMillis = Instant.parse("2026-01-01T12:00:00Z").toEpochMilli();
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(
+            List.of(
+                new GreaterThanOrEqual(Source.EMPTY, tsAttr, new Literal(Source.EMPTY, thresholdMillis, DataType.DATETIME), null),
+                new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null)
+            )
+        );
+        assertEquals(
+            List.of(Instant.parse("2026-01-02T00:00:00Z").toEpochMilli()),
+            runTwoPhaseStagedComparison(data, schemaAttrs, pushed, "ts", 1, 2L)
+        );
+    }
+
+    /**
+     * Staged late-mat (Test 9): rejects RG 0 in Phase 1 before RG 1 throws in Stage 1 after
+     * Batch 0 entered {@code predicateBatches} and Stage 0 compacted Batch 1's blocks; asserts
+     * {@code twoPhaseRowGroupsAllFiltered() == 1} and {@code breaker.getUsed() == 0}.
+     */
+    public void testStagedStage1FailureReleasesBreakerOnSingleAndTwoPhase() throws Exception {
+        MessageType schema = stagedSchema(
+            "breaker_failure_schema",
+            PrimitiveType.PrimitiveTypeName.INT64,
+            PrimitiveType.PrimitiveTypeName.BINARY,
+            "x",
+            false
+        );
+        byte[] data = buildThreeRgStagedFixture(schema, 9_000, 3_000, 500, null, i -> {
+            Group g = new SimpleGroupFactory(schema).newGroup();
+            long keep;
+            String x;
+            if (i == 3_010) {
+                keep = 1L;
+                x = "41"; // Batch 0 of RG 1 succeeds into predicateBatches
+            } else if (i == 3_500 || i == 3_502 || i == 3_504) {
+                keep = 1L;
+                x = i == 3_504 ? "bad" : "41"; // Batch 1 of RG 1: Stage 0 compacts, Stage 1 throws
+            } else if (i >= 3_000 && i < 6_000) {
+                keep = 0L;
+                x = "bad";
+            } else {
+                keep = i % 2 == 0 ? 0L : 2L;
+                x = "bad";
+            }
+            g.add("keep", keep);
+            g.add("x", x);
+            g.add("label", "b".repeat(512) + "_" + i);
+            return g;
+        });
+
+        ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
+        ReferenceAttribute xAttr = new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG);
+        List<Attribute> schemaAttrs = List.of(keepAttr, xAttr, new ReferenceAttribute(Source.EMPTY, "label", DataType.KEYWORD));
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(
+            List.of(
+                new GreaterThanOrEqual(Source.EMPTY, xAttr, new Literal(Source.EMPTY, 40L, DataType.LONG), null),
+                new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null)
+            )
+        );
+
+        for (boolean nativeAsync : List.of(false, true)) {
+            LimitedBreaker trackingBreaker = new LimitedBreaker("staged-leak-test", ByteSizeValue.ofMb(64));
+            BlockFactory trackingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(trackingBreaker).build();
+            ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(trackingFactory, true).withPushedFilter(pushed)
+                .withDeclaredTypeColumns(Set.of("x"));
+            CountingStorageObject obj = new CountingStorageObject(data, nativeAsync);
+            AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+            expectThrows(
+                InvalidArgumentException.class,
+                () -> readAllPagesWithContext(
+                    reader,
+                    obj,
+                    stagedContext(schemaAttrs, 500, ErrorPolicy.STRICT, null),
+                    it -> iterRef.set((OptimizedParquetColumnIterator) it)
+                ).forEach(Page::releaseBlocks)
+            );
+            if (nativeAsync) {
+                assertEquals(1L, iterRef.get().twoPhaseRowGroupsAllFiltered());
+            }
+            assertEquals("breaker leak on Stage-1 failure (async=" + nativeAsync + ")", 0L, trackingBreaker.getUsed());
+        }
+    }
+
+    /**
+     * Regression for staged predicate reordering on top of #3003:
+     * {@code x >= 40 AND ((keep == 1 AND b IN ("target", c)) OR tag == "yes")} with {@code x}
+     * declared {@code LONG} over strings and {@code keep}, {@code b}, {@code c}, {@code tag}
+     * native. Without #3003, staging runs the {@code OR} in Stage 0 before {@code x >= 40} rejects
+     * the batch and throws {@code Expected literal} on {@code c}; with #3003, non-literal
+     * {@code IN} is declined under {@code RECHECK} so rejected batches return 0 rows and matching
+     * {@code b = c} rows survive.
+     */
+    public void testStagedCompoundOrWithNestedAndColumnValuedInDoesNotThrow() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("id")
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("keep")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("x")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("b")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("c")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("tag")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("label")
+            .named("staged_compound_in_schema");
+
+        // Batch 0..8 (RG 0 & RG 1 prefix): all x = "10" with keep = 1 (previously short-circuited on
+        // main, failed in Stage 0 without #3003). Row 4501 (RG 1): matches via x = "50", keep = 1, b = c.
+        byte[] data = buildThreeRgStagedFixture(schema, 9_000, 3_000, 500, null, i -> {
+            Group g = new SimpleGroupFactory(schema).newGroup();
+            g.add("id", (long) i);
+            g.add("keep", (i == 4_501 || i % 10 != 0) ? 1L : 0L);
+            g.add("x", i == 4_501 ? "50" : "10");
+            if (i == 4_501) {
+                g.add("b", "same");
+                g.add("c", "same");
+            } else {
+                g.add("b", "b_" + i);
+                g.add("c", "c_" + i);
+            }
+            g.add("tag", "no");
+            g.add("label", "l".repeat(512) + "_" + i);
+            return g;
+        });
+
+        ReferenceAttribute idAttr = new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG);
+        ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
+        ReferenceAttribute xAttr = new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG);
+        ReferenceAttribute bAttr = new ReferenceAttribute(Source.EMPTY, "b", DataType.KEYWORD);
+        ReferenceAttribute cAttr = new ReferenceAttribute(Source.EMPTY, "c", DataType.KEYWORD);
+        ReferenceAttribute tagAttr = new ReferenceAttribute(Source.EMPTY, "tag", DataType.KEYWORD);
+        ReferenceAttribute labelAttr = new ReferenceAttribute(Source.EMPTY, "label", DataType.KEYWORD);
+        List<Attribute> schemaAttrs = List.of(idAttr, keepAttr, xAttr, bAttr, cAttr, tagAttr, labelAttr);
+
+        Expression xGte40 = new GreaterThanOrEqual(Source.EMPTY, xAttr, new Literal(Source.EMPTY, 40L, DataType.LONG), null);
+        Expression orExpr = new Or(
+            Source.EMPTY,
+            new And(
+                Source.EMPTY,
+                new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null),
+                new In(Source.EMPTY, bAttr, List.of(new Literal(Source.EMPTY, new BytesRef("target"), DataType.KEYWORD), cAttr))
+            ),
+            new Equals(Source.EMPTY, tagAttr, new Literal(Source.EMPTY, new BytesRef("yes"), DataType.KEYWORD), null)
+        );
+        FilterPushdownSupport.PushdownResult pushResult = new ParquetFilterPushdownSupport().pushFilters(List.of(xGte40, orExpr));
+        assertTrue(pushResult.hasPushedFilter());
+
+        for (boolean nativeAsync : List.of(false, true)) {
+            ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
+                pushResult.pushedFilter()
+            ).withDeclaredTypeColumns(Set.of("x"));
+            List<Page> pages = readAllPagesWithContext(
+                reader,
+                new CountingStorageObject(data, nativeAsync),
+                stagedContext(schemaAttrs, 500, ErrorPolicy.STRICT, null),
+                null
+            );
+            try {
+                assertEquals("async=" + nativeAsync, Set.of(4_501L), collectIds(pages));
+            } finally {
+                pages.forEach(Page::releaseBlocks);
+            }
+        }
+    }
+
+    private static FormatReadContext stagedContext(
+        List<Attribute> schema,
+        int batchSize,
+        @Nullable ErrorPolicy policy,
+        @Nullable Consumer<String> warningSink
+    ) {
+        FormatReadContext.Builder b = FormatReadContext.builder()
+            .projectedColumns(schema.stream().map(Attribute::name).toList())
+            .readSchema(schema)
+            .batchSize(batchSize);
+        if (policy != null) {
+            b.errorPolicy(policy);
+        }
+        if (warningSink != null) {
+            b.informationalWarningSink(warningSink);
+        }
+        return b.build();
+    }
+
+    private List<Page> readAllPagesWithContext(
+        ParquetFormatReader reader,
+        StorageObject obj,
+        FormatReadContext context,
+        @Nullable Consumer<CloseableIterator<Page>> beforeIterate
+    ) throws IOException {
+        List<Page> pages = new ArrayList<>();
+        try (CloseableIterator<Page> it = reader.read(obj, context)) {
+            if (beforeIterate != null) {
+                beforeIterate.accept(it);
+            }
+            while (it.hasNext()) {
+                pages.add(it.next());
+            }
+            return pages;
+        } catch (Throwable t) {
+            for (Page p : pages) {
+                try {
+                    p.releaseBlocks();
+                } catch (Throwable releaseEx) {
+                    t.addSuppressed(releaseEx);
+                }
+            }
+            throw t;
+        }
     }
 
     private byte[] buildParquetWithPageSize(MessageType schema, int rowCount, int pageSize, IntFunction<Group> rowFactory)

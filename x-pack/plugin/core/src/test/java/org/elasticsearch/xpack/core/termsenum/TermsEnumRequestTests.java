@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.core.termsenum;
 
 import org.apache.lucene.index.IndexWriter;
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionRequestValidationException;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
@@ -19,6 +20,7 @@ import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.indices.IndicesModule;
 import org.elasticsearch.search.SearchModule;
 import org.elasticsearch.test.AbstractXContentSerializingTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentType;
@@ -52,6 +54,7 @@ public class TermsEnumRequestTests extends AbstractXContentSerializingTestCase<T
         request.size(randomIntBetween(1, 20));
         request.field(randomAlphaOfLengthBetween(3, 10));
         request.caseInsensitive(randomBoolean());
+        request.allowPartial(randomBoolean());
         if (randomBoolean()) {
             request.indexFilter(QueryBuilders.termQuery("field", randomAlphaOfLength(5)));
         }
@@ -110,6 +113,7 @@ public class TermsEnumRequestTests extends AbstractXContentSerializingTestCase<T
             );
             request.indicesOptions(indicesOptions);
         });
+        mutators.add(request -> request.allowPartial(request.allowPartial() == false));
         mutators.add(
             request -> request.indexFilter(request.indexFilter() != null ? request.indexFilter().boost(2) : QueryBuilders.matchAllQuery())
         );
@@ -177,5 +181,17 @@ public class TermsEnumRequestTests extends AbstractXContentSerializingTestCase<T
             "prefix string larger than 32766 characters, which is the maximum allowed term length for keyword fields.",
             validationException.validationErrors().get(0)
         );
+    }
+
+    /**
+     * A node that predates {@code allow_partial} would silently ignore it and fail on the very fields it is meant to rescue, so
+     * sending the flag to one must fail rather than drop it.
+     */
+    public void testAllowPartialIsRejectedByNodesThatDoNotKnowIt() throws IOException {
+        TransportVersion older = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("terms_enum_allow_partial"));
+        TermsEnumRequest withoutFlag = createTestInstance().allowPartial(false);
+        assertEquals(withoutFlag, copyInstance(withoutFlag, older));
+        TermsEnumRequest withFlag = createTestInstance().allowPartial(true);
+        expectThrows(IllegalArgumentException.class, () -> copyInstance(withFlag, older));
     }
 }

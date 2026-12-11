@@ -47,6 +47,7 @@ public class TermsEnumAction extends ActionType<TermsEnumResponse> {
         PARSER.declareString(TermsEnumRequest::searchAfter, new ParseField("search_after"));
         PARSER.declareInt(TermsEnumRequest::size, new ParseField("size"));
         PARSER.declareBoolean(TermsEnumRequest::caseInsensitive, new ParseField("case_insensitive"));
+        PARSER.declareBoolean(TermsEnumRequest::allowPartial, new ParseField("allow_partial"));
         PARSER.declareField(
             TermsEnumRequest::timeout,
             (p, c) -> TimeValue.parseTimeValue(p.text(), TIMEOUT.getPreferredName()),

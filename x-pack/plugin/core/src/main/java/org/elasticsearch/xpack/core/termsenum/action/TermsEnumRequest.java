@@ -36,6 +36,8 @@ public final class TermsEnumRequest extends BroadcastRequest<TermsEnumRequest> i
 
     static final TransportVersion TERMS_ENUM_CPS_RESOLVED_EXPRESSIONS = TransportVersion.fromName("terms_enum_cps_resolved_expressions");
 
+    static final TransportVersion TERMS_ENUM_ALLOW_PARTIAL = TransportVersion.fromName("terms_enum_allow_partial");
+
     public static final IndicesOptions DEFAULT_INDICES_OPTIONS = SearchRequest.DEFAULT_INDICES_OPTIONS;
     public static final int DEFAULT_SIZE = 10;
     public static final TimeValue DEFAULT_TIMEOUT = new TimeValue(1000);
@@ -45,6 +47,7 @@ public final class TermsEnumRequest extends BroadcastRequest<TermsEnumRequest> i
     private String searchAfter = null;
     private int size = DEFAULT_SIZE;
     private boolean caseInsensitive;
+    private boolean allowPartial;
     private QueryBuilder indexFilter;
     // Set internally by RestTermsEnumAction, not client-supplied XContent; excluded from equals/hashCode
     // so it doesn't break XContent round-trip equality checks.
@@ -74,6 +77,7 @@ public final class TermsEnumRequest extends BroadcastRequest<TermsEnumRequest> i
         this.string = clone.string;
         this.searchAfter = clone.searchAfter;
         this.caseInsensitive = clone.caseInsensitive;
+        this.allowPartial = clone.allowPartial;
         this.size = clone.size;
         this.indexFilter = clone.indexFilter;
         this.includeResolvedTo = clone.includeResolvedTo;
@@ -97,6 +101,11 @@ public final class TermsEnumRequest extends BroadcastRequest<TermsEnumRequest> i
         } else {
             includeResolvedTo = false;
         }
+        if (in.getTransportVersion().supports(TERMS_ENUM_ALLOW_PARTIAL)) {
+            allowPartial = in.readBoolean();
+        } else {
+            allowPartial = false;
+        }
     }
 
     @Override
@@ -110,6 +119,11 @@ public final class TermsEnumRequest extends BroadcastRequest<TermsEnumRequest> i
         out.writeOptionalNamedWriteable(indexFilter);
         if (out.getTransportVersion().supports(TERMS_ENUM_CPS_RESOLVED_EXPRESSIONS)) {
             out.writeBoolean(includeResolvedTo);
+        }
+        if (out.getTransportVersion().supports(TERMS_ENUM_ALLOW_PARTIAL)) {
+            out.writeBoolean(allowPartial);
+        } else if (allowPartial) {
+            throw new IllegalArgumentException("[allow_partial] is not supported by all nodes in the cluster");
         }
     }
 
@@ -126,6 +140,9 @@ public final class TermsEnumRequest extends BroadcastRequest<TermsEnumRequest> i
         builder.field("size", size);
         builder.field("timeout", timeout());
         builder.field("case_insensitive", caseInsensitive);
+        if (allowPartial) {
+            builder.field("allow_partial", true);
+        }
         if (indexFilter != null) {
             builder.field("index_filter", indexFilter);
         }
@@ -285,6 +302,19 @@ public final class TermsEnumRequest extends BroadcastRequest<TermsEnumRequest> i
     }
 
     /**
+     * Whether the caller accepts terms from fields that can only list some of their terms cheaply, such as keyword fields
+     * in columnar index modes. A response built from such a field reports {@code complete: false}.
+     */
+    public TermsEnumRequest allowPartial(boolean allowPartial) {
+        this.allowPartial = allowPartial;
+        return this;
+    }
+
+    public boolean allowPartial() {
+        return allowPartial;
+    }
+
+    /**
      * Allows to filter shards if the provided {@link QueryBuilder} rewrites to `match_none`.
      */
     public TermsEnumRequest indexFilter(QueryBuilder indexFilter) {
@@ -311,6 +341,8 @@ public final class TermsEnumRequest extends BroadcastRequest<TermsEnumRequest> i
             + timeout().getMillis()
             + " case_insensitive="
             + caseInsensitive
+            + " allow_partial="
+            + allowPartial
             + " indexFilter = "
             + indexFilter
             + " searchAfter["
@@ -325,6 +357,7 @@ public final class TermsEnumRequest extends BroadcastRequest<TermsEnumRequest> i
         TermsEnumRequest that = (TermsEnumRequest) o;
         return size == that.size
             && caseInsensitive == that.caseInsensitive
+            && allowPartial == that.allowPartial
             && Objects.equals(field, that.field)
             && Objects.equals(string, that.string)
             && Objects.equals(searchAfter, that.searchAfter)
@@ -336,7 +369,17 @@ public final class TermsEnumRequest extends BroadcastRequest<TermsEnumRequest> i
 
     @Override
     public int hashCode() {
-        int result = Objects.hash(field, string, searchAfter, size, caseInsensitive, indexFilter, indicesOptions(), timeout());
+        int result = Objects.hash(
+            field,
+            string,
+            searchAfter,
+            size,
+            caseInsensitive,
+            allowPartial,
+            indexFilter,
+            indicesOptions(),
+            timeout()
+        );
         result = 31 * result + Arrays.hashCode(indices);
         return result;
     }

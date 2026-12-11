@@ -674,6 +674,26 @@ public abstract class MappedFieldType {
     }
 
     /**
+     * Like {@link #getTerms(IndexReader, String, boolean, String)}, for a caller that accepts an incomplete answer.
+     * A field type that can only list some of its terms cheaply answers from that list when {@code allowPartial} is
+     * true, and otherwise behaves exactly as the four argument method does. The default ignores the flag.
+     *
+     * @param allowPartial whether the caller accepts a list that may leave terms out; see {@link #termsEnumMayBePartial()}
+     */
+    public TermsEnum getTerms(IndexReader reader, String prefix, boolean caseInsensitive, String searchAfter, boolean allowPartial)
+        throws IOException {
+        return getTerms(reader, prefix, caseInsensitive, searchAfter);
+    }
+
+    /**
+     * Whether {@link #getTerms(IndexReader, String, boolean, String, boolean)} with {@code allowPartial} set can leave
+     * terms out, so that a response built from it must not claim to be complete.
+     */
+    public boolean termsEnumMayBePartial() {
+        return false;
+    }
+
+    /**
      * Validate that this field can be the target of {@link IndexMetadata#INDEX_ROUTING_PATH}.
      */
     public void validateMatchedRoutingPath(String routingPath) {

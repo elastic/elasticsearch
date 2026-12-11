@@ -1125,13 +1125,34 @@ public final class KeywordFieldMapper extends FieldMapper {
 
         @Override
         public TermsEnum getTerms(IndexReader reader, String prefix, boolean caseInsensitive, String searchAfter) throws IOException {
+            return getTerms(reader, prefix, caseInsensitive, searchAfter, false);
+        }
+
+        @Override
+        public boolean termsEnumMayBePartial() {
+            return indexType.hasTerms() == false && hasDocValues() && usesBinaryDocValues();
+        }
+
+        @Override
+        public TermsEnum getTerms(IndexReader reader, String prefix, boolean caseInsensitive, String searchAfter, boolean allowPartial)
+            throws IOException {
             Terms terms = null;
             if (indexType.hasTerms()) {
                 terms = MultiTerms.getTerms(reader, name());
             } else if (hasDocValues()) {
                 if (usesBinaryDocValues()) {
-                    // Not possible to support terms enum api as underlying doc values lacks the capabilities to support it.
-                    throw new IllegalArgumentException("terms enum is unsupported for field [" + name() + "]");
+                    if (allowPartial == false) {
+                        // Binary doc values keep no complete sorted list of values, and building one means reading every value,
+                        // which a terms enum request must not do. The caller can opt in to the frequent terms each segment keeps.
+                        throw new IllegalArgumentException(
+                            "terms enum is unsupported for field ["
+                                + name()
+                                + "] because it is not indexed and stores its values as binary doc values, which keep no complete"
+                                + " list of terms. Set [allow_partial] to true to get the most frequent terms with an incomplete"
+                                + " result, or map the field with [index: true]"
+                        );
+                    }
+                    terms = ColumnarVocabularyTerms.getTerms(reader, name());
                 } else {
                     terms = SortedSetDocValuesTerms.getTerms(reader, name());
                 }

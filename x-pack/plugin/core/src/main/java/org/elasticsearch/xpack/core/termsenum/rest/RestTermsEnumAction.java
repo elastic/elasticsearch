@@ -21,12 +21,15 @@ import org.elasticsearch.xpack.core.termsenum.action.TermsEnumRequest;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Set;
 
 import static org.elasticsearch.rest.RestRequest.Method.GET;
 import static org.elasticsearch.rest.RestRequest.Method.POST;
 
 @ServerlessScope(Scope.PUBLIC)
 public class RestTermsEnumAction extends BaseRestHandler {
+
+    private static final Set<String> CAPABILITIES = Set.of("allow_partial");
 
     private final CrossProjectModeDecider crossProjectModeDecider;
 
@@ -42,6 +45,11 @@ public class RestTermsEnumAction extends BaseRestHandler {
     @Override
     public String getName() {
         return "term_enum_action";
+    }
+
+    @Override
+    public Set<String> supportedCapabilities() {
+        return CAPABILITIES;
     }
 
     @Override

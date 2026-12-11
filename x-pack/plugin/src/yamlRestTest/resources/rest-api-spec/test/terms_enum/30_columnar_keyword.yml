@@ -1,0 +1,92 @@
+---
+setup:
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: PUT
+          path: /{index}
+          capabilities: [ columnar_index_modes ]
+        - method: POST
+          path: /{index}/_terms_enum
+          capabilities: [ allow_partial ]
+      reason: "keyword fields in columnar index modes store binary doc values, which only support a partial terms enum"
+
+  - do:
+      indices.create:
+        index: test_columnar
+        body:
+          settings:
+            index:
+              mode: columnar
+              number_of_shards: 1
+          mappings:
+            properties:
+              kw:
+                type: keyword
+              indexed_kw:
+                type: keyword
+                index: true
+
+  # Every value is written several times so that it is frequent enough for the segment's term lists, which leave rare values out.
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "test_columnar" } }
+          - { "kw": "admin", "indexed_kw": "admin" }
+          - { "index": { "_index": "test_columnar" } }
+          - { "kw": "admin", "indexed_kw": "admin" }
+          - { "index": { "_index": "test_columnar" } }
+          - { "kw": "adminer", "indexed_kw": "adminer" }
+          - { "index": { "_index": "test_columnar" } }
+          - { "kw": "adminer", "indexed_kw": "adminer" }
+          - { "index": { "_index": "test_columnar" } }
+          - { "kw": "api", "indexed_kw": "api" }
+          - { "index": { "_index": "test_columnar" } }
+          - { "kw": "api", "indexed_kw": "api" }
+
+---
+"Binary doc values keyword fails with an explanation unless a partial result is allowed":
+  - do:
+      terms_enum:
+        index: test_columnar
+        body: { "field": "kw", "string": "ad" }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.reason.reason: "/.*allow_partial.*/" }
+  - match: { terms: [] }
+  - match: { complete: false }
+
+---
+"Binary doc values keyword returns the frequent terms and says the result is partial":
+  - do:
+      terms_enum:
+        index: test_columnar
+        body: { "field": "kw", "string": "ad", "allow_partial": true }
+  - match: { _shards.failed: 0 }
+  - match: { terms: [ "admin", "adminer" ] }
+  - match: { complete: false }
+
+---
+"Partial results support search_after":
+  - do:
+      terms_enum:
+        index: test_columnar
+        body: { "field": "kw", "search_after": "admin", "allow_partial": true }
+  - match: { terms: [ "adminer", "api" ] }
+  - match: { complete: false }
+
+---
+"Indexed keyword in a columnar index stays complete":
+  - do:
+      terms_enum:
+        index: test_columnar
+        body: { "field": "indexed_kw", "string": "ad", "allow_partial": true }
+  - match: { terms: [ "admin", "adminer" ] }
+  - match: { complete: true }
+
+  - do:
+      terms_enum:
+        index: test_columnar
+        body: { "field": "indexed_kw", "string": "ad" }
+  - match: { terms: [ "admin", "adminer" ] }
+  - match: { complete: true }

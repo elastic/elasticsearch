@@ -32,6 +32,7 @@ public class NodeTermsEnumRequest extends AbstractTransportRequest implements In
     private final String searchAfter;
     private final long taskStartedTimeMillis;
     private final boolean caseInsensitive;
+    private final boolean allowPartial;
     private final int size;
     private final long timeout;
     private final QueryBuilder indexFilter;
@@ -53,6 +54,7 @@ public class NodeTermsEnumRequest extends AbstractTransportRequest implements In
         this.string = request.string();
         this.searchAfter = request.searchAfter();
         this.caseInsensitive = request.caseInsensitive();
+        this.allowPartial = request.allowPartial();
         this.size = request.size();
         this.timeout = request.timeout().getMillis();
         this.taskStartedTimeMillis = taskStartTimeMillis;
@@ -71,6 +73,7 @@ public class NodeTermsEnumRequest extends AbstractTransportRequest implements In
         timeout = in.readVLong();
         taskStartedTimeMillis = in.readVLong();
         indexFilter = in.readOptionalNamedWriteable(QueryBuilder.class);
+        allowPartial = in.getTransportVersion().supports(TermsEnumRequest.TERMS_ENUM_ALLOW_PARTIAL) && in.readBoolean();
         nodeId = in.readString();
         int numShards = in.readVInt();
         shardIds = Sets.newHashSetWithExpectedSize(numShards);
@@ -95,6 +98,11 @@ public class NodeTermsEnumRequest extends AbstractTransportRequest implements In
         out.writeVLong(remainingTimeForShardToUse);
         out.writeVLong(taskStartedTimeMillis);
         out.writeOptionalNamedWriteable(indexFilter);
+        if (out.getTransportVersion().supports(TermsEnumRequest.TERMS_ENUM_ALLOW_PARTIAL)) {
+            out.writeBoolean(allowPartial);
+        } else if (allowPartial) {
+            throw new IllegalArgumentException("[allow_partial] is not supported by all nodes in the cluster");
+        }
         out.writeString(nodeId);
         out.writeVInt(shardIds.size());
         for (ShardId shardId : shardIds) {
@@ -105,6 +113,10 @@ public class NodeTermsEnumRequest extends AbstractTransportRequest implements In
 
     public String field() {
         return field;
+    }
+
+    public boolean allowPartial() {
+        return allowPartial;
     }
 
     @Nullable

@@ -78,6 +78,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.index.mapper.BinaryDocValuesFormat.SEPARATE_COUNT;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -673,7 +674,11 @@ public class KeywordFieldTypeTests extends FieldTypeTestCase {
             RandomIndexWriter writer = new RandomIndexWriter(random(), dir);
             IndexReader reader = writer.getReader();
             writer.close();
-            expectThrows(IllegalArgumentException.class, () -> ft.getTerms(reader, "", randomBoolean(), null));
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> ft.getTerms(reader, "", randomBoolean(), null));
+            assertThat(e.getMessage(), containsString("allow_partial"));
+            assertTrue(ft.termsEnumMayBePartial());
+            // With the caller's consent the field answers, here with nothing as the index is empty.
+            assertNull(ft.getTerms(reader, "", randomBoolean(), null, true));
             reader.close();
         }
     }

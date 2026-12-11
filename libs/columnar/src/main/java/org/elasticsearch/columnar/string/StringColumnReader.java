@@ -339,6 +339,32 @@ public abstract sealed class StringColumnReader implements ColumnPrefetcher.Colu
         SummaryFormat.read(summary, inputs, source, size, terms, counts);
     }
 
+    /**
+     * The dictionary's terms in byte order, addressable by position for a seek, or null on a column with no
+     * dictionary. Callers can bisect it and read a prefix's run without touching the column's values, which is
+     * what makes a prefix lookup cheap. It holds the terms the dictionary names and nothing else, so a value
+     * that escaped it is not here.
+     *
+     * <p>The reader is shared with this column's own reads and keeps a decoded block, so it is for one
+     * thread at a time, like the column.
+     */
+    public ValueStream.Reader dictionaryTerms() {
+        return null;
+    }
+
+    /**
+     * The terms the summary stored of its own, in byte order, or null when the column recorded none. A
+     * dictionary column whose summary is its dictionary answers null here; read {@link #dictionaryTerms}
+     * instead. Like the dictionary, the terms are the frequent ones: a rare value may be missing.
+     */
+    public ValueStream.Reader summaryTerms() throws IOException {
+        final StringColumnMetadata.Summary summary = meta.summary();
+        if (summary == null || summary.terms() == null) {
+            return null;
+        }
+        return summary.terms().open(inputs);
+    }
+
     /** What a summary that stored no terms of its own is read from, which only a dictionary column has. */
     protected ValueStream.Reader summarisedTerms() {
         return null;

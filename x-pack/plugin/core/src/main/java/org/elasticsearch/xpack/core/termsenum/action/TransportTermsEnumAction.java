@@ -375,6 +375,8 @@ public class TransportTermsEnumAction extends HandledTransportAction<TermsEnumRe
         long timeout_millis = request.timeout();
         long scheduledEnd = request.nodeStartedTimeMillis() + timeout_millis;
 
+        // Set when a field answered from a list that may leave terms out, so the response must not claim to be complete.
+        boolean mayBePartial = false;
         ArrayList<Closeable> openedResources = new ArrayList<>();
         try {
             MultiShardTermsEnum.Builder teBuilder = new MultiShardTermsEnum.Builder();
@@ -394,11 +396,13 @@ public class TransportTermsEnumAction extends HandledTransportAction<TermsEnumRe
                 context.setAllowUnmappedFields(true);
                 final MappedFieldType mappedFieldType = context.getFieldType(request.field());
                 if (mappedFieldType != null) {
+                    mayBePartial |= request.allowPartial() && mappedFieldType.termsEnumMayBePartial();
                     TermsEnum terms = mappedFieldType.getTerms(
                         searcher.getIndexReader(),
                         request.string() == null ? "" : request.string(),
                         request.caseInsensitive(),
-                        request.searchAfter()
+                        request.searchAfter(),
+                        request.allowPartial()
                     );
                     if (terms != null) {
                         teBuilder.add(terms, mappedFieldType::valueForDisplay);
@@ -407,7 +411,9 @@ public class TransportTermsEnumAction extends HandledTransportAction<TermsEnumRe
             }
             if (teBuilder.size() == 0) {
                 // No term enums available
-                return NodeTermsEnumResponse.empty(request.nodeId());
+                return mayBePartial
+                    ? NodeTermsEnumResponse.partial(request.nodeId(), termsList)
+                    : NodeTermsEnumResponse.empty(request.nodeId());
             }
             MultiShardTermsEnum te = teBuilder.build();
 
@@ -433,7 +439,9 @@ public class TransportTermsEnumAction extends HandledTransportAction<TermsEnumRe
                     break;
                 }
             }
-            return NodeTermsEnumResponse.complete(request.nodeId(), termsList);
+            return mayBePartial
+                ? NodeTermsEnumResponse.partial(request.nodeId(), termsList)
+                : NodeTermsEnumResponse.complete(request.nodeId(), termsList);
         } catch (Exception e) {
             return NodeTermsEnumResponse.error(request.nodeId(), termsList, e);
         } finally {

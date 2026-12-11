@@ -2089,6 +2089,8 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
             try {
                 try {
                     synchronized (mutex) {
+                        // CLOSED has to be set before the pending replication actions are cancelled below, because ReplicationOperation
+                        // reads Primary#isClosed() to tell a cancel caused by this close from a genuine replica failure.
                         changeState(IndexShardState.CLOSED, reason);
                     }
                     checkAndCallWaitForEngineOrClosedShardListeners();

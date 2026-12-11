@@ -40,6 +40,7 @@ import org.elasticsearch.action.admin.indices.stats.ShardStats;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.ActionTestUtils;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.action.support.RetryableAction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.MappingMetadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
@@ -414,6 +415,46 @@ public class IndexShardTests extends IndexShardTestCase {
         }
         assertTrue("more than one unique hashcode expected but got: " + hashCodes.size(), hashCodes.size() > 1);
 
+    }
+
+    /**
+     * Assert the shard is already in state CLOSED before the task that cancels its pending replication actions runs.
+     * Replication reads the state to tell a close-caused cancel from a genuine replica failure.
+     */
+    public void testShardIsClosedBeforePendingReplicationActionsAreCancelled() throws Exception {
+        final IndexShard shard = newStartedShard(true);
+        final PlainActionFuture<Exception> cancellation = new PlainActionFuture<>();
+        final RetryableAction<Void> action = new RetryableAction<>(
+            logger,
+            threadPool,
+            TimeValue.timeValueMillis(1),
+            TimeValue.timeValueMinutes(1),
+            ActionListener.wrap(r -> fail("the action should not complete"), cancellation::onResponse),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE
+        ) {
+            @Override
+            public void tryAction(ActionListener<Void> listener) {
+                // never completes, so only the close can end the action
+            }
+
+            @Override
+            public boolean shouldRetry(Exception e) {
+                return false;
+            }
+        };
+        shard.getPendingReplicationActions().addPendingAction(shard.routingEntry().allocationId().getId(), action);
+        action.run();
+
+        final AtomicReference<Runnable> closeTask = new AtomicReference<>();
+        final PlainActionFuture<Void> closed = new PlainActionFuture<>();
+        shard.close(getTestName(), randomBoolean(), closeTask::set, closed);
+
+        assertThat(shard.state(), equalTo(IndexShardState.CLOSED));
+        assertFalse("the action should not be cancelled before the close task runs", cancellation.isDone());
+        closeTask.get().run();
+        safeGet(closed);
+        assertThat(safeGet(cancellation), instanceOf(IndexShardClosedException.class));
+        shard.store().close();
     }
 
     public void testClosesPreventsNewOperations() throws Exception {

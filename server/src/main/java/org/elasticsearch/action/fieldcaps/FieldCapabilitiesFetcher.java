@@ -306,10 +306,10 @@ class FieldCapabilitiesFetcher {
                     }
                     // checks if the parent field contains sub-fields
                     boolean nested = context.nestedLookup().getNestedMappers().get(parentField) != null;
-                    // A nested object is a nested field itself, even above a runtime field that -nested keeps
+                    // A nested object and the objects inside it are nested fields, even above a runtime field that -nested keeps
                     if (context.getFieldType(parentField) == null
                         && isUnderSubobjectsFalseMapper(parentField, objectMappers) == false
-                        && (nested == false || excludeNested == false)) {
+                        && (excludeNested == false || (nested == false && context.nestedLookup().getNestedParent(parentField) == null))) {
                         // no field type and not under a subobjects:false context, it must be an object field
                         String type = nested ? "nested" : "object";
                         // A synthesized object may have no backing ObjectMapper, e.g. for a dotted leaf under a root-level

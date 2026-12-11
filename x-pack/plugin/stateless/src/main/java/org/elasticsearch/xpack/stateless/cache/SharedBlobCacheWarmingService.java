@@ -183,12 +183,10 @@ public class SharedBlobCacheWarmingService {
          * Warming continues alongside recovery.
          **/
         TIMEOUT,
+        /** The shard was closed while recovery waited for warming, so the wait ended without warming completing. */
+        SHARD_CLOSED,
         /** Warming completed before the deadline timeout elapsed, and then recovery started immediately. */
-        WARMING_COMPLETE,
-        /** The shard started closing while recovery waited, so recovery resumed at once to fail fast and release the shard lock.
-         * Warming that is already in flight continues in the background.
-         **/
-        SHARD_CLOSING
+        WARMING_COMPLETE
     }
 
     /** Region of a blob **/
@@ -1159,7 +1157,7 @@ public class SharedBlobCacheWarmingService {
         // - timeout: the scheduled task (possibly re-evaluated) completes it with TIMEOUT
         // - warming completing (the listener passed to warmSearchCacheAndTimeIt): completes it with WARMING_COMPLETE
         // - shard closing (onShardClosing, or the closed-shard check below if the shard closed before this wait was registered): completes
-        // it with SHARD_CLOSING
+        // it with SHARD_CLOSED
         final SubscribableListener<SearchRecoveryWaitOutcome> recoveryWait = new SubscribableListener<>();
 
         // Registered before the caller enqueues any warming, and deregistered however the wait ends.
@@ -1227,7 +1225,7 @@ public class SharedBlobCacheWarmingService {
         // after registering means either this check or onShardClosing ends the wait. Done after subscribing so the outcome is recorded.
         if (indexShard.state() == IndexShardState.CLOSED) {
             logger.debug("{} ending the wait on search recovery warming, the shard closed before the wait started", indexShard.shardId());
-            recoveryWait.onResponse(SearchRecoveryWaitOutcome.SHARD_CLOSING);
+            recoveryWait.onResponse(SearchRecoveryWaitOutcome.SHARD_CLOSED);
         }
 
         // warming finishing completes the wait with WARMING_COMPLETE, unless something else did first; warming failures propagate (after
@@ -1245,7 +1243,7 @@ public class SharedBlobCacheWarmingService {
         final var recoveryWait = shardsAwaitingRecoveryWarming.get(shard);
         if (recoveryWait != null) {
             logger.debug("{} ending the wait on search recovery warming, the shard is closing", shard.shardId());
-            recoveryWait.onResponse(SearchRecoveryWaitOutcome.SHARD_CLOSING);
+            recoveryWait.onResponse(SearchRecoveryWaitOutcome.SHARD_CLOSED);
         }
     }
 

@@ -718,7 +718,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
 
     /// Closing the shard ends the wait at once, instead of holding the recovery (and so the store reference that keeps the shard lock)
     /// until warming completes or times out. The warming and the timeout that lose the race afterwards are discarded no-ops, and only
-    /// one wait measurement is recorded, attributed to `SHARD_CLOSING`.
+    /// one wait measurement is recorded, attributed to `SHARD_CLOSED`.
     public void testOnShardClosingEndsRecoveryWaitAndRecordsOutcome() {
         final var meterRegistry = new RecordingMeterRegistry();
         try (var threadPool = new CapturingScheduleThreadPool(getTestName())) {
@@ -752,7 +752,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         final List<Measurement> measurements = meterRegistry.getRecorder()
             .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
         assertThat(measurements, hasSize(1));
-        assertWaitOutcome(measurements.getFirst(), SearchRecoveryWaitOutcome.SHARD_CLOSING);
+        assertWaitOutcome(measurements.getFirst(), SearchRecoveryWaitOutcome.SHARD_CLOSED);
     }
 
     /// If the shard closed before the wait was registered, [SharedBlobCacheWarmingService#onShardClosing] found nothing to end. The wait
@@ -788,7 +788,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         final List<Measurement> measurements = meterRegistry.getRecorder()
             .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
         assertThat(measurements, hasSize(1));
-        assertWaitOutcome(measurements.getFirst(), SearchRecoveryWaitOutcome.SHARD_CLOSING);
+        assertWaitOutcome(measurements.getFirst(), SearchRecoveryWaitOutcome.SHARD_CLOSED);
     }
 
     /// A warming failure that beats the timeout must propagate to the resume listener and still record the wait metric (attributed

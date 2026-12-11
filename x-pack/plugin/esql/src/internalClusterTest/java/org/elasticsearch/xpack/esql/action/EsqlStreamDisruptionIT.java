@@ -15,8 +15,11 @@ import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.IndicesRequest;
 import org.elasticsearch.action.admin.cluster.node.tasks.list.ListTasksResponse;
 import org.elasticsearch.action.admin.cluster.reroute.ClusterRerouteUtils;
+import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.fieldcaps.TransportFieldCapabilitiesAction;
 import org.elasticsearch.action.index.IndexRequestBuilder;
+import org.elasticsearch.client.Request;
+import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.client.RestClient;
 import org.elasticsearch.cluster.coordination.Coordinator;
 import org.elasticsearch.cluster.coordination.FollowersChecker;
@@ -90,6 +93,7 @@ import static org.hamcrest.Matchers.in;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.notNullValue;
 
 /**
  * Integration tests for the ES|QL streaming API under network disruption.
@@ -783,6 +787,45 @@ public class EsqlStreamDisruptionIT extends AbstractEsqlIntegTestCase {
         assertThat("no terminal line expected after abort", outcome.terminal(), equalTo(Terminal.NONE));
         assertTrue("clientAborted flag must be set", outcome.clientAborted());
         assertThat("lines seen must equal the abort point", outcome.lines().size(), equalTo(abortAfterLines));
+    }
+
+    public void testClientAbortsMidStreamWithStoreAll() throws Exception {
+        assumeTrue("requires query pragmas for page_size", canUseQueryPragmas());
+        updateClusterSettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), true));
+        try {
+            int abortAfterLines = between(2, 6);
+            String body = streamBody("FROM " + STREAM_INDEX + " | LIMIT 1000", 2, Map.of("store", "all"));
+            StreamOutcome outcome = stream(body, (lineIndex, line, control) -> {
+                if (lineIndex == abortAfterLines - 1) {
+                    control.abort();
+                }
+            });
+            assertServerFullyCleanedUp();
+            assertThat("status must be 200 — abort is a client decision after stream started", outcome.httpStatus(), equalTo(200));
+            assertThat("no terminal line expected after abort", outcome.terminal(), equalTo(Terminal.NONE));
+            assertTrue("clientAborted flag must be set", outcome.clientAborted());
+            assertThat("lines seen must equal the abort point", outcome.lines().size(), equalTo(abortAfterLines));
+
+            String streamId = (String) ((Map<?, ?>) outcome.lines().getFirst()).get("stream_id");
+            assertThat("a stored stream has an id", streamId, notNullValue());
+            assertBusy(() -> {
+                Map<?, ?> footer = (Map<?, ?>) getStoredStream(streamId).getLast();
+                assertThat(footer.get("complete"), equalTo(false));
+                assertThat((Integer) footer.get("next_offset"), lessThan(1000));
+                assertThat(footer, hasKey("error"));
+                assertThat(((Map<?, ?>) footer.get("error")).get("type"), equalTo("task_cancelled_exception"));
+            });
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(BatchIndexingEnabled.BATCH_INDEXING.getKey()));
+        }
+    }
+
+    private List<Object> getStoredStream(String streamId) throws IOException {
+        try (RestClient client = createRestClient(coordinatingNode)) {
+            return EsqlStreamTestUtils.parseNdjson(client.performRequest(new Request("GET", "/_query/stream/" + streamId)));
+        } catch (ResponseException e) {
+            throw new AssertionError("the stream is not readable yet", e);
+        }
     }
 
     public void testSlowConsumerUnderNetworkDelay() throws Exception {

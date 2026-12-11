@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.stateless.recovery;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionListenerResponseHandler;
 import org.elasticsearch.action.ActionRequest;
@@ -20,6 +21,7 @@ import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.recovery.StatelessPrimaryRelocationAction;
 import org.elasticsearch.injection.guice.Inject;
@@ -28,6 +30,7 @@ import org.elasticsearch.transport.AbstractTransportRequest;
 import org.elasticsearch.transport.TransportService;
 
 import java.io.IOException;
+import java.util.Objects;
 import java.util.concurrent.Executor;
 
 /// [TransportAction] for the prewarm phase of a stateless primary relocation.
@@ -40,6 +43,10 @@ public class TransportStatelessPrimaryRelocationPrewarmAction extends TransportA
 
     public static final ActionType<ActionResponse.Empty> TYPE = new ActionType<>(
         "internal:index/shard/recovery/stateless_primary_relocation/prewarm_action"
+    );
+
+    public static final TransportVersion STATELESS_PRIMARY_PREWARM_TARGET_ALLOCATION_ID = TransportVersion.fromName(
+        "stateless_primary_prewarm_target_allocation_id"
     );
 
     /// Legacy name from before the transport action split for backward compatibility.
@@ -117,11 +124,14 @@ public class TransportStatelessPrimaryRelocationPrewarmAction extends TransportA
     static class Request extends AbstractTransportRequest {
 
         private final ShardId shardId;
+        @Nullable
+        private final String targetAllocationId;
         private final BlobFileWithLength latestBccBlob;
         private final boolean hasRecentIdLookup;
 
-        Request(ShardId shardId, BlobFileWithLength latestBccBlob, boolean hasRecentIdLookup) {
+        Request(ShardId shardId, String targetAllocationId, BlobFileWithLength latestBccBlob, boolean hasRecentIdLookup) {
             this.shardId = shardId;
+            this.targetAllocationId = Objects.requireNonNull(targetAllocationId, "targetAllocationId must not be null");
             this.latestBccBlob = latestBccBlob;
             this.hasRecentIdLookup = hasRecentIdLookup;
         }
@@ -129,6 +139,9 @@ public class TransportStatelessPrimaryRelocationPrewarmAction extends TransportA
         Request(StreamInput in) throws IOException {
             super(in);
             this.shardId = new ShardId(in);
+            this.targetAllocationId = in.getTransportVersion().supports(STATELESS_PRIMARY_PREWARM_TARGET_ALLOCATION_ID)
+                ? in.readString()
+                : null;
             this.latestBccBlob = new BlobFileWithLength(in);
             this.hasRecentIdLookup = in.readBoolean();
         }
@@ -137,12 +150,21 @@ public class TransportStatelessPrimaryRelocationPrewarmAction extends TransportA
         public void writeTo(StreamOutput out) throws IOException {
             super.writeTo(out);
             shardId.writeTo(out);
+            if (out.getTransportVersion().supports(STATELESS_PRIMARY_PREWARM_TARGET_ALLOCATION_ID)) {
+                assert targetAllocationId != null;
+                out.writeString(targetAllocationId);
+            }
             latestBccBlob.writeTo(out);
             out.writeBoolean(hasRecentIdLookup);
         }
 
         public ShardId shardId() {
             return shardId;
+        }
+
+        @Nullable
+        public String targetAllocationId() {
+            return targetAllocationId;
         }
 
         public BlobFileWithLength latestBccBlob() {

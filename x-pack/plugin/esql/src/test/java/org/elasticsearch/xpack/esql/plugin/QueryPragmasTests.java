@@ -65,6 +65,15 @@ public class QueryPragmasTests extends ESTestCase {
         );
     }
 
+    public void testExternalPagedReducersIsValidPragmaName() {
+        assertThat(QueryPragmas.VALID_PRAGMA_NAMES, hasItem(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey()));
+        assertThat(new QueryPragmas(Settings.EMPTY).externalPagedReducers(), equalTo(false));
+        assertThat(
+            new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), true).build()).externalPagedReducers(),
+            equalTo(org.elasticsearch.Build.current().isSnapshot())
+        );
+    }
+
     /** Unset leaves the decision to the cluster, so the accessor tells the two apart. */
     public void testFetchPhasePragma() {
         assertThat(new QueryPragmas(Settings.EMPTY).fetchPhase(), nullValue());

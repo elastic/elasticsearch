@@ -57,7 +57,7 @@ Install, secure, upgrade, monitor, and tune {{es}}.
 Add data to {{es}}, map fields, and manage data over its lifecycle.
 
 - [Adding data to {{es}}](docs-content://manage-data/ingest.md)
-- [Connectors](/reference/search-connectors/index.md)
+- [Content crawlers](/reference/search-connectors/index.md)
 - [Web crawler](https://www.elastic.co/search-labs/blog/elastic-open-crawler-release)
 - [Data streams](docs-content://manage-data/data-store/data-streams.md)
 - [Ingest pipelines](docs-content://manage-data/ingest/transform-enrich/ingest-pipelines.md)

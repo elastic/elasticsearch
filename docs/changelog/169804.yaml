@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 163025
+pr: 169804
+summary: Make the ES|QL `DEDUP` command generally available
+type: feature

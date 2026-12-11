@@ -628,7 +628,7 @@ public class EsqlUsageReportingPluginTests extends ESTestCase {
                     "sink",
                     LOGGER,
                     Level.INFO,
-                    "usage-reporting sink-selected: sink=\"usage_api\" deployment=\"d\""
+                    "usage-reporting sink-selected: deployment=\"d\" sink=\"usage_api\""
                 )
             );
             mockLog.addExpectation(new MockLog.UnseenEventExpectation("no warning", LOGGER, Level.WARN, "*"));
@@ -655,7 +655,7 @@ public class EsqlUsageReportingPluginTests extends ESTestCase {
                     "sink",
                     LOGGER,
                     Level.INFO,
-                    "usage-reporting sink-selected: sink=\"local_store\" deployment=\"*\""
+                    "usage-reporting sink-selected: deployment=\"*\" sink=\"local_store\""
                 )
             );
             mockLog.addExpectation(new MockLog.UnseenEventExpectation("no warning", LOGGER, Level.WARN, "*"));
@@ -852,11 +852,13 @@ public class EsqlUsageReportingPluginTests extends ESTestCase {
                     "startup failure",
                     LOGGER,
                     Level.ERROR,
-                    "usage-reporting inactive: deployment=\"unknown\" reason=\"startup_failure\" detail=\""
+                    "usage-reporting inactive: deployment=\"*\" reason=\"startup_failure\" detail=\""
                         + "*cannot create the store publisher*"
                 )
             );
             mockLog.addExpectation(new MockLog.UnseenEventExpectation("no sink selected", LOGGER, Level.INFO, "*"));
+            // the failure line of a local store carries the node id, not an unknown deployment
+            mockLog.addExpectation(new MockLog.UnseenEventExpectation("no unknown label", LOGGER, Level.ERROR, "*deployment=\"unknown\"*"));
             StorePlugin plugin = new StorePlugin(true);
             plugin.failToCreate = true;
             assertThat(createComponents(plugin, noUsageApi().build()), empty());

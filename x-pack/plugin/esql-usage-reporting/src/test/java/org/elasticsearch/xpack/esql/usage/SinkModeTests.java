@@ -98,6 +98,8 @@ public class SinkModeTests extends ESTestCase {
             Settings.builder().put(UsageReportingSettings.CLUSTER_ID.getKey(), "c"),
             Settings.builder().put(UsageReportingSettings.PROVIDER.getKey(), "aws"),
             Settings.builder().put(UsageReportingSettings.REGION.getKey(), "eu-west-1"),
+            // not a certificate, so it does not complete anything, but it is a Usage API setting all the same
+            Settings.builder().put(UsageReportingSettings.SSL_PREFIX + ".verification_mode", "certificate"),
             // the pairs that the reviewers named: no Cloud id, but a provider and a region, or a url and its certificate
             Settings.builder().put(UsageReportingSettings.PROVIDER.getKey(), "aws").put(UsageReportingSettings.REGION.getKey(), "eu"),
             Settings.builder()

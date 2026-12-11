@@ -29,8 +29,8 @@ When the plugin is enabled it chooses one destination, once, at startup, after t
 
 A configuration that is set in part (some of the Usage API settings, not all) is a hosted node whose Cloud injection is broken, so the
 local store is never used there (it has no compaction and the first write creates its index): one ERROR `usage-reporting inactive:`
-with `reason="configuration"` names what is missing and the usage is not reported. Only a node with none of the Usage API settings
-is a candidate for the local store. One INFO line, `usage-reporting sink-selected: sink="usage_api"` or `"local_store"`, says what was
+with `reason="configuration"` names what is missing and the usage is not reported. Any non-empty `ssl.*` value of this plugin (a lone `ssl.verification_mode`, say) counts as a Usage API setting too. Only a node with none of the Usage API settings
+is a candidate for the local store. One INFO line, `usage-reporting sink-selected: deployment="..." sink="usage_api"` or `"local_store"`, says what was
 chosen; no line carries a setting value.
 
 `enabled` keeps its meaning and its default (`false`): this rule changes no behaviour for a node that has not enabled the plugin.
@@ -61,7 +61,7 @@ All node scoped and not dynamic. Names and defaults are tentative.
 | `pending_max` | `1000` | bound of the records built but not yet accepted |
 | `report_exempt` | `false` | also send non-success outcomes, as exempt records that are not counted; no effect with the local store sink |
 | `deployment_id`, `cluster_id`, `provider`, `region` | none | identity injected by Cloud, required when enabled |
-| `ssl.*` | none | client certificate profile for the mutual TLS connection (an `SslProfileExtension`); validated by x-pack-core at startup, so a partial PEM configuration fails the node there |
+| `ssl.*` | none | client certificate profile for the mutual TLS connection (an `SslProfileExtension`); any non-empty value counts as a Usage API setting for the sink rule; validated by x-pack-core at startup, so a partial PEM configuration fails the node there |
 
 ## Monitoring
 
@@ -112,7 +112,7 @@ and the first ten ids (then `,+N more`), never one line per record. Loss lines h
 | `cycle-error` | WARN | a stage of the cycle threw (the next cycle covers the same records or windows) | `stage`, `detail` |
 | `schedule-failed` | ERROR | the next cycle could not be scheduled, usually a node that is shutting down | `detail` |
 | `identity-incomplete` | ERROR | the identity is missing a part, so nothing can be attributed: the usage of the drain is dropped (every drain is logged) | `missing`, `quantity_ms`, `detail` |
-| `sink-selected` | INFO | once at startup, naming the chosen sink (`usage_api` or `local_store`) | `sink`, `deployment` |
+| `sink-selected` | INFO | once at startup, naming the chosen sink (`usage_api` or `local_store`) | `sink` |
 | `no-sink` | WARN | enabled, but there is neither a Usage API configuration nor a local store: nothing is reported | `detail` |
 | `inactive` | ERROR | enabled, and some Usage API settings are set but not all or invalid (`reason="configuration"`), or the plugin failed to start (`startup_failure`), or it is loaded on a stateless node, enabled or not (`stateless`: a double metering risk, not a configuration problem) | `reason`, `detail` |
 | `summary` | INFO | once an hour per enabled node, by the first cycle in a later hour of the wall clock | `node interval_s records_sent records_pending oldest_pending_age_ms records_dropped failed_cycles last_cycle usage_recorded_ms usage_sent_ms` |

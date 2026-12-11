@@ -78,6 +78,8 @@ public class EsqlUsageReportingPlugin extends Plugin {
         if (settings.enabled() == false) {
             return List.of();
         }
+        // What the log lines call the deployment: the node id once the local store is chosen, as in the lines of its publisher.
+        String deployment = settings.deploymentId();
         // Like missing settings, a failure to build the pieces must not stop the node: it stays inactive.
         try {
             // A complete Usage API configuration decides without looking for a local store; only otherwise is the factory asked.
@@ -86,17 +88,11 @@ public class EsqlUsageReportingPlugin extends Plugin {
                 logNoSink(settings, settings.problems());
                 return List.of();
             }
+            if (mode == SinkMode.LOCAL_STORE) {
+                deployment = services.nodeEnvironment().nodeId();
+            }
             UsageReportingLifecycle lifecycle = activate(settings, mode, services);
-            logger.info(
-                "{}",
-                UsageReportingLogs.line(
-                    UsageReportingLogs.SINK_SELECTED,
-                    "sink",
-                    mode.label(),
-                    "deployment",
-                    mode == SinkMode.LOCAL_STORE ? services.nodeEnvironment().nodeId() : settings.deploymentId()
-                )
-            );
+            logger.info("{}", UsageReportingLogs.line(UsageReportingLogs.SINK_SELECTED, "deployment", deployment, "sink", mode.label()));
             return List.of(lifecycle);
         } catch (Exception e) {
             logger.error(
@@ -104,7 +100,7 @@ public class EsqlUsageReportingPlugin extends Plugin {
                 UsageReportingLogs.line(
                     UsageReportingLogs.INACTIVE,
                     "deployment",
-                    settings.deploymentId(),
+                    deployment,
                     "reason",
                     "startup_failure",
                     "detail",

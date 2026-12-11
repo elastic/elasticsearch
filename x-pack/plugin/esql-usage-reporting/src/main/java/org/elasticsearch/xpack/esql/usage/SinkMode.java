@@ -60,6 +60,7 @@ enum SinkMode {
         }
         return isSet(settings.url())
             || settings.clientCertificateConfigured()
+            || settings.sslSettingsPresent()
             || isSet(settings.deploymentId())
             || isSet(settings.clusterId())
             || isSet(settings.provider())

@@ -4430,7 +4430,7 @@ public class EsqlCapabilities {
 
         /**
          * PromQL vector matching with group modifiers ({@code on}/{@code ignoring}/{@code group_left}/{@code group_right})
-         * over operands whose labels stay in a container rather than concrete columns.
+         * and default matching over operands whose labels stay in a container rather than concrete columns.
          * Gates csv-spec coverage of those shapes.
          */
         PROMQL_BINARY_GROUP_MODIFIER(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),

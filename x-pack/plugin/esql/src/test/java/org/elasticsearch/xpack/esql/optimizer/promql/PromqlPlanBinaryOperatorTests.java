@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.optimizer.promql;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
@@ -35,6 +36,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataFilter;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Add;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Div;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Mul;
@@ -58,6 +60,7 @@ import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesCollapse;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
+import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext;
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
 
 import java.time.Duration;
@@ -679,6 +682,27 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         );
     }
 
+    /** Translates as a join of independent pipelines matched on time series metadata, which takes the time series metadata functions. */
+    /**
+     * Two aggregates grouping by time series metadata, as two {@code without} over the same labels, each define a container of
+     * their own, which the plan of the other does not hold: they do not fold into one aggregate but pair on their labels.
+     */
+    public void testAggregatesGroupingByTimeSeriesMetadataJoin() {
+        assumeTrue("binary operators over without require the time series metadata functions", containerFunctions());
+        for (String query : List.of(
+            "sum without (pod) (network.eth0.tx) / max without (pod) (network.eth0.tx)",
+            "sum without (pod) (network.eth0.tx) + sum without (pod) (network.cost)"
+        )) {
+            LogicalPlan plan = planPromql("PROMQL index=k8s step=5m result=(" + query + ")");
+            assertThat(query, plan.collect(HashJoin.class), hasSize(1));
+            assertThat(
+                query,
+                plan.output().stream().map(Attribute::name).toList(),
+                equalTo(List.of("result", "step", MetadataAttribute.TIMESERIES))
+            );
+        }
+    }
+
     /**
      * A one-to-one match names every label of its result where it lists them, as {@code on (cluster, pod)} does, or where its
      * left operand names its own: like a {@code by} its table is those label columns and no time series metadata, whatever its
@@ -793,7 +817,8 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
     public void testVectorMatchComposedWithOpaqueOperandRejected() {
         assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
         // The unmatched + composes over a vector match and therefore translates as another join: it inherits the
-        // concrete-label requirement, which the bare selector operand does not satisfy.
+        // concrete-label requirement, which the bare selector operand does not satisfy, and with the time series metadata
+        // functions pairs an aggregated operand with a raw one.
         VerificationException e = assertThrows(
             VerificationException.class,
             () -> planPromql(
@@ -801,7 +826,14 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
                     + "/ on (cluster) sum by (cluster) (network.eth0.rx)) + network.eth0.rx)"
             )
         );
-        assertThat(e.getMessage(), containsString("vector matching requires operands with concrete label sets"));
+        assertThat(
+            e.getMessage(),
+            containsString(
+                containerFunctions()
+                    ? "binary operations between an aggregated and a raw vector are not supported at this time"
+                    : "vector matching requires operands with concrete label sets"
+            )
+        );
     }
 
     public void testGroupLabelMissingFromBuildDoesNotLeakFromProbe() {
@@ -1057,9 +1089,10 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
     /**
      * When {@code __name__} is a dimension, every metric lives in its own series, so an unmatched binary operator between
      * different metrics folded into one shared frame would find one side null on every row and silently return nothing.
-     * Default matching over opaque operands needs match keys derived from runtime-defined labels, so it is rejected.
+     * Default matching over opaque operands needs match keys derived from runtime-defined labels, so it is rejected unless
+     * every node knows the time series metadata functions.
      */
-    public void testDifferentMetricsInSeparateSeriesRejected() {
+    public void testDifferentMetricsInSeparateSeries() {
         for (String promql : List.of(
             "node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes",
             "node_memory_MemAvailable_bytes > bool node_memory_MemTotal_bytes",
@@ -1068,13 +1101,49 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
             "sum(node_memory_MemAvailable_bytes) / node_memory_MemTotal_bytes",
             "sum by (instance) (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)"
         )) {
-            VerificationException e = expectThrows(VerificationException.class, () -> planPrometheusLayout(promql));
-            assertThat(
-                promql,
-                e.getMessage(),
-                containsString("binary operations between different metrics require aggregating both operands by the labels to match on")
-            );
+            if (containerFunctions() == false) {
+                VerificationException e = expectThrows(VerificationException.class, () -> planPrometheusLayout(promql));
+                assertThat(
+                    promql,
+                    e.getMessage(),
+                    containsString(
+                        "binary operations between different metrics require aggregating both operands by the labels to match on"
+                    )
+                );
+            } else if (promql.contains(" > bool ")) {
+                // TODO: Compare vectors below the top level and beside a selector once comparisons support it.
+                VerificationException e = expectThrows(VerificationException.class, () -> planPrometheusLayout(promql));
+                assertThat(promql, e.getMessage(), containsString("comparison operators with non-literal right-hand side"));
+            } else if (promql.startsWith("sum(")) {
+                // TODO: Join an aggregate with a raw vector once operands are translated as independent pipelines.
+                VerificationException e = expectThrows(VerificationException.class, () -> planPrometheusLayout(promql));
+                assertThat(promql, e.getMessage(), containsString("binary operations between an aggregated and a raw vector"));
+            } else {
+                // The operands join on their labels without __name__, as Prometheus' signatures do.
+                List<HashJoin> joins = planPrometheusLayout(promql).collect(HashJoin.class);
+                assertThat(promql, joins, hasSize(1));
+                for (LogicalPlan side : List.of(joins.getFirst().left(), joins.getFirst().right())) {
+                    assertThat(promql, labelsLeftOutOfSignature(side), equalTo(List.of(LabelMatcher.NAME)));
+                }
+            }
         }
+    }
+
+    /** The labels a join side's signature leaves out of its time series metadata. */
+    private static List<String> labelsLeftOutOfSignature(LogicalPlan joinSide) {
+        List<String> labels = new ArrayList<>();
+        joinSide.forEachDown(Eval.class, eval -> {
+            for (Alias field : eval.fields()) {
+                if (field.name().equals(TranslationContext.SIGNATURE)
+                    && field.child() instanceof TimeSeriesMetadataFilter filter
+                    && filter.exclude()) {
+                    for (Expression key : filter.children().subList(1, filter.children().size())) {
+                        labels.add(BytesRefs.toString(((Literal) key).value()));
+                    }
+                }
+            }
+        });
+        return labels;
     }
 
     /** Shapes over a {@code __name__}-dimension index that evaluate correctly and must keep planning. */

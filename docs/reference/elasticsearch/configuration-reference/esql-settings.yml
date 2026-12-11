@@ -5,11 +5,12 @@ product: Elasticsearch
 collection: ES|QL settings
 id: esql-settings
 page_description: |
-  These settings cap how many rows an {{esql}} query returns. To update a dynamic cluster setting, refer to [Elastic Stack settings](docs-content://deploy-manage/stack-settings.md). For how a query without `LIMIT` is capped, refer to [Result set size limit](/reference/query-languages/esql/limitations.md#esql-max-rows).
-
+  These settings control [{{esql}}](/reference/query-languages/esql.md) queries on the cluster.
 groups:
-  - group: Result size
-    id: esql-result-size-settings
+  - group: Query settings
+    id: esql-query-settings
+    description: |
+      To update a dynamic cluster setting, refer to [Elastic Stack settings](docs-content://deploy-manage/stack-settings.md).
     example: |
       ```console
       PUT _cluster/settings
@@ -46,6 +47,21 @@ groups:
           A larger result set uses more memory, takes longer to process, and can increase internode traffic within and across clusters.
         applies_to:
           stack: ga
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.shard_routing_wait_timeout
+        id: esql-query-shard-routing-wait-timeout
+        description: |
+          Sets how long an {{esql}} query waits for newer shard routing after every currently eligible copy of a shard has failed as unavailable. The wait applies each time that happens for a shard, not to the query as a whole. If newer routing supplies a copy that also fails, the shard can wait again. This is a dynamic cluster setting. Allowed values are `0` or greater. `0` turns the wait off, and the shard is retried immediately on the current routing.
+        datatype: time value
+        type: dynamic
+        default: 30s
+        applies_to:
+          stack: ga 9.7
           ech: ga
           ece: ga
           eck: ga

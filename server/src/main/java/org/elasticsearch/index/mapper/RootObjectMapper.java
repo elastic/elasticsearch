@@ -841,7 +841,8 @@ public class RootObjectMapper extends ObjectMapper {
             DEPRECATION_LOGGER.warn(
                 DeprecationCategory.MAPPINGS,
                 "columnar_enabled_false",
-                "[enabled: false] is not supported on prefix [{}] in [{}] index mode and is ignored; the setting is removed from the mapping",
+                "[enabled: false] is not supported on prefix [{}] in [{}] index mode and is ignored; " +
+                    "the setting is removed from the mapping",
                 key,
                 parserContext.getIndexSettings().getMode()
             );

@@ -1194,7 +1194,8 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
             sliceField,
             IvfFlushConfigSource.empty(),
             IvfMergeConfigResolver.useCodecDefault(),
-            false
+            false,
+            NoopCircuitBreaker.INSTANCE
         );
         IndexWriterConfig iwc = segmentPerCommitConfig(localFormat);
         iwc.setIndexSort(new Sort(new SortField(sliceField, SortField.Type.STRING, false, SortField.STRING_LAST)));

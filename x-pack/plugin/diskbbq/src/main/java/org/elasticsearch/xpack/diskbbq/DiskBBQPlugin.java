@@ -148,7 +148,8 @@ public class DiskBBQPlugin extends Plugin implements InternalVectorFormatProvide
                                 sliceField,
                                 IvfFlushConfigSource.empty(),
                                 IvfMergeConfigResolver.useCodecDefault(),
-                                onDiskMerge
+                                onDiskMerge,
+                                segmentBuildBreaker
                             );
                         }
                         IvfMergeConfigResolver mergeConfigResolver = diskbbq.autoCalibrate()

@@ -3294,7 +3294,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
                         sliceField,
                         IvfFlushConfigSource.empty(),
                         IvfMergeConfigResolver.useCodecDefault(),
-                        onDiskMerge
+                        onDiskMerge,
+                        segmentBuildBreaker
                     );
                 } else {
                     IvfMergeConfigResolver mergeConfigResolver = autoCalibrate()

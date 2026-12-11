@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
@@ -75,15 +76,22 @@ public class SparseFixedBitSetCostTests extends ESTestCase {
         }
     }
 
-    /** A cost that is too low still reserves no less than the set could take, and one beyond every document no more. */
+    /**
+     * Check that:
+     * - a set with every document-bit set takes no more than maxBytes(maxDoc, Long.MAX_VALUE) which is the cap.
+     * - maxBytes(maxDoc, maxDoc) is no more than the cap.
+     * - any document count up to Long.MAX_VALUE, never comes out above the cap.
+     * */
     public void testBoundedForAnyNumberOfDocuments() {
         int maxDoc = between(1, 1 << 24);
         SparseFixedBitSet everyDocument = new SparseFixedBitSet(maxDoc);
         everyDocument.set(0, maxDoc);
+        // The cap
         long mostOfAll = SparseFixedBitSetCost.maxBytes(maxDoc, Long.MAX_VALUE);
         assertCovers("maxDoc=" + maxDoc, mostOfAll, everyDocument);
         assertThat(SparseFixedBitSetCost.maxBytes(maxDoc, maxDoc), lessThanOrEqualTo(mostOfAll));
-        assertThat(SparseFixedBitSetCost.maxBytes(maxDoc, randomLongBetween(maxDoc, Long.MAX_VALUE)), lessThanOrEqualTo(mostOfAll));
+        // Large enough that multiplying it by the size of a word overflows.
+        assertThat(SparseFixedBitSetCost.maxBytes(maxDoc, randomLongBetween(Long.MAX_VALUE / 2, Long.MAX_VALUE)), equalTo(mostOfAll));
     }
 
     /** Below the cost at which {@code BitSet#of} picks the sparse set, a few documents reserve less than the dense set takes. */

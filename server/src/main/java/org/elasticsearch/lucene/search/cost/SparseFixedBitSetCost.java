@@ -40,7 +40,7 @@ public final class SparseFixedBitSetCost {
      * <p>
      * The set has a word of index and a reference to a {@code long[]} for each block of documents. A block keeps the words that have
      * documents in that array and grows it by half at a time, which never comes to more than a {@code long[1]} per document. No block
-     * keeps more than all of its words, so the result is also bounded for a {@code docs} that is too low, as the cost of an iterator
+     * keeps more than all of its words, so the result is also bounded for a {@code docs} that is too high, as the cost of an iterator
      * can be: pass {@code Long.MAX_VALUE} for the most that any number of documents takes.
      */
     public static long maxBytes(int maxDoc, long docs) {

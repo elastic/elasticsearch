@@ -602,8 +602,14 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
                 .put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only")
                 .build()
         );
-        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | STATS c = COUNT(*)", paged)) {
-            assertThat(getValuesList(response).get(0).get(0), equalTo((long) MATCHING_FOLDERS * filesPerFolder));
+        // SUM(id) avoids warm COUNT(*) short-circuiting on the second run after paged harvests row_count.
+        String q = "FROM " + dataset + " | STATS s = SUM(id), c = COUNT(*)";
+        List<List<Object>> pagedRows;
+        EsqlQueryProfile pagedProfile;
+        try (EsqlQueryResponse response = queryWithProfile(coordinator, q, paged)) {
+            pagedRows = getValuesList(response);
+            assertThat(pagedRows.get(0).get(1), equalTo((long) MATCHING_FOLDERS * filesPerFolder));
+            pagedProfile = response.getExecutionInfo().queryProfile();
         }
         assertThat(
             "two pages per matching folder, padding skipped",
@@ -612,6 +618,21 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
         );
         assertThat(CountingStorageProvider.listingPages(), equalTo((long) MATCHING_FOLDERS * filesPerFolder));
         assertThat(CountingStorageProvider.childListings(), greaterThan(0L));
+
+        QueryPragmas eager = new QueryPragmas(
+            Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only").build()
+        );
+        EsqlQueryProfile eagerProfile;
+        try (EsqlQueryResponse response = queryWithProfile(coordinator, q, eager)) {
+            assertThat(getValuesList(response), equalTo(pagedRows));
+            eagerProfile = response.getExecutionInfo().queryProfile();
+        }
+        assertThat(eagerProfile.filesScanned(), equalTo(MATCHING_FOLDERS * filesPerFolder));
+        assertThat(eagerProfile.splitsScanned(), equalTo(MATCHING_FOLDERS * filesPerFolder));
+        assertThat(eagerProfile.bytesPlanned(), greaterThan(0L));
+        assertThat(pagedProfile.filesScanned(), equalTo(eagerProfile.filesScanned()));
+        assertThat(pagedProfile.splitsScanned(), equalTo(eagerProfile.splitsScanned()));
+        assertThat(pagedProfile.bytesPlanned(), equalTo(eagerProfile.bytesPlanned()));
     }
 
     /**

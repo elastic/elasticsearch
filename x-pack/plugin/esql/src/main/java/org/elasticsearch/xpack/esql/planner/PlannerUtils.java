@@ -37,6 +37,7 @@ import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.querydsl.query.Query;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -56,18 +57,25 @@ import org.elasticsearch.xpack.esql.optimizer.LocalLogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalLogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalPlanOptimizer;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushLimitToKnn;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
 import org.elasticsearch.xpack.esql.plan.PlanJsonLog;
 import org.elasticsearch.xpack.esql.plan.QueryPlan;
+import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.BinaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
+import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.PipelineBreaker;
 import org.elasticsearch.xpack.esql.plan.logical.Row;
+import org.elasticsearch.xpack.esql.plan.logical.TopN;
+import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
+import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
 import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
@@ -358,6 +366,55 @@ public class PlannerUtils {
         Set<SliceSelection> slices = new HashSet<>();
         forEachRelation(plan, relation -> slices.add(relation.slices()));
         return slices.size() == 1 ? slices.iterator().next() : SliceSelection.UNSPECIFIED;
+    }
+
+    /**
+     * Returns the number of rows the data-node plan asks each of its shards for. This value is used by the data node to
+     * set the {@link SearchExecutionContext#requestSize() request size} of the shards' search contexts. It is {@code null} if the
+     * plan does not bound the rows it reads from a shard, as when it aggregates them.
+     */
+    @Nullable
+    public static Integer requestSize(PhysicalPlan plan) {
+        List<FragmentExec> fragments = new ArrayList<>();
+        plan.forEachDown(FragmentExec.class, fragments::add);
+        // The shards' search contexts are shared by the whole plan, so they can only take the size of a single fragment.
+        // A data node request has one: the branches of a FORK or of subqueries are sent in requests of their own.
+        return fragments.size() == 1 ? requestSize(fragments.getFirst().fragment()) : null;
+    }
+
+    /**
+     * The request size for the shards that {@code fragment} reads: the limit of the {@code LIMIT} or top N nearest to the
+     * relation it reads. There is none if a plan that does not pass its limit on to its input is nearer still. These are
+     * the plans that {@link PushLimitToKnn} stops at.
+     */
+    @Nullable
+    static Integer requestSize(LogicalPlan fragment) {
+        Integer size = null;
+        LogicalPlan plan = fragment;
+        while (true) {
+            if (plan instanceof Limit limit) {
+                size = limitValue(limit.limit());
+            } else if (plan instanceof TopN topN) {
+                size = limitValue(topN.limit());
+            } else if (plan instanceof Aggregate || plan instanceof LimitBy || plan instanceof TopNBy || plan instanceof Rerank) {
+                // These need more rows from their input than the limit above them lets through.
+                size = null;
+            }
+            if (plan instanceof UnaryPlan unary) {
+                plan = unary.child();
+            } else if (plan instanceof BinaryPlan binary) {
+                // The left side of a join is the relation the shards are read for; the right side is looked up.
+                plan = binary.left();
+            } else {
+                return size;
+            }
+        }
+    }
+
+    @Nullable
+    private static Integer limitValue(Expression limit) {
+        // The logical optimizer has folded the limit by the time the plan is sent to a data node.
+        return limit instanceof Literal literal && literal.value() instanceof Integer value ? value : null;
     }
 
     /**

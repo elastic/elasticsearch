@@ -5,7 +5,7 @@
  * 2.0.
  */
 
-package org.elasticsearch.xpack.esql.plugin;
+package org.elasticsearch.xpack.esql.planner;
 
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.license.XPackLicenseState;
@@ -28,8 +28,6 @@ import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
-import org.elasticsearch.xpack.esql.planner.PlannerUtils;
-import org.elasticsearch.xpack.esql.planner.SubPlan;
 import org.elasticsearch.xpack.esql.telemetry.Metrics;
 import org.junit.Before;
 
@@ -54,11 +52,11 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.nullValue;
 
 /**
- * Tests the request size {@link ShardRequestSize} reads from the plan of a data node request. The queries are planned
- * as the coordinator plans them and split as {@link ComputeService} splits them, so that the plans read here have the
- * shape of the ones a data node receives.
+ * Tests the request size {@link PlannerUtils#requestSize} reads from the plan of a data node request. The queries are
+ * planned as the coordinator plans them and split as {@link org.elasticsearch.xpack.esql.plugin.ComputeService} splits
+ * them, so that the plans read here have the shape of the ones a data node receives.
  */
-public class ShardRequestSizeTests extends ESTestCase {
+public class PlannerUtilsRequestSizeTests extends ESTestCase {
 
     private TestPlannerOptimizer planner;
 
@@ -258,7 +256,7 @@ public class ShardRequestSizeTests extends ESTestCase {
             | FORK (WHERE MATCH(last_name, "doe") | LIMIT 15)
                    (WHERE MATCH(last_name, "smith") | LIMIT 25)
             """);
-        assertThat(ShardRequestSize.of(unsplit), nullValue());
+        assertThat(PlannerUtils.requestSize(unsplit), nullValue());
     }
 
     /**
@@ -267,11 +265,11 @@ public class ShardRequestSizeTests extends ESTestCase {
      */
     public void testSeveralLimitsInTheSameFragment() {
         LogicalPlan inner = new Limit(Source.EMPTY, of(200), new Filter(Source.EMPTY, relation(), Literal.TRUE));
-        assertThat(ShardRequestSize.of(new Limit(Source.EMPTY, of(100), new Filter(Source.EMPTY, inner, Literal.TRUE))), equalTo(200));
+        assertThat(PlannerUtils.requestSize(new Limit(Source.EMPTY, of(100), new Filter(Source.EMPTY, inner, Literal.TRUE))), equalTo(200));
 
         LogicalPlan smallerInner = new Limit(Source.EMPTY, of(50), new Filter(Source.EMPTY, relation(), Literal.TRUE));
         assertThat(
-            ShardRequestSize.of(new Limit(Source.EMPTY, of(100), new Filter(Source.EMPTY, smallerInner, Literal.TRUE))),
+            PlannerUtils.requestSize(new Limit(Source.EMPTY, of(100), new Filter(Source.EMPTY, smallerInner, Literal.TRUE))),
             equalTo(50)
         );
     }
@@ -279,7 +277,7 @@ public class ShardRequestSizeTests extends ESTestCase {
     public void testLimitAboveAggregationInTheSameFragment() {
         EsRelation relation = relation();
         LogicalPlan fragment = new Limit(Source.EMPTY, of(5), new Aggregate(Source.EMPTY, relation, List.of(), List.of()));
-        assertThat(ShardRequestSize.of(fragment), nullValue());
+        assertThat(PlannerUtils.requestSize(fragment), nullValue());
     }
 
     /**
@@ -288,28 +286,28 @@ public class ShardRequestSizeTests extends ESTestCase {
     public void testLimitByHasNoRequestSize() {
         EsRelation relation = relation();
         LogicalPlan limitBy = new LimitBy(Source.EMPTY, of(3), relation, List.of());
-        assertThat(ShardRequestSize.of(limitBy), nullValue());
-        assertThat(ShardRequestSize.of(new Limit(Source.EMPTY, of(20), limitBy)), nullValue());
+        assertThat(PlannerUtils.requestSize(limitBy), nullValue());
+        assertThat(PlannerUtils.requestSize(new Limit(Source.EMPTY, of(20), limitBy)), nullValue());
         assertThat(
-            ShardRequestSize.of(new LimitBy(Source.EMPTY, of(3), new Limit(Source.EMPTY, of(20), relation), List.of())),
+            PlannerUtils.requestSize(new LimitBy(Source.EMPTY, of(3), new Limit(Source.EMPTY, of(20), relation), List.of())),
             equalTo(20)
         );
     }
 
     public void testLimitThatIsNotAnIntegerLiteral() {
         LogicalPlan fragment = new Limit(Source.EMPTY, Literal.keyword(Source.EMPTY, "20"), relation());
-        assertThat(ShardRequestSize.of(fragment), nullValue());
+        assertThat(PlannerUtils.requestSize(fragment), nullValue());
     }
 
     public void testPlanWithoutFragmentHasNoRequestSize() {
         PhysicalPlan coordinatorOnly = planner.distributedPlan("ROW a = 1 | LIMIT 20");
-        assertThat(ShardRequestSize.of(coordinatorOnly), nullValue());
+        assertThat(PlannerUtils.requestSize(coordinatorOnly), nullValue());
     }
 
     private Integer requestSize(String query) {
         SubPlan subPlan = PlannerUtils.buildSubPlan(planner.distributedPlan(query));
         assertThat("expected a query with a single branch", subPlan, instanceOf(SubPlan.Leaf.class));
-        return ShardRequestSize.of(dataNodePlan(subPlan.plan()));
+        return PlannerUtils.requestSize(dataNodePlan(subPlan.plan()));
     }
 
     /**
@@ -321,7 +319,7 @@ public class ShardRequestSizeTests extends ESTestCase {
         List<Integer> sizes = new ArrayList<>();
         for (SubPlan branch : ((SubPlan.Merge) subPlan).children()) {
             assertThat("expected a branch without branches of its own", branch, instanceOf(SubPlan.Leaf.class));
-            sizes.add(ShardRequestSize.of(dataNodePlan(branch.plan())));
+            sizes.add(PlannerUtils.requestSize(dataNodePlan(branch.plan())));
         }
         return sizes;
     }

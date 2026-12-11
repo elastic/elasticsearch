@@ -29,7 +29,7 @@ import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
  *
  * <p>This is one of two ways a limit reaches a kNN search. A {@code MATCH} on a {@code semantic_text} field also runs one, but
  * only the shard knows that, and the match query it is translated to has no {@code k} to set here. The data node sizes that
- * search instead, from the limit of the plan fragment it runs: see {@code ShardRequestSize}. Both stop at the same plans, so
+ * search instead, from the limit of the plan fragment it runs: see {@code PlannerUtils#requestSize}. Both stop at the same plans, so
  * keep them in line when changing either.
  */
 public class PushLimitToKnn extends OptimizerRules.ParameterizedOptimizerRule<Limit, LogicalOptimizerContext> {

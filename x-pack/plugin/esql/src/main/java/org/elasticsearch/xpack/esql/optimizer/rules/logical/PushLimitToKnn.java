@@ -27,10 +27,9 @@ import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
  * {@code Rerank}, or {@code Aggregate}. A {@code Limit} in one {@code UnionAll} branch therefore cannot suppress
  * {@code implicitK} on a {@code Knn} in a sibling branch.
  *
- * <p>This is one of two ways a limit reaches a kNN search. A {@code MATCH} on a {@code semantic_text} field also runs one, but
- * only the shard knows that, and the match query it is translated to has no {@code k} to set here. The data node sizes that
- * search instead, from the limit of the plan fragment it runs: see {@code PlannerUtils#requestSizeForDataNodeRequest}. Both stop at
- * the same plans, so keep them in line when changing either.
+ * <p>This is one of two ways a limit reaches a kNN search. Other is the {@code SearchExecutionContext.requestSize()} that
+ * a data node sets while executing the plan fragment it receives. This optimizer rule can be removed in the future since the same
+ * limit is set by both the ways.
  */
 public class PushLimitToKnn extends OptimizerRules.ParameterizedOptimizerRule<Limit, LogicalOptimizerContext> {
 

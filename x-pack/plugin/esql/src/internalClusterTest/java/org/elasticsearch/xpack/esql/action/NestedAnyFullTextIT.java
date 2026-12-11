@@ -15,6 +15,7 @@ import org.elasticsearch.xcontent.XContentType;
 import org.junit.After;
 import org.junit.Before;
 
+import java.util.Arrays;
 import java.util.List;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
@@ -146,7 +147,7 @@ public class NestedAnyFullTextIT extends AbstractEsqlIntegTestCase {
     }
 
     private void assertSameParents(String condition, String... expected) {
-        List<List<Object>> rows = java.util.Arrays.stream(expected).map(id -> List.<Object>of(id)).toList();
+        List<List<Object>> rows = Arrays.stream(expected).map(id -> List.<Object>of(id)).toList();
         for (boolean expensive : new boolean[] { true, false }) {
             allowExpensiveQueries(expensive);
             assertRows("FROM notes | WHERE " + condition + " | KEEP id | SORT id", rows);

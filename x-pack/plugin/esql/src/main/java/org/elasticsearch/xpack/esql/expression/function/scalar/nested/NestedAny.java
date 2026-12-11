@@ -56,7 +56,8 @@ public final class NestedAny extends Function implements OptionalArgument {
         briefSummary = "Returns true when a predicate holds for any nested object.",
         description = "Returns, for each input parent row, whether at least one of its nested objects matches the predicate. "
             + "A parent without nested objects does not match. The result is null when no nested object matches and "
-            + "the predicate is null for at least one of them."
+            + "the predicate is null for at least one of them. MATCH, MATCH_PHRASE and the match operator can search a "
+            + "text or keyword nested field; they are never null."
     )
     public NestedAny(
         Source source,

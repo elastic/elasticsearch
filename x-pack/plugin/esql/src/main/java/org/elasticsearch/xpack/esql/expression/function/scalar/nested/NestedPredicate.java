@@ -176,8 +176,8 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
 
     /**
      * The analyzer each full-text function of the body searches a child with when the children are read, by the full name of the
-     * child. Lucene searches the field with the analyzers its mapping gives it, so a conjunct leaves the function to search the
-     * field itself, which {@link #childConjuncts} does.
+     * child. Lucene searches the field with the analyzers its mapping gives it, so {@link #childConjuncts} hands it the function
+     * searching the field itself.
      */
     public Map<String, String> searchAnalyzers() {
         Map<NameId, String> names = new HashMap<>();

@@ -1,6 +1,6 @@
 ---
 navigation_title: "Cluster settings"
-description: "Reference for ES|QL Data Federation cluster settings. Tune object limits, control request concurrency, and adjust file discovery and caching."
+description: "Reference for ES|QL Data Federation cluster settings. Tune object limits, cap query CPU time, control request concurrency, and adjust file discovery and caching."
 applies_to:
   stack: preview 9.6+, experimental =9.5
   serverless: unavailable
@@ -10,7 +10,7 @@ products:
 
 # Configure cluster settings for {{esql}} Data Federation
 
-Use these cluster settings to configure {{esql}} Data Federation, including its limits, concurrency, authentication, caching, and query defaults. For general guidance on how to apply cluster settings across deployment types, refer to [configure Elasticsearch](docs-content://deploy-manage/stack-settings.md).
+Use these cluster settings to configure {{esql}} Data Federation, including its limits, the CPU time of a query, concurrency, authentication, caching, and query defaults. For general guidance on how to apply cluster settings across deployment types, refer to [configure Elasticsearch](docs-content://deploy-manage/stack-settings.md).
 
 Each setting is labeled Static or Dynamic. You can update a dynamic setting on a running cluster. A static setting takes effect after a node restart.
 
@@ -172,20 +172,25 @@ This setting limits how much CPU time a single query over an external source can
 $$$esql-external-max-query-cpu-time$$$
 
 `esql.external.max_query_cpu_time` {applies_to}`stack: preview 9.7+`
-:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Maximum CPU time of one query that reads an external source, summed over every node and over everything the query is billed for: planning, split discovery, query execution, and reading data. A query that exceeds it is cancelled. The error names this setting and the limit, and the query is not billed.
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Maximum CPU time of one query that reads an external source. The limit counts all the CPU time that the query is billed for, across every node: planning, split discovery, query execution, and reading data. A query that exceeds the limit is cancelled and isn't billed. The error names this setting and the limit. Enforcement is best effort, so a query can run past the limit before {{es}} notices.
 
-    - **Default:** `-1`, which means no limit. `0` also means no limit.
-    - **Valid values:** A time value, such as `120s`, or `-1` or `0` for no limit
+    - **Default:** `-1`
+    - **Valid values:** A time value, such as `120s`. `-1` and `0` mean no limit.
 
-    The limit is enforced from CPU time that has been measured, which is never more than the CPU time that was spent, so a query that stays under the limit is never cancelled. The reverse isn't true: a query can run past the limit before it's noticed.
+$$$esql-external-max-query-cpu-time-enforcement$$$
 
-    - A query is checked after planning, so a query whose planning alone exceeds the limit fails before it reads anything.
-    - A data node checks its own CPU time while it reads, and fails its part of the query when that alone exceeds the limit. A node sets this from its own cluster settings.
-    - The coordinating node adds up planning, split discovery, its own CPU time, and the CPU time of the data nodes that have finished. A data node reports its CPU time to the coordinating node only when it finishes or fails, so a query that spreads over many nodes, none of which exceeds the limit alone, is cancelled late.
+:::{dropdown} How the limit is enforced
+{{es}} enforces the limit from measured CPU time only, which is never more than the CPU time spent. A query that stays under the limit is never cancelled. {{es}} checks the limit in three places:
 
-    The sub-plans of a query, such as those of `INLINE STATS` or `FORK`, and the step that merges their results are each checked on their own, so the CPU time of the other sub-plans isn't added to the one being checked. Such a query can exceed the limit by more.
+- After planning. A query whose planning alone exceeds the limit fails before it reads anything.
+- On each data node, while it reads. The node uses the value of the setting on that node, and fails its part of the query when its own CPU time alone exceeds the limit.
+- On the coordinating node. It adds up planning, split discovery, its own CPU time, and the CPU time of the data nodes that have finished. A data node reports its CPU time only when it finishes or fails, so a query that spreads over many nodes, none of which exceeds the limit alone, is cancelled late.
 
-    Drivers publish their CPU time every second, and the nodes check it as often. A query that runs for less than that can complete without being checked, and one that runs on many threads at once can exceed the limit by the CPU time that all of them spend during that second. The `status_interval` query pragma shortens the interval, for testing; while a limit is set, a longer value is ignored. A node whose operating system doesn't provide thread CPU time measures nothing, and the limit doesn't apply there.
+The CPU time of the sub-plans of a query, such as those of `INLINE STATS` or `FORK`, counts toward the limit once the sub-plan runs on the coordinating node or reads an external source, including sub-plans that have finished. Sub-plans that read indices on data nodes, and the steps that merge the results of nested sub-plans, aren't added. The step that merges the results of the sub-plans is checked against the CPU time of those sub-plans plus its own.
+
+{{es}} checks CPU time once per second, so a query that runs for less than a second can complete without being checked. A query that runs on many threads can exceed the limit by the CPU time that all of those threads spend in that second. A node whose operating system doesn't provide thread CPU time measures nothing, so the limit doesn't apply on that node. For testing, the `status_interval` query pragma shortens the check interval. While a limit is set, a longer value is ignored.
+
+:::
 
 ## Authentication
 

@@ -973,7 +973,7 @@ public class HierarchyCircuitBreakerServiceTests extends ESTestCase {
 
         CircuitBreaker breaker = service.getBreaker(CircuitBreaker.SEGMENT_BUILD);
         assertThat(breaker, notNullValue());
-        assertThat(breaker.getLimit(), equalTo(MemorySizeValue.parseBytesSizeValueOrHeapRatio("25%", "test").getBytes()));
+        assertThat(breaker.getLimit(), equalTo(MemorySizeValue.parseBytesSizeValueOrHeapRatio("30%", "test").getBytes()));
         assertThat(breaker.getOverhead(), equalTo(1.0));
         assertThat(breaker.getUsed(), equalTo(0L));
     }

@@ -105,7 +105,7 @@ public class HierarchyCircuitBreakerService extends CircuitBreakerService {
 
     public static final Setting<ByteSizeValue> SEGMENT_BUILD_CIRCUIT_BREAKER_LIMIT_SETTING = Setting.memorySizeSetting(
         "indices.breaker.segment_build.limit",
-        "25%",
+        "30%",
         Property.Dynamic,
         Property.NodeScope
     );

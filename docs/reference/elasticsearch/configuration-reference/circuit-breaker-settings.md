@@ -65,13 +65,15 @@ $$$request-breaker-overhead$$$
 
 
 ## Segment build circuit breaker [segment-build-circuit-breaker]
-
-The segment build circuit breaker allows Elasticsearch to limit the memory that flushes and merges use while they build segment data structures, for example the working arrays that vector quantizer training needs. When a flush or merge cannot reserve this memory, it uses a cheaper strategy instead of failing. For example, an ASH vector field reuses an existing projection matrix instead of training a new one.
+```{applies_to}
+stack: ga 9.7+
+```
+The segment build circuit breaker limits the memory that flushes and merges use while they build segment data structures. When a flush or merge can't reserve the memory it needs to build new structures for a vector field, it reuses existing structures instead of failing. This may reduce recall for subsequent searches.
 
 $$$segment-build-breaker-limit$$$
 
 `indices.breaker.segment_build.limit`
-:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Limit for the segment build breaker, defaults to 25% of JVM heap.
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Limit for the segment build breaker, defaults to 30% of JVM heap.
 
 $$$segment-build-breaker-overhead$$$
 

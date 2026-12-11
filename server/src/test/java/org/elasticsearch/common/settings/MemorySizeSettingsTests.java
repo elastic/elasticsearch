@@ -90,7 +90,7 @@ public class MemorySizeSettingsTests extends ESTestCase {
         assertMemorySizeSetting(
             HierarchyCircuitBreakerService.SEGMENT_BUILD_CIRCUIT_BREAKER_LIMIT_SETTING,
             "indices.breaker.segment_build.limit",
-            ByteSizeValue.ofBytes((long) (JvmInfo.jvmInfo().getMem().getHeapMax().getBytes() * 0.25))
+            ByteSizeValue.ofBytes((long) (JvmInfo.jvmInfo().getMem().getHeapMax().getBytes() * 0.3))
         );
         assertMemorySizeSetting(
             HierarchyCircuitBreakerService.IN_FLIGHT_REQUESTS_CIRCUIT_BREAKER_LIMIT_SETTING,

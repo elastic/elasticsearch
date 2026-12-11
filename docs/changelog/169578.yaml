@@ -1,5 +1,5 @@
-area: "Infra/Circuit Breakers, Vector Search"
+area: "Vector Search"
 issues: []
 pr: 169578
-summary: Add circuit breakers to ASH
+summary: Add a new `segment_build` circuit breaker for ASH training operations
 type: enhancement

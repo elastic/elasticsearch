@@ -43,6 +43,7 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MapExpression;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
@@ -131,6 +132,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Lookup;
+import org.elasticsearch.xpack.esql.plan.logical.MvExpand;
 import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.RegisteredDomain;
@@ -1448,6 +1450,159 @@ public class AnalyzerTests extends AnalyzerTestCase {
         }
     }
 
+    private TestAnalyzer withUnlimitedResults(TestAnalyzer analyzer, String query) {
+        return analyzer.configuration(configuration(query).withUnlimitedResults(true));
+    }
+
+    public void testUnlimitedResultsAddsNoImplicitLimit() {
+        String query = "from test";
+        var plan = withUnlimitedResults(basic(), query).query(query);
+        as(plan, EsRelation.class);
+
+        query = "from test | where emp_no > 10 | keep emp_no";
+        var keep = as(withUnlimitedResults(basic(), query).query(query), Project.class);
+        var filter = as(keep.child(), Filter.class);
+        as(filter.child(), EsRelation.class);
+    }
+
+    public void testUnlimitedResultsDoesNotCapAnExplicitLimit() {
+        String query = "from test | limit " + (MAX_LIMIT + 1);
+        var limit = as(withUnlimitedResults(basic(), query).query(query), Limit.class);
+        assertThat(as(limit.limit(), Literal.class).value(), equalTo(MAX_LIMIT + 1));
+        as(limit.child(), EsRelation.class);
+    }
+
+    public void testUnlimitedResultsRejectsAnUnboundedSort() {
+        for (var queryAndSort : List.of(
+            Map.entry("from test | sort salary", "sort salary"),
+            Map.entry("from test | sort salary | keep salary", "sort salary"),
+            Map.entry("from test | limit 5 | mv_expand languages | sort emp_no", "sort emp_no"),
+            Map.entry("from test | describe | mv_expand unit | sort name", "sort name")
+        )) {
+            String query = queryAndSort.getKey();
+            withUnlimitedResults(basic(), query).error(
+                query,
+                containsString(
+                    "SORT ["
+                        + queryAndSort.getValue()
+                        + "] without a LIMIT is not supported by [_query/stream] with [store] set to [none]: "
+                        + "add a LIMIT after the SORT, or remove the SORT"
+                )
+            );
+        }
+    }
+
+    /** An unresolved column is reported by the Verifier, not hidden by the unbounded SORT check. */
+    public void testUnlimitedResultsReportsAnUnknownColumnInAnUnboundedSort() {
+        String query = "from test | sort nonexistent";
+        withUnlimitedResults(basic(), query).error(
+            query,
+            allOf(containsString("Unknown column [nonexistent]"), not(containsString("without a LIMIT is not supported")))
+        );
+    }
+
+    public void testUnlimitedResultsRejectsASortAfterAnInferenceCommand() {
+        String query = """
+            FROM books METADATA _score
+            | RERANK "food" ON title WITH { "inference_id" : "reranking-inference-id" }
+            | SORT title
+            """;
+        withUnlimitedResults(books(), query).error(
+            query,
+            containsString(
+                "SORT [SORT title] without a LIMIT is not supported by [_query/stream] with [store] set to [none]: "
+                    + "add a LIMIT after the SORT, or remove the SORT"
+            )
+        );
+    }
+
+    /** The row limit of an inference command bounds a SORT before it, so the SORT is not unbounded. */
+    public void testUnlimitedResultsAcceptsASortBoundedByAnInferenceCommand() {
+        String query = """
+            FROM books METADATA _score
+            | SORT _score DESC
+            | RERANK "food" ON title WITH { "inference_id" : "reranking-inference-id" }
+            """;
+        var rerank = as(withUnlimitedResults(books(), query).query(query), Rerank.class);
+        as(rerank.child(), OrderBy.class);
+
+        query = """
+            FROM books METADATA _score
+            | SORT _score DESC
+            | COMPLETION CONCAT("Translate this text in French\\n", description) WITH { "inference_id" : "completion-inference-id" }
+            """;
+        var completion = as(withUnlimitedResults(books(), query).query(query), Completion.class);
+        as(completion.child(), OrderBy.class);
+    }
+
+    public void testUnlimitedResultsAcceptsASortThatIsBoundedOrRedundant() {
+        String query = "from test | sort salary | limit 10";
+        var limit = as(withUnlimitedResults(basic(), query).query(query), Limit.class);
+        as(limit.child(), OrderBy.class);
+
+        query = "from test | sort salary | stats c = count(*) by gender";
+        as(withUnlimitedResults(basic(), query).query(query), Aggregate.class);
+    }
+
+    /** A SORT whose input is capped by a LIMIT sees at most that many rows, so it gets a LIMIT of that value, as on _query. */
+    public void testUnlimitedResultsBoundsASortOverALimit() {
+        for (var queryAndLimit : List.of(
+            Map.entry("from test | limit 2 | sort salary", 2),
+            Map.entry("from test | limit 2 | where emp_no > 10 | eval x = salary | sort salary", 2),
+            Map.entry("from test | sort salary | limit 5 | sort emp_no", 5)
+        )) {
+            String query = queryAndLimit.getKey();
+            var limit = as(withUnlimitedResults(basic(), query).query(query), Limit.class);
+            assertThat(query, as(limit.limit(), Literal.class).value(), equalTo(queryAndLimit.getValue()));
+            as(limit.child(), OrderBy.class);
+        }
+
+        // The LIMIT goes directly above the SORT, not at the root, as MV_EXPAND after the SORT adds rows.
+        String query = "from test | limit 2 | sort salary | mv_expand languages";
+        var mvExpand = as(withUnlimitedResults(basic(), query).query(query), MvExpand.class);
+        var limit = as(mvExpand.child(), Limit.class);
+        assertThat(as(limit.limit(), Literal.class).value(), equalTo(2));
+        as(limit.child(), OrderBy.class);
+    }
+
+    public void testUnlimitedResultsBoundsASortAfterDescribe() {
+        int columns = basic().query("from test | limit 0").output().size();
+        for (String query : List.of(
+            "from test | describe | sort name",
+            "from test | describe | where type == \"keyword\" | eval n = name | sort name"
+        )) {
+            var limit = as(withUnlimitedResults(basic(), query).query(query), Limit.class);
+            assertThat(query, as(limit.limit(), Literal.class).value(), equalTo(columns));
+            as(limit.child(), OrderBy.class);
+        }
+    }
+
+    public void testUnlimitedResultsTimeSeriesWithoutLimitHasNoImplicitTimestampSort() {
+        String query = "TS test | KEEP @timestamp, host";
+        var keep = as(withUnlimitedResults(tsdb(), query).query(query), Project.class);
+        as(keep.child(), EsRelation.class);
+    }
+
+    public void testUnlimitedResultsTimeSeriesKeepsImplicitTimestampSortUnderALimitThatIsNotLast() {
+        String query = "TS test | LIMIT 5 | KEEP @timestamp, host";
+        var keep = as(withUnlimitedResults(tsdb(), query).query(query), Project.class);
+        var limit = as(keep.child(), Limit.class);
+        assertThat(as(limit.limit(), Literal.class).value(), equalTo(5));
+        var orderBy = as(limit.child(), OrderBy.class);
+        assertThat(orderBy.order(), hasSize(1));
+        assertThat(orderBy.order().get(0).direction(), equalTo(Order.OrderDirection.DESC));
+        assertThat(as(orderBy.order().get(0).child(), FieldAttribute.class).name(), equalTo("@timestamp"));
+    }
+
+    public void testUnlimitedResultsTimeSeriesKeepsImplicitTimestampSortUnderTheUsersLimit() {
+        String query = "TS test | KEEP @timestamp, host | LIMIT 5";
+        var limit = as(withUnlimitedResults(tsdb(), query).query(query), Limit.class);
+        var orderBy = as(limit.child(), OrderBy.class);
+        assertThat(orderBy.order(), hasSize(1));
+        assertThat(orderBy.order().get(0).direction(), equalTo(Order.OrderDirection.DESC));
+        assertThat(as(orderBy.order().get(0).child(), FieldAttribute.class).name(), equalTo("@timestamp"));
+    }
+
     public void testImplicitDefaultLimitAfterLimitBy() {
         var plan = basic().query("from test | limit 1 by emp_no");
 
@@ -1455,6 +1610,52 @@ public class AnalyzerTests extends AnalyzerTestCase {
         assertThat(as(defaultLimit.limit(), Literal.class).value(), equalTo(DEFAULT_LIMIT));
         var limitBy = as(defaultLimit.child(), LimitBy.class);
         assertThat(Expressions.names(limitBy.groupings()), contains("emp_no"));
+    }
+
+    public void testImplicitDefaultLimitWithLimitOnlyInSubquery() {
+        for (String query : List.of(
+            "from test | where emp_no in (from test | sort emp_no | limit 5 | keep emp_no)",
+            "from test | where emp_no not in (from test | sort emp_no | limit 5 | keep emp_no)"
+        )) {
+            var limit = as(basic().query(query), Limit.class);
+            assertThat(query, as(limit.limit(), Literal.class).value(), equalTo(DEFAULT_LIMIT));
+            assertWarnings("No limit defined, adding default limit of [" + DEFAULT_LIMIT + "]");
+        }
+    }
+
+    public void testImplicitMaxLimitWithLimitBeforeInSubquery() {
+        var limit = as(basic().query("from test | limit 5 | where emp_no in (from test | keep emp_no)"), Limit.class);
+        assertThat(as(limit.limit(), Literal.class).value(), equalTo(MAX_LIMIT));
+    }
+
+    public void testImplicitDefaultLimitWithTimeSeriesAggregationOnlyInSubquery() {
+        var plan = analyzer().addK8s().query("""
+            from k8s
+            | where cluster in (ts k8s | stats m = max(rate(network.total_bytes_in)) by cluster | keep cluster)
+            """);
+        var limit = as(plan, Limit.class);
+        assertThat(as(limit.limit(), Literal.class).value(), equalTo(DEFAULT_LIMIT));
+        assertWarnings("No limit defined, adding default limit of [" + DEFAULT_LIMIT + "]");
+    }
+
+    public void testImplicitMaxLimitWithTimeSeriesAggregationOnlyInSubquery() {
+        var plan = analyzer().addK8s().query("""
+            from k8s
+            | where cluster in (ts k8s | stats m = max(rate(network.total_bytes_in)) by cluster | keep cluster)
+            | limit 20000
+            """);
+        var limit = as(plan, Limit.class);
+        assertThat(as(limit.limit(), Literal.class).value(), equalTo(MAX_LIMIT));
+    }
+
+    public void testImplicitTimeSeriesDefaultLimitWithLimitOnlyInSubquery() {
+        var plan = analyzer().addK8s().query("""
+            ts k8s
+            | stats mx = max(network.bytes_in) where cluster in (from k8s | keep cluster | limit 1) by cluster
+            """);
+        var limit = as(plan, Limit.class);
+        assertThat(as(limit.limit(), Literal.class).value(), equalTo(DEFAULT_TIMESERIES_LIMIT));
+        assertThat(takeResponseWarnings(), hasSize(0));
     }
 
     private static final String[] COMPARISONS = new String[] { "==", "!=", "<", "<=", ">", ">=" };
@@ -4265,7 +4466,7 @@ public class AnalyzerTests extends AnalyzerTestCase {
         assertThat(aggregate.groupings().size(), equalTo(2));
 
         FuseScoreEval scoreEval = as(aggregate.child(), FuseScoreEval.class);
-        assertThat(scoreEval.score(), instanceOf(ReferenceAttribute.class));
+        assertThat(scoreEval.score(), instanceOf(MetadataAttribute.class));
         assertThat(scoreEval.score().name(), equalTo("_score"));
         assertThat(scoreEval.discriminator(), instanceOf(ReferenceAttribute.class));
         assertThat(scoreEval.discriminator().name(), equalTo("_fork"));
@@ -6471,6 +6672,19 @@ public class AnalyzerTests extends AnalyzerTestCase {
             );
     }
 
+    // With two groupings of the same name the last wins, so the aggregates refer to it and not to the first (#165753).
+    public void testGroupingTwiceByTheSameNameResolvesToTheLast() {
+        var plan = defaultMapping().query("from test | stats y = count(x) by x = emp_no, x = languages");
+        Aggregate aggregate = plan.collect(Aggregate.class).getFirst();
+        NameId last = as(aggregate.groupings().get(1), Alias.class).id();
+        // Only the references inside y: STATS adds an output reference for each grouping, which would satisfy a check over all of them.
+        Alias y = as(aggregate.aggregates().stream().filter(a -> a.name().equals("y")).findFirst().orElseThrow(), Alias.class);
+        List<NameId> referenced = new ArrayList<>();
+        y.child().forEachDown(ReferenceAttribute.class, reference -> referenced.add(reference.id()));
+        assertThat(referenced.isEmpty(), is(false));
+        assertThat(referenced, everyItem(equalTo(last)));
+    }
+
     public void testGroupingOverridesInStats() {
         defaultMapping().error("""
             from test
@@ -7598,7 +7812,6 @@ public class AnalyzerTests extends AnalyzerTestCase {
         assertThat(join.right().outputSet(), not(hasItem(key)));
         assertThat(fieldNames(plan.output()), not(hasItem(ResolveHighlightIndexKey.INDEX_KEY_NAME)));
 
-        assumeTrue("requires subquery in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         plan = booksWithConflictingTitleAnalyzer().query("FROM (FROM books* | WHERE MATCH(title, \"ring\")) | HIGHLIGHT \"ring\" ON title");
         assertNotNull(soleHighlight(plan).indexKey());
         assertThat(fieldNames(plan.output()), not(hasItem(ResolveHighlightIndexKey.INDEX_KEY_NAME)));

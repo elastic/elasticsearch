@@ -101,7 +101,8 @@ public class GeometryDocValueWriter {
      * @param fields             the tessellated triangle fields from the indexer
      * @param coordinateEncoder  encoder for quantizing coordinates to the integer grid
      * @param centroidCalculator calculator with accumulated centroid data
-     * @param geometries         the original geometries whose connectivity to preserve (unused for points)
+     * @param geometries         the geometries whose connectivity to preserve (unused for points), normalized by the
+     *                           indexer as {@link GeometryConnectivityWriter#writeTo} requires
      */
     public static BytesRef write(
         List<IndexableField> fields,
@@ -138,7 +139,8 @@ public class GeometryDocValueWriter {
      * @param fields             the tessellated triangle fields from the indexer
      * @param coordinateEncoder  encoder for quantizing coordinates to the integer grid
      * @param centroidCalculator calculator with accumulated centroid data
-     * @param geometries         the original geometries whose connectivity to preserve
+     * @param geometries         the geometries whose connectivity to preserve, normalized by the indexer as
+     *                           {@link GeometryConnectivityWriter#writeTo} requires
      */
     public static BytesRef writeV2(
         List<IndexableField> fields,

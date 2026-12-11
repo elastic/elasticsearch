@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.DataTypeConverter;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
+import org.elasticsearch.xpack.esql.core.type.InvalidMappedTsField;
 import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
@@ -49,6 +50,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.assumeHighlightImplicitQueryAndFieldsEnabled;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
@@ -79,6 +81,7 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.LONG;
 import static org.elasticsearch.xpack.esql.core.type.DataType.UNSIGNED_LONG;
 import static org.elasticsearch.xpack.esql.core.type.DataType.VERSION;
 import static org.hamcrest.Matchers.allOf;
+import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -925,6 +928,14 @@ public class VerifierTests extends AnalyzerTestCase {
 
     }
 
+    // A grouping that a later one of the same name shadows is still verified, before the aggregate drops it (#165753).
+    public void testShadowedGroupingIsStillVerified() {
+        String typeError = "first argument of [gender + 1] must be [date_nanos, datetime, numeric or dense_vector], "
+            + "found value [gender] type [keyword]";
+        defaultAnalyzer().error("from test | stats y = count(x) by x = gender + 1, x = emp_no", containsString(typeError));
+        defaultAnalyzer().error("from test | stats y = count(x) by x = emp_no, x = gender + 1", containsString(typeError));
+    }
+
     public void testAggsIgnoreCanonicalGrouping() {
         // the grouping column should appear verbatim - ignore canonical representation as they complicate things significantly
         // for no real benefit (1+languages != languages + 1)
@@ -995,20 +1006,29 @@ public class VerifierTests extends AnalyzerTestCase {
             .stripErrorPrefix(true)
             .error(
                 "FROM k8s | LIMIT 1 BY network.eth0.tx",
-                equalTo("1:23: cannot group by on [aggregate_metric_double] type for grouping [network.eth0.tx]")
+                equalTo(
+                    "1:23: cannot group by on [aggregate_metric_double] type for grouping [network.eth0.tx]; "
+                        + "use a groupable type or drop it"
+                )
             );
         analyzer().addIndex("exp_histo_sample", "exp_histo_sample-mappings.json")
             .stripErrorPrefix(true)
             .error(
                 "FROM exp_histo_sample | LIMIT 1 BY responseTime",
-                equalTo("1:36: cannot group by on [exponential_histogram] type for grouping [responseTime]")
+                equalTo(
+                    "1:36: cannot group by on [exponential_histogram] type for grouping [responseTime]; "
+                        + "use a groupable type or drop it"
+                )
             );
         analyzer().addIndex("decades", "mapping-decades.json")
             .stripErrorPrefix(true)
-            .error("FROM decades | LIMIT 1 BY date_range", equalTo("1:27: cannot group by on [date_range] type for grouping [date_range]"));
+            .error(
+                "FROM decades | LIMIT 1 BY date_range",
+                equalTo("1:27: cannot group by on [date_range] type for grouping [date_range]; use a groupable type or drop it")
+            );
         tsdb().error(
             "FROM test | LIMIT 1 BY network.bytes_in",
-            equalTo("1:24: cannot group by on [counter_long] type for grouping [network.bytes_in]")
+            equalTo("1:24: cannot group by on [counter_long] type for grouping [network.bytes_in]; " + "use a groupable type or drop it")
         );
     }
 
@@ -1017,19 +1037,25 @@ public class VerifierTests extends AnalyzerTestCase {
             .stripErrorPrefix(true)
             .error(
                 "FROM k8s | STATS count(*) BY network.eth0.tx",
-                equalTo("1:30: cannot group by on [aggregate_metric_double] type for grouping [network.eth0.tx]")
+                equalTo(
+                    "1:30: cannot group by on [aggregate_metric_double] type for grouping [network.eth0.tx]; "
+                        + "use a groupable type or drop it"
+                )
             );
         analyzer().addIndex("exp_histo_sample", "exp_histo_sample-mappings.json")
             .stripErrorPrefix(true)
             .error(
                 "FROM exp_histo_sample | STATS count(*) BY responseTime",
-                equalTo("1:43: cannot group by on [exponential_histogram] type for grouping [responseTime]")
+                equalTo(
+                    "1:43: cannot group by on [exponential_histogram] type for grouping [responseTime]; "
+                        + "use a groupable type or drop it"
+                )
             );
         analyzer().addIndex("decades", "mapping-decades.json")
             .stripErrorPrefix(true)
             .error(
                 "FROM decades | STATS count(*) BY date_range",
-                equalTo("1:34: cannot group by on [date_range] type for grouping [date_range]")
+                equalTo("1:34: cannot group by on [date_range] type for grouping [date_range]; use a groupable type or drop it")
             );
         analyzer().addIndex("test", "mapping-all-types.json")
             .stripErrorPrefix(true)
@@ -1529,13 +1555,13 @@ public class VerifierTests extends AnalyzerTestCase {
         for (var unit : TIME_DURATIONS) {
             defaultAnalyzer().error(
                 "ROW x = 1 | STATS COUNT(*) BY 1 " + unit,
-                equalTo("1:31: cannot group by on [time_duration] type for grouping [1 " + unit + "]")
+                equalTo("1:31: cannot group by on [time_duration] type for grouping [1 " + unit + "]; use a groupable type or drop it")
             );
         }
         for (var unit : DATE_PERIODS) {
             defaultAnalyzer().error(
                 "ROW x = 1 | STATS COUNT(*) BY 1 " + unit,
-                equalTo("1:31: cannot group by on [date_period] type for grouping [1 " + unit + "]")
+                equalTo("1:31: cannot group by on [date_period] type for grouping [1 " + unit + "]; use a groupable type or drop it")
             );
         }
     }
@@ -1553,13 +1579,13 @@ public class VerifierTests extends AnalyzerTestCase {
         for (var unit : TIME_DURATIONS) {
             defaultAnalyzer().error(
                 "ROW x = 1 | LIMIT 1 BY 1 " + unit,
-                equalTo("1:24: cannot group by on [time_duration] type for grouping [1 " + unit + "]")
+                equalTo("1:24: cannot group by on [time_duration] type for grouping [1 " + unit + "]; use a groupable type or drop it")
             );
         }
         for (var unit : DATE_PERIODS) {
             defaultAnalyzer().error(
                 "ROW x = 1 | LIMIT 1 BY 1 " + unit,
-                equalTo("1:24: cannot group by on [date_period] type for grouping [1 " + unit + "]")
+                equalTo("1:24: cannot group by on [date_period] type for grouping [1 " + unit + "]; use a groupable type or drop it")
             );
         }
     }
@@ -1569,13 +1595,13 @@ public class VerifierTests extends AnalyzerTestCase {
         for (var unit : TIME_DURATIONS) {
             defaultAnalyzer().error(
                 "ROW x = 1 | INLINE STATS COUNT(*) BY 1 " + unit,
-                equalTo("1:38: cannot group by on [time_duration] type for grouping [1 " + unit + "]")
+                equalTo("1:38: cannot group by on [time_duration] type for grouping [1 " + unit + "]; use a groupable type or drop it")
             );
         }
         for (var unit : DATE_PERIODS) {
             defaultAnalyzer().error(
                 "ROW x = 1 | INLINE STATS COUNT(*) BY 1 " + unit,
-                equalTo("1:38: cannot group by on [date_period] type for grouping [1 " + unit + "]")
+                equalTo("1:38: cannot group by on [date_period] type for grouping [1 " + unit + "]; use a groupable type or drop it")
             );
         }
     }
@@ -1827,12 +1853,11 @@ public class VerifierTests extends AnalyzerTestCase {
     public void testGroupByCounter() {
         tsdb().error(
             "FROM test | STATS count(*) BY network.bytes_in",
-            equalTo("1:31: cannot group by on [counter_long] type for grouping [network.bytes_in]")
+            equalTo("1:31: cannot group by on [counter_long] type for grouping [network.bytes_in]; " + "use a groupable type or drop it")
         );
-
         tsdb().error(
             "FROM test | STATS present(name) BY network.bytes_in",
-            equalTo("1:36: cannot group by on [counter_long] type for grouping [network.bytes_in]")
+            equalTo("1:36: cannot group by on [counter_long] type for grouping [network.bytes_in]; " + "use a groupable type or drop it")
         );
     }
 
@@ -2290,7 +2315,6 @@ public class VerifierTests extends AnalyzerTestCase {
     }
 
     public void testToTextAnalyzerOptionOnFieldAcrossSubqueries() throws Exception {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         Map<String, EsField> mapping = Map.of(
             "message",
             new TextEsField("message", Map.of(), false, false, EsField.TimeSeriesFieldType.NONE),
@@ -4099,7 +4123,6 @@ public class VerifierTests extends AnalyzerTestCase {
 
     public void testFillNullFieldLimitCapsInSubqueryOnItsOwn() {
         assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
-        assumeTrue("requires IN subqueries", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY_WITHOUT_VIEW.isEnabled());
         String query = "FROM test | WHERE emp_no IN (FROM test | FILLNULL 0 ON emp_no, salary | KEEP emp_no) | FILLNULL 0 ON languages";
         defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(2)).query(query);
         defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(1)).error(query, containsString("1:42: " + fillNullLimitError(2, 1)));
@@ -4107,7 +4130,6 @@ public class VerifierTests extends AnalyzerTestCase {
 
     public void testFillNullFieldLimitCapsNestedInSubqueriesOnTheirOwn() {
         assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
-        assumeTrue("requires IN subqueries", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY_WITHOUT_VIEW.isEnabled());
         String query = "FROM test | WHERE emp_no IN (FROM test | WHERE salary IN (FROM test | FILLNULL 0 ON emp_no, salary, languages"
             + " | KEEP salary) | FILLNULL 0 ON emp_no, salary | KEEP emp_no) | FILLNULL 0 ON languages";
         defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(3)).query(query);
@@ -4124,7 +4146,6 @@ public class VerifierTests extends AnalyzerTestCase {
 
     public void testFillNullFieldLimitCountsEveryViewReference() {
         assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
-        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         String query = "FROM (FROM v | WHERE emp_no > 1), (FROM v | WHERE emp_no < 1)";
         TestAnalyzer analyzer = defaultAnalyzer().addView("v", "FROM test | FILLNULL 0 ON emp_no, salary");
         analyzer.flags(EsqlFlags.withMaxFillNullFields(4)).query(query);
@@ -4684,13 +4705,11 @@ public class VerifierTests extends AnalyzerTestCase {
             )
         );
 
-        if (EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled()) {
-            defaultAnalyzer().error("""
-                FROM (FROM test METADATA _index, _id, _score | EVAL label = "query1"),
-                     (FROM test METADATA _index, _id, _score | EVAL label = "query2" | LIMIT 10)
-                | FUSE GROUP BY label
-                """, containsString("FUSE can only be used on a limited number of rows. Consider adding a LIMIT before FUSE."));
-        }
+        defaultAnalyzer().error("""
+            FROM (FROM test METADATA _index, _id, _score | EVAL label = "query1"),
+                 (FROM test METADATA _index, _id, _score | EVAL label = "query2" | LIMIT 10)
+            | FUSE GROUP BY label
+            """, containsString("FUSE can only be used on a limited number of rows. Consider adding a LIMIT before FUSE."));
     }
 
     public void testNoMetricInStatsByClause() {
@@ -5244,7 +5263,6 @@ public class VerifierTests extends AnalyzerTestCase {
      * If there is explicit casting on fields with mix data types between subquery and main index {@code VerificationException} is thrown.
      */
     public void testMixedDataTypesInSubquery() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         defaultAnalyzer().addDefaultIncompatible()
             .error(
                 """
@@ -5263,7 +5281,6 @@ public class VerifierTests extends AnalyzerTestCase {
     // LookupJoin on FTF after subquery is not supported, as join is not pushed down into subquery yet
     // FTF on the join(after subquery) on condition is not visible inside subquery yet. FTF after Fork fails with a similar error.
     public void testSubqueryInFromWithLookupJoinOnFullTextFunction() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         assumeTrue(
             "requires LOOKUP JOIN ON boolean expression capability",
             EsqlCapabilities.Cap.LOOKUP_JOIN_WITH_FULL_TEXT_FUNCTION.isEnabled()
@@ -5541,17 +5558,491 @@ public class VerifierTests extends AnalyzerTestCase {
         k8s().error("TS k8s | SORT @timestamp | TS_INFO", containsString("TS_INFO cannot be used after SORT command"));
     }
 
-    public void testDedupRejectsAggregateMetricDouble() {
+    public void testDedupAcceptsGroupableColumnLikeLimitBy() {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
-        k8sDownsampled().error(
-            "FROM k8s | KEEP network.eth0.tx | DEDUP",
-            containsString("cannot group by on [aggregate_metric_double] type for grouping [network.eth0.tx]")
-        );
+        dedupUnionTypesAnalyzer().query("FROM test* | KEEP name | LIMIT 1 BY name");
+        dedupUnionTypesAnalyzer().query("FROM test* | KEEP name | DEDUP");
+    }
+
+    public void testDedupRejectsAggregateMetricDoubleLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(k8sDownsampled(), "FROM k8s | KEEP network.eth0.tx", "network.eth0.tx");
     }
 
     public void testDedupRejectsAggregateMetricDoubleWhenInSchema() {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
-        k8sDownsampled().error("FROM k8s | DEDUP", containsString("cannot group by on [aggregate_metric_double] type for grouping"));
+        k8sDownsampled().error(
+            "FROM k8s | DEDUP",
+            containsString(
+                "cannot group by on [aggregate_metric_double] type for grouping [network.eth0.rx]; use a groupable type or drop it"
+            )
+        );
+    }
+
+    public void testDedupRejectsUnionTypeColumnLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(dedupUnionTypesAnalyzer(), "FROM test* | KEEP multi_typed", "multi_typed");
+    }
+
+    public void testDedupReportsRejectedKeysAtDedup() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().error(
+            "FROM test* | KEEP multi_typed | DEDUP",
+            equalTo(
+                "1:33: Cannot use field [multi_typed] due to ambiguities being mapped as [2] incompatible types:"
+                    + " [integer] in [test1], [long] in [test2]"
+            )
+        );
+        k8sDownsampled().error(
+            "FROM k8s | KEEP network.eth0.tx | DEDUP",
+            equalTo(
+                "1:35: cannot group by on [aggregate_metric_double] type for grouping [network.eth0.tx];"
+                    + " use a groupable type or drop it"
+            )
+        );
+    }
+
+    public void testDedupRejectsEveryUnionTypeColumnInScope() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().error(
+            "FROM test* | DEDUP",
+            allOf(
+                containsString(
+                    "Cannot use field [multi_typed] due to ambiguities being mapped as [2] incompatible types:"
+                        + " [integer] in [test1], [long] in [test2]"
+                ),
+                containsString(
+                    "Cannot use field [other_multi_typed] due to ambiguities being mapped as [2] incompatible types:"
+                        + " [ip] in [test1], [keyword] in [test2]"
+                ),
+                not(containsString("[unsupported]"))
+            )
+        );
+    }
+
+    public void testDedupRejectsUnionTypeColumnConvertedAfterDedup() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().error(
+            "FROM test* | KEEP multi_typed | DEDUP | EVAL x = multi_typed::long",
+            containsString("Cannot use field [multi_typed] due to ambiguities")
+        );
+    }
+
+    public void testDedupRejectsUnionTypeColumnFromSubqueriesLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            analyzer().addEmployees().addIndex("employees_incompatible", "mapping-default-incompatible.json").stripErrorPrefix(true),
+            "FROM (FROM employees | KEEP emp_no), (FROM employees_incompatible | KEEP emp_no)",
+            "emp_no"
+        );
+    }
+
+    public void testDedupIgnoresColumnOfUnsupportedTypesInEverySubquery() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        unsupportedInEverySubqueryAnalyzer().query("FROM (FROM ranges | KEEP x, name), (FROM other_ranges | KEEP x, name) | DEDUP");
+    }
+
+    public void testDedupAcceptsUnionTypeColumnConvertedOrDropped() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().query("FROM test* | EVAL multi_typed = multi_typed::long | DROP other_multi_typed | DEDUP");
+    }
+
+    public void testDedupIgnoresUnsupportedColumn() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().query("FROM test* | KEEP unsupported, name | DEDUP");
+    }
+
+    public void testDedupRejectsTimeSeriesRoleConflictLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(unsupportedInEverySubqueryAnalyzer(), "FROM role_conflict | KEEP x", "x");
+    }
+
+    public void testDedupRejectsColumnOfUnsupportedAndNullSubqueriesLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        TestAnalyzer analyzer = unsupportedInEverySubqueryAnalyzer();
+        assertDedupRejectsLikeLimitBy(
+            analyzer,
+            "FROM (FROM ranges | KEEP x, name), (FROM other_ranges | EVAL x = null | KEEP x, name)",
+            "x"
+        );
+        assertDedupRejectsLikeLimitBy(
+            analyzer,
+            "FROM (FROM other_ranges | EVAL x = null | KEEP x, name), (FROM ranges | KEEP x, name)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsColumnOfUnsupportedAndTypedNullSubqueriesLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        TestAnalyzer analyzer = unsupportedInEverySubqueryAnalyzer();
+        assertDedupRejectsLikeLimitBy(
+            analyzer,
+            "FROM (FROM ranges | KEEP x, name), (FROM other_ranges | EVAL x = null::long | KEEP x, name)",
+            "x"
+        );
+        assertDedupRejectsLikeLimitBy(
+            analyzer,
+            "FROM (FROM other_ranges | EVAL x = null::long | KEEP x, name), (FROM ranges | KEEP x, name)",
+            "x"
+        );
+    }
+
+    public void testColumnOfUnsupportedAndNullSubqueriesRejectedWhenUsed() {
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        String subqueries = "FROM (FROM ranges | KEEP x, name), (FROM other_ranges | EVAL x = null | KEEP x, name)";
+        for (String use : List.of(" | EVAL y = x", " | WHERE x IS NULL", " | STATS c = COUNT(*) BY x")) {
+            unsupportedInEverySubqueryAnalyzer().error(
+                subqueries + use,
+                containsString("Column [x] has conflicting data types in subqueries: [unsupported, null]")
+            );
+        }
+    }
+
+    public void testDedupIgnoresUnsupportedColumnMissingFromAnotherSubquery() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        unsupportedInEverySubqueryAnalyzer().query("FROM (FROM ranges | KEEP x, name), (FROM ints_longs | KEEP name) | DEDUP");
+    }
+
+    public void testDedupIgnoresUnsupportedColumnMissingFromAnotherSubqueryWithUnmappedFieldsLoadAll() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assumeTrue("requires LOAD_ALL", EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_V2.isEnabled());
+        unsupportedInEverySubqueryAnalyzer().statement("SET unmapped_fields=\"load_all\"; FROM (FROM ranges), (ROW name = \"a\") | DEDUP");
+        unsupportedInEverySubqueryAnalyzer().statement(
+            "SET unmapped_fields=\"load_all\"; FROM (FROM ranges | KEEP x, name), (FROM ints_longs | KEEP name) | DEDUP"
+        );
+    }
+
+    public void testDedupRejectsTimeSeriesRoleConflictMergedWithNullSubqueryLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM role_conflict | KEEP x, name), (FROM other_ranges | EVAL x = null | KEEP x, name)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsNullSubqueryMergedWithTimeSeriesRoleConflictLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM other_ranges | EVAL x = null | KEEP x, name), (FROM role_conflict | KEEP x, name)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsUnionTypeColumnMergedWithNullSubqueryLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM ints_longs | KEEP x, name), (FROM other_ranges | EVAL x = null | KEEP x, name)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsNullSubqueryMergedWithUnionTypeColumnLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM other_ranges | EVAL x = null | KEEP x, name), (FROM ints_longs | KEEP x, name)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsUnsupportedColumnMergedWithNestedRoleConflictLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM ranges | KEEP x), (FROM (ROW x = null), (FROM role_conflict | KEEP x) | LIMIT 10)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsUnsupportedColumnMergedWithNestedRoleConflictWithUnmappedFieldsLoad() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsNestedRoleConflictWithUnmappedFields("load");
+    }
+
+    public void testDedupRejectsUnsupportedColumnMergedWithNestedRoleConflictWithUnmappedFieldsLoadAll() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assumeTrue("requires LOAD_ALL", EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_V2.isEnabled());
+        assertDedupRejectsNestedRoleConflictWithUnmappedFields("load_all");
+    }
+
+    private void assertDedupRejectsNestedRoleConflictWithUnmappedFields(String unmappedFields) {
+        String error = "Column [x] has conflicting data types in subqueries: [unsupported, null]";
+        for (String projection : List.of("", " | KEEP x")) {
+            String query = "SET unmapped_fields=\""
+                + unmappedFields
+                + "\"; "
+                + "FROM (FROM ranges | KEEP x), (FROM (ROW x = null), (FROM role_conflict | KEEP x) | LIMIT 10"
+                + projection
+                + ")";
+            unsupportedInEverySubqueryAnalyzer().statementError(query + " | LIMIT 1 BY x", containsString(error));
+            unsupportedInEverySubqueryAnalyzer().statementError(query + " | DEDUP", containsString(error));
+        }
+    }
+
+    public void testDedupRejectsNestedRoleConflictMergedWithUnsupportedColumnLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM (ROW x = null), (FROM role_conflict | KEEP x) | LIMIT 10), (FROM ranges | KEEP x)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsUnsupportedColumnMergedWithProjectedNestedRoleConflictLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM ranges | KEEP x), (FROM (ROW x = null), (FROM role_conflict | KEEP x) | LIMIT 10 | KEEP x)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsProjectedNestedRoleConflictMergedWithUnsupportedColumnLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM (ROW x = null), (FROM role_conflict | KEEP x) | LIMIT 10 | KEEP x), (FROM ranges | KEEP x)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsUnionTypeColumnBeforeUnsupportedSubqueryLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(unsupportedInEverySubqueryAnalyzer(), "FROM (FROM ints_longs | KEEP x), (FROM ranges | KEEP x)", "x");
+    }
+
+    public void testDedupRejectsUnionTypeColumnAfterUnsupportedSubqueryLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(unsupportedInEverySubqueryAnalyzer(), "FROM (FROM ranges | KEEP x), (FROM ints_longs | KEEP x)", "x");
+    }
+
+    public void testDedupRejectsSubqueryConflictForkedAfterLookupOfUnsupportedTypeLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM ints | KEEP x, name), (FROM kws | KEEP x, name)"
+                + " | FORK (LOOKUP JOIN lookup_ranges ON name | KEEP x, name) (WHERE name == \"a\")",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsSubqueryConflictForkedBeforeLookupOfUnsupportedTypeLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM ints | KEEP x, name), (FROM kws | KEEP x, name)"
+                + " | FORK (WHERE name == \"a\") (LOOKUP JOIN lookup_ranges ON name | KEEP x, name)",
+            "x"
+        );
+    }
+
+    public void testDedupIgnoresColumnEqlCannotExtract() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
+        Map<String, EsField> mapping = Map.of(
+            "name",
+            new EsField("name", KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE),
+            "ts_nanos",
+            new EsField("ts_nanos", DataType.DATE_NANOS, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+        analyzer().addIndex("eql_unconv", IndexResolution.valid(EsIndexGenerator.esIndex("eql_unconv", mapping)))
+            .query("EQL eql_unconv \"process where true\" | DEDUP");
+    }
+
+    public void testDedupRejectsUnionTypeColumnFromThreeSubqueriesLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            analyzer().addEmployees().addIndex("employees_incompatible", "mapping-default-incompatible.json").stripErrorPrefix(true),
+            "FROM (FROM employees | KEEP emp_no), (FROM employees | KEEP emp_no), (FROM employees_incompatible | KEEP emp_no)",
+            "emp_no"
+        );
+    }
+
+    public void testDedupRejectsUnionTypeColumnKeptBeforeForkLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            dedupUnionTypesAnalyzer(),
+            "FROM test* | KEEP multi_typed, name | FORK (WHERE true) (WHERE true)",
+            "multi_typed"
+        );
+    }
+
+    public void testDedupRejectsUnionTypeColumnKeptAfterForkLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            dedupUnionTypesAnalyzer(),
+            "FROM test* | FORK (WHERE true) (WHERE true) | KEEP multi_typed",
+            "multi_typed"
+        );
+    }
+
+    public void testDedupRejectsUnionTypeColumnInForkBranch() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().error(
+            "FROM test* | KEEP multi_typed, name | FORK (DEDUP) (WHERE true)",
+            containsString("Cannot use field [multi_typed] due to ambiguities")
+        );
+    }
+
+    public void testDedupRejectsUnionTypeColumnWithUnmappedFieldsLoad() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().statementError(
+            "SET unmapped_fields=\"load\"; FROM test* | KEEP multi_typed | DEDUP",
+            containsString("Cannot use field [multi_typed] due to ambiguities")
+        );
+    }
+
+    public void testDedupRejectsUnionTypeColumnWithUnmappedFieldsNullify() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().statementError(
+            "SET unmapped_fields=\"nullify\"; FROM test* | KEEP multi_typed | DEDUP",
+            containsString("Cannot use field [multi_typed] due to ambiguities")
+        );
+    }
+
+    public void testDedupIgnoresUnsupportedColumnKeptBeforeFork() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().query("FROM test* | KEEP unsupported, name | FORK (WHERE true) (WHERE true) | DEDUP");
+    }
+
+    public void testDedupIgnoresUnsupportedColumnKeptAfterFork() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().query("FROM test* | FORK (WHERE true) (WHERE true) | KEEP unsupported, name | DEDUP");
+    }
+
+    public void testDedupIgnoresUnsupportedColumnInForkBranch() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().query("FROM test* | KEEP unsupported, name | FORK (DEDUP) (WHERE true)");
+    }
+
+    public void testDedupIgnoresUnsupportedColumnWithUnmappedFieldsLoad() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().statement("SET unmapped_fields=\"load\"; FROM test* | KEEP unsupported, name | DEDUP");
+    }
+
+    public void testDedupIgnoresUnsupportedColumnWithUnmappedFieldsNullify() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().statement("SET unmapped_fields=\"nullify\"; FROM test* | KEEP unsupported, name | DEDUP");
+    }
+
+    public void testRenamingUnsupportedColumnBeforeDedupFailsAtRename() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().error(
+            "FROM test* | RENAME unsupported AS u | KEEP u, name | DEDUP",
+            equalTo("1:21: Cannot use field [unsupported] with unsupported type [ip_range]")
+        );
+    }
+
+    public void testRenamingUnionTypeColumnBeforeDedupFailsAtRename() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().error(
+            "FROM test* | RENAME multi_typed AS m | KEEP m | DEDUP",
+            equalTo(
+                "1:21: Cannot use field [multi_typed] due to ambiguities being mapped as [2] incompatible types:"
+                    + " [integer] in [test1], [long] in [test2]"
+            )
+        );
+    }
+
+    /**
+     * DEDUP's keys go through the same checks as {@code LIMIT 1 BY} keys, so it rejects {@code column} with the error
+     * {@code LIMIT 1 BY column} gives. An error on the key is reported at the position of {@code DEDUP}; one raised inside a
+     * subquery is reported there for both commands.
+     */
+    private static void assertDedupRejectsLikeLimitBy(TestAnalyzer analyzer, String query, String column) {
+        String limitBy = analyzer.error(query + " | LIMIT 1 BY " + column, containsString("[" + column + "]"));
+        String onDedup = "1:" + ((query + " | ").length() + 1) + limitBy.substring(limitBy.indexOf(": "));
+        analyzer.error(query + " | DEDUP", anyOf(equalTo(onDedup), equalTo(limitBy)));
+    }
+
+    /**
+     * An index pattern with two union-type columns, a column of an unsupported type and a regular one.
+     */
+    private TestAnalyzer dedupUnionTypesAnalyzer() {
+        Map<String, EsField> mapping = Map.of(
+            "multi_typed",
+            new InvalidMappedField("multi_typed", new TreeMap<>(Map.of("integer", Set.of("test1"), "long", Set.of("test2")))),
+            "other_multi_typed",
+            new InvalidMappedField("other_multi_typed", new TreeMap<>(Map.of("ip", Set.of("test1"), "keyword", Set.of("test2")))),
+            "unsupported",
+            new UnsupportedEsField("unsupported", List.of("ip_range")),
+            "name",
+            new EsField("name", KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+        return analyzer().addIndex("test*", IndexResolution.valid(EsIndexGenerator.esIndex("test*", mapping))).stripErrorPrefix(true);
+    }
+
+    /**
+     * Indices where {@code x} is unsupported in every one: a plain unsupported type in {@code ranges} and {@code other_ranges},
+     * a union of {@code integer} and {@code long} in {@code ints_longs}, and a time-series role conflict in {@code role_conflict}.
+     */
+    private TestAnalyzer unsupportedInEverySubqueryAnalyzer() {
+        EsField name = new EsField("name", KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
+        Map<String, EsField> ranges = Map.of("x", new UnsupportedEsField("x", List.of("ip_range")), "name", name);
+        Map<String, EsField> otherRanges = Map.of("x", new UnsupportedEsField("x", List.of("integer_range")), "name", name);
+        Map<String, EsField> intsLongs = Map.of(
+            "x",
+            new InvalidMappedField("x", new TreeMap<>(Map.of("integer", Set.of("ints"), "long", Set.of("longs")))),
+            "name",
+            name
+        );
+        Map<String, EsField> roleConflict = Map.of(
+            "x",
+            new InvalidMappedTsField("x", "Cannot use field [x], it is a dimension in [test1] and a metric in [test2]"),
+            "name",
+            name
+        );
+        return analyzer().addIndex("ranges", IndexResolution.valid(EsIndexGenerator.esIndex("ranges", ranges)))
+            .addIndex("other_ranges", IndexResolution.valid(EsIndexGenerator.esIndex("other_ranges", otherRanges)))
+            .addIndex("ints_longs", IndexResolution.valid(EsIndexGenerator.esIndex("ints_longs", intsLongs)))
+            .addIndex("role_conflict", IndexResolution.valid(EsIndexGenerator.esIndex("role_conflict", roleConflict)))
+            .addIndex(
+                "ints",
+                IndexResolution.valid(
+                    EsIndexGenerator.esIndex(
+                        "ints",
+                        Map.of("x", new EsField("x", INTEGER, Map.of(), true, EsField.TimeSeriesFieldType.NONE), "name", name)
+                    )
+                )
+            )
+            .addIndex(
+                "kws",
+                IndexResolution.valid(
+                    EsIndexGenerator.esIndex(
+                        "kws",
+                        Map.of("x", new EsField("x", KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE), "name", name)
+                    )
+                )
+            )
+            .addLookupIndex(
+                "lookup_ranges",
+                IndexResolution.valid(EsIndexGenerator.esIndex("lookup_ranges", ranges, Map.of("lookup_ranges", IndexMode.LOOKUP)))
+            )
+            .stripErrorPrefix(true);
     }
 
     private void checkVectorFunctionsNullArgs(String functionInvocation) throws Exception {
@@ -5654,13 +6145,23 @@ public class VerifierTests extends AnalyzerTestCase {
             | MMR ON dense_embedding LIMIT 10
             """, containsString("MMR can only be used on a limited number of rows. Consider adding a LIMIT before MMR."));
 
-        if (EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled()) {
-            defaultAnalyzer().error("""
-                FROM (FROM test METADATA _index, _id, _score | EVAL dense_embedding=[0.5, 0.4, 0.3, 0.2]::dense_vector),
-                     (FROM test METADATA _index, _id, _score | LIMIT 10)
-                | MMR ON dense_embedding LIMIT 10
-                """, containsString("MMR can only be used on a limited number of rows. Consider adding a LIMIT before MMR."));
-        }
+        defaultAnalyzer().error("""
+            FROM (FROM test METADATA _index, _id, _score | EVAL dense_embedding=[0.5, 0.4, 0.3, 0.2]::dense_vector),
+                 (FROM test METADATA _index, _id, _score | LIMIT 10)
+            | MMR ON dense_embedding LIMIT 10
+            """, containsString("MMR can only be used on a limited number of rows. Consider adding a LIMIT before MMR."));
+    }
+
+    /**
+     * The rows come from the left side of an IN subquery: a {@code LIMIT} in the subquery limits only the subquery.
+     */
+    public void testMMRLimitedInputWithInSubquery() {
+        defaultAnalyzer().error("""
+            FROM test
+            | WHERE emp_no IN (FROM test | LIMIT 10 | KEEP emp_no)
+            | EVAL dense_embedding=[0.5, 0.4, 0.3, 0.2]::dense_vector
+            | MMR ON dense_embedding LIMIT 10
+            """, containsString("MMR can only be used on a limited number of rows. Consider adding a LIMIT before MMR."));
     }
 
     public void testTopSnippetsQueryFoldableAfterOptimization() {

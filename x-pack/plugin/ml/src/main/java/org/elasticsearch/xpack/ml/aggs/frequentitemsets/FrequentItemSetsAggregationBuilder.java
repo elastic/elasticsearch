@@ -225,7 +225,7 @@ public final class FrequentItemSetsAggregationBuilder extends AbstractAggregatio
         builder.field(MINIMUM_SET_SIZE.getPreferredName(), minimumSetSize);
         builder.field(Aggregation.CommonFields.SIZE.getPreferredName(), size);
         if (filter != null) {
-            builder.field(MultiValuesSourceFieldConfig.FILTER.getPreferredName(), filter);
+            builder.field(MultiValuesSourceFieldConfig.FILTER.getPreferredName(), filter, params);
         }
         builder.endObject();
         return builder;

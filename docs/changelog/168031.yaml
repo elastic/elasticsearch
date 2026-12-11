@@ -1,0 +1,5 @@
+area: Snapshot/Restore
+issues: []
+pr: 168031
+summary: Deduplicate file names when parsing shard snapshots
+type: enhancement

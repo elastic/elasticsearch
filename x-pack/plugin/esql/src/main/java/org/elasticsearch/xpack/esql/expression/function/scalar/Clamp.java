@@ -28,6 +28,7 @@ import org.elasticsearch.xpack.esql.expression.function.Signature;
 import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.ClampMax;
 import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.ClampMin;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionDefinition;
 
@@ -57,13 +58,23 @@ public class Clamp extends EsqlScalarFunction implements OnlySurrogateExpression
             (source, field, min, max) -> new Case(
                 source,
                 new LessThan(source, max, min),
-                List.of(new Literal(source, null, NULL), new Clamp(source, field, min, max))
+                List.of(new Literal(source, null, NULL), new Clamp(source, promqlField(source, field), min, max))
             )
         )
         .description("Clamps the sample values of all elements to be within [min, max].")
         .example("clamp(http_requests_total, 0, 100)")
         .stack(PromqlFunctionDefinition.STACK_PREVIEW_9_4_GA_9_5)
         .name("clamp");
+
+    /**
+     * The field of a PromQL {@code clamp}, {@code clamp_min} or {@code clamp_max}. A metric no index maps is a field without a
+     * type, which the clamp functions reject; in PromQL it is a series without samples. Such a field is still unresolved when
+     * the command is translated and becomes {@code null} after, so it is read as a double, which a null makes a double
+     * without a value: the clamp gives no element, as Prometheus answers. A mapped field is left as it is.
+     */
+    public static Expression promqlField(Source source, Expression field) {
+        return field.resolved() == false || field.dataType() == NULL ? new ToDouble(source, field) : field;
+    }
 
     @FunctionInfo(
         returnType = {

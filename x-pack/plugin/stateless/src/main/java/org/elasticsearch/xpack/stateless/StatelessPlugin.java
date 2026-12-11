@@ -13,12 +13,12 @@ import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.search.ReferenceManager;
 import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.ElasticsearchParseException;
 import org.elasticsearch.action.admin.indices.create.AutoCreateAction;
 import org.elasticsearch.action.termvectors.EnsureDocsSearchableAction;
 import org.elasticsearch.blobcache.BlobCacheMetrics;
 import org.elasticsearch.blobcache.shared.SharedBlobCacheService;
 import org.elasticsearch.client.internal.Client;
-import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.cluster.InternalClusterInfoService;
 import org.elasticsearch.cluster.action.shard.ShardStartedTaskExecutor;
 import org.elasticsearch.cluster.coordination.ElectionStrategy;
@@ -27,8 +27,11 @@ import org.elasticsearch.cluster.coordination.PreVoteCollector;
 import org.elasticsearch.cluster.coordination.stateless.AtomicRegisterPreVoteCollector;
 import org.elasticsearch.cluster.coordination.stateless.SingleNodeReconfigurator;
 import org.elasticsearch.cluster.coordination.stateless.StoreHeartbeatService;
+import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.DataStreamLifecycle;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
+import org.elasticsearch.cluster.metadata.MappingMetadata;
 import org.elasticsearch.cluster.metadata.MetadataCreateDataStreamService;
 import org.elasticsearch.cluster.metadata.MetadataCreateIndexService;
 import org.elasticsearch.cluster.metadata.MetadataMappingService;
@@ -95,6 +98,7 @@ import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.PostRecoveryMerger;
 import org.elasticsearch.indices.breaker.BreakerSettings;
 import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
+import org.elasticsearch.indices.cluster.IndicesClusterStateService;
 import org.elasticsearch.indices.recovery.DataNodeRecoveryThrottlingSettings;
 import org.elasticsearch.indices.recovery.RecoveryGate;
 import org.elasticsearch.indices.recovery.RecoveryGateMonitor;
@@ -155,6 +159,7 @@ import org.elasticsearch.xpack.stateless.allocation.StatelessIndexSettingProvide
 import org.elasticsearch.xpack.stateless.allocation.StatelessShardRelocationOrder;
 import org.elasticsearch.xpack.stateless.allocation.StatelessShardRoutingRoleStrategy;
 import org.elasticsearch.xpack.stateless.allocation.StatelessThrottlingConcurrentRecoveriesAllocationDecider;
+import org.elasticsearch.xpack.stateless.cache.BlobCacheManifestService;
 import org.elasticsearch.xpack.stateless.cache.DefaultEvictionPolicyFactory;
 import org.elasticsearch.xpack.stateless.cache.DefaultWarmingRatioProviderFactory;
 import org.elasticsearch.xpack.stateless.cache.EvictionPolicyFactory;
@@ -165,7 +170,6 @@ import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeoutCalculationS
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
 import org.elasticsearch.xpack.stateless.cache.StatelessOnlinePrewarmingService;
 import org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService;
-import org.elasticsearch.xpack.stateless.cache.TimeSlottedAccumulator;
 import org.elasticsearch.xpack.stateless.cache.WarmingRatioProviderFactory;
 import org.elasticsearch.xpack.stateless.cache.reader.AtomicMutableObjectStoreUploadTracker;
 import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReaderService;
@@ -747,6 +751,9 @@ public class StatelessPlugin extends Plugin
         );
         var sharedBlobCacheServiceSupplier = new SharedBlobCacheServiceSupplier(setAndGet(this.sharedBlobCacheService, cacheService));
         components.add(sharedBlobCacheServiceSupplier);
+        if (BlobCacheManifestService.BLOB_CACHE_MANIFEST_FEATURE_FLAG.isEnabled()) {
+            components.add(new BlobCacheManifestService(cacheService, indicesService, threadPool));
+        }
         var fillCacheMemoryPressure = new FillCacheMemoryPressure(settings, meterRegistry, threadPool);
         var cacheBlobReaderService = setAndGet(
             this.cacheBlobReaderService,
@@ -1029,7 +1036,6 @@ public class StatelessPlugin extends Plugin
             this.reshardIndexService,
             createMetadataReshardIndexService(
                 indicesService,
-                (NodeClient) client,
                 reshardMetrics,
                 clusterService,
 
@@ -1185,13 +1191,12 @@ public class StatelessPlugin extends Plugin
 
     protected ReshardIndexService createMetadataReshardIndexService(
         IndicesService indicesService,
-        NodeClient client,
         ReshardMetrics reshardMetrics,
         ClusterService clusterService,
         ShardRoutingRoleStrategy shardRoutingRoleStrategy,
         RerouteService rerouteService
     ) {
-        return new ReshardIndexService(indicesService, client, reshardMetrics, clusterService, shardRoutingRoleStrategy, rerouteService);
+        return new ReshardIndexService(indicesService, reshardMetrics, clusterService, shardRoutingRoleStrategy, rerouteService);
     }
 
     @Override
@@ -1373,6 +1378,7 @@ public class StatelessPlugin extends Plugin
             ObjectStoreGCTask.STALE_TRANSLOGS_GC_FILES_LIMIT_SETTING,
             ObjectStoreGCTask.GC_INTERVAL_SETTING,
             TransportStatelessPrimaryRelocationAction.SLOW_RELOCATION_THRESHOLD_SETTING,
+            TransportStatelessPrimaryRelocationAction.SLOW_HANDOFF_THRESHOLD_SETTING,
             TransportStatelessPrimaryRelocationAction.ID_LOOKUP_RECENCY_THRESHOLD_SETTING,
             TransportStatelessPrimaryRelocationAction.ID_LOOKUP_PREWARM_MAX_SEGMENTS_SETTING,
             GetVirtualBatchedCompoundCommitChunksPressure.CHUNKS_BYTES_LIMIT,
@@ -1391,6 +1397,7 @@ public class StatelessPlugin extends Plugin
             SplitTargetService.RESHARD_SPLIT_SEARCH_SHARDS_ONLINE_TIMEOUT,
             SplitTargetService.RESHARD_SPLIT_SPLIT_STATE_APPLIED_TIMEOUT,
             SplitSourceService.RESHARD_SPLIT_DELETE_UNOWNED_GRACE_PERIOD,
+            SplitSourceService.RESHARD_SPLIT_MAX_CONCURRENT_HANDOFF_PERCENTAGE,
             ReshardUnownedBitsetCache.CACHE_TTL_SETTING,
             ReshardUnownedBitsetCache.CACHE_SIZE_SETTING,
             StatelessBalancingWeightsFactory.SEPARATE_WEIGHTS_PER_TIER_ENABLED_SETTING,
@@ -1422,13 +1429,10 @@ public class StatelessPlugin extends Plugin
             SearchCommitPrefetcherDynamicSettings.PREFETCH_METRICS_ENABLED_SETTING,
             SearchCommitPrefetcher.PREFETCH_REQUEST_SIZE_LIMIT_INDEX_NODE_SETTING,
             SearchCommitPrefetcher.FORCE_PREFETCH_SETTING,
+            SearchCommitPrefetcherDynamicSettings.FORCE_PREFETCH_MERGE_BLOBS_SETTING,
             StatelessThrottlingConcurrentRecoveriesAllocationDecider.MIN_HEAP_REQUIRED_FOR_CONCURRENT_PRIMARY_RECOVERIES_SETTING,
             StatelessThrottlingConcurrentRecoveriesAllocationDecider.CONCURRENT_PRIMARY_RECOVERIES_PER_HEAP_GB,
-            TimeSlottedAccumulator.TIME_SLOTS_GRANULARITY_SETTING,
-            TimeSlottedAccumulator.TIME_SLOTS_PAST_COUNT_SETTING,
-            TimeSlottedAccumulator.TIME_SLOTS_FUTURE_COUNT_SETTING,
-            SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING,
-            SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_PREFETCH_COMMITS_ENABLED_SETTING,
+            SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_OPEN_ENGINE_DURING_WARMING_ENABLED_SETTING,
             SharedBlobCacheWarmingService.UPLOAD_PREWARM_MAX_SIZE_SETTING,
             SharedBlobCacheWarmingService.WARM_BYTE_RANGE_THROTTLE_RATIO_SETTING,
             SharedBlobCacheWarmingService.WARM_BYTE_RANGE_PER_FILE_CONCURRENCY_SETTING,
@@ -1441,9 +1445,12 @@ public class StatelessPlugin extends Plugin
             SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_TOTAL_TIMEOUT_CAP_SETTING,
             SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_TIMEOUT_REEVALUATION_ENABLED_SETTING,
             SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_TIMEOUT_REEVALUATION_ABORT_THRESHOLD_SETTING,
+            SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_SHARE_SLOTS_WITH_SHUTTING_DOWN_NODES_SETTING,
+            SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_OTHER_NODE_SHUTDOWN_GRACE_ELAPSED_TIMEOUT_SETTING,
             SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_CACHE_RATIO_SETTING,
             SearchRecoveryTimeoutCalculationService.SEARCH_OFFLINE_WARMING_SOURCE_WARMING_INFO_ENABLED_SETTING,
             SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_FILTER_SOURCE_SHARDS_BY_TARGET_SETTING,
+            SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING,
             AutoCreateAction.AUTO_CREATE_INDEX_PRIORITY_SETTING,
             AutoCreateAction.AUTO_CREATE_INDEX_MAX_TIMEOUT_SETTING,
             MetadataCreateIndexService.CREATE_INDEX_PRIORITY_SETTING,
@@ -1474,7 +1481,6 @@ public class StatelessPlugin extends Plugin
             ShardsMappingSizeCollector.RETRY_INITIAL_DELAY_SETTING,
             ShardsMappingSizeCollector.FIXED_HOLLOW_SHARD_MEMORY_OVERHEAD_SETTING,
             ShardsMappingSizeCollector.HOLLOW_SHARD_SEGMENT_MEMORY_OVERHEAD_SETTING,
-            StatelessSharedBlobCacheService.STATELESS_CACHE_BOOST_PREFERENCE_ENABLED_SETTING,
             StatelessReaderHeapBreaker.LIMIT_SETTING,
             StatelessSharedBlobCacheService.STATELESS_CACHE_EVICT_OBSOLETE_REGIONS_ENABLED_SETTING,
             StatelessSharedBlobCacheService.STATELESS_CACHE_EVICT_OBSOLETE_REGIONS_INDEXING_ENABLED_SETTING,
@@ -1502,7 +1508,9 @@ public class StatelessPlugin extends Plugin
             RecoveryDirectCancellationService.ENABLE_DIRECT_RECOVERY_CANCELLATIONS_SETTING,
             RecoveryDirectCancellationService.ENABLE_DIRECT_CANCELLATIONS_FOR_SNAPSHOTS_SETTING,
             RecoveryGateMonitor.ENABLE_RECOVERY_GATES_SETTING,
-            RecoveryGateMonitor.RECHECK_INTERVAL_SETTING
+            RecoveryGateMonitor.RECHECK_INTERVAL_SETTING,
+            IndicesClusterStateService.INDICES_RECOVERY_LOCAL_RETRY_ENABLED_SETTING,
+            IndicesClusterStateService.INDICES_RECOVERY_LOCAL_RETRY_MAX_ATTEMPTS_SETTING
         );
     }
 
@@ -1667,7 +1675,7 @@ public class StatelessPlugin extends Plugin
             sharedBlobCacheWarmingService,
             refreshManagerService,
             reshardIndexService,
-            statelessCommitService.getCommitBCCResolverForShard(engineConfig.getShardId()),
+            statelessCommitService.getCommitBlobsDependenciesResolverForShard(engineConfig.getShardId()),
             documentParsingProvider,
             engineMetrics,
             indexEngineDynamicSettings,
@@ -1683,6 +1691,7 @@ public class StatelessPlugin extends Plugin
             TranslogConfig translogConfig = config.getTranslogConfig();
             replicator.setBigArrays(translogConfig.getBigArrays());
             if (config.isPromotableToPrimary()) {
+                assert replicator.isRegistered(config.getShardId()) : config.getShardId() + " not registered with translog replicator";
                 TranslogConfig newTranslogConfig = new TranslogConfig(
                     translogConfig.getShardId(),
                     translogConfig.getTranslogPath(),
@@ -2022,6 +2031,12 @@ public class StatelessPlugin extends Plugin
      * Resolves whether this shard's mapping has a {@code @timestamp} field.
      * The result is frozen at search-directory creation; mapping changes after shard open are intentionally stale until
      * relocation or restart.
+     * <p>
+     * An open index asks {@link MapperService}. A closed index has no mapper service, so any stored {@code @timestamp}
+     * field counts. We mostly care about closed data streams, which require that field to be a date. A regular closed
+     * index whose {@code @timestamp} is not a date has no timestamp range, so backfill uses
+     * {@link SharedBlobCacheService#MINIMAL_CACHE_TIMESTAMP} instead of unknown. That edge case is left unhandled on
+     * purpose, so the check stays simple.
      */
     static boolean hasTimestampField(IndicesService indicesService, ShardId shardId) {
         final IndexService indexService = indicesService.indexService(shardId.getIndex());
@@ -2029,7 +2044,33 @@ public class StatelessPlugin extends Plugin
             return false;
         }
         final MapperService mapperService = indexService.mapperService();
-        return mapperService != null && mapperService.mappingLookup().getTimestampFieldType() != null;
+        if (mapperService != null) {
+            return mapperService.mappingLookup().getTimestampFieldType() != null;
+        }
+        final IndexMetadata indexMetadata = indexService.getMetadata();
+        return indexMetadata.getState() == IndexMetadata.State.CLOSE && hasTimestampFieldInMapping(indexMetadata.mapping());
+    }
+
+    /**
+     * Whether the stored mapping declares a {@code @timestamp} field, of any type.
+     * <p>
+     * Closed data streams require this field to be a date. A regular closed index whose {@code @timestamp} is not a
+     * date is an edge case: backfill stores {@link SharedBlobCacheService#MINIMAL_CACHE_TIMESTAMP} instead of unknown.
+     * The type is not checked, so the check stays simple.
+     */
+    static boolean hasTimestampFieldInMapping(@Nullable MappingMetadata mapping) {
+        if (mapping == null) {
+            return false;
+        }
+        final Map<String, Object> source;
+        try {
+            source = mapping.sourceAsMap();
+        } catch (ElasticsearchParseException e) {
+            // The stored mapping was validated when it was put, so it is expected to parse
+            assert false : e;
+            return false;
+        }
+        return source.get("properties") instanceof Map<?, ?> properties && properties.containsKey(DataStream.TIMESTAMP_FIELD_NAME);
     }
 
     protected IndexBlobStoreCacheDirectory createIndexBlobStoreCacheDirectory(

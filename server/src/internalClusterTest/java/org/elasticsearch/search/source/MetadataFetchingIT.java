@@ -13,7 +13,6 @@ import org.elasticsearch.action.get.GetResponse;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.query.InnerHitBuilder;
 import org.elasticsearch.index.query.NestedQueryBuilder;
 import org.elasticsearch.index.query.TermQueryBuilder;
@@ -137,7 +136,7 @@ public class MetadataFetchingIT extends ESIntegTestCase {
         {
             GetResponse getResponse = client().prepareGet("test", "1").get();
             assertTrue(getResponse.isExists());
-            assertThat(getResponse.getField("_ignored"), nullValue());
+            assertEquals("ip", getResponse.getField("_ignored").getValue());
         }
         {
             GetResponse getResponse = client().prepareGet("test", "1").setStoredFields("_ignored").get();
@@ -198,8 +197,6 @@ public class MetadataFetchingIT extends ESIntegTestCase {
     }
 
     public void testFetchSliceField() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-
         assertAcked(prepareCreate("test").setSettings(Settings.builder().put("index.slice.enabled", true)));
         ensureGreen();
 
@@ -208,6 +205,7 @@ public class MetadataFetchingIT extends ESIntegTestCase {
         refresh();
 
         var searchRequestBuilder = prepareSearch("test").addFetchField("_slice");
+        searchRequestBuilder.request().searchSlice("s1");
         assertResponse(searchRequestBuilder, response -> {
             assertEquals(1, response.getHits().getHits().length);
             assertThat(response.getHits().getAt(0).field("_slice"), notNullValue());

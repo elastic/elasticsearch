@@ -328,7 +328,7 @@ public class GeoDistanceSortBuilder extends SortBuilder<GeoDistanceSortBuilder> 
         }
 
         if (nestedSort != null) {
-            builder.field(NESTED_FIELD.getPreferredName(), nestedSort);
+            builder.field(NESTED_FIELD.getPreferredName(), nestedSort, params);
         }
         builder.field(VALIDATION_METHOD_FIELD.getPreferredName(), validation);
         builder.field(IGNORE_UNMAPPED.getPreferredName(), ignoreUnmapped);

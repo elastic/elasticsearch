@@ -11,6 +11,7 @@ package org.elasticsearch.repositories.gcs;
 
 import fixture.gcs.FakeOAuth2HttpHandler;
 import fixture.gcs.GoogleCloudStorageHttpHandler;
+import fixture.gcs.GoogleCloudStorageHttpHandler.ListFieldsMode;
 
 import com.google.api.gax.retrying.ResultRetryAlgorithm;
 import com.google.auth.oauth2.ServiceAccountCredentials;
@@ -128,10 +129,7 @@ public class GoogleCloudStorageBlobContainerStatsTests extends ESTestCase {
         httpServer = MockHttpServer.createHttp(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
         httpServer.start();
         // Override retry strategy to dump threads on SocketTimeoutException
-        googleCloudStorageService = new GoogleCloudStorageService(
-            ClusterServiceUtils.createClusterService(threadPool),
-            TestProjectResolvers.DEFAULT_PROJECT_ONLY
-        ) {
+        var clientBuilder = new GoogleCloudStorageClientBuilder() {
             @Override
             protected StorageRetryStrategy getRetryStrategy() {
                 return ShouldRetryDecorator.decorate(
@@ -147,7 +145,16 @@ public class GoogleCloudStorageBlobContainerStatsTests extends ESTestCase {
                 );
             }
         };
-        googleCloudStorageHttpHandler = new GoogleCloudStorageHttpHandler(BUCKET);
+        var clusterService = ClusterServiceUtils.createClusterService(threadPool);
+        googleCloudStorageService = new GoogleCloudStorageService(
+            clusterService.getSettings(),
+            new GoogleCloudStorageClientsManager(
+                clusterService,
+                clientBuilder,
+                TestProjectResolvers.DEFAULT_PROJECT_ONLY.supportsMultipleProjects()
+            )
+        );
+        googleCloudStorageHttpHandler = new GoogleCloudStorageHttpHandler(BUCKET, ListFieldsMode.REQUIRED);
         httpServer.createContext("/", new RequestLoggingHttpHandler(googleCloudStorageHttpHandler));
         httpServer.createContext("/token", new RequestLoggingHttpHandler(new FakeOAuth2HttpHandler()));
         containerAndStore = createBlobContainer(randomIdentifier());

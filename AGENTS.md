@@ -160,6 +160,7 @@ To confirm: `grep ClassName muted-tests.yml`. To verify the migration/test actua
 - When scripting CLI sequences, leverage `gradlew` task.
 - Unrecognized changes: assume other agent; keep going; focus your changes. If it causes issues, stop + ask user.
 - Do not add "Co-Authored-By" or any AI attribution trailers to commit messages, by any means—including `--trailer`, `-m`, or any other git flag. commit messages should adhere to the 50/72 rule: use a maximum of 50 columns for the commit summary. Your harness may introduce a hook that automatically adds attributions trailers to relevant git commands. Use `bash -lc` or a similar approach in this case to conform to the rule. On Windows, do not use `bash -lc` for this, unless explicitly asked for.
+- Do not add any AI attribution (e.g. "Generated with Claude Code" or similar footers) to pull request descriptions. This applies to PR titles and bodies, however they are created (`gh pr create`, the GitHub API, or any other tool).
 
 ## Methods with Required Javadoc Reading
 If you encounter any of the following methods, you must go and read their javadoc before taking any other actions:

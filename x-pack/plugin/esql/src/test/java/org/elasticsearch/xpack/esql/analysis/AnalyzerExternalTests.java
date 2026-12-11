@@ -873,6 +873,31 @@ public class AnalyzerExternalTests extends ESTestCase {
     }
 
     /**
+     * Two branches that output one name while reading different columns of a dataset, {@code RENAME id AS x} beside the
+     * dataset's own {@code x}, do not make a dataset column, in either order.
+     */
+    public void testDescribeOneNameFromDifferentDatasetColumns() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+        for (boolean renamedFirst : List.of(false, true)) {
+            Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
+            List<DatasetField> schema = List.of(datasetColumn("id", LONG, false), datasetColumn("x", LONG, false));
+            LogicalPlan renamed = TEST_PARSER.parseQuery("FROM sales | DROP x | RENAME id AS x")
+                .transformUp(UnresolvedRelation.class, r -> datasetRead(sources, "sales", schema, List.of()));
+            LogicalPlan kept = TEST_PARSER.parseQuery("FROM sales | KEEP x")
+                .transformUp(UnresolvedRelation.class, r -> datasetRead(sources, "sales", schema, List.of()));
+            TestAnalyzer testAnalyzer = analyzer().externalSourceResolution(new ExternalSourceResolution(sources));
+
+            Map<String, ColumnDescription> columns = describe(
+                analyzeUnion(testAnalyzer, renamedFirst ? List.of(renamed, kept) : List.of(kept, renamed)),
+                List.of()
+            );
+
+            assertThat(columns.get("x").field(), nullValue());
+            assertThat(columns.get("x").origin(), equalTo("computed"));
+        }
+    }
+
+    /**
      * DESCRIBE reports no field for a {@code METADATA} column of a dataset, as for one of an index.
      */
     public void testDescribeMetadataColumnHasNoField() {

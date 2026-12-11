@@ -1,5 +1,0 @@
-pr: 169745
-summary: Refactor OpenShift AI chat completion settings to use `ObjectParser`
-area: Inference
-type: enhancement
-issues: []

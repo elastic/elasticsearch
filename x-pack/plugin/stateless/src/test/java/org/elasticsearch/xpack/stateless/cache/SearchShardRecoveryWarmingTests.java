@@ -647,7 +647,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             when(shard.isRecoveryCancellationRequested()).thenReturn(true);
         }
         final var meterRegistry = new RecordingMeterRegistry();
-        try (var threadPool = new CapturingScheduleThreadPool(getTestName())) {
+        try (var threadPool = new ReevaluationThreadPool(getTestName())) {
             var service = newWarmingService(threadPool, telemetryProvider(meterRegistry));
             var resume = new PlainActionFuture<Void>();
             service.searchRecoveryWarmingListener(
@@ -658,8 +658,10 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 randomNonNegativeLong(),
                 resume
             );
+            final var expiry = threadPool.drainTask();
+            assertThat(expiry, notNullValue());
             assertThatLogger(() -> {
-                threadPool.scheduledCommand.get().run();
+                expiry.run();
                 safeGet(resume);
             },
                 SharedBlobCacheWarmingService.class,
@@ -670,6 +672,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                     "Search shard recovery cache warming timed out*"
                 )
             );
+            assertThat("the wait ended without rescheduling the timeout task", threadPool.drainTask(), nullValue());
         }
         List<Measurement> measurements = meterRegistry.getRecorder()
             .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);

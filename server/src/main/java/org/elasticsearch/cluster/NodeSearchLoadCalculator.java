@@ -9,6 +9,8 @@
 
 package org.elasticsearch.cluster;
 
+import org.elasticsearch.cluster.node.DiscoveryNode;
+import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.cluster.routing.RoutingNode;
 import org.elasticsearch.cluster.routing.RoutingNodes;
 import org.elasticsearch.cluster.routing.ShardRouting;
@@ -75,8 +77,13 @@ public final class NodeSearchLoadCalculator {
             this.nodes = Maps.newHashMapWithExpectedSize(routingNodes.size());
 
             for (RoutingNode routingNode : routingNodes) {
+                // Search load is not present on index nodes
+                if (isSearchNode(routingNode) == false) {
+                    continue;
+                }
                 NodeState nodeState = null;
                 for (ShardRouting shardRouting : routingNode) {
+                    // A search node can still host a searchable copy that is not a search copy, such as Role.DEFAULT.
                     if (shardRouting.active() && shardRouting.role() == ShardRouting.Role.SEARCH_ONLY) {
                         if (nodeState == null) {
                             nodeState = new NodeState();
@@ -150,6 +157,12 @@ public final class NodeSearchLoadCalculator {
             // The copy has no measurement, so charge the per-replica share
             final SearchCopyDemand share = allocation.perReplicaDemand(shardId);
             return share == null ? NO_DEMAND : share;
+        }
+
+        /** A node with the search role. A routing node whose discovery node is missing is not one. */
+        private static boolean isSearchNode(RoutingNode routingNode) {
+            final DiscoveryNode discoveryNode = routingNode.node();
+            return discoveryNode != null && discoveryNode.getRoles().contains(DiscoveryNodeRole.SEARCH_ROLE);
         }
 
         private NodeLoad nodeLoad(String nodeId, double cpuCharge, double threadCharge) {

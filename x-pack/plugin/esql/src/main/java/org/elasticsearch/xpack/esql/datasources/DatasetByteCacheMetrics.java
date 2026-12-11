@@ -39,6 +39,7 @@ final class DatasetByteCacheMetrics {
     static final String STREAM_BYTES_FROM_STORE = "es.esql.datasources.byte_cache.stream_bytes_from_store.total";
     static final String STREAM_PAD_BYTES = "es.esql.datasources.byte_cache.stream_pad_bytes.total";
     static final String STREAM_SWITCHES_TO_STORE = "es.esql.datasources.byte_cache.stream_switches_to_store.total";
+    static final String STREAM_PARTIAL_READS_SKIPPED = "es.esql.datasources.byte_cache.stream_partial_reads_skipped.total";
     static final String TEE_BYTES_DROPPED = "es.esql.datasources.byte_cache.tee_bytes_dropped.total";
     static final String TEE_BYTES_ALREADY_CACHED = "es.esql.datasources.byte_cache.tee_bytes_already_cached.total";
     static final String STREAM_HEAP = "es.esql.datasources.byte_cache.stream_heap.size";
@@ -148,6 +149,12 @@ final class DatasetByteCacheMetrics {
             "Streams over the ES|QL dataset byte cache that served a cached prefix and then opened their storage request",
             "count",
             c.streamSwitchesToStore::sum
+        );
+        registry.registerLongAsyncCounter(
+            STREAM_PARTIAL_READS_SKIPPED,
+            "Chunks that were partly cached and were read from storage because a write to the ES|QL dataset byte cache was in flight",
+            "count",
+            c.streamPartialReadsSkipped::sum
         );
         registry.registerLongsAsyncCounter(
             TEE_BYTES_DROPPED,

@@ -197,7 +197,7 @@ final class BatchedTopNCollector implements TopNCollector {
         this.shared = shared;
         this.resolution = shared != null && fieldType instanceof DateFieldMapper.DateFieldType date ? date.resolution() : null;
         this.hasPoints = fieldType.indexType().hasPoints();
-        this.compactAt = Math.max(2 * limit, limit + BATCH);
+        this.compactAt = 2 * limit;
         long bytes = (long) (compactAt + BATCH + RANGE) * (Long.BYTES + Integer.BYTES) + RamUsageEstimator.sizeOf(batch);
         breaker.addEstimateBytesAndMaybeBreak(bytes, "esql batched topn");
         this.reservedBytes = bytes;
@@ -236,13 +236,23 @@ final class BatchedTopNCollector implements TopNCollector {
         if (scorer.isDone() == false) {
             scorer.scoreNextRange(leafCollector, leaf.reader().getLiveDocs(), numDocs);
         }
-        if (batchSize >= BATCH || scorer.isDone()) {
+        if (batchSize >= BATCH || scorer.isDone() || batchCanChangeBound()) {
             flush();
             if (leafSortedOnKey && scorerMatches >= limit) {
                 // The rest of the slice sorts after the first N documents it matched
                 scorer.markAsDone();
             }
         }
+    }
+
+    /**
+     * Whether the gathered documents are enough to set or tighten the bound, or to end a slice sorted on the key.
+     */
+    private boolean batchCanChangeBound() {
+        if (size + batchSize >= (hasBound ? compactAt : limit)) {
+            return true;
+        }
+        return leafSortedOnKey && scorerMatches + batchSize >= limit;
     }
 
     private void startScorer(LuceneScorer scorer) throws IOException {

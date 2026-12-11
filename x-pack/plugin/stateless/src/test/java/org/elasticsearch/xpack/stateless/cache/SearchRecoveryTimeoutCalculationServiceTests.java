@@ -1297,15 +1297,10 @@ public class SearchRecoveryTimeoutCalculationServiceTests extends ESTestCase {
             TimeValue elapsed
         ) {
             // the shard is only passed through to the (overridden) calculation
-            return extendedTimeout(
-                ClusterState.EMPTY_STATE,
-                Mockito.mock(IndexShard.class),
-                totalBytesToWarm,
-                bytesWarmedSoFar,
-                latestPlan,
-                elapsed
-            );
+            IndexShard shard = Mockito.mock(IndexShard.class);
+            return extendedTimeout(ClusterState.EMPTY_STATE, shard, totalBytesToWarm, bytesWarmedSoFar, latestPlan, elapsed);
         }
+
     }
 
     private static Settings reevaluationSettings(boolean enabled, TimeValue totalTimeoutCap, TimeValue abortThreshold) {

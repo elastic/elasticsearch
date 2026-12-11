@@ -45,7 +45,7 @@ public final class NodeSearchLoadCalculator {
      * A node with no active search copy is absent. {@code utilCpu} and {@code utilThreads} are both absent when that node has no
      * {@link NodeSearchCapacity}
      */
-    public NodeSearchLoads calculate() {
+    public Map<String, NodeLoad> calculate() {
         return new IncrementalRoutingNodeSearchLoadCalculation(allocation).calculation();
     }
 
@@ -65,7 +65,7 @@ public final class NodeSearchLoadCalculator {
         private final Map<String, NodeState> nodes;
         // We cache the node loads for optimisation purposes. Whenever a shard moves or is started, then we clear this
         // cache and force the caller to recompute the new node loads
-        private NodeSearchLoads calculation;
+        private Map<String, NodeLoad> calculation;
 
         IncrementalRoutingNodeSearchLoadCalculation(RoutingAllocation allocation) {
             this.allocation = allocation;
@@ -122,7 +122,7 @@ public final class NodeSearchLoadCalculator {
             calculation = null;
         }
 
-        NodeSearchLoads calculation() {
+        Map<String, NodeLoad> calculation() {
             if (calculation == null) {
                 final Map<String, NodeLoad> nodeLoads = Maps.newHashMapWithExpectedSize(nodes.size());
                 for (var entry : nodes.entrySet()) {
@@ -132,7 +132,7 @@ public final class NodeSearchLoadCalculator {
                     }
                     nodeLoads.put(entry.getKey(), nodeLoad(entry.getKey(), nodeState.cpuCharge(), nodeState.threadCharge()));
                 }
-                calculation = new NodeSearchLoads(nodeLoads);
+                calculation = Map.copyOf(nodeLoads);
             }
 
             // If we've cached a previous calculation, just return that
@@ -198,18 +198,6 @@ public final class NodeSearchLoadCalculator {
 
         private double threadCharge() {
             return threadCharge;
-        }
-    }
-
-    /**
-     * Summed charge of the active search copies attributed to one node
-     */
-    public record NodeSearchLoads(Map<String, NodeLoad> nodeLoads) {
-
-        public static final NodeSearchLoads EMPTY = new NodeSearchLoads(Map.of());
-
-        public NodeSearchLoads {
-            nodeLoads = Map.copyOf(nodeLoads);
         }
     }
 

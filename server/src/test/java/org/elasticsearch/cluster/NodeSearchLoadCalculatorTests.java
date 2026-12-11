@@ -71,7 +71,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         final NodeSearchCapacity nodeSearchCapacity = randomNodeSearchCapacity();
         final SearchCopyDemand shardTotal = retainedShardTotal(node1SearchCopyDemand, node2SearchCopyDemand);
 
-        final NodeSearchLoadCalculator.NodeSearchLoads nodeSearchLoads = calculate(
+        final Map<String, NodeSearchLoadCalculator.NodeLoad> nodeLoads = calculate(
             numberOfReplicas,
             searchCopyDemands,
             Map.of(node1Name, nodeSearchCapacity),
@@ -83,20 +83,20 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         );
 
         // Each node is charged the demand it reported. Only node1 has a capacity, so only node1 has a utilization.
-        final NodeSearchLoadCalculator.NodeLoad node1NodeLoad = nodeSearchLoads.nodeLoads().get(node1Name);
+        final NodeSearchLoadCalculator.NodeLoad node1NodeLoad = nodeLoads.get(node1Name);
         assertThat(node1NodeLoad.cpuCharge(), equalTo(node1SearchCopyDemand.cpuDemand()));
         assertThat(node1NodeLoad.threadCharge(), equalTo(node1SearchCopyDemand.threadDemand()));
         assertThat(node1NodeLoad.utilCpu(), equalTo(node1SearchCopyDemand.cpuDemand() / nodeSearchCapacity.nodeCompute()));
         assertThat(node1NodeLoad.utilThreads(), equalTo(node1SearchCopyDemand.threadDemand() / nodeSearchCapacity.threadBudget()));
 
-        final NodeSearchLoadCalculator.NodeLoad node2NodeLoad = nodeSearchLoads.nodeLoads().get(node2Name);
+        final NodeSearchLoadCalculator.NodeLoad node2NodeLoad = nodeLoads.get(node2Name);
         assertThat(node2NodeLoad.cpuCharge(), equalTo(node2SearchCopyDemand.cpuDemand()));
         assertThat(node2NodeLoad.threadCharge(), equalTo(node2SearchCopyDemand.threadDemand()));
         assertThat(node2NodeLoad.utilCpu(), nullValue());
         assertThat(node2NodeLoad.utilThreads(), nullValue());
 
         // The index-tier copy is not a search copy, so that node is left out
-        assertThat(nodeSearchLoads.nodeLoads(), not(hasKey(primaryNodeName)));
+        assertThat(nodeLoads, not(hasKey(primaryNodeName)));
     }
 
     /**
@@ -139,27 +139,27 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
             buildSearchCopy(indexMetadata, 0, node1Name, STARTED),
             buildSearchCopy(indexMetadata, 0, node2Name, STARTED)
         );
-        final NodeSearchLoadCalculator.NodeSearchLoads nodeSearchLoads = new NodeSearchLoadCalculator(allocation).calculate();
+        final Map<String, NodeSearchLoadCalculator.NodeLoad> nodeLoads = new NodeSearchLoadCalculator(allocation).calculate();
 
         // The hosting node has no measurement of its own, so it is charged the cached per-replica share
         final SearchCopyDemand share = allocation.perReplicaDemand(shardId);
         assertThat(share.cpuDemand(), equalTo(shareCpu));
         assertThat(share.threadDemand(), equalTo(shareThreads));
         assertThat(allocation.perReplicaDemand(shardId), sameInstance(share));
-        final NodeSearchLoadCalculator.NodeLoad hostingNodeLoad = nodeSearchLoads.nodeLoads().get(hostingNodeName);
+        final NodeSearchLoadCalculator.NodeLoad hostingNodeLoad = nodeLoads.get(hostingNodeName);
         assertThat(hostingNodeLoad.cpuCharge(), equalTo(share.cpuDemand()));
         assertThat(hostingNodeLoad.threadCharge(), equalTo(share.threadDemand()));
         assertThat(hostingNodeLoad.utilCpu(), equalTo(shareCpu / hostingNodeSearchCapacity.nodeCompute()));
         assertThat(hostingNodeLoad.utilThreads(), equalTo(shareThreads / hostingNodeSearchCapacity.threadBudget()));
 
         // The nodes that reported demand host started copies, so each is charged its own demand
-        final NodeSearchLoadCalculator.NodeLoad node1NodeLoad = nodeSearchLoads.nodeLoads().get(node1Name);
+        final NodeSearchLoadCalculator.NodeLoad node1NodeLoad = nodeLoads.get(node1Name);
         assertThat(node1NodeLoad.cpuCharge(), equalTo(node1SearchCopyDemand.cpuDemand()));
         assertThat(node1NodeLoad.threadCharge(), equalTo(node1SearchCopyDemand.threadDemand()));
         assertThat(node1NodeLoad.utilCpu(), nullValue());
         assertThat(node1NodeLoad.utilThreads(), nullValue());
 
-        final NodeSearchLoadCalculator.NodeLoad node2NodeLoad = nodeSearchLoads.nodeLoads().get(node2Name);
+        final NodeSearchLoadCalculator.NodeLoad node2NodeLoad = nodeLoads.get(node2Name);
         assertThat(node2NodeLoad.cpuCharge(), equalTo(node2SearchCopyDemand.cpuDemand()));
         assertThat(node2NodeLoad.threadCharge(), equalTo(node2SearchCopyDemand.threadDemand()));
         assertThat(node2NodeLoad.utilCpu(), nullValue());
@@ -206,7 +206,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         );
         final NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation calculation =
             new NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation(allocation);
-        final Map<String, NodeSearchLoadCalculator.NodeLoad> before = calculation.calculation().nodeLoads();
+        final Map<String, NodeSearchLoadCalculator.NodeLoad> before = calculation.calculation();
 
         final ShardRouting newCopy = buildSearchCopy(indexMetadata, 0, newNodeName, INITIALIZING);
         assertNull(newCopy.relocatingNodeId());
@@ -216,11 +216,11 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         assertThat(share.cpuDemand(), equalTo(shardTotal.cpuDemand() / numberOfReplicas));
         assertThat(share.threadDemand(), equalTo(shardTotal.threadDemand() / numberOfReplicas));
         assertThat(allocation.perReplicaDemand(shardId), sameInstance(share));
-        final NodeSearchLoadCalculator.NodeLoad newNodeLoad = calculation.calculation().nodeLoads().get(newNodeName);
+        final NodeSearchLoadCalculator.NodeLoad newNodeLoad = calculation.calculation().get(newNodeName);
         assertThat(newNodeLoad.cpuCharge(), equalTo(share.cpuDemand()));
         assertThat(newNodeLoad.threadCharge(), equalTo(share.threadDemand()));
-        assertThat(calculation.calculation().nodeLoads().get(hostingNodeName), equalTo(before.get(hostingNodeName)));
-        assertThat(calculation.calculation().nodeLoads().get(otherHostingNodeName), equalTo(before.get(otherHostingNodeName)));
+        assertThat(calculation.calculation().get(hostingNodeName), equalTo(before.get(hostingNodeName)));
+        assertThat(calculation.calculation().get(otherHostingNodeName), equalTo(before.get(otherHostingNodeName)));
     }
 
     /**
@@ -242,13 +242,13 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
             buildPrimary(indexMetadata, 0, primaryNodeName),
             buildSearchCopy(indexMetadata, 0, nodeName, STARTED)
         );
-        final NodeSearchLoadCalculator.NodeSearchLoads nodeSearchLoads = new NodeSearchLoadCalculator(allocation).calculate();
+        final Map<String, NodeSearchLoadCalculator.NodeLoad> nodeLoads = new NodeSearchLoadCalculator(allocation).calculate();
 
         final SearchCopyDemand share = allocation.perReplicaDemand(shardId);
         assertThat(share, equalTo(new SearchCopyDemand(0d, 0d)));
         assertThat(allocation.perReplicaDemand(shardId), sameInstance(share));
 
-        final NodeSearchLoadCalculator.NodeLoad nodeLoad = nodeSearchLoads.nodeLoads().get(nodeName);
+        final NodeSearchLoadCalculator.NodeLoad nodeLoad = nodeLoads.get(nodeName);
         assertThat(nodeLoad.cpuCharge(), equalTo(share.cpuDemand()));
         assertThat(nodeLoad.threadCharge(), equalTo(share.threadDemand()));
         assertThat(nodeLoad.utilCpu(), equalTo(0d / nodeSearchCapacity.nodeCompute()));
@@ -280,12 +280,12 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
             buildSearchCopy(indexMetadata, 0, reportingNodeName, STARTED)
         );
         assertNull(allocation.perReplicaDemand(shardId));
-        final NodeSearchLoadCalculator.NodeSearchLoads nodeSearchLoads = new NodeSearchLoadCalculator(allocation).calculate();
+        final Map<String, NodeSearchLoadCalculator.NodeLoad> nodeLoads = new NodeSearchLoadCalculator(allocation).calculate();
 
-        final NodeSearchLoadCalculator.NodeLoad hostingNodeLoad = nodeSearchLoads.nodeLoads().get(hostingNodeName);
+        final NodeSearchLoadCalculator.NodeLoad hostingNodeLoad = nodeLoads.get(hostingNodeName);
         assertThat(hostingNodeLoad.cpuCharge(), equalTo(0d));
         assertThat(hostingNodeLoad.threadCharge(), equalTo(0d));
-        final NodeSearchLoadCalculator.NodeLoad reportingNodeLoad = nodeSearchLoads.nodeLoads().get(reportingNodeName);
+        final NodeSearchLoadCalculator.NodeLoad reportingNodeLoad = nodeLoads.get(reportingNodeName);
         assertThat(reportingNodeLoad.cpuCharge(), equalTo(reported.cpuDemand()));
         assertThat(reportingNodeLoad.threadCharge(), equalTo(reported.threadDemand()));
     }
@@ -320,7 +320,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         );
 
         final NodeSearchCapacity sourceNodeSearchCapacity = randomNodeSearchCapacity();
-        final NodeSearchLoadCalculator.NodeSearchLoads nodeSearchLoads = calculate(
+        final Map<String, NodeSearchLoadCalculator.NodeLoad> nodeLoads = calculate(
             numberOfReplicas,
             searchCopyDemands,
             Map.of(sourceNodeName, sourceNodeSearchCapacity, targetNodeName, randomNodeSearchCapacity()),
@@ -331,15 +331,15 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         );
 
         // The node the search copy is leaving keeps the demand it reported, divided by its capacity
-        assertThat(nodeSearchLoads.nodeLoads(), aMapWithSize(1));
-        final NodeSearchLoadCalculator.NodeLoad sourceNodeLoad = nodeSearchLoads.nodeLoads().get(sourceNodeName);
+        assertThat(nodeLoads, aMapWithSize(1));
+        final NodeSearchLoadCalculator.NodeLoad sourceNodeLoad = nodeLoads.get(sourceNodeName);
         assertThat(sourceNodeLoad.cpuCharge(), equalTo(sourceSearchCopyDemand.cpuDemand()));
         assertThat(sourceNodeLoad.threadCharge(), equalTo(sourceSearchCopyDemand.threadDemand()));
         assertThat(sourceNodeLoad.utilCpu(), equalTo(sourceSearchCopyDemand.cpuDemand() / sourceNodeSearchCapacity.nodeCompute()));
         assertThat(sourceNodeLoad.utilThreads(), equalTo(sourceSearchCopyDemand.threadDemand() / sourceNodeSearchCapacity.threadBudget()));
 
         // The destination has not started the copy
-        assertThat(nodeSearchLoads.nodeLoads(), not(hasKey(targetNodeName)));
+        assertThat(nodeLoads, not(hasKey(targetNodeName)));
     }
 
     /**
@@ -376,10 +376,10 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         assertThat(share.cpuDemand(), equalTo(shardTotal.cpuDemand() / numberOfReplicas));
         assertThat(share.threadDemand(), equalTo(shardTotal.threadDemand() / numberOfReplicas));
         assertThat(allocation.perReplicaDemand(shardId), sameInstance(share));
-        final NodeSearchLoadCalculator.NodeSearchLoads after = calculation.calculation();
-        assertThat(after.nodeLoads().get(targetNodeName).cpuCharge(), equalTo(share.cpuDemand()));
-        assertThat(after.nodeLoads().get(targetNodeName).threadCharge(), equalTo(share.threadDemand()));
-        assertThat(after.nodeLoads(), not(hasKey(sourceNodeName)));
+        final Map<String, NodeSearchLoadCalculator.NodeLoad> after = calculation.calculation();
+        assertThat(after.get(targetNodeName).cpuCharge(), equalTo(share.cpuDemand()));
+        assertThat(after.get(targetNodeName).threadCharge(), equalTo(share.threadDemand()));
+        assertThat(after, not(hasKey(sourceNodeName)));
     }
 
     /**
@@ -416,7 +416,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         oneOfTwo.onShardStarted(
             moved.relocate(moveTarget, randomLongBetween(0, 1_000), RecoveryPriority.RELOCATION_CAN_REMAIN_NO).getTargetRelocatingShard()
         );
-        final NodeSearchLoadCalculator.NodeLoad stayedLoad = oneOfTwo.calculation().nodeLoads().get(sharedNode);
+        final NodeSearchLoadCalculator.NodeLoad stayedLoad = oneOfTwo.calculation().get(sharedNode);
         assertThat(stayedLoad.cpuCharge(), equalTo(stayedDemand.cpuDemand()));
         assertThat(stayedLoad.threadCharge(), equalTo(stayedDemand.threadDemand()));
 
@@ -460,7 +460,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
                 .getTargetRelocatingShard()
         );
 
-        final NodeSearchLoadCalculator.NodeLoad remaining = calculation.calculation().nodeLoads().get(nodeName);
+        final NodeSearchLoadCalculator.NodeLoad remaining = calculation.calculation().get(nodeName);
         assertThat(remaining.cpuCharge(), equalTo(0d));
         assertThat(remaining.threadCharge(), equalTo(0d));
     }
@@ -486,7 +486,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
             secondSearchCopyDemand
         );
 
-        final NodeSearchLoadCalculator.NodeSearchLoads nodeSearchLoads = calculate(
+        final Map<String, NodeSearchLoadCalculator.NodeLoad> nodeLoads = calculate(
             numberOfReplicas,
             searchCopyDemands,
             Map.of(searchNodeName, searchNodeSearchCapacity),
@@ -499,7 +499,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         );
 
         // Each resource is the sum of that resource across the two copies, then divided by the node's capacity
-        final NodeSearchLoadCalculator.NodeLoad searchNodeLoad = nodeSearchLoads.nodeLoads().get(searchNodeName);
+        final NodeSearchLoadCalculator.NodeLoad searchNodeLoad = nodeLoads.get(searchNodeName);
         assertThat(searchNodeLoad.cpuCharge(), equalTo(cpuCharge));
         assertThat(searchNodeLoad.threadCharge(), equalTo(threadCharge));
         assertThat(searchNodeLoad.utilCpu(), equalTo(cpuCharge / searchNodeSearchCapacity.nodeCompute()));
@@ -596,7 +596,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         assertThat(onlyThreads.getMessage(), containsString("utilization is present for both resources or for neither"));
     }
 
-    private static NodeSearchLoadCalculator.NodeSearchLoads calculate(
+    private static Map<String, NodeSearchLoadCalculator.NodeLoad> calculate(
         int replicas,
         Map<ClusterInfo.NodeAndShard, SearchCopyDemand> demands,
         Map<String, NodeSearchCapacity> capacities,

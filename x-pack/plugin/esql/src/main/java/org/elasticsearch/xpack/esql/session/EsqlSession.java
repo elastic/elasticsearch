@@ -1067,6 +1067,7 @@ public class EsqlSession {
                             );
                             // The completion info is the query total, rolled up on every node whether or not profiles are kept.
                             executionInfo.queryProfile().bytesScanned(withAdditionalData.inner().completionInfo().externalBytesRead());
+                            executionInfo.queryProfile().foldCompletionExternalStats(executionInfo.externalPlanning());
                             l.onResponse(withAdditionalData);
                         })
                         .addListener(listener);

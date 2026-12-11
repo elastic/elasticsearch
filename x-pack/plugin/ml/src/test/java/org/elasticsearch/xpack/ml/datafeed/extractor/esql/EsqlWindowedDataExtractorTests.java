@@ -316,12 +316,32 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
                 new SearchInterval(0, SPAN / 2),
                 new SearchInterval(0, SPAN / 4),
                 new SearchInterval(SPAN / 4, SPAN / 2),
-                new SearchInterval(SPAN / 2, SPAN),
+                // The queued sibling [SPAN / 2, SPAN) is longer than the cap, so it is cut before it can trip again.
                 new SearchInterval(SPAN / 2, 3 * SPAN / 4),
                 new SearchInterval(3 * SPAN / 4, SPAN)
             )
         );
         assertThat(extractor.getIncompleteSearchInterval().isPresent(), equalTo(false));
+    }
+
+    public void testBreakerCapShouldGrowBackAfterSuccessfulReads() throws IOException {
+        // Node memory pressure trips the first 6 reads: 100, 50, 25, 12, 6 and 3 buckets, so the cap falls to one bucket. The
+        // pressure then ends. The cap must not keep the remaining buckets at one bucket forever.
+        int[] reads = { 0 };
+        FakeEsql esql = new FakeEsql((start, end) -> {
+            if (reads[0]++ < 6) {
+                throw new CircuitBreakingException("[parent] Data too large", CircuitBreaker.Durability.TRANSIENT);
+            }
+            return List.of(start);
+        });
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 100 * SPAN, 10_000);
+
+        while (extractor.hasNext()) {
+            extractor.next();
+        }
+
+        long widestAfterTrips = esql.reads.stream().skip(6).mapToLong(r -> r.endMs() - r.startMs()).max().getAsLong();
+        assertThat(widestAfterTrips, greaterThan(SPAN));
     }
 
     public void testBreakerOnSingleBucketFailsOnce() {

@@ -21,6 +21,7 @@ import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.transport.TransportChannel;
 import org.elasticsearch.transport.TransportResponse;
@@ -94,7 +95,8 @@ public class EsqlUnclaimedExchangeSinkIT extends AbstractPausableIntegTestCase {
 
     /**
      * A query cancelled between the open and the creation of its compute group task leaves the target with a sink that no data node
-     * request will claim. The coordinator removes it, so it does not stay until the inactive-sink reaper.
+     * request will claim. The coordinator removes it, so it does not stay until the inactive-sink reaper, and the drain of the target
+     * does not wait for that.
      */
     public void testCancelBeforeGroupTaskRemovesOpenedSink() throws Exception {
         assertCancelledQueryRemovesSink(CancelPoint.BEFORE_GROUP_TASK);
@@ -136,7 +138,8 @@ public class EsqlUnclaimedExchangeSinkIT extends AbstractPausableIntegTestCase {
             MockTransportService.getInstance(coordinator),
             Map.of(MockTransportService.getInstance(dataNode), internalCluster().getInstance(ExchangeService.class, dataNode)),
             ComputeService.DATA_ACTION_NAME,
-            EsqlQueryRequest.syncEsqlQueryRequest(QUERY)
+            EsqlQueryRequest.syncEsqlQueryRequest(QUERY),
+            true
         );
     }
 
@@ -153,6 +156,24 @@ public class EsqlUnclaimedExchangeSinkIT extends AbstractPausableIntegTestCase {
         Map<MockTransportService, ExchangeService> targets,
         String computeAction,
         EsqlQueryRequest request
+    ) throws Exception {
+        assertCancelledQueryRemovesSink(cancelPoint, client, coordinator, targets, computeAction, request, false);
+    }
+
+    /**
+     * As {@link #assertCancelledQueryRemovesSink(CancelPoint, Client, MockTransportService, Map, String, EsqlQueryRequest)}. With
+     * {@code drained}, the targets also close admission once the exchange is open there, and the assertion covers their drain: it
+     * waits for the exchange and completes once the sink is removed. Only for exchanges that a drain waits for, see
+     * {@link ExchangeService#closeAdmission}.
+     */
+    static void assertCancelledQueryRemovesSink(
+        CancelPoint cancelPoint,
+        Client client,
+        MockTransportService coordinator,
+        Map<MockTransportService, ExchangeService> targets,
+        String computeAction,
+        EsqlQueryRequest request,
+        boolean drained
     ) throws Exception {
         boolean allowPartialResults = switch (cancelPoint) {
             // only a query with partial results creates a group task
@@ -208,6 +229,10 @@ public class EsqlUnclaimedExchangeSinkIT extends AbstractPausableIntegTestCase {
                 assertBusy(() -> assertThat(driverRequests.get(), greaterThan(0)));
             }
             assertFalse("the sink is there before the query is cancelled", targets.values().stream().allMatch(ExchangeService::isEmpty));
+            List<SubscribableListener<Void>> drains = drained
+                ? targets.values().stream().map(ExchangeService::closeAdmission).toList()
+                : List.of();
+            assertFalse("the admitted exchange holds the drain back", drains.stream().anyMatch(SubscribableListener::isDone));
 
             CancellableTask queryTask = coordinator.getTaskManager()
                 .getCancellableTasks()
@@ -240,6 +265,7 @@ public class EsqlUnclaimedExchangeSinkIT extends AbstractPausableIntegTestCase {
             // Within the assertBusy timeout, far less than the inactive-sink interval. The target answers the request that removes the
             // sink before it removes it, hence the wait.
             assertBusy(() -> targets.values().forEach(exchanges -> assertTrue(exchanges.toString(), exchanges.isEmpty())));
+            drains.forEach(ESTestCase::safeAwait);
             assertThat("no compute request runs on a target", computeRequestsOnTargets.get(), equalTo(0));
         } finally {
             // A failed assertion must not leave anything held: the query could not end, and the teardown would hang or fail on top.
@@ -326,7 +352,7 @@ public class EsqlUnclaimedExchangeSinkIT extends AbstractPausableIntegTestCase {
      * Holds every reply of the nodes' handlers for the action until {@code release} completes, and counts {@code replyReady} down as
      * each one is ready. Nothing blocks while a reply is held.
      */
-    private static void holdReplies(
+    static void holdReplies(
         Collection<MockTransportService> nodes,
         String action,
         CountDownLatch replyReady,

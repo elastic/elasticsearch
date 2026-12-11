@@ -1721,6 +1721,205 @@ public class IngestServiceTests extends ESTestCase {
         verify(listener, times(1)).onResponse(null);
     }
 
+    /**
+     * The source that the pipelines left of a document goes to the writer of the caller, on a request that still holds the
+     * source that it came with, and what the writer makes of it is the source of the request from there on. The writer is
+     * not asked for a document that was dropped or that failed.
+     */
+    public void testExecuteWithSourceWriter() {
+        IngestService ingestService = createWithProcessors(
+            Map.of(
+                "set",
+                (factories, tag, description, config, projectId) -> new FakeProcessor(
+                    "set",
+                    tag,
+                    description,
+                    ingestDocument -> ingestDocument.setFieldValue("added", ingestDocument.getFieldValue("original", String.class) + "!")
+                ),
+                "drop",
+                (factories, tag, description, config, projectId) -> new AbstractProcessor(tag, description) {
+                    @Override
+                    public IngestDocument execute(IngestDocument ingestDocument) {
+                        return null;
+                    }
+
+                    @Override
+                    public String getType() {
+                        return "drop";
+                    }
+                },
+                "fail",
+                (factories, tag, description, config, projectId) -> new FakeProcessor("fail", tag, description, ingestDocument -> {
+                    throw new IllegalStateException("failing");
+                })
+            )
+        );
+        var projectId = randomProjectIdOrDefault();
+        ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT)
+            .putProjectMetadata(ProjectMetadata.builder(projectId).build())
+            .build();
+        ClusterState previousClusterState = clusterState;
+        clusterState = executePut(projectId, putJsonPipelineRequest("set", "{\"processors\": [{\"set\" : {}}]}"), clusterState);
+        clusterState = executePut(projectId, putJsonPipelineRequest("drop", "{\"processors\": [{\"drop\" : {}}]}"), clusterState);
+        clusterState = executePut(projectId, putJsonPipelineRequest("fail", "{\"processors\": [{\"fail\" : {}}]}"), clusterState);
+        ingestService.applyClusterState(new ClusterChangedEvent("", clusterState, previousClusterState));
+
+        final IndexRequest kept = new IndexRequest("_index").id("kept")
+            .source(Map.of("original", "a"))
+            .setPipeline("set")
+            .setFinalPipeline("_none");
+        final IndexRequest dropped = new IndexRequest("_index").id("dropped")
+            .source(Map.of("original", "b"))
+            .setPipeline("drop")
+            .setFinalPipeline("_none");
+        final IndexRequest failed = new IndexRequest("_index").id("failed")
+            .source(Map.of("original", "c"))
+            .setPipeline("fail")
+            .setFinalPipeline("_none");
+        final IndexRequest unpiped = new IndexRequest("_index").id("unpiped")
+            .source(Map.of("original", "d"))
+            .setPipeline("_none")
+            .setFinalPipeline("_none");
+
+        final List<String> written = new ArrayList<>();
+        final List<Integer> droppedSlots = new ArrayList<>();
+        final List<Integer> failedSlots = new ArrayList<>();
+        @SuppressWarnings("unchecked")
+        final ActionListener<Void> listener = mock(ActionListener.class);
+        ingestService.executeBulkRequest(
+            projectId,
+            4,
+            List.of(kept, dropped, failed, unpiped),
+            droppedSlots::add,
+            (s) -> false,
+            (slot, targetIndex, e) -> fail("Should not be redirecting failures"),
+            (slot, e, status) -> failedSlots.add(slot),
+            IngestMemoryAccountant.NOOP,
+            (request, source) -> {
+                written.add(request.id());
+                assertEquals("the request holds its original source", Map.of("original", "a"), request.sourceAsMap());
+                assertEquals(Map.of("original", "a", "added", "a!"), source);
+                request.source(Map.of("written", "by the writer"));
+            },
+            listener
+        );
+        verify(listener, times(1)).onResponse(null);
+        assertEquals(List.of("kept"), written);
+        assertEquals(List.of(1), droppedSlots);
+        assertEquals(List.of(2), failedSlots);
+        assertEquals(Map.of("written", "by the writer"), kept.sourceAsMap());
+        assertEquals(Map.of("original", "d"), unpiped.sourceAsMap());
+    }
+
+    /**
+     * A writer that cannot write the source of a document fails that document, as a source that cannot be serialized does, and the
+     * request is given the source that it had, even if the writer had set another before it failed.
+     */
+    public void testExecuteWithFailingSourceWriter() {
+        IngestService ingestService = createWithProcessors(
+            Map.of(
+                "set",
+                (factories, tag, description, config, projectId) -> new FakeProcessor(
+                    "set",
+                    tag,
+                    description,
+                    ingestDocument -> ingestDocument.setFieldValue("added", "b")
+                )
+            )
+        );
+        var projectId = randomProjectIdOrDefault();
+        ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT)
+            .putProjectMetadata(ProjectMetadata.builder(projectId).build())
+            .build();
+        ClusterState previousClusterState = clusterState;
+        clusterState = executePut(projectId, putJsonPipelineRequest("_id", "{\"processors\": [{\"set\" : {}}]}"), clusterState);
+        ingestService.applyClusterState(new ClusterChangedEvent("", clusterState, previousClusterState));
+        final IndexRequest indexRequest = new IndexRequest("_index").id("_id")
+            .source(Map.of("original", "a"))
+            .setPipeline("_id")
+            .setFinalPipeline("_none");
+        final List<Exception> failures = new ArrayList<>();
+        @SuppressWarnings("unchecked")
+        final ActionListener<Void> listener = mock(ActionListener.class);
+        ingestService.executeBulkRequest(
+            projectId,
+            1,
+            List.of(indexRequest),
+            indexReq -> fail("Should not be dropping documents"),
+            (s) -> false,
+            (slot, targetIndex, e) -> fail("Should not be redirecting failures"),
+            (slot, e, status) -> failures.add(e),
+            IngestMemoryAccountant.NOOP,
+            (request, source) -> {
+                // fails after it has set a source, which the request must not be left with
+                request.source(Map.of("partial", "write"));
+                throw new IllegalArgumentException("cannot write");
+            },
+            listener
+        );
+        verify(listener, times(1)).onResponse(null);
+        assertEquals(1, failures.size());
+        assertEquals("cannot write", ExceptionsHelper.unwrapCause(failures.getFirst()).getMessage());
+        assertEquals(Map.of("original", "a"), indexRequest.sourceAsMap());
+    }
+
+    /**
+     * The growth of the source that a writer left, by the size that the request then reports, is what is charged to the memory
+     * accountant, and if that is rejected the document fails and the request is given its original source again.
+     */
+    public void testExecuteWithSourceWriterRejectedByMemoryAccountant() {
+        IngestService ingestService = createWithProcessors(
+            Map.of(
+                "set",
+                (factories, tag, description, config, projectId) -> new FakeProcessor(
+                    "set",
+                    tag,
+                    description,
+                    ingestDocument -> ingestDocument.setFieldValue("added", "b")
+                )
+            )
+        );
+        var projectId = randomProjectIdOrDefault();
+        ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT)
+            .putProjectMetadata(ProjectMetadata.builder(projectId).build())
+            .build();
+        ClusterState previousClusterState = clusterState;
+        clusterState = executePut(projectId, putJsonPipelineRequest("_id", "{\"processors\": [{\"set\" : {}}]}"), clusterState);
+        ingestService.applyClusterState(new ClusterChangedEvent("", clusterState, previousClusterState));
+        final IndexRequest indexRequest = new IndexRequest("_index").id("_id")
+            .source(Map.of("original", "a"))
+            .setPipeline("_id")
+            .setFinalPipeline("_none");
+        final long originalLength = indexRequest.indexSource().byteLength();
+        final String padding = "x".repeat(100);
+        final List<Long> charged = new ArrayList<>();
+        final List<Exception> failures = new ArrayList<>();
+        @SuppressWarnings("unchecked")
+        final ActionListener<Void> listener = mock(ActionListener.class);
+        ingestService.executeBulkRequest(
+            projectId,
+            1,
+            List.of(indexRequest),
+            indexReq -> fail("Should not be dropping documents"),
+            (s) -> false,
+            (slot, targetIndex, e) -> fail("Should not be redirecting failures"),
+            (slot, e, status) -> failures.add(e),
+            bytes -> {
+                charged.add(bytes);
+                throw new EsRejectedExecutionException("rejected");
+            },
+            (request, source) -> request.source(Map.of("padding", padding)),
+            listener
+        );
+        verify(listener, times(1)).onResponse(null);
+        final long writtenLength = new IndexRequest("_index").source(Map.of("padding", padding)).indexSource().byteLength();
+        assertEquals(List.of(writtenLength - originalLength), charged);
+        assertEquals(1, failures.size());
+        assertThat(failures.getFirst(), instanceOf(EsRejectedExecutionException.class));
+        assertEquals(Map.of("original", "a"), indexRequest.sourceAsMap());
+        assertEquals(originalLength, indexRequest.indexSource().byteLength());
+    }
+
     public void testExecuteSelfReferenceFailures() {
         Processor.Factory selfRefProcessor = (factories, tag, description, config, projectId) -> {
             boolean ingestMetadata = Boolean.TRUE.equals(config.remove("ingest_metadata"));

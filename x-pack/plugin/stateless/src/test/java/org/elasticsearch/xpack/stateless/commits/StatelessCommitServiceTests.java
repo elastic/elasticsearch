@@ -72,6 +72,7 @@ import org.elasticsearch.xpack.stateless.action.NewCommitNotificationResponse;
 import org.elasticsearch.xpack.stateless.action.TransportFetchShardCommitsInUseAction;
 import org.elasticsearch.xpack.stateless.action.TransportNewCommitNotificationAction;
 import org.elasticsearch.xpack.stateless.cluster.coordination.StatelessClusterConsistencyService;
+import org.elasticsearch.xpack.stateless.engine.LuceneSegmentsMetadata;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.lucene.IndexBlobStoreCacheDirectory;
 import org.elasticsearch.xpack.stateless.lucene.StatelessCommitRef;
@@ -3392,7 +3393,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
                 referenceVbcc.appendCommit(
                     commitRef,
                     testHarness.commitService.useReplicatedRanges(),
-                    new TimestampFieldValueRange(100, 200)
+                    new LuceneSegmentsMetadata(new TimestampFieldValueRange(100, 200), Map.of())
                 );
                 testHarness.commitService.onCommitCreation(commitRef);
             } while (testHarness.commitService.getCurrentVirtualBcc(testHarness.shardId) != null);

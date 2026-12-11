@@ -91,7 +91,8 @@ public interface DataExtractor {
     }
 
     /**
-     * Smallest interval covering every chunk that was truncated; complete chunks between them may fall inside it.
+     * An interval in which a query was truncated, or empty if none was. It is the smallest interval covering every truncated chunk or
+     * window; complete ones between them may fall inside it.
      */
     default Optional<SearchInterval> getIncompleteSearchInterval() {
         return Optional.empty();

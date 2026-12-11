@@ -6,6 +6,7 @@
  */
 package org.elasticsearch.xpack.ml.datafeed.extractor.chunked;
 
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xpack.core.ml.datafeed.DatafeedConfig;
 import org.elasticsearch.xpack.core.ml.job.config.Job;
@@ -48,6 +49,10 @@ public class ChunkedDataExtractorFactory implements DataExtractorFactory {
         // DSL ceils start and floors end, so a window inside one histogram bucket inverts and is treated as empty.
         assert hasEsqlQuery == false || alignedStart <= alignedEnd
             : "window start [" + alignedStart + "] is after end [" + alignedEnd + "]";
+        if (hasEsqlQuery) {
+            // TODO: route ES|QL datafeeds from DataExtractorFactory.create and remove this branch with the dead ES|QL chunked code.
+            return newWindowedExtractor(alignedStart, alignedEnd);
+        }
         ChunkedDataExtractorContext dataExtractorContext = new ChunkedDataExtractorContext(
             job.getId(),
             datafeedConfig.getScrollSize(),
@@ -61,6 +66,13 @@ public class ChunkedDataExtractorFactory implements DataExtractorFactory {
             hasEsqlQuery ? singleChunkSpan() : 0L
         );
         return new ChunkedDataExtractor(dataExtractorFactory, dataExtractorContext);
+    }
+
+    private DataExtractor newWindowedExtractor(long start, long end) {
+        long bucketSpanMs = job.getAnalysisConfig().getBucketSpan().millis();
+        TimeValue timeSpan = datafeedConfig.getChunkingConfig().getTimeSpan();
+        long maxSpanMs = timeSpan != null ? timeSpan.millis() : 1000 * bucketSpanMs;
+        return dataExtractorFactory.newWindowedExtractor(start, end, bucketSpanMs, end - start > singleChunkSpan(), maxSpanMs);
     }
 
     /**

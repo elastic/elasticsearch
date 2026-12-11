@@ -1141,7 +1141,7 @@ public class SharedBlobCacheWarmingService {
      * ({@link SearchRecoveryWaitOutcome#TIMEOUT_NOT_EXTENDED}, or {@link SearchRecoveryWaitOutcome#TIMEOUT} if the wait was extended
      * first), or the shard being closed or its recovery cancelled. Whichever happens first wins. A warming failure that beats the
      * timeout also records the metric (attributed to {@link SearchRecoveryWaitOutcome#WARMING_COMPLETE}) and then fails
-     * {@code resumeRecoveryListener}. The resume listener is completed for every outcome.
+     * {@code resumeRecoveryListener}.
      *
      * <p>
      * {@code directory} and {@code bytesToWarm} only feed the timeout log line. The data set size comes from {@code directory}, not from

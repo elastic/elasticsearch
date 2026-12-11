@@ -103,6 +103,7 @@ public class StatelessSearchNodeRecoveryListener extends AbstractStatelessRecove
     @Override
     public void afterIndexShardClosing(ShardId shardId, @Nullable IndexShard indexShard, Settings indexSettings) {
         if (indexShard != null) {
+            assert indexShard.state() == IndexShardState.CLOSED : "expected closed shard state but is: " + indexShard.state();
             warmingService.onShardClosing(indexShard);
         }
     }

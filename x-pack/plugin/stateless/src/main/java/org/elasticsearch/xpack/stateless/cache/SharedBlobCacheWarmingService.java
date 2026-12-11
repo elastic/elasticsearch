@@ -1153,6 +1153,8 @@ public class SharedBlobCacheWarmingService {
         // The first of the two events to complete `recoveryWait` decides the recorded outcome. The second event is discarded. Events:
         // - timeout: the scheduled task (possibly re-evaluated) completes it with TIMEOUT
         // - warming completing (the listener passed to warmSearchCacheAndTimeIt): completes it with WARMING_COMPLETE
+        // - shard closing (onShardClosing, or the closed-shard check below if the shard closed before this wait was registered): completes
+        // it with SHARD_CLOSING
         final SubscribableListener<SearchRecoveryWaitOutcome> recoveryWait = new SubscribableListener<>();
 
         // Registered before the caller enqueues any warming, and deregistered however the wait ends.
@@ -1218,6 +1220,13 @@ public class SharedBlobCacheWarmingService {
         // already fired and cancel() is a no-op; if warming won or failed, the latest task is still pending and cancel() stops it.
         // The outcome is already decided by SubscribableListener regardless, so a redundant or too-late cancel is harmless.
         recoveryWait.addListener(ActionListener.runBefore(recordOutcomeThenForkResumeToGeneric, timeoutTask::cancel));
+
+        // {@link #onShardClosing} misses a wait registered after it ran. The shard is CLOSED before it is called, so checking the state
+        // after registering means either this check or onShardClosing ends the wait. Done after subscribing so the outcome is recorded.
+        if (indexShard.state() == IndexShardState.CLOSED) {
+            logger.debug("{} ending the wait on search recovery warming, the shard closed before the wait started", indexShard.shardId());
+            recoveryWait.onResponse(SearchRecoveryWaitOutcome.SHARD_CLOSING);
+        }
 
         // warming finishing completes the wait with WARMING_COMPLETE, unless something else did first; warming failures propagate (after
         // recording the wait metric).

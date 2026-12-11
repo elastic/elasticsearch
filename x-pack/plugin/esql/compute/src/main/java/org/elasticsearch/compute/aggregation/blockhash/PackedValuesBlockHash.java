@@ -1257,9 +1257,7 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
             int positionOffset = 0;
             final int[] cursors = new int[BATCH_SIZE];
             int dummy = 0;
-            if (bytesRefCache == null) {
-                initBytesRefCache();
-            }
+            ensureBytesRefCache();
             anyNullable = false;
             for (int g = 0; g < specs.size(); g++) {
                 final Block block = page.getBlock(specs.get(g).channel());
@@ -1393,7 +1391,10 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
             return rows;
         }
 
-        private void initBytesRefCache() {
+        private void ensureBytesRefCache() {
+            if (bytesRefCache != null) {
+                return;
+            }
             final int brCount = brVectors.length;
             // brCount inner-array refs + brCount * BATCH_SIZE refs + brCount * BATCH_SIZE BytesRef objects
             final long bytes = (long) brCount * (RamUsageEstimator.NUM_BYTES_OBJECT_REF + (long) BATCH_SIZE

@@ -20,8 +20,13 @@ import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.index.PointValues;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
+import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.Sort;
+import org.apache.lucene.search.SortField;
+import org.apache.lucene.search.TopDocs;
+import org.apache.lucene.search.TopFieldCollectorManager;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.core.IOUtils;
@@ -53,7 +58,7 @@ public abstract class SearchBasedChangesSnapshot implements Translog.Snapshot, C
      * larger scans cost less than many small ones.
      */
     private static final int SCAN_WINDOW_FACTOR = 8;
-    private static final int MAX_EMPTY_WINDOW_GROWTH = 16;
+    private static final long NO_SEQ_NO = -1L;
 
     private final IndexSettings indexSettings;
     private final IndexSearcher indexSearcher;
@@ -244,13 +249,13 @@ public abstract class SearchBasedChangesSnapshot implements Translog.Snapshot, C
     }
 
     /**
-     * Collects all documents in the next tight range of sequence numbers. Ranges that hold no
-     * documents, because of gaps in the history, are skipped by widening the range.
+     * Collects all documents in the next tight range of sequence numbers. When a range holds no
+     * documents, because of a gap in the history, the scan jumps to the next sequence number
+     * that exists instead of stepping through the gap.
      */
     private SeqNoBatchCollector.SeqNoBatch scanNextWindow() throws IOException {
-        long windowSize = scanWindowSize;
         while (windowsExhausted == false && nextWindowStart <= maxSeqNoToScan) {
-            long windowEnd = maxSeqNoToScan - nextWindowStart < windowSize ? maxSeqNoToScan : nextWindowStart + windowSize - 1;
+            long windowEnd = maxSeqNoToScan - nextWindowStart < scanWindowSize ? maxSeqNoToScan : nextWindowStart + scanWindowSize - 1;
             Query rangeQuery = rangeQuery(indexSettings, nextWindowStart, windowEnd);
             SeqNoBatchCollector.SeqNoBatch window = indexSearcher.search(rangeQuery, SeqNoBatchCollector.manager());
             windowsExhausted = windowEnd >= maxSeqNoToScan;
@@ -258,14 +263,40 @@ public abstract class SearchBasedChangesSnapshot implements Translog.Snapshot, C
             if (window.size() > 0) {
                 return window;
             }
-            windowSize = Math.min(windowSize * 2, scanWindowSize * MAX_EMPTY_WINDOW_GROWTH);
+            if (windowsExhausted) {
+                break;
+            }
+            long nextSeqNo = firstSeqNoFrom(nextWindowStart);
+            if (nextSeqNo == NO_SEQ_NO) {
+                windowsExhausted = true;
+            } else {
+                nextWindowStart = nextSeqNo;
+            }
         }
         return SeqNoBatchCollector.SeqNoBatch.EMPTY;
     }
 
     /**
+     * Finds the smallest {@code _seq_no} in {@code [fromSeqNo, maxSeqNoToScan]} with one sorted
+     * search for a single document. It costs one pass over the index, however large the gap is,
+     * and it also ends the scan when the index has no upper bound for {@code _seq_no}.
+     *
+     * @return the sequence number, or {@link #NO_SEQ_NO} when the range holds no documents
+     */
+    private long firstSeqNoFrom(long fromSeqNo) throws IOException {
+        Sort bySeqNo = new Sort(new SortField(SeqNoFieldMapper.NAME, SortField.Type.LONG));
+        TopFieldCollectorManager first = new TopFieldCollectorManager(bySeqNo, 1, null, 0);
+        TopDocs hits = indexSearcher.search(rangeQuery(indexSettings, fromSeqNo, maxSeqNoToScan), first);
+        if (hits.scoreDocs.length == 0) {
+            return NO_SEQ_NO;
+        }
+        return (Long) ((FieldDoc) hits.scoreDocs[0]).fields[0];
+    }
+
+    /**
      * The largest {@code _seq_no} in the index, which bounds how far windows must be scanned.
-     * Falls back to {@link Long#MAX_VALUE} when the index has no statistics for the field.
+     * Falls back to {@link Long#MAX_VALUE} when the index has no statistics for the field, and then
+     * the scan ends when a search finds no more documents.
      * An index with no sequence numbers returns {@code -1}.
      */
     private static long maxIndexedSeqNo(IndexSearcher searcher) throws IOException {

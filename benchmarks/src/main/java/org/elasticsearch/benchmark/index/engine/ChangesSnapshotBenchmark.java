@@ -100,6 +100,13 @@ public class ChangesSnapshotBenchmark {
     @Param({ "1024" })
     public int searchBatchSize;
 
+    /** The number of unused sequence numbers left after every {@code gapEveryDocs} documents. */
+    @Param({ "0" })
+    public long gapSize;
+
+    @Param({ "100000" })
+    public int gapEveryDocs;
+
     private Path directoryPath;
     private Directory directory;
     private DirectoryReader reader;
@@ -121,9 +128,10 @@ public class ChangesSnapshotBenchmark {
         Random random = new Random(42);
         SeqNoFieldMapper.SequenceIDFields seqID = SeqNoFieldMapper.SequenceIDFields.emptySeqID(seqNoIndexOptions);
         try (IndexWriter writer = new IndexWriter(directory, config)) {
-            for (int seqNo = 0; seqNo < numDocs; seqNo++) {
+            for (int doc = 0; doc < numDocs; doc++) {
+                long seqNo = seqNoOfDoc(doc);
                 LuceneDocument document = new LuceneDocument();
-                document.add(new StringField(IdFieldMapper.NAME, Uid.encodeId(Integer.toString(seqNo)), Field.Store.YES));
+                document.add(new StringField(IdFieldMapper.NAME, Uid.encodeId(Long.toString(seqNo)), Field.Store.YES));
                 document.add(new NumericDocValuesField(VersionFieldMapper.NAME, 1));
                 document.add(new NumericDocValuesField("host", random.nextInt(NUM_HOSTS)));
                 seqID.set(seqNo, 1);
@@ -145,6 +153,10 @@ public class ChangesSnapshotBenchmark {
         }
     }
 
+    private long seqNoOfDoc(int doc) {
+        return doc + (doc / gapEveryDocs) * gapSize;
+    }
+
     @Benchmark
     public void replay(Blackhole blackhole) throws IOException {
         Engine.Searcher searcher = new Engine.Searcher(
@@ -155,9 +167,9 @@ public class ChangesSnapshotBenchmark {
             IndexSearcher.getDefaultQueryCachingPolicy(),
             () -> {}
         );
-        long fromSeqNo = numDocs - replayedOps;
-        long toSeqNo = numDocs - 1;
-        try (var snapshot = new LuceneChangesSnapshot(mapperService, searcher, searchBatchSize, fromSeqNo, toSeqNo, true, true, false)) {
+        long fromSeqNo = seqNoOfDoc(numDocs - replayedOps);
+        long toSeqNo = seqNoOfDoc(numDocs - 1);
+        try (var snapshot = new LuceneChangesSnapshot(mapperService, searcher, searchBatchSize, fromSeqNo, toSeqNo, false, true, false)) {
             Translog.Operation op;
             while ((op = snapshot.next()) != null) {
                 blackhole.consume(op);

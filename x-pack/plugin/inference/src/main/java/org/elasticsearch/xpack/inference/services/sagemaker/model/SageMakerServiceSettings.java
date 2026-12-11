@@ -7,33 +7,45 @@
 
 package org.elasticsearch.xpack.inference.services.sagemaker.model;
 
+import org.elasticsearch.ElasticsearchParseException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
+import org.elasticsearch.inference.ModelConfigurations;
 import org.elasticsearch.inference.ServiceSettings;
 import org.elasticsearch.inference.SettingsConfiguration;
 import org.elasticsearch.inference.SimilarityMeasure;
 import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.inference.configuration.SettingsConfigurationFieldType;
+import org.elasticsearch.xcontent.ObjectParser;
+import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.ToXContentObject;
 import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentParserConfiguration;
+import org.elasticsearch.xpack.inference.common.amazon.AwsSecretSettings;
+import org.elasticsearch.xpack.inference.common.parser.ServiceSettingsOPBuilder;
+import org.elasticsearch.xpack.inference.common.parser.StatefulValue;
+import org.elasticsearch.xpack.inference.common.parser.UpdateServiceSettingsOPBuilder;
 import org.elasticsearch.xpack.inference.services.ConfigurationParseContext;
 import org.elasticsearch.xpack.inference.services.sagemaker.schema.SageMakerSchemas;
 import org.elasticsearch.xpack.inference.services.sagemaker.schema.SageMakerStoredServiceSchema;
 
 import java.io.IOException;
 import java.util.EnumSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.stream.Stream;
 
-import static org.elasticsearch.xpack.inference.services.ServiceUtils.extractOptionalPositiveInteger;
-import static org.elasticsearch.xpack.inference.services.ServiceUtils.extractOptionalString;
-import static org.elasticsearch.xpack.inference.services.ServiceUtils.extractRequiredString;
-import static org.elasticsearch.xpack.inference.services.SettingsScope.SERVICE_SETTINGS;
+import static org.elasticsearch.xpack.inference.common.parser.NumberParser.validatePositiveInteger;
+import static org.elasticsearch.xpack.inference.common.parser.StatefulValue.applyUpdate;
+import static org.elasticsearch.xpack.inference.common.parser.StringParser.validateStringIsNotNullOrEmpty;
+import static org.elasticsearch.xpack.inference.services.amazonbedrock.AmazonBedrockConstants.ACCESS_KEY_FIELD;
+import static org.elasticsearch.xpack.inference.services.amazonbedrock.AmazonBedrockConstants.SECRET_KEY_FIELD;
 
 /**
  * Maintains the settings for SageMaker that cannot be changed without impacting semantic search and AI assistants.
@@ -58,6 +70,16 @@ public record SageMakerServiceSettings(
     static final String TARGET_CONTAINER_HOSTNAME = "target_container_hostname";
     static final String INFERENCE_COMPONENT_NAME = "inference_component_name";
     static final String BATCH_SIZE = "batch_size";
+    private static final List<String> COMMON_FIELDS = List.of(
+        ENDPOINT_NAME,
+        REGION,
+        API,
+        TARGET_MODEL,
+        TARGET_CONTAINER_HOSTNAME,
+        INFERENCE_COMPONENT_NAME,
+        BATCH_SIZE
+    );
+    private static final ObjectParser<Builder, ConfigurationParseContext> COMMON_PARSER = createCommonParser();
     private static final TransportVersion ML_INFERENCE_SAGEMAKER = TransportVersion.fromName("ml_inference_sagemaker");
 
     public SageMakerServiceSettings {
@@ -168,6 +190,12 @@ public record SageMakerServiceSettings(
         }
     }
 
+    /**
+     * Parses the common SageMaker fields and then the API specific fields.
+     * <p>
+     * The common fields are read with an {@link ObjectParser} that tolerates unknown fields: the API specific fields live in the same map
+     * and are extracted by {@link SageMakerSchemas}, and the caller verifies that nothing unknown remains in the map afterward.
+     */
     static SageMakerServiceSettings fromMap(
         SageMakerSchemas schemas,
         TaskType taskType,
@@ -176,52 +204,53 @@ public record SageMakerServiceSettings(
     ) {
         var validationException = new ValidationException();
 
-        var endpointName = extractRequiredString(serviceSettingsMap, ENDPOINT_NAME, SERVICE_SETTINGS, validationException);
-        var region = extractRequiredString(serviceSettingsMap, REGION, SERVICE_SETTINGS, validationException);
-        var api = extractRequiredString(serviceSettingsMap, API, SERVICE_SETTINGS, validationException);
-        var targetModel = extractOptionalString(serviceSettingsMap, TARGET_MODEL, SERVICE_SETTINGS, validationException);
-        var targetContainerHostname = extractOptionalString(
-            serviceSettingsMap,
-            TARGET_CONTAINER_HOSTNAME,
-            SERVICE_SETTINGS,
-            validationException
-        );
-        var inferenceComponentName = extractOptionalString(
-            serviceSettingsMap,
-            INFERENCE_COMPONENT_NAME,
-            SERVICE_SETTINGS,
-            validationException
-        );
-        var batchSize = extractOptionalPositiveInteger(serviceSettingsMap, BATCH_SIZE, SERVICE_SETTINGS, validationException);
+        Builder builder;
+        try (var xParser = XContentHelper.mapToXContentParser(XContentParserConfiguration.EMPTY, serviceSettingsMap)) {
+            builder = COMMON_PARSER.apply(xParser, context);
+        } catch (IOException e) {
+            throw new ElasticsearchParseException("Failed to parse [{}]", e, ModelConfigurations.SERVICE_SETTINGS);
+        }
+        builder.validate();
+        // TODO: remove once SageMakerService and the API specific service settings are parser-based and usesParserForServiceSettings can
+        // be enabled. The object parser reads the map through an XContent view without consuming its entries, so the parsed fields must
+        // be removed explicitly to satisfy the caller's check that no unknown settings remain in the map.
+        COMMON_FIELDS.forEach(serviceSettingsMap::remove);
 
-        validationException.throwIfValidationErrorsExist();
-
-        var schema = schemas.schemaFor(taskType, api);
+        var schema = schemas.schemaFor(taskType, builder.api);
         var apiServiceSettings = schema.apiServiceSettings(serviceSettingsMap, context, validationException);
 
         validationException.throwIfValidationErrorsExist();
 
         return new SageMakerServiceSettings(
-            endpointName,
-            region,
-            api,
-            targetModel,
-            targetContainerHostname,
-            inferenceComponentName,
-            batchSize,
+            builder.endpointName,
+            builder.region,
+            builder.api,
+            builder.targetModel,
+            builder.targetContainerHostname,
+            builder.inferenceComponentName,
+            builder.batchSize,
             apiServiceSettings
         );
     }
 
+    /**
+     * Applies an update request. Only {@code batch_size} is updatable: omitting it keeps the current value, an explicit {@code null}
+     * clears it and a value replaces it. Any other field (other than the credentials, which are extracted separately) is rejected.
+     */
     @Override
     public SageMakerServiceSettings updateServiceSettings(Map<String, Object> serviceSettings) {
-        var validationException = new ValidationException();
-
-        var extractedBatchSize = extractOptionalPositiveInteger(serviceSettings, BATCH_SIZE, SERVICE_SETTINGS, validationException);
+        Update update;
+        try (var xParser = XContentHelper.mapToXContentParser(XContentParserConfiguration.EMPTY, serviceSettings)) {
+            update = Update.PARSER.apply(xParser, null);
+        } catch (IOException e) {
+            throw new ElasticsearchParseException("Failed to parse SageMaker service settings update", e);
+        }
+        // TODO: remove once SageMakerService is parser-based and usesParserForServiceSettings can be enabled. The object parser does not
+        // consume the map entries, so the parsed field must be removed explicitly to satisfy the caller's check for unknown settings.
+        serviceSettings.remove(BATCH_SIZE);
 
         var updatedApiServiceSettings = this.apiServiceSettings().updateServiceSettings(serviceSettings);
 
-        validationException.throwIfValidationErrorsExist();
         return new SageMakerServiceSettings(
             this.endpointName(),
             this.region(),
@@ -229,9 +258,102 @@ public record SageMakerServiceSettings(
             this.targetModel(),
             this.targetContainerHostname(),
             this.inferenceComponentName(),
-            extractedBatchSize != null ? extractedBatchSize : this.batchSize(),
+            applyUpdate(update.batchSize, this.batchSize()),
             updatedApiServiceSettings
         );
+    }
+
+    private static ObjectParser<Builder, ConfigurationParseContext> createCommonParser() {
+        var parser = new ServiceSettingsOPBuilder<>(true, Builder::new).build();
+        parser.declareString(Builder::setEndpointName, new ParseField(ENDPOINT_NAME));
+        parser.declareString(Builder::setRegion, new ParseField(REGION));
+        parser.declareString(Builder::setApi, new ParseField(API));
+        parser.declareString(Builder::setTargetModel, new ParseField(TARGET_MODEL));
+        parser.declareString(Builder::setTargetContainerHostname, new ParseField(TARGET_CONTAINER_HOSTNAME));
+        parser.declareString(Builder::setInferenceComponentName, new ParseField(INFERENCE_COMPONENT_NAME));
+        parser.declareInt(Builder::setBatchSize, new ParseField(BATCH_SIZE));
+        return parser;
+    }
+
+    /**
+     * Accumulates the common fields and enforces the required and non-empty constraints.
+     */
+    private static class Builder {
+        private String endpointName;
+        private String region;
+        private String api;
+        private String targetModel;
+        private String targetContainerHostname;
+        private String inferenceComponentName;
+        private Integer batchSize;
+
+        private void setEndpointName(String endpointName) {
+            this.endpointName = endpointName;
+        }
+
+        private void setRegion(String region) {
+            this.region = region;
+        }
+
+        private void setApi(String api) {
+            this.api = api;
+        }
+
+        private void setTargetModel(String targetModel) {
+            this.targetModel = targetModel;
+        }
+
+        private void setTargetContainerHostname(String targetContainerHostname) {
+            this.targetContainerHostname = targetContainerHostname;
+        }
+
+        private void setInferenceComponentName(String inferenceComponentName) {
+            this.inferenceComponentName = inferenceComponentName;
+        }
+
+        private void setBatchSize(Integer batchSize) {
+            this.batchSize = batchSize;
+        }
+
+        private void validate() {
+            validateStringIsNotNullOrEmpty(endpointName, ENDPOINT_NAME);
+            validateStringIsNotNullOrEmpty(region, REGION);
+            validateStringIsNotNullOrEmpty(api, API);
+            validateOptionalStringIsNotEmpty(targetModel, TARGET_MODEL);
+            validateOptionalStringIsNotEmpty(targetContainerHostname, TARGET_CONTAINER_HOSTNAME);
+            validateOptionalStringIsNotEmpty(inferenceComponentName, INFERENCE_COMPONENT_NAME);
+            validatePositiveInteger(batchSize, BATCH_SIZE);
+        }
+
+        private static void validateOptionalStringIsNotEmpty(String value, String settingName) {
+            if (value != null) {
+                validateStringIsNotNullOrEmpty(value, settingName);
+            }
+        }
+    }
+
+    /**
+     * Parses an update request. The strict parser rejects every immutable or unknown field; the AWS credentials share the service
+     * settings block and are declared as no-ops because they are extracted by {@link AwsSecretSettings#newSecretSettings(Map)}.
+     */
+    private static class Update {
+        private static final ObjectParser<Update, Void> PARSER = createUpdateParser();
+
+        private StatefulValue<Integer> batchSize = StatefulValue.undefined();
+
+        private void setBatchSize(StatefulValue<Integer> batchSize) {
+            this.batchSize = batchSize;
+        }
+
+        private static ObjectParser<Update, Void> createUpdateParser() {
+            var parser = new UpdateServiceSettingsOPBuilder<>(Update::new).allowSecretFields(ACCESS_KEY_FIELD, SECRET_KEY_FIELD).build();
+            StatefulValue.declareNullable(parser, Update::setBatchSize, p -> {
+                var value = p.intValue();
+                validatePositiveInteger(value, BATCH_SIZE);
+                return value;
+            }, new ParseField(BATCH_SIZE), ObjectParser.ValueType.INT_OR_NULL);
+            return parser;
+        }
     }
 
     static Stream<Map.Entry<String, SettingsConfiguration>> configuration(EnumSet<TaskType> supportedTaskTypes) {

@@ -166,7 +166,7 @@ public class SageMakerModelBuilderTests extends ESTestCase {
                     "endpoint_name": "test-endpoint"
                 }
             }
-            """, ValidationException.class, "Validation Failed: 1: [service_settings] does not contain the required setting [region];");
+            """, IllegalArgumentException.class, "[service_settings] does not contain the required setting [region]");
     }
 
     public void testFromRequestWithoutApi() {
@@ -179,24 +179,20 @@ public class SageMakerModelBuilderTests extends ESTestCase {
                     "endpoint_name": "test-endpoint"
                 }
             }
-            """, ValidationException.class, "Validation Failed: 1: [service_settings] does not contain the required setting [api];");
+            """, IllegalArgumentException.class, "[service_settings] does not contain the required setting [api]");
     }
 
     public void testFromRequestWithoutEndpointName() {
-        testExceptionFromRequest(
-            """
-                {
-                    "service_settings": {
-                        "access_key": "test-access-key",
-                        "secret_key": "test-secret-key",
-                        "region": "us-east-1",
-                        "api": "test-api"
-                    }
+        testExceptionFromRequest("""
+            {
+                "service_settings": {
+                    "access_key": "test-access-key",
+                    "secret_key": "test-secret-key",
+                    "region": "us-east-1",
+                    "api": "test-api"
                 }
-                """,
-            ValidationException.class,
-            "Validation Failed: 1: [service_settings] does not contain the required setting [endpoint_name];"
-        );
+            }
+            """, IllegalArgumentException.class, "[service_settings] does not contain the required setting [endpoint_name]");
     }
 
     public void testFromRequestWithExtraServiceKeys() {

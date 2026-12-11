@@ -15,6 +15,7 @@ import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.SerializationTestUtils.TestNameIdMapper;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
@@ -22,6 +23,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
+import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
@@ -236,6 +238,51 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
         assertThat(roundTripped.output(), equalTo(output));
         assertThat(roundTripped.metadata().schema(), equalTo(schema));
         assertThat(ExternalSchema.fieldsOf(roundTripped.output()), equalTo(roundTripped.metadata().schema()));
+    }
+
+    /**
+     * {@code METADATA _file.path} puts a metadata attribute in {@code output} under the name of a real schema column. The
+     * schema slot must still carry the physical column, not the metadata attribute standing in its place: the read-back
+     * schema cannot tell the two apart, but a reader keeping the slot as attributes drops virtual ones.
+     */
+    public void testMetadataColumnDoesNotStandInForSchemaColumn() throws IOException {
+        List<DatasetField> schema = List.of(
+            datasetColumn("id", DataType.LONG, false),
+            datasetColumn(FileMetadataColumns.PATH, DataType.KEYWORD, true)
+        );
+        Attribute filePath = new ExternalMetadataAttribute(Source.EMPTY, FileMetadataColumns.PATH, DataType.KEYWORD);
+        List<Attribute> output = List.of(referenceAttribute("id", DataType.LONG), filePath);
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(schema, "csv", "s3://bucket/x.csv", null, null, Map.of(), Map.of());
+        ExternalRelation original = new ExternalRelation(
+            randomSource(),
+            metadata.location(),
+            metadata,
+            output,
+            FileList.UNRESOLVED,
+            Map.of()
+        );
+
+        ExternalRelation roundTripped = copyInstance(original, TransportVersion.current());
+
+        assertThat(roundTripped.metadata().schema(), equalTo(schema));
+        assertThat(roundTripped.output().get(1), instanceOf(ExternalMetadataAttribute.class));
+        assertThat(roundTripped.output(), equalTo(output));
+
+        BytesStreamOutput out = new BytesStreamOutput();
+        out.setTransportVersion(TransportVersion.current());
+        new PlanStreamOutput(out, configuration()).writeNamedWriteable(original);
+        StreamInput in = new NamedWriteableAwareStreamInput(out.bytes().streamInput(), getNamedWriteableRegistry());
+        in.setTransportVersion(TransportVersion.current());
+        PlanStreamInput pin = new PlanStreamInput(in, in.namedWriteableRegistry(), configuration(), new TestNameIdMapper());
+        assertThat(pin.readString(), equalTo(ExternalRelation.ENTRY.name));
+        Source.readFrom(pin);
+        pin.readString();
+        pin.readString();
+        pin.readNamedWriteableCollectionAsList(Attribute.class);
+        pin.readGenericValue();
+        pin.readGenericValue();
+        List<Attribute> slot = pin.readNamedWriteableCollectionAsList(Attribute.class);
+        assertThat(slot.get(1), instanceOf(ReferenceAttribute.class));
     }
 
     /** The declared read-instructions ride the wire on a node supporting {@code dataset_declared_schema}. */

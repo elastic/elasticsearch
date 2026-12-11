@@ -29,7 +29,7 @@ public final class PackDimsGroupingAggregatorFunction implements GroupingAggrega
     public PackDimsGroupingAggregatorFunction(List<Integer> channels, DriverContext driverContext) {
         this.channels = channels.stream().mapToInt(n -> n).toArray();
         this.driverContext = driverContext;
-        this.delegate = new DimensionValuesByteRefGroupingAggregatorFunction(channels, driverContext);
+        this.delegate = new DimensionValuesByteRefGroupingAggregatorFunction(channels, driverContext, true);
     }
 
     @Override

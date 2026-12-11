@@ -16,10 +16,12 @@ import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.SnapshotsInProgress;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.repositories.blobstore.BlobStoreRepository.RepositoryDataPublicationHandler;
 import org.elasticsearch.snapshots.SnapshotInfo;
 import org.elasticsearch.snapshots.SnapshotsServiceUtils;
 
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 /**
@@ -44,19 +46,20 @@ public final class FinalizeSnapshotContext extends DelegatingActionListener<Repo
 
     private final IndexVersion repositoryMetaVersion;
 
+    private final RepositoryDataPublicationHandler repositoryDataPublicationHandler;
+
     private final Runnable onDone;
 
     /**
-     * @param serializeProjectMetadata serialize only the project metadata of the cluster metadata
-     * @param updatedShardGenerations updated shard generations for both live and deleted indices
-     * @param repositoryStateId       the unique id identifying the state of the repository when the snapshot began
-     * @param clusterMetadata         cluster metadata
-     * @param snapshotInfo            SnapshotInfo instance to write for this snapshot
-     * @param repositoryMetaVersion   version of the updated repository metadata to write
-     * @param listener                listener to be invoked with the new {@link RepositoryData} after the snapshot has been successfully
-     *                                added to the repository
-     * @param onDone                  consumer of the new {@link SnapshotInfo} for the snapshot that is invoked after the {@code listener}
-     *                                once all cleanup operations after snapshot completion have executed
+     * @param serializeProjectMetadata         whether to serialize only the project metadata from the cluster metadata
+     * @param updatedShardGenerations          updated shard generations for both live and deleted indices
+     * @param repositoryStateId                the repository generation when the snapshot began
+     * @param clusterMetadata                  cluster metadata
+     * @param snapshotInfo                     snapshot information to write to the repository
+     * @param repositoryMetaVersion            version of the updated repository metadata to write
+     * @param repositoryDataPublicationHandler receives the new repository data when the safe generation is published
+     * @param listener                         receives the new {@link RepositoryData} after the repository write succeeds
+     * @param onDone                           runs after the {@code listener} and all post-finalization cleanup
      */
     public FinalizeSnapshotContext(
         boolean serializeProjectMetadata,
@@ -65,6 +68,7 @@ public final class FinalizeSnapshotContext extends DelegatingActionListener<Repo
         Metadata clusterMetadata,
         SnapshotInfo snapshotInfo,
         IndexVersion repositoryMetaVersion,
+        RepositoryDataPublicationHandler repositoryDataPublicationHandler,
         ActionListener<RepositoryData> listener,
         Runnable onDone
     ) {
@@ -75,6 +79,7 @@ public final class FinalizeSnapshotContext extends DelegatingActionListener<Repo
         this.clusterMetadata = clusterMetadata;
         this.snapshotInfo = snapshotInfo;
         this.repositoryMetaVersion = repositoryMetaVersion;
+        this.repositoryDataPublicationHandler = Objects.requireNonNull(repositoryDataPublicationHandler);
         this.onDone = onDone;
     }
 
@@ -96,6 +101,10 @@ public final class FinalizeSnapshotContext extends DelegatingActionListener<Repo
 
     public IndexVersion repositoryMetaVersion() {
         return repositoryMetaVersion;
+    }
+
+    public RepositoryDataPublicationHandler repositoryDataPublicationHandler() {
+        return repositoryDataPublicationHandler;
     }
 
     public Metadata clusterMetadata() {

@@ -112,6 +112,7 @@ public final class SourceOnlySnapshotRepository extends FilterRepository {
                 ),
                 finalizeSnapshotContext.snapshotInfo(),
                 finalizeSnapshotContext.repositoryMetaVersion(),
+                finalizeSnapshotContext.repositoryDataPublicationHandler(),
                 finalizeSnapshotContext,
                 finalizeSnapshotContext::onDone
             )

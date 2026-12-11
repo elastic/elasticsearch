@@ -25,6 +25,7 @@ import org.elasticsearch.repositories.Repository;
 import org.elasticsearch.repositories.RepositoryData;
 import org.elasticsearch.repositories.ShardGeneration;
 import org.elasticsearch.repositories.ShardGenerations;
+import org.elasticsearch.repositories.blobstore.BlobStoreRepository.RepositoryDataPublicationHandler;
 import org.elasticsearch.snapshots.Snapshot;
 import org.elasticsearch.snapshots.SnapshotId;
 import org.elasticsearch.snapshots.SnapshotInfo;
@@ -426,6 +427,7 @@ public class BlobStoreRepositoryReshardingTests extends IndexShardTestCase {
                         Collections.emptyMap()
                     ),
                     IndexVersion.current(),
+                    RepositoryDataPublicationHandler.NO_OP,
                     listener,
                     () -> {}
                 )

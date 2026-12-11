@@ -25,6 +25,7 @@ import org.elasticsearch.index.snapshots.IndexShardSnapshotStatus;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.indices.recovery.RecoveryState;
 import org.elasticsearch.plugins.internal.ShardGenerationSizeListener;
+import org.elasticsearch.repositories.blobstore.BlobStoreRepository.RepositoryDataPublicationHandler;
 import org.elasticsearch.snapshots.SnapshotId;
 import org.elasticsearch.snapshots.SnapshotInfo;
 import org.elasticsearch.telemetry.metric.LongWithAttributes;
@@ -201,21 +202,26 @@ public interface Repository extends LifecycleComponent {
     /**
      * Deletes snapshots
      *
-     * @param snapshotIds                  snapshot ids to delete
-     * @param repositoryDataGeneration     the generation of the {@link RepositoryData} in the repository at the start of the deletion
-     * @param minimumNodeVersion           the minimum {@link IndexVersion} across the nodes in the cluster, with which the repository
-     *                                     format must remain compatible
-     * @param repositoryDataUpdateListener listener completed when the {@link RepositoryData} is updated, or when the process fails
-     *                                     without changing the repository contents - in either case, it is now safe for the next operation
-     *                                     on this repository to proceed.
-     * @param onCompletion                 action executed on completion of the cleanup actions that follow a successful
-     *                                     {@link RepositoryData} update; not called if {@code repositoryDataUpdateListener} completes
-     *                                     exceptionally.
+     * @param snapshotIds                         snapshot ids to delete
+     * @param repositoryDataGeneration            the generation of the {@link RepositoryData} in the repository at the start of the
+     *                                            deletion
+     * @param minimumNodeVersion                  the minimum {@link IndexVersion} across the nodes in the cluster, with which the
+     *                                            repository format must remain compatible
+     * @param repositoryDataPublicationHandler    notified on the master service thread with the new repository data
+     *                                            once the safe generation is published, before the deletion is ready to release the
+     *                                            repository
+     * @param repositoryDataUpdateListener        listener completed when the {@link RepositoryData} is updated, or when the process fails
+     *                                            without changing the repository contents - in either case, it is now safe for the next
+     *                                            operation on this repository to proceed.
+     * @param onCompletion                        action executed on completion of the cleanup actions that follow a successful
+     *                                            {@link RepositoryData} update; not called if {@code repositoryDataUpdateListener}
+     *                                            completes exceptionally.
      */
     void deleteSnapshots(
         Set<SnapshotId> snapshotIds,
         long repositoryDataGeneration,
         IndexVersion minimumNodeVersion,
+        RepositoryDataPublicationHandler repositoryDataPublicationHandler,
         ActionListener<RepositoryData> repositoryDataUpdateListener,
         Runnable onCompletion
     );

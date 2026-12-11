@@ -90,6 +90,13 @@ You can set the following index privilege settings in `elasticsearch.yml`. For m
 `xpack.security.authz.index_privileges.cache.size` {applies_to}`stack: ga 9.7`
 :   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) The maximum memory usage of the cache of resolved index privileges. Each distinct set of index privileges granted by a role (or by the role descriptors of an API key) is compiled into an automaton, which can be CPU intensive, and the result is cached. Accepts either a percentage of the node’s JVM heap memory or a [byte size value](/reference/elasticsearch/rest-apis/api-conventions.md#byte-units). When the configured value is exceeded, the least recently used entries are evicted. Defaults to `5%`.
 
+### Snapshot restore settings [security-snapshot-restore-settings]
+
+You can set the following setting in `elasticsearch.yml`. Set it to the same value on every master-eligible node.
+
+`xpack.security.authz.restore_security_feature_state.require_manage_security` {applies_to}`stack: ga 9.7` {applies_to}`serverless: unavailable`
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) If `true`, a [snapshot restore](docs-content://deploy-manage/tools/snapshot-and-restore/restore-snapshot.md) that includes the `security` feature state requires the [`manage_security` cluster privilege](/reference/elasticsearch/security-privileges.md#privileges-list-cluster). This applies when `feature_states` includes `security`, or when `include_global_state` is `true` and `feature_states` is not set. If `false`, such a restore by a user without `manage_security` succeeds but returns a deprecation warning. Defaults to `false`.
+
 
 ### Document and field level security settings [field-document-security-settings]
 

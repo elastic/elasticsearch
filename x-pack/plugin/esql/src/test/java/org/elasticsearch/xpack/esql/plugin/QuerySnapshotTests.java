@@ -22,12 +22,7 @@ import org.elasticsearch.action.search.TransportClosePointInTimeAction;
 import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
 import org.elasticsearch.action.search.TransportRenewPointInTimeAction;
 import org.elasticsearch.action.support.PlainActionFuture;
-import org.elasticsearch.action.support.replication.ClusterStateCreationUtils;
 import org.elasticsearch.client.internal.Client;
-import org.elasticsearch.cluster.ProjectState;
-import org.elasticsearch.cluster.node.DiscoveryNode;
-import org.elasticsearch.cluster.routing.IndexShardRoutingTable;
-import org.elasticsearch.cluster.routing.ShardRoutingState;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
@@ -35,6 +30,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.Index;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.tasks.CancellableTask;
@@ -43,9 +39,15 @@ import org.elasticsearch.tasks.TaskCancelHelper;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.test.client.NoOpClient;
 import org.elasticsearch.transport.AbstractTransportRequest;
-import org.elasticsearch.xpack.esql.plugin.DataNodeRequestSender.TargetShards;
+import org.elasticsearch.xpack.esql.EsqlTestUtils;
+import org.elasticsearch.xpack.esql.TestAnalyzer;
+import org.elasticsearch.xpack.esql.index.EsIndex;
+import org.elasticsearch.xpack.esql.index.IndexProperties;
+import org.elasticsearch.xpack.esql.optimizer.TestPlannerOptimizer;
+import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -53,107 +55,71 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
-import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.nullValue;
 
 /**
- * Where a query's snapshot reads each shard of its point in time.
+ * How a query's snapshot splits its readers by cluster, and how it is renewed and closed.
  */
 public class QuerySnapshotTests extends ESTestCase {
 
     /**
-     * One index with one shard, on a primary and two replicas.
+     * Each cluster's coordinator gets the readers of its own shards.
      */
-    private final ProjectState project = ClusterStateCreationUtils.state(
-        "idx",
-        true,
-        ShardRoutingState.STARTED,
-        ShardRoutingState.STARTED,
-        ShardRoutingState.STARTED
-    ).projectState();
-    private final IndexShardRoutingTable routing = project.routingTable().index("idx").shard(0);
-    private final ShardId shard = routing.shardId();
-
-    /**
-     * A writable shard's reader is bound to the copy that holds it, so the shard is read there only.
-     */
-    public void testWritableShardIsReadWhereItsReaderIs() {
-        DiscoveryNode holder = copy(1);
-        QuerySnapshot snapshot = snapshot(Map.of(shard, reader(holder, null)));
-        assertFalse(snapshot.reproducible(shard));
-        TargetShards targets = snapshot.targetShards(project);
-        assertThat(targets.getShard(shard).remainingNodes(), equalTo(List.of(holder)));
-        assertThat("each read adds its own", targets.getShard(shard).aliasFilter(), nullValue());
+    public void testReadersOfEachCluster() {
+        ShardId local = new ShardId(new Index("local", "uuid-1"), 0);
+        ShardId remote = new ShardId(new Index("remote", "uuid-2"), 0);
+        SearchContextIdForNode localReader = new SearchContextIdForNode(null, "node-1", new ShardSearchContextId("session", 1));
+        SearchContextIdForNode remoteReader = new SearchContextIdForNode("cluster-a", "node-2", new ShardSearchContextId("session", 2));
+        QuerySnapshot snapshot = snapshot(Map.of(local, localReader, remote, remoteReader));
+        assertThat(snapshot.readers("").readers(), equalTo(Map.of(local, localReader)));
+        assertThat(snapshot.readers("cluster-a").readers(), equalTo(Map.of(remote, remoteReader)));
+        assertThat(snapshot.readers("cluster-b").readers(), equalTo(Map.of()));
     }
 
     /**
-     * Any copy can reopen a reader with a searcher id, so the shard is read where the reader is first, then on the others.
+     * A cluster the point in time skipped has no readers, so it reads its latest version as it would without a snapshot.
      */
-    public void testReproducibleShardIsReadOnAnyCopyItsReaderFirst() {
-        DiscoveryNode holder = copy(2);
-        QuerySnapshot snapshot = snapshot(Map.of(shard, reader(holder, "commit")));
-        assertTrue(snapshot.reproducible(shard));
-        List<DiscoveryNode> nodes = snapshot.targetShards(project).getShard(shard).remainingNodes();
-        assertThat(nodes.getFirst(), equalTo(holder));
-        assertThat(nodes, containsInAnyOrder(copy(0), copy(1), copy(2)));
+    public void testSkippedClusterHasNoReaders() {
+        ShardId local = new ShardId(new Index("local", "uuid-1"), 0);
+        SearchContextIdForNode reader = new SearchContextIdForNode(null, "node-1", new ShardSearchContextId("session", 1));
+        QuerySnapshot snapshot = new QuerySnapshot(new BytesArray("pit"), Map.of(local, reader), Set.of("cluster-a"), () -> () -> {});
+        assertThat(snapshot.readers("cluster-a"), nullValue());
+        assertThat(snapshot.readers("").readers(), equalTo(Map.of(local, reader)));
     }
 
     /**
-     * A reproducible shard falls back to initializing copies too, as a search on a point in time does.
+     * Only plans that read their indices in more than one execution take a snapshot. The IN subqueries, which the test analyzer
+     * doesn't resolve, are covered by {@code QuerySnapshotExecutionsIT}.
      */
-    public void testFallsBackToInitializingCopies() {
-        ProjectState initializing = ClusterStateCreationUtils.state(
-            "idx",
-            true,
-            ShardRoutingState.STARTED,
-            ShardRoutingState.STARTED,
-            ShardRoutingState.INITIALIZING
-        ).projectState();
-        IndexShardRoutingTable copies = initializing.routingTable().index("idx").shard(0);
-        DiscoveryNode holder = initializing.cluster().nodes().get(copies.primaryShard().currentNodeId());
-        QuerySnapshot snapshot = snapshot(Map.of(copies.shardId(), reader(holder, "commit")));
-        List<DiscoveryNode> nodes = snapshot.targetShards(initializing).getShard(copies.shardId()).remainingNodes();
-        DiscoveryNode started = null;
-        DiscoveryNode recovering = null;
-        for (int c = 0; c < copies.size(); c++) {
-            var copy = copies.shard(c);
-            DiscoveryNode node = initializing.cluster().nodes().get(copy.currentNodeId());
-            if (copy.primary() == false && copy.started()) {
-                started = node;
-            } else if (copy.initializing()) {
-                recovering = node;
-            }
-        }
-        assertThat("the holder, then the started copies, then the initializing ones", nodes, equalTo(List.of(holder, started, recovering)));
+    public void testNeededByPlansThatReadTheirIndicesMoreThanOnce() {
+        TransportVersion current = TransportVersion.current();
+        assertTrue(QuerySnapshots.needed(optimized("FROM employees | INLINE STATS m = MAX(salary) | LIMIT 10"), current));
+        assertFalse(QuerySnapshots.needed(optimized("FROM employees | STATS m = MAX(salary) | LIMIT 10"), current));
     }
 
     /**
-     * The counts are those of the point in time, which only covers the shards it targeted.
+     * A query with a node that can't read a snapshot takes none.
      */
-    public void testCountsAreThoseOfThePointInTime() {
-        TargetShards targets = new QuerySnapshot(new BytesArray("pit"), Map.of(shard, reader(copy(0), null)), 4, 3, () -> () -> {})
-            .targetShards(project);
-        assertThat(targets.totalShards(), equalTo(4));
-        assertThat(targets.skippedShards(), equalTo(3));
+    public void testNotNeededWhenANodeCantReadASnapshot() {
+        LogicalPlan plan = optimized("FROM employees | INLINE STATS m = MAX(salary) | LIMIT 10");
+        assertTrue(QuerySnapshots.needed(plan, TransportVersion.current()));
+        assertFalse(QuerySnapshots.needed(plan, TransportVersionUtils.getPreviousVersion(DataNodeRequest.ESQL_QUERY_SNAPSHOT)));
     }
 
     /**
-     * A shard of an index deleted since the point in time opened has no copy to read, even if its holder is still there.
+     * Plans {@code query} on {@code employees}, a local index of the same name.
      */
-    public void testShardOfADeletedIndexHasNoCopy() {
-        ShardId deleted = new ShardId(new Index("deleted", "uuid"), 0);
-        TargetShards targets = snapshot(Map.of(deleted, reader(copy(0), null))).targetShards(project);
-        assertThat(targets.getShard(deleted).remainingNodes(), equalTo(List.of()));
-    }
-
-    /**
-     * The sender takes the nodes out of a shard's list as it tries them, so each caller gets its own lists.
-     */
-    public void testEachCallerGetsItsOwnTargets() {
-        QuerySnapshot snapshot = snapshot(Map.of(shard, reader(copy(0), "commit")));
-        snapshot.targetShards(project).getShard(shard).remainingNodes().clear();
-        assertThat(snapshot.targetShards(project).getShard(shard).remainingNodes().size(), equalTo(3));
+    private static LogicalPlan optimized(String query) {
+        EsIndex employees = new EsIndex(
+            "employees",
+            EsqlTestUtils.loadMapping("mapping-basic.json"),
+            Map.of("employees", new IndexProperties(IndexMode.STANDARD, 1)),
+            Map.of("", List.of("employees")),
+            Map.of("", List.of("employees"))
+        );
+        TestAnalyzer analyzer = EsqlTestUtils.analyzer().addIndex(employees);
+        return new TestPlannerOptimizer(EsqlTestUtils.TEST_CFG, analyzer.buildAnalyzer()).logicalPlan(query);
     }
 
     public void testClosesOnce() {
@@ -264,18 +230,6 @@ public class QuerySnapshotTests extends ESTestCase {
         assertThat(renewals.get(), equalTo(2));
     }
 
-    private DiscoveryNode copy(int i) {
-        List<DiscoveryNode> nodes = new ArrayList<>();
-        for (int c = 0; c < routing.size(); c++) {
-            nodes.add(project.cluster().nodes().get(routing.shard(c).currentNodeId()));
-        }
-        return nodes.get(i);
-    }
-
-    private static SearchContextIdForNode reader(DiscoveryNode node, String searcherId) {
-        return new SearchContextIdForNode(null, node.getId(), new ShardSearchContextId("session", randomNonNegativeLong(), searcherId));
-    }
-
     private static final class QueryRequest extends AbstractTransportRequest {
         @Override
         public Task createTask(long id, String type, String action, TaskId parentTaskId, Map<String, String> headers) {
@@ -284,6 +238,6 @@ public class QuerySnapshotTests extends ESTestCase {
     }
 
     private static QuerySnapshot snapshot(Map<ShardId, SearchContextIdForNode> shards) {
-        return new QuerySnapshot(new BytesArray("pit"), shards, shards.size(), 0, () -> () -> {});
+        return new QuerySnapshot(new BytesArray("pit"), shards, Set.of(), () -> () -> {});
     }
 }

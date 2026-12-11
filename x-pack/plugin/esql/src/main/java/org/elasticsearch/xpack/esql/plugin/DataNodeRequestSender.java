@@ -19,6 +19,7 @@ import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.action.support.TransportActions;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateObserver;
+import org.elasticsearch.cluster.ProjectState;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
@@ -47,6 +48,7 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.node.NodeClosedException;
 import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.search.internal.AliasFilter;
+import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.threadpool.Scheduler;
@@ -129,6 +131,8 @@ abstract class DataNodeRequestSender {
     private final OriginalIndices originalIndices;
     private final QueryBuilder requestFilter;
     private final SliceSelection slices;
+    @Nullable
+    private final SnapshotReaders snapshot;
 
     private final boolean allowPartialResults;
     private final Semaphore concurrentRequests;
@@ -206,6 +210,7 @@ abstract class DataNodeRequestSender {
         OriginalIndices originalIndices,
         QueryBuilder requestFilter,
         SliceSelection slices,
+        @Nullable SnapshotReaders snapshot,
         String clusterAlias,
         boolean allowPartialResults,
         int concurrentRequests,
@@ -225,6 +230,7 @@ abstract class DataNodeRequestSender {
         this.originalIndices = originalIndices;
         this.requestFilter = requestFilter;
         this.slices = slices;
+        this.snapshot = snapshot;
         this.clusterAlias = clusterAlias;
         this.allowPartialResults = allowPartialResults;
         this.concurrentRequests = concurrentRequests > 0 ? new Semaphore(concurrentRequests) : null;
@@ -446,7 +452,7 @@ abstract class DataNodeRequestSender {
         if (toResolve.isEmpty()) {
             return;
         }
-        final Map<ShardId, List<ShardCopy>> resolved = resolveShards(toResolve).copies();
+        final Map<ShardId, List<ShardCopy>> resolved = resolveRetries(toResolve).copies();
         boolean charged = false;
         for (ShardId shardId : toResolve) {
             final List<ShardCopy> copies = resolved.get(shardId);
@@ -502,7 +508,7 @@ abstract class DataNodeRequestSender {
             return null;
         }
         final boolean budgetLeft = remainingUnavailableShardResolutionAttempts.get() > 0;
-        final ResolvedShards resolved = resolveShards(pendingRetries);
+        final ResolvedShards resolved = resolveRetries(pendingRetries);
         final long now = threadPool.relativeTimeInMillis();
         boolean charged = false;
         for (ShardId shardId : pendingRetries) {
@@ -937,8 +943,13 @@ abstract class DataNodeRequestSender {
         ShardId shardId,
         List<DiscoveryNode> remainingNodes,
         AliasFilter aliasFilter,
-        SplitShardCountSummary splitShardCountSummary
-    ) {}
+        SplitShardCountSummary splitShardCountSummary,
+        @Nullable ShardSearchContextId readerId
+    ) {
+        TargetShard(ShardId shardId, List<DiscoveryNode> remainingNodes, AliasFilter aliasFilter, SplitShardCountSummary summary) {
+            this(shardId, remainingNodes, aliasFilter, summary, null);
+        }
+    }
 
     record NodeRequest(DiscoveryNode node, List<DataNodeRequest.Shard> shards, Map<Index, AliasFilter> aliasFilters) {}
 
@@ -1085,7 +1096,7 @@ abstract class DataNodeRequestSender {
                 DiscoveryNode node = nodesIt.next();
                 List<DataNodeRequest.Shard> pendingRequest = nodeToShardMetadata.get(node);
                 if (pendingRequest != null) {
-                    pendingRequest.add(new DataNodeRequest.Shard(shard.shardId, shard.splitShardCountSummary));
+                    pendingRequest.add(new DataNodeRequest.Shard(shard.shardId, shard.splitShardCountSummary, shard.readerId));
                     nodesIt.remove();
                     shardsIt.remove();
                     break;
@@ -1094,7 +1105,7 @@ abstract class DataNodeRequestSender {
                 if (concurrentRequests == null || concurrentRequests.tryAcquire()) {
                     if (nodePermits.computeIfAbsent(node, n -> new Semaphore(1)).tryAcquire()) {
                         pendingRequest = new ArrayList<>();
-                        pendingRequest.add(new DataNodeRequest.Shard(shard.shardId, shard.splitShardCountSummary));
+                        pendingRequest.add(new DataNodeRequest.Shard(shard.shardId, shard.splitShardCountSummary, shard.readerId));
                         nodeToShardMetadata.put(node, pendingRequest);
 
                         nodesIt.remove();
@@ -1125,39 +1136,69 @@ abstract class DataNodeRequestSender {
     }
 
     /**
+     * The shards of {@code concreteIndices} that {@code resp} lists. With a snapshot, each is read from its reader, and a shard
+     * the snapshot doesn't hold is skipped.
+     */
+    TargetShards targetShards(Set<String> concreteIndices, SearchShardsResponse resp) {
+        ProjectState project = snapshot == null ? null : clusterService.state().projectState(projectId);
+        Map<String, DiscoveryNode> nodes = newHashMap(resp.getNodes().size());
+        for (DiscoveryNode node : resp.getNodes()) {
+            nodes.put(node.getId(), node);
+        }
+        int totalShards = resp.getNumSkippedShards();
+        int skippedShards = resp.getNumSkippedShards();
+        Map<ShardId, TargetShard> shards = newHashMap(resp.getGroups().size());
+        for (SearchShardsGroup group : resp.getGroups()) {
+            var shardId = group.shardId();
+            if (concreteIndices.contains(shardId.getIndexName()) == false) {
+                continue;
+            }
+            totalShards++;
+            if (group.skipped()) {
+                skippedShards++;
+                continue;
+            }
+            AliasFilter aliasFilter = resp.getAliasFilters().get(shardId.getIndex().getUUID());
+            if (snapshot != null) {
+                if (snapshot.holds(shardId) == false) {
+                    // created after the snapshot, or skipped by its can_match
+                    skippedShards++;
+                    continue;
+                }
+                // no reader: the shard failed when the snapshot was taken
+                ShardSearchContextId readerId = snapshot.readerId(shardId);
+                List<DiscoveryNode> copies = snapshot.copies(project, shardId);
+                shards.put(shardId, new TargetShard(shardId, copies, aliasFilter, group.splitShardCountSummary(), readerId));
+                continue;
+            }
+            List<DiscoveryNode> allocatedNodes = new ArrayList<>(group.allocatedNodes().size());
+            for (String n : group.allocatedNodes()) {
+                allocatedNodes.add(nodes.get(n));
+            }
+            shards.put(shardId, new TargetShard(shardId, allocatedNodes, aliasFilter, group.splitShardCountSummary()));
+        }
+        if (snapshot != null) {
+            // the shards of an index deleted since the snapshot fail rather than vanish
+            for (ShardId shardId : snapshot.readers().keySet()) {
+                if (concreteIndices.contains(shardId.getIndexName())
+                    && shards.containsKey(shardId) == false
+                    && project.metadata().index(shardId.getIndex()) == null) {
+                    totalShards++;
+                    shards.put(shardId, new TargetShard(shardId, new ArrayList<>(), null, SplitShardCountSummary.IRRELEVANT));
+                }
+            }
+        }
+        return new TargetShards(shards, totalShards, skippedShards);
+    }
+
+    /**
      * Performs can_match and find the target nodes for the given target indices and filter.
      * <p>
      * Ideally, the search_shards API should be called before the field-caps API; however, this can lead
      * to a situation where the column structure (i.e., matched data types) differs depending on the query.
      */
     void searchShards(Set<String> concreteIndices, ActionListener<TargetShards> listener) {
-        ActionListener<SearchShardsResponse> searchShardsListener = listener.map(resp -> {
-            Map<String, DiscoveryNode> nodes = newHashMap(resp.getNodes().size());
-            for (DiscoveryNode node : resp.getNodes()) {
-                nodes.put(node.getId(), node);
-            }
-            int totalShards = resp.getNumSkippedShards();
-            int skippedShards = resp.getNumSkippedShards();
-            Map<ShardId, TargetShard> shards = newHashMap(resp.getGroups().size());
-            for (SearchShardsGroup group : resp.getGroups()) {
-                var shardId = group.shardId();
-                if (concreteIndices.contains(shardId.getIndexName()) == false) {
-                    continue;
-                }
-                totalShards++;
-                if (group.skipped()) {
-                    skippedShards++;
-                    continue;
-                }
-                List<DiscoveryNode> allocatedNodes = new ArrayList<>(group.allocatedNodes().size());
-                for (String n : group.allocatedNodes()) {
-                    allocatedNodes.add(nodes.get(n));
-                }
-                AliasFilter aliasFilter = resp.getAliasFilters().get(shardId.getIndex().getUUID());
-                shards.put(shardId, new TargetShard(shardId, allocatedNodes, aliasFilter, group.splitShardCountSummary()));
-            }
-            return new TargetShards(shards, totalShards, skippedShards);
-        });
+        ActionListener<SearchShardsResponse> searchShardsListener = listener.map(resp -> targetShards(concreteIndices, resp));
         transportService.sendChildRequest(
             transportService.getLocalNode(),
             EsqlSearchShardsAction.TYPE.name(),
@@ -1178,7 +1219,8 @@ abstract class DataNodeRequestSender {
         return new SearchShardsRequest(
             originalIndices.indices(),
             originalIndices.indicesOptions(),
-            requestFilter,
+            // the can_match of a snapshot ran when it was taken, on the readers
+            snapshot == null ? requestFilter : null,
             routeBySlice ? slices.toRouting() : null,
             routeBySlice,
             null,
@@ -1210,6 +1252,19 @@ abstract class DataNodeRequestSender {
     ResolvedShards resolveShards(Set<ShardId> shardIds) {
         ClusterState state = clusterService.state();
         return new ResolvedShards(state, resolve(state, projectId, shardIds));
+    }
+
+    /**
+     * {@link #resolveShards}, without other copies of a snapshot's shard that can't reopen its reader.
+     */
+    private ResolvedShards resolveRetries(Set<ShardId> shardIds) {
+        ResolvedShards resolved = resolveShards(shardIds);
+        if (snapshot == null) {
+            return resolved;
+        }
+        Map<ShardId, List<ShardCopy>> copies = new HashMap<>(resolved.copies());
+        copies.keySet().removeIf(shardId -> snapshot.reproducible(shardId) == false);
+        return new ResolvedShards(resolved.state(), copies);
     }
 
     /**

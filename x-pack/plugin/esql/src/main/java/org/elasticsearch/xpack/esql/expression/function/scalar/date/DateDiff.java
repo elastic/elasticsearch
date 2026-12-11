@@ -15,6 +15,7 @@ import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.common.time.DateUtils;
 import org.elasticsearch.compute.ann.Evaluator;
 import org.elasticsearch.compute.ann.Fixed;
+import org.elasticsearch.compute.expression.ConstantEvaluators;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.xpack.esql.core.InvalidArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
@@ -308,6 +309,10 @@ public class DateDiff extends EsqlConfigurationFunction implements AnyNullIsNull
 
     @Override
     public ExpressionEvaluator.Factory toEvaluator(ToEvaluator toEvaluator) {
+        if (startTimestamp.dataType() == DataType.NULL || endTimestamp.dataType() == DataType.NULL) {
+            // The result is null, but the optimizer does not fold every NULL-typed argument away before planning.
+            return ConstantEvaluators.CONSTANT_NULL_FACTORY;
+        }
         ZoneId zoneId = QuerySettings.TIME_ZONE.get(configuration().resolvedSettings());
         if (startTimestamp.dataType() == DATETIME && endTimestamp.dataType() == DATETIME) {
             return toEvaluator(toEvaluator, DateDiffConstantMillisEvaluator.Factory::new, DateDiffMillisEvaluator.Factory::new, zoneId);

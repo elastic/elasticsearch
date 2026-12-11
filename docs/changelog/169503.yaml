@@ -1,0 +1,7 @@
+area: Mapping
+issues:
+ - 169376
+ - 169498
+pr: 169503
+summary: "Fix intervals prefix on `index_prefixes` fields: count chars, not bytes, expand prefixes longer than `max_chars` up to the max clause count instead of 128, and match prefixes shorter than `min_chars` correctly"
+type: bug

@@ -89,6 +89,8 @@ import org.elasticsearch.index.fielddata.LeafFieldData;
 import org.elasticsearch.index.fielddata.SortableBinaryDocValues;
 import org.elasticsearch.index.fieldvisitor.StoredFieldLoader;
 import org.elasticsearch.index.mapper.TextFieldMapper.TextFieldType;
+import org.elasticsearch.index.query.IntervalQueryBuilder;
+import org.elasticsearch.index.query.IntervalsSourceProvider;
 import org.elasticsearch.index.query.MatchPhrasePrefixQueryBuilder;
 import org.elasticsearch.index.query.MatchPhraseQueryBuilder;
 import org.elasticsearch.index.query.SearchExecutionContext;
@@ -2145,6 +2147,48 @@ public class TextFieldMapperTests extends MapperTestCase {
             })));
             assertThat(e.getMessage(), containsString("Cannot set index_prefixes on unindexed field [field]"));
         }
+    }
+
+    /**
+     * An intervals prefix shorter than min_chars must find tokens of every length, including those shorter than
+     * min_chars, must not expand to every token on the parent field, and must match the prefix literally.
+     */
+    public void testPrefixIntervalsWithIndexPrefixes() throws IOException {
+        MapperService mapperService = createMapperService(fieldMapping(b -> {
+            b.field("type", "text");
+            b.field("analyzer", "keyword");
+            b.startObject("index_prefixes").field("min_chars", 3).field("max_chars", 3).endObject();
+        }));
+        // more tokens starting with "abc" than a single prefix may expand to
+        int numAbc = IndexSearcher.getMaxClauseCount() + 1;
+        withLuceneIndex(mapperService, iw -> {
+            for (int i = 0; i < numAbc; i++) {
+                String value = "abc" + i;
+                iw.addDocument(mapperService.documentMapper().parse(source(b -> b.field("field", value))).rootDoc());
+            }
+            iw.addDocument(mapperService.documentMapper().parse(source(b -> b.field("field", "ab"))).rootDoc());
+            for (String value : List.of("a?c", "a*c", "a\\c")) {
+                iw.addDocument(mapperService.documentMapper().parse(source(b -> b.field("field", value))).rootDoc());
+            }
+            iw.forceMerge(1);
+        }, reader -> {
+            IndexSearcher searcher = newSearcher(reader);
+            SearchExecutionContext context = createSearchExecutionContext(mapperService, searcher);
+            assertEquals(
+                numAbc + 4,
+                searcher.count(new IntervalQueryBuilder("field", new IntervalsSourceProvider.Prefix("a", null, null)).toQuery(context))
+            );
+            // literal ?, * and \ are not wildcard syntax
+            for (String prefix : List.of("a?", "a*", "a\\")) {
+                assertEquals(
+                    prefix,
+                    1,
+                    searcher.count(
+                        new IntervalQueryBuilder("field", new IntervalsSourceProvider.Prefix(prefix, null, null)).toQuery(context)
+                    )
+                );
+            }
+        });
     }
 
     public void testFastPhrasePrefixes() throws IOException {

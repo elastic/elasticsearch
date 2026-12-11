@@ -34,10 +34,11 @@ import static org.elasticsearch.xpack.kql.parser.KqlParsingContext.isDateField;
 import static org.elasticsearch.xpack.kql.parser.KqlParsingContext.isKeywordField;
 import static org.elasticsearch.xpack.kql.parser.KqlParsingContext.isRuntimeField;
 import static org.elasticsearch.xpack.kql.parser.KqlParsingContext.isSearchableField;
-import static org.elasticsearch.xpack.kql.parser.ParserUtils.escapeLuceneQueryString;
 import static org.elasticsearch.xpack.kql.parser.ParserUtils.extractText;
+import static org.elasticsearch.xpack.kql.parser.ParserUtils.extractWildcardPattern;
 import static org.elasticsearch.xpack.kql.parser.ParserUtils.hasWildcard;
 import static org.elasticsearch.xpack.kql.parser.ParserUtils.typedParsing;
+import static org.elasticsearch.xpack.kql.parser.ParserUtils.wildcardPatternToQueryString;
 
 class KqlAstBuilder extends KqlBaseBaseVisitor<QueryBuilder> {
     private final KqlParsingContext kqlParsingContext;
@@ -182,8 +183,9 @@ class KqlAstBuilder extends KqlBaseBaseVisitor<QueryBuilder> {
 
     @Override
     public QueryBuilder visitFieldLessQuery(KqlBaseParser.FieldLessQueryContext ctx) {
-        String queryText = extractText(ctx.fieldQueryValue());
         boolean hasWildcard = hasWildcard(ctx.fieldQueryValue());
+        // With wildcards, the text is a wildcard pattern where the literal * are escaped.
+        String queryText = hasWildcard ? extractWildcardPattern(ctx.fieldQueryValue()) : extractText(ctx.fieldQueryValue());
         boolean isPhraseMatch = ctx.fieldQueryValue().fieldQueryValueLiteral().QUOTED_STRING() != null;
 
         if (kqlParsingContext.caseInsensitive() && isPhraseMatch == false) {
@@ -203,7 +205,7 @@ class KqlAstBuilder extends KqlBaseBaseVisitor<QueryBuilder> {
 
         if (hasWildcard) {
             // Wildcard queries are using a query_string query
-            QueryStringQueryBuilder queryString = QueryBuilders.queryStringQuery(escapeLuceneQueryString(queryText, true));
+            QueryStringQueryBuilder queryString = QueryBuilders.queryStringQuery(wildcardPatternToQueryString(queryText));
             if (kqlParsingContext.defaultField() != null) {
                 queryString.defaultField(kqlParsingContext.defaultField());
             }
@@ -267,8 +269,11 @@ class KqlAstBuilder extends KqlBaseBaseVisitor<QueryBuilder> {
             assert fieldQueryValueCtx.fieldQueryValueLiteral() != null;
 
             BoolQueryBuilder boolQueryBuilder = QueryBuilders.boolQuery();
-            String queryText = extractText(fieldQueryValueCtx.fieldQueryValueLiteral());
             boolean hasWildcard = hasWildcard(fieldQueryValueCtx);
+            // With wildcards, the text is a wildcard pattern where the literal * are escaped.
+            String queryText = hasWildcard
+                ? extractWildcardPattern(fieldQueryValueCtx.fieldQueryValueLiteral())
+                : extractText(fieldQueryValueCtx.fieldQueryValueLiteral());
             boolean isPhraseMatch = fieldQueryValueCtx.fieldQueryValueLiteral().QUOTED_STRING() != null;
 
             withFields(fieldNameCtx, fieldQueryApplier(queryText, hasWildcard, isPhraseMatch, boolQueryBuilder::should));
@@ -289,7 +294,7 @@ class KqlAstBuilder extends KqlBaseBaseVisitor<QueryBuilder> {
             if (hasWildcard && isKeywordField(mappedFieldType)) {
                 fieldQuery = QueryBuilders.wildcardQuery(fieldName, queryText).caseInsensitive(kqlParsingContext.caseInsensitive());
             } else if (hasWildcard) {
-                fieldQuery = QueryBuilders.queryStringQuery(escapeLuceneQueryString(queryText, true)).field(fieldName);
+                fieldQuery = QueryBuilders.queryStringQuery(wildcardPatternToQueryString(queryText)).field(fieldName);
             } else if (isDateField(mappedFieldType)) {
                 RangeQueryBuilder rangeFieldQuery = QueryBuilders.rangeQuery(fieldName).gte(queryText).lte(queryText);
                 if (kqlParsingContext.timeZone() != null) {

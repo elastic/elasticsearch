@@ -319,6 +319,7 @@ public abstract class AbstractFileWatchingService extends AbstractLifecycleCompo
             } catch (IOException e) {
                 logger.warn("encountered exception while closing watch service", e);
             } catch (InterruptedException interruptedException) {
+                Thread.currentThread().interrupt();
                 logger.info("interrupted while closing the watch service", interruptedException);
             } finally {
                 watcherThread = null;

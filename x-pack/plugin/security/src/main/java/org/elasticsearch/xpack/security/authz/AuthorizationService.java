@@ -506,7 +506,7 @@ public class AuthorizationService {
             final ActionListener<AuthorizationResult> clusterAuthzListener = wrapPreservingContext(
                 new AuthorizationResultListener<>(result -> {
                     securityContext.putIndicesAccessControl(allowAll());
-                    runRequestInterceptors(requestInfo, authzInfo, authzEngine, listener);
+                    listener.onResponse(null);
                 }, listener::onFailure, requestInfo, requestId, authzInfo),
                 threadContext
             );

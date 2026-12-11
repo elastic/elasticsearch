@@ -14,7 +14,7 @@ import org.elasticsearch.xpack.core.security.action.role.DeleteRoleRequestBuilde
 import org.elasticsearch.xpack.core.security.action.role.GetRolesRequestBuilder;
 import org.elasticsearch.xpack.core.security.authc.support.Hasher;
 import org.elasticsearch.xpack.core.security.authc.support.UsernamePasswordToken;
-import org.elasticsearch.xpack.security.authz.interceptor.RestoreSnapshotRequestInterceptor;
+import org.elasticsearch.xpack.security.authz.RestoreSecurityFeatureStateAuthorizer;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 
@@ -70,7 +70,7 @@ public class RestoreSecurityFeatureStateIntegTests extends AbstractPrivilegeTest
         return Settings.builder()
             .put(super.nodeSettings())
             .put("path.repo", repositoryLocation)
-            .put(RestoreSnapshotRequestInterceptor.REQUIRE_MANAGE_SECURITY_SETTING.getKey(), true)
+            .put(RestoreSecurityFeatureStateAuthorizer.REQUIRE_MANAGE_SECURITY_SETTING.getKey(), true)
             .build();
     }
 

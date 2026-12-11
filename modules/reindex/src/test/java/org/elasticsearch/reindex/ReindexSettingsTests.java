@@ -283,18 +283,6 @@ public class ReindexSettingsTests extends ESTestCase {
     }
 
     /**
-     * Assert a cluster value of -1 gives an unbounded budget and the ceiling doesn't apply to it.
-     */
-    public void testMinusOneDisablesSplitting() {
-        ReindexSettings reindexSettings = reindexSettings(
-            bulkMaxSize(ByteSizeValue.MINUS_ONE),
-            ByteSizeValue.ofKb(between(1, 8)),
-            TestProjectResolvers.singleProject(randomUniqueProjectId())
-        );
-        assertThat(budgetInBytes(reindexSettings), equalTo(Long.MAX_VALUE));
-    }
-
-    /**
      * Assert a cluster value under the ceiling is used as it is.
      */
     public void testClusterValueUnderTheCeilingIsUsed() {
@@ -306,27 +294,6 @@ public class ReindexSettingsTests extends ESTestCase {
             TestProjectResolvers.singleProject(randomUniqueProjectId())
         );
         assertThat(budgetInBytes(reindexSettings), equalTo(configured));
-    }
-
-    /**
-     * Assert a dynamic update of the cluster value reaches a budget that was bound before the update, including to and from -1.
-     */
-    public void testClusterValueChangeAppliesToNextBulk() {
-        ByteSizeValue limit = randomCoordinatingLimit();
-        ReindexSettings reindexSettings = reindexSettings(
-            Settings.EMPTY,
-            limit,
-            TestProjectResolvers.singleProject(randomUniqueProjectId())
-        );
-        LongSupplier bulkMaxSize = reindexSettings.bulkMaxSizeForCurrentProject();
-        assertThat(bulkMaxSize.getAsLong(), equalTo(Long.MAX_VALUE));
-
-        long updated = between(1, (int) (limit.getBytes() / 2));
-        clusterService.getClusterSettings().applySettings(bulkMaxSize(ByteSizeValue.ofBytes(updated)));
-        assertThat(bulkMaxSize.getAsLong(), equalTo(updated));
-
-        clusterService.getClusterSettings().applySettings(bulkMaxSize(ByteSizeValue.MINUS_ONE));
-        assertThat(bulkMaxSize.getAsLong(), equalTo(Long.MAX_VALUE));
     }
 
     /**

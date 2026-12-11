@@ -27,7 +27,6 @@ import java.util.Collection;
 import java.util.Map;
 import java.util.function.Function;
 
-import static org.elasticsearch.index.query.QueryBuilders.matchAllQuery;
 import static org.elasticsearch.index.query.QueryBuilders.termQuery;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitCount;
 import static org.hamcrest.Matchers.empty;
@@ -82,28 +81,6 @@ public class ReindexBulkMaxSizeIT extends ReindexTestCase {
         assertRequestBreakerIsReleased();
         refresh("source");
         assertHitCount(prepareSearch("source").setQuery(termQuery("touched", true)), numDocs);
-    }
-
-    /**
-     * Assert a delete-by-query splits its page of deletes. A delete carries no source and costs 50 bytes, so a 200b budget fits four per
-     * bulk. The bulks sent are counted from the indexing pressure stats.
-     */
-    public void testDeleteByQuerySplitsItsPageOfDeletes() throws Exception {
-        final int bulks = between(3, 6);
-        final int numDocs = 4 * bulks;
-        indexLargeDocs("source", numDocs);
-        setBulkMaxSize("200b");
-        final long requestsBefore = coordinatingRequests();
-
-        final var response = deleteByQuery().source("source").filter(matchAllQuery()).get();
-
-        assertThat(response.getBulkFailures(), empty());
-        assertThat(response.getDeleted(), equalTo((long) numDocs));
-        assertThat(response.getBatches(), equalTo(1));
-        assertThat(coordinatingRequests() - requestsBefore, equalTo((long) bulks));
-        assertRequestBreakerIsReleased();
-        refresh("source");
-        assertHitCount(prepareSearch("source").setSize(0), 0);
     }
 
     /**

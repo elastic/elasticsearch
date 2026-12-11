@@ -1,0 +1,5 @@
+area: Infra/Core
+issues: []
+pr: 169069
+summary: Pass git commands as argument lists in the release documentation helper
+type: enhancement

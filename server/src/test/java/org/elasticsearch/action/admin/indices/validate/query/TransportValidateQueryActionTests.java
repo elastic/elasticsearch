@@ -10,10 +10,10 @@
 package org.elasticsearch.action.admin.indices.validate.query;
 
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexSettings;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.test.ESSingleNodeTestCase;
 
 import static org.hamcrest.Matchers.containsString;
@@ -39,18 +39,18 @@ public class TransportValidateQueryActionTests extends ESSingleNodeTestCase {
         );
     }
 
-    public void testNoSliceDefaultsToAllWhenSliceEnabledIndex() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+    public void testNoSliceRejectedWhenSliceEnabledIndex() {
         createIndex("slice-enabled", Settings.builder().put(IndexSettings.SLICE_ENABLED.getKey(), true).build());
 
-        ValidateQueryResponse response = safeAwait(
+        SearchSliceMissingException failure = safeAwaitFailure(
+            SearchSliceMissingException.class,
+            ValidateQueryResponse.class,
             listener -> client().admin().indices().validateQuery(new ValidateQueryRequest("slice-enabled"), listener)
         );
-        assertTrue(response.isValid());
+        assertThat(failure.getMessage(), containsString("[_slice] is required when [index.slice.enabled] is true"));
     }
 
     public void testRoutingRejectedWhenSliceEnabledIndex() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         createIndex("slice-enabled", Settings.builder().put(IndexSettings.SLICE_ENABLED.getKey(), true).build());
 
         ValidateQueryRequest request = new ValidateQueryRequest("slice-enabled").routing("manual");
@@ -63,7 +63,6 @@ public class TransportValidateQueryActionTests extends ESSingleNodeTestCase {
     }
 
     public void testSliceAcceptedWhenSliceDisabledIndex() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         createIndex("slice-disabled");
 
         ValidateQueryRequest request = new ValidateQueryRequest("slice-disabled").searchSlice("s1");
@@ -72,7 +71,6 @@ public class TransportValidateQueryActionTests extends ESSingleNodeTestCase {
     }
 
     public void testSliceAcceptedWhenSliceEnabledIndex() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         createIndex("slice-enabled", Settings.builder().put(IndexSettings.SLICE_ENABLED.getKey(), true).build());
 
         ValidateQueryRequest request = new ValidateQueryRequest("slice-enabled").searchSlice("s1");

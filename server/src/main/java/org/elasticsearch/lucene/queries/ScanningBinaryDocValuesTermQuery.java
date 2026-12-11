@@ -18,6 +18,7 @@ import org.apache.lucene.search.Query;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 import org.elasticsearch.index.mapper.BlockLoader;
+import org.elasticsearch.search.internal.ContextIndexSearcher.LeafCharger;
 
 import java.io.IOException;
 import java.util.Objects;
@@ -54,11 +55,12 @@ public class ScanningBinaryDocValuesTermQuery extends AbstractBinaryDocValuesQue
     }
 
     @Override
-    protected DocIdSetIterator getDocIdSetIterator(LeafReaderContext context, float matchCost) throws IOException {
+    protected DocIdSetIterator getDocIdSetIterator(LeafReaderContext context, float matchCost, LeafCharger charger) throws IOException {
         final BinaryDocValues values = context.reader().getBinaryDocValues(fieldName);
         if (values == null) {
             return null;
         }
+        BinaryDocValuesDecodeCharge.charge(charger, context, values);
         DocValuesSkipper countsSkipper = context.reader().getDocValuesSkipper(fieldName + COUNT_FIELD_SUFFIX);
         // tryTermEqualIterator is only valid for single-valued fields (see its javadoc on
         // BlockLoader.OptionalColumnAtATimeReader). It returns a TwoPhaseIterator-backed iterator,
@@ -70,7 +72,7 @@ public class ScanningBinaryDocValuesTermQuery extends AbstractBinaryDocValuesQue
             }
         }
         // Fall back to the scanning two-phase path (handles multi-valued via the counts field).
-        return super.getDocIdSetIterator(context, matchCost);
+        return scanIterator(context, values, matchCost);
     }
 
     @Override

@@ -33,7 +33,6 @@ import org.elasticsearch.xpack.stateless.StatelessMockRepositoryStrategy;
 import org.elasticsearch.xpack.stateless.TestUtils;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
 import org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService;
-import org.elasticsearch.xpack.stateless.commits.BatchedCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.HollowShardsService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitCleaner;
@@ -257,7 +256,7 @@ public class IndexingShardRelocationAvoidListIT extends AbstractStatelessPluginI
         assertBusy(() -> { assertThat(blobsDeletedOnTarget.size(), equalTo(uploadedFiles.size() + 1)); });
         // check that exact names of uploaded blobs were deleted
         List<String> uploadedFileNames = uploadedFiles.stream()
-            .map(termAndGen -> BatchedCompoundCommit.blobNameFromGeneration(termAndGen.generation()))
+            .map(termAndGen -> BccBlob.blobNameFromGeneration(termAndGen.generation()))
             .toList();
         assertTrue(uploadedFileNames.stream().allMatch(u -> blobsDeletedOnTarget.stream().anyMatch(d -> d.endsWith(u))));
 
@@ -369,7 +368,7 @@ public class IndexingShardRelocationAvoidListIT extends AbstractStatelessPluginI
         assertBusy(() -> {
             var prewarmBccBlob = prewarmBccBlobRef.get();
             assertThat(prewarmBccBlob, not(equalTo(null)));
-            var bccBlobName = BatchedCompoundCommit.blobNameFromGeneration(prewarmBccBlob.bccBlob().generation());
+            var bccBlobName = BccBlob.blobNameFromGeneration(prewarmBccBlob.bccBlob().generation());
             assertTrue(blobsDeleted.stream().anyMatch(d -> d.endsWith(bccBlobName)));
         });
 
@@ -449,14 +448,14 @@ public class IndexingShardRelocationAvoidListIT extends AbstractStatelessPluginI
         final long preMergeMaxFlushGen = sourceCommitService.getMaxPendingOrUploadedGeneration(sourceShard.shardId());
 
         // Fire force merge asynchronously. The merge itself plus onCommitCreation (which adds the
-        // phantom BlobReference to primaryTermAndGenToBlobReference) will complete, but the
+        // phantom BlobReference to blobReferenceMap) will complete, but the
         // subsequent flush's waitForCommitDurability will block forever because pauseUpload prevents
         // the upload of the new generation. We don't wait for the client response.
         client(indexNodeA).admin().indices().prepareForceMerge(indexName).setMaxNumSegments(1).execute(ActionListener.noop());
 
         // Poll until the force merge's flush has advanced maxGenerationToUploadForFlush.
         // getMaxGenerationToUploadForFlush advances after onCommitCreation (which adds the phantom
-        // entry to primaryTermAndGenToBlobReference) but before waitForCommitDurability (which blocks
+        // entry to blobReferenceMap) but before waitForCommitDurability (which blocks
         // because pauseUpload prevents the upload of generations > maxGenerationToUpload).
         assertBusy(() -> {
             assertThat(sourceCommitService.getMaxPendingOrUploadedGeneration(sourceShard.shardId()), greaterThan(preMergeMaxFlushGen));

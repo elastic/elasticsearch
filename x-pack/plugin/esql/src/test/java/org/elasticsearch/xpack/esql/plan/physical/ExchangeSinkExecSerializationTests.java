@@ -99,8 +99,9 @@ public class ExchangeSinkExecSerializationTests extends AbstractPhysicalPlanSeri
          *  1162302b - use the current index version (4-byte VInt per index)
          *  1169302b - added single valued flag to EsField (1 byte per field)
          *  1169303b - added exchange reference to ExchangeSinkExec (1 byte for the absent reference)
+         *  1169904b - added time-series stats to IndexProperties (1 byte per index for the absent stats)
          */
-        testManyTypeConflicts(false, ByteSizeValue.ofBytes(1169303L));
+        testManyTypeConflicts(false, ByteSizeValue.ofBytes(1169904L));
     }
 
     /**
@@ -131,8 +132,10 @@ public class ExchangeSinkExecSerializationTests extends AbstractPhysicalPlanSeri
          *  2313925b - use the current index version (4-byte VInt per index)
          *  2320925b - added single valued flag to EsField (1 byte per field)
          *  2320926b - added exchange reference to ExchangeSinkExec (1 byte for the absent reference)
+         *  2321527b - added time-series stats to IndexProperties (1 byte per index for the absent stats)
+         *  1916213b - send only the leaf name of FieldAttributes that have a parent
          */
-        testManyTypeConflicts(true, ByteSizeValue.ofBytes(2320926L));
+        testManyTypeConflicts(true, ByteSizeValue.ofBytes(1916213L));
     }
 
     private void testManyTypeConflicts(boolean withParent, ByteSizeValue expected) throws IOException {
@@ -161,13 +164,16 @@ public class ExchangeSinkExecSerializationTests extends AbstractPhysicalPlanSeri
          *  44189316b - added passthrough flag to EsField
          *  44451460b - added single valued flag to EsField (1 byte per field)
          *  44451461b - added exchange reference to ExchangeSinkExec (1 byte for the absent reference)
+         *  8008959b - reduced childrenPerLevel from 8 to 6 (299593 -> 55987 fields) so the test fits in the test heap #167380
+         *  4383584b - send only the leaf name of FieldAttributes that have a parent
          */
 
+        // Keep this mapping modest: the test holds the plan, its serialized bytes and the deserialized copy on the heap at once.
         int depth = 6;
-        int childrenPerLevel = 8;
+        int childrenPerLevel = 6;
 
         EsIndex index = deeplyNestedIndex(depth, childrenPerLevel);
-        testSerializePlanWithIndex(index, ByteSizeValue.ofBytes(44451461L));
+        testSerializePlanWithIndex(index, ByteSizeValue.ofBytes(4383584L));
     }
 
     /**
@@ -191,13 +197,15 @@ public class ExchangeSinkExecSerializationTests extends AbstractPhysicalPlanSeri
          *  356b - added passthrough flag to EsField
          *  357b - added single valued flag to EsField (1 byte per field)
          *  358b - added exchange reference to ExchangeSinkExec (1 byte for the absent reference)
+         *  283b - send only the leaf name of FieldAttributes that have a parent
          */
 
+        // The serialized size does not depend on the number of children, but building attributes for the whole mapping does use heap.
         int depth = 6;
-        int childrenPerLevel = 9;
+        int childrenPerLevel = 5;
 
         EsIndex index = deeplyNestedIndex(depth, childrenPerLevel);
-        testSerializePlanWithIndex(index, ByteSizeValue.ofBytes(358), false);
+        testSerializePlanWithIndex(index, ByteSizeValue.ofBytes(283), false);
     }
 
     /**
@@ -215,6 +223,7 @@ public class ExchangeSinkExecSerializationTests extends AbstractPhysicalPlanSeri
          * 5199b - added created index version
          * 5499b - use the current index version (4-byte VInt per index)
          * 5500b - added exchange reference to ExchangeSinkExec (1 byte for the absent reference)
+         * 5600b - added time-series stats to IndexProperties (1 byte per index for the absent stats)
          */
 
         var index = EsIndexGenerator.esIndex(
@@ -224,7 +233,7 @@ public class ExchangeSinkExecSerializationTests extends AbstractPhysicalPlanSeri
                 .mapToObj(i -> "partial-.ds-index-service-logs-2025.01.01-000" + i)
                 .collect(toMap(Function.identity(), i -> IndexMode.STANDARD))
         );
-        testSerializePlanWithIndex(index, ByteSizeValue.ofBytes(5500));
+        testSerializePlanWithIndex(index, ByteSizeValue.ofBytes(5600));
     }
 
     /**

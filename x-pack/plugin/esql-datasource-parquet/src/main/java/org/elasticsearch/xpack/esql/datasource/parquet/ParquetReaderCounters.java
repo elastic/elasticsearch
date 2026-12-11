@@ -103,9 +103,10 @@ public final class ParquetReaderCounters implements FormatReadCounters {
     }
 
     /**
-     * Records row groups the filter ran without parquet-mr's DICTIONARY level because the dictionary
-     * pages of the predicate columns were not pre-warmed and reading them would have cost one
-     * synchronous range GET each. Such groups can only be pruned by statistics and bloom filters.
+     * Records row groups whose dictionary probe did not run. That includes groups already rejected
+     * by statistics or bloom, groups whose dictionary pages were not pre-warmed, and groups with no
+     * column a dictionary can prove false. A group the probe runs on is not counted, including one
+     * the probe drops. A dedicated bloom-skip counter is a follow-up (needs a transport version).
      */
     public void addRowGroupsDictionaryFilterSkipped(int count) {
         if (count > 0) {

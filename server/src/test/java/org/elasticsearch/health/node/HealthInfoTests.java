@@ -11,8 +11,8 @@ package org.elasticsearch.health.node;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.cluster.routing.ShardAllocationId;
 import org.elasticsearch.cluster.routing.allocation.shards.LocalRecoveryRetriesHealthInfo;
-import org.elasticsearch.cluster.routing.allocation.shards.LocalRecoveryRetriesHealthInfo.RecoveryKey;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.health.HealthStatus;
 import org.elasticsearch.index.shard.ShardId;
@@ -244,13 +244,13 @@ public class HealthInfoTests extends AbstractWireSerializingTestCase<HealthInfo>
                 0
             );
         }
-        int recoveryPointCount = randomIntBetween(1, 200);
+        int backupCount = randomIntBetween(1, 200);
         long newestStartMillis = randomNonNegativeLong();
         return new DataRecoveryHealthInfo.ProjectSummary(
             newestStartMillis,
             randomLongBetween(0, newestStartMillis),
-            recoveryPointCount,
-            randomIntBetween(0, recoveryPointCount),
+            backupCount,
+            randomIntBetween(0, backupCount),
             randomIntBetween(0, 50)
         );
     }
@@ -260,11 +260,11 @@ public class HealthInfoTests extends AbstractWireSerializingTestCase<HealthInfo>
     }
 
     public static LocalRecoveryRetriesHealthInfo randomLocalRecoveryRetriesHealthInfo() {
-        return new LocalRecoveryRetriesHealthInfo(randomMap(0, 5, () -> tuple(randomRecoveryKey(), randomIntBetween(1, 10))));
+        return new LocalRecoveryRetriesHealthInfo(randomMap(0, 5, () -> tuple(randomShardAllocationId(), randomIntBetween(1, 10))));
     }
 
-    public static RecoveryKey randomRecoveryKey() {
-        return new RecoveryKey(new ShardId(randomAlphaOfLength(8), randomUUID(), randomIntBetween(0, 5)), randomUUID());
+    public static ShardAllocationId randomShardAllocationId() {
+        return new ShardAllocationId(new ShardId(randomAlphaOfLength(8), randomUUID(), randomIntBetween(0, 5)), randomUUID());
     }
 
     public static DlmFrozenTransitionsHealthInfo randomDlmFrozenTransitionsHealthInfo() {

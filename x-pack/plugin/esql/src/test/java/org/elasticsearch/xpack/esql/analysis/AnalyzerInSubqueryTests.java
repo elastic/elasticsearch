@@ -11,7 +11,6 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.approximation.ApproximationVerifier;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -27,7 +26,7 @@ import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
-import org.elasticsearch.xpack.esql.plan.logical.join.AbstractSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 import org.elasticsearch.xpack.esql.plan.logical.join.SemiJoin;
@@ -109,7 +108,6 @@ public class AnalyzerInSubqueryTests extends AnalyzerTestCase {
     // -- negative: IN subquery in INLINESTATS --
 
     public void testInSubqueryInInlineStatsWhereWithTSSource() {
-        assumeTrue("Requires the TS command", EsqlCapabilities.Cap.TS_COMMAND_V0.isEnabled());
         errorWithK8s(
             "TS k8s | INLINE STATS m = MAX(network.bytes_in) WHERE cluster IN (FROM k8s | STATS c = COUNT(*) BY cluster | KEEP cluster)",
             containsString(
@@ -667,8 +665,8 @@ public class AnalyzerInSubqueryTests extends AnalyzerTestCase {
             | EVAL id_string = id::keyword
             """);
 
-        List<AbstractSubqueryJoin> joins = new ArrayList<>();
-        plan.forEachDown(AbstractSubqueryJoin.class, joins::add);
+        List<AbstractInSubqueryJoin> joins = new ArrayList<>();
+        plan.forEachDown(AbstractInSubqueryJoin.class, joins::add);
         assertThat(joins, hasSize(1));
         assertThat(joins.getFirst().right().output().stream().map(Attribute::name).toList(), equalTo(List.of("name")));
     }
@@ -695,7 +693,8 @@ public class AnalyzerInSubqueryTests extends AnalyzerTestCase {
         assertThat(failures.toString(), failures.hasFailures(), equalTo(false));
     }
 
-    // LET bindings are substituted into the plan before analysis, so an IN over a binding must scope union types like an inline one.
+    // LET named subqueries are substituted into the plan before analysis, so an IN over a named subquery must scope union types like an
+    // inline one.
 
     public void testUnionTypeCastAfterInLetBindingWithStats() {
         LogicalPlan plan = letQuery(analyzer().addIndex(unionIndexResolution()).addEmployees(), """
@@ -734,7 +733,7 @@ public class AnalyzerInSubqueryTests extends AnalyzerTestCase {
     }
 
     /**
-     * Only possible with {@code LET}: the same binding body is the source of both the main query and the IN subquery.
+     * Only possible with {@code LET}: the same subquery body is the source of both the main query and the IN subquery.
      */
     public void testUnionTypeCastAfterInWithLetBindingOnBothSides() {
         LogicalPlan plan = letQuery(analyzer().addIndex(unionIndexResolution()).addEmployees(), """
@@ -749,10 +748,9 @@ public class AnalyzerInSubqueryTests extends AnalyzerTestCase {
     }
 
     /**
-     * Resolves the {@code LET} bindings before view and IN-subquery resolution and analysis, as {@code EsqlSession} does.
+     * Resolves the {@code LET} named subqueries before view and IN-subquery resolution and analysis, as {@code EsqlSession} does.
      */
     private static LogicalPlan letQuery(TestAnalyzer analyzer, String query) {
-        assumeTrue("Requires LET", EsqlCapabilities.Cap.NAMED_SUBQUERY_LET.isEnabled());
         EsqlStatement statement = TEST_PARSER.createStatement(query);
         LogicalPlan plan = LetResolver.resolve(statement.plan(), statement.letBindings(), ViewResolver.DEFAULT_MAX_PLAN_NODES_COUNT);
         return analyzer.buildAnalyzer().analyze(analyzer.resolveViewsAndInSubqueries(plan));
@@ -763,8 +761,8 @@ public class AnalyzerInSubqueryTests extends AnalyzerTestCase {
     }
 
     private static void assertConvertedFields(LogicalPlan plan, List<String> mainQueryFields, List<String> subqueryFields) {
-        List<AbstractSubqueryJoin> joins = new ArrayList<>();
-        plan.forEachDown(AbstractSubqueryJoin.class, joins::add);
+        List<AbstractInSubqueryJoin> joins = new ArrayList<>();
+        plan.forEachDown(AbstractInSubqueryJoin.class, joins::add);
         assertThat(joins, hasSize(1));
         assertThat(convertedFields(joins.getFirst().left()), equalTo(mainQueryFields));
         assertThat(convertedFields(joins.getFirst().right()), equalTo(subqueryFields));

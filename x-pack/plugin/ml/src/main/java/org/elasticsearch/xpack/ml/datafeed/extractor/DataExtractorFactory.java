@@ -33,9 +33,22 @@ public interface DataExtractorFactory {
 
     DataExtractor newExtractor(long start, long end);
 
+    /** An extractor that reads {@code [start, end)} in windows aligned to {@code bucketSpanMs}. ES|QL factories only. */
+    default DataExtractor newWindowedExtractor(long start, long end, long bucketSpanMs, boolean multiBucket, long maxSpanMs) {
+        throw new UnsupportedOperationException();
+    }
+
     default void excludeProject(String projectAlias) {}
 
     default void includeProject(String projectAlias) {}
+
+    /**
+     * The length in milliseconds of the bucket the extracted time values are floored to (aggregating ES|QL), or 0 when they are
+     * source timestamps. A restart then resumes after the last fully emitted bucket instead of at the last record time.
+     */
+    default long timeBucketMillis() {
+        return 0;
+    }
 
     /**
      * Creates a {@code DataExtractorFactory} for the given datafeed-job combination.
@@ -44,33 +57,10 @@ public interface DataExtractorFactory {
      * before calling this method using {@link DatafeedConfig#withCrossProjectModeIfEnabled}.
      * <p>
      * When {@link DatafeedConfig#getEsqlQuery()} is set, routing uses {@link EsqlDataExtractorFactory}
-     * before rollup index-cap lookup. That path does not apply {@code extraFilters}, does not record
-     * {@link DatafeedSearchTelemetry}, and
-     * does not run the DSL rollup/scroll factory probes used at start.
+     * before rollup index-cap lookup. That path adds {@code extraFilters} to the ES|QL request filter, does not record
+     * {@link DatafeedSearchTelemetry}, and does not run the DSL rollup/scroll factory probes used at start. It runs one
+     * {@code DESCRIBE}.
      */
-    static void create(
-        Client client,
-        CloudCredentialManager cloudCredentialManager,
-        DatafeedConfig datafeed,
-        QueryBuilder extraFilters,
-        Job job,
-        NamedXContentRegistry xContentRegistry,
-        DatafeedTimingStatsReporter timingStatsReporter,
-        ActionListener<DataExtractorFactory> listener
-    ) {
-        create(
-            client,
-            cloudCredentialManager,
-            datafeed,
-            extraFilters,
-            job,
-            xContentRegistry,
-            timingStatsReporter,
-            DatafeedSearchTelemetry.NOOP,
-            listener
-        );
-    }
-
     static void create(
         Client client,
         CloudCredentialManager cloudCredentialManager,
@@ -93,7 +83,7 @@ public interface DataExtractorFactory {
         );
 
         if (datafeed.getEsqlQuery() != null) {
-            EsqlDataExtractorFactory.create(searchClient, datafeed, job, timingStatsReporter, factoryHandler);
+            EsqlDataExtractorFactory.create(searchClient, datafeed, job, timingStatsReporter, extraFilters, factoryHandler);
             return;
         }
 

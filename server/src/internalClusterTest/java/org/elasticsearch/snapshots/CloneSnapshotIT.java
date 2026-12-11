@@ -8,6 +8,7 @@
  */
 package org.elasticsearch.snapshots;
 
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.admin.cluster.snapshots.create.CreateSnapshotResponse;
 import org.elasticsearch.action.admin.cluster.snapshots.status.SnapshotIndexStatus;
@@ -46,6 +47,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -786,6 +788,84 @@ public class CloneSnapshotIT extends AbstractSnapshotIntegTestCase {
         assertSuccessful(blockedSnapshot);
         assertAcked(clone.get());
         assertEquals(getSnapshot(repoName, cloneName).state(), SnapshotState.SUCCESS);
+    }
+
+    /// Exercises a specific scenario where numeric `ShardGenerations` from a pre-7.6 repository were interpreted as UUID generations.
+    ///
+    /// The bug was that snapshot finalization puts `ShardGenerations` in its output [RepositoryData] even if numeric, but clones treat
+    /// the presence of `ShardGenerations` as an indication that they're UUID-based. It'd be better not to make the bogus `ShardGenerations`
+    /// in the first place, but this is a bigger change, see #169429.
+    ///
+    /// To get this to happen requires:
+    ///
+    /// 1. a snapshot finalizes in a pre-7.6 repository, creating a [RepositoryData] with fake `ShardGenerations`.
+    /// 2. a delete fails to update the [RepositoryData], leaving it unchanged
+    /// 3. a clone decides to start with UUID-based shard generations based on this bogus [RepositoryData].
+    ///
+    /// All three have to happen back-to-back, or else the [RepositoryData] goes through the [BlobStoreRepository] cache which (correctly)
+    /// strips the `ShardGenerations` out.
+    public void testQueuedCloneUsesNumericGenerationAfterFailedDelete() throws Exception {
+        final String masterNode = internalCluster().startMasterOnlyNode(LARGE_SNAPSHOT_POOL_SETTINGS);
+        final String dataNode = internalCluster().startDataOnlyNode();
+        final String repoName = "test-repo";
+        final Path repoPath = randomRepoPath();
+        createRepository(repoName, "mock", repoPath);
+        initWithSnapshotVersion(repoName, repoPath, SnapshotsService.OLD_SNAPSHOT_FORMAT);
+
+        final String indexName = "test-index";
+        createIndexWithContent(indexName);
+        final String snapshotToDelete = "snapshot-to-delete";
+        createFullSnapshot(repoName, snapshotToDelete);
+
+        final MockRepository repository = getRepositoryOnMaster(repoName);
+        final RepositoryData repositoryData = getRepositoryData(repoName);
+        final var shardId = new RepositoryShardId(repositoryData.resolveIndexId(indexName), 0);
+        final String sourceSnapshot = "source-snapshot";
+        final String targetSnapshot = "target-snapshot";
+        final ActionFuture<AcknowledgedResponse> deleteFuture;
+        final ActionFuture<AcknowledgedResponse> cloneFuture;
+
+        // Hold the source snapshot so finalization will hand its result directly to the waiting delete.
+        blockNodeOnAnyFiles(repoName, dataNode);
+        try {
+            final var sourceFuture = startFullSnapshot(repoName, sourceSnapshot);
+            waitForBlock(dataNode, repoName);
+            deleteFuture = startDeleteSnapshot(repoName, snapshotToDelete);
+            awaitClusterState(
+                state -> SnapshotDeletionsInProgress.get(state)
+                    .getEntries()
+                    .stream()
+                    .anyMatch(entry -> entry.repository().equals(repoName) && entry.state() == SnapshotDeletionsInProgress.State.WAITING)
+            );
+
+            // The source snapshot writes the next root generation. Block and fail the delete's write after that.
+            repository.setBlockAndFailOnWriteIndexFile(repositoryData.getGenId() + 2);
+            unblockNode(repoName, dataNode);
+            assertSuccessful(sourceFuture);
+            waitForBlock(masterNode, repoName);
+
+            cloneFuture = startClone(repoName, sourceSnapshot, targetSnapshot, indexName);
+            awaitClusterState(state -> SnapshotsInProgress.get(state).forRepo(repoName).stream().anyMatch(entry -> {
+                final var statuses = entry.shardSnapshotStatusByRepoShardId().values();
+                return entry.snapshot().getSnapshotId().getName().equals(targetSnapshot)
+                    && statuses.size() == 1
+                    && statuses.iterator().next() == SnapshotsInProgress.ShardSnapshotStatus.UNASSIGNED_QUEUED;
+            }));
+        } finally {
+            unblockNode(repoName, dataNode);
+            unblockNode(repoName, masterNode);
+        }
+
+        final var deleteFailure = expectThrows(ExecutionException.class, deleteFuture::get);
+        assertThat(ExceptionsHelper.stackTrace(deleteFailure), containsString("java.io.IOException: exception after block"));
+        assertAcked(cloneFuture.get());
+
+        // The two snapshots wrote shard generations 0 and 1. The failed delete never updated the shard metadata.
+        final var shardMetadata = readShardGeneration(repository, shardId, new ShardGeneration(2L));
+        assertThat(
+            shardMetadata.snapshots().stream().map(SnapshotFiles::snapshot).toList(),
+            containsInAnyOrder(snapshotToDelete, sourceSnapshot, targetSnapshot)
+        );
     }
 
     public void testStartCloneDuringRunningDelete() throws Exception {

@@ -256,6 +256,8 @@ public class InternalEngine extends Engine {
     protected static final String UNSAFE_VERSION_MAP_REFRESH_SOURCE = "unsafe_version_map";
 
     public static final String TOO_MANY_DOCS_MESSAGE_PREFIX = "Number of documents in the shard cannot exceed [";
+    // The message Lucene's IndexWriter uses for a term over IndexWriter.MAX_TERM_LENGTH
+    private static final String IMMENSE_TERM_MESSAGE_PREFIX = "Document contains at least one immense term in field=";
 
     @SuppressWarnings("this-escape")
     public InternalEngine(EngineConfig engineConfig) {
@@ -1240,7 +1242,7 @@ public class InternalEngine extends Engine {
             }
         }
 
-        return versionMap.getUnderLock(id);
+        return versionMap.getForWriteUnderLock(id);
     }
 
     private boolean canOptimizeAddDocument(Index index) {
@@ -2417,7 +2419,7 @@ public class InternalEngine extends Engine {
     private boolean assertDocDoesNotExist(final Index index, final boolean allowDeleted) throws IOException {
         // NOTE this uses direct access to the version map since we are in the assertion code where we maintain a secondary
         // map in the version map such that we don't need to refresh if we are unsafe;
-        final VersionValue versionValue = versionMap.getVersionForAssert(index.uid());
+        final VersionValue versionValue = versionMap.getVersionForWriteForAssert(index.uid());
         if (versionValue != null) {
             if (versionValue.isDelete() == false || allowDeleted == false) {
                 throw new AssertionError("doc [" + index.id() + "] exists in version map (version " + versionValue + ")");
@@ -2563,6 +2565,16 @@ public class InternalEngine extends Engine {
         return failure instanceof IllegalArgumentException
             && failure.getMessage() != null
             && failure.getMessage().startsWith(TOO_MANY_DOCS_MESSAGE_PREFIX);
+    }
+
+    /**
+     * Lucene rejects a term over {@code IndexWriter.MAX_TERM_LENGTH} with a plain {@link IllegalArgumentException}, so it can only
+     * be recognised by its message. The client caused it, as it sent a value that cannot be indexed.
+     */
+    public static boolean isImmenseTermFailure(Throwable failure) {
+        return failure instanceof IllegalArgumentException
+            && failure.getMessage() != null
+            && failure.getMessage().startsWith(IMMENSE_TERM_MESSAGE_PREFIX);
     }
 
     private void releaseInFlightDocs(int numDocs) {
@@ -4439,7 +4451,7 @@ public class InternalEngine extends Engine {
         final long maxSeqNoOfUpdates = getMaxSeqNoOfUpdatesOrDeletes();
         // We treat a delete on the tombstones on replicas as a regular document, then use updateDocument (not addDocument).
         if (allowDeleted) {
-            final VersionValue versionValue = versionMap.getVersionForAssert(id);
+            final VersionValue versionValue = versionMap.getVersionForWriteForAssert(id);
             if (versionValue != null && versionValue.isDelete()) {
                 return true;
             }

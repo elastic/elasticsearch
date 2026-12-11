@@ -17,12 +17,16 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 
 public class IpFieldMapperColumnarCompatibilityTests extends AbstractColumnarMapperCompatibilityTestCase {
 
@@ -149,10 +153,19 @@ public class IpFieldMapperColumnarCompatibilityTests extends AbstractColumnarMap
     }
 
     /**
-     * A bare null is the field being absent, while a null inside the field's own array keeps its slot. Mixing the shapes in one batch, in
-     * random order, checks that the columnar path tells them apart per document the way the row path does.
+     * A bare null is the field being absent, and so is a null inside the field's own array, unless the index was created before
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS}, where it keeps its slot. Mixing the shapes in one batch, in random
+     * order, checks that the columnar path tells them apart per document the way the row path does.
      */
     public void testBareNullsAndNullArraysInOneBatch() throws IOException {
+        assertBareNullsAndNullArraysInOneBatch(IndexVersion.current());
+    }
+
+    public void testBareNullsAndNullArraysInOneBatchOnLegacyIndex() throws IOException {
+        assertBareNullsAndNullArraysInOneBatch(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS));
+    }
+
+    private void assertBareNullsAndNullArraysInOneBatch(IndexVersion version) throws IOException {
         List<String> sources = new ArrayList<>(
             List.of(
                 "{\"f\":null}",
@@ -170,6 +183,7 @@ public class IpFieldMapperColumnarCompatibilityTests extends AbstractColumnarMap
             docs[i] = doc("d" + i, i + 1, sources.get(i));
         }
         assertColumnarMatchesXContent(
+            version,
             mapping(b -> b.startObject(FIELD).field("type", "ip").endObject()),
             columnarSettings(),
             batch("bare nulls and null arrays", 1L, docs)
@@ -406,7 +420,7 @@ public class IpFieldMapperColumnarCompatibilityTests extends AbstractColumnarMap
         final FieldMapper mapper = (FieldMapper) mapperService.mappingLookup().getMapper(FIELD);
         assertFalse(
             "a dimension whose routing is extracted while mapping must not be columnar",
-            mapper.supportsColumnarParse(mapperService.getIndexSettings())
+            mapper.supportsColumnarParse(mapperService.getIndexSettings(), Set.of())
         );
     }
 
@@ -425,7 +439,7 @@ public class IpFieldMapperColumnarCompatibilityTests extends AbstractColumnarMap
         );
         assertTrue(
             "TSDB ip dimensions now take the columnar path via SORTED_SET emission",
-            mapper.supportsColumnarParse(mapperService.getIndexSettings())
+            mapper.supportsColumnarParse(mapperService.getIndexSettings(), Set.of())
         );
     }
 
@@ -463,7 +477,11 @@ public class IpFieldMapperColumnarCompatibilityTests extends AbstractColumnarMap
                 b.endObject();
             }));
             final FieldMapper mapper = (FieldMapper) mapperService.mappingLookup().getMapper(FIELD);
-            assertEquals("keep all: " + keepAll, keepAll == false, mapper.supportsColumnarParse(mapperService.getIndexSettings()));
+            assertEquals(
+                "keep all: " + keepAll,
+                keepAll == false,
+                mapper.supportsColumnarParse(mapperService.getIndexSettings(), Set.of())
+            );
         }
     }
 

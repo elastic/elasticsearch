@@ -26,7 +26,7 @@ import org.apache.lucene.search.Query;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.IOConsumer;
 import org.apache.lucene.util.VectorUtil;
-import org.elasticsearch.Build;
+import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.CheckedBiConsumer;
@@ -56,8 +56,10 @@ import org.elasticsearch.index.codec.vectors.es93.ES93HnswBinaryQuantizedVectors
 import org.elasticsearch.index.codec.vectors.es93.ES93HnswVectorsFormat;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.DocumentParsingException;
+import org.elasticsearch.index.mapper.IgnoredSourceFieldMapper;
 import org.elasticsearch.index.mapper.LuceneDocument;
 import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.index.mapper.Mapper;
 import org.elasticsearch.index.mapper.MapperBuilderContext;
 import org.elasticsearch.index.mapper.MapperFeatures;
 import org.elasticsearch.index.mapper.MapperParsingException;
@@ -99,6 +101,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -1187,7 +1190,7 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
     }
 
     public void testAutoCalibrateWithAsh() throws IOException {
-        assumeTrue("ash requires a snapshot build", Build.current().isSnapshot());
+        assumeAshFeatureFlagEnabled();
 
         // null means unset, which defaults to disabled for ash
         for (Object value : Arrays.asList(null, false, "disabled")) {
@@ -1211,7 +1214,7 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
     }
 
     public void testAshBitsDerivedFromDimsWhenUnset() throws IOException {
-        assumeTrue("ash requires a snapshot build", Build.current().isSnapshot());
+        assumeAshFeatureFlagEnabled();
 
         // The bits for a dimension come from the ASH tier table, which IvfSegmentConfigTests pins; this only checks that the
         // mapper derives them from it and defaults the oversample for them. The dims straddle the current tier bounds, and
@@ -1244,27 +1247,19 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
         }
     }
 
-    public void testAshFallingBackToOsqKeepsDefaultBits() throws IOException {
-        assumeTrue("ash requires a snapshot build", Build.current().isSnapshot());
+    public void testAshRequiresExperimentalFeatures() throws IOException {
+        assumeAshFeatureFlagEnabled();
 
-        // ASH is not available without experimental features or on indices created before it, so an ASH mapping is
-        // written with an OSQ format at the ASH default bits. Query time must use the same bits rather than the dims tier.
-        IndexVersion preAshVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.DISK_BBQ_ES950_AUTO_CALIBRATE);
-        List<Tuple<IndexVersion, Settings>> fallbacks = List.of(
-            Tuple.tuple(IndexVersion.current(), EXPERIMENTAL_FEATURES_DISABLED),
-            Tuple.tuple(preAshVersion, EXPERIMENTAL_FEATURES_ENABLED)
-        );
-        for (Tuple<IndexVersion, Settings> fallback : fallbacks) {
-            for (int dims : new int[] { 384, 1024, 3072 }) {
-                String message = "version [" + fallback.v1() + "] dims [" + dims + "]";
-                MapperService mapperService = createMapperService(fallback.v1(), fallback.v2(), ashMapping(dims, null, null));
-                var indexOptions = getIndexOptions(mapperService, "field", DenseVectorFieldMapper.BBQIVFIndexOptions.class);
-                assertFalse(message, indexOptions.usesAshFormat());
-                assertNull(message, indexOptions.getBits());
-                assertEquals(message, 2, indexOptions.resolve(null).bits());
-                assertEquals(message, 2, indexOptions.resolve(dims).bits());
-                assertEquals(message, 1.5f, indexOptions.resolve(dims).rescoreVector().oversample(), 0f);
-            }
+        // ASH is not written without experimental features, so an ASH mapping is rejected rather than written with an OSQ format
+        for (IndexVersion version : List.of(IndexVersions.DISK_BBQ_ES970_FORMAT, IndexVersion.current())) {
+            MapperParsingException e = expectThrows(
+                MapperParsingException.class,
+                () -> createMapperService(version, EXPERIMENTAL_FEATURES_DISABLED, ashMapping(3072, null, null))
+            );
+            assertThat(
+                e.getMessage(),
+                containsString("quantization_type 'ash' requires [" + IndexSettings.DENSE_VECTOR_EXPERIMENTAL_FEATURES_SETTING.getKey())
+            );
         }
 
         MapperService ashService = createMapperService(EXPERIMENTAL_FEATURES_ENABLED, ashMapping(3072, null, null));
@@ -1272,7 +1267,7 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
     }
 
     public void testAshConfiguredBitsAreRespected() throws IOException {
-        assumeTrue("ash requires a snapshot build", Build.current().isSnapshot());
+        assumeAshFeatureFlagEnabled();
 
         for (Integer dims : Arrays.asList(null, 384, 3072)) {
             String message = "dims [" + dims + "]";
@@ -1289,7 +1284,7 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
     }
 
     public void testAshBitsCanBeSetAndUnsetByMappingUpdate() throws IOException {
-        assumeTrue("ash requires a snapshot build", Build.current().isSnapshot());
+        assumeAshFeatureFlagEnabled();
 
         int dims = 3072;
         int derivedBits = IvfSegmentConfig.AshConfig.defaultBitsPerDim(dims);
@@ -1321,7 +1316,7 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
     }
 
     public void testAshConfiguredRescoreVectorIsRespectedWithDerivedBits() throws IOException {
-        assumeTrue("ash requires a snapshot build", Build.current().isSnapshot());
+        assumeAshFeatureFlagEnabled();
 
         MapperService mapperService = createMapperService(EXPERIMENTAL_FEATURES_ENABLED, ashMapping(3072, null, 2.5f));
         var indexOptions = getIndexOptions(mapperService, "field", DenseVectorFieldMapper.BBQIVFIndexOptions.class);
@@ -1331,7 +1326,7 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
     }
 
     public void testAshDerivedBitsFollowDynamicDims() throws IOException {
-        assumeTrue("ash requires a snapshot build", Build.current().isSnapshot());
+        assumeAshFeatureFlagEnabled();
 
         MapperService mapperService = createMapperService(EXPERIMENTAL_FEATURES_ENABLED, ashMapping(null, null, null));
         float[] vector = new float[3072];
@@ -1406,6 +1401,280 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
                 .indexOptions(indexOptions)
                 .build(b)
         );
+    }
+
+    public void testBBQDiskByteRejectedOnPre97Index() throws IOException {
+        IndexVersion preByteVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.DISK_BBQ_ES970_FORMAT);
+        Exception e = expectThrows(
+            MapperParsingException.class,
+            () -> createMapperService(
+                preByteVersion,
+                fieldMapping(
+                    b -> b.field("type", "dense_vector")
+                        .field("element_type", "byte")
+                        .field("dims", 8)
+                        .field("index", true)
+                        .field("similarity", "dot_product")
+                        .startObject("index_options")
+                        .field("type", "bbq_disk")
+                        .endObject()
+                )
+            )
+        );
+        assertThat(e.getMessage(), containsString("[element_type] [byte] is not supported with index type [bbq_disk]"));
+        assertThat(e.getMessage(), containsString("on indices created before version"));
+    }
+
+    public void testBBQDiskByteAcceptedOn97Index() throws IOException {
+        MapperService mapperService = createMapperService(
+            IndexVersions.DISK_BBQ_ES970_FORMAT,
+            fieldMapping(
+                b -> b.field("type", "dense_vector")
+                    .field("element_type", "byte")
+                    .field("dims", 8)
+                    .field("index", true)
+                    .field("similarity", "dot_product")
+                    .startObject("index_options")
+                    .field("type", "bbq_disk")
+                    .endObject()
+            )
+        );
+        DenseVectorFieldMapper mapper = (DenseVectorFieldMapper) mapperService.documentMapper().mappers().getMapper("field");
+        assertEquals(ElementType.BYTE, mapper.fieldType().getElementType());
+    }
+
+    /**
+     * Without the DiskBBQ plugin, building the codec of a byte {@code bbq_disk} field must reach the license enforcement, not trip the
+     * element type assertion of the format selection.
+     */
+    public void testBBQDiskByteVectorsFormatRequiresDiskBBQPlugin() throws IOException {
+        MapperService mapperService = createMapperService(
+            IndexVersions.DISK_BBQ_ES970_FORMAT,
+            fieldMapping(
+                b -> b.field("type", "dense_vector")
+                    .field("element_type", "byte")
+                    .field("dims", 8)
+                    .field("index", true)
+                    .field("similarity", "dot_product")
+                    .startObject("index_options")
+                    .field("type", "bbq_disk")
+                    .endObject()
+            )
+        );
+        CodecService codecService = new CodecService(mapperService, BigArrays.NON_RECYCLING_INSTANCE, null);
+        PerFieldMapperCodec codec = (PerFieldMapperCodec) codecService.codec("default");
+        ElasticsearchSecurityException e = expectThrows(
+            ElasticsearchSecurityException.class,
+            () -> codec.getKnnVectorsFormatForField("field")
+        );
+        assertThat(e.getMessage(), containsString("current license is non-compliant for [bbq_disk]"));
+    }
+
+    /**
+     * Byte vectors cannot be normalized, so unlike float vectors they would reach the IVF writer as cosine, which it rejects:
+     * an explicit cosine must be rejected rather than accepted and then fail every document, and the default must not be cosine.
+     */
+    public void testBBQDiskByteVectorsRejectCosine() throws IOException {
+        Exception e = expectThrows(
+            MapperParsingException.class,
+            () -> createMapperService(
+                IndexVersions.DISK_BBQ_ES970_FORMAT,
+                fieldMapping(
+                    b -> b.field("type", "dense_vector")
+                        .field("element_type", "byte")
+                        .field("dims", 8)
+                        .field("index", true)
+                        .field("similarity", "cosine")
+                        .startObject("index_options")
+                        .field("type", "bbq_disk")
+                        .endObject()
+                )
+            )
+        );
+        assertThat(e.getMessage(), containsString("[similarity] [cosine] is not supported with [element_type] [byte]"));
+        for (String similarity : new String[] { "dot_product", "l2_norm", "max_inner_product" }) {
+            createMapperService(
+                IndexVersions.DISK_BBQ_ES970_FORMAT,
+                fieldMapping(
+                    b -> b.field("type", "dense_vector")
+                        .field("element_type", "byte")
+                        .field("dims", 8)
+                        .field("index", true)
+                        .field("similarity", similarity)
+                        .startObject("index_options")
+                        .field("type", "bbq_disk")
+                        .endObject()
+                )
+            );
+        }
+    }
+
+    public void testBBQDiskByteVectorsDefaultSimilarity() throws IOException {
+        MapperService mapperService = createMapperService(
+            IndexVersions.DISK_BBQ_ES970_FORMAT,
+            fieldMapping(
+                b -> b.field("type", "dense_vector")
+                    .field("element_type", "byte")
+                    .field("dims", 8)
+                    .field("index", true)
+                    .startObject("index_options")
+                    .field("type", "bbq_disk")
+                    .endObject()
+            )
+        );
+        DenseVectorFieldMapper.DenseVectorFieldType fieldType = (DenseVectorFieldMapper.DenseVectorFieldType) mapperService.fieldType(
+            "field"
+        );
+        assertEquals(VectorSimilarity.DOT_PRODUCT, fieldType.getSimilarity());
+        // the default of the other index types is unchanged
+        MapperService hnsw = createMapperService(
+            IndexVersions.DISK_BBQ_ES970_FORMAT,
+            fieldMapping(
+                b -> b.field("type", "dense_vector")
+                    .field("element_type", "byte")
+                    .field("dims", 8)
+                    .field("index", true)
+                    .startObject("index_options")
+                    .field("type", "hnsw")
+                    .endObject()
+            )
+        );
+        assertEquals(VectorSimilarity.COSINE, ((DenseVectorFieldMapper.DenseVectorFieldType) hnsw.fieldType("field")).getSimilarity());
+    }
+
+    public void testBBQDiskAshRejectedOnPre97Index() throws IOException {
+        assumeAshFeatureFlagEnabled();
+        IndexVersion preAshVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.DISK_BBQ_ES970_FORMAT);
+        Exception e = expectThrows(
+            MapperParsingException.class,
+            () -> createMapperService(
+                preAshVersion,
+                fieldMapping(
+                    b -> b.field("type", "dense_vector")
+                        .field("dims", 64)
+                        .field("index", true)
+                        .field("similarity", "max_inner_product")
+                        .startObject("index_options")
+                        .field("type", "bbq_disk")
+                        .field("quantization_type", "ash")
+                        .endObject()
+                )
+            )
+        );
+        assertThat(e.getMessage(), containsString("quantization_type 'ash' is not supported on indices created before version"));
+    }
+
+    public void testBBQDiskAshAcceptedOn97Index() throws IOException {
+        assumeAshFeatureFlagEnabled();
+        MapperService mapperService = createMapperService(
+            IndexVersions.DISK_BBQ_ES970_FORMAT,
+            EXPERIMENTAL_FEATURES_ENABLED,
+            fieldMapping(
+                b -> b.field("type", "dense_vector")
+                    .field("dims", 64)
+                    .field("index", true)
+                    .field("similarity", "max_inner_product")
+                    .startObject("index_options")
+                    .field("type", "bbq_disk")
+                    .field("quantization_type", "ash")
+                    .endObject()
+            )
+        );
+        DenseVectorFieldMapper mapper = (DenseVectorFieldMapper) mapperService.documentMapper().mappers().getMapper("field");
+        DenseVectorFieldMapper.BBQIVFIndexOptions indexOptions = (DenseVectorFieldMapper.BBQIVFIndexOptions) mapper.fieldType()
+            .getIndexOptions();
+        assertEquals(DenseVectorFieldMapper.BBQIVFIndexOptions.QuantizationType.ASH, indexOptions.getQuantizationType());
+    }
+
+    /** For tests of ASH itself: skipped where its feature flag is off, as in a release build, where {@link #testAshAvailability} runs. */
+    private static void assumeAshFeatureFlagEnabled() {
+        assumeTrue("ash requires its feature flag", DenseVectorFieldMapper.BBQIVFIndexOptions.ASH_QUANTIZATION_FEATURE_FLAG.isEnabled());
+    }
+
+    /**
+     * Whether an {@code ash} mapping is accepted, and written with the ASH format, by the ASH feature flag, the experimental
+     * features and the version of the index. The flag cannot be flipped within a JVM, so this runs against its state in the current
+     * build: on in snapshot builds, off in release builds unless {@code es.ash_quantization_feature_flag_enabled} is set.
+     */
+    public void testAshAvailability() throws IOException {
+        final boolean flagEnabled = DenseVectorFieldMapper.BBQIVFIndexOptions.ASH_QUANTIZATION_FEATURE_FLAG.isEnabled();
+        final IndexVersion preAshVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.DISK_BBQ_ES970_FORMAT);
+        for (IndexVersion version : List.of(preAshVersion, IndexVersions.DISK_BBQ_ES970_FORMAT)) {
+            for (boolean experimentalFeatures : new boolean[] { true, false }) {
+                String scenario = "flag ["
+                    + flagEnabled
+                    + "], experimental features ["
+                    + experimentalFeatures
+                    + "], version ["
+                    + version
+                    + "]";
+                Settings settings = experimentalFeatures ? EXPERIMENTAL_FEATURES_ENABLED : EXPERIMENTAL_FEATURES_DISABLED;
+                if (flagEnabled == false) {
+                    // without the flag, quantization_type is not a parameter of bbq_disk at all
+                    MapperParsingException e = expectThrows(
+                        MapperParsingException.class,
+                        scenario,
+                        () -> createMapperService(version, settings, ashMapping(64, null, null))
+                    );
+                    assertThat(scenario, e.getMessage(), containsString("quantization_type"));
+                } else if (version.before(IndexVersions.DISK_BBQ_ES970_FORMAT)) {
+                    MapperParsingException e = expectThrows(
+                        MapperParsingException.class,
+                        scenario,
+                        () -> createMapperService(version, settings, ashMapping(64, null, null))
+                    );
+                    assertThat(
+                        scenario,
+                        e.getMessage(),
+                        containsString("quantization_type 'ash' is not supported on indices created before")
+                    );
+                } else if (experimentalFeatures == false) {
+                    MapperParsingException e = expectThrows(
+                        MapperParsingException.class,
+                        scenario,
+                        () -> createMapperService(version, settings, ashMapping(64, null, null))
+                    );
+                    assertThat(scenario, e.getMessage(), containsString("quantization_type 'ash' requires"));
+                } else {
+                    var indexOptions = getIndexOptions(
+                        createMapperService(version, settings, ashMapping(64, null, null)),
+                        "field",
+                        DenseVectorFieldMapper.BBQIVFIndexOptions.class
+                    );
+                    assertEquals(
+                        scenario,
+                        DenseVectorFieldMapper.BBQIVFIndexOptions.QuantizationType.ASH,
+                        indexOptions.getQuantizationType()
+                    );
+                    assertTrue(scenario, indexOptions.usesAshFormat());
+                }
+            }
+        }
+    }
+
+    /** Without the ASH feature flag, a {@code bbq_disk} field that does not ask for ASH is unaffected. */
+    public void testBBQDiskWithoutAshIsUnaffectedByAshFeatureFlag() throws IOException {
+        for (Settings settings : List.of(EXPERIMENTAL_FEATURES_ENABLED, EXPERIMENTAL_FEATURES_DISABLED)) {
+            var indexOptions = getIndexOptions(
+                createMapperService(
+                    IndexVersions.DISK_BBQ_ES970_FORMAT,
+                    settings,
+                    fieldMapping(
+                        b -> b.field("type", "dense_vector")
+                            .field("dims", 64)
+                            .field("index", true)
+                            .field("similarity", "dot_product")
+                            .startObject("index_options")
+                            .field("type", "bbq_disk")
+                            .endObject()
+                    )
+                ),
+                "field",
+                DenseVectorFieldMapper.BBQIVFIndexOptions.class
+            );
+            assertEquals(DenseVectorFieldMapper.BBQIVFIndexOptions.QuantizationType.OSQ, indexOptions.getQuantizationType());
+            assertFalse(indexOptions.usesAshFormat());
+        }
     }
 
     public void testRescoreVectorForNonQuantized() {
@@ -1663,6 +1932,77 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
                 )
         );
         assertThat(e.getMessage(), containsString("different dimensions"));
+    }
+
+    /**
+     * The byte length of an encoded vector doesn't determine its dimensions, e.g. a float field accepts both float32 and
+     * bfloat16 encodings, so a field without dimensions rejects an encoded vector rather than guessing them.
+     */
+    public void testEncodedVectorWithoutDimensionsIsRejected() throws IOException {
+        MapperService mapperService = createMapperService(fieldMapping(this::dimensionlessMapping));
+        Object encoded = switch (elementType) {
+            case FLOAT, BFLOAT16 -> getSampleValueForDocument(true);
+            // byte and bit fields also accept hex
+            case BYTE, BIT -> randomBoolean()
+                ? getSampleValueForDocument(true)
+                : HexFormat.of().formatHex(randomByteArrayOfLength(elementType.vectorLength(dims)));
+        };
+
+        Exception e = expectThrows(
+            DocumentParsingException.class,
+            () -> mapperService.documentMapper().parse(source(b -> b.field("field", encoded)))
+        );
+        assertThat(
+            e.getMessage(),
+            containsString("Field [field] of type [dense_vector] has no [dims] and cannot infer them from an encoded vector")
+        );
+    }
+
+    /**
+     * Indices created before encoded vectors required dimensions keep inferring them from the decoded byte length.
+     */
+    public void testEncodedVectorInfersDimensionsOnOlderIndices() throws IOException {
+        IndexVersion version = IndexVersionUtils.getPreviousVersion(IndexVersions.DENSE_VECTOR_ENCODED_VECTOR_REQUIRES_DIMS);
+        MapperService mapperService = createMapperService(version, fieldMapping(this::dimensionlessMapping));
+        Object encoded = switch (elementType) {
+            // older indices infer the dimensions of float and bfloat16 fields assuming float32 values
+            case FLOAT, BFLOAT16 -> {
+                ByteBuffer buffer = ByteBuffer.allocate(Float.BYTES * dims);
+                buffer.asFloatBuffer().put(randomNormalizedVector(dims));
+                yield Base64.getEncoder().encodeToString(buffer.array());
+            }
+            case BYTE, BIT -> getSampleValueForDocument(true);
+        };
+
+        ParsedDocument doc = mapperService.documentMapper().parse(source(b -> b.field("field", encoded)));
+        assertNotNull(doc.dynamicMappingsUpdate());
+        merge(mapperService, MapperService.MergeReason.MAPPING_AUTO_UPDATE, doc.dynamicMappingsUpdate().string());
+
+        assertThat(((DenseVectorFieldType) mapperService.fieldType("field")).getVectorDimensions(), equalTo(dims));
+    }
+
+    /**
+     * Indexing an array of numbers first, as the error for an encoded vector suggests, lets later documents use encoded vectors.
+     */
+    public void testEncodedVectorIsAcceptedOnceDimensionsAreInferredFromAnArray() throws IOException {
+        MapperService mapperService = createMapperService(fieldMapping(this::dimensionlessMapping));
+
+        ParsedDocument doc = mapperService.documentMapper().parse(source(b -> b.field("field", getSampleValueForDocument(false))));
+        assertNotNull(doc.dynamicMappingsUpdate());
+        merge(mapperService, MapperService.MergeReason.MAPPING_AUTO_UPDATE, doc.dynamicMappingsUpdate().string());
+        assertThat(((DenseVectorFieldType) mapperService.fieldType("field")).getVectorDimensions(), equalTo(dims));
+
+        doc = mapperService.documentMapper().parse(source(b -> b.field("field", getSampleValueForDocument(true))));
+        assertNull(doc.dynamicMappingsUpdate());
+        assertThat(doc.rootDoc().getFields("field"), hasSize(1));
+    }
+
+    private void dimensionlessMapping(XContentBuilder b) throws IOException {
+        var mapping = new DenseVectorMappingBuilder().index(indexed);
+        if (elementType != ElementType.FLOAT) {
+            mapping.elementType(elementType);
+        }
+        mapping.build(b);
     }
 
     /**
@@ -3272,6 +3612,70 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
     @Override
     public void testSyntheticSourceKeepArrays() {
         // The mapper expects to parse an array of values by default, it's not compatible with array of arrays.
+    }
+
+    /**
+     * With {@code index.mapping.exclude_source_vectors}, on by default, {@code synthetic_source_keep} on a vector field itself is
+     * ignored, as the vector is rebuilt from the index. A vector inside a kept object, nested object, or array of objects kept by the
+     * index-level {@code arrays} setting stays in {@code _ignored_source} with it, as indexed and in place. This holds for existing
+     * indices too, as the keep mode is only read when indexing.
+     */
+    public void testSyntheticSourceKeepOnExcludedVectorField() throws IOException {
+        // from the version that writes _ignored_source in the coalesced format decoded below, also without its feature flag
+        IndexVersion version = IndexVersionUtils.randomVersionBetween(
+            IndexVersions.IGNORED_SOURCE_COALESCED_ENTRIES,
+            IndexVersion.current()
+        );
+        Settings settings = Settings.builder()
+            .put(IndexSettings.INDEX_MAPPER_SOURCE_MODE_SETTING.getKey(), SourceFieldMapper.Mode.SYNTHETIC)
+            .put(Mapper.SYNTHETIC_SOURCE_KEEP_INDEX_SETTING.getKey(), "arrays")
+            .build();
+        DocumentMapper mapper = createMapperService(version, settings, mapping(b -> {
+            b.startObject("arr").startObject("properties");
+            b.startObject("k").field("type", "keyword").endObject();
+            b.startObject("vector").field("type", "dense_vector").field("dims", 3).endObject();
+            b.endObject().endObject();
+            b.startObject("vector").field("type", "dense_vector").field("dims", 3).field("synthetic_source_keep", "all").endObject();
+            b.startObject("obj").field("synthetic_source_keep", "all").startObject("properties");
+            b.startObject("k").field("type", "keyword").endObject();
+            b.startObject("vector").field("type", "dense_vector").field("dims", 3).endObject();
+            b.endObject().endObject();
+            b.startObject("nested").field("type", "nested").field("synthetic_source_keep", "all").startObject("properties");
+            b.startObject("k").field("type", "keyword").endObject();
+            b.startObject("vector").field("type", "dense_vector").field("dims", 3).endObject();
+            b.endObject().endObject();
+        })).documentMapper();
+        ParsedDocument doc = mapper.parse(source(b -> {
+            b.startArray("arr");
+            b.startObject().field("k", "first").endObject();
+            b.startObject().field("k", "second").field("vector", List.of(1, 2, 3)).endObject();
+            b.endArray();
+            b.field("vector", List.of(1, 2, 3));
+            b.startObject("obj").field("k", "foo").field("vector", List.of(1, 2, 3)).endObject();
+            b.startArray("nested");
+            b.startObject().field("k", "first").endObject();
+            b.startObject().field("k", "second").field("vector", List.of(1, 2, 3)).endObject();
+            b.endArray();
+        }));
+        Map<String, Object> ignoredSource = new HashMap<>();
+        for (IndexableField field : doc.rootDoc().getFields(IgnoredSourceFieldMapper.NAME)) {
+            for (var entry : IgnoredSourceFieldMapper.CoalescedIgnoredSourceEncoding.decodeAsMap(field.binaryValue())) {
+                ignoredSource.putAll(entry.map());
+            }
+        }
+        assertThat(
+            ignoredSource,
+            equalTo(
+                Map.of(
+                    "arr",
+                    List.of(Map.of("k", "first"), Map.of("k", "second", "vector", List.of(1, 2, 3))),
+                    "obj",
+                    Map.of("k", "foo", "vector", List.of(1, 2, 3)),
+                    "nested",
+                    List.of(Map.of("k", "first"), Map.of("k", "second", "vector", List.of(1, 2, 3)))
+                )
+            )
+        );
     }
 
     /** The post-filter threshold is user-settable, so it must reject anything outside [0, 1], including NaN. */

@@ -3,7 +3,7 @@ navigation_title: "Security"
 description: "Secure ES|QL Data Federation by controlling access to data sources and datasets, encrypting credentials, and configuring privileges."
 applies_to:
   stack: preview 9.6+, experimental =9.5
-  serverless: unavailable
+  serverless: preview
 products:
   - id: elasticsearch
 ---
@@ -41,6 +41,7 @@ Dataset operations are authorized by the standard {{es}} [index privileges](../.
 | Query a dataset | `read` |
 | Create, read, or delete a dataset | `manage` or `all` |
 | Dataset administration granted on its own | `create_dataset`, `read_dataset_metadata`, `delete_dataset`, `manage_dataset` |
+| Close or open a dataset {applies_to}`stack: preview 9.7+` | `manage_dataset`, `manage`, or `all` |
 
 The `read` privilege granted on a dataset name must not carry document-level or field-level security. `FROM <dataset>` is rejected if it does. The same restriction applies to [{{esql}} views](esql-views.md#esql-views-privileges).
 
@@ -57,6 +58,7 @@ Each `global.data_source` privilege allows one operation, and `manage` allows al
 | Create or replace a data source | `create` |
 | Read a data source definition | `read_metadata` |
 | Delete a data source | `delete` |
+| Close or open a data source {applies_to}`stack: preview 9.7+` | `manage` |
 | Reference a data source from a dataset | `read` |
 | All of the above | `manage` |
 | Test a data source connection | None. Requires the cluster `manage` privilege. |

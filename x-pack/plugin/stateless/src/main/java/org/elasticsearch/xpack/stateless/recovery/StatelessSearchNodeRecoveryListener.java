@@ -252,6 +252,7 @@ public class StatelessSearchNodeRecoveryListener extends AbstractStatelessRecove
                         warmingRatioProvider,
                         warmingInputs != null ? warmingInputs.targetsToWarm() : null,
                         sourceShardWarmingInfo,
+                        ActionListener.noop(),
                         resumeRecovery
                     );
                 }));
@@ -272,8 +273,10 @@ public class StatelessSearchNodeRecoveryListener extends AbstractStatelessRecove
         if (routing.initializing() == false || sourceNodeId == null) {
             return SourceShardWarmingInfo.NOT_REQUESTED;
         }
-        if (clusterService.getClusterSettings()
-            .get(SearchRecoveryTimeoutCalculationService.SEARCH_OFFLINE_WARMING_SOURCE_WARMING_INFO_ENABLED_SETTING) == false) {
+        final var clusterSettings = clusterService.getClusterSettings();
+        if (clusterSettings.get(
+            SearchRecoveryTimeoutCalculationService.SEARCH_OFFLINE_WARMING_SOURCE_WARMING_INFO_ENABLED_SETTING
+        ) == false) {
             return SourceShardWarmingInfo.NOT_REQUESTED;
         }
         final var state = clusterService.state();

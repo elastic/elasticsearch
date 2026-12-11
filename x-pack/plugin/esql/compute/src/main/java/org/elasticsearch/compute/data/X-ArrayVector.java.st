@@ -141,6 +141,15 @@ $if(BytesRef)$
         return values.get(position, scratch);
     }
 
+    /**
+     * Whether {@code predicate} accepts any contiguous run of the bytes backing this vector's values. See
+     * {@link BytesRefArray#anyBackingRun} for the caveats: runs can split a value and ignore value boundaries,
+     * so this is only suitable for per-byte questions such as "is this byte present anywhere".
+     */
+    public boolean anyBackingRun(BytesRefArray.BackingRunPredicate predicate) {
+        return values.anyBackingRun(predicate);
+    }
+
 $else$
     @Override
     public $type$ get$Type$(int position) {
@@ -307,6 +316,24 @@ $if(int)$
             max = v;
         }
         return max;
+    }
+
+    /**
+     * The sum of all values in the vector. The sum of at most {@code Integer.MAX_VALUE} {@code int}s
+     * always fits in a {@code long} (its magnitude stays below {@code 2^62}), so no overflow check is
+     * needed. Only the first {@link #getPositionCount()} entries of the backing array are summed, since
+     * the array can be longer than the position count. The loop is deliberately a plain widening
+     * accumulation so the JIT can auto-vectorize it; even when it does not, it is cheaper than
+     * checking for overflow on every element. This is not cached, as it is expected to be called once
+     * per vector.
+     */
+    public long sum() {
+        final int size = getPositionCount();
+        long sum = 0;
+        for (int i = 0; i < size; i++) {
+            sum += values[i];
+        }
+        return sum;
     }
 
 $elseif(boolean)$

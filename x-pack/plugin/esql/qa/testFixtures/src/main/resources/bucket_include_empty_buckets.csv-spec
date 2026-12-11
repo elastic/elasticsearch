@@ -1,5 +1,5 @@
 No empty buckets
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 FROM employees
 | WHERE hire_date >= "1985-01-01T00:00:00Z" AND hire_date < "1986-01-01T00:00:00Z"
@@ -19,7 +19,7 @@ hires_per_month:long | total_salary:long | month:date
 
 
 Empty buckets for date range
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 // tag::docsBucketIncludeEmptyBuckets[]
 FROM employees
@@ -48,7 +48,7 @@ hires_per_month:long | total_salary:long | month:date
 
 
 Empty buckets for numeric range
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 FROM employees
 | WHERE salary > 55000 AND salary < 75000
@@ -93,7 +93,7 @@ c:long | b:double
 
 
 Empty buckets with multiple group keys
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 FROM employees
 | WHERE hire_date >= "1985-01-01T00:00:00Z" AND hire_date < "1988-01-01T00:00:00Z"
@@ -150,7 +150,7 @@ num_hires:long | max_salary:long | gender:keyword | year:datetime            | l
 
 
 Empty buckets with multiple bucketing
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 FROM employees
 | WHERE hire_date >= "1985-01-01T00:00:00Z" AND hire_date < "1985-06-01T00:00:00Z"
@@ -184,7 +184,7 @@ null                 | 1985-05-01T00:00:00.000Z | 3.0
 
 
 Empty buckets with multiple identical buckets
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 FROM employees
 | WHERE hire_date >= "1985-01-01T00:00:00Z" AND hire_date < "1985-06-01T00:00:00Z"
@@ -249,7 +249,7 @@ hire_count:long | max_salary:long | gender:keyword | month1:datetime          | 
 
 
 Empty buckets with downstream commands
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 FROM employees
 | WHERE hire_date >= "1985-01-01T00:00:00Z" AND hire_date < "1986-01-01T00:00:00Z"
@@ -271,7 +271,7 @@ month:date               | hires_per_month:long | total_salary:long | empty:bool
 
 
 Empty buckets with changepoint
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 ROW @timestamp="2020-01-06T12:34:56Z"::datetime, x=42
 | STATS avg = COALESCE(AVG(x), 0.0) 
@@ -308,7 +308,7 @@ avg:double | @timestamp:datetime      | type:keyword | pvalue:double
 
 
 No empty bucket at the end of range if there's no real data
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 FROM employees
 | STATS count = COUNT() BY languages = BUCKET(languages, 6, 1, 6, {"include_empty_buckets": true}) 
@@ -326,7 +326,7 @@ count:long | languages:double
 
 
 Empty bucket at the end of range if there's real data
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 FROM employees
 | STATS count = COUNT() BY languages = BUCKET(languages, 5, 1, 5, {"include_empty_buckets": true}) 
@@ -344,7 +344,7 @@ count:long | languages:double
 
 
 Empty buckets drop bucket column
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 FROM employees
 | WHERE hire_date >= "1985-01-01T00:00:00Z" AND hire_date < "1986-01-01T00:00:00Z"
@@ -370,7 +370,7 @@ hires_per_month:long | total_salary:long
 
 
 Empty buckets drop group column
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 FROM employees
 | WHERE hire_date >= "1985-01-01T00:00:00Z" AND hire_date < "1986-04-01T00:00:00Z"
@@ -424,7 +424,7 @@ hires_per_month:long | total_salary:long | month:datetime
 
 
 Empty buckets drop value column
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 FROM employees
 | WHERE hire_date >= "1985-01-01T00:00:00Z" AND hire_date < "1986-01-01T00:00:00Z"
@@ -450,7 +450,7 @@ month:datetime
 
 
 Empty buckets no value column
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 FROM employees
 | WHERE hire_date >= "1985-01-01T00:00:00Z" AND hire_date < "1986-01-01T00:00:00Z"
@@ -474,7 +474,7 @@ month:datetime
 
 
 Overwrite bucket and group column
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 FROM employees
 | WHERE hire_date >= "1985-01-01T00:00:00Z" AND hire_date < "1985-06-01T00:00:00Z"
@@ -500,7 +500,7 @@ count:long | month:integer | gender:keyword
 
 
 Empty buckets with aggregation expressions
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 FROM employees
 | WHERE hire_date >= "1985-01-01T00:00:00Z" AND hire_date < "1986-01-01T00:00:00Z"
@@ -525,7 +525,7 @@ expr1:long | expr2:long | avg_salary: double  | month:datetime
 
 
 No results generates empty buckets
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 FROM employees
 | WHERE hire_date < "1900-01-01T00:00:00Z"
@@ -542,7 +542,7 @@ c:long | month:date
 
 
 Where false generates empty buckets
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 FROM employees
 | WHERE false
@@ -559,7 +559,7 @@ c:long | month:date
 
 
 Zero-width date range generates all non-empty buckets
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 FROM employees
 | STATS hires_per_month = COUNT(*)
@@ -579,7 +579,7 @@ hires_per_month:long | bucket:datetime
 
 
 Negative date range generates all non-empty buckets
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 FROM employees
 | STATS hires_per_month = COUNT(*)
@@ -599,7 +599,7 @@ hires_per_month:long | bucket:date
 
 
 Zero-width numeric range generates degenerate bucket
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 FROM employees
 | STATS count = COUNT(*)
@@ -619,6 +619,7 @@ count:long | bucket:double
 
 Negative numeric range generates degenerate bucket
 required_capability: bucket_include_empty_buckets
+// Data nodes must have the feature too: an older remote evaluates this BUCKET itself, and its result or cost differs.
 
 FROM employees
 | STATS count = COUNT(*)
@@ -637,7 +638,7 @@ count:long | bucket:double
 
 
 Chained empty buckets with bucket
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 FROM employees
 | WHERE hire_date >= "1985-01-01T00:00:00Z" AND hire_date < "1986-01-01T00:00:00Z"
@@ -664,7 +665,7 @@ hires_per_month:long | salary:long | hire_date:datetime
 
 
 Chained empty buckets and bucket with filter
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 FROM employees
 | WHERE hire_date >= "1985-01-01T00:00:00Z" AND hire_date < "1986-01-01T00:00:00Z"
@@ -686,7 +687,7 @@ hires_per_month:long | salary:long | hire_date:datetime
 
 
 Chained empty buckets with same empty bucket
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 FROM employees
 | WHERE hire_date >= "1985-01-01T00:00:00Z" AND hire_date < "1986-01-01T00:00:00Z"
@@ -713,7 +714,7 @@ hires_per_month:long | salary:long | hire_date:datetime
 
 
 Chained empty buckets with narrower empty bucket
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 FROM employees
 | WHERE hire_date >= "1985-01-01T00:00:00Z" AND hire_date < "1986-01-01T00:00:00Z"
@@ -740,6 +741,7 @@ hires_per_month:long | salary:long | hire_date:datetime
 
 Large number of buckets doesn't OOM - results
 required_capability: bucket_include_empty_buckets
+// Data nodes must have the feature too: an older remote evaluates this BUCKET itself, and its result or cost differs.
 
 FROM employees
 | WHERE hire_date >= "1985-01-01T00:00:00Z" AND hire_date < "1986-01-01T00:00:00Z"
@@ -766,6 +768,7 @@ hires_per_month:long | bucket:datetime
 
 Large number of buckets doesn't OOM - stats
 required_capability: bucket_include_empty_buckets
+// Data nodes must have the feature too: an older remote evaluates this BUCKET itself, and its result or cost differs.
 
 FROM employees
 | WHERE hire_date >= "1985-01-01T00:00:00Z" AND hire_date < "1986-01-01T00:00:00Z"
@@ -782,7 +785,7 @@ bucket_count:long
 
 
 Empty buckets with TBUCKET
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 FROM sample_data
 | STATS min = MIN(@timestamp), max = MAX(@timestamp)
@@ -805,7 +808,8 @@ null                     | null                     | 2023-10-23T13:40:00.000Z
 
 
 Empty buckets with TS
-required_capability: bucket_include_empty_buckets
+required_capability: tbucket
+required_capability_coordinator: bucket_include_empty_buckets
 
 // tag::docsTBucketIncludeEmptyBuckets[]
 TS k8s
@@ -828,7 +832,7 @@ null            | 2024-05-10T00:25:00.000Z
 
 Empty buckets with TS and dimensions
 required_capability: tbucket
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 TS k8s
 | STATS max_cost = MAX(MAX_OVER_TIME(network.cost))
@@ -859,7 +863,8 @@ null            | 2024-05-10T00:25:00.000Z | staging
 
 
 Empty buckets with TS dimensions and aggregation expression
-required_capability: bucket_include_empty_buckets
+required_capability: tbucket
+required_capability_coordinator: bucket_include_empty_buckets
 
 TS k8s
 | STATS c = COUNT(COUNT_OVER_TIME(network.cost)) * 10 + 7
@@ -890,7 +895,7 @@ c:long | time_bucket:datetime     | cluster:keyword
 
 
 Empty buckets with date histogram pushdown
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 // This STATS is pushed down to the search source via ReplaceDateTruncBucketWithRoundTo.
 FROM employees
@@ -916,7 +921,7 @@ hires_per_month:long | month:date
 
 
 Null bucket keys
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 FROM employees_no_mv
 | WHERE salary_change < 0 OR salary_change IS NULL

@@ -21,6 +21,7 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
+import org.elasticsearch.xpack.esql.datasources.SchemaSampleStream;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
 import org.elasticsearch.xpack.esql.datasources.cache.TextFormatStats;
@@ -39,11 +40,11 @@ import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.StripeColumnScope;
 import org.elasticsearch.xpack.esql.datasources.spi.WidenedColumn;
 import org.elasticsearch.xpack.esql.datasources.spi.WithinFileWideningWarnings;
 
 import java.io.BufferedInputStream;
-import java.io.Closeable;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -396,7 +397,8 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
         List<Attribute> attributes,
         StorageObject object,
         boolean skipFirstLine,
-        Consumer<String> warningSink
+        Consumer<String> warningSink,
+        int maxRecordBytes
     ) throws IOException {
         if (attributes != null) {
             // Empty schema means the optimizer pruned every column (COUNT(*) etc.); skip inference
@@ -405,7 +407,9 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
             return attributes;
         }
 
-        try (var stream = openForSchemaInference(object, skipFirstLine)) {
+        InputStream stream = openForSchemaInference(object, skipFirstLine, schemaSampleBytes);
+        boolean drain = false;
+        try {
             CountingInputStream counted = new CountingInputStream(stream);
             InputStream limited = Streams.limitStream(counted, schemaSampleBytes);
             List<NdJsonSchemaInferrer.Widening> widenings = new ArrayList<>();
@@ -415,7 +419,8 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
                 schemaMaxFields,
                 datetimeFormatter,
                 blockFactory.breaker(),
-                widenings
+                widenings,
+                maxRecordBytes
             );
             refuseEmptySampleAtByteBudget(sampled.sampleRows(), counted.count());
             // No SourceMetadata reaches a reconciliation step from this read-time inference path (unlike
@@ -423,7 +428,10 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
             // for schema_resolution: strict to read here — only the warning, so a user reading through
             // this path is told the same thing a cold metadata() resolve would have told them.
             reportWidenings(widenings, ExternalFailures.redactHttpUrl(object.path().toString()), warningSink);
+            drain = true;
             return sampled.schema();
+        } finally {
+            SchemaSampleStream.release(stream, drain);
         }
     }
 
@@ -436,7 +444,17 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
      * <p>Package-visible for testing.
      */
     static InputStream openForSchemaInference(StorageObject object, boolean skipFirstLine) throws IOException {
-        InputStream raw = object.newStream();
+        return openForSchemaInference(object, skipFirstLine, ExternalSourceSettings.DEFAULT_SCHEMA_SAMPLE_BYTES.getBytes());
+    }
+
+    /**
+     * Opens a ranged prefix for schema inference, skipping the first partial line when the underlying
+     * range does not start at a record boundary (non-first splits). {@code maxBytes} is the sample
+     * byte budget. Close drains at most the pool threshold of that prefix; a larger leftover is dropped.
+     * {@link SchemaSampleStream#abort} drops it without reading.
+     */
+    static InputStream openForSchemaInference(StorageObject object, boolean skipFirstLine, long maxBytes) throws IOException {
+        InputStream raw = SchemaSampleStream.open(object, maxBytes);
         // Buffering up front gives the scan below and the returned stream the 8 KB fast path;
         // the Pushback wrapper lets the lone-CR path unread its peeked byte so the returned
         // stream starts on the first byte of the next record without allocating a prefix stream.
@@ -451,32 +469,42 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
                 if (scan.peekedByte() != -1) {
                     stream.unread(scan.peekedByte());
                 }
-            } catch (IOException e) {
-                try {
-                    object.abortStream(raw);
-                } catch (IOException ignored) {}
+            } catch (IOException | RuntimeException e) {
+                SchemaSampleStream.release(raw, false);
                 throw e;
             }
         }
-        // Override close() to abort the raw stream rather than drain it: the caller reads
-        // only a schema sample, so providers that drain on close (e.g. S3) would otherwise
-        // block for as long as it takes to consume the remaining object bytes. The closed flag
-        // honours the InputStream.close() idempotency contract — callers that close defensively
-        // twice (or chain close in finally blocks) must not double-abort the underlying stream,
-        // since Abortable does not contractually guarantee abort() idempotency.
-        return new FilterInputStream(stream) {
-            private volatile boolean closed;
+        // close() is idempotent: callers that close defensively twice must not release the ranged body twice.
+        return new InferenceStream(stream, raw);
+    }
 
-            @Override
-            public void close() throws IOException {
-                if (closed) {
-                    return;
-                }
-                closed = true;
-                // only abort the raw stream; the PushbackInputStream/BufferedInputStream wrappers hold no external resources
-                object.abortStream(raw);
+    /**
+     * The stream {@link #openForSchemaInference} returns. Skip-first-line sits on a pushback stream, so abort
+     * has to be forwarded to the ranged body underneath.
+     */
+    private static final class InferenceStream extends FilterInputStream implements SchemaSampleStream.Abortable {
+        private final InputStream raw;
+        private boolean closed;
+
+        InferenceStream(InputStream filtered, InputStream raw) {
+            super(filtered);
+            this.raw = raw;
+        }
+
+        @Override
+        public void abortSample() {
+            SchemaSampleStream.abort(raw);
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (closed) {
+                return;
             }
-        };
+            closed = true;
+            // PushbackInputStream/BufferedInputStream hold no external resources.
+            raw.close();
+        }
     }
 
     /**
@@ -607,12 +635,13 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
 
     @Override
     public SourceMetadata metadata(StorageObject object) throws IOException {
-        InputStream stream = object.newStream();
-        // Abort rather than close so S3-style providers don't drain the remaining body to reuse
-        // the connection (the schema sample touches only a small prefix). Wrapping the abort in
-        // a Closeable lets try-with-resources attach any abort-time error as a suppressed
-        // exception on the primary failure rather than replacing it.
-        try (Closeable abortOnExit = () -> object.abortStream(stream)) {
+        // Planning-time sampling holds lines to the default record limit: the query's external_max_record_size is not
+        // known here, only to the read.
+        InputStream stream = SchemaSampleStream.open(object, schemaSampleBytes);
+        // A finished sample drains the ranged body so the connection returns to the pool.
+        // A failure aborts it: the rest of the range is not part of the sample.
+        boolean drain = false;
+        try {
             CountingInputStream counted = new CountingInputStream(stream);
             InputStream limited = Streams.limitStream(counted, schemaSampleBytes);
             List<NdJsonSchemaInferrer.Widening> widenings = new ArrayList<>();
@@ -634,11 +663,19 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
             try {
                 Instant mtime = object.lastModified();
                 if (mtime == null) {
+                    drain = true;
                     return sampledMetadata(schema, location, null, counted.count(), sampled.sampleRows()).withWarnings(warnings)
                         .withWidenedColumns(widenedColumns);
                 }
                 mtimeMillis = mtime.toEpochMilli();
             } catch (IOException e) {
+                // The throwable stays out: a store's own message can quote the signed URL back.
+                logger.debug(
+                    "no last-modified for [{}]; statistics for this read are uncacheable: {}",
+                    sourceLocation,
+                    e.getClass().getSimpleName()
+                );
+                drain = true;
                 return sampledMetadata(schema, location, null, counted.count(), sampled.sampleRows()).withWarnings(warnings)
                     .withWidenedColumns(widenedColumns);
             }
@@ -651,7 +688,13 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
             String configFingerprint = computeConfigFingerprint();
             // Cold resolution publishes only the file size + identity; row/column stats arrive via the
             // data-node capture → coordinator reconcile into SchemaCacheEntry.
-            SourceStatistics stats = TextFormatStats.build(Optional.empty(), cachedSize, schema);
+            // No cached stats, so this publishes no columns and the extremum width is never read.
+            SourceStatistics stats = TextFormatStats.build(
+                Optional.empty(),
+                cachedSize,
+                schema,
+                FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES
+            );
             Map<String, Object> baseSourceMetadata = Map.of(
                 ExternalStats.MTIME_MILLIS_KEY,
                 mtimeMillis,
@@ -659,8 +702,11 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
                 configFingerprint
             );
             Map<String, Object> sourceMetadata = SourceStatisticsSerializer.embedStatistics(baseSourceMetadata, stats);
+            drain = true;
             return sampledMetadata(schema, location, stats, counted.count(), sampled.sampleRows(), sourceMetadata).withWarnings(warnings)
                 .withWidenedColumns(widenedColumns);
+        } finally {
+            SchemaSampleStream.release(stream, drain);
         }
     }
 
@@ -728,7 +774,7 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
         if (logger.isDebugEnabled()) {
             logger.debug(
                 "NDJSON read [{}]: readSchema={}, firstSplit={}, recordAligned={}, projection={}",
-                object.path(),
+                ExternalFailures.redactHttpUrl(object.path().toString()),
                 context.readSchema() == null ? "null" : "present(" + context.readSchema().size() + ")",
                 context.firstSplit(),
                 context.recordAligned(),
@@ -751,14 +797,15 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
         // that contract and re-reads the file on every chunk. Whoever owns the file's leading bytes resolves
         // any facts the projection does not carry before the read starts.
         List<Attribute> effectiveSchema = context.readSchema() == null
-            ? inferSchemaIfNeeded(resolvedSchema, object, skipFirstLine, context.informationalWarningSink())
+            ? inferSchemaIfNeeded(resolvedSchema, object, skipFirstLine, context.informationalWarningSink(), context.maxRecordBytes())
             : mergeBoundWithProjection(context.readSchema(), resolvedSchema);
         // Whole-file read: first + last split, no parallel slicing. See CsvFormatReader.read for the
         // rationale. mtime is pinned here at open-time so a mid-scan file replacement cannot pair a
         // new mtime with old data.
         boolean wholeFileRead = context.firstSplit() && context.recordAligned() == false && context.lastSplit();
         boolean chunkMode = context.recordAligned();
-        boolean cacheable = wholeFileRead || chunkMode;
+        // Under NONE nothing is harvested, so take no cacheable identity: that skips the mtime probe below.
+        boolean cacheable = (wholeFileRead || chunkMode) && context.statsColumnScope() != StripeColumnScope.NONE;
         long pinnedMtimeMillis = -1L;
         if (cacheable) {
             try {
@@ -770,6 +817,12 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
                     chunkMode = false;
                 }
             } catch (IOException e) {
+                // The throwable stays out: a store's own message can quote the signed URL back.
+                logger.debug(
+                    "no last-modified for [{}]; statistics for this read are uncacheable: {}",
+                    ExternalFailures.redactHttpUrl(object.path().toString()),
+                    e.getClass().getSimpleName()
+                );
                 cacheable = false;
                 chunkMode = false;
             }
@@ -801,6 +854,7 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
             context.statsStripeSize(),
             context.statsFileFinal(),
             context.statsColumnScope(),
+            context.statsMaxExtremumBytes(),
             context.statsStripeSink(),
             context.informationalWarningSink()
         );

@@ -15,6 +15,7 @@ import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
 
 import java.time.Instant;
+import java.time.ZoneId;
 import java.util.List;
 import java.util.Map;
 
@@ -22,6 +23,7 @@ public record StreamMetadata(
     String streamId,
     TaskId taskId,
     Instant expiration,
+    ZoneId zoneId,
     List<ColumnInfo> columns,
     Map<String, String> headers,
     List<String> warnings,
@@ -29,14 +31,14 @@ public record StreamMetadata(
     @Nullable StreamCompletionInfo completionInfo
 ) {
 
-    enum Status {
+    public enum Status {
         RUNNING,
         COMPLETE,
         FAILED,
         CANCELED
     }
 
-    record StreamCompletionInfo(boolean partial, long tookMillis, Long pages, Long rows, @Nullable StreamFailure failure) {}
+    record StreamCompletionInfo(boolean partial, long tookMillis, long pages, long rows, @Nullable StreamFailure failure) {}
 
     record StreamFailure(String type, @Nullable String reason, RestStatus status) {
 
@@ -50,15 +52,16 @@ public record StreamMetadata(
         String streamId,
         TaskId taskId,
         Instant expiration,
+        ZoneId zoneId,
         List<ColumnInfo> columns,
         Map<String, String> headers,
         List<String> warnings
     ) {
-        return new StreamMetadata(streamId, taskId, expiration, columns, headers, warnings, Status.RUNNING, null);
+        return new StreamMetadata(streamId, taskId, expiration, zoneId, columns, headers, warnings, Status.RUNNING, null);
     }
 
     public StreamMetadata withExpiration(Instant newExpiration) {
-        return new StreamMetadata(streamId, taskId, newExpiration, columns, headers, warnings, status, completionInfo);
+        return new StreamMetadata(streamId, taskId, newExpiration, zoneId, columns, headers, warnings, status, completionInfo);
     }
 
     public StreamMetadata complete(boolean partial, long tookMillis, long pages, long rows) {
@@ -66,6 +69,7 @@ public record StreamMetadata(
             streamId,
             taskId,
             expiration,
+            zoneId,
             columns,
             headers,
             warnings,
@@ -74,20 +78,31 @@ public record StreamMetadata(
         );
     }
 
-    public StreamMetadata failed(boolean partial, long tookMillis, Exception exception) {
+    public StreamMetadata failed(long tookMillis, long pages, long rows, Exception exception) {
         return new StreamMetadata(
             streamId,
             taskId,
             expiration,
+            zoneId,
             columns,
             headers,
             warnings,
             Status.FAILED,
-            new StreamCompletionInfo(partial, tookMillis, null, null, StreamFailure.of(exception))
+            new StreamCompletionInfo(true, tookMillis, pages, rows, StreamFailure.of(exception))
         );
     }
 
-    public StreamMetadata canceled() {
-        return new StreamMetadata(streamId, taskId, expiration, columns, headers, warnings, Status.CANCELED, null);
+    public StreamMetadata canceled(long tookMillis, long pages, long rows) {
+        return new StreamMetadata(
+            streamId,
+            taskId,
+            expiration,
+            zoneId,
+            columns,
+            headers,
+            warnings,
+            Status.CANCELED,
+            new StreamCompletionInfo(true, tookMillis, pages, rows, null)
+        );
     }
 }

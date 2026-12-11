@@ -650,6 +650,9 @@ public class InternalDistributionBwcSetupPlugin implements Plugin<Project> {
         TaskProvider<Task> bwcTaskProvider,
         BwcMode bwcMode
     ) {
+        // Evaluate isCi at configuration time so the task state does not capture the whole build parameter extension,
+        // which would be serialized into the configuration cache.
+        boolean isCi = buildParams.getCi();
         // Evaluate bwcMode at configuration time so the value is captured in the doFirst
         // action rather than the Project instance (which is not CC-serializable).
         bwcSetupExtension.bwcTask(bwcTaskName, c -> {
@@ -660,7 +663,7 @@ public class InternalDistributionBwcSetupPlugin implements Plugin<Project> {
             } else {
                 c.getOutputs().files(expectedOutputFile);
             }
-            c.getOutputs().doNotCacheIf("BWC distribution caching is disabled for local builds", task -> buildParams.getCi() == false);
+            c.getOutputs().doNotCacheIf("BWC distribution caching is disabled for local builds", task -> isCi == false);
             c.getArgs().add("-p");
             c.getArgs().add(artifact.projectPath());
             c.getArgs().add(artifact.assembleTaskName());
@@ -772,6 +775,7 @@ public class InternalDistributionBwcSetupPlugin implements Plugin<Project> {
         // and the parent directory name ("distributions") in the set.
         // A typed task class also avoids Configuration Cache issues: a plain
         // DefaultTask doLast lambda cannot capture a Configuration object.
+        boolean isCi = buildParams.getCi();
         project.getTasks().register(bwcTaskName, DownloadMavenJarTask.class, task -> {
             task.doFirst(t -> {
                 if (hasHashOverride) {
@@ -794,7 +798,7 @@ public class InternalDistributionBwcSetupPlugin implements Plugin<Project> {
             task.getDraJar().from(prebuiltConfig);
             task.getDraBuildId().set(buildId);
             task.getOutputJar().set(artifact.projectArtifact().distFile);
-            task.getOutputs().doNotCacheIf("BWC distribution caching is disabled for local builds", t -> buildParams.getCi() == false);
+            task.getOutputs().doNotCacheIf("BWC distribution caching is disabled for local builds", t -> isCi == false);
         });
     }
 
@@ -829,6 +833,7 @@ public class InternalDistributionBwcSetupPlugin implements Plugin<Project> {
     ) {
         // Distribution archives: use a Copy task which handles tar.gz/zip extraction
         // via registered artifact transforms.
+        boolean isCi = buildParams.getCi();
         project.getTasks().register(bwcTaskName, Copy.class, t -> {
             t.doFirst(
                 task -> task.getLogger()
@@ -848,7 +853,7 @@ public class InternalDistributionBwcSetupPlugin implements Plugin<Project> {
                 t.into(artifact.projectArtifact().distFile.getParentFile());
                 t.getOutputs().files(artifact.projectArtifact().distFile);
             }
-            t.getOutputs().doNotCacheIf("BWC distribution caching is disabled for local builds", task -> buildParams.getCi() == false);
+            t.getOutputs().doNotCacheIf("BWC distribution caching is disabled for local builds", task -> isCi == false);
             File rootDir = project.getLayout().getSettingsDirectory().getAsFile();
             t.doLast(
                 task -> assertArtifactExists(

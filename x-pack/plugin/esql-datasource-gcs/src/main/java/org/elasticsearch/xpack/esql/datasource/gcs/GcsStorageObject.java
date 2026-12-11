@@ -33,6 +33,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalUnavailableException
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
@@ -173,7 +174,9 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
             if (toEnd == false) {
                 reader.limit(position + length);
             }
-            return metered(new GcsTransientTypingInputStream(Channels.newInputStream(reader), path));
+            // The client turns a 416 into -1 on the first read (BaseStorageReadChannel), after newStream
+            // has returned. RangeStartStream is where that shows up.
+            return metered(new GcsTransientTypingInputStream(new RangeStartStream(Channels.newInputStream(reader), position, toEnd), path));
         } catch (StorageException e) {
             throw throwReadFailure("Range request failed for", e);
         } finally {
@@ -561,7 +564,9 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
      * returns {@code null}).
      */
     private void pinGenerationIfNeeded() {
-        if (cachedGeneration.get() != null) {
+        // A seeded generation can arrive without a size. Still read the blob so knownLength() is set
+        // before this open returns; a short body is then the tail of the object, not a premature end.
+        if (cachedGeneration.get() != null && cachedLength != null) {
             return;
         }
         try {
@@ -708,5 +713,55 @@ public final class GcsStorageObject extends AbstractMeteredStorageObject {
     @Override
     public String toString() {
         return "GcsStorageObject[" + path.objectName() + "]";
+    }
+
+    /**
+     * A GCS range read reports "range not satisfiable" as a clean end of stream on the first read, not as a
+     * status on {@code newStream}. An empty start at byte 0 is an empty object: pin the length before
+     * returning so a retry layer, which still has no size, does not call the empty body a premature end.
+     * An empty start of a closed range that begins later is the same refusal S3 and Azure surface as a 416,
+     * and it must not be retried.
+     */
+    private final class RangeStartStream extends FilterInputStream {
+        private final long position;
+        private final boolean toEnd;
+        private boolean delivered;
+
+        RangeStartStream(InputStream in, long position, boolean toEnd) {
+            super(in);
+            this.position = position;
+            this.toEnd = toEnd;
+        }
+
+        @Override
+        public int read() throws IOException {
+            int n = in.read();
+            if (n >= 0) {
+                delivered = true;
+                return n;
+            }
+            return empty();
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            int n = in.read(b, off, len);
+            if (n > 0) {
+                delivered = true;
+                return n;
+            }
+            return n < 0 ? empty() : n;
+        }
+
+        private int empty() {
+            if (delivered || position == 0L || toEnd) {
+                if (delivered == false && position == 0L && cachedLength == null) {
+                    cachedLength = 0L;
+                    cachedExists = true;
+                }
+                return -1;
+            }
+            throw new ExternalClientException(Condition.MALFORMED_DATA, path, "HTTP 416", "");
+        }
     }
 }

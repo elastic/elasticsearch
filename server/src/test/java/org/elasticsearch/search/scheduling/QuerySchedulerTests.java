@@ -9,8 +9,10 @@
 
 package org.elasticsearch.search.scheduling;
 
+import org.elasticsearch.action.search.SearchTask;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
+import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -32,6 +34,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
@@ -122,6 +125,62 @@ public class QuerySchedulerTests extends ESTestCase {
         assertThat(first.total(), equalTo(20L));
         assertThat(second.total(), equalTo(10L));
         assertThat(scheduler.queries(), equalTo(0));
+    }
+
+    /**
+     * The query's waiting is handed out once, so its executors add up to it.
+     */
+    public void testLoadsOfTheExecutorsAddUpToTheWaitingOfTheQuery() {
+        Waits first = new Waits();
+        Waits second = new Waits();
+        QueryLoad firstLoad = new QueryLoad();
+        QueryLoad secondLoad = new QueryLoad();
+        var firstExecutor = executor("q", pool, firstLoad, first);
+        var secondExecutor = executor("q", pool, secondLoad, second);
+        firstExecutor.execute(() -> {});
+        clock.set(10);
+        secondExecutor.execute(() -> {});
+        clock.set(20);
+        pool.runNext();
+        clock.set(25);
+        pool.runNext();
+        assertThat(first.total() + second.total(), equalTo(35L));
+        assertThat(firstLoad.snapshot().waitingNanos(), equalTo(20L));
+        assertThat(secondLoad.snapshot().waitingNanos(), equalTo(5L));
+    }
+
+    /**
+     * An executor without a load leaves the waiting to the next one with a load.
+     */
+    public void testExecutorWithoutLoadLeavesTheWaitingToOneWithALoad() {
+        QueryLoad load = new QueryLoad();
+        var withoutLoad = executor("q", pool, (QueryLoad) null, new Waits());
+        var withLoad = executor("q", pool, load, new Waits());
+        withoutLoad.execute(() -> {});
+        clock.set(10);
+        withLoad.execute(() -> {});
+        clock.set(20);
+        pool.runNext();
+        assertThat(load.snapshot().waitingNanos(), equalTo(0L));
+        clock.set(25);
+        pool.runNext();
+        assertThat(load.snapshot().waitingNanos(), equalTo(25L));
+    }
+
+    /**
+     * A query forgotten while idle still hands its waiting to an executor used again.
+     */
+    public void testLoadKeepsTheWaitingOfAQueryTrackedAgain() {
+        QueryLoad load = new QueryLoad();
+        var executor = executor("q", pool, load, new Waits());
+        executor.execute(() -> {});
+        clock.set(10);
+        pool.runNext();
+        assertThat(scheduler.queries(), equalTo(0));
+        executor.execute(() -> {});
+        clock.set(25);
+        pool.runNext();
+        assertThat(load.snapshot().waitingNanos(), equalTo(25L));
     }
 
     /**
@@ -755,12 +814,67 @@ public class QuerySchedulerTests extends ESTestCase {
         }
     }
 
+    /**
+     * The admission slot ends with the coordination part. A task still queued keeps the query tracked, and the next
+     * query can take the slot.
+     */
+    public void testClosingCoordinationReleasesTheSlotWhileATaskIsQueued() {
+        scheduler.setMaxInFlightQueries(1);
+        TaskId queryId = queryId("q");
+        QueryScheduler.QueryPart coordination = scheduler.admit(queryId, searchTask(1));
+        scheduler.newExecutor(queryId, pool, List.of(new QueryScheduler.Shard("s", (waited, now) -> {}, () -> true))).execute(() -> {});
+        coordination.close();
+        coordination.close();
+        assertThat(scheduler.coordinatingQueries(), equalTo(0));
+        assertThat(scheduler.queries(), equalTo(1));
+        try (var next = scheduler.admit(queryId("next"), searchTask(2))) {
+            assertThat(scheduler.coordinatingQueries(), equalTo(1));
+        }
+        assertThat(scheduler.coordinatingQueries(), equalTo(0));
+        pool.runNext();
+        assertThat(scheduler.queries(), equalTo(0));
+        assertThat(scheduler.coordinatingQueries(), equalTo(0));
+    }
+
+    /**
+     * Memory left after the coordination part closes no longer holds the slot. It still counts toward the memory limit.
+     */
+    public void testClosingCoordinationReleasesTheSlotWhileMemoryRemains() {
+        scheduler.setMaxQueryMemoryPercent(1);
+        long limit = (long) (JvmInfo.jvmInfo().getMem().getHeapMax().getBytes() * 0.01d);
+        QueryScheduler.QueryPart coordination = scheduler.admit(queryId("q"), searchTask(1));
+        coordination.breaker().addWithoutBreaking(limit);
+        coordination.close();
+        assertThat(scheduler.coordinatingQueries(), equalTo(0));
+        assertThat(scheduler.queries(), equalTo(1));
+        EsRejectedExecutionException rejected = expectThrows(
+            EsRejectedExecutionException.class,
+            () -> scheduler.admit(queryId("next"), searchTask(2))
+        );
+        assertThat(rejected.getMessage(), containsString("query memory [" + limit + "], limit [" + limit + "]"));
+        assertThat(scheduler.coordinatingQueries(), equalTo(0));
+        coordination.breaker().addWithoutBreaking(-limit);
+        assertThat(scheduler.queries(), equalTo(0));
+        try (var next = scheduler.admit(queryId("next"), searchTask(2))) {
+            assertThat(scheduler.coordinatingQueries(), equalTo(1));
+        }
+        assertThat(scheduler.coordinatingQueries(), equalTo(0));
+    }
+
+    private static SearchTask searchTask(long id) {
+        return new SearchTask(id, "transport", "indices:data/read/search", () -> "", TaskId.EMPTY_TASK_ID, Map.of());
+    }
+
     private QueryScheduler.QueryExecutor executor(String query, Executor pool, Waits... shards) {
+        return executor(query, pool, new QueryLoad(), shards);
+    }
+
+    private QueryScheduler.QueryExecutor executor(String query, Executor pool, QueryLoad load, Waits... shards) {
         List<QueryScheduler.Shard> searched = new ArrayList<>();
         for (Waits shard : shards) {
             searched.add(new QueryScheduler.Shard(shard, shard, shard::hasWork));
         }
-        return scheduler.newExecutor(queryId(query), pool, searched);
+        return scheduler.newExecutor(queryId(query), pool, searched, load);
     }
 
     private static TaskId queryId(String query) {

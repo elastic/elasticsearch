@@ -23,8 +23,6 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexNotFoundException;
-import org.elasticsearch.index.IndexService;
-import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.rest.RestStatus;
@@ -49,7 +47,9 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertBloc
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitCountAndNoFailures;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
 
 public class OpenCloseIndexIT extends ESIntegTestCase {
@@ -366,41 +366,31 @@ public class OpenCloseIndexIT extends ESIntegTestCase {
         }
     }
 
-    public void testTranslogStats() throws Exception {
+    public void testTranslogStats() {
         final String indexName = "test";
-        createIndex(
-            indexName,
-            Settings.builder()
-                .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
-                // sync global checkpoint and translog quickly so that the test assertion picks it up within a 10-sec time frame
-                .put(IndexService.GLOBAL_CHECKPOINT_SYNC_INTERVAL_SETTING.getKey(), "500ms")
-                .put(IndexSettings.INDEX_TRANSLOG_SYNC_INTERVAL_SETTING.getKey(), "500ms")
-                .build()
-        );
+        createIndex(indexName, Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0).build());
 
         final int nbDocs = randomIntBetween(0, 50);
-        int uncommittedOps = 0;
+        int opsSinceLastFlush = 0;
         for (long i = 0; i < nbDocs; i++) {
             final DocWriteResponse indexResponse = prepareIndex(indexName).setId(Long.toString(i)).setSource("field", i).get();
             assertThat(indexResponse.status(), is(RestStatus.CREATED));
 
             if (rarely()) {
                 indicesAdmin().prepareFlush(indexName).get();
-                uncommittedOps = 0;
+                opsSinceLastFlush = 0;
             } else {
-                uncommittedOps += 1;
+                opsSinceLastFlush += 1;
             }
         }
 
-        final int uncommittedTranslogOps = uncommittedOps;
-
-        assertBusy(() -> {
-            final IndicesStatsResponse stats = indicesAdmin().prepareStats(indexName).clear().setTranslog(true).get();
-            assertThat(stats.getIndex(indexName), notNullValue());
-            final var translogStats = stats.getIndex(indexName).getPrimaries().getTranslog();
-            assertThat(translogStats.estimatedNumberOfOperations(), equalTo(uncommittedTranslogOps));
-            assertThat(translogStats.getUncommittedOperations(), equalTo(uncommittedTranslogOps));
-        });
+        final IndicesStatsResponse openStats = indicesAdmin().prepareStats(indexName).clear().setTranslog(true).get();
+        assertThat(openStats.getIndex(indexName), notNullValue());
+        final var translogStats = openStats.getIndex(indexName).getPrimaries().getTranslog();
+        // Earlier operations can still count as uncommitted until their Lucene commit becomes safe.
+        assertThat(translogStats.getUncommittedOperations(), greaterThanOrEqualTo(opsSinceLastFlush));
+        assertThat(translogStats.estimatedNumberOfOperations(), greaterThanOrEqualTo(translogStats.getUncommittedOperations()));
+        assertThat(translogStats.estimatedNumberOfOperations(), lessThanOrEqualTo(nbDocs));
 
         assertAcked(indicesAdmin().prepareClose("test"));
 

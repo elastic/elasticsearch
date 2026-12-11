@@ -331,7 +331,11 @@ public class PlainStringColumnLifecycleTests extends ESTestCase {
             StringColumnOptionsSelector.always(options),
             formatVersion
         );
-        return new IndexWriterConfig().setCodec(columnarCodec(format)).setUseCompoundFile(false).setMergePolicy(mergePolicy);
+        return new IndexWriterConfig().setCodec(columnarCodec(format))
+            .setUseCompoundFile(false)
+            .setMergePolicy(mergePolicy)
+            .setMaxBufferedDocs(Integer.MAX_VALUE)
+            .setRAMBufferSizeMB(IndexWriterConfig.DISABLE_AUTO_FLUSH);
     }
 
     private static StringColumnOptions plain(boolean bounded) {

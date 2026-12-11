@@ -1644,6 +1644,22 @@ public class LoggingAuditTrailTests extends ESTestCase {
         }
     }
 
+    public void testPutUserManagedServiceAccountAuditEventIncludesTheFullNameAndInitials() {
+        final AuthorizationInfo authorizationInfo = () -> Collections.singletonMap(PRINCIPAL_ROLES_FIELD_NAME, new String[0]);
+        auditTrail.accessGranted(
+            randomRequestId(),
+            createAuthentication(),
+            PutUserManagedServiceAccountAction.NAME,
+            new PutUserManagedServiceAccountRequest("soc", "alert_zero", List.of("viewer"), true, "Triages alerts", "AlertZero", "AZ"),
+            authorizationInfo
+        );
+        final List<String> output = CapturingLogger.output(logger.getName(), Level.INFO);
+        assertThat(output.size(), is(2));
+        assertThat(output.get(1), containsString("""
+            "put":{"user_managed_service_account":{"namespace":"soc","service":"alert_zero","roles":["viewer"],"enabled":true,\
+            "description":"Triages alerts","full_name":"AlertZero","initials":"AZ"}}"""));
+    }
+
     public void testSecurityConfigChangeEventFormattingForUserManagedServiceAccount() {
         final String requestId = randomRequestId();
         final String[] expectedRoles = randomArray(0, 4, String[]::new, () -> randomBoolean() ? null : randomAlphaOfLengthBetween(1, 4));
@@ -1663,7 +1679,9 @@ public class LoggingAuditTrailTests extends ESTestCase {
             serviceName,
             accountRoles,
             enabled,
-            description
+            description,
+            null,
+            null
         );
 
         auditTrail.accessGranted(
@@ -1677,7 +1695,8 @@ public class LoggingAuditTrailTests extends ESTestCase {
         assertThat(output.size(), is(2));
         String generatedPutUserManagedServiceAccountAuditEventString = output.get(1);
 
-        // The description is logged only when the request carries one.
+        // The description is logged only when the request carries one, and so are the full name and initials, which
+        // this request does not; see testPutUserManagedServiceAccountAuditEventIncludesTheFullNameAndInitials.
         final String expectedDescriptionJson = description == null ? "" : ",\"description\":\"" + description + "\"";
         final String expectedPutUserManagedServiceAccountAuditEventString = Strings.format(
             """
@@ -1910,6 +1929,49 @@ public class LoggingAuditTrailTests extends ESTestCase {
         );
         auditTrail.anonymousAccessDenied(requestId, request.getHttpRequest());
         assertEmptyLog(logger);
+    }
+
+    public void testRestUriWithQueryStringAndFragment() throws Exception {
+        // each entry is: raw request URI, expected url.path, expected url.query (null if absent)
+        final List<Tuple<String, Tuple<String, String>>> cases = List.of(
+            new Tuple<>("_uri", new Tuple<>("_uri", null)),
+            new Tuple<>("_uri?foo=bar", new Tuple<>("_uri", "foo=bar")),
+            new Tuple<>("_uri?foo=bar#frag", new Tuple<>("_uri", "foo=bar")),
+            new Tuple<>("_uri?foo=bar?baz=qux", new Tuple<>("_uri", "foo=bar?baz=qux")),
+            new Tuple<>("_uri?foo=bar#frag?baz=qux", new Tuple<>("_uri", "foo=bar")),
+            new Tuple<>("_uri?#frag", new Tuple<>("_uri", null)),
+            new Tuple<>("_uri#frag", new Tuple<>("_uri", null)),
+            new Tuple<>("_uri#frag?foo=bar", new Tuple<>("_uri", null)),
+            new Tuple<>("_uri#", new Tuple<>("_uri", null)),
+            new Tuple<>("_uri%23frag?foo=bar", new Tuple<>("_uri%23frag", "foo=bar"))
+        );
+        final InetSocketAddress address = new InetSocketAddress(
+            forge("_hostname", randomBoolean() ? "127.0.0.1" : "::1"),
+            randomIntBetween(9200, 9300)
+        );
+        RemoteHostHeader.process(prepareRestContent("_uri", address).v1(), threadContext);
+        for (Tuple<String, Tuple<String, String>> testCase : cases) {
+            CapturingLogger.output(logger.getName(), Level.INFO).clear();
+            final RestRequest request = prepareRestContent(testCase.v1(), address).v2();
+
+            final String requestId = randomAlphaOfLengthBetween(8, 24);
+            auditTrail.anonymousAccessDenied(requestId, request.getHttpRequest());
+            final Map<String, String> checkedFields = new HashMap<>(commonFields);
+            checkedFields.put(LoggingAuditTrail.EVENT_TYPE_FIELD_NAME, LoggingAuditTrail.REST_ORIGIN_FIELD_VALUE);
+            checkedFields.put(LoggingAuditTrail.EVENT_ACTION_FIELD_NAME, "anonymous_access_denied");
+            checkedFields.put(LoggingAuditTrail.ORIGIN_TYPE_FIELD_NAME, LoggingAuditTrail.REST_ORIGIN_FIELD_VALUE);
+            checkedFields.put(LoggingAuditTrail.ORIGIN_ADDRESS_FIELD_NAME, NetworkAddress.format(address));
+            checkedFields.put(LoggingAuditTrail.REQUEST_METHOD_FIELD_NAME, request.method().toString());
+            checkedFields.put(LoggingAuditTrail.REQUEST_ID_FIELD_NAME, requestId);
+            checkedFields.put(LoggingAuditTrail.URL_PATH_FIELD_NAME, testCase.v2().v1());
+            if (testCase.v2().v2() != null) {
+                checkedFields.put(LoggingAuditTrail.URL_QUERY_FIELD_NAME, testCase.v2().v2());
+            }
+            opaqueId(threadContext, checkedFields);
+            traceId(threadContext, checkedFields);
+            forwardedFor(threadContext, checkedFields);
+            assertMsg(logger, checkedFields);
+        }
     }
 
     public void testAuthenticationFailed() throws Exception {
@@ -2428,7 +2490,9 @@ public class LoggingAuditTrailTests extends ESTestCase {
                     serviceName,
                     List.of(randomAlphaOfLengthBetween(3, 8)),
                     randomBoolean(),
-                    randomBoolean() ? null : randomAlphaOfLengthBetween(1, 20)
+                    randomBoolean() ? null : randomAlphaOfLengthBetween(1, 20),
+                    randomBoolean() ? null : randomAlphaOfLengthBetween(1, 20),
+                    randomBoolean() ? null : randomAlphaOfLengthBetween(1, 2)
                 )
             ),
             new Tuple<>(DeleteUserManagedServiceAccountAction.NAME, new DeleteUserManagedServiceAccountRequest(namespace, serviceName)),

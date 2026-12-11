@@ -2645,7 +2645,7 @@ public class ComputeService {
             // would charge the shard/no-shard inner target and omit the time from the query report.
             var externalCompute = new LocalExecutionPlanner.ExternalComputeContext(context.queryId(), outsideDrivers, outsideDrivers);
             // the cap reads the CPU from the status of the drivers, which a pragma must not be able to postpone
-            final Configuration driversConfiguration = cpuCapNanos(context, hasExternalSource) > 0
+            final Configuration driversConfiguration = cpuCapNanos(context, readsExternal) > 0
                 ? context.configuration().withStatusIntervalAtMostDefault()
                 : context.configuration();
             LocalExecutionPlanner planner = new LocalExecutionPlanner(
@@ -2830,7 +2830,7 @@ public class ComputeService {
                 TaskLoadAttribution.chargeSoFar(running, System.nanoTime());
             }
             final AtomicReference<ElasticsearchStatusException> capFailure = new AtomicReference<>();
-            final QueryCpuCap.Watcher capWatcher = cpuCapWatcher(context, drivers, hasExternalSource, capFailure);
+            final QueryCpuCap.Watcher capWatcher = cpuCapWatcher(context, drivers, readsExternal, capFailure);
             if (capWatcher != null) {
                 // Closed before the result is delivered, so that the drivers are not counted again once they are in the baseline of
                 // the query. A cancel that the cap caused fails the compute with the cap, not with the cancel.

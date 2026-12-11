@@ -33,6 +33,7 @@ import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.WelfordVariance;
 import org.elasticsearch.index.codec.vectors.ash.AshPostingsListWriter;
 import org.elasticsearch.index.codec.vectors.ash.AshProjectionMatrix;
+import org.elasticsearch.index.codec.vectors.ash.SecondMomentAccumulator;
 import org.elasticsearch.index.codec.vectors.cluster.CentroidOps;
 import org.elasticsearch.index.codec.vectors.cluster.ClusteringFloatVectorValues;
 import org.elasticsearch.index.codec.vectors.cluster.ClusteringFloatVectorValuesSlice;
@@ -201,9 +202,7 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
         OverspillAssignments overspillAssignments,
         IvfSegmentConfig ivfSegmentConfig
     ) throws IOException {
-        AshPostingsListWriter.ProjectionSource projectionSource = sharedProjection(fieldInfo).<AshPostingsListWriter.ProjectionSource>map(
-            AshPostingsListWriter.ProjectionSource.Shared::new
-        ).orElseGet(AshPostingsListWriter.ProjectionSource.Train::new);
+        AshPostingsListWriter.ProjectionSource projectionSource = flushProjectionSource(fieldInfo);
         return buildAndWriteAshPostingsLists(
             fieldInfo,
             centroidSupplier,
@@ -217,6 +216,33 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
             projectionSource,
             ivfSegmentConfig.ashConfig().flushTrainingFactor()
         );
+    }
+
+    /**
+     * Returns where a flushed segment's W comes from, see {@link AshProjectionMatrix}: the shard's shared W; without one,
+     * with dimensionality reduction and without Procrustes iterations, the shard's {@link SecondMomentAccumulator}; or
+     * training.
+     */
+    private AshPostingsListWriter.ProjectionSource flushProjectionSource(FieldInfo fieldInfo) {
+        int originalDim = fieldInfo.getVectorDimension();
+        IvfSegmentConfig.AshConfig config = ashConfig(fieldInfo);
+        int nDims = config.projectedDims(originalDim);
+        Optional<AshProjectionMatrix> shared = sharedProjection(fieldInfo);
+        if (shared.isEmpty() && nDims < originalDim && config.trainingIterations() == 0) {
+            SecondMomentAccumulator accumulator = projectionRegistry.accumulator(
+                fieldInfo.name,
+                originalDim,
+                nDims,
+                sharedSampleSize(config, originalDim)
+            );
+            if (accumulator != null) {
+                return new AshPostingsListWriter.ProjectionSource.Accumulate(accumulator);
+            }
+            // a W was shared since
+            shared = sharedProjection(fieldInfo);
+        }
+        return shared.<AshPostingsListWriter.ProjectionSource>map(AshPostingsListWriter.ProjectionSource.Shared::new)
+            .orElseGet(AshPostingsListWriter.ProjectionSource.Train::new);
     }
 
     @Override
@@ -432,6 +458,7 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
             case AshPostingsListWriter.ProjectionSource.ReuseIfFits(AshProjectionMatrix matrix) -> matrix;
             case AshPostingsListWriter.ProjectionSource.WarmStart warmStart -> null;
             case AshPostingsListWriter.ProjectionSource.Train train -> null;
+            case AshPostingsListWriter.ProjectionSource.Accumulate accumulate -> null;
         };
         if (given != null && written.kind() == AshProjectionMatrix.Kind.LEARNED && given.id().equals(written.id()) == false) {
             projectionRegistry.replace(fieldInfo.name, given, written, requiredSampleSize);

@@ -729,13 +729,13 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
     }
 
     /**
-     * Flushes learn their own W until one learns it from a full sample; later flushes then use it, keeping its id, except
-     * one too small to learn W from, and a merge of them keeps it.
+     * Flushes learn their own W until one learns it from a full sample, the first ones too small to learn it from their sum;
+     * later flushes then use it, keeping its id, except one too small to learn W from, and a merge of them keeps it.
      */
     public void testShardSegmentsShareFullSampleProjection() throws IOException {
         int[] docs = new int[] {
-            randomIntBetween(MIN_LEARNED, FULL_SAMPLE - 1),
-            randomIntBetween(MIN_LEARNED, FULL_SAMPLE - 1),
+            randomIntBetween(MIN_LEARNED, FULL_SAMPLE / 2 - 1),
+            randomIntBetween(MIN_LEARNED, FULL_SAMPLE / 2 - 1),
             randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE),
             randomIntBetween(MIN_LEARNED, 2 * FULL_SAMPLE),
             randomIntBetween(1, MIN_LEARNED - 1) };
@@ -758,12 +758,83 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
         }
     }
 
+    /**
+     * Flushes too small to learn W, which use the seeded projection, learn the shared W together once they cover a full
+     * sample, whether the flush that completes it is too small to learn W or learns one from a partial sample, which then
+     * uses it; later flushes, which would learn W from a partial sample, and a merge use it too.
+     */
+    public void testSmallFlushesLearnTheSharedProjectionTogether() throws IOException {
+        int nDims = IvfSegmentConfig.AshConfig.defaults().projectedDims(MERGE_DIMS);
+        for (boolean seededLast : new boolean[] { true, false }) {
+            float[] planted = plantedSubspace(MERGE_DIMS);
+            try (Directory raw = newDirectory(); IndexWriter w = shardWriter(raw)) {
+                List<Integer> docs = new ArrayList<>();
+                int flushed = 0;
+                while (flushed <= FULL_SAMPLE - MIN_LEARNED) {
+                    docs.add(randomIntBetween(MIN_LEARNED / 2, MIN_LEARNED - 1));
+                    flushed += docs.getLast();
+                }
+                // completes the full sample
+                docs.add(
+                    seededLast ? randomIntBetween(FULL_SAMPLE - flushed, MIN_LEARNED - 1) : randomIntBetween(MIN_LEARNED, FULL_SAMPLE - 1)
+                );
+                flushed += docs.getLast();
+                writeSegments(w, MERGE_DIMS, planted, docs.stream().mapToInt(Integer::intValue).toArray());
+                AshProjectionMatrix shared = AshProjectionRegistry.of(w.getDirectory()).shared("f", MERGE_DIMS, nDims).orElseThrow();
+                assertLearned(shared, true);
+                assertThat("learned from the small flushes", shared.trainingSampleSize(), equalTo(flushed));
+                List<AshProjectionMatrix> segments = projectionMatrices(w);
+                segments.subList(0, docs.size() - 1).forEach(s -> assertThat(s.kind(), equalTo(AshProjectionMatrix.Kind.SEEDED)));
+                if (seededLast) {
+                    assertThat(segments.getLast().kind(), equalTo(AshProjectionMatrix.Kind.SEEDED));
+                } else {
+                    assertThat(segments.getLast().id(), equalTo(shared.id()));
+                }
+
+                writeSegments(w, MERGE_DIMS, planted, new int[] { randomIntBetween(MIN_LEARNED, FULL_SAMPLE - 1) });
+                assertThat(projectionMatrices(w).getLast().id(), equalTo(shared.id()));
+                w.forceMerge(1);
+                assertThat(projectionMatrices(w).get(0).id(), equalTo(shared.id()));
+            }
+        }
+    }
+
+    /**
+     * Flushes covering a full sample together don't learn W from their sum without dimensionality reduction, where W is the
+     * seeded rotation, nor with Procrustes iterations, which need the vectors.
+     */
+    public void testFlushesLearnTogetherOnlyWithDimensionalityReductionAndWithoutProcrustes() throws IOException {
+        for (boolean reduced : new boolean[] { true, false }) {
+            IvfSegmentConfig.AshConfig config = new IvfSegmentConfig.AshConfig(
+                reduced ? IvfSegmentConfig.AshConfig.DEFAULT_PROJECTED_DIMS_FRACTION : 1.0f,
+                Integer.MAX_VALUE,
+                IvfSegmentConfig.AshConfig.DEFAULT_BITS_PER_DIM,
+                IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM,
+                reduced ? randomIntBetween(1, 3) : 0,
+                IvfSegmentConfig.AshConfig.DEFAULT_TRAINING_FACTOR
+            );
+            int[] docs = new int[] {
+                randomIntBetween(FULL_SAMPLE / 2, FULL_SAMPLE - 1),
+                randomIntBetween(FULL_SAMPLE / 2, FULL_SAMPLE - 1) };
+            try (
+                Directory raw = newDirectory();
+                IndexWriter w = new IndexWriter(shardDirectory(raw), segmentPerCommitConfig(ashFormat(AshConfigResolver.fixed(config))))
+            ) {
+                writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), docs);
+                for (AshProjectionMatrix segment : projectionMatrices(w)) {
+                    assertThat(segment.trainingSampleSize(), lessThan(FULL_SAMPLE));
+                }
+            }
+        }
+    }
+
     /** A merge reuses the shard's shared W even when no input uses it, as its segment was deleted. */
     public void testMergeUsesSharedProjectionOfNoInput() throws IOException {
         int sharedDocs = randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE);
+        // the first two too few to learn W from their sum
         int[] docs = new int[] {
-            randomIntBetween(MIN_LEARNED, FULL_SAMPLE - 1),
-            randomIntBetween(MIN_LEARNED, FULL_SAMPLE - 1),
+            randomIntBetween(MIN_LEARNED, FULL_SAMPLE / 2 - 1),
+            randomIntBetween(MIN_LEARNED, FULL_SAMPLE / 2 - 1),
             sharedDocs };
         try (Directory raw = newDirectory(); IndexWriter w = shardWriter(raw)) {
             int[] firstIds = writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), docs);

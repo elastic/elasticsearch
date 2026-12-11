@@ -1072,6 +1072,22 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         }
     }
 
+    /** Procrustes iterations need the training sample's vectors, so W can't be learned from its second-moment matrix alone. */
+    public void testLearnedFromSecondMomentRejectsProcrustesIterations() {
+        int dim = 16;
+        var quantizer = new AsymmetricHashingQuantizer(
+            0.5f,
+            Integer.MAX_VALUE,
+            2,
+            AsymmetricHashingQuantizer.Method.LEARNED,
+            randomIntBetween(1, 3),
+            10,
+            42L,
+            executor()
+        );
+        expectThrows(IllegalStateException.class, () -> quantizer.learnedFromSecondMoment(new float[dim * dim], 10 * dim, dim));
+    }
+
     /** Projects to half the dimensions, learning W without Procrustes iterations from samples of 10 x dims vectors. */
     private AsymmetricHashingQuantizer reuseTestQuantizer() {
         return new AsymmetricHashingQuantizer(

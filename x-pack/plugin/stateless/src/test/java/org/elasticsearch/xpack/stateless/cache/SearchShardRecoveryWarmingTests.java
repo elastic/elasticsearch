@@ -497,7 +497,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC,
             waitMillis
         );
-        assertWaitOutcome(wait, SearchRecoveryWaitOutcome.TIMEOUT);
+        assertWaitOutcome(wait, SearchRecoveryWaitOutcome.TIMEOUT_NOT_EXTENDED);
     }
 
     /// [TestThreadPool] that captures the single command handed to [ThreadPool#schedule] instead of scheduling it, so tests decide
@@ -633,7 +633,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
 
     /// Deterministic regression test for https://github.com/elastic/elasticsearch/issues/154033: the timeout command fires first
     /// and decides the race, yet the subsequent best-effort cancel() of the scheduled task reports success (which can genuinely
-    /// happen, see [CapturingScheduleThreadPool]). The recorded outcome must be `TIMEOUT` regardless of what cancel() reports,
+    /// happen, see [CapturingScheduleThreadPool]). The recorded outcome must be `TIMEOUT_NOT_EXTENDED` regardless of what cancel() reports,
     /// and the warming listener completing afterward must not record a second measurement.
     public void testSearchRecoveryWarmingListenerRecordsTimeoutOutcomeEvenWhenCancelReportsSuccess() {
         RecordingMeterRegistry meterRegistry = new RecordingMeterRegistry();
@@ -660,7 +660,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         List<Measurement> measurements = meterRegistry.getRecorder()
             .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
         assertThat(measurements, hasSize(1));
-        assertWaitOutcome(measurements.getFirst(), SearchRecoveryWaitOutcome.TIMEOUT);
+        assertWaitOutcome(measurements.getFirst(), SearchRecoveryWaitOutcome.TIMEOUT_NOT_EXTENDED);
     }
 
     /// Deterministic counterpart of [#testSearchRecoveryWarmingListenerRecordsTimeoutOutcomeEvenWhenCancelReportsSuccess]: warming
@@ -773,12 +773,22 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         Settings settings,
         BiFunction<Long, SearchRecoveryTimeout, SearchRecoveryTimeout> planForBytesToWarmAndPreviousPlan
     ) {
+        return newReevaluatingService(threadPool, settings, TelemetryProvider.NOOP, planForBytesToWarmAndPreviousPlan);
+    }
+
+    /// Like the overload taking a plan function, with the given telemetry so that tests can assert on the recorded metrics.
+    private static SharedBlobCacheWarmingService newReevaluatingService(
+        ThreadPool threadPool,
+        Settings settings,
+        TelemetryProvider telemetryProvider,
+        BiFunction<Long, SearchRecoveryTimeout, SearchRecoveryTimeout> planForBytesToWarmAndPreviousPlan
+    ) {
         final var clusterSettings = newClusterSettings(settings);
         final var cacheService = Mockito.mock(StatelessSharedBlobCacheService.class);
         return new SharedBlobCacheWarmingService(
             cacheService,
             threadPool,
-            TelemetryProvider.NOOP,
+            telemetryProvider,
             clusterSettings,
             new SearchRecoveryTimeoutCalculationService(
                 cacheService,
@@ -1230,6 +1240,64 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         }
     }
 
+    /// A wait whose timeout was extended and then expired records `TIMEOUT`, while one whose first expiry is not extended records
+    /// `TIMEOUT_NOT_EXTENDED`.
+    public void testWaitOutcomeDistinguishesExtendedTimeoutFromNotExtended() {
+        final var settings = Settings.builder()
+            .put(SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_TOTAL_TIMEOUT_CAP_SETTING.getKey(), TimeValue.timeValueSeconds(10))
+            .put(SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_TIMEOUT_REEVALUATION_ENABLED_SETTING.getKey(), true)
+            .put(
+                SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_TIMEOUT_REEVALUATION_ABORT_THRESHOLD_SETTING.getKey(),
+                TimeValue.timeValueMillis(50)
+            )
+            .build();
+        final var initialPlan = new SearchRecoveryTimeout(
+            TimeValue.timeValueMillis(300),
+            TimeoutContext.RELOCATION_SOURCE_NOT_SHUTTING_DOWN_NO_CLUSTER_SHUTDOWN
+        );
+        final var extension = new SearchRecoveryTimeout(
+            TimeValue.timeValueMillis(200),
+            TimeoutContext.RELOCATION_SOURCE_SHUTTING_DOWN_EQUAL_SHARE,
+            1_000.0
+        );
+        final boolean extendFirst = randomBoolean();
+        // every re-evaluation after the first one ends the wait
+        final var reevaluations = new AtomicInteger();
+        final var meterRegistry = new RecordingMeterRegistry();
+
+        try (var threadPool = new ReevaluationThreadPool(getTestName())) {
+            final var service = newReevaluatingService(
+                threadPool,
+                settings,
+                telemetryProvider(meterRegistry),
+                (bytesToWarm, previous) -> extendFirst && reevaluations.getAndIncrement() == 0 ? extension : SearchRecoveryTimeout.skip()
+            );
+            final var resume = new PlainActionFuture<Void>();
+            service.searchRecoveryWarmingListener(
+                initialPlan,
+                () -> null, // unused in this test case
+                randomMockIndexShard(),
+                mockDirectory(),
+                0L,
+                resume
+            );
+
+            threadPool.drainTask().run();
+            if (extendFirst) {
+                assertThat("the first expiry extended the wait", resume.isDone(), is(false));
+                threadPool.drainTask().run();
+            }
+            safeGet(resume);
+        }
+        final var measurements = meterRegistry.getRecorder()
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
+        assertThat(measurements, hasSize(1));
+        assertWaitOutcome(
+            measurements.getFirst(),
+            extendFirst ? SearchRecoveryWaitOutcome.TIMEOUT : SearchRecoveryWaitOutcome.TIMEOUT_NOT_EXTENDED
+        );
+    }
+
     @TestLogging(
         value = "org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService:DEBUG",
         reason = "the timeout extension is logged at DEBUG"
@@ -1469,7 +1537,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             fixture.warmOfflineListener().onResponse(null);
             fixture.close();
             fixture.assertEachListenerCalledOnce();
-            fixture.assertSingleWaitOutcome(SearchRecoveryWaitOutcome.TIMEOUT);
+            fixture.assertSingleWaitOutcome(SearchRecoveryWaitOutcome.TIMEOUT_NOT_EXTENDED);
         }
     }
 
@@ -1490,7 +1558,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             fixture.warmOfflineListener().onResponse(null);
             fixture.close();
             fixture.assertEachListenerCalledOnce();
-            fixture.assertSingleWaitOutcome(SearchRecoveryWaitOutcome.TIMEOUT);
+            fixture.assertSingleWaitOutcome(SearchRecoveryWaitOutcome.TIMEOUT_NOT_EXTENDED);
         }
     }
 

@@ -884,6 +884,9 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         // configuring a feature that is not there.
         settings.addAll(Federation.settings());
 
+        // The batch settings of stored result reads, registered only where results are stored.
+        settings.addAll(TransportEsqlStreamGetResultsAction.settings());
+
         return Collections.unmodifiableList(settings);
     }
 

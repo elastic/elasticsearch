@@ -34,6 +34,7 @@ import org.elasticsearch.index.codec.vectors.diskbbq.IvfMergeConfigResolver;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfSegmentConfig;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.index.store.ShardCodecStateDirectory;
+import org.elasticsearch.indices.breaker.BreakerSettings;
 import org.elasticsearch.indices.breaker.CircuitBreakerMetrics;
 import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.elasticsearch.search.vectors.IVFKnnSearchStrategy;
@@ -66,17 +67,24 @@ public class ES970DiskASHSegmentBuildBreakerTests extends ESTestCase {
     // enough vectors for a flush to learn a projection that the shard may share: the default training factor times DIMS
     private static final int SHAREABLE_SAMPLE = IvfSegmentConfig.AshConfig.DEFAULT_FLUSH_TRAINING_FACTOR * DIMS;
 
+    private static final String SEGMENT_BUILD_BREAKER_NAME = "segment_build";
+
     private static CircuitBreaker segmentBuildBreaker(long limitBytes) {
-        Settings settings = Settings.builder()
-            .put(HierarchyCircuitBreakerService.USE_REAL_MEMORY_USAGE_SETTING.getKey(), false)
-            .put(HierarchyCircuitBreakerService.SEGMENT_BUILD_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), limitBytes + "b")
-            .build();
+        Settings settings = Settings.builder().put(HierarchyCircuitBreakerService.USE_REAL_MEMORY_USAGE_SETTING.getKey(), false).build();
+        // the breaker is defined by the DiskBBQ plugin, so tests register it the way a plugin does
+        BreakerSettings breakerSettings = new BreakerSettings(
+            SEGMENT_BUILD_BREAKER_NAME,
+            limitBytes,
+            1.0,
+            CircuitBreaker.Type.MEMORY,
+            CircuitBreaker.Durability.TRANSIENT
+        );
         return new HierarchyCircuitBreakerService(
             CircuitBreakerMetrics.NOOP,
             settings,
-            List.of(),
+            List.of(breakerSettings),
             new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
-        ).getBreaker(CircuitBreaker.SEGMENT_BUILD);
+        ).getBreaker(SEGMENT_BUILD_BREAKER_NAME);
     }
 
     /** A breaker with room for any training of these tests' segments. */

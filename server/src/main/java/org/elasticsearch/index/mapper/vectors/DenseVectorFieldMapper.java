@@ -46,7 +46,6 @@ import org.elasticsearch.Build;
 import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.common.ParsingException;
-import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.settings.Setting;
@@ -1792,8 +1791,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
             ExecutorService mergingExecutorService,
             int numMergeWorkers,
             ExecutorService quantizerExecutorService,
-            @Nullable String sliceField,
-            CircuitBreaker segmentBuildBreaker
+            @Nullable String sliceField
         ) {
             return getVectorsFormat(elementType, mergingExecutorService, numMergeWorkers, quantizerExecutorService);
         }
@@ -3211,14 +3209,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
             int numMergeWorkers,
             ExecutorService quantizerExecutorService
         ) {
-            return getVectorsFormat(
-                elementType,
-                mergingExecutorService,
-                numMergeWorkers,
-                quantizerExecutorService,
-                null,
-                NoopCircuitBreaker.INSTANCE
-            );
+            return getVectorsFormat(elementType, mergingExecutorService, numMergeWorkers, quantizerExecutorService, null);
         }
 
         @Override
@@ -3227,8 +3218,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
             ExecutorService mergingExecutorService,
             int numMergeWorkers,
             ExecutorService quantizerExecutorService,
-            @Nullable String sliceField,
-            CircuitBreaker segmentBuildBreaker
+            @Nullable String sliceField
         ) {
             assert elementType == ElementType.FLOAT || elementType == ElementType.BFLOAT16 || elementType == ElementType.BYTE;
             if (indexVersionCreated.onOrAfter(IndexVersions.DISK_BBQ_LICENSE_ENFORCEMENT)) {
@@ -3257,7 +3247,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
                         IvfFlushConfigSource.empty(),
                         IvfMergeConfigResolver.useCodecDefault(),
                         onDiskMerge,
-                        segmentBuildBreaker
+                        NoopCircuitBreaker.INSTANCE
                     );
                 }
                 IvfMergeConfigResolver nextMergeConfigResolver = autoCalibrate()
@@ -3295,7 +3285,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
                         IvfFlushConfigSource.empty(),
                         IvfMergeConfigResolver.useCodecDefault(),
                         onDiskMerge,
-                        segmentBuildBreaker
+                        NoopCircuitBreaker.INSTANCE
                     );
                 } else {
                     IvfMergeConfigResolver mergeConfigResolver = autoCalibrate()
@@ -4843,14 +4833,11 @@ public class DenseVectorFieldMapper extends FieldMapper {
      * @param defaultFormat      the default kNN vectors format to use if no custom format is configured
      * @param indexSettings      the index settings
      * @param threadPool         the thread pool to use for merging, or {@code null} if not available
-     * @param segmentBuildBreaker the breaker the format's flushes and merges reserve the memory of building segment data
-     *        structures on, if the format limits it
      */
     public KnnVectorsFormat getKnnVectorsFormatForField(
         KnnVectorsFormat defaultFormat,
         IndexSettings indexSettings,
-        @Nullable ThreadPool threadPool,
-        CircuitBreaker segmentBuildBreaker
+        @Nullable ThreadPool threadPool
     ) {
         ExecutorService mergingExecutorService = null;
         int maxMergingWorkers = 1;
@@ -4895,8 +4882,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     elementType,
                     mergingExecutorService,
                     maxMergingWorkers,
-                    quantizerExecutorService,
-                    segmentBuildBreaker
+                    quantizerExecutorService
                 );
                 if (extraKnnFormat != null) {
                     break;
@@ -4909,8 +4895,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     mergingExecutorService,
                     maxMergingWorkers,
                     quantizerExecutorService,
-                    sliceField,
-                    segmentBuildBreaker
+                    sliceField
                 );
         }
         // It's legal to reuse the same format name as this is the same on-disk format.

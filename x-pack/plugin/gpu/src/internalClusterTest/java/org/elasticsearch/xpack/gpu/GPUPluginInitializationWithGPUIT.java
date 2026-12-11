@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.gpu;
 
-import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.gpu.GPUSupport;
 import org.elasticsearch.index.IndexService;
@@ -95,8 +94,7 @@ public class GPUPluginInitializationWithGPUIT extends ESIntegTestCase {
             DenseVectorFieldMapper.ElementType.FLOAT,
             null,
             1,
-            null,
-            NoopCircuitBreaker.INSTANCE
+            null
         );
         assertNotNull(format);
     }
@@ -118,8 +116,7 @@ public class GPUPluginInitializationWithGPUIT extends ESIntegTestCase {
             DenseVectorFieldMapper.ElementType.FLOAT,
             null,
             1,
-            null,
-            NoopCircuitBreaker.INSTANCE
+            null
         );
         assertNull(format);
     }
@@ -146,8 +143,7 @@ public class GPUPluginInitializationWithGPUIT extends ESIntegTestCase {
             unsupportedElementType,
             null,
             1,
-            null,
-            NoopCircuitBreaker.INSTANCE
+            null
         );
         assertNull(format);
     }
@@ -170,8 +166,7 @@ public class GPUPluginInitializationWithGPUIT extends ESIntegTestCase {
             DenseVectorFieldMapper.ElementType.FLOAT,
             null,
             1,
-            null,
-            NoopCircuitBreaker.INSTANCE
+            null
         );
         assertNull(format);
     }
@@ -194,8 +189,7 @@ public class GPUPluginInitializationWithGPUIT extends ESIntegTestCase {
             DenseVectorFieldMapper.ElementType.FLOAT,
             null,
             1,
-            null,
-            NoopCircuitBreaker.INSTANCE
+            null
         );
         assertNotNull(format);
     }
@@ -217,8 +211,7 @@ public class GPUPluginInitializationWithGPUIT extends ESIntegTestCase {
             DenseVectorFieldMapper.ElementType.FLOAT,
             null,
             1,
-            null,
-            NoopCircuitBreaker.INSTANCE
+            null
         );
         assertNull(format);
     }
@@ -245,8 +238,7 @@ public class GPUPluginInitializationWithGPUIT extends ESIntegTestCase {
             unsupportedElementType,
             null,
             1,
-            null,
-            NoopCircuitBreaker.INSTANCE
+            null
         );
         assertNull(format);
     }
@@ -269,8 +261,7 @@ public class GPUPluginInitializationWithGPUIT extends ESIntegTestCase {
             DenseVectorFieldMapper.ElementType.FLOAT,
             null,
             1,
-            null,
-            NoopCircuitBreaker.INSTANCE
+            null
         );
         assertNull(format);
     }
@@ -293,8 +284,7 @@ public class GPUPluginInitializationWithGPUIT extends ESIntegTestCase {
             DenseVectorFieldMapper.ElementType.FLOAT,
             null,
             1,
-            null,
-            NoopCircuitBreaker.INSTANCE
+            null
         );
         assertNull(format);
     }

@@ -58,7 +58,6 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
-import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.oneOf;
 import static org.hamcrest.Matchers.sameInstance;
@@ -963,61 +962,6 @@ public class HierarchyCircuitBreakerServiceTests extends ESTestCase {
         assertCircuitBreakerLimitWarning();
     }
 
-    public void testSegmentBuildBreakerHasItsDefaultLimit() {
-        HierarchyCircuitBreakerService service = new HierarchyCircuitBreakerService(
-            CircuitBreakerMetrics.NOOP,
-            Settings.EMPTY,
-            Collections.emptyList(),
-            new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
-        );
-
-        CircuitBreaker breaker = service.getBreaker(CircuitBreaker.SEGMENT_BUILD);
-        assertThat(breaker, notNullValue());
-        assertThat(breaker.getLimit(), equalTo(MemorySizeValue.parseBytesSizeValueOrHeapRatio("30%", "test").getBytes()));
-        assertThat(breaker.getOverhead(), equalTo(1.0));
-        assertThat(breaker.getUsed(), equalTo(0L));
-    }
-
-    public void testSegmentBuildBreakerLimitAndOverheadAreDynamic() {
-        Settings settings = Settings.builder()
-            .put(HierarchyCircuitBreakerService.USE_REAL_MEMORY_USAGE_SETTING.getKey(), "false")
-            .put(HierarchyCircuitBreakerService.SEGMENT_BUILD_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), "100b")
-            .build();
-        ClusterSettings clusterSettings = new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
-        HierarchyCircuitBreakerService service = new HierarchyCircuitBreakerService(
-            CircuitBreakerMetrics.NOOP,
-            settings,
-            Collections.emptyList(),
-            clusterSettings
-        );
-        CircuitBreaker breaker = service.getBreaker(CircuitBreaker.SEGMENT_BUILD);
-        assertThat(breaker.getLimit(), equalTo(100L));
-
-        CircuitBreakingException exception = expectThrows(
-            CircuitBreakingException.class,
-            () -> breaker.addEstimateBytesAndMaybeBreak(101, "test")
-        );
-        assertThat(exception.getMessage(), containsString("[segment_build] Data too large"));
-        assertThat("a refused reservation is not held", breaker.getUsed(), equalTo(0L));
-        assertThat(breaker.getTrippedCount(), equalTo(1L));
-
-        clusterSettings.applySettings(
-            Settings.builder()
-                .put(settings)
-                .put(HierarchyCircuitBreakerService.SEGMENT_BUILD_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), "200b")
-                .put(HierarchyCircuitBreakerService.SEGMENT_BUILD_CIRCUIT_BREAKER_OVERHEAD_SETTING.getKey(), "2.0")
-                .build()
-        );
-        assertThat(breaker.getLimit(), equalTo(200L));
-        assertThat(breaker.getOverhead(), equalTo(2.0));
-        // the overhead multiplies the usage that is compared to the limit, not the usage held: 101 * 2 is over 200, 100 * 2 is not
-        expectThrows(CircuitBreakingException.class, () -> breaker.addEstimateBytesAndMaybeBreak(101, "test"));
-        breaker.addEstimateBytesAndMaybeBreak(100, "test");
-        assertThat(breaker.getUsed(), equalTo(100L));
-        breaker.addWithoutBreaking(-100);
-        assertThat(breaker.getUsed(), equalTo(0L));
-    }
-
     public void testRegisterCustomCircuitBreakers_WithDuplicates() {
         IllegalArgumentException iae = expectThrows(
             IllegalArgumentException.class,
@@ -1243,8 +1187,7 @@ public class HierarchyCircuitBreakerServiceTests extends ESTestCase {
             CircuitBreaker.PARENT,
             CircuitBreaker.FIELDDATA,
             CircuitBreaker.REQUEST,
-            CircuitBreaker.IN_FLIGHT_REQUESTS,
-            CircuitBreaker.SEGMENT_BUILD
+            CircuitBreaker.IN_FLIGHT_REQUESTS
         );
         final Set<String> limitTypes = limits.stream()
             .map(m -> (String) m.attributes().get(ChildMemoryCircuitBreaker.BREAKER_METRIC_TYPE_ATTRIBUTE))

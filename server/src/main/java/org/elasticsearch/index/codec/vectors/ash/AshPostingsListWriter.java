@@ -19,7 +19,6 @@ import org.apache.lucene.util.BitUtil;
 import org.apache.lucene.util.packed.PackedInts;
 import org.apache.lucene.util.packed.PackedLongValues;
 import org.elasticsearch.common.CheckedIntFunction;
-import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.index.codec.vectors.cluster.KMeansFloatVectorValues;
@@ -228,17 +227,22 @@ public class AshPostingsListWriter {
             // Nothing is allocated or written before the reservation that throws, so the segment can be written as if the
             // projection had been chosen without training
             Optional<AshProjectionMatrix> fallback = projectionSource.existingMatrix();
-            logger.debug(
-                () -> Strings.format(
-                    "ASH projection training for field [%s] refused by circuit breaker [%s], using %s",
+            if (fallback.isPresent()) {
+                logger.warn(
+                    "ASH projection training for field [{}] refused by circuit breaker [{}], using existing projection [{}]",
                     fieldInfo.name,
                     breaker.getName(),
-                    fallback.map(m -> "projection " + m.id()).orElse("the seeded projection")
-                ),
-                e
-            );
-            trained = fallback.map(AsymmetricHashingQuantizer::unchangedProjection)
-                .orElseGet(() -> ashQuantizer.seededProjection(originalDim, nDims));
+                    fallback.get().id()
+                );
+                trained = AsymmetricHashingQuantizer.unchangedProjection(fallback.get());
+            } else {
+                logger.warn(
+                    "ASH projection training for field [{}] refused by circuit breaker [{}], using random projection",
+                    fieldInfo.name,
+                    breaker.getName()
+                );
+                trained = ashQuantizer.seededProjection(originalDim, nDims);
+            }
         }
 
         // Store the projection matrix for later serialization. The quantizer reports whether W may be inherited or

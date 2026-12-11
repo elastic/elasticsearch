@@ -10,7 +10,6 @@
 package org.elasticsearch.index.mapper.vectors;
 
 import org.apache.lucene.codecs.KnnVectorsFormat;
-import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 
@@ -39,8 +38,7 @@ public interface VectorsFormatProvider {
         DenseVectorFieldMapper.ElementType elementType,
         ExecutorService mergingExecutorService,
         int maxMergingWorkers,
-        ExecutorService quantizerExecutorService,
-        CircuitBreaker segmentBuildBreaker
+        ExecutorService quantizerExecutorService
     );
 
     /**

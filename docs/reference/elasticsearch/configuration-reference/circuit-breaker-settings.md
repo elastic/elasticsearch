@@ -64,23 +64,6 @@ $$$request-breaker-overhead$$$
 :   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) A constant that all request estimations are multiplied with to determine a final estimation. Defaults to `1`.
 
 
-## Segment build circuit breaker [segment-build-circuit-breaker]
-```{applies_to}
-stack: ga 9.7+
-```
-The segment build circuit breaker limits the memory that flushes and merges use while they build segment data structures. When a flush or merge can't reserve the memory it needs to build new structures for a vector field, it reuses existing structures instead of failing. This may reduce recall for subsequent searches.
-
-$$$segment-build-breaker-limit$$$
-
-`indices.breaker.segment_build.limit`
-:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Limit for the segment build breaker, defaults to 30% of JVM heap.
-
-$$$segment-build-breaker-overhead$$$
-
-`indices.breaker.segment_build.overhead`
-:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) A constant that all segment build estimations are multiplied with to determine a final estimation. Defaults to `1`.
-
-
 ## In flight requests circuit breaker [in-flight-circuit-breaker]
 
 The in flight requests circuit breaker allows Elasticsearch to limit the memory usage of all currently active incoming requests on transport or HTTP level from exceeding a certain amount of memory on a node. The memory usage is based on the content length of the request itself. This circuit breaker also considers that memory is not only needed for representing the raw request but also as a structured object which is reflected by default overhead.
@@ -157,6 +140,28 @@ This circuit breaker can be configured using the following settings:
     `noop`
     :   Disables the breaker.
 
+## Segment build circuit breaker [segment-build-circuit-breaker]
+```{applies_to}
+stack: preview 9.7
+```
+The segment build circuit breaker limits the memory that flushes and merges use while they build segment data structures for `bbq_disk` ASH vector fields. When a flush or merge can't reserve the memory it needs to build new structures, it reuses existing structures instead of failing. This may reduce recall for subsequent searches.
+
+This circuit breaker can be configured using the following settings:
+
+`breaker.segment_build.limit`
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Limit for the segment build breaker. This value is defined as a percentage of the JVM heap. Defaults to `30%`.
+
+`breaker.segment_build.overhead`
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) A constant that all segment build estimations are multiplied with to determine a final estimation. Defaults to `1`.
+
+`breaker.segment_build.type`
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Circuit breaker type. Valid values are:
+
+    `memory` (Default)
+    :   The breaker limits memory usage for segment builds.
+
+    `noop`
+    :   Disables the breaker.
 
 
 ## ES|QL circuit breaker [circuit-breakers-page-esql]

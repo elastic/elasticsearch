@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.gpu;
 
-import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.gpu.GPUSupport;
 import org.elasticsearch.index.IndexService;
@@ -77,8 +76,7 @@ public class GPUPluginInitializationWithoutGPUIT extends ESIntegTestCase {
             DenseVectorFieldMapper.ElementType.FLOAT,
             null,
             1,
-            null,
-            NoopCircuitBreaker.INSTANCE
+            null
         );
         assertNull(format);
     }

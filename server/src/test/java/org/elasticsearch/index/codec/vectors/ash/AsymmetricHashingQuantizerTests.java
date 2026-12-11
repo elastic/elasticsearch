@@ -16,6 +16,7 @@ import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.codec.vectors.VectorTestUtils;
+import org.elasticsearch.indices.breaker.BreakerSettings;
 import org.elasticsearch.indices.breaker.CircuitBreakerMetrics;
 import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.elasticsearch.simdvec.ESVectorUtil;
@@ -1665,17 +1666,24 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
     }
 
     /** A segment build breaker that refuses reservations over {@code limitBytes}. */
+    private static final String SEGMENT_BUILD_BREAKER_NAME = "segment_build";
+
     private static CircuitBreaker segmentBuildBreaker(long limitBytes) {
-        Settings settings = Settings.builder()
-            .put(HierarchyCircuitBreakerService.USE_REAL_MEMORY_USAGE_SETTING.getKey(), false)
-            .put(HierarchyCircuitBreakerService.SEGMENT_BUILD_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), limitBytes + "b")
-            .build();
+        Settings settings = Settings.builder().put(HierarchyCircuitBreakerService.USE_REAL_MEMORY_USAGE_SETTING.getKey(), false).build();
+        // the breaker is defined by the DiskBBQ plugin, so tests register it the way a plugin does
+        BreakerSettings breakerSettings = new BreakerSettings(
+            SEGMENT_BUILD_BREAKER_NAME,
+            limitBytes,
+            1.0,
+            CircuitBreaker.Type.MEMORY,
+            CircuitBreaker.Durability.TRANSIENT
+        );
         return new HierarchyCircuitBreakerService(
             CircuitBreakerMetrics.NOOP,
             settings,
-            List.of(),
+            List.of(breakerSettings),
             new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
-        ).getBreaker(CircuitBreaker.SEGMENT_BUILD);
+        ).getBreaker(SEGMENT_BUILD_BREAKER_NAME);
     }
 
     /** As {@link #reuseTestQuantizer}, with training memory reserved on {@code breaker}. */

@@ -542,4 +542,48 @@ public abstract class SearchBasedChangesSnapshotTests extends EngineTestCase {
             assertThat(engine.countChanges("test", fromSeqNo.getAsLong(), toSeqNo.getAsLong()), equalTo(numOps));
         }
     }
+
+    public void testSequenceNumberGapsAcrossWindows() throws Exception {
+        try (Store store = createStore(); Engine engine = createEngine(defaultSettings, store, createTempDir(), NoMergePolicy.INSTANCE)) {
+            // A small batch size gives small windows (64 x batch size), so the gaps below are wider than a window.
+            int batchSize = between(1, 4);
+            List<Long> expectedSeqNos = new ArrayList<>();
+            long seqNo = randomLongBetween(0, 10);
+            int numRuns = between(2, 5);
+            for (int run = 0; run < numRuns; run++) {
+                int runLength = between(1, 600);
+                for (int i = 0; i < runLength; i++) {
+                    String id = Long.toString(seqNo);
+                    ParsedDocument doc = parseDocument(engine.engineConfig.getMapperService(), id, null);
+                    engine.index(replicaIndexForDoc(doc, 1, seqNo, false));
+                    expectedSeqNos.add(seqNo);
+                    seqNo++;
+                }
+                seqNo += randomLongBetween(1_000, 100_000);
+            }
+            engine.refresh("test");
+            for (long toSeqNo : new long[] { Long.MAX_VALUE, expectedSeqNos.getLast() }) {
+                Engine.Searcher searcher = engine.acquireSearcher("test", Engine.SearcherScope.INTERNAL, SplitShardCountSummary.IRRELEVANT);
+                try (
+                    Translog.Snapshot snapshot = newRandomSnapshot(
+                        engine.engineConfig.getMapperService(),
+                        searcher,
+                        batchSize,
+                        0,
+                        toSeqNo,
+                        false,
+                        randomBoolean(),
+                        randomBoolean(),
+                        IndexVersion.current()
+                    )
+                ) {
+                    searcher = null;
+                    List<Long> actualSeqNos = drainAll(snapshot).stream().map(Translog.Operation::seqNo).toList();
+                    assertThat(actualSeqNos, equalTo(expectedSeqNos));
+                } finally {
+                    IOUtils.close(searcher);
+                }
+            }
+        }
+    }
 }

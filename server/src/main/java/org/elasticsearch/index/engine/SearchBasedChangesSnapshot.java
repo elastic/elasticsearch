@@ -17,13 +17,21 @@ import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
+import org.apache.lucene.search.CollectionTerminatedException;
+import org.apache.lucene.search.Collector;
+import org.apache.lucene.search.CollectorManager;
 import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.LeafCollector;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.Scorable;
+import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TopFieldCollectorManager;
+import org.apache.lucene.search.TotalHits;
+import org.apache.lucene.util.ArrayUtil;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.core.IOUtils;
@@ -38,6 +46,8 @@ import org.elasticsearch.search.lookup.Source;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -48,6 +58,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public abstract class SearchBasedChangesSnapshot implements Translog.Snapshot, Closeable {
     public static final int DEFAULT_BATCH_SIZE = 1024;
+
+    /** Number of batches covered by one sequence number window. */
+    private static final int WINDOW_BATCHES = 64;
 
     private final IndexSettings indexSettings;
     private final IndexSearcher indexSearcher;
@@ -61,7 +74,13 @@ public abstract class SearchBasedChangesSnapshot implements Translog.Snapshot, C
 
     private final boolean accessStats;
     private final int totalHits;
-    private FieldDoc afterDoc;
+    private final long windowSize;
+    private long nextWindowStart;
+    private boolean windowsExhausted;
+    // Sorted window entries: (seqNo - windowStart) << 32 | global doc id.
+    private long[] window = new long[0];
+    private long windowBase;
+    private int windowPos;
     private long lastSeenSeqNo;
 
     /**
@@ -109,6 +128,9 @@ public abstract class SearchBasedChangesSnapshot implements Translog.Snapshot, C
 
         long requestingSize = (toSeqNo - fromSeqNo == Long.MAX_VALUE) ? Long.MAX_VALUE : (toSeqNo - fromSeqNo + 1L);
         this.searchBatchSize = (int) Math.min(requestingSize, searchBatchSize);
+        // offsets within a window must fit in 32 bits
+        this.windowSize = Math.min((long) searchBatchSize * WINDOW_BATCHES, Integer.MAX_VALUE);
+        this.nextWindowStart = fromSeqNo;
 
         this.accessStats = accessStats;
         this.totalHits = accessStats ? indexSearcher.count(rangeQuery(indexSettings, fromSeqNo, toSeqNo)) : -1;
@@ -210,24 +232,128 @@ public abstract class SearchBasedChangesSnapshot implements Translog.Snapshot, C
     }
 
     /**
-     * Retrieves the next batch of top documents based on the sequence range.
+     * Retrieves the next batch of documents, ordered by sequence number (ties by doc id).
+     * <p>
+     * Documents are collected one sequence number window at a time: a window costs one scan, and then serves many batches.
+     * With doc values only {@code _seq_no} and an index sort that is not on {@code _seq_no}, every scan reads almost
+     * the whole shard, so the window size sets the number of scans.
      *
      * @return TopDocs instance containing the documents in the current batch.
      */
     protected TopDocs nextTopDocs() throws IOException {
-        Query rangeQuery = rangeQuery(indexSettings, Math.max(fromSeqNo, lastSeenSeqNo), toSeqNo);
-        SortField sortBySeqNo = new SortField(SeqNoFieldMapper.NAME, SortField.Type.LONG);
-
-        TopFieldCollectorManager collectorManager = new TopFieldCollectorManager(new Sort(sortBySeqNo), searchBatchSize, afterDoc, 0);
-        TopDocs results = indexSearcher.search(rangeQuery, collectorManager);
-
-        if (results.scoreDocs.length > 0) {
-            afterDoc = (FieldDoc) results.scoreDocs[results.scoreDocs.length - 1];
+        while (windowPos == window.length && windowsExhausted == false) {
+            loadNextWindow();
         }
-        for (int i = 0; i < results.scoreDocs.length; i++) {
-            results.scoreDocs[i].shardIndex = i;
+        int count = Math.min(searchBatchSize, window.length - windowPos);
+        FieldDoc[] docs = new FieldDoc[count];
+        for (int i = 0; i < count; i++) {
+            long entry = window[windowPos++];
+            long seqNo = windowBase + (entry >>> 32);
+            FieldDoc doc = new FieldDoc((int) entry, Float.NaN, new Object[] { seqNo });
+            doc.shardIndex = i;
+            docs[i] = doc;
         }
-        return results;
+        return new TopDocs(new TotalHits(count, TotalHits.Relation.EQUAL_TO), docs);
+    }
+
+    private void loadNextWindow() throws IOException {
+        long from = nextWindowStart;
+        long to = toSeqNo - from < windowSize ? toSeqNo : from + windowSize - 1;
+        WindowCollectorManager collectorManager = new WindowCollectorManager(from);
+        long[] entries = indexSearcher.search(rangeQuery(indexSettings, from, to), collectorManager);
+        Arrays.sort(entries);
+        window = entries;
+        windowBase = from;
+        windowPos = 0;
+        if (to == toSeqNo) {
+            windowsExhausted = true;
+        } else if (entries.length == 0) {
+            // History may have gaps (for example when toSeqNo is Long.MAX_VALUE): jump to the next sequence number that exists.
+            Long next = nextSeqNoAtOrAfter(to + 1);
+            if (next == null) {
+                windowsExhausted = true;
+            } else {
+                nextWindowStart = next;
+            }
+        } else {
+            nextWindowStart = to + 1;
+        }
+    }
+
+    private Long nextSeqNoAtOrAfter(long seqNo) throws IOException {
+        Query query = rangeQuery(indexSettings, seqNo, toSeqNo);
+        Sort sort = new Sort(new SortField(SeqNoFieldMapper.NAME, SortField.Type.LONG));
+        TopDocs results = indexSearcher.search(query, new TopFieldCollectorManager(sort, 1, null, 0));
+        return results.scoreDocs.length == 0 ? null : (Long) ((FieldDoc) results.scoreDocs[0]).fields[0];
+    }
+
+    /**
+     * Collects {@code (seqNo - windowStart) << 32 | docId} for every matching document.
+     */
+    private static final class WindowCollectorManager implements CollectorManager<WindowCollector, long[]> {
+        private final long windowStart;
+
+        WindowCollectorManager(long windowStart) {
+            this.windowStart = windowStart;
+        }
+
+        @Override
+        public WindowCollector newCollector() {
+            return new WindowCollector(windowStart);
+        }
+
+        @Override
+        public long[] reduce(Collection<WindowCollector> collectors) {
+            int total = 0;
+            for (WindowCollector collector : collectors) {
+                total += collector.size;
+            }
+            long[] result = new long[total];
+            int offset = 0;
+            for (WindowCollector collector : collectors) {
+                System.arraycopy(collector.entries, 0, result, offset, collector.size);
+                offset += collector.size;
+            }
+            return result;
+        }
+    }
+
+    private static final class WindowCollector implements Collector {
+        private final long windowStart;
+        private long[] entries = new long[1024];
+        private int size;
+
+        WindowCollector(long windowStart) {
+            this.windowStart = windowStart;
+        }
+
+        @Override
+        public ScoreMode scoreMode() {
+            return ScoreMode.COMPLETE_NO_SCORES;
+        }
+
+        @Override
+        public LeafCollector getLeafCollector(LeafReaderContext context) throws IOException {
+            NumericDocValues seqNos = context.reader().getNumericDocValues(SeqNoFieldMapper.NAME);
+            if (seqNos == null) {
+                throw new CollectionTerminatedException();
+            }
+            int docBase = context.docBase;
+            return new LeafCollector() {
+                @Override
+                public void setScorer(Scorable scorer) {}
+
+                @Override
+                public void collect(int doc) throws IOException {
+                    boolean hasSeqNo = seqNos.advanceExact(doc);
+                    assert hasSeqNo : "matching document without [" + SeqNoFieldMapper.NAME + "]";
+                    if (size == entries.length) {
+                        entries = ArrayUtil.grow(entries, size + 1);
+                    }
+                    entries[size++] = ((seqNos.longValue() - windowStart) << 32) | (docBase + doc);
+                }
+            };
+        }
     }
 
     /**

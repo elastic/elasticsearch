@@ -52,7 +52,7 @@ public class AshFastScanScorerTests extends BaseVectorizationTests {
     }
 
     /**
-     * Writes a posting list of full blocks and a tail block, with random dimensions that often leave the last group or pair
+     * Writes posting lists of full blocks and a tail block, with random dimensions that often leave the last group or pair
      * partly padded, and checks the scalar and native scorers against the reference, in bulk and masked, and that each
      * consumes exactly the bytes of the blocks.
      */
@@ -87,18 +87,28 @@ public class AshFastScanScorerTests extends BaseVectorizationTests {
         }
     }
 
+    /**
+     * Scores two posting lists with the same scorers. The second has the shorter tail block, so the native scorer pads it
+     * with the stale bytes of the first one's.
+     */
     private void assertScorersMatchReference(int nDims, int bitsPerDim, ScoringQuery tables) throws IOException {
-        int numVectors = AshFastScan.BLOCK_SIZE * randomIntBetween(0, 3) + randomIntBetween(1, AshFastScan.BLOCK_SIZE);
+        int firstTail = randomIntBetween(2, AshFastScan.BLOCK_SIZE - 1);
+        int[] numVectors = {
+            AshFastScan.BLOCK_SIZE * randomIntBetween(0, 3) + firstTail,
+            AshFastScan.BLOCK_SIZE * randomIntBetween(0, 3) + randomIntBetween(1, firstTail - 1) };
         int pairs = AshFastScan.pairs(nDims, bitsPerDim);
-        byte[] levels = AshTestUtils.randomLevels(random(), numVectors * nDims, bitsPerDim);
+        byte[][] levels = new byte[numVectors.length][];
         try (Directory dir = newParametrizedDirectory(directoryType)) {
             try (IndexOutput out = dir.createOutput("fastscan.bin", IOContext.DEFAULT)) {
                 byte[] block = new byte[AshFastScan.BLOCK_SIZE * pairs];
-                for (int start = 0; start < numVectors; start += AshFastScan.BLOCK_SIZE) {
-                    int count = Math.min(AshFastScan.BLOCK_SIZE, numVectors - start);
-                    byte[] blockLevels = Arrays.copyOfRange(levels, start * nDims, (start + count) * nDims);
-                    AshFastScan.packBlock(blockLevels, count, nDims, bitsPerDim, block);
-                    out.writeBytes(block, 0, count * pairs);
+                for (int list = 0; list < numVectors.length; list++) {
+                    levels[list] = AshTestUtils.randomLevels(random(), numVectors[list] * nDims, bitsPerDim);
+                    for (int start = 0; start < numVectors[list]; start += AshFastScan.BLOCK_SIZE) {
+                        int count = Math.min(AshFastScan.BLOCK_SIZE, numVectors[list] - start);
+                        byte[] blockLevels = Arrays.copyOfRange(levels[list], start * nDims, (start + count) * nDims);
+                        AshFastScan.packBlock(blockLevels, count, nDims, bitsPerDim, block);
+                        out.writeBytes(block, 0, count * pairs);
+                    }
                 }
                 CodecUtil.writeFooter(out);
             }
@@ -109,12 +119,16 @@ public class AshFastScanScorerTests extends BaseVectorizationTests {
                 if (directoryType == DirectoryType.MMAP && SimdVecLibrary.instance().isPresent()) {
                     assertThat(nativeScorer, instanceOf(NativeAshFastScanScorer.class));
                 }
-                assertScoresMatchReference(nativeScorer, nativeInput, tables, levels, nDims, bitsPerDim, numVectors);
+                for (int list = 0; list < numVectors.length; list++) {
+                    assertScoresMatchReference(nativeScorer, nativeInput, tables, levels[list], nDims, bitsPerDim, numVectors[list]);
+                }
                 IndexInput scalarInput = in.clone();
                 AshBlockScorer scalarScorer = defaultProvider().getVectorScorerFactory()
                     .newAshFastScanScorer(scalarInput, nDims, bitsPerDim);
                 assertThat(scalarScorer, instanceOf(AshFastScanScorer.class));
-                assertScoresMatchReference(scalarScorer, scalarInput, tables, levels, nDims, bitsPerDim, numVectors);
+                for (int list = 0; list < numVectors.length; list++) {
+                    assertScoresMatchReference(scalarScorer, scalarInput, tables, levels[list], nDims, bitsPerDim, numVectors[list]);
+                }
             }
         }
     }
@@ -129,6 +143,7 @@ public class AshFastScanScorerTests extends BaseVectorizationTests {
         int numVectors
     ) throws IOException {
         String name = scorer.getClass().getSimpleName();
+        long startPointer = input.getFilePointer();
         float[] scores = new float[AshFastScan.BLOCK_SIZE];
         for (int start = 0; start < numVectors; start += AshFastScan.BLOCK_SIZE) {
             int count = Math.min(AshFastScan.BLOCK_SIZE, numVectors - start);
@@ -146,6 +161,6 @@ public class AshFastScanScorerTests extends BaseVectorizationTests {
                 }
             }
         }
-        assertThat(name, input.getFilePointer(), equalTo((long) numVectors * AshFastScan.pairs(nDims, bitsPerDim)));
+        assertThat(name, input.getFilePointer() - startPointer, equalTo((long) numVectors * AshFastScan.pairs(nDims, bitsPerDim)));
     }
 }

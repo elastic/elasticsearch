@@ -55,6 +55,20 @@ public class EsqlAscTimestampSortOnDescIndexSortIT extends AbstractEsqlIntegTest
         assertThat(timestamps("SORT @timestamp ASC | LIMIT " + limit), equalTo(expectedTimestamps(docs, limit)));
     }
 
+    /** Documents without a timestamp come first, then the smallest timestamps. */
+    public void testAscSortNullsFirst() throws IOException {
+        List<Doc> docs = populate(true);
+        long nulls = docs.stream().filter(d -> d.timestamp() == null).count();
+        // More rows than documents without a timestamp, so the rows also hold timestamps
+        int limit = (int) nulls + randomIntBetween(1, 10);
+        List<Long> expected = docs.stream()
+            .map(Doc::timestamp)
+            .sorted(Comparator.nullsFirst(Comparator.<Long>naturalOrder()))
+            .limit(limit)
+            .toList();
+        assertThat(timestamps("SORT @timestamp ASC NULLS FIRST | LIMIT " + limit), equalTo(expected));
+    }
+
     /**
      * Documents with the same timestamp are in the order they were indexed, so the ones with the smallest ids are before the end
      * of the segment. The tail holds only the last ones, so with a second key the top n are not in it.

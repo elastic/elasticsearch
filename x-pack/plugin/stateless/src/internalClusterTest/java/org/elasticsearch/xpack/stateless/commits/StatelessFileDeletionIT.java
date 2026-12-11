@@ -1146,10 +1146,10 @@ public class StatelessFileDeletionIT extends AbstractStatelessPluginIntegTestCas
         final var readers = new ArrayList<DirectoryReader>();
         final Runnable acquireLocalReaderForCurrentCommit = () -> {
             final var reader = mock(DirectoryReader.class);
-            shardLocalReadersTracker.trackOpenReader(
+            shardLocalReadersTracker.onLocalReaderOpened(
                 reader,
-                commitService.getCommitBCCResolverForShard(indexShard.shardId())
-                    .resolveReferencedBCCsForCommit(indexEngine.getCurrentGeneration())
+                commitService.getCommitBlobsDependenciesResolverForShard(indexShard.shardId())
+                    .resolveReferencedBlobsForCommit(indexEngine.getCurrentGeneration())
             );
             readers.add(reader);
         };
@@ -1293,10 +1293,10 @@ public class StatelessFileDeletionIT extends AbstractStatelessPluginIntegTestCas
         final var readers = new ArrayList<DirectoryReader>();
         final Runnable acquireLocalReaderForCurrentCommit = () -> {
             final var reader = mock(DirectoryReader.class);
-            shardLocalReadersTracker.trackOpenReader(
+            shardLocalReadersTracker.onLocalReaderOpened(
                 reader,
-                commitService.getCommitBCCResolverForShard(indexShard.shardId())
-                    .resolveReferencedBCCsForCommit(indexEngine.getCurrentGeneration())
+                commitService.getCommitBlobsDependenciesResolverForShard(indexShard.shardId())
+                    .resolveReferencedBlobsForCommit(indexEngine.getCurrentGeneration())
             );
             readers.add(reader);
         };

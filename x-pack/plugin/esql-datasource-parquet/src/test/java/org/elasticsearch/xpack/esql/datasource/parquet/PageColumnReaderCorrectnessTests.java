@@ -38,9 +38,12 @@ import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.common.util.PageCacheRecycler;
+import org.elasticsearch.compute.data.AbstractBlockRefCounted;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BooleanBlock;
@@ -549,6 +552,51 @@ public class PageColumnReaderCorrectnessTests extends ESTestCase {
             assertEquals(0, result.getPositionCount());
         } finally {
             result.close();
+        }
+    }
+
+    public void testFilterBlockCloseErrorClosesReplacementWithoutDoubleRelease() {
+        LimitedBreaker breaker = new LimitedBreaker("filter-close-error", ByteSizeValue.ofMb(1));
+        BlockFactory tracking = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        for (boolean viaReadHelper : List.of(false, true)) {
+            Block source = tracking.newLongArrayVector(new long[] { 10, 20, 30, 40 }, 4).asBlock();
+            ((AbstractBlockRefCounted) source).attachReleasable(() -> { throw new AssertionError("source close boom"); });
+            AssertionError err = expectThrows(AssertionError.class, () -> {
+                if (viaReadHelper) {
+                    PageColumnReader.filterAndRelease(source, new int[] { 0, 2 }, 2, tracking);
+                } else {
+                    PageColumnReader.filterBlock(source, new int[] { 0, 2 }, 2, tracking);
+                }
+            });
+            assertEquals("source close boom", err.getMessage());
+            assertEquals("no double-release failure may be suppressed", 0, err.getSuppressed().length);
+            assertTrue("source must stay released", ((AbstractBlockRefCounted) source).isReleased());
+            assertEquals("filtered replacement block must be closed on source release failure", 0L, breaker.getUsed());
+        }
+    }
+
+    public void testConcatCloseErrorClosesReplacementAndSiblingsWithoutDoubleRelease() {
+        LimitedBreaker breaker = new LimitedBreaker("concat-close-error", ByteSizeValue.ofMb(1));
+        BlockFactory tracking = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        for (boolean viaReadHelper : List.of(false, true)) {
+            Block chunk0 = tracking.newLongArrayVector(new long[] { 1L, 2L }, 2).asBlock();
+            Block chunk1 = tracking.newLongArrayVector(new long[] { 3L, 4L }, 2).asBlock();
+            Block chunk2 = tracking.newLongArrayVector(new long[] { 5L, 6L }, 2).asBlock();
+            ((AbstractBlockRefCounted) chunk1).attachReleasable(() -> { throw new AssertionError("chunk1 close boom"); });
+            List<Block> chunks = new ArrayList<>(List.of(chunk0, chunk1, chunk2));
+            AssertionError err = expectThrows(AssertionError.class, () -> {
+                if (viaReadHelper) {
+                    PageColumnReader.concatAndRelease(chunks, tracking);
+                } else {
+                    BlockChunks.concat(chunks, tracking);
+                }
+            });
+            assertEquals("chunk1 close boom", err.getMessage());
+            assertEquals("no double-release failure may be suppressed", 0, err.getSuppressed().length);
+            assertTrue("chunk0 must be released", ((AbstractBlockRefCounted) chunk0).isReleased());
+            assertTrue("chunk1 must stay released", ((AbstractBlockRefCounted) chunk1).isReleased());
+            assertTrue("chunk2 sibling must also be released", ((AbstractBlockRefCounted) chunk2).isReleased());
+            assertEquals("joined replacement and all chunks must be closed", 0L, breaker.getUsed());
         }
     }
 

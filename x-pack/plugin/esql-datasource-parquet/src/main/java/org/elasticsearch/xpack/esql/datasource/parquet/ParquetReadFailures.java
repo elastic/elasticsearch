@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.parquet.io.ParquetDecodingException;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
@@ -39,21 +40,44 @@ final class ParquetReadFailures {
     private ParquetReadFailures() {}
 
     /**
-     * Closes {@code releasables} via {@link Releasables#close}, adding any thrown exception as
-     * suppressed on {@code cause} rather than letting it propagate and mask {@code cause}.
-     * {@link AssertionError} is caught in addition to {@link RuntimeException} to cover any
-     * {@code assert} statement inside a {@code close()} implementation. The self-suppression
-     * guard prevents the {@link IllegalArgumentException} that {@link Throwable#addSuppressed}
-     * throws when a releasable rethrows the same instance as the in-flight cause.
+     * Closes {@code releasables} via {@link Releasables#close}, adding any thrown
+     * {@link RuntimeException} or {@link Error} as suppressed on {@code cause} and continuing
+     * through every remaining slot rather than stranding sibling resources or replacing {@code cause}.
      */
     static void closePreservingCause(Throwable cause, Releasable... releasables) {
-        try {
-            Releasables.close(releasables);
-        } catch (RuntimeException | AssertionError cleanupFailure) {
-            if (cleanupFailure != cause) {
-                cause.addSuppressed(cleanupFailure);
+        closeAll(cause, releasables);
+    }
+
+    /**
+     * Closes every {@code consumed} input once, continuing through all inputs on any
+     * {@link RuntimeException} or {@link Error}. If any close fails, also closes
+     * {@code replacement} preserving the first release failure as primary, and rethrows it.
+     */
+    static void closeConsumedOrReleaseReplacement(Releasable replacement, Releasable... consumed) {
+        Throwable failure = closeAll(null, consumed);
+        if (failure != null) {
+            closeAll(failure, replacement);
+            if (failure instanceof Error err) {
+                throw err;
+            }
+            throw (RuntimeException) failure;
+        }
+    }
+
+    @Nullable
+    private static Throwable closeAll(@Nullable Throwable primary, Releasable... releasables) {
+        for (Releasable releasable : releasables) {
+            try {
+                Releasables.close(releasable);
+            } catch (RuntimeException | Error cleanupFailure) {
+                if (primary == null) {
+                    primary = cleanupFailure;
+                } else if (cleanupFailure != primary) {
+                    primary.addSuppressed(cleanupFailure);
+                }
             }
         }
+        return primary;
     }
 
     static RuntimeException wrap(Throwable t, String context) {

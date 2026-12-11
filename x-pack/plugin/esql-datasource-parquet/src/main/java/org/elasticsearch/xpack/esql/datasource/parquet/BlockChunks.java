@@ -14,7 +14,6 @@ import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.core.Releasables;
 
 import java.util.List;
 
@@ -64,6 +63,19 @@ final class BlockChunks {
      * chunk is handed back as the result, which transfers its ownership the same way.
      */
     static Block concat(List<Block> chunks, BlockFactory blockFactory) {
+        Block result = concatKeepInputs(chunks, blockFactory);
+        if (chunks.size() > 1) {
+            ParquetReadFailures.closeConsumedOrReleaseReplacement(result, chunks.toArray(Block[]::new));
+        }
+        return result;
+    }
+
+    /**
+     * Allocates and populates the concatenated block without closing {@code chunks} (for a single
+     * chunk, returns that chunk unchanged). On throw nothing has been returned and every input
+     * chunk remains open for the caller to release.
+     */
+    static Block concatKeepInputs(List<Block> chunks, BlockFactory blockFactory) {
         assert chunks.isEmpty() == false : "concat requires at least one chunk";
         if (chunks.size() == 1) {
             return chunks.get(0);
@@ -81,12 +93,7 @@ final class BlockChunks {
         }
 
         if (type == ElementType.NULL) {
-            // Allocate before closing so a breaker trip inside newConstantNullBlock leaves the chunks
-            // untouched for the caller to release, honouring the "closes nothing on throw" contract
-            // (mirrors the typed path, which closes only after build()).
-            Block result = blockFactory.newConstantNullBlock(total);
-            closeChunks(chunks);
-            return result;
+            return blockFactory.newConstantNullBlock(total);
         }
 
         if (type == ElementType.BYTES_REF) {
@@ -96,7 +103,6 @@ final class BlockChunks {
             // be sparse over it: copy values below.
             Block merged = concatSharedDictionary(chunks, blockFactory);
             if (merged != null) {
-                closeChunks(chunks);
                 return merged;
             }
         }
@@ -105,11 +111,7 @@ final class BlockChunks {
             for (Block chunk : chunks) {
                 builder.copyFrom(chunk, 0, chunk.getPositionCount());
             }
-            Block result = builder.build();
-            // Close only after build() succeeds so the throw path leaves every chunk for the caller
-            // to release (closing incrementally would leave the list half-closed on a mid-loop throw).
-            closeChunks(chunks);
-            return result;
+            return builder.build();
         }
     }
 
@@ -166,11 +168,5 @@ final class BlockChunks {
         // Nothing below can throw, so the dictionary ref is handed to the result as soon as it is taken.
         dictionary.incRef();
         return new OrdinalBytesRefBlock(mergedOrdinals, dictionary);
-    }
-
-    private static void closeChunks(List<Block> chunks) {
-        for (Block chunk : chunks) {
-            Releasables.closeExpectNoException(chunk);
-        }
     }
 }

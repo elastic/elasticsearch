@@ -691,6 +691,7 @@ public class ServiceAccountServiceTests extends ESTestCase {
             true,
             "Deploys things",
             null,
+            null,
             null
         );
         stubUserManagedAccount(account);
@@ -718,7 +719,15 @@ public class ServiceAccountServiceTests extends ESTestCase {
      */
     public void testUserManagedAccountAuthenticatesUnderItsFullName() {
         stubUserManagedAccount(
-            new UserManagedServiceAccount(USER_MANAGED_ACCOUNT_ID, List.of("deploy_bot_role_a"), true, "Deploys things", "Deploy Bot", "DB")
+            new UserManagedServiceAccount(
+                USER_MANAGED_ACCOUNT_ID,
+                List.of("deploy_bot_role_a"),
+                true,
+                "Deploys things",
+                "Deploy Bot",
+                "DB",
+                "#54B399"
+            )
         );
         stubIndexTokenAuthentication(true);
 
@@ -728,7 +737,7 @@ public class ServiceAccountServiceTests extends ESTestCase {
         final User user = future.actionGet().getEffectiveSubject().getUser();
         assertThat(user.principal(), equalTo(USER_MANAGED_ACCOUNT_ID.asPrincipal()));
         assertThat(user.fullName(), equalTo("Deploy Bot"));
-        // The initials and description only describe the account record, so the user carries neither.
+        // The initials, color and description only describe the account record, so the user carries none of them.
         assertThat(user.metadata(), equalTo(Map.of(ServiceAccountSettings.USER_MANAGED_SERVICE_ACCOUNT_FIELD, true)));
         assertThat(user.email(), nullValue());
     }
@@ -738,7 +747,7 @@ public class ServiceAccountServiceTests extends ESTestCase {
      */
     public void testUserManagedAccountWithoutAFullNameAuthenticatesUnderTheFixedName() {
         stubUserManagedAccount(
-            new UserManagedServiceAccount(USER_MANAGED_ACCOUNT_ID, List.of("deploy_bot_role_a"), true, null, null, "DB")
+            new UserManagedServiceAccount(USER_MANAGED_ACCOUNT_ID, List.of("deploy_bot_role_a"), true, null, null, "DB", null)
         );
         stubIndexTokenAuthentication(true);
 
@@ -765,7 +774,7 @@ public class ServiceAccountServiceTests extends ESTestCase {
      */
     public void testDisablingAnAccountDeniesItsTokensWithoutConsultingTheTokenStore() {
         stubUserManagedAccount(
-            new UserManagedServiceAccount(USER_MANAGED_ACCOUNT_ID, List.of("deploy_bot_role_a"), false, null, null, null)
+            new UserManagedServiceAccount(USER_MANAGED_ACCOUNT_ID, List.of("deploy_bot_role_a"), false, null, null, null, null)
         );
 
         final PlainActionFuture<Authentication> future = new PlainActionFuture<>();
@@ -864,7 +873,7 @@ public class ServiceAccountServiceTests extends ESTestCase {
         for (boolean enabled : List.of(true, false)) {
             clearInvocations(indexServiceAccountTokenStore);
             stubUserManagedAccount(
-                new UserManagedServiceAccount(USER_MANAGED_ACCOUNT_ID, List.of("deploy_bot_role_a"), enabled, null, null, null)
+                new UserManagedServiceAccount(USER_MANAGED_ACCOUNT_ID, List.of("deploy_bot_role_a"), enabled, null, null, null, null)
             );
 
             final Authentication authentication = AuthenticationTestHelper.builder().serviceAccount().build();
@@ -913,6 +922,7 @@ public class ServiceAccountServiceTests extends ESTestCase {
         final String description = randomOptionalText();
         final String fullName = randomOptionalText();
         final String initials = randomOptionalInitials();
+        final String color = randomOptionalColor();
         final RefreshPolicy refreshPolicy = randomFrom(RefreshPolicy.values());
         stubPutAccount(UserManagedServiceAccountStore.PutResult.CREATED);
 
@@ -924,6 +934,7 @@ public class ServiceAccountServiceTests extends ESTestCase {
             description,
             fullName,
             initials,
+            color,
             authentication,
             refreshPolicy,
             future
@@ -937,6 +948,7 @@ public class ServiceAccountServiceTests extends ESTestCase {
             eq(description),
             eq(fullName),
             eq(initials),
+            eq(color),
             eq(authentication),
             eq(refreshPolicy),
             any()
@@ -945,7 +957,7 @@ public class ServiceAccountServiceTests extends ESTestCase {
 
     public void testPutUserManagedAccountDelegatesToTheAccountStoreWhenReplacingAnExistingAccount() {
         stubUserManagedAccount(
-            new UserManagedServiceAccount(USER_MANAGED_ACCOUNT_ID, List.of("old_role"), true, "old description", "Old Name", "ON")
+            new UserManagedServiceAccount(USER_MANAGED_ACCOUNT_ID, List.of("old_role"), true, "old description", "Old Name", "ON", "#ABC")
         );
         stubHasTokensFor(true);
         final List<String> roles = randomList(1, 3, () -> randomAlphaOfLengthBetween(3, 8));
@@ -954,6 +966,7 @@ public class ServiceAccountServiceTests extends ESTestCase {
         final String description = randomOptionalText();
         final String fullName = randomOptionalText();
         final String initials = randomOptionalInitials();
+        final String color = randomOptionalColor();
         final RefreshPolicy refreshPolicy = randomFrom(RefreshPolicy.values());
         stubPutAccount(UserManagedServiceAccountStore.PutResult.UPDATED);
 
@@ -965,6 +978,7 @@ public class ServiceAccountServiceTests extends ESTestCase {
             description,
             fullName,
             initials,
+            color,
             authentication,
             refreshPolicy,
             future
@@ -978,6 +992,7 @@ public class ServiceAccountServiceTests extends ESTestCase {
             eq(description),
             eq(fullName),
             eq(initials),
+            eq(color),
             eq(authentication),
             eq(refreshPolicy),
             any()
@@ -995,6 +1010,7 @@ public class ServiceAccountServiceTests extends ESTestCase {
             null,
             null,
             null,
+            null,
             authentication,
             RefreshPolicy.NONE,
             future
@@ -1009,7 +1025,18 @@ public class ServiceAccountServiceTests extends ESTestCase {
                     + "] because it has leftover service tokens; delete the tokens first"
             )
         );
-        verify(userManagedServiceAccountStore, never()).putAccount(any(), any(), anyBoolean(), any(), any(), any(), any(), any(), any());
+        verify(userManagedServiceAccountStore, never()).putAccount(
+            any(),
+            any(),
+            anyBoolean(),
+            any(),
+            any(),
+            any(),
+            any(),
+            any(),
+            any(),
+            any()
+        );
     }
 
     public void testPutUserManagedAccountFailsWhereTheAccountStoreIsNotConfigured() {
@@ -1022,6 +1049,7 @@ public class ServiceAccountServiceTests extends ESTestCase {
             null,
             null,
             null,
+            null,
             authentication,
             RefreshPolicy.NONE,
             future
@@ -1029,7 +1057,18 @@ public class ServiceAccountServiceTests extends ESTestCase {
 
         final IllegalStateException e = expectThrows(IllegalStateException.class, future::actionGet);
         assertThat(e.getMessage(), equalTo("user-managed service accounts are not available in this cluster configuration"));
-        verify(userManagedServiceAccountStore, never()).putAccount(any(), any(), anyBoolean(), any(), any(), any(), any(), any(), any());
+        verify(userManagedServiceAccountStore, never()).putAccount(
+            any(),
+            any(),
+            anyBoolean(),
+            any(),
+            any(),
+            any(),
+            any(),
+            any(),
+            any(),
+            any()
+        );
     }
 
     /**
@@ -1098,6 +1137,7 @@ public class ServiceAccountServiceTests extends ESTestCase {
             "Deploys things",
             "Deploy Bot",
             "DB",
+            "#54B399",
             createdBy,
             createdAt,
             updatedBy,
@@ -1107,6 +1147,7 @@ public class ServiceAccountServiceTests extends ESTestCase {
             new ServiceAccountId("engineering", "audit_bot"),
             List.of(),
             false,
+            null,
             null,
             null,
             null
@@ -1126,6 +1167,7 @@ public class ServiceAccountServiceTests extends ESTestCase {
                     "Deploys things",
                     "Deploy Bot",
                     "DB",
+                    "#54B399",
                     createdBy,
                     createdAt,
                     updatedBy,
@@ -1156,12 +1198,14 @@ public class ServiceAccountServiceTests extends ESTestCase {
             true,
             "Deploys things",
             "Deploy Bot",
-            "DB"
+            "DB",
+            "#54B399"
         );
         final UserManagedServiceAccount disabled = new UserManagedServiceAccount(
             new ServiceAccountId("engineering", "audit_bot"),
             List.of(),
             false,
+            null,
             null,
             null,
             null
@@ -1201,6 +1245,7 @@ public class ServiceAccountServiceTests extends ESTestCase {
                                 "Deploys things",
                                 "Deploy Bot",
                                 "DB",
+                                "#54B399",
                                 null,
                                 null,
                                 null,
@@ -1314,7 +1359,7 @@ public class ServiceAccountServiceTests extends ESTestCase {
     }
 
     private UserManagedServiceAccount enabledAccount() {
-        return new UserManagedServiceAccount(USER_MANAGED_ACCOUNT_ID, List.of("deploy_bot_role_a"), true, null, null, null);
+        return new UserManagedServiceAccount(USER_MANAGED_ACCOUNT_ID, List.of("deploy_bot_role_a"), true, null, null, null, null);
     }
 
     private ServiceAccountToken newTokenFor(ServiceAccountId accountId) {
@@ -1420,10 +1465,10 @@ public class ServiceAccountServiceTests extends ESTestCase {
         doAnswer(invocation -> {
             @SuppressWarnings("unchecked")
             final ActionListener<UserManagedServiceAccountStore.PutResult> listener = (ActionListener<
-                UserManagedServiceAccountStore.PutResult>) invocation.getArguments()[8];
+                UserManagedServiceAccountStore.PutResult>) invocation.getArguments()[9];
             listener.onResponse(result);
             return null;
-        }).when(userManagedServiceAccountStore).putAccount(any(), any(), anyBoolean(), any(), any(), any(), any(), any(), any());
+        }).when(userManagedServiceAccountStore).putAccount(any(), any(), anyBoolean(), any(), any(), any(), any(), any(), any(), any());
     }
 
     private static String randomOptionalText() {
@@ -1432,6 +1477,10 @@ public class ServiceAccountServiceTests extends ESTestCase {
 
     private static String randomOptionalInitials() {
         return randomBoolean() ? null : randomAlphaOfLengthBetween(1, 2);
+    }
+
+    private static String randomOptionalColor() {
+        return randomBoolean() ? null : randomFrom("#ABC", "#abc", "#E7664C", "#54b399");
     }
 
     private void stubDeleteAccount(boolean found) {

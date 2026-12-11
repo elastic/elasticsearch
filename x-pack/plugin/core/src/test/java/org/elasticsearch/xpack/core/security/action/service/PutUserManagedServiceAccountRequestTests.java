@@ -47,6 +47,7 @@ public class PutUserManagedServiceAccountRequestTests extends AbstractWireSerial
             randomDescription(),
             randomFullName(),
             randomInitials(),
+            randomColor(),
             randomFrom(WriteRequest.RefreshPolicy.values())
         );
     }
@@ -60,8 +61,9 @@ public class PutUserManagedServiceAccountRequestTests extends AbstractWireSerial
         String description = instance.getDescription();
         String fullName = instance.getFullName();
         String initials = instance.getInitials();
+        String color = instance.getColor();
         WriteRequest.RefreshPolicy refreshPolicy = instance.getRefreshPolicy();
-        switch (between(0, 7)) {
+        switch (between(0, 8)) {
             case 0 -> namespace = randomValueOtherThan(namespace, () -> randomAlphaOfLengthBetween(3, 8));
             case 1 -> serviceName = randomValueOtherThan(serviceName, () -> randomAlphaOfLengthBetween(3, 8));
             case 2 -> roles = randomValueOtherThan(roles, PutUserManagedServiceAccountRequestTests::randomRoles);
@@ -69,8 +71,9 @@ public class PutUserManagedServiceAccountRequestTests extends AbstractWireSerial
             case 4 -> description = randomValueOtherThan(description, PutUserManagedServiceAccountRequestTests::randomDescription);
             case 5 -> fullName = randomValueOtherThan(fullName, PutUserManagedServiceAccountRequestTests::randomFullName);
             case 6 -> initials = randomValueOtherThan(initials, PutUserManagedServiceAccountRequestTests::randomInitials);
-            case 7 -> refreshPolicy = randomValueOtherThan(refreshPolicy, () -> randomFrom(WriteRequest.RefreshPolicy.values()));
-            default -> throw new AssertionError("between(0, 7) returned something outside its own bounds");
+            case 7 -> color = randomValueOtherThan(color, PutUserManagedServiceAccountRequestTests::randomColor);
+            case 8 -> refreshPolicy = randomValueOtherThan(refreshPolicy, () -> randomFrom(WriteRequest.RefreshPolicy.values()));
+            default -> throw new AssertionError("between(0, 8) returned something outside its own bounds");
         }
         return new PutUserManagedServiceAccountRequest(
             namespace,
@@ -80,6 +83,7 @@ public class PutUserManagedServiceAccountRequestTests extends AbstractWireSerial
             description,
             fullName,
             initials,
+            color,
             refreshPolicy
         );
     }
@@ -92,7 +96,8 @@ public class PutUserManagedServiceAccountRequestTests extends AbstractWireSerial
               "enabled": false,
               "description": "Deploys my-app",
               "full_name": "AlertZero",
-              "initials": "AZ"
+              "initials": "AZ",
+              "color": "#E7664C"
             }
             """);
         assertThat(request.getNamespace(), equalTo("my-team"));
@@ -103,6 +108,7 @@ public class PutUserManagedServiceAccountRequestTests extends AbstractWireSerial
         assertThat(request.getDescription(), equalTo("Deploys my-app"));
         assertThat(request.getFullName(), equalTo("AlertZero"));
         assertThat(request.getInitials(), equalTo("AZ"));
+        assertThat(request.getColor(), equalTo("#E7664C"));
         assertThat(request.getRefreshPolicy(), equalTo(refreshPolicy));
     }
 
@@ -114,7 +120,8 @@ public class PutUserManagedServiceAccountRequestTests extends AbstractWireSerial
             randomBoolean(),
             randomDescription(),
             randomFullName(),
-            randomInitials()
+            randomInitials(),
+            randomColor()
         );
         assertThat(request.getRefreshPolicy(), equalTo(WriteRequest.RefreshPolicy.WAIT_UNTIL));
     }
@@ -201,6 +208,31 @@ public class PutUserManagedServiceAccountRequestTests extends AbstractWireSerial
         assertThat(e.getMessage(), containsString("initials doesn't support values of type: START_ARRAY"));
     }
 
+    public void testParseTreatsAMissingOrNullColorAsNone() throws IOException {
+        assertThat(parse("my-team", "worker", """
+            {"roles": ["role-a"]}
+            """).getColor(), nullValue());
+        assertThat(parse("my-team", "worker", """
+            {"roles": ["role-a"], "color": null}
+            """).getColor(), nullValue());
+    }
+
+    /**
+     * The color is stored as given, not normalized to one case or to six digits, so that it reads back as written.
+     */
+    public void testParseKeepsTheColorExactlyAsGiven() throws IOException {
+        assertThat(parse("my-team", "worker", """
+            {"roles": ["role-a"], "color": "#aBc"}
+            """).getColor(), equalTo("#aBc"));
+    }
+
+    public void testParseRejectsAColorThatIsNotAString() {
+        final XContentParseException e = expectThrows(XContentParseException.class, () -> parse("my-team", "worker", """
+            {"roles": ["role-a"], "color": {"r": 170, "g": 187, "b": 204}}
+            """));
+        assertThat(e.getMessage(), containsString("color doesn't support values of type: START_OBJECT"));
+    }
+
     /**
      * A node that predates the description is sent the request without it rather than being refused the request, so
      * that the account is still written there, only without its description.
@@ -212,6 +244,7 @@ public class PutUserManagedServiceAccountRequestTests extends AbstractWireSerial
             randomRoles(),
             randomBoolean(),
             randomAlphaOfLengthBetween(1, 20),
+            null,
             null,
             null,
             randomFrom(WriteRequest.RefreshPolicy.values())
@@ -227,6 +260,7 @@ public class PutUserManagedServiceAccountRequestTests extends AbstractWireSerial
                     request.getServiceName(),
                     request.getRoles(),
                     request.isEnabled(),
+                    null,
                     null,
                     null,
                     null,
@@ -249,6 +283,7 @@ public class PutUserManagedServiceAccountRequestTests extends AbstractWireSerial
             "Triages alerts",
             "AlertZero",
             "AZ",
+            null,
             WriteRequest.RefreshPolicy.IMMEDIATE
         );
         final TransportVersion beforeFullName = TransportVersionUtils.getPreviousVersion(
@@ -263,6 +298,7 @@ public class PutUserManagedServiceAccountRequestTests extends AbstractWireSerial
                     List.of("role-a"),
                     false,
                     "Triages alerts",
+                    null,
                     null,
                     null,
                     WriteRequest.RefreshPolicy.IMMEDIATE
@@ -280,9 +316,62 @@ public class PutUserManagedServiceAccountRequestTests extends AbstractWireSerial
             null,
             "AlertZero",
             "AZ",
+            null,
             WriteRequest.RefreshPolicy.IMMEDIATE
         );
         assertThat(copyInstance(request, ServiceAccountInfo.USER_MANAGED_SERVICE_ACCOUNT_FULL_NAME), equalTo(request));
+    }
+
+    /**
+     * A node that predates the color is sent the request without it, and keeps the fields that came before it.
+     */
+    public void testTheColorIsDroppedForNodesThatDoNotKnowIt() throws IOException {
+        final PutUserManagedServiceAccountRequest request = new PutUserManagedServiceAccountRequest(
+            "my-team",
+            "worker",
+            List.of("role-a"),
+            false,
+            "Triages alerts",
+            "AlertZero",
+            "AZ",
+            "#E7664C",
+            WriteRequest.RefreshPolicy.IMMEDIATE
+        );
+        final TransportVersion beforeColor = TransportVersionUtils.getPreviousVersion(
+            ServiceAccountInfo.USER_MANAGED_SERVICE_ACCOUNT_COLOR
+        );
+        assertTrue(beforeColor.supports(ServiceAccountInfo.USER_MANAGED_SERVICE_ACCOUNT_FULL_NAME));
+        assertThat(
+            copyInstance(request, beforeColor),
+            equalTo(
+                new PutUserManagedServiceAccountRequest(
+                    "my-team",
+                    "worker",
+                    List.of("role-a"),
+                    false,
+                    "Triages alerts",
+                    "AlertZero",
+                    "AZ",
+                    null,
+                    WriteRequest.RefreshPolicy.IMMEDIATE
+                )
+            )
+        );
+    }
+
+    public void testTheColorIsKeptForNodesThatKnowIt() throws IOException {
+        final PutUserManagedServiceAccountRequest request = new PutUserManagedServiceAccountRequest(
+            "my-team",
+            "worker",
+            List.of("role-a"),
+            true,
+            null,
+            null,
+            null,
+            "#E7664C",
+            WriteRequest.RefreshPolicy.IMMEDIATE
+        );
+        assertThat(copyInstance(request, ServiceAccountInfo.USER_MANAGED_SERVICE_ACCOUNT_COLOR), equalTo(request));
     }
 
     public void testParseRequiresRoles() {
@@ -311,13 +400,14 @@ public class PutUserManagedServiceAccountRequestTests extends AbstractWireSerial
                 randomBoolean(),
                 randomDescription(),
                 randomFullName(),
-                randomInitials()
+                randomInitials(),
+                randomColor()
             ).validate(),
             nullValue()
         );
         // An account with no roles can authenticate and do nothing, which is a state an admin is allowed to ask for.
         assertThat(
-            new PutUserManagedServiceAccountRequest("my-team", "worker", List.of(), randomBoolean(), randomDescription(), null, null)
+            new PutUserManagedServiceAccountRequest("my-team", "worker", List.of(), randomBoolean(), randomDescription(), null, null, null)
                 .validate(),
             nullValue()
         );
@@ -331,6 +421,7 @@ public class PutUserManagedServiceAccountRequestTests extends AbstractWireSerial
                 List.of("role-a"),
                 randomBoolean(),
                 randomDescription(),
+                null,
                 null,
                 null
             ).validate();
@@ -399,6 +490,23 @@ public class PutUserManagedServiceAccountRequestTests extends AbstractWireSerial
         assertThat(newRequestWithInitials("").validate(), nullValue());
     }
 
+    public void testAColorOfThreeOrSixHexDigitsIsAcceptedInEitherCase() {
+        for (String color : List.of("#ABC", "#abc", "#aBc", "#AABBCC", "#aabbcc", "#E7664c", "#000", "#FFFFFF")) {
+            assertThat("color [" + color + "] should be accepted", newRequestWithColor(color).validate(), nullValue());
+        }
+    }
+
+    public void testAColorThatIsNotThreeOrSixHexDigitsIsRejected() {
+        final ActionRequestValidationException e = newRequestWithColor("#ABCD").validate();
+        assertThat(e, notNullValue());
+        assertThat(
+            e.validationErrors(),
+            contains(
+                "a service account color must be a hex color of 3 or 6 digits after a [#], such as [#ABC] or [#AABBCC], but [#ABCD] was given"
+            )
+        );
+    }
+
     public void testEveryProblemWithTheRequestIsReportedAtOnce() {
         final ActionRequestValidationException e = new PutUserManagedServiceAccountRequest(
             "my*team",
@@ -407,7 +515,8 @@ public class PutUserManagedServiceAccountRequestTests extends AbstractWireSerial
             randomBoolean(),
             randomAlphaOfLength(Validation.UserManagedServiceAccounts.MAX_DESCRIPTION_LENGTH + 1),
             "a".repeat(Validation.UserManagedServiceAccounts.MAX_FULL_NAME_LENGTH + 1),
-            "AZB"
+            "AZB",
+            "red"
         ).validate();
         assertThat(e, notNullValue());
         assertThat(
@@ -418,25 +527,39 @@ public class PutUserManagedServiceAccountRequestTests extends AbstractWireSerial
                 containsString("Role names must be at least"),
                 containsString("a service account description may not be more than"),
                 containsString("a service account full name may not be more than"),
-                containsString("service account initials may not be more than 2 characters long")
+                containsString("service account initials may not be more than 2 characters long"),
+                containsString("a service account color must be a hex color of 3 or 6 digits")
             )
         );
     }
 
     private static PutUserManagedServiceAccountRequest newRequestWithRoles(List<String> roles) {
-        return new PutUserManagedServiceAccountRequest("my-team", "worker", roles, randomBoolean(), randomDescription(), null, null);
+        return new PutUserManagedServiceAccountRequest("my-team", "worker", roles, randomBoolean(), randomDescription(), null, null, null);
     }
 
     private static PutUserManagedServiceAccountRequest newRequestWithDescription(String description) {
-        return new PutUserManagedServiceAccountRequest("my-team", "worker", List.of("role-a"), randomBoolean(), description, null, null);
+        return new PutUserManagedServiceAccountRequest(
+            "my-team",
+            "worker",
+            List.of("role-a"),
+            randomBoolean(),
+            description,
+            null,
+            null,
+            null
+        );
     }
 
     private static PutUserManagedServiceAccountRequest newRequestWithFullName(String fullName) {
-        return new PutUserManagedServiceAccountRequest("my-team", "worker", List.of("role-a"), true, null, fullName, null);
+        return new PutUserManagedServiceAccountRequest("my-team", "worker", List.of("role-a"), true, null, fullName, null, null);
     }
 
     private static PutUserManagedServiceAccountRequest newRequestWithInitials(String initials) {
-        return new PutUserManagedServiceAccountRequest("my-team", "worker", List.of("role-a"), true, null, null, initials);
+        return new PutUserManagedServiceAccountRequest("my-team", "worker", List.of("role-a"), true, null, null, initials, null);
+    }
+
+    private static PutUserManagedServiceAccountRequest newRequestWithColor(String color) {
+        return new PutUserManagedServiceAccountRequest("my-team", "worker", List.of("role-a"), true, null, null, null, color);
     }
 
     private static List<String> roleNames(int count) {
@@ -472,5 +595,9 @@ public class PutUserManagedServiceAccountRequestTests extends AbstractWireSerial
 
     private static String randomInitials() {
         return randomBoolean() ? null : randomAlphaOfLengthBetween(1, 2);
+    }
+
+    private static String randomColor() {
+        return randomBoolean() ? null : randomFrom("#ABC", "#abc", "#E7664C", "#54b399", "#6092C0");
     }
 }

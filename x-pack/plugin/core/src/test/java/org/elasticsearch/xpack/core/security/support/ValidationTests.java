@@ -505,6 +505,62 @@ public class ValidationTests extends ESTestCase {
         assertThat(UserManagedServiceAccounts.validateInitials("  "), nullValue());
     }
 
+    public void testUserManagedServiceAccountColorIsOptional() {
+        assertThat(UserManagedServiceAccounts.validateColor(null), nullValue());
+    }
+
+    public void testUserManagedServiceAccountColorOfThreeOrSixHexDigitsIsAcceptedInAnyCase() {
+        for (String color : List.of("#000", "#fff", "#FFF", "#aBc", "#012345", "#6789ab", "#CDEF01", "#E7664c")) {
+            assertThat("color [" + color + "] should be accepted", UserManagedServiceAccounts.validateColor(color), nullValue());
+        }
+    }
+
+    /**
+     * Each of these is a color to a CSS parser but would make Kibana's avatar component fail to render: the four and
+     * eight digit forms carry an alpha channel, and the rest are not hex at all.
+     */
+    public void testUserManagedServiceAccountColorThatIsValidCssButNotThreeOrSixHexDigitsIsRejected() {
+        for (String color : List.of("#ABCD", "#AABBCCDD", "red", "rgb(170, 187, 204)", "transparent")) {
+            assertThat(
+                UserManagedServiceAccounts.validateColor(color).toString(),
+                equalTo(
+                    "a service account color must be a hex color of 3 or 6 digits after a [#], such as [#ABC] or [#AABBCC], but ["
+                        + color
+                        + "] was given"
+                )
+            );
+        }
+    }
+
+    public void testUserManagedServiceAccountColorThatIsMalformedIsRejected() {
+        for (String color : List.of(
+            "",
+            "#",
+            "ABC",
+            "AABBCC",
+            "#AB",
+            "#ABCDE",
+            "#AABBCCD",
+            "#GGG",
+            "#ZZZZZZ",
+            "# ABC",
+            "#ABC ",
+            " #ABC",
+            "#ABC\n"
+        )) {
+            assertThat("color [" + color + "] should be rejected", UserManagedServiceAccounts.validateColor(color), notNullValue());
+        }
+    }
+
+    /**
+     * Only ASCII hex digits are accepted, not the full-width or other Unicode digits that a looser character class
+     * would let through.
+     */
+    public void testUserManagedServiceAccountColorRejectsNonAsciiDigits() {
+        assertThat(UserManagedServiceAccounts.validateColor("#１２３"), notNullValue());
+        assertThat(UserManagedServiceAccounts.validateColor("#٠١٢"), notNullValue());
+    }
+
     public void testUserManagedServiceAccountIdRejectsMalformedPrincipal() {
         final String noSeparator = randomUserManagedComponent();
         assertThat(

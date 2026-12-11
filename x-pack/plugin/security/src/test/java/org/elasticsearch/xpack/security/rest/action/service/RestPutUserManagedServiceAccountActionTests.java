@@ -60,6 +60,7 @@ public class RestPutUserManagedServiceAccountActionTests extends RestActionTestC
         assertThat(putRequest.getDescription(), nullValue());
         assertThat(putRequest.getFullName(), nullValue());
         assertThat(putRequest.getInitials(), nullValue());
+        assertThat(putRequest.getColor(), nullValue());
         assertThat(putRequest.getRefreshPolicy(), equalTo(WriteRequest.RefreshPolicy.WAIT_UNTIL));
     }
 
@@ -67,7 +68,7 @@ public class RestPutUserManagedServiceAccountActionTests extends RestActionTestC
         dispatchRequest(
             request(
                 """
-                    {"roles":[],"enabled":false,"description":"Deploys my-app","full_name":"My App","initials":"MA"}""",
+                    {"roles":[],"enabled":false,"description":"Deploys my-app","full_name":"My App","initials":"MA","color":"#6092C0"}""",
                 Map.of("refresh", "true")
             )
         );
@@ -78,6 +79,7 @@ public class RestPutUserManagedServiceAccountActionTests extends RestActionTestC
         assertThat(putRequest.getDescription(), equalTo("Deploys my-app"));
         assertThat(putRequest.getFullName(), equalTo("My App"));
         assertThat(putRequest.getInitials(), equalTo("MA"));
+        assertThat(putRequest.getColor(), equalTo("#6092C0"));
         assertThat(putRequest.getRefreshPolicy(), equalTo(WriteRequest.RefreshPolicy.IMMEDIATE));
     }
 

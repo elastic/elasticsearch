@@ -182,6 +182,7 @@ public class UserManagedServiceAccountStoreTests extends ESTestCase {
         when(featureService.clusterHasFeature(any(), eq(SecurityFeatures.USER_MANAGED_SERVICE_ACCOUNTS))).thenReturn(true);
         when(featureService.clusterHasFeature(any(), eq(SecurityFeatures.USER_MANAGED_SERVICE_ACCOUNT_ATTRIBUTION))).thenReturn(true);
         when(featureService.clusterHasFeature(any(), eq(SecurityFeatures.USER_MANAGED_SERVICE_ACCOUNT_INITIALS))).thenReturn(true);
+        when(featureService.clusterHasFeature(any(), eq(SecurityFeatures.USER_MANAGED_SERVICE_ACCOUNT_COLOR))).thenReturn(true);
         authentication = AuthenticationTestHelper.builder().realm().build(false);
 
         securityIndex = mock(SecurityIndexManager.class);
@@ -266,6 +267,7 @@ public class UserManagedServiceAccountStoreTests extends ESTestCase {
         corruptions.put("description that is not a string", source -> source.put("description", List.of("a", "b")));
         corruptions.put("full_name that is not a string", source -> source.put("full_name", Map.of("first", "Alert")));
         corruptions.put("initials that are not a string", source -> source.put("initials", 42));
+        corruptions.put("color that is not a string", source -> source.put("color", List.of(170, 187, 204)));
 
         corruptions.forEach((description, corruption) -> {
             final Map<String, Object> source = accountDocument(PRINCIPAL, List.of(ROLE_A), true);
@@ -293,6 +295,45 @@ public class UserManagedServiceAccountStoreTests extends ESTestCase {
         final String description = randomAlphaOfLengthBetween(1, 30);
         respondToGetWith(accountDocument(PRINCIPAL, List.of(ROLE_A), true, description));
         assertThat(getByPrincipal(PRINCIPAL).description(), equalTo(description));
+    }
+
+    /**
+     * The color only describes the account record, so it stays off the user, and it reads back exactly as stored.
+     */
+    public void testAStoredColorIsLoadedAsWritten() {
+        final Map<String, Object> source = accountDocument(PRINCIPAL, List.of(ROLE_A), true);
+        source.put("color", "#aBc");
+        respondToGetWith(source);
+
+        final UserManagedServiceAccount account = getByPrincipal(PRINCIPAL);
+        assertThat(account.color(), equalTo("#aBc"));
+        assertThat(account.asUser().metadata().keySet(), contains(ServiceAccountSettings.USER_MANAGED_SERVICE_ACCOUNT_FIELD));
+    }
+
+    /**
+     * Documents written before the field existed have no color, and those whose replacement cleared it hold an explicit
+     * null. Both read back as an account with none.
+     */
+    public void testAnAbsentOrNullColorReadsBackAsNone() {
+        final Map<String, Object> source = accountDocument(PRINCIPAL, List.of(ROLE_A), true);
+        if (randomBoolean()) {
+            source.put("version", 3);
+        } else {
+            source.put("color", null);
+        }
+        respondToGetWith(source);
+        assertThat(getByPrincipal(PRINCIPAL).color(), nullValue());
+    }
+
+    /**
+     * As with the length rules of the other fields, the format of the color is checked on write only.
+     */
+    public void testAStoredColorThatWouldFailWriteValidationIsStillLoaded() {
+        assertNotNull(Validation.UserManagedServiceAccounts.validateColor("red"));
+        final Map<String, Object> source = accountDocument(PRINCIPAL, List.of(ROLE_A), true);
+        source.put("color", "red");
+        respondToGetWith(source);
+        assertThat(getByPrincipal(PRINCIPAL).color(), equalTo("red"));
     }
 
     /**
@@ -511,6 +552,7 @@ public class UserManagedServiceAccountStoreTests extends ESTestCase {
             "Deploys things",
             "Deploy Bot",
             "DB",
+            "#aBc",
             authentication,
             RefreshPolicy.WAIT_UNTIL,
             future
@@ -530,6 +572,8 @@ public class UserManagedServiceAccountStoreTests extends ESTestCase {
         assertThat(upsert.get("description"), equalTo("Deploys things"));
         assertThat(upsert.get("full_name"), equalTo("Deploy Bot"));
         assertThat(upsert.get("initials"), equalTo("DB"));
+        // Stored as the caller wrote it, not normalized.
+        assertThat(upsert.get("color"), equalTo("#aBc"));
 
         // The changes carry the same account fields, so that an existing document ends up the same as a new one would.
         final Map<String, Object> changes = changesDocument();
@@ -539,6 +583,7 @@ public class UserManagedServiceAccountStoreTests extends ESTestCase {
         assertThat(changes.get("description"), equalTo("Deploys things"));
         assertThat(changes.get("full_name"), equalTo("Deploy Bot"));
         assertThat(changes.get("initials"), equalTo("DB"));
+        assertThat(changes.get("color"), equalTo("#aBc"));
         assertThat(changes, not(hasKey("doc_type")));
         assertThat(changes, not(hasKey("username")));
 
@@ -566,6 +611,7 @@ public class UserManagedServiceAccountStoreTests extends ESTestCase {
             randomOptionalText(),
             randomOptionalText(),
             randomOptionalInitials(),
+            null,
             authentication,
             RefreshPolicy.NONE,
             future
@@ -596,7 +642,7 @@ public class UserManagedServiceAccountStoreTests extends ESTestCase {
         respondWithUpdateResult(DocWriteResponse.Result.CREATED);
 
         final PlainActionFuture<UserManagedServiceAccountStore.PutResult> future = new PlainActionFuture<>();
-        store.putAccount(ACCOUNT_ID, List.of(ROLE_A), true, null, null, null, authentication, RefreshPolicy.NONE, future);
+        store.putAccount(ACCOUNT_ID, List.of(ROLE_A), true, null, null, null, null, authentication, RefreshPolicy.NONE, future);
         future.actionGet();
 
         @SuppressWarnings("unchecked")
@@ -635,6 +681,7 @@ public class UserManagedServiceAccountStoreTests extends ESTestCase {
             randomOptionalText(),
             randomOptionalText(),
             randomOptionalInitials(),
+            null,
             authentication,
             RefreshPolicy.NONE,
             future
@@ -658,7 +705,7 @@ public class UserManagedServiceAccountStoreTests extends ESTestCase {
         respondWithUpdateResult(DocWriteResponse.Result.CREATED);
 
         final PlainActionFuture<UserManagedServiceAccountStore.PutResult> future = new PlainActionFuture<>();
-        store.putAccount(ACCOUNT_ID, List.of(ROLE_A), true, null, null, null, authentication, RefreshPolicy.NONE, future);
+        store.putAccount(ACCOUNT_ID, List.of(ROLE_A), true, null, null, null, null, authentication, RefreshPolicy.NONE, future);
         assertThat(future.actionGet(), is(UserManagedServiceAccountStore.PutResult.CREATED));
 
         assertThat(upsertDocument(), not(hasKey("description")));
@@ -668,34 +715,39 @@ public class UserManagedServiceAccountStoreTests extends ESTestCase {
     }
 
     /**
-     * The full name and initials are handled as the description is: left out of a new document when the write has
-     * none, and cleared in an existing one with an explicit null.
+     * The full name, initials and color are handled as the description is: left out of a new document when the write
+     * has none, and cleared in an existing one with an explicit null.
      */
-    public void testPutAccountLeavesTheFullNameAndInitialsOutOfANewDocumentAndClearsThemInAnExistingOne() {
+    public void testPutAccountLeavesTheFullNameInitialsAndColorOutOfANewDocumentAndClearsThemInAnExistingOne() {
         respondWithUpdateResult(DocWriteResponse.Result.UPDATED);
 
         final PlainActionFuture<UserManagedServiceAccountStore.PutResult> future = new PlainActionFuture<>();
-        store.putAccount(ACCOUNT_ID, List.of(ROLE_A), true, null, null, null, authentication, RefreshPolicy.NONE, future);
+        store.putAccount(ACCOUNT_ID, List.of(ROLE_A), true, null, null, null, null, authentication, RefreshPolicy.NONE, future);
         assertThat(future.actionGet(), is(UserManagedServiceAccountStore.PutResult.UPDATED));
 
         final Map<String, Object> upsert = upsertDocument();
         assertThat(upsert, not(hasKey("full_name")));
         assertThat(upsert, not(hasKey("initials")));
+        assertThat(upsert, not(hasKey("color")));
         final Map<String, Object> changes = changesDocument();
         assertThat(changes, hasKey("full_name"));
         assertThat(changes.get("full_name"), nullValue());
         assertThat(changes, hasKey("initials"));
         assertThat(changes.get("initials"), nullValue());
+        assertThat(changes, hasKey("color"));
+        assertThat(changes.get("color"), nullValue());
 
-        // Merged into a stored account that had both, the replacement clears them.
+        // Merged into a stored account that had all three, the replacement clears them.
         final Map<String, Object> stored = accountDocument(PRINCIPAL, List.of(ROLE_A), true);
         stored.put("full_name", "Deploy Bot");
         stored.put("initials", "DB");
+        stored.put("color", "#54B399");
         XContentHelper.update(stored, changes, false);
         respondToGetWith(stored);
         final UserManagedServiceAccount account = getByPrincipal(PRINCIPAL);
         assertThat(account.fullName(), nullValue());
         assertThat(account.initials(), nullValue());
+        assertThat(account.color(), nullValue());
     }
 
     /**
@@ -707,7 +759,7 @@ public class UserManagedServiceAccountStoreTests extends ESTestCase {
         respondWithUpdateResult(DocWriteResponse.Result.UPDATED);
 
         final PlainActionFuture<UserManagedServiceAccountStore.PutResult> future = new PlainActionFuture<>();
-        store.putAccount(ACCOUNT_ID, List.of(ROLE_A), true, null, null, null, authentication, RefreshPolicy.NONE, future);
+        store.putAccount(ACCOUNT_ID, List.of(ROLE_A), true, null, null, null, null, authentication, RefreshPolicy.NONE, future);
         assertThat(future.actionGet(), is(UserManagedServiceAccountStore.PutResult.UPDATED));
 
         final Map<String, Object> upsert = upsertDocument();
@@ -746,7 +798,7 @@ public class UserManagedServiceAccountStoreTests extends ESTestCase {
         }
 
         final PlainActionFuture<UserManagedServiceAccountStore.PutResult> future = new PlainActionFuture<>();
-        store.putAccount(ACCOUNT_ID, List.of(ROLE_A), true, null, fullName, initials, authentication, RefreshPolicy.NONE, future);
+        store.putAccount(ACCOUNT_ID, List.of(ROLE_A), true, null, fullName, initials, null, authentication, RefreshPolicy.NONE, future);
 
         final IllegalArgumentException e = expectThrows(IllegalArgumentException.class, future::actionGet);
         assertThat(
@@ -755,6 +807,43 @@ public class UserManagedServiceAccountStoreTests extends ESTestCase {
                 "cannot set the full name or initials of a user-managed service account "
                     + "because not all nodes in the cluster support them yet"
             )
+        );
+        assertThat(requests, empty());
+    }
+
+    /**
+     * Until every node declares the color field the strict mapping may not hold it, so not even an explicit null is
+     * written for it. The fields gated before it are still written.
+     */
+    public void testPutAccountNeverWritesTheColorUntilEveryNodeSupportsIt() {
+        when(featureService.clusterHasFeature(any(), eq(SecurityFeatures.USER_MANAGED_SERVICE_ACCOUNT_COLOR))).thenReturn(false);
+        respondWithUpdateResult(DocWriteResponse.Result.UPDATED);
+
+        final PlainActionFuture<UserManagedServiceAccountStore.PutResult> future = new PlainActionFuture<>();
+        store.putAccount(ACCOUNT_ID, List.of(ROLE_A), true, null, "Deploy Bot", "DB", null, authentication, RefreshPolicy.NONE, future);
+        assertThat(future.actionGet(), is(UserManagedServiceAccountStore.PutResult.UPDATED));
+
+        assertThat(upsertDocument(), not(hasKey("color")));
+        final Map<String, Object> changes = changesDocument();
+        assertThat(changes.get("full_name"), equalTo("Deploy Bot"));
+        assertThat(changes.get("initials"), equalTo("DB"));
+        assertThat(changes, not(hasKey("color")));
+    }
+
+    /**
+     * As with the initials, the color is the caller's, so a write that sets it is refused rather than stored without
+     * it.
+     */
+    public void testPutAccountRefusesAColorUntilEveryNodeSupportsIt() {
+        when(featureService.clusterHasFeature(any(), eq(SecurityFeatures.USER_MANAGED_SERVICE_ACCOUNT_COLOR))).thenReturn(false);
+
+        final PlainActionFuture<UserManagedServiceAccountStore.PutResult> future = new PlainActionFuture<>();
+        store.putAccount(ACCOUNT_ID, List.of(ROLE_A), true, null, null, null, "#ABC", authentication, RefreshPolicy.NONE, future);
+
+        final IllegalArgumentException e = expectThrows(IllegalArgumentException.class, future::actionGet);
+        assertThat(
+            e.getMessage(),
+            equalTo("cannot set the color of a user-managed service account because not all nodes in the cluster support it yet")
         );
         assertThat(requests, empty());
     }
@@ -771,7 +860,7 @@ public class UserManagedServiceAccountStoreTests extends ESTestCase {
         respondWithUpdateResult(DocWriteResponse.Result.UPDATED);
 
         final PlainActionFuture<UserManagedServiceAccountStore.PutResult> future = new PlainActionFuture<>();
-        store.putAccount(ACCOUNT_ID, List.of(ROLE_A), true, null, null, null, authentication, RefreshPolicy.NONE, future);
+        store.putAccount(ACCOUNT_ID, List.of(ROLE_A), true, null, null, null, null, authentication, RefreshPolicy.NONE, future);
         assertThat(future.actionGet(), is(UserManagedServiceAccountStore.PutResult.UPDATED));
 
         @SuppressWarnings("unchecked")
@@ -799,7 +888,7 @@ public class UserManagedServiceAccountStoreTests extends ESTestCase {
             requests.clear();
 
             final PlainActionFuture<UserManagedServiceAccountStore.PutResult> future = new PlainActionFuture<>();
-            store.putAccount(ACCOUNT_ID, List.of(ROLE_A), true, null, null, null, authentication, RefreshPolicy.NONE, future);
+            store.putAccount(ACCOUNT_ID, List.of(ROLE_A), true, null, null, null, null, authentication, RefreshPolicy.NONE, future);
             assertThat(future.actionGet(), is(UserManagedServiceAccountStore.PutResult.UPDATED));
 
             // Apply the same recursive merge used by UpdateHelper for a partial document update.
@@ -821,6 +910,7 @@ public class UserManagedServiceAccountStoreTests extends ESTestCase {
             randomOptionalText(),
             randomOptionalText(),
             randomOptionalInitials(),
+            null,
             authentication,
             RefreshPolicy.NONE,
             future
@@ -838,19 +928,21 @@ public class UserManagedServiceAccountStoreTests extends ESTestCase {
             randomAlphaOfLength(Validation.UserManagedServiceAccounts.MAX_DESCRIPTION_LENGTH + 1),
             "a".repeat(Validation.UserManagedServiceAccounts.MAX_FULL_NAME_LENGTH + 1),
             "ABC",
+            "#ABCD",
             authentication,
             RefreshPolicy.NONE,
             future
         );
 
         final ValidationException e = expectThrows(ValidationException.class, future::actionGet);
-        assertThat(e.validationErrors(), hasSize(6));
+        assertThat(e.validationErrors(), hasSize(7));
         assertThat(e.getMessage(), containsString("the [elastic] namespace is reserved for built-in service accounts"));
         assertThat(e.getMessage(), containsString("service account service name [deploy bot]"));
         assertThat(e.getMessage(), containsString("Role names must be at least"));
         assertThat(e.getMessage(), containsString("a service account description may not be more than"));
         assertThat(e.getMessage(), containsString("a service account full name may not be more than"));
         assertThat(e.getMessage(), containsString("service account initials may not be more than 2 characters long, but [3] were given"));
+        assertThat(e.getMessage(), containsString("but [#ABCD] was given"));
     }
 
     public void testPutAccountRejectsAnOverlongDescription() {
@@ -861,6 +953,7 @@ public class UserManagedServiceAccountStoreTests extends ESTestCase {
             List.of(ROLE_A),
             true,
             randomAlphaOfLength(max + 1),
+            null,
             null,
             null,
             authentication,
@@ -878,7 +971,18 @@ public class UserManagedServiceAccountStoreTests extends ESTestCase {
     public void testPutAccountRejectsAnOverlongFullName() {
         final int max = Validation.UserManagedServiceAccounts.MAX_FULL_NAME_LENGTH;
         final PlainActionFuture<UserManagedServiceAccountStore.PutResult> future = new PlainActionFuture<>();
-        store.putAccount(ACCOUNT_ID, List.of(ROLE_A), true, null, "a".repeat(max + 1), null, authentication, RefreshPolicy.NONE, future);
+        store.putAccount(
+            ACCOUNT_ID,
+            List.of(ROLE_A),
+            true,
+            null,
+            "a".repeat(max + 1),
+            null,
+            null,
+            authentication,
+            RefreshPolicy.NONE,
+            future
+        );
 
         final ValidationException e = expectThrows(ValidationException.class, future::actionGet);
         assertThat(
@@ -890,10 +994,24 @@ public class UserManagedServiceAccountStoreTests extends ESTestCase {
 
     public void testPutAccountRejectsTooManyInitials() {
         final PlainActionFuture<UserManagedServiceAccountStore.PutResult> future = new PlainActionFuture<>();
-        store.putAccount(ACCOUNT_ID, List.of(ROLE_A), true, null, null, "ABC", authentication, RefreshPolicy.NONE, future);
+        store.putAccount(ACCOUNT_ID, List.of(ROLE_A), true, null, null, "ABC", null, authentication, RefreshPolicy.NONE, future);
 
         final ValidationException e = expectThrows(ValidationException.class, future::actionGet);
         assertThat(e.validationErrors(), contains("service account initials may not be more than 2 characters long, but [3] were given"));
+        assertThat(requests, empty());
+    }
+
+    public void testPutAccountRejectsAColorThatIsNotThreeOrSixHexDigits() {
+        final PlainActionFuture<UserManagedServiceAccountStore.PutResult> future = new PlainActionFuture<>();
+        store.putAccount(ACCOUNT_ID, List.of(ROLE_A), true, null, null, null, "#AABBCCDD", authentication, RefreshPolicy.NONE, future);
+
+        final ValidationException e = expectThrows(ValidationException.class, future::actionGet);
+        assertThat(
+            e.validationErrors(),
+            contains(
+                "a service account color must be a hex color of 3 or 6 digits after a [#], such as [#ABC] or [#AABBCC], but [#AABBCCDD] was given"
+            )
+        );
         assertThat(requests, empty());
     }
 
@@ -910,6 +1028,7 @@ public class UserManagedServiceAccountStoreTests extends ESTestCase {
             randomOptionalText(),
             randomOptionalText(),
             randomOptionalInitials(),
+            null,
             authentication,
             RefreshPolicy.NONE,
             future
@@ -933,6 +1052,7 @@ public class UserManagedServiceAccountStoreTests extends ESTestCase {
             randomOptionalText(),
             randomOptionalText(),
             randomOptionalInitials(),
+            null,
             authentication,
             RefreshPolicy.NONE,
             future

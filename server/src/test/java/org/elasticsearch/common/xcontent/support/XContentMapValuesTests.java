@@ -1015,6 +1015,50 @@ public class XContentMapValuesTests extends AbstractFilteringTestCase {
         assertThat(map, Matchers.equalTo(originalMap));
     }
 
+    public void testReplaceIfString() throws IOException {
+        Map<String, Object> replacement = Map.of("message", "m");
+
+        assertReplaceIfString("a.b", """
+            {"a": {"b": "s"}}""", """
+            {"a": {"b": {"message": "m"}}}""", replacement);
+        assertReplaceIfString("a.b", """
+            {"a.b": "s"}""", """
+            {"a.b": {"message": "m"}}""", replacement);
+        assertReplaceIfString("a.b.c", """
+            {"a": {"b.c": "s"}, "a.b": {"c": "t"}}""", """
+            {"a": {"b.c": {"message": "m"}}, "a.b": {"c": {"message": "m"}}}""", replacement);
+
+        // values that are not strings are left as they are, and absent paths are never added
+        String untouched = """
+            {"a": {"b": {"message": "kept"}}, "c": ["s"], "d": 1, "e": null}""";
+        assertReplaceIfString("a.b", untouched, untouched, replacement);
+        assertReplaceIfString("c", untouched, untouched, replacement);
+        assertReplaceIfString("d", untouched, untouched, replacement);
+        assertReplaceIfString("e", untouched, untouched, replacement);
+        assertReplaceIfString("x.y", untouched, untouched, replacement);
+        assertReplaceIfString("a.b.message", untouched, """
+            {"a": {"b": {"message": {"message": "m"}}}, "c": ["s"], "d": 1, "e": null}""", replacement);
+
+        // a scalar where the path would continue is skipped instead of failing the traversal
+        assertReplaceIfString("a.b", """
+            {"a": "x", "a.b": "s"}""", """
+            {"a": "x", "a.b": {"message": "m"}}""", replacement);
+        assertReplaceIfString("a.b", """
+            {"a": {"c": 1}, "a.b": "s"}""", """
+            {"a": {"c": 1}, "a.b": {"message": "m"}}""", replacement);
+
+        // every map of a list is visited
+        assertReplaceIfString("a.b", """
+            {"a": [{"b": "s"}, {"b": 1}, "x", {"c": "t"}, {"b": "u"}]}""", """
+            {"a": [{"b": {"message": "m"}}, {"b": 1}, "x", {"c": "t"}, {"b": {"message": "m"}}]}""", replacement);
+    }
+
+    private void assertReplaceIfString(String path, String source, String expected, Object newValue) throws IOException {
+        Map<String, Object> map = toSourceMap(source);
+        XContentMapValues.replaceIfString(path, map, newValue);
+        assertThat(map, Matchers.equalTo(toSourceMap(expected)));
+    }
+
     public void testCompileAutomatonTooComplexIsGeneric() {
         String[] patterns = new String[40];
         for (int i = 0; i < patterns.length; i++) {

@@ -232,6 +232,8 @@ public class MapperFeatures implements FeatureSpecification {
     public static final NodeFeature COMPONENT_TEMPLATE_COLUMNAR_FALLBACK_VALIDATION = new NodeFeature(
         "mapper.component_template.columnar_fallback_validation"
     );
+    /** {@code pattern_text} accepts a pre-parsed {@code {"message", "id", "spans"}} object, in indices created on or after its gate. */
+    public static final NodeFeature PATTERN_TEXT_PRE_PARSED = new NodeFeature("mapper.pattern_text.pre_parsed");
 
     @Override
     public Set<NodeFeature> getFeatures() {
@@ -365,7 +367,8 @@ public class MapperFeatures implements FeatureSpecification {
             OVERSIZED_ARRAY_OFFSETS_IGNORED_SOURCE_FALLBACK,
             EXCLUDE_SOURCE_VECTORS_FROM_IGNORED_SOURCE,
             DENSE_VECTOR_ENCODED_VECTOR_REQUIRES_DIMS,
-            COMPONENT_TEMPLATE_COLUMNAR_FALLBACK_VALIDATION
+            COMPONENT_TEMPLATE_COLUMNAR_FALLBACK_VALIDATION,
+            PATTERN_TEXT_PRE_PARSED
         );
     }
 }

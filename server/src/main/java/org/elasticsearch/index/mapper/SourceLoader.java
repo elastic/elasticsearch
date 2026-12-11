@@ -614,6 +614,8 @@ public interface SourceLoader {
             if (patch instanceof LeafSyntheticVectorPath leaf) {
                 String key = extractRelativePath(rootPath, leaf.fullPath());
                 XContentMapValues.insertValue(key, map, leaf.value(), false);
+            } else if (patch instanceof LeafStringReplacePatch leaf) {
+                XContentMapValues.replaceIfString(extractRelativePath(rootPath, leaf.fullPath()), map, leaf.value());
             } else if (patch instanceof NestedSyntheticVectorPath nested) {
                 String nestedPath = extractRelativePath(rootPath, nested.fullPath());
                 List<Map<?, ?>> nestedMaps = XContentMapValues.extractNestedSources(nestedPath, map);
@@ -640,7 +642,8 @@ public interface SourceLoader {
     /**
      * Represents a patch to be applied to a source structure.
      */
-    sealed interface SyntheticVectorPatch permits NestedSyntheticVectorPath, NestedOffsetSyntheticVectorPath, LeafSyntheticVectorPath {}
+    sealed interface SyntheticVectorPatch permits NestedSyntheticVectorPath, NestedOffsetSyntheticVectorPath, LeafSyntheticVectorPath,
+        LeafStringReplacePatch {}
 
     /**
      * A patch representing a nested path with further child patches.
@@ -665,6 +668,16 @@ public interface SourceLoader {
      * @param value     the value to assign
      */
     record LeafSyntheticVectorPath(String fullPath, Object value) implements SyntheticVectorPatch {}
+
+    /**
+     * A patch that replaces a leaf field's value only where the source holds it as a string, and never adds it. Synthetic
+     * {@code _source} returns some values verbatim from {@code _ignored_source}, such as arrays, kept objects and {@code copy_to}
+     * destinations, and those must stay as they are.
+     *
+     * @param fullPath the fully-qualified field name
+     * @param value    the value that replaces a string value
+     */
+    record LeafStringReplacePatch(String fullPath, Object value) implements SyntheticVectorPatch {}
 
     interface SyntheticVectorsLoader {
         /**

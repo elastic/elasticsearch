@@ -230,7 +230,8 @@ public class CrossProjectQueryClientTests extends ESTestCase {
             true,
             resolved,
             null,
-            RequestDefaults.CCS_MINIMIZE_ROUNDTRIPS
+            RequestDefaults.CCS_MINIMIZE_ROUNDTRIPS,
+            true
         );
         return new EqlSession(
             client,

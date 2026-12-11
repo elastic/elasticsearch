@@ -10,18 +10,23 @@ package org.elasticsearch.xpack.esql.plugin;
 import org.elasticsearch.compute.operator.DriverProfile;
 import org.elasticsearch.compute.operator.PlanProfile;
 import org.elasticsearch.xpack.esql.action.AbstractEsqlIntegTestCase;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
+import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 
@@ -76,6 +81,42 @@ public class ProfilePhaseIT extends AbstractEsqlIntegTestCase {
             equalTo(List.of("main"))
         );
         assertThat(profile.drivers().stream().map(DriverProfile::phaseKind).toList(), hasItem("inline_join"));
+    }
+
+    /**
+     * The phases that approximation runs to find a sample probability have no holder, so they are numbered after the holders,
+     * whenever they run. Here they run before the {@code INLINE STATS} whose sub-plan they sample, which keeps its holder's id.
+     */
+    public void testApproximationPhasesAreNumberedAfterJoinPhases() {
+        assumeTrue("requires query approximation", EsqlCapabilities.Cap.APPROXIMATION_V7.isEnabled());
+        assumeTrue("requires query approximation of INLINE STATS", EsqlCapabilities.Cap.APPROXIMATION_INLINE_STATS_V2.isEnabled());
+        createIndex();
+        EsqlQueryResponse.Profile profile = profile("""
+            SET approximation=true;
+            FROM emps
+            | INLINE STATS total = SUM(id)
+            | SORT id
+            | LIMIT 3
+            """);
+        // Each phase with the reason it ran, in the order the phases ran
+        Map<String, String> kinds = new LinkedHashMap<>();
+        for (DriverProfile driver : profile.drivers()) {
+            assertThat("driver [" + driver.description() + "] has a phase", driver.phase(), not(nullValue()));
+            String kind = kinds.putIfAbsent(driver.phase(), driver.phaseKind());
+            assertThat("phase [" + driver.phase() + "] ran for one reason", kind, anyOf(nullValue(), equalTo(driver.phaseKind())));
+        }
+        assertThat(kinds.get("subplan-0"), equalTo("inline_join"));
+        assertThat(kinds.get("main"), equalTo("main"));
+        List<String> phases = new ArrayList<>(kinds.keySet());
+        assertThat(phases.getLast(), equalTo("main"));
+        List<String> approximationPhases = phases.stream().filter(phase -> kinds.get(phase).equals("approximation")).toList();
+        assertThat(approximationPhases, not(empty()));
+        // Numbered from the first id that no holder has, in the order they ran
+        for (int i = 0; i < approximationPhases.size(); i++) {
+            assertThat(approximationPhases.get(i), equalTo("subplan-" + (i + 1)));
+        }
+        assertThat(phases.indexOf(approximationPhases.getLast()), lessThan(phases.indexOf("subplan-0")));
+        assertThat(phases, hasSize(approximationPhases.size() + 2));
     }
 
     private void createIndex() {

@@ -301,7 +301,8 @@ public final class TransportEqlSearchAction extends HandledTransportAction<EqlSe
                 // Reuse the coordinator's already-resolved field-caps if the caller (e.g. the ES|QL EQL source command)
                 // supplied it, so the engine skips its own resolution; null (every other caller) means self-resolve.
                 request.takePreResolvedFieldCaps(),
-                request.ccsMinimizeRoundtrips()
+                request.ccsMinimizeRoundtrips(),
+                request.fetchSource()
             );
             planExecutor.eql(cfg, request.query(), params, wrap(r -> {
                 EqlSearchResponse response = createResponse(r, task.getExecutionId());

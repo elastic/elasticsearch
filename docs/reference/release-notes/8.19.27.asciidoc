@@ -1,0 +1,75 @@
+[[release-notes-8.19.27]]
+== {es} version 8.19.27
+
+coming[8.19.27]
+
+Also see <<breaking-changes-8.19,Breaking changes in 8.19>>.
+
+[[bug-8.19.27]]
+[float]
+=== Bug fixes
+
+Analysis::
+* Split `min_hash` param checks by definition source {es-pull}166474[#166474] (issue: {es-issue}165986[#165986])
+
+Authorization::
+* Authorize rollover and resize aliases. A rollover with an explicit new index now needs the create_index privilege on it. A rollover or resize with aliases in the request body now also needs alias management privileges on the aliases, on the rollover target or resize target, and on an explicit new index, and the caller must not have more permissions on an alias than on the target {es-pull}168110[#168110]
+
+Cluster Coordination::
+* Detect re-election without no-master state {es-pull}166747[#166747] (issue: {es-issue}166596[#166596])
+
+Distributed::
+* Fix `tryReadUtf8StringFromBytes` fast-path {es-pull}168657[#168657]
+
+ES|QL::
+* Fail cancelled queries with the cancellation {es-pull}168800[#168800] (issue: {es-issue}167058[#167058])
+* Fix a lost wake-up in `AsyncOperator` {es-pull}166959[#166959]
+
+Engine::
+* Release resources if engine construction fails {es-pull}168802[#168802] (issue: {es-issue}164538[#164538])
+
+Geo::
+* Fix clipping of degenerated polygons in vector tiles {es-pull}169422[#169422] (issue: {es-issue}165844[#165844])
+
+Infra/Core::
+* Return read-only view from System.getProperties() {es-pull}166961[#166961]
+* Tighten process start entitlement checks {es-pull}166521[#166521]
+
+Machine Learning::
+* Fix adaptive allocations stuck at 0 with min >= 1 {es-pull}166647[#166647] (issue: {es-issue}166510[#166510])
+* Handle unwrapped stream size error when inflating models {es-pull}167847[#167847] (issue: {es-issue}159563[#159563])
+* Keep adaptive allocations idle time across master failover {es-pull}166673[#166673] (issue: {es-issue}165057[#165057])
+* Skip index verification for datafeeds with no local indices {es-pull}166544[#166544]
+* [8.19] [ML] Fix adaptive allocations stuck at 0 with min >= 1 {es-pull}167085[#167085]
+
+Reindex::
+* Preserve concurrency checks for scripted deletes in update-by-query {es-pull}167709[#167709] (issue: {es-issue}167384[#167384])
+
+Search::
+* Correctly match fuzzy transpositions against wildcard fields {es-pull}168451[#168451]
+* Fix `t_test` losing values of sample b when used as a sub-aggregation {es-pull}166666[#166666] (issue: {es-issue}164886[#164886])
+* Fix final reduce when batched node responses have no aggregations {es-pull}167044[#167044] (issue: {es-issue}165747[#165747])
+
+Security::
+* Fix audit URI parsing when # precedes ? {es-pull}166774[#166774]
+
+Transform::
+* Persist stop at checkpoint requests made while the transform is indexing {es-pull}167913[#167913] (issues: {es-issue}153770[#153770], {es-issue}161096[#161096])
+
+Vector Search::
+* Re-enable SIMD vector operations in simdvec on the bundled JDK 26+ {es-pull}168707[#168707] (issue: {es-issue}168583[#168583])
+
+[[upgrade-8.19.27]]
+[float]
+=== Upgrades
+
+Infra/Metrics::
+* Upgrade `OpenTelemetry` to 1.67.0 {es-pull}164025[#164025]
+
+SQL::
+* Upgrade JLine to 3.30.17 in the CLI {es-pull}167318[#167318]
+
+Security::
+* Bump Guava dependency {es-pull}161676[#161676]
+
+

@@ -1421,10 +1421,11 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
         submitUnbatchedTask("assertConsistentWithClusterStateAtEndOfPublish", new ClusterStateUpdateTask(Priority.IMMEDIATE) {
             @Override
             public ClusterState execute(ClusterState state) {
-                final Set<Snapshot> runningSnapshots = SnapshotsInProgress.get(state)
-                    .asStream()
-                    .map(SnapshotsInProgress.Entry::snapshot)
-                    .collect(Collectors.toSet());
+                final Set<Snapshot> runningSnapshots = SnapshotsInProgress.get(state).asStream().peek(e -> {
+                    assert state.metadata().hasProject(e.projectId())
+                        && RepositoriesMetadata.get(state.metadata().getProject(e.projectId())).repository(e.repository()) != null
+                        : e.repository();
+                }).map(SnapshotsInProgress.Entry::snapshot).collect(Collectors.toSet());
                 final Set<Snapshot> snapshotListenerKeys = snapshotFinalizationListeners.keySet();
                 assert runningSnapshots.containsAll(snapshotListenerKeys)
                     : "Saw completion listeners for unknown snapshots in "
@@ -1433,10 +1434,11 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
                         + runningSnapshots;
                 final SnapshotDeletionsInProgress snapshotDeletionsInProgress = SnapshotDeletionsInProgress.get(state);
                 if (snapshotDeletionsInProgress.hasDeletionsInProgress()) {
-                    final Set<String> runningDeletes = snapshotDeletionsInProgress.getEntries()
-                        .stream()
-                        .map(SnapshotDeletionsInProgress.Entry::uuid)
-                        .collect(Collectors.toSet());
+                    final Set<String> runningDeletes = snapshotDeletionsInProgress.getEntries().stream().peek(e -> {
+                        assert state.metadata().hasProject(e.projectId())
+                            && RepositoriesMetadata.get(state.metadata().getProject(e.projectId())).repository(e.repository()) != null
+                            : e.repository();
+                    }).map(SnapshotDeletionsInProgress.Entry::uuid).collect(Collectors.toSet());
                     final Set<String> deleteListenerKeys = snapshotDeletionListeners.keySet();
                     assert runningDeletes.containsAll(deleteListenerKeys)
                         : "Saw deletions listeners for unknown uuids in "
@@ -1444,16 +1446,6 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
                             + " but running deletes are "
                             + runningDeletes;
                 }
-                SnapshotsInProgress.get(state).asStream().forEach(e -> {
-                    assert state.metadata().hasProject(e.projectId())
-                        && RepositoriesMetadata.get(state.metadata().getProject(e.projectId())).repository(e.repository()) != null
-                        : e.repository();
-                });
-                snapshotDeletionsInProgress.getEntries().forEach(e -> {
-                    assert state.metadata().hasProject(e.projectId())
-                        && RepositoriesMetadata.get(state.metadata().getProject(e.projectId())).repository(e.repository()) != null
-                        : e.repository();
-                });
                 return state;
             }
 

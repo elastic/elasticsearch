@@ -99,7 +99,6 @@ public class ReindexScriptTests extends AbstractAsyncBulkByPaginatedSearchAction
     }
 
     public void testSetRoutingKeepsSliceAliasReadableButNotProvenance() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         String routing = randomRealisticUnicodeOfLengthBetween(5, 20);
         IndexRequest index = applyScript((Map<String, Object> ctx) -> {
             ctx.put("_routing", routing);
@@ -111,7 +110,6 @@ public class ReindexScriptTests extends AbstractAsyncBulkByPaginatedSearchAction
     }
 
     public void testSetRoutingSameValueClearsSliceProvenance() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         String routing = randomRealisticUnicodeOfLengthBetween(5, 20);
         ReindexRequest request = request();
         IndexRequest index = new IndexRequest("index").id("1").source(Map.of("foo", "bar")).routing(routing).setRoutingFromSlice(true);
@@ -123,7 +121,6 @@ public class ReindexScriptTests extends AbstractAsyncBulkByPaginatedSearchAction
     }
 
     public void testSetRoutingFromSourceCanOverridePrepopulatedRequestRouting() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         String sourceRouting = randomRealisticUnicodeOfLengthBetween(5, 20);
         String prepopulatedRouting = randomValueOtherThan(sourceRouting, () -> randomRealisticUnicodeOfLengthBetween(5, 20));
         ReindexRequest request = request();
@@ -155,7 +152,6 @@ public class ReindexScriptTests extends AbstractAsyncBulkByPaginatedSearchAction
      * not a change, so the destination slice wins. A different slice is applied.
      */
     public void testSetSliceSameValueDoesNotOverrideDestinationSlice() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         ReindexRequest request = request();
         PaginatedHitSource.Hit doc = new PaginatedHitSource.BasicHit("test", "id", 0).setRouting("tenant-a").setRoutingFromSlice(true);
 
@@ -183,7 +179,6 @@ public class ReindexScriptTests extends AbstractAsyncBulkByPaginatedSearchAction
      * slice value.
      */
     public void testSetSliceToNullClearsTheSlice() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         ReindexRequest request = request();
         IndexRequest index = new IndexRequest("sliced-destination").id("1")
             .source(Map.of("foo", "bar"))
@@ -205,7 +200,6 @@ public class ReindexScriptTests extends AbstractAsyncBulkByPaginatedSearchAction
      * A script that only edits the source must not disturb the slice that copying the hit's routing left on the request.
      */
     public void testScriptThatLeavesRoutingAloneKeepsSliceProvenance() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         ReindexRequest request = request();
         IndexRequest index = new IndexRequest("index").id("1").source(Map.of("foo", "bar")).routing("tenant-a").setRoutingFromSlice(true);
         PaginatedHitSource.Hit doc = new PaginatedHitSource.BasicHit("test", "id", 0).setRouting("tenant-a").setRoutingFromSlice(true);
@@ -219,7 +213,6 @@ public class ReindexScriptTests extends AbstractAsyncBulkByPaginatedSearchAction
      * A script that leaves routing alone must keep the destination slice even though the hit carries no routing.
      */
     public void testScriptThatLeavesRoutingAloneKeepsDestinationSlice() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         ReindexRequest request = request();
         IndexRequest index = new IndexRequest("index").id("1").source(Map.of("foo", "bar")).routing("tenant-a").setRoutingFromSlice(true);
         PaginatedHitSource.Hit doc = new PaginatedHitSource.BasicHit("test", "id", 0);
@@ -233,7 +226,6 @@ public class ReindexScriptTests extends AbstractAsyncBulkByPaginatedSearchAction
      * When the slice was dropped for a non-sliced destination, a script that leaves routing alone must not bring it back.
      */
     public void testScriptThatLeavesRoutingAloneDoesNotRestoreDroppedSlice() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         ReindexRequest request = request();
         IndexRequest index = new IndexRequest("index").id("1").source(Map.of("foo", "bar"));
         PaginatedHitSource.Hit doc = new PaginatedHitSource.BasicHit("test", "id", 0).setRouting("tenant-a").setRoutingFromSlice(true);
@@ -248,7 +240,6 @@ public class ReindexScriptTests extends AbstractAsyncBulkByPaginatedSearchAction
      * which is preferable to silently dropping the slice or persisting it as plain routing.
      */
     public void testScriptChangingIndexKeepsDestinationSlice() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         ReindexRequest request = request();
         IndexRequest index = new IndexRequest("sliced-destination").id("1")
             .source(Map.of("foo", "bar"))
@@ -272,7 +263,6 @@ public class ReindexScriptTests extends AbstractAsyncBulkByPaginatedSearchAction
      * routing on the redirected target.
      */
     public void testScriptDeletePreservesDestinationSlice() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         ReindexRequest request = request();
         IndexRequest index = new IndexRequest("sliced-destination").id("1")
             .source(Map.of("foo", "bar"))
@@ -293,7 +283,6 @@ public class ReindexScriptTests extends AbstractAsyncBulkByPaginatedSearchAction
      * Clearing the routing is an explicit write, so a script can redirect a sliced document to a plain index by nulling it out.
      */
     public void testScriptChangingIndexCanClearTheSlice() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         ReindexRequest request = request();
         IndexRequest index = new IndexRequest("sliced-destination").id("1")
             .source(Map.of("foo", "bar"))
@@ -315,7 +304,6 @@ public class ReindexScriptTests extends AbstractAsyncBulkByPaginatedSearchAction
      * A slice-enabled source hit carries its slice as routing. On a redirect it stays a slice; it must never turn into plain routing.
      */
     public void testScriptChangingIndexKeepsSourceSliceAsSlice() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         ReindexRequest request = request();
         IndexRequest index = new IndexRequest("sliced-destination").id("1")
             .source(Map.of("foo", "bar"))
@@ -340,7 +328,6 @@ public class ReindexScriptTests extends AbstractAsyncBulkByPaginatedSearchAction
      * already prepared for, as a conditional redirect script does, is not a redirect and must keep the slice.
      */
     public void testScriptSettingIndexToPreparedDestinationKeepsSlice() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         ReindexRequest request = request();
         IndexRequest index = new IndexRequest("sliced-destination").id("1")
             .source(Map.of("foo", "bar"))
@@ -364,7 +351,6 @@ public class ReindexScriptTests extends AbstractAsyncBulkByPaginatedSearchAction
      * Redirecting with an explicit {@code _slice} puts that slice on the new target instead of the destination's.
      */
     public void testScriptChangingIndexKeepsSliceItExplicitlySets() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         ReindexRequest request = request();
         IndexRequest index = new IndexRequest("sliced-destination").id("1")
             .source(Map.of("foo", "bar"))
@@ -383,20 +369,10 @@ public class ReindexScriptTests extends AbstractAsyncBulkByPaginatedSearchAction
     }
 
     public void testSetSlice() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         String slice = randomRealisticUnicodeOfLengthBetween(5, 20);
         IndexRequest index = applyScript((Map<String, Object> ctx) -> ctx.put(SliceIndexing.FIELD_NAME, slice));
         assertEquals(slice, index.routing());
         assertTrue(index.isRoutingFromSlice());
-    }
-
-    public void testSetSliceRejectedWhenFeatureFlagDisabled() {
-        assumeFalse("slice indexing feature flag must be disabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-        IllegalArgumentException e = expectThrows(
-            IllegalArgumentException.class,
-            () -> applyScript((Map<String, Object> ctx) -> ctx.put(SliceIndexing.FIELD_NAME, "slice1"))
-        );
-        assertThat(e.getMessage(), containsString("Cannot put key [" + SliceIndexing.FIELD_NAME + "]"));
     }
 
     @Override

@@ -19,6 +19,7 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.network.InetAddresses;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.lucene.queries.BinaryDocValuesQueries;
 import org.elasticsearch.lucene.queries.ScanningBinaryDocValuesRangeQuery;
 import org.elasticsearch.script.ScriptCompiler;
 
@@ -33,11 +34,11 @@ import static org.elasticsearch.index.mapper.BinaryDocValuesFormat.SEPARATE_COUN
 public class IpFieldTypeTests extends FieldTypeTestCase {
 
     private static Query convertToDocValuesQuery(Query query) {
-        return IpFieldMapper.IpFieldType.convertToDocValuesQuery(query, false, false, MOCK_CONTEXT);
+        return IpFieldMapper.IpFieldType.convertToDocValuesQuery(query, false, null, MOCK_CONTEXT);
     }
 
     private static Query convertToIndexOrDocValuesQuery(Query query) {
-        return IpFieldMapper.IpFieldType.convertToIndexOrDocValuesQuery(query, false, false, MOCK_CONTEXT);
+        return IpFieldMapper.IpFieldType.convertToIndexOrDocValuesQuery(query, false, null, MOCK_CONTEXT);
     }
 
     public void testValueFormat() throws Exception {
@@ -77,7 +78,7 @@ public class IpFieldTypeTests extends FieldTypeTestCase {
             false,
             true,
             false,
-            false,
+            SEPARATE_COUNT,
             IndexVersion.current(),
             null
         );
@@ -134,7 +135,7 @@ public class IpFieldTypeTests extends FieldTypeTestCase {
             false,
             false,
             false,
-            false,
+            null,
             IndexVersion.current(),
             null
         );
@@ -373,7 +374,7 @@ public class IpFieldTypeTests extends FieldTypeTestCase {
             false,
             false,
             false,
-            false,
+            null,
             IndexVersion.current(),
             null
         );
@@ -382,6 +383,103 @@ public class IpFieldTypeTests extends FieldTypeTestCase {
             () -> unsearchable.rangeQuery("::1", "2001::", true, true, null, null, null, MOCK_CONTEXT)
         );
         assertEquals("Cannot search on field [field] since it is not indexed nor has doc values.", e.getMessage());
+    }
+
+    private static MappedFieldType columnarBinaryFieldType(BinaryDocValuesFormat format) {
+        return columnarBinaryFieldType(format, false);
+    }
+
+    private static MappedFieldType columnarBinaryFieldType(BinaryDocValuesFormat format, boolean indexed) {
+        return new IpFieldMapper.IpFieldType(
+            "field",
+            IndexType.points(indexed, true),
+            false,
+            null,
+            null,
+            Collections.emptyMap(),
+            false,
+            false,
+            true,
+            false,
+            format,
+            IndexVersion.current(),
+            null
+        );
+    }
+
+    public void testColumnarQueries() {
+        for (BinaryDocValuesFormat format : List.of(BinaryDocValuesFormat.COLUMNAR_PAYLOAD, BinaryDocValuesFormat.PLAIN)) {
+            MappedFieldType ft = columnarBinaryFieldType(format);
+            BinaryDocValuesQueries queries = BinaryDocValuesQueries.forFormat(format);
+
+            String ip = "2001:db8::2:1";
+            BytesRef encoded = new BytesRef(InetAddressPoint.encode(InetAddresses.forString(ip)));
+            assertEquals(queries.term("field", encoded), ft.termQuery(ip, MOCK_CONTEXT));
+
+            Query prefix = InetAddressPoint.newPrefixQuery("field", InetAddresses.forString(ip), 64);
+            BytesRef lower = new BytesRef(((PointRangeQuery) prefix).getLowerPoint());
+            BytesRef upper = new BytesRef(((PointRangeQuery) prefix).getUpperPoint());
+            assertEquals(queries.range("field", lower, upper, true, true), ft.termQuery(ip + "/64", MOCK_CONTEXT));
+
+            Query range = InetAddressPoint.newRangeQuery(
+                "field",
+                InetAddresses.forString("192.168.1.7"),
+                InetAddresses.forString("2001:db8::")
+            );
+            assertEquals(
+                queries.range(
+                    "field",
+                    new BytesRef(((PointRangeQuery) range).getLowerPoint()),
+                    new BytesRef(((PointRangeQuery) range).getUpperPoint()),
+                    true,
+                    true
+                ),
+                ft.rangeQuery("192.168.1.7", "2001:db8::", true, true, null, null, null, MOCK_CONTEXT)
+            );
+        }
+    }
+
+    public void testColumnarQueriesWithPoints() {
+        for (BinaryDocValuesFormat format : List.of(BinaryDocValuesFormat.COLUMNAR_PAYLOAD, BinaryDocValuesFormat.PLAIN)) {
+            MappedFieldType ft = columnarBinaryFieldType(format, true);
+            BinaryDocValuesQueries queries = BinaryDocValuesQueries.forFormat(format);
+
+            String ip = "2001:db8::2:1";
+            Query exact = InetAddressPoint.newExactQuery("field", InetAddresses.forString(ip));
+            BytesRef encoded = new BytesRef(InetAddressPoint.encode(InetAddresses.forString(ip)));
+            assertEquals(new IndexOrDocValuesQuery(exact, queries.term("field", encoded)), ft.termQuery(ip, MOCK_CONTEXT));
+
+            Query prefix = InetAddressPoint.newPrefixQuery("field", InetAddresses.forString(ip), 64);
+            BytesRef lower = new BytesRef(((PointRangeQuery) prefix).getLowerPoint());
+            BytesRef upper = new BytesRef(((PointRangeQuery) prefix).getUpperPoint());
+            assertEquals(
+                new IndexOrDocValuesQuery(prefix, queries.range("field", lower, upper, true, true)),
+                ft.termQuery(ip + "/64", MOCK_CONTEXT)
+            );
+
+            Query range = InetAddressPoint.newRangeQuery(
+                "field",
+                InetAddresses.forString("192.168.1.7"),
+                InetAddresses.forString("2001:db8::")
+            );
+            BytesRef rangeLower = new BytesRef(((PointRangeQuery) range).getLowerPoint());
+            BytesRef rangeUpper = new BytesRef(((PointRangeQuery) range).getUpperPoint());
+            assertEquals(
+                new IndexOrDocValuesQuery(range, queries.range("field", rangeLower, rangeUpper, true, true)),
+                ft.rangeQuery("192.168.1.7", "2001:db8::", true, true, null, null, null, MOCK_CONTEXT)
+            );
+        }
+    }
+
+    public void testColumnarTermsQuery() {
+        MappedFieldType ft = columnarBinaryFieldType(BinaryDocValuesFormat.COLUMNAR_PAYLOAD);
+        BinaryDocValuesQueries queries = BinaryDocValuesQueries.forFormat(BinaryDocValuesFormat.COLUMNAR_PAYLOAD);
+        BytesRef first = new BytesRef(InetAddressPoint.encode(InetAddresses.forString("192.168.1.7")));
+        BytesRef second = new BytesRef(InetAddressPoint.encode(InetAddresses.forString("2001:db8::2:1")));
+        BooleanQuery.Builder expected = new BooleanQuery.Builder();
+        expected.add(queries.term("field", first), Occur.SHOULD);
+        expected.add(queries.term("field", second), Occur.SHOULD);
+        assertEquals(new ConstantScoreQuery(expected.build()), ft.termsQuery(List.of("192.168.1.7", "2001:db8::2:1"), MOCK_CONTEXT));
     }
 
     public void testFetchSourceValue() throws IOException {

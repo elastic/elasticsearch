@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169078
+summary: "ESQL:DS: Start filtered LIMIT readers after two empty waves"
+type: enhancement

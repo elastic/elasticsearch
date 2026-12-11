@@ -67,7 +67,7 @@ $$$partition-detection$$$
     - **Conflicts with:**
       - `partition_path` when set to `hive` or `none`
       - {applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview` `partition_spec` when set to `none`
-    - **Related:** `partition_path`, `partition_spec`, `partition_sample_size`
+    - **Related:** `partition_path`, `partition_spec`, `partition_types`, `partition_sample_size`
 
 $$$partition-path$$$
 
@@ -104,6 +104,26 @@ $$$partition-spec$$$
 
     :::
 
+$$$partition-types$$$
+
+`partition_types` {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview`
+:   Declares the type of partition columns, instead of inferring it from the directory names.
+
+    - **Default:** None. Each partition column's type is inferred.
+    - **Valid values:** A comma-separated list of `column:type` entries, for example `aws-account-id:keyword, year:integer`. `type` is `keyword`, `integer`, `long`, `double`, or `boolean`, in any letter case.
+    - **Requires:** Each column to be a `{name}` placeholder in `partition_path`, when `partition_detection` is `template`
+    - **Conflicts with:** `partition_detection` set to `none`
+    - **Related:** `partition_detection`, `partition_path`
+
+    Inference types a column whose directory names are all digits as a number, which drops leading zeros: `aws-account-id=012345678901` reads as `12345678901`. Declare such a column as `keyword` to read the directory name as it is written, and to filter on it as text. Columns that aren't listed are still inferred. Partition columns can't be declared in the dataset's `mappings`.
+
+    A column name that contains a comma can't be declared.
+
+    :::{dropdown} Behavior at query time
+    A directory name that the declared type can't hold reads as null for that column, and the query returns a warning.<br><br>A declared column that isn't detected in the folder paths is ignored, and the query returns a warning. When `partition_detection` is `hive`, the query fails instead.<br><br>The year, month, day, and hour keys that `partition_spec` binds are compared as numbers. Declaring one of them as `keyword` stops the list of those numbers from skipping folders. A time range on the bound column can still skip a folder: it reads the folder name as a number, whichever type the column is declared.
+
+    :::
+
 $$$partition-sample-size$$$
 
 `partition_sample_size` {applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview`
@@ -111,7 +131,7 @@ $$$partition-sample-size$$$
 
     - **Default:** `1000`
     - **Valid values:** An integer from `1` through `10000000`
-    - **Related:** `partition_detection`, `schema_resolution`
+    - **Related:** `partition_detection`, `schema_resolution`, [`esql.external.max_discovered_files`](esql-data-federation-cluster-settings.md#esql-external-max-discovered-files)
 
     The sample is the first paths in listing order, not a random selection. Raise the value when some partition values first appear later in the listing, so that those values get a column.
 
@@ -121,6 +141,8 @@ $$$partition-sample-size$$$
     - The query filters on a partition column or on `_file.*`.
     - The dataset sets `file_sort_by` or `file_order` to a value other than the default.
     - The dataset uses `union_by_name` or `strict` schema resolution.
+
+    The sample size is not the kept-files cap. Queries that read rows are bounded by `esql.external.max_discovered_files`. Refer to [file discovery limits](esql-data-federation-querying.md#file-discovery-limits).
 
 ### Schema resolution [schema-resolution-settings]
 
@@ -183,6 +205,9 @@ $$$error-mode$$$
 
     :::{dropdown} When `null_field` drops rows
     `null_field` keeps a row only when the failure can be attributed to a single value. This applies to every format, including Parquet. When a failure affects the row's structure, `null_field` drops the row, as `skip_row` does. For example, an NDJSON line that isn't valid JSON is dropped, and so is a CSV row that can't be split into fields, or one with more fields than the file's header width. When the dataset's columns were inferred from another file with fewer columns, a row with more fields than that file's header is dropped too.
+
+    {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview`
+    An NDJSON line that isn't exactly one record is dropped too. Examples are a line with two objects or a record that continues onto the next line, such as a pretty-printed object.
 
     {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview`
     A CSV row with *fewer* fields than the file's header width is dropped as well; earlier versions read its missing fields as `null` and reported nothing. Setting [`pad_short_rows`](#csv-pad-short-rows) keeps that reading, with a warning naming the row.
@@ -549,6 +574,8 @@ $$$ndjson-schema-sample-size$$$
     {applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview` With `union_by_name` or `strict`, the sample is split across the files a query reads. For details, refer to [How the sample is shared across files](esql-data-federation-schema.md#shared-schema-sample).
 
     {applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview` NDJSON inference skips malformed lines, including lines that repeat a key in the same object, for example `{"a":1,"a":2}`. A malformed line contributes no columns, even for fields it names before parsing fails, and doesn't count toward `schema_sample_size` or `schema_max_fields`. A column that appears only on malformed lines is absent from the schema. When the file is read, those lines are handled according to the dataset's [`error_mode`](#error-mode).
+
+    {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` A line that isn't exactly one record is malformed too, for example a line with two objects or a record that continues onto the next line. Each line is sampled on its own, so the line after a malformed one is sampled as usual.
 
 ### Advanced NDJSON settings
 

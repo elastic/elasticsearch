@@ -1,0 +1,9 @@
+FROM books
+| WHERE book_no IN (
+    FROM books
+    | EVAL language_code = year % 4
+    | LOOKUP JOIN _coordinator:languages_lookup ON language_code
+    | WHERE language_name == "English"
+    | KEEP book_no
+  )
+| WHERE MATCH(author, "Faulkner")

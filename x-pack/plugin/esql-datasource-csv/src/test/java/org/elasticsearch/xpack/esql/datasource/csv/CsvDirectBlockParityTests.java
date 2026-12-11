@@ -11,6 +11,7 @@ import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.network.InetAddresses;
+import org.elasticsearch.common.time.DateFormatter;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
@@ -507,6 +508,110 @@ public class CsvDirectBlockParityTests extends ESTestCase {
         String iso = "2024-01-15T12:34:56.123456789Z";
         List<List<Object>> rows = read(false, Map.of(), "ts:date_nanos\n" + iso + "\n");
         assertEquals(List.of(row(EsqlDataTypeConverter.dateNanosToLong(iso))), rows);
+    }
+
+    /**
+     * Differential check of the direct arm's allocation-free date parse ({@link CsvFormatReader#tryParseIsoDate}) against
+     * the String path, which the Jackson arm runs for every cell: random ISO-8601, space-separated, out-of-range and
+     * malformed cells must read the same as {@code datetime} and as {@code date_nanos}.
+     */
+    public void testDatesMatchStringPathRandomized() throws IOException {
+        boolean tsv = randomBoolean();
+        char delimiter = tsv ? '\t' : ',';
+        StringBuilder content = new StringBuilder("id:long").append(delimiter)
+            .append("ts:datetime")
+            .append(delimiter)
+            .append("ns:date_nanos")
+            .append(delimiter)
+            .append("q:keyword\n");
+        List<String> cells = new ArrayList<>();
+        int millisTaken = 0;
+        int nanosTaken = 0;
+        for (int i = 0; i < 2000; i++) {
+            String cell = randomDateCell(tsv);
+            cells.add(cell);
+            byte[] utf8 = cell.getBytes(StandardCharsets.UTF_8);
+            for (boolean nanos : List.of(true, false)) {
+                if (CsvFormatReader.tryParseIsoDate(utf8, utf8.length, nanos) != DateFormatter.DECLINED) {
+                    // The reader's pre-check must not turn away a cell the parse takes.
+                    assertTrue("cell [" + cell + "]", CsvFormatReader.isIsoDateShaped(cell.toCharArray(), 0, cell.length(), nanos));
+                    nanosTaken += nanos ? 1 : 0;
+                    millisTaken += nanos ? 0 : 1;
+                }
+            }
+            String padded = randomBoolean() ? cell : " " + cell + "  ";
+            content.append(i).append(delimiter).append(padded).append(delimiter).append(padded).append(delimiter);
+            // A quoted field sends the row, date cells included, through the quoted walker.
+            content.append(randomBoolean() ? "a" : "\"a\"").append('\n');
+        }
+        // Fails if the generator stops producing cells the direct parse takes.
+        assertTrue("datetime cells taken: " + millisTaken, millisTaken > 50);
+        assertTrue("date_nanos cells taken: " + nanosTaken, nanosTaken > 50);
+
+        // No error budget: most cells are unreadable by design.
+        ErrorPolicy policy = new ErrorPolicy(ErrorPolicy.Mode.NULL_FIELD, Long.MAX_VALUE, 0.0, false);
+        List<List<Object>> direct = drain(baseReader(tsv).withDirectBlockEnabled(true), null, 1024, policy, content.toString());
+        List<List<Object>> jackson = drain(baseReader(tsv).withDirectBlockEnabled(false), null, 1024, policy, content.toString());
+        assertEquals(cells.size(), jackson.size());
+        assertEquals(cells.size(), direct.size());
+        for (int i = 0; i < cells.size(); i++) {
+            assertEquals("cell [" + cells.get(i) + "]", jackson.get(i), direct.get(i));
+        }
+    }
+
+    /** An ISO-8601-like cell, at times invalid; free of the delimiter (a decimal comma only on TSV), quotes and escapes. */
+    private static String randomDateCell(boolean decimalComma) {
+        StringBuilder b = new StringBuilder();
+        b.append(String.format(Locale.ROOT, "%04d-%02d", randomBoolean() ? between(1960, 2300) : between(0, 9999), between(0, 13)));
+        b.append(String.format(Locale.ROOT, "-%02d", randomInt(9) == 0 ? between(0, 32) : between(1, 28)));
+        if (randomInt(4) > 0) {
+            b.append(randomFrom('T', 'T', ' ', 't')).append(String.format(Locale.ROOT, "%02d", randomInt(9) == 0 ? 24 : between(0, 23)));
+            // At times without seconds, or without minutes too.
+            for (int parts = randomInt(9) == 0 ? between(0, 1) : 2; parts > 0; parts--) {
+                b.append(String.format(Locale.ROOT, ":%02d", randomInt(19) == 0 ? 60 : between(0, 59)));
+            }
+            if (randomBoolean()) {
+                b.append(decimalComma && randomInt(9) == 0 ? ',' : '.');
+                for (int digits = randomBoolean() ? 3 : between(0, 10); digits > 0; digits--) {
+                    b.append(between(0, 9));
+                }
+            }
+            b.append(randomFrom("", "", "", "Z", "z", "+01:00", "-05:30", "+18:00", "+18:30", "+0100", "+01", "UTC", "Europe/Paris"));
+        }
+        if (randomInt(9) == 0) {
+            int pos = between(0, b.length() - 1);
+            switch (between(0, 2)) {
+                case 0 -> b.insert(pos, randomFrom('x', '-', ':', '9', ' '));
+                case 1 -> b.deleteCharAt(pos);
+                case 2 -> b.setCharAt(pos, (char) (b.charAt(pos) + 0x100)); // non-ASCII
+                default -> throw new AssertionError();
+            }
+        }
+        return b.toString();
+    }
+
+    /** A format, file-level or declared, outranks the direct ISO parse, also for a cell that parse would take. */
+    public void testDateFormatOutranksDirectIsoParse() throws IOException {
+        long millis = Instant.parse("2024-02-01T00:00:00Z").toEpochMilli();
+        for (String type : List.of("datetime", "date_nanos")) {
+            List<List<Object>> expected = List.of(row(type.equals("datetime") ? millis : millis * 1_000_000L));
+            String content = "ts:" + type + "\n2024-01-02\n";
+            assertEquals(expected, read(false, Map.of("datetime_format", "yyyy-dd-MM"), content));
+            CsvFormatReader declared = baseReader(false).withDeclaredDateFormats(Map.of("ts", "yyyy-dd-MM"));
+            assertEquals(expected, drain(declared.withDirectBlockEnabled(true), null, 1024, null, content));
+        }
+    }
+
+    /** A cell the direct ISO parse declines fails with the String path's message: here a date_nanos before the epoch. */
+    public void testDateNanosOutOfRangeFailFast() throws IOException {
+        String content = "ts:date_nanos\n1969-12-31T23:59:59Z\n";
+        String prefix = "Row [1] of [csv-direct-block-parity-tests]: cannot read [1969-12-31T23:59:59Z] as [date_nanos]; row: ";
+        // Each path's own excerpt, as in testDatetimeFormatUnparseableValueFailFast.
+        Map<Boolean, String> excerpt = Map.of(false, "col0=[1969-12-31T23:59:59Z]", true, "1969-12-31T23:59:59Z");
+        for (boolean directBlock : List.of(false, true)) {
+            String message = captureFailFastMessage(baseReader(false).withDirectBlockEnabled(directBlock), null, content);
+            assertTrue("direct_block=" + directBlock + " message: " + message, message.startsWith(prefix + excerpt.get(directBlock)));
+        }
     }
 
     // ---------------------------------------------------------------------------------------------

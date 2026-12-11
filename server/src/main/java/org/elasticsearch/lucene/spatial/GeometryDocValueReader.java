@@ -244,7 +244,9 @@ public class GeometryDocValueReader {
     // ---- Geometry reconstruction ----
 
     /**
-     * Reconstructs the original geometry from the doc-value.
+     * Reconstructs the geometry from the doc-value. Field mappers store the geometry as normalized by the indexer,
+     * which is the geometry that was indexed and that fetching from source returns, so it must not be normalized
+     * again (see {@link GeometryConnectivityWriter#writeTo}).
      *
      * <p>For V2 format, reads from the connectivity section. V2 values made only of points
      * are read from the vertex table, as a Point if there is one point and as a MultiPoint
@@ -273,6 +275,24 @@ public class GeometryDocValueReader {
             return reconstructPointsFromTree(encoder);
         }
         return null;
+    }
+
+    /**
+     * Reconstructs the geometries of a V2 doc-value, one per value of a multi-valued field, in the order they were
+     * indexed, so they can be returned the same way as from the source. Values made only of points cannot be told apart,
+     * since only their points are stored, so they are returned as the single geometry {@link #getGeometry} returns.
+     *
+     * @param encoder the coordinate encoder to decode vertex coordinates
+     * @return the reconstructed geometries, or null if not reconstructable
+     */
+    public List<Geometry> getGeometries(CoordinateEncoder encoder) throws IOException {
+        if (v2Format && isPointsOnly() == false) {
+            ensureVertexTableLoaded();
+            input.setPosition(connectivityOffset);
+            return GeometryConnectivityReader.readGeometries(input, vertexTable, encoder);
+        }
+        Geometry geometry = getGeometry(encoder);
+        return geometry == null ? null : List.of(geometry);
     }
 
     /**

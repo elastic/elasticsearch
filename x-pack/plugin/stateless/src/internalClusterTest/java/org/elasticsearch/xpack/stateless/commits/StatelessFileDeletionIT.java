@@ -251,7 +251,7 @@ public class StatelessFileDeletionIT extends AbstractStatelessPluginIntegTestCas
                 ActionListener<BccUploadResult> newUploadTaskListener(
                     ShardCommitState commitState,
                     VirtualBatchedCompoundCommit virtualBcc,
-                    ShardCommitState.BlobReference blobReference
+                    BlobReference blobReference
                 ) {
                     return ActionListener.runAfter(super.newUploadTaskListener(commitState, virtualBcc, blobReference), () -> {
                         var latch = uploadAndBccReleaseLatch.get();
@@ -1146,10 +1146,10 @@ public class StatelessFileDeletionIT extends AbstractStatelessPluginIntegTestCas
         final var readers = new ArrayList<DirectoryReader>();
         final Runnable acquireLocalReaderForCurrentCommit = () -> {
             final var reader = mock(DirectoryReader.class);
-            shardLocalReadersTracker.trackOpenReader(
+            shardLocalReadersTracker.onLocalReaderOpened(
                 reader,
-                commitService.getCommitBCCResolverForShard(indexShard.shardId())
-                    .resolveReferencedBCCsForCommit(indexEngine.getCurrentGeneration())
+                commitService.getCommitBlobsDependenciesResolverForShard(indexShard.shardId())
+                    .resolveReferencedBlobsForCommit(indexEngine.getCurrentGeneration())
             );
             readers.add(reader);
         };
@@ -1293,10 +1293,10 @@ public class StatelessFileDeletionIT extends AbstractStatelessPluginIntegTestCas
         final var readers = new ArrayList<DirectoryReader>();
         final Runnable acquireLocalReaderForCurrentCommit = () -> {
             final var reader = mock(DirectoryReader.class);
-            shardLocalReadersTracker.trackOpenReader(
+            shardLocalReadersTracker.onLocalReaderOpened(
                 reader,
-                commitService.getCommitBCCResolverForShard(indexShard.shardId())
-                    .resolveReferencedBCCsForCommit(indexEngine.getCurrentGeneration())
+                commitService.getCommitBlobsDependenciesResolverForShard(indexShard.shardId())
+                    .resolveReferencedBlobsForCommit(indexEngine.getCurrentGeneration())
             );
             readers.add(reader);
         };
@@ -1436,8 +1436,8 @@ public class StatelessFileDeletionIT extends AbstractStatelessPluginIntegTestCas
         var rejoinedCluster = new PlainActionFuture<>();
         internalCluster().getInstance(ClusterService.class, indexNodeA).addListener(clusterChangedEvent -> {
             if (rejoinedCluster.isDone() == false) {
-                var nodesDelta = clusterChangedEvent.nodesDelta();
-                if (nodesDelta.masterNodeChanged() && nodesDelta.previousMasterNode() == null) {
+                if (clusterChangedEvent.previousState().nodes().getMasterNode() == null
+                    && clusterChangedEvent.state().nodes().getMasterNode() != null) {
                     rejoinedCluster.onResponse(null);
                 }
             }

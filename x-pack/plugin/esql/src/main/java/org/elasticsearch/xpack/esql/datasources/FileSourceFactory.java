@@ -13,8 +13,13 @@ import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.logging.DeprecationLogger;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.AbstractRunnable;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.util.Check;
@@ -30,6 +35,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ConfigKeyValidator;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FileDataSourceValidator;
@@ -41,6 +47,8 @@ import org.elasticsearch.xpack.esql.datasources.spi.QueryAdmission;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorFactoryProvider;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryResult;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -606,9 +614,11 @@ final class FileSourceFactory implements ExternalSourceFactory {
             StoragePath path = context.path();
             Map<String, Object> config = context.config();
 
-            // Enforce the file:// allowlist confinement at execution time on the data node, before either branch.
-            // The bare-read branch (provider(path)) checks this internally, but the config-bearing branch goes through
-            // createProvider, which only enforces the scheme-level on/off gate; checking here keeps both paths uniform.
+            // Check the source path against the file:// allowlist before either branch. The bare-read branch (provider(path))
+            // checks it internally, but the config-bearing branch goes through createProvider, which only enforces the
+            // scheme-level on/off gate; checking here keeps both paths uniform. The splits' own paths are not checked: this
+            // node runs the read as the coordinator planned it, after the coordinator checked this same source path, and only
+            // a sender holding this cluster's transport certificate can send other splits (see ReceivedExternalPlans).
             localFileAccess.check(path);
 
             StorageProvider storage;
@@ -715,6 +725,8 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 // Once per read, so the two stats arguments below cannot straddle a toggle.
                 boolean harvestStatistics = externalSourceCacheEnabled.getAsBoolean();
 
+                wirePagedRefill(context);
+
                 AsyncExternalSourceOperatorFactory built = AsyncExternalSourceOperatorFactory.builder(
                     storage,
                     format,
@@ -727,6 +739,8 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     .producerExecutor(producerExecutor)
                     .externalSourceMetrics(externalSourceMetrics)
                     .rowLimit(context.rowLimit())
+                    .limitBehindPushedFilter(context.pushedFilter() != null)
+                    .filteredLimitRampStart(context.filteredLimitRampStart())
                     .fileList(context.fileList())
                     .schemaMap(context.schemaMap())
                     .partitionColumnNames(context.partitionColumnNames())
@@ -764,6 +778,151 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 }
             }
         };
+    }
+
+    /**
+     * Wires single-flight paged refill onto a coordinator slice queue that still has a listing
+     * continuation. Live cancel and listing-memory are rebound on each page; failures go through
+     * {@link SplitDiscoveryPhase#wrapDiscoveryFailure(ListingContinuation, Exception)}.
+     * Page warnings ride {@link SplitDiscoveryResult#warnings()} to the producer thread.
+     */
+    private void wirePagedRefill(SourceOperatorContext context) {
+        ExternalSliceQueue queue = context.sliceQueue();
+        if (queue == null || queue.hasContinuation() == false) {
+            return;
+        }
+        SplitProvider provider = splitProvider();
+        Executor fileIo = context.fileReadExecutor() != null ? context.fileReadExecutor() : context.executor();
+        final Executor io = fileIo != null ? fileIo : Runnable::run;
+        ThreadContext threadContext = storageRegistry.threadContext();
+        Supplier<ThreadContext.StoredContext> restorable = threadContext == null ? null : threadContext.newRestorableContext(true);
+        queue.setRefill((cont, cancelled, listener) -> {
+            if (cont.resume().hasFanOut() && provider instanceof FileSplitProvider files) {
+                SplitDiscoveryContext ctx = cont.refillContext(cancelled, cont.seed().listingMemory());
+                files.listListingPageAsync(
+                    ctx,
+                    discoveredCapPrior(queue),
+                    io,
+                    restorable,
+                    cont.planningIo(),
+                    ActionListener.wrap(listed -> {
+                        try {
+                            ActionListener<SplitDiscoveryResult> ioListener = ActionListener.wrap(listener::onResponse, e -> {
+                                Releasables.close(listed.listingReservation());
+                                listener.onFailure(e);
+                            });
+                            runPagedIo(io, restorable, cancelled, cont, ioListener, () -> {
+                                files.enforceResidentDiscoveredCap(discoveredCapPrior(queue), listed.files().fileCount());
+                                ioListener.onResponse(coalesceRefillPage(files.planListedPage(ctx, listed), queue.coalesceFloor()));
+                            });
+                        } catch (Exception e) {
+                            Releasables.close(listed.listingReservation());
+                            listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e));
+                        }
+                    }, e -> listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e)))
+                );
+                return;
+            }
+            runPagedIo(io, restorable, cancelled, cont, listener, () -> {
+                SplitDiscoveryContext ctx = cont.refillContext(cancelled, cont.seed().listingMemory());
+                if (provider instanceof FileSplitProvider files) {
+                    FileSplitProvider.ListedPage listed = files.listListingPage(ctx, discoveredCapPrior(queue));
+                    listener.onResponse(coalesceRefillPage(files.planListedPage(ctx, listed), queue.coalesceFloor()));
+                } else {
+                    listener.onResponse(provider.discoverSplits(ctx));
+                }
+            });
+        });
+        if (provider instanceof FileSplitProvider files) {
+            queue.setPrefetch((cont, cancelled, listener) -> {
+                if (cont.resume().hasFanOut()) {
+                    SplitDiscoveryContext ctx = cont.refillContext(cancelled, cont.seed().listingMemory());
+                    files.listListingPageAsync(
+                        ctx,
+                        prefetchCapPrior(queue),
+                        io,
+                        restorable,
+                        cont.planningIo(),
+                        ActionListener.wrap(
+                            listed -> listener.onResponse(listed.toPrefetch(cont.resume())),
+                            e -> listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e))
+                        )
+                    );
+                    return;
+                }
+                runPagedIo(io, restorable, cancelled, cont, listener, () -> {
+                    // LIMIT keeps cumulative keptSoFar. Streamed reducers LIST with prior 0 (files are
+                    // not resident until planned); planPage checks remainder plus this page.
+                    FileSplitProvider.ListedPage listed = files.listListingPage(
+                        cont.refillContext(cancelled, cont.seed().listingMemory()),
+                        prefetchCapPrior(queue)
+                    );
+                    listener.onResponse(listed.toPrefetch(cont.resume()));
+                });
+            });
+            queue.setPlanPage((page, cont, cancelled, listener) -> runPagedIo(io, restorable, cancelled, cont, listener, () -> {
+                files.enforceResidentDiscoveredCap(discoveredCapPrior(queue), page.files().fileCount());
+                listener.onResponse(
+                    coalesceRefillPage(
+                        files.planListedPage(cont.refillContext(cancelled, cont.seed().listingMemory()), page),
+                        queue.coalesceFloor()
+                    )
+                );
+            }));
+            queue.kickPrefetch();
+        }
+    }
+
+    /**
+     * Streamed reducers ({@code lowWater > 0}) count resident unclaimed files. Paged LIMIT keeps
+     * the cumulative {@code keptSoFar} counter.
+     */
+    private static int discoveredCapPrior(ExternalSliceQueue queue) {
+        return queue.lowWater() > 0 ? queue.residentFiles() : FileSplitProvider.CUMULATIVE_DISCOVERED_CAP;
+    }
+
+    /**
+     * Prefetch LIST for LIMIT uses the cumulative cap. Reducers LIST with prior 0 so page N's
+     * remainder does not trip before the page is planned; {@link FileSplitProvider#enforceResidentDiscoveredCap}
+     * then checks remainder plus the prefetched page.
+     */
+    static int prefetchCapPrior(ExternalSliceQueue queue) {
+        return queue.lowWater() > 0 ? 0 : FileSplitProvider.CUMULATIVE_DISCOVERED_CAP;
+    }
+
+    /**
+     * Per-page coalescing for a reducing scan. Floor is {@code task_concurrency}. Paged LIMIT
+     * keeps {@code floor = 0} so listing order is preserved.
+     */
+    static SplitDiscoveryResult coalesceRefillPage(SplitDiscoveryResult result, int floor) {
+        if (floor < 1 || SplitCoalescer.shouldCoalesce(result.splits().size()) == false) {
+            return result;
+        }
+        return result.withSplits(SplitCoalescer.coalesce(result.splits(), floor));
+    }
+
+    private static void runPagedIo(
+        Executor io,
+        Supplier<ThreadContext.StoredContext> restorable,
+        BooleanSupplier cancelled,
+        ListingContinuation cont,
+        ActionListener<?> listener,
+        CheckedRunnable<Exception> body
+    ) {
+        Executor restoring = ExternalIoExecutors.restoring(io, restorable, cancelled);
+        restoring.execute(new AbstractRunnable() {
+            @Override
+            protected void doRun() throws Exception {
+                try (Releasable ignored = ExternalPlanningIo.activate(cont.planningIo())) {
+                    body.run();
+                }
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e));
+            }
+        });
     }
 
     /**

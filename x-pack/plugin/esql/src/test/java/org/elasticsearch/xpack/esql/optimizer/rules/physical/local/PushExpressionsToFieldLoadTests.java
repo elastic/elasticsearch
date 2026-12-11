@@ -722,9 +722,6 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
     // ---- Subquery test ----
 
     public void testPushableFunctionsInSubqueries() {
-        assumeTrue("Subqueries are allowed", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
-        assumeTrue("Subqueries are allowed", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND_WITHOUT_IMPLICIT_LIMIT.isEnabled());
-
         PhysicalPlan plan = allTypesPlannerOptimizer.plan("""
             from test_all, (from test_all | eval s = length(text) | keep s)
             | eval t = v_dot_product(dense_vector, [1, 2, 3])

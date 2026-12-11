@@ -17,6 +17,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.index.IndexReshardService;
+import org.elasticsearch.index.shard.IllegalIndexShardStateException;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ShardId;
@@ -67,6 +68,12 @@ public class SnapshotShardContextHelper {
 
         final IndexShardState indexShardState = indexShard.state();
         if (indexShardState == IndexShardState.CREATED || indexShardState == IndexShardState.RECOVERING) {
+            if (supportsRelocationDuringSnapshot) {
+                // When relocation during snapshots is supported, this node may hold an initializing relocation target while the active
+                // primary is still on another node (or still recovering). Throw IllegalIndexShardStateException so the caller treats it
+                // as a transient shard-not-available failure and retries against the active primary.
+                throw new IllegalIndexShardStateException(shardId, indexShardState, "shard didn't fully recover yet");
+            }
             // shard has just been created, or still recovering
             throw new IndexShardSnapshotFailedException(shardId, "shard didn't fully recover yet");
         }

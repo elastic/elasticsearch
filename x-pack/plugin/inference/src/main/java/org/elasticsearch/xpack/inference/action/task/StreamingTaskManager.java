@@ -112,6 +112,10 @@ public class StreamingTaskManager {
 
         private void cancelTask() {
             if (isClosed.compareAndSet(false, true)) {
+                // finishTask() is a no-op once isClosed is set, so the cancelled task must be unregistered here
+                if (task != null) {
+                    taskManager.unregister(task);
+                }
                 if (upstream != null) {
                     upstream.cancel();
                 }

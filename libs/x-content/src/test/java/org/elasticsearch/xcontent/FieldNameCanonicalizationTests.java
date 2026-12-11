@@ -134,7 +134,12 @@ public class FieldNameCanonicalizationTests extends ESTestCase {
         }
     }
 
-    /** A name that occurs at two levels of one document is a single instance. */
+    /**
+     * A name that occurs at two levels of one document is a single instance.
+     * <p>
+     * For SMILE this check does not depend on the symbol table: the format has back-references for names that repeat within a document, so
+     * it passes even with canonicalization disabled. It still guards JSON and CBOR.
+     */
     public void testRepeatedKeysWithinOneDocumentAreShared() throws IOException {
         for (XContentType type : TYPES) {
             List<String> names = randomFieldNames(type);

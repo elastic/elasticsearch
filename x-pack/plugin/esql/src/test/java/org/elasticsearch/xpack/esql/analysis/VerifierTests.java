@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.DataTypeConverter;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
+import org.elasticsearch.xpack.esql.core.type.InvalidMappedTsField;
 import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
@@ -5566,6 +5567,104 @@ public class VerifierTests extends AnalyzerTestCase {
     public void testDedupRejectsAggregateMetricDoubleWhenInSchema() {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
         k8sDownsampled().error("FROM k8s | DEDUP", containsString("cannot dedup on [aggregate_metric_double] type for column"));
+    }
+
+    public void testDedupRejectsTimeSeriesRoleConflictLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(dedupRoleConflictAnalyzer(), "FROM role_conflict | KEEP x", "x");
+    }
+
+    public void testDedupRejectsTimeSeriesRoleConflictMergedWithNullSubqueryLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            dedupRoleConflictAnalyzer(),
+            "FROM (FROM role_conflict | KEEP x, name), (FROM ranges | EVAL x = null | KEEP x, name)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsNullMergedWithTimeSeriesRoleConflictSubqueryLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            dedupRoleConflictAnalyzer(),
+            "FROM (FROM ranges | EVAL x = null | KEEP x, name), (FROM role_conflict | KEEP x, name)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsTimeSeriesRoleConflictMergedWithUnsupportedSubqueryLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            dedupRoleConflictAnalyzer(),
+            "FROM (FROM role_conflict | KEEP x, name), (FROM ranges | KEEP x, name)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsUnsupportedMergedWithTimeSeriesRoleConflictSubqueryLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            dedupRoleConflictAnalyzer(),
+            "FROM (FROM ranges | KEEP x, name), (FROM role_conflict | KEEP x, name)",
+            "x"
+        );
+    }
+
+    public void testDedupIgnoresUnsupportedColumn() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupRoleConflictAnalyzer().query("FROM ranges | KEEP x, name | DEDUP");
+    }
+
+    public void testDedupIgnoresColumnOfUnsupportedTypesInEverySubquery() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        dedupRoleConflictAnalyzer().query("FROM (FROM ranges | KEEP x, name), (FROM other_ranges | KEEP x, name) | DEDUP");
+    }
+
+    public void testDedupIgnoresColumnOfUnsupportedAndNullSubqueries() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        dedupRoleConflictAnalyzer().query("FROM (FROM ranges | KEEP x, name), (FROM other_ranges | EVAL x = null | KEEP x, name) | DEDUP");
+    }
+
+    public void testDedupIgnoresColumnOfNullAndUnsupportedSubqueries() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        dedupRoleConflictAnalyzer().query("FROM (FROM ranges | EVAL x = null | KEEP x, name), (FROM other_ranges | KEEP x, name) | DEDUP");
+    }
+
+    /**
+     * DEDUP compares every column as if it were listed in {@code LIMIT 1 BY}, so it rejects {@code column} with the error
+     * {@code LIMIT 1 BY column} gives, apart from the location.
+     */
+    private static void assertDedupRejectsLikeLimitBy(TestAnalyzer analyzer, String query, String column) {
+        String limitBy = analyzer.error(query + " | LIMIT 1 BY " + column, containsString("[" + column + "]"));
+        String withoutLocation = limitBy.substring(limitBy.indexOf(": ") + 2);
+        analyzer.error(query + " | DEDUP", allOf(startsWith("1:"), containsString(": " + withoutLocation)));
+    }
+
+    /**
+     * Indices where {@code x} is a plain unsupported type in {@code ranges} and {@code other_ranges}, and a time-series role
+     * conflict in {@code role_conflict}.
+     */
+    private TestAnalyzer dedupRoleConflictAnalyzer() {
+        EsField name = new EsField("name", KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
+        Map<String, EsField> ranges = Map.of("x", new UnsupportedEsField("x", List.of("ip_range")), "name", name);
+        Map<String, EsField> otherRanges = Map.of("x", new UnsupportedEsField("x", List.of("integer_range")), "name", name);
+        Map<String, EsField> roleConflict = Map.of(
+            "x",
+            new InvalidMappedTsField("x", "Cannot use field [x], it is a dimension in [test1] and a metric in [test2]"),
+            "name",
+            name
+        );
+        return analyzer().addIndex("ranges", IndexResolution.valid(EsIndexGenerator.esIndex("ranges", ranges)))
+            .addIndex("other_ranges", IndexResolution.valid(EsIndexGenerator.esIndex("other_ranges", otherRanges)))
+            .addIndex("role_conflict", IndexResolution.valid(EsIndexGenerator.esIndex("role_conflict", roleConflict)))
+            .stripErrorPrefix(true);
     }
 
     private void checkVectorFunctionsNullArgs(String functionInvocation) throws Exception {

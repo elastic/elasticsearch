@@ -18,6 +18,7 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapFootprint;
+import org.elasticsearch.xpack.esql.datasources.spi.QueryAdmission;
 
 import java.util.List;
 import java.util.function.Function;
@@ -815,6 +816,32 @@ public final class ExternalSourceSettings {
         Setting.Property.Dynamic
     );
 
+    /**
+     * When true, external source compute requests on data nodes wait in
+     * {@link org.elasticsearch.search.scheduling.QueryScheduler#admitAsync} for the estimated
+     * reader memory before starting execution when {@code search.max_in_flight_query_memory} is
+     * configured. Dynamic so it can be toggled without restart.
+     */
+    public static final Setting<Boolean> ADMISSION_DATA_NODE_ENABLED = Setting.boolSetting(
+        "esql.external.admission.data_node.enabled",
+        false,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /**
+     * How long an external source compute request on a data node waits in
+     * {@link org.elasticsearch.search.scheduling.QueryScheduler#admitAsync} for memory admission
+     * before failing with 429. Dynamic so it can be tuned without restart.
+     */
+    public static final Setting<TimeValue> ADMISSION_DATA_NODE_TIMEOUT = Setting.timeSetting(
+        "esql.external.admission.data_node.timeout",
+        TimeValue.timeValueMillis(QueryAdmission.DEFAULT_ACQUIRE_TIMEOUT_MS),
+        TimeValue.ZERO,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
     public static List<Setting<?>> settings() {
         return List.of(
             MAX_CONCURRENT_REQUESTS,
@@ -830,6 +857,8 @@ public final class ExternalSourceSettings {
             MAX_DECOMPRESSION_RATIO_ZSTD,
             SCHEMA_MAX_FIELDS,
             ADMISSION_RESCUE_ENABLED,
+            ADMISSION_DATA_NODE_ENABLED,
+            ADMISSION_DATA_NODE_TIMEOUT,
             WORKLOAD_IDENTITY_ENABLED,
             WORKLOAD_IDENTITY_ENABLED_OLD,
             MANAGED_IDENTITY_ENABLED,

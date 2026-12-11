@@ -239,7 +239,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * with or without a pushed filter, skips parallel parse; STATS / full scans keep
      * {@link #maxConcurrentOpenSegments}.
      */
-    static final int FILTERED_LIMIT_SEGMENT_WINDOW = 2;
+    public static final int FILTERED_LIMIT_SEGMENT_WINDOW = 2;
     /**
      * Initial concurrent producers for a filtered LIMIT: a LIMIT observed above an unpushed
      * filter, or a LIMIT pushed behind a pushed filter. Driver count is already
@@ -1845,14 +1845,24 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     }
 
     /**
-     * Open-segment window for this operator. Filtered LIMIT uses
-     * {@link #FILTERED_LIMIT_SEGMENT_WINDOW}; everything else uses the configured cap.
+     * Effective per-reader open-segment window. A pushed LIMIT ({@code hasPushedLimit}) skips parallel parsing and
+     * keeps one segment open per reader; an observed downstream LIMIT without a pushed LIMIT
+     * ({@code hasObservedLimit}) caps to {@link #FILTERED_LIMIT_SEGMENT_WINDOW}; everything else uses the configured
+     * cap.
+     */
+    public static int effectiveOpenSegmentWindow(boolean hasPushedLimit, boolean hasObservedLimit, int maxConcurrentOpenSegments) {
+        if (hasPushedLimit) {
+            return 1;
+        }
+        int configured = Math.max(1, maxConcurrentOpenSegments);
+        return hasObservedLimit ? Math.min(FILTERED_LIMIT_SEGMENT_WINDOW, configured) : configured;
+    }
+
+    /**
+     * Open-segment window for this operator.
      */
     private int parallelParseWindow() {
-        if (sourceLimiter == null && observedLimiter != null) {
-            return Math.min(FILTERED_LIMIT_SEGMENT_WINDOW, maxConcurrentOpenSegments);
-        }
-        return maxConcurrentOpenSegments;
+        return effectiveOpenSegmentWindow(sourceLimiter != null, observedLimiter != null, maxConcurrentOpenSegments);
     }
 
     private FormatReader readerWithDynamicThreshold(FormatReader reader) {

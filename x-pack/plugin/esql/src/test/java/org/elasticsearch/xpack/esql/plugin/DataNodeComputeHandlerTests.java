@@ -11,8 +11,12 @@ import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionListenerResponseHandler;
 import org.elasticsearch.action.support.IndicesOptions;
+import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
@@ -21,15 +25,21 @@ import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.exchange.ExchangeResponse;
+import org.elasticsearch.compute.operator.exchange.ExchangeSinkHandler;
 import org.elasticsearch.compute.operator.exchange.RemoteSink;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.search.SearchService;
+import org.elasticsearch.search.scheduling.QueryScheduler;
+import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskCancelHelper;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.transport.MockTransport;
+import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.ConnectTransportException;
@@ -64,7 +74,11 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -522,5 +536,446 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
             new Authentication.RealmRef("file", "file", "querying-node")
         );
         return apiKey.toCrossClusterAccess(new CrossClusterAccessSubjectInfo(querying, RoleDescriptorsIntersection.EMPTY));
+    }
+
+    public void testSubscribeAdmitListenerRestoresContextAcrossQueuedGrant() throws Exception {
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        QueryScheduler scheduler = new QueryScheduler(System::nanoTime);
+        CancellableTask task = new CancellableTask(1L, "transport", "test", "desc", TaskId.EMPTY_TASK_ID, Map.of());
+        AtomicInteger executorSubmissions = new AtomicInteger();
+        AtomicReference<Runnable> submitted = new AtomicReference<>();
+        CountDownLatch queued = new CountDownLatch(1);
+        Executor executor = command -> {
+            executorSubmissions.incrementAndGet();
+            submitted.set(command);
+            queued.countDown();
+        };
+
+        var admitResult = new SubscribableListener<QueryScheduler.QueryPart>();
+        AtomicReference<String> observedHeader = new AtomicReference<>();
+        AtomicReference<String> workerHeaderAfter = new AtomicReference<>();
+        AtomicReference<QueryScheduler.QueryPart> admitted = new AtomicReference<>();
+        AtomicReference<Exception> failed = new AtomicReference<>();
+        CountDownLatch done = new CountDownLatch(1);
+
+        try (QueryScheduler.QueryPart part = scheduler.part(new TaskId("n", 1), 1)) {
+            try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+                threadContext.putHeader("X-Test-Query", "q2");
+                DataNodeComputeHandler.subscribeAdmitListener(admitResult, executor, threadContext, task, ActionListener.wrap(p -> {
+                    observedHeader.set(threadContext.getHeader("X-Test-Query"));
+                    admitted.set(p);
+                    done.countDown();
+                }, e -> {
+                    failed.set(e);
+                    done.countDown();
+                }), e -> {
+                    failed.set(e);
+                    done.countDown();
+                });
+            }
+
+            // Complete from another thread carrying a different query's ThreadContext.
+            Thread releaser = new Thread(() -> {
+                try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+                    threadContext.putHeader("X-Test-Query", "q1");
+                    admitResult.onResponse(part);
+                }
+            }, "test-admit-releaser");
+            releaser.start();
+            releaser.join(TimeUnit.SECONDS.toMillis(10));
+            assertTrue(queued.await(10, TimeUnit.SECONDS));
+            assertThat(executorSubmissions.get(), equalTo(1));
+
+            // Run the captured runnable on a separate plain worker carrying its own context after the releaser exits.
+            Thread worker = new Thread(() -> {
+                try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+                    threadContext.putHeader("X-Test-Query", "worker");
+                    submitted.get().run();
+                    workerHeaderAfter.set(threadContext.getHeader("X-Test-Query"));
+                }
+            }, "test-admit-worker");
+            worker.start();
+            worker.join(TimeUnit.SECONDS.toMillis(10));
+            assertTrue(done.await(10, TimeUnit.SECONDS));
+
+            assertThat(failed.get(), equalTo(null));
+            assertThat(observedHeader.get(), equalTo("q2"));
+            assertThat(workerHeaderAfter.get(), equalTo("worker"));
+            assertThat(admitted.get(), sameInstance(part));
+        }
+    }
+
+    public void testSubscribeAdmitListenerRunsInlineGrantWithoutExecutorHop() {
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        QueryScheduler scheduler = new QueryScheduler(System::nanoTime);
+        QueryScheduler.QueryPart part = scheduler.part(new TaskId("n", 1), 1);
+        CancellableTask task = new CancellableTask(1L, "transport", "test", "desc", TaskId.EMPTY_TASK_ID, Map.of());
+        Executor neverRun = command -> fail("inline grant must not fork onto executor");
+
+        var admitResult = SubscribableListener.newSucceeded(part);
+        AtomicReference<QueryScheduler.QueryPart> admitted = new AtomicReference<>();
+        AtomicReference<Exception> failed = new AtomicReference<>();
+
+        DataNodeComputeHandler.subscribeAdmitListener(
+            admitResult,
+            neverRun,
+            threadContext,
+            task,
+            ActionListener.wrap(admitted::set, failed::set),
+            failed::set
+        );
+
+        assertThat(failed.get(), equalTo(null));
+        assertThat(admitted.get(), sameInstance(part));
+        part.close();
+    }
+
+    public void testSubscribeAdmitListenerClosesPartOnCancelOrRejection() {
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        QueryScheduler scheduler = new QueryScheduler(System::nanoTime);
+        TaskId queryId = new TaskId("n", 1);
+
+        // Cancelled task closes the part and fails without invoking onAdmitted.
+        QueryScheduler.QueryPart cancelledPart = scheduler.part(queryId, 1);
+        CancellableTask cancelledTask = new CancellableTask(1L, "transport", "test", "desc", TaskId.EMPTY_TASK_ID, Map.of());
+        TaskCancelHelper.cancel(cancelledTask, "stop");
+        var cancelResult = new SubscribableListener<QueryScheduler.QueryPart>();
+        AtomicBoolean calledAfterCancel = new AtomicBoolean();
+        AtomicReference<Exception> cancelFailure = new AtomicReference<>();
+        DataNodeComputeHandler.subscribeAdmitListener(
+            cancelResult,
+            Runnable::run,
+            threadContext,
+            cancelledTask,
+            ActionListener.wrap(p -> calledAfterCancel.set(true), cancelFailure::set),
+            cancelFailure::set
+        );
+        cancelResult.onResponse(cancelledPart);
+        assertFalse(calledAfterCancel.get());
+        assertThat(cancelFailure.get(), instanceOf(TaskCancelledException.class));
+        assertThat(scheduler.queries(), equalTo(0));
+
+        // Executor rejection closes the part and forwards the rejection.
+        QueryScheduler.QueryPart rejectedPart = scheduler.part(queryId, 2);
+        CancellableTask activeTask = new CancellableTask(2L, "transport", "test", "desc", TaskId.EMPTY_TASK_ID, Map.of());
+        var rejectResult = new SubscribableListener<QueryScheduler.QueryPart>();
+        AtomicBoolean calledAfterReject = new AtomicBoolean();
+        AtomicReference<Exception> rejectFailure = new AtomicReference<>();
+        Executor rejectingExecutor = command -> { throw new EsRejectedExecutionException("pool full"); };
+        DataNodeComputeHandler.subscribeAdmitListener(
+            rejectResult,
+            rejectingExecutor,
+            threadContext,
+            activeTask,
+            ActionListener.wrap(p -> calledAfterReject.set(true), rejectFailure::set),
+            rejectFailure::set
+        );
+        rejectResult.onResponse(rejectedPart);
+        assertFalse(calledAfterReject.get());
+        assertThat(rejectFailure.get(), instanceOf(EsRejectedExecutionException.class));
+        assertThat(scheduler.queries(), equalTo(0));
+    }
+
+    public void testSubscribeAdmitListenerClosesAlreadyCompletedPartWhenCancelled() {
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        QueryScheduler scheduler = new QueryScheduler(System::nanoTime);
+        QueryScheduler.QueryPart part = scheduler.part(new TaskId("n", 1), 1);
+        CancellableTask cancelledTask = new CancellableTask(1L, "transport", "test", "desc", TaskId.EMPTY_TASK_ID, Map.of());
+        TaskCancelHelper.cancel(cancelledTask, "stop");
+
+        var admitResult = SubscribableListener.newSucceeded(part);
+        AtomicBoolean calledOnAdmitted = new AtomicBoolean();
+        AtomicReference<Exception> failed = new AtomicReference<>();
+
+        DataNodeComputeHandler.subscribeAdmitListener(
+            admitResult,
+            command -> fail("already-completed result must not submit to executor"),
+            threadContext,
+            cancelledTask,
+            ActionListener.wrap(p -> calledOnAdmitted.set(true), failed::set),
+            failed::set
+        );
+
+        assertFalse("planning/compute must never be entered for a cancelled task", calledOnAdmitted.get());
+        assertThat(failed.get(), instanceOf(TaskCancelledException.class));
+        assertThat("already-granted part must be closed when task is cancelled", scheduler.queries(), equalTo(0));
+    }
+
+    public void testSubscribeAdmitWithSinkFinishAbortsParkedWaiterOnGracefulClose() throws Exception {
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        QueryScheduler scheduler = new QueryScheduler(
+            System::nanoTime,
+            new NoopCircuitBreaker(CircuitBreaker.REQUEST),
+            (command, delay) -> new Scheduler.Cancellable() {
+                @Override
+                public boolean cancel() {
+                    return false;
+                }
+
+                @Override
+                public boolean isCancelled() {
+                    return false;
+                }
+            }
+        );
+        long heapMax = JvmInfo.jvmInfo().getMem().getHeapMax().getBytes();
+        scheduler.setMaxQueryMemoryPercent(10_000.0d * 100.0d / heapMax);
+
+        var holdFuture = new PlainActionFuture<QueryScheduler.QueryPart>();
+        scheduler.admitAsync(
+            new TaskId("n", 1),
+            new CancellableTask(1L, "transport", "test", "hold", TaskId.EMPTY_TASK_ID, Map.of()),
+            10_000,
+            TimeValue.timeValueSeconds(30),
+            holdFuture
+        );
+        try (var holder = holdFuture.get()) {
+            CancellableTask parkedTask = new CancellableTask(2L, "transport", "test", "parked", TaskId.EMPTY_TASK_ID, Map.of());
+            ExchangeSinkHandler externalSink = new ExchangeSinkHandler(4, System::currentTimeMillis);
+            var admitResult = new SubscribableListener<QueryScheduler.QueryPart>();
+            Scheduler.Cancellable admitHandle = scheduler.admitAsync(
+                new TaskId("n", 2),
+                parkedTask,
+                10_000,
+                TimeValue.timeValueSeconds(30),
+                admitResult
+            );
+            assertThat(scheduler.waitingCount(), equalTo(1));
+
+            AtomicBoolean admitted = new AtomicBoolean();
+            AtomicBoolean gracefulFinished = new AtomicBoolean();
+            AtomicReference<Exception> failed = new AtomicReference<>();
+            DataNodeComputeHandler.subscribeAdmitWithSinkFinish(
+                externalSink,
+                admitHandle,
+                admitResult,
+                Runnable::run,
+                threadContext,
+                parkedTask,
+                ActionListener.wrap(p -> admitted.set(true), failed::set),
+                () -> gracefulFinished.set(true),
+                failed::set
+            );
+
+            // Graceful STOP finishes the exchange buffer without cancelling parkedTask.
+            externalSink.fetchPageAsync(true, ActionListener.noop());
+
+            assertTrue("graceful sink finish must complete the data-node request cleanly", gracefulFinished.get());
+            assertFalse(admitted.get());
+            assertNull(failed.get());
+            assertFalse(parkedTask.isCancelled());
+            assertThat(scheduler.waitingCount(), equalTo(0));
+        }
+    }
+
+    public void testSubscribeAdmitWithSinkFinishClosesGrantedPartWhenSinkAlreadyFinished() {
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        QueryScheduler scheduler = new QueryScheduler(System::nanoTime);
+        QueryScheduler.QueryPart part = scheduler.part(new TaskId("n", 1), 1);
+        CancellableTask task = new CancellableTask(1L, "transport", "test", "desc", TaskId.EMPTY_TASK_ID, Map.of());
+        ExchangeSinkHandler externalSink = new ExchangeSinkHandler(4, System::currentTimeMillis);
+        externalSink.fetchPageAsync(true, ActionListener.noop());
+
+        var admitResult = SubscribableListener.newSucceeded(part);
+        AtomicBoolean admitted = new AtomicBoolean();
+        AtomicBoolean gracefulFinished = new AtomicBoolean();
+        AtomicReference<Exception> failed = new AtomicReference<>();
+
+        DataNodeComputeHandler.subscribeAdmitWithSinkFinish(externalSink, new Scheduler.Cancellable() {
+            @Override
+            public boolean cancel() {
+                return false;
+            }
+
+            @Override
+            public boolean isCancelled() {
+                return true;
+            }
+        },
+            admitResult,
+            command -> fail("already-completed result must not submit to executor"),
+            threadContext,
+            task,
+            ActionListener.wrap(p -> admitted.set(true), failed::set),
+            () -> gracefulFinished.set(true),
+            failed::set
+        );
+
+        assertTrue(gracefulFinished.get());
+        assertFalse(admitted.get());
+        assertNull(failed.get());
+        assertThat("already-granted part must be closed when sink finished gracefully", scheduler.queries(), equalTo(0));
+    }
+
+    public void testSubscribeAdmitWithSinkFinishTakesGracefulPathWhenTimeoutRacesBlockedCallback() throws Exception {
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        AtomicReference<Runnable> scheduledTimeout = new AtomicReference<>();
+        QueryScheduler scheduler = new QueryScheduler(
+            System::nanoTime,
+            new NoopCircuitBreaker(CircuitBreaker.REQUEST),
+            (command, delay) -> {
+                scheduledTimeout.set(command);
+                return new Scheduler.Cancellable() {
+                    @Override
+                    public boolean cancel() {
+                        return true;
+                    }
+
+                    @Override
+                    public boolean isCancelled() {
+                        return false;
+                    }
+                };
+            }
+        );
+        long heapMax = JvmInfo.jvmInfo().getMem().getHeapMax().getBytes();
+        scheduler.setMaxQueryMemoryPercent(10_000.0d * 100.0d / heapMax);
+
+        var holdFuture = new PlainActionFuture<QueryScheduler.QueryPart>();
+        scheduler.admitAsync(
+            new TaskId("n", 1),
+            new CancellableTask(1L, "transport", "test", "hold", TaskId.EMPTY_TASK_ID, Map.of()),
+            10_000,
+            TimeValue.timeValueSeconds(30),
+            holdFuture
+        );
+        try (var holder = holdFuture.get()) {
+            CancellableTask parkedTask = new CancellableTask(2L, "transport", "test", "parked", TaskId.EMPTY_TASK_ID, Map.of());
+            ExchangeSinkHandler externalSink = new ExchangeSinkHandler(4, System::currentTimeMillis);
+            CountDownLatch callbackBlocked = new CountDownLatch(1);
+            CountDownLatch releaseCallback = new CountDownLatch(1);
+            // First subscriber blocks after completion publishes, delaying subscribeAdmitWithSinkFinish's callback.
+            externalSink.addCompletionListener(ActionListener.wrap(ignored -> {
+                callbackBlocked.countDown();
+                try {
+                    assertTrue(releaseCallback.await(10, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+            }, e -> fail("unexpected failure: " + e)));
+
+            var admitResult = new SubscribableListener<QueryScheduler.QueryPart>();
+            Scheduler.Cancellable admitHandle = scheduler.admitAsync(
+                new TaskId("n", 2),
+                parkedTask,
+                10_000,
+                TimeValue.timeValueSeconds(30),
+                admitResult
+            );
+            AtomicBoolean admitted = new AtomicBoolean();
+            AtomicBoolean gracefulFinished = new AtomicBoolean();
+            AtomicReference<Exception> failed = new AtomicReference<>();
+            DataNodeComputeHandler.subscribeAdmitWithSinkFinish(
+                externalSink,
+                admitHandle,
+                admitResult,
+                Runnable::run,
+                threadContext,
+                parkedTask,
+                ActionListener.wrap(p -> admitted.set(true), failed::set),
+                () -> gracefulFinished.set(true),
+                failed::set
+            );
+
+            Thread stopper = new Thread(() -> externalSink.fetchPageAsync(true, ActionListener.noop()), "test-stop-sink");
+            stopper.start();
+            assertTrue(callbackBlocked.await(10, TimeUnit.SECONDS));
+
+            // Fire timeout before subscribeAdmitWithSinkFinish's completion callback has run.
+            scheduledTimeout.get().run();
+
+            assertTrue("timeout after published graceful sink finish must complete gracefully", gracefulFinished.get());
+            assertFalse(admitted.get());
+            assertNull(failed.get());
+
+            releaseCallback.countDown();
+            stopper.join(10_000);
+            assertFalse(stopper.isAlive());
+        }
+    }
+
+    public void testSubscribeAdmitWithSinkFinishTakesGracefulPathWhenGrantRacesBlockedCallback() throws Exception {
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        QueryScheduler scheduler = new QueryScheduler(
+            System::nanoTime,
+            new NoopCircuitBreaker(CircuitBreaker.REQUEST),
+            (command, delay) -> new Scheduler.Cancellable() {
+                @Override
+                public boolean cancel() {
+                    return false;
+                }
+
+                @Override
+                public boolean isCancelled() {
+                    return false;
+                }
+            }
+        );
+        long heapMax = JvmInfo.jvmInfo().getMem().getHeapMax().getBytes();
+        scheduler.setMaxQueryMemoryPercent(10_000.0d * 100.0d / heapMax);
+
+        var holdFuture = new PlainActionFuture<QueryScheduler.QueryPart>();
+        scheduler.admitAsync(
+            new TaskId("n", 1),
+            new CancellableTask(1L, "transport", "test", "hold", TaskId.EMPTY_TASK_ID, Map.of()),
+            10_000,
+            TimeValue.timeValueSeconds(30),
+            holdFuture
+        );
+        var holder = holdFuture.get();
+
+        CancellableTask parkedTask = new CancellableTask(2L, "transport", "test", "parked", TaskId.EMPTY_TASK_ID, Map.of());
+        ExchangeSinkHandler externalSink = new ExchangeSinkHandler(4, System::currentTimeMillis);
+        CountDownLatch callbackBlocked = new CountDownLatch(1);
+        CountDownLatch releaseCallback = new CountDownLatch(1);
+        externalSink.addCompletionListener(ActionListener.wrap(ignored -> {
+            callbackBlocked.countDown();
+            try {
+                assertTrue(releaseCallback.await(10, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+            }
+        }, e -> fail("unexpected failure: " + e)));
+
+        var admitResult = new SubscribableListener<QueryScheduler.QueryPart>();
+        Scheduler.Cancellable admitHandle = scheduler.admitAsync(
+            new TaskId("n", 2),
+            parkedTask,
+            10_000,
+            TimeValue.timeValueSeconds(30),
+            admitResult
+        );
+        AtomicBoolean admitted = new AtomicBoolean();
+        AtomicBoolean gracefulFinished = new AtomicBoolean();
+        AtomicReference<Exception> failed = new AtomicReference<>();
+        DataNodeComputeHandler.subscribeAdmitWithSinkFinish(
+            externalSink,
+            admitHandle,
+            admitResult,
+            Runnable::run,
+            threadContext,
+            parkedTask,
+            ActionListener.wrap(p -> admitted.set(true), failed::set),
+            () -> gracefulFinished.set(true),
+            failed::set
+        );
+
+        Thread stopper = new Thread(() -> externalSink.fetchPageAsync(true, ActionListener.noop()), "test-stop-sink");
+        stopper.start();
+        assertTrue(callbackBlocked.await(10, TimeUnit.SECONDS));
+
+        // Grant capacity before subscribeAdmitWithSinkFinish's completion callback has run.
+        holder.close();
+
+        assertTrue("grant after published graceful sink finish must complete gracefully without starting compute", gracefulFinished.get());
+        assertFalse(admitted.get());
+        assertNull(failed.get());
+        assertThat("granted part must be closed when sink already finished gracefully", scheduler.queries(), equalTo(0));
+
+        releaseCallback.countDown();
+        stopper.join(10_000);
+        assertFalse(stopper.isAlive());
     }
 }

@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169841
+summary: Add memory admission for external scans on data nodes
+type: enhancement

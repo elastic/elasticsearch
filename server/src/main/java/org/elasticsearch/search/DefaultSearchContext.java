@@ -333,14 +333,15 @@ final class DefaultSearchContext extends SearchContext {
     }
 
     /**
-     * Upper bound of the field's distinct values, or {@code -1} if unknown. Uses per-segment counts, not global ordinals.
+     * Estimate of the field's distinct values, or {@code -1} if unknown. Uses the largest per-segment count, not global
+     * ordinals.
      */
     static long getFieldCardinality(IndexFieldData<?> indexFieldData, DirectoryReader directoryReader) {
         if (indexFieldData instanceof IndexOrdinalsFieldData indexOrdinalsFieldData) {
             if (indexOrdinalsFieldData.supportsGlobalOrdinalsMapping()) {
                 long valueCount = 0;
                 for (LeafReaderContext leaf : directoryReader.leaves()) {
-                    valueCount += indexOrdinalsFieldData.load(leaf).getOrdinalsValues().getValueCount();
+                    valueCount = Math.max(valueCount, indexOrdinalsFieldData.load(leaf).getOrdinalsValues().getValueCount());
                 }
                 return valueCount;
             }

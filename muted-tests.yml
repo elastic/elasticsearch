@@ -612,12 +612,6 @@ tests:
   tasks:
   - :x-pack:plugin:esql-usage-reporting:test
   issue: https://github.com/elastic/elasticsearch/issues/169514
-- class: org.elasticsearch.upgrades.IndexingIT
-  tasks:
-  - :qa:rolling-upgrade:v8.19.27#bwcTest
-  - :qa:rolling-upgrade:v9.6.1#bwcTest
-  method: testIndexing {upgradedNodes=3}
-  issue: https://github.com/elastic/elasticsearch/issues/169518
 - class: org.elasticsearch.index.codec.vectors.ES814HnswScalarQuantizedVectorsFormatTests
   tasks:
   - :server:test

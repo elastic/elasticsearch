@@ -17,9 +17,9 @@ import java.util.Deque;
  * window from the rows the previous one returned. A multi-bucket window that reaches the row limit is read again with half its
  * buckets. A window of one bucket or less is halved at a multiple of the minimum window length. A maximum span below the bucket span
  * cuts each bucket into windows of that span. After a window of one bucket or less is halved, later windows keep the halved length,
- * also in the next bucket, so a dense stream does not hit the row limit again on every bucket. A window under half the row limit
- * doubles the length again, up to the maximum span or the bucket span, so sparse data after a dense spike does not stay in short
- * windows.
+ * also in the next bucket, so a dense stream does not hit the row limit again on every bucket. A short window that holds at least
+ * half the row limit also caps the length of later windows. A window under half the row limit doubles the length again, up to the
+ * maximum span or the bucket span, so sparse data after a dense spike does not stay in short windows.
  */
 final class EsqlWindowPlanner {
 
@@ -91,17 +91,22 @@ final class EsqlWindowPlanner {
 
     /** Records that {@code window} holds {@code rows} rows and sizes the next window from it. */
     void onWindowRead(SearchInterval window, long rows, long rowLimit) {
+        long length = window.endMs() - window.startMs();
         if (subBucketWindowMs < maxSubBucketWindowMs && rows < rowLimit / 2) {
             // Doubling keeps the length a multiple of the minimum window length. At the bucket span the length no longer limits
             // windows, so it goes back to the maximum, which also lets multi-bucket windows grow again.
             long doubled = 2 * subBucketWindowMs;
             subBucketWindowMs = doubled >= Math.min(maxSubBucketWindowMs, bucketSpanMs) ? maxSubBucketWindowMs : doubled;
+        } else if (window == current && rows >= rowLimit / 2 && length < Math.min(subBucketWindowMs, bucketSpanMs)) {
+            // A planned window holds half the row limit, so twice its length would reach the limit. The summary and gap probe pass
+            // other intervals, whose length is not a multiple of the minimum window length, so they never cap.
+            subBucketWindowMs = length;
         }
         if (multiBucket == false || pinnedToSingleBucket) {
             return;
         }
         // Scale by length, not by buckets covered, so a window shorter than a bucket does not underestimate the rows per bucket.
-        long rowsPerBucket = rows * bucketSpanMs / (window.endMs() - window.startMs());
+        long rowsPerBucket = rows * bucketSpanMs / length;
         bucketsPerWindow = rowsPerBucket == 0 ? maxBuckets : Math.max(1, Math.min(maxBuckets, rowLimit / 2 / rowsPerBucket));
     }
 

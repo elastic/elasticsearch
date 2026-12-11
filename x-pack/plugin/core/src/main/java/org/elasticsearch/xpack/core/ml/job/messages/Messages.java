@@ -142,7 +142,7 @@ public final class Messages {
         "Cannot update datafeed [{0}] while a cluster upgrade is in progress ({1}); "
             + "wait for the cluster to finish upgrading and try again.";
     public static final String DATAFEED_ESQL_INCOMPLETE_CHUNK =
-        "The ES|QL datafeed query for [{0}, {1}) returned {2,number,#} rows, which is its row limit. "
+        "Within [{0}, {1}) at least one ES|QL datafeed query returned {2,number,#} rows, which is its row limit. "
             + "Rows beyond the limit were not retrieved. Add a WHERE filter to reduce the rows per window. "
             + "If the query groups by fields other than the time bucket, reduce the number of BY fields. "
             + "If the query returns raw rows, aggregate them with STATS grouped by a BUCKET of the time field.";

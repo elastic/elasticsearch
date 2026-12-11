@@ -267,6 +267,7 @@ import org.elasticsearch.xpack.esql.expression.function.vector.Knn;
 import org.elasticsearch.xpack.esql.expression.function.vector.L1Norm;
 import org.elasticsearch.xpack.esql.expression.function.vector.L2Norm;
 import org.elasticsearch.xpack.esql.expression.function.vector.Magnitude;
+import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.lang.reflect.Constructor;
@@ -346,15 +347,26 @@ public class EsqlFunctionRegistry {
 
     private final EsqlFunctionRegistry snapshotRegistry;
 
+    private final boolean nestedEnabled;
+
     @SuppressWarnings("this-escape")
     public EsqlFunctionRegistry() {
-        this(false);
+        this(false, EsqlPlugin.NESTED_FEATURE_FLAG.isEnabled());
+    }
+
+    static EsqlFunctionRegistry withNested(boolean nestedEnabled) {
+        return new EsqlFunctionRegistry(false, nestedEnabled);
     }
 
     @SuppressWarnings("this-escape")
-    private EsqlFunctionRegistry(boolean snapshot) {
+    private EsqlFunctionRegistry(boolean snapshot, boolean nestedEnabled) {
+        this.nestedEnabled = nestedEnabled;
         register(functions());
         buildDataTypesForStringLiteralConversion(functions());
+        if (nestedEnabled) {
+            register(nestedFunctions());
+            buildDataTypesForStringLiteralConversion(nestedFunctions());
+        }
         nameSurrogates();
         if (snapshot) {
             if (Build.current().isSnapshot() == false) {
@@ -364,7 +376,7 @@ public class EsqlFunctionRegistry {
             buildDataTypesForStringLiteralConversion(snapshotFunctions());
             snapshotRegistry = this;
         } else {
-            snapshotRegistry = Build.current().isSnapshot() ? new EsqlFunctionRegistry(true) : this;
+            snapshotRegistry = Build.current().isSnapshot() ? new EsqlFunctionRegistry(true, nestedEnabled) : this;
         }
     }
 
@@ -374,6 +386,7 @@ public class EsqlFunctionRegistry {
      * without losing the custom functions.
      */
     EsqlFunctionRegistry(FunctionDefinition... functions) {
+        nestedEnabled = false;
         snapshotRegistry = this;
         register(functions);
     }
@@ -680,14 +693,19 @@ public class EsqlFunctionRegistry {
                 Hamming.DEFINITION } };
     }
 
+    /**
+     * Functions registered only when {@link EsqlPlugin#NESTED_FEATURE_FLAG} is on.
+     */
+    private static FunctionDefinition[][] nestedFunctions() {
+        return new FunctionDefinition[][] { new FunctionDefinition[] { NestedAny.DEFINITION } };
+    }
+
     private static FunctionDefinition[][] snapshotFunctions() {
         return new FunctionDefinition[][] {
             new FunctionDefinition[] {
                 // The delay() function is for debug/snapshot environments only and should never be enabled in a non-snapshot build.
                 // This is an experimental function and can be removed without notice.
                 Delay.DEFINITION,
-                // NESTED_ANY is snapshot-only until the predicate is advertised.
-                NestedAny.DEFINITION,
                 // TSTEP is new enough that we only want to expose it on snapshot builds for now.
                 TStep.DEFINITION,
                 // dense vector functions
@@ -1184,14 +1202,25 @@ public class EsqlFunctionRegistry {
             if (false == filterAliases.add(def.name())) {
                 continue;
             }
-            String name = "fn_" + def.name();
-            capabilities.add(name, enabled);
-            for (String sub : def.capabilities()) {
-                capabilities.add(name + "_" + sub, enabled);
+            addCapabilities(def, capabilities, enabled);
+        }
+        for (FunctionDefinition[] group : nestedFunctions()) {
+            for (FunctionDefinition def : group) {
+                if (filterAliases.add(def.name())) {
+                    addCapabilities(def, capabilities, enabled && nestedEnabled);
+                }
             }
-            for (String sub : def.snapshotCapabilities()) {
-                capabilities.add(name + "_" + sub, enabled && Build.current().isSnapshot());
-            }
+        }
+    }
+
+    private static void addCapabilities(FunctionDefinition def, EsqlCapabilities.Builder capabilities, boolean enabled) {
+        String name = "fn_" + def.name();
+        capabilities.add(name, enabled);
+        for (String sub : def.capabilities()) {
+            capabilities.add(name + "_" + sub, enabled);
+        }
+        for (String sub : def.snapshotCapabilities()) {
+            capabilities.add(name + "_" + sub, enabled && Build.current().isSnapshot());
         }
     }
 

@@ -507,6 +507,8 @@ public class EsqlParser {
     private static final BaseErrorListener ERROR_LISTENER = new BaseErrorListener() {
         // replace entries that start with <comma?><space?>DEV_<space?>
         private final Pattern REPLACE_DEV = Pattern.compile(",*\\s*DEV_\\w+\\s*");
+        private static final String NESTED_EXPAND_TOKEN = "DEV_NESTED_EXPAND";
+        private final Pattern REMOVE_NESTED_EXPAND = Pattern.compile(",*\\s*" + NESTED_EXPAND_TOKEN + "\\s*");
 
         @Override
         public void syntaxError(
@@ -520,6 +522,11 @@ public class EsqlParser {
             if (recognizer instanceof EsqlBaseParser parser) {
                 Matcher m;
 
+                if (parser.isNestedEnabled()) {
+                    message = message.replace(NESTED_EXPAND_TOKEN, "'nested_expand'");
+                } else {
+                    message = REMOVE_NESTED_EXPAND.matcher(message).replaceAll(StringUtils.EMPTY);
+                }
                 if (parser.isDevVersion() == false) {
                     m = REPLACE_DEV.matcher(message);
                     message = m.replaceAll(StringUtils.EMPTY);

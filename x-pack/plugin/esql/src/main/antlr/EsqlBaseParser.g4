@@ -87,7 +87,7 @@ processingCommand
     | {this.isDevVersion()}? lookupCommand
     | dedupCommand
     | {this.isDevVersion()}? intoCommand
-    | {this.isDevVersion()}? nestedExpandCommand
+    | {this.isNestedEnabled()}? nestedExpandCommand
     ;
 
 whereCommand

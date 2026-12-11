@@ -1054,7 +1054,7 @@ public class EsqlBaseParser extends ParserConfig {
         enterOuterAlt(_localctx, 36);
         {
         setState(343);
-        if (!(this.isDevVersion())) throw new FailedPredicateException(this, "this.isDevVersion()");
+        if (!(this.isNestedEnabled())) throw new FailedPredicateException(this, "this.isNestedEnabled()");
         setState(344);
         nestedExpandCommand();
         }
@@ -11532,7 +11532,7 @@ public class EsqlBaseParser extends ParserConfig {
     case 5:
       return this.isDevVersion();
     case 6:
-      return this.isDevVersion();
+      return this.isNestedEnabled();
     }
     return true;
   }

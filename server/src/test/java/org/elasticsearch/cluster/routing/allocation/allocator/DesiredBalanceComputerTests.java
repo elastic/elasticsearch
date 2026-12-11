@@ -119,6 +119,7 @@ import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasEntry;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.lessThan;
@@ -881,10 +882,13 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
     }
 
     /**
-     * @param allOnDrainedNode whether every started shard starts on node-0, which is then drained, and not on node-0 or node-1; the shards
-     *                         that are not started are unassigned
+     * @param allOnDrainedNode whether every started shard starts on node-0, which is then drained, and not on node-0 or node-1 (the first
+     *                         two started shards are always on node-0); the shards that are not started are unassigned
      */
     private static ClusterState drainClusterState(int dataNodes, int shards, int startedShards, boolean allOnDrainedNode) {
+        // the first two started shards are pinned to node-0, so require more than two to keep some of them random
+        assertThat(startedShards, greaterThan(2));
+        assertThat(startedShards, lessThanOrEqualTo(shards));
         var clusterState = createInitialClusterState(dataNodes, shards, 0);
 
         final var changes = new RoutingChangesObserver.DelegatingRoutingChangesObserver();
@@ -892,7 +896,8 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
         int started = 0;
         for (var iterator = routingNodes.unassigned().iterator(); iterator.hasNext() && started < startedShards;) {
             iterator.next();
-            final String node = allOnDrainedNode ? "node-0" : randomFrom("node-0", "node-1");
+            // the first two shards are always on node-0 so that there is always more than one shard to drain
+            final String node = allOnDrainedNode || started < 2 ? "node-0" : randomFrom("node-0", "node-1");
             routingNodes.startShard(iterator.initialize(node, null, 0L, changes), changes, 0L);
             started++;
         }

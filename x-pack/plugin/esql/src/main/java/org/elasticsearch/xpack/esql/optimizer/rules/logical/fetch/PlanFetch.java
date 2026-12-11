@@ -38,6 +38,7 @@ import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags.FetchPhaseMode;
+import org.elasticsearch.xpack.esql.plugin.QuerySnapshots;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 
 import java.util.ArrayList;
@@ -110,6 +111,10 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         if (context.minimumVersion().supports(PLANNER_MINIMUM) == false) {
             // the query still runs, eagerly, also when it asks for the fetch phase
             return declined(plan, "a node of the cluster can't read fetch requests");
+        }
+        if (QuerySnapshots.needed(plan, context.minimumVersion())) {
+            // the fetch phase reads the reader contexts it keeps, not the readers of the query's snapshot
+            return declined(plan, "the query reads a snapshot");
         }
         Shape shape = shape(plan);
         if (mode == FetchPhaseMode.AUTO && shape instanceof Candidate candidate) {

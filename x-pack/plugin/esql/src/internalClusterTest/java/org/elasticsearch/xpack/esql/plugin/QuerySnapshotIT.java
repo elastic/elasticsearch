@@ -8,14 +8,12 @@
 package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.action.index.IndexRequestBuilder;
-import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
-import org.elasticsearch.index.SliceSelection;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.RangeQueryBuilder;
 import org.elasticsearch.index.shard.ShardId;
@@ -97,9 +95,6 @@ public class QuerySnapshotIT extends AbstractEsqlIntegTestCase {
         assertThat(snapshot.shards().size(), equalTo(INDICES));
         assertThat(snapshot.shards().keySet().stream().map(ShardId::getIndexName).toList(), everyItem(startsWith("new-")));
         assertThat(activeContexts(), equalTo(INDICES));
-        var targets = snapshot.targetShards(clusterService().state().projectState());
-        assertThat(targets.totalShards(), equalTo(2 * INDICES));
-        assertThat(targets.skippedShards(), equalTo(INDICES));
         query.close(snapshot);
         assertNothingHeld();
         query.end();
@@ -111,12 +106,14 @@ public class QuerySnapshotIT extends AbstractEsqlIntegTestCase {
     public void testReadsEachShardWhereItsReaderIs() {
         Query query = startQuery(internalCluster().getRandomNodeName());
         QuerySnapshot snapshot = query.open(null, LONG);
-        var targets = snapshot.targetShards(clusterService().state().projectState());
-        assertThat(targets.shards().size(), equalTo(2 * INDICES));
-        for (var target : targets.shards().values()) {
-            assertFalse(snapshot.reproducible(target.shardId()));
-            assertThat(target.remainingNodes().size(), equalTo(1));
-            assertThat(target.remainingNodes().getFirst().getId(), equalTo(snapshot.shards().get(target.shardId()).getNode()));
+        SnapshotReaders readers = snapshot.readers("");
+        assertThat(readers.readers().size(), equalTo(2 * INDICES));
+        var project = clusterService().state().projectState();
+        for (var entry : readers.readers().entrySet()) {
+            assertFalse(readers.reproducible(entry.getKey()));
+            var copies = readers.copies(project, entry.getKey());
+            assertThat(copies.size(), equalTo(1));
+            assertThat(copies.getFirst().getId(), equalTo(entry.getValue().getNode()));
         }
         query.close(snapshot);
         assertNothingHeld();
@@ -205,14 +202,7 @@ public class QuerySnapshotIT extends AbstractEsqlIntegTestCase {
                 transportService.getTaskManager(),
                 transportService.getLocalNode().getId(),
                 task,
-                QuerySnapshots.openRequest(
-                    indices().toArray(String[]::new),
-                    SearchRequest.DEFAULT_INDICES_OPTIONS,
-                    filter,
-                    SliceSelection.UNSPECIFIED,
-                    false,
-                    keepAlive
-                ),
+                QuerySnapshots.openRequest(indices().toArray(String[]::new), filter, false, keepAlive),
                 future
             );
             return future.actionGet(30, TimeUnit.SECONDS);

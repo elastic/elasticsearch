@@ -2094,6 +2094,8 @@ public class ComputeService {
                             localOriginalIndices,
                             exchangeSource,
                             fetchContexts,
+                            // the fetch phase reads its own reader contexts, see PlanFetch
+                            fetchContexts == null ? snapshotReaders(execInfo, LOCAL_CLUSTER) : null,
                             cancelQueryOnFailure,
                             // what the workers that succeeded did is lost with the failure of the query unless it is reported here
                             execInfo::addFailedWork,
@@ -3103,6 +3105,15 @@ public class ComputeService {
         List<ShardSearchStats> shards = new ArrayList<>();
         shardContexts.iterable().forEach(shard -> shards.add(shard.stats()));
         return ShardSearchStats.target(shards);
+    }
+
+    /**
+     * The readers the query's snapshot holds on {@code clusterAlias}, or {@code null} if the query reads no snapshot.
+     */
+    @Nullable
+    static SnapshotReaders snapshotReaders(@Nullable EsqlExecutionInfo execInfo, String clusterAlias) {
+        QuerySnapshot snapshot = execInfo == null ? null : execInfo.querySnapshot();
+        return snapshot == null ? null : snapshot.readers(clusterAlias);
     }
 
     private static Map<String, OriginalIndices> getIndices(PhysicalPlan plan, Function<EsRelation, Map<String, List<String>>> getter) {

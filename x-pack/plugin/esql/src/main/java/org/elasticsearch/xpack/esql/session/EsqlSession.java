@@ -17,10 +17,12 @@ import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.bulk.ShardBatchIndexer;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesFailure;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
+import org.elasticsearch.action.search.OpenPointInTimeRequest;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.action.support.ContextPreservingActionListener;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.action.support.ThreadedActionListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.DatasetMapping;
 import org.elasticsearch.cluster.metadata.DatasetMetadata;
@@ -190,6 +192,8 @@ import org.elasticsearch.xpack.esql.plugin.ComputeService;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+import org.elasticsearch.xpack.esql.plugin.QuerySnapshot;
+import org.elasticsearch.xpack.esql.plugin.QuerySnapshots;
 import org.elasticsearch.xpack.esql.plugin.TransportActionServices;
 import org.elasticsearch.xpack.esql.telemetry.FeatureMetric;
 import org.elasticsearch.xpack.esql.telemetry.Metrics;
@@ -332,6 +336,7 @@ public class EsqlSession {
     private final TransportService transportService;
     private final BlockFactory blockFactory;
     private final ThreadPool threadPool;
+    private final TransportActionServices services;
     private final Client client;
     private final PlannerSettings plannerSettings;
     private final EsqlFlags flags;
@@ -498,6 +503,7 @@ public class EsqlSession {
         this.transportService = services.transportService();
         this.blockFactory = services.blockFactoryProvider().blockFactory();
         this.threadPool = services.transportService().getThreadPool();
+        this.services = services;
         this.client = services.client();
         this.plannerSettings = plannerSettings;
         this.flags = new EsqlFlags(services.clusterService().getClusterSettings());
@@ -1032,17 +1038,26 @@ public class EsqlSession {
                                 )
                             );
                             planRunner.columnMetadata(columnMetadata.get());
-                            executeOptimizedPlan(
+                            executeOnSnapshot(
                                 request,
                                 executionInfo,
-                                planRunner,
+                                queryTask,
                                 p,
-                                executionConfiguration,
-                                foldContext,
-                                new Holder<ApproximationDriver>(),
-                                physicalPlanOptimizer,
-                                planTimeProfile,
-                                l
+                                finalConfiguration,
+                                minimumVersion,
+                                l,
+                                ll -> executeOptimizedPlan(
+                                    request,
+                                    executionInfo,
+                                    planRunner,
+                                    p,
+                                    executionConfiguration,
+                                    foldContext,
+                                    new Holder<ApproximationDriver>(),
+                                    physicalPlanOptimizer,
+                                    planTimeProfile,
+                                    ll
+                                )
                             );
                         })
                         .<Versioned<Result>>andThen((l, r) -> {
@@ -1094,6 +1109,41 @@ public class EsqlSession {
                     }
                 }
             }
+        );
+    }
+
+    /**
+     * Runs {@code execution} on the snapshot of {@code plan} when its executions must all read one version of its indices, see
+     * {@link QuerySnapshots#needed}, and closes the snapshot once it ends. Runs it as it is otherwise.
+     */
+    private void executeOnSnapshot(
+        EsqlQueryRequest request,
+        EsqlExecutionInfo executionInfo,
+        CancellableTask queryTask,
+        LogicalPlan plan,
+        Configuration configuration,
+        TransportVersion minimumVersion,
+        ActionListener<Result> listener,
+        Consumer<ActionListener<Result>> execution
+    ) {
+        if (QuerySnapshots.needed(plan, minimumVersion) == false) {
+            execution.accept(listener);
+            return;
+        }
+        OpenPointInTimeRequest openRequest = QuerySnapshots.openRequest(plan, flags, configuration, minimumVersion, request.filter());
+        ActionListener<QuerySnapshot> opened = listener.delegateFailure((l, snapshot) -> {
+            executionInfo.querySnapshot(snapshot);
+            ActionListener.run(ActionListener.runAfter(l, () -> QuerySnapshots.close(services.client(), snapshot)), execution::accept);
+        });
+        // planning goes on in the context of the user, on a search thread
+        QuerySnapshots.open(
+            services,
+            queryTask,
+            openRequest,
+            new ContextPreservingActionListener<>(
+                threadPool.getThreadContext().newRestorableContext(false),
+                new ThreadedActionListener<>(threadPool.executor(ThreadPool.Names.SEARCH), true, planningCpu.meteredCpu(opened))
+            )
         );
     }
 

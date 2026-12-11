@@ -251,7 +251,8 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
             blockFactoryProvider,
             new PlannerSettings.Holder(clusterService),
             crossProjectModeDecider,
-            new BatchIndexingEnabled(clusterService.getClusterSettings())
+            new BatchIndexingEnabled(clusterService.getClusterSettings()),
+            registry
         );
 
         var dataSourceModule = planExecutor.dataSourceModule();

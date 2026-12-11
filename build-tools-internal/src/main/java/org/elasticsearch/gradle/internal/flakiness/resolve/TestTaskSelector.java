@@ -30,7 +30,7 @@ import java.util.List;
  * the same output:
  * <ul>
  *   <li>{@code elasticsearch.bwc-test} disables {@code test} and {@code javaRestTest} and points every
- *       {@code v<version>#bwcTest} {@code StandaloneRestIntegTestTask} at
+ *       {@code v<version>#bwcTest} task at
  *       {@code sourceSets.javaRestTest.output.classesDirs};</li>
  *   <li>{@code elasticsearch.distro-test} ({@code qa/packaging}) disables {@code test} and points every
  *       {@code destructiveDistroTest.<distro>} task at the {@code test} source-set output.</li>

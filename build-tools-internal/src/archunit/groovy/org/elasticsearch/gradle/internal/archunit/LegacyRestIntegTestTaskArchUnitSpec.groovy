@@ -33,7 +33,6 @@ class LegacyRestIntegTestTaskArchUnitSpec extends AbstractArchUnitSpec {
     /** The legacy task types themselves. They define the types, so they are not usages. */
     private static final Set<String> LEGACY_TYPES = [
         "org.elasticsearch.gradle.testclusters.StandaloneRestIntegTestTask",
-        "org.elasticsearch.gradle.internal.test.RestIntegTestTask",
     ] as Set
 
     /**
@@ -44,10 +43,6 @@ class LegacyRestIntegTestTaskArchUnitSpec extends AbstractArchUnitSpec {
         // the build-tools REST test plugins for external plugin authors
         "org.elasticsearch.gradle.test.JavaRestTestPlugin": 6,
         "org.elasticsearch.gradle.test.YamlRestTestPlugin": 7,
-        // the legacy wiring itself, removed together with the types
-        "org.elasticsearch.gradle.internal.test.LegacyRestTestBasePlugin": 17,
-        // treats legacy tasks as REST integ tests until all projects are migrated
-        "org.elasticsearch.gradle.internal.test.rest.RestIntegTestsExtension": 1,
     ]
 
     @Shared

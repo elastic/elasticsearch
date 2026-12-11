@@ -9,7 +9,6 @@
 
 package org.elasticsearch.gradle.internal.test.rest;
 
-import org.elasticsearch.gradle.testclusters.StandaloneRestIntegTestTask;
 import org.gradle.api.Action;
 import org.gradle.api.Project;
 import org.gradle.api.tasks.TaskProvider;
@@ -39,11 +38,9 @@ import java.util.Set;
  * }</pre>
  *
  * <h3>Which tasks are "rest integ tests"</h3>
- * A {@link Test} task is treated as a REST integ test if it is either a
- * {@link StandaloneRestIntegTestTask} (the Gradle test-cluster framework path) or a plain
- * {@link Test} task registered through {@link #register(String, Action)} (the JUnit-rule
- * based path). The latter carry no distinguishing type, so their names are recorded in
- * {@link #restTestTaskNames}.
+ * A {@link Test} task is treated as a REST integ test if it was registered through
+ * {@link #register(String, Action)}. Such tasks carry no distinguishing type, so their names are
+ * recorded in {@link #restTestTaskNames}.
  * <p>
  * No task-creation ordering is required: {@link RestTestBasePlugin} registers its
  * {@link #configureEach} handler at plugin-apply time, so it always runs before any
@@ -87,8 +84,7 @@ public class RestIntegTestsExtension {
      *     dependsOn(restTests.tasks)
      * }
      * }</pre>
-     * To configure the tasks, use {@link #configureEach(Action)} instead, which also covers
-     * {@link StandaloneRestIntegTestTask}-based tasks not registered through this extension.
+     * To configure the tasks, use {@link #configureEach(Action)} instead.
      */
     public List<TaskProvider<Test>> getTasks() {
         return Collections.unmodifiableList(restTestTaskProviders);
@@ -99,8 +95,8 @@ public class RestIntegTestsExtension {
      * The task automatically receives the standard REST integ-test configuration from
      * {@link RestTestBasePlugin}.
      * <p>
-     * Gradle's {@link Test} is itself a {@code @CacheableTask}, so registered tasks are cacheable just like
-     * {@link StandaloneRestIntegTestTask} without any extra opt-in.
+     * Gradle's {@link Test} is itself a {@code @CacheableTask}, so registered tasks are cacheable without any
+     * extra opt-in.
      */
     public TaskProvider<Test> register(String name, Action<? super Test> action) {
         restTestTaskNames.add(name);
@@ -110,7 +106,6 @@ public class RestIntegTestsExtension {
     }
 
     private boolean isRestIntegTest(Test task) {
-        // TODO: remove StandaloneRestIntegTestTask instanceof check once all projects use JUnit-rule-based clusters
-        return task instanceof StandaloneRestIntegTestTask || restTestTaskNames.contains(task.getName());
+        return restTestTaskNames.contains(task.getName());
     }
 }

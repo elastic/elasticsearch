@@ -239,6 +239,12 @@ public enum TextFormat implements MediaType {
             for (int i = 0; i < value.length(); i++) {
                 char c = value.charAt(i);
                 switch (c) {
+                    // escape the backslash too, so that "\t" and "\n" can only mean a tab and a newline
+                    case '\\' -> {
+                        writer.append(value, remainderStart, i);
+                        writer.write("\\\\");
+                        remainderStart = i + 1;
+                    }
                     case '\n' -> {
                         writer.append(value, remainderStart, i);
                         writer.write("\\n");

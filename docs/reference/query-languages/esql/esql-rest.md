@@ -115,6 +115,10 @@ Query results only, without metadata. Useful for quick and manual data previews.
 The `csv` format accepts a formatting URL query attribute, `delimiter`, which indicates which character should be used to separate the CSV values. It defaults to comma (`,`) and cannot take any of the following values: double quote (`"`), carriage-return (`\r`) and new-line (`\n`). The tab (`\t`) can also not be used. Use the `tsv` format instead.
 ::::
 
+::::{note}
+The `tsv` format keeps each row on a single line by escaping special characters in values: a tab is written as `\t`, a newline as `\n`, and a backslash as `\\`. For example, a value containing a real tab is written as `x\ty`, while a value containing a backslash followed by `t` is written as `x\\ty`. Reverse these escapes to recover the original values.
+::::
+
 ::::{tip}
 The `md` format always includes a header row. Requesting `header=absent` (for example, via `Accept: text/markdown; header=absent`) returns a `400` error, unlike `csv`, `tsv`, and `txt`, which support both `header=present` and `header=absent`.
 ::::

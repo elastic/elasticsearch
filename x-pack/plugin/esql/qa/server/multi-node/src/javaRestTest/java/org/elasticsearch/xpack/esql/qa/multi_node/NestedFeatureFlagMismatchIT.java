@@ -86,6 +86,13 @@ public class NestedFeatureFlagMismatchIT extends ESRestTestCase {
             query(flagOn, "FROM " + INDEX + " | WHERE NESTED_ANY(items.qty > 1) | STATS c = COUNT(*)"),
             equalTo(List.of(List.of(6)))
         );
+        assertThat(
+            query(
+                flagOn,
+                "FROM " + INDEX + " | WHERE NESTED_ANY(items.sku == \"a\" AND items.qty > LENGTH(items.sku)) | STATS c = COUNT(*)"
+            ),
+            equalTo(List.of(List.of(6)))
+        );
 
         assertRejected(flagOff, "FROM " + INDEX + " | NESTED_EXPAND items", "mismatched input 'NESTED_EXPAND'");
         assertRejected(flagOff, "FROM " + INDEX + " | WHERE NESTED_ANY(true)", "Unknown function [NESTED_ANY]");
@@ -144,7 +151,7 @@ public class NestedFeatureFlagMismatchIT extends ESRestTestCase {
 
     private static List<?> query(RestClient node, String query) throws IOException {
         Request request = new Request("POST", "/_query");
-        request.setJsonEntity("{\"query\": \"" + query + "\"}");
+        request.setJsonEntity("{\"query\": \"" + query.replace("\"", "\\\"") + "\"}");
         request.setOptions(RequestOptions.DEFAULT.toBuilder().setWarningsHandler(WarningsHandler.PERMISSIVE));
         Map<String, Object> response = entityAsMap(node.performRequest(request));
         return new ArrayList<>((List<?>) response.get("values"));

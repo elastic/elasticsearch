@@ -75,6 +75,22 @@ public class GrammarInDevelopmentParsingTests extends ESTestCase {
         expectThrows(ParsingException.class, () -> parser.parseQuery("row a = 1 | eval b = invoke(a, x -> x)"));
     }
 
+    public void testSyntaxErrorOffersNestedExpandOnlyWhenNestedIsEnabled() {
+        for (boolean isDevVersion : new boolean[] { true, false }) {
+            String enabled = syntaxError(parser(isDevVersion, true));
+            assertThat(enabled, containsString("'nested_expand'"));
+            assertThat(enabled, not(containsString("DEV_NESTED_EXPAND")));
+
+            String disabled = syntaxError(parser(isDevVersion, false));
+            assertThat(disabled, not(containsString("nested_expand")));
+            assertThat(disabled, not(containsString("NESTED_EXPAND")));
+        }
+    }
+
+    private static String syntaxError(EsqlParser parser) {
+        return expectThrows(ParsingException.class, () -> parser.parseQuery("row a = 1 | not_a_command")).getMessage();
+    }
+
     private static EsqlParser parser(boolean isDevVersion, boolean nestedEnabled) {
         return new EsqlParser(new EsqlConfig(isDevVersion, nestedEnabled, TEST_FUNCTION_REGISTRY));
     }

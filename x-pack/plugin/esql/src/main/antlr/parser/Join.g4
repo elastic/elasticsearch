@@ -15,7 +15,8 @@ joinCommand
     ;
 
 // A bare index pattern is shorthand for a subquery that only reads it: `JOIN x` is the same as `JOIN (FROM x)`. As with
-// FROM, x can name an index, alias, data stream, view, dataset or named subquery.
+// FROM, x can name an index, alias, data stream, view, dataset or named subquery. Unlike FROM, x is one name, not a list:
+// LogicalPlanBuilder rejects a quoted list, and joining more than one takes a subquery.
 subqueryJoinTarget
     : subquery
     | indexPattern

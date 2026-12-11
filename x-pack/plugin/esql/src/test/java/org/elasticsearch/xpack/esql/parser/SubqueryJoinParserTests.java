@@ -29,6 +29,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.equalToIgnoringIds;
 import static org.elasticsearch.xpack.esql.core.tree.Source.EMPTY;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 public class SubqueryJoinParserTests extends AbstractStatementParserTests {
@@ -91,7 +92,6 @@ public class SubqueryJoinParserTests extends AbstractStatementParserTests {
             for (String target : List.of(
                 "right",
                 "right*",
-                "\"right-*,-right-old\"",
                 "\"right\"",
                 "remote:right",
                 "*:right",
@@ -196,12 +196,26 @@ public class SubqueryJoinParserTests extends AbstractStatementParserTests {
     }
 
     /**
-     * The bare target is one index pattern. A list of them is a subquery, or a quoted pattern as in {@code FROM}.
+     * The bare target names one index pattern, view, dataset or named subquery. Unlike {@code FROM}, it takes no list, quoted or not:
+     * joining more than one takes a subquery.
      */
     public void testIndexPatternListTarget() {
         assumeDevVersion();
-        expectError("FROM left | JOIN a, b ON key", "token recognition error at: ','");
-        assertSameJoin("JOIN \"a,b\"", "JOIN (FROM a, b)", JoinTypes.INNER);
+        for (String join : List.of("LEFT OUTER JOIN", "LEFT JOIN", "INNER JOIN", "JOIN")) {
+            expectError("FROM left | " + join + " a, b ON key", "token recognition error at: ','");
+            for (String target : List.of("\"a,b\"", "\"a, b\"", "\"right-*,-right-old\"")) {
+                expectError(
+                    "FROM left | " + join + " " + target + " ON key",
+                    "JOIN target must be one index pattern, view, dataset or named subquery, found ["
+                        + target
+                        + "]; use [(FROM "
+                        + target
+                        + ")] for a list"
+                );
+                var subqueryJoin = as(query("FROM left | " + join + " (FROM " + target + ") ON key"), SubqueryJoin.class);
+                assertThat(as(subqueryJoin.right(), UnresolvedRelation.class).indexPattern().indexPattern(), containsString(","));
+            }
+        }
     }
 
     public void testLookupJoinRejectsSubqueryTarget() {

@@ -1571,10 +1571,22 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
      * The plan of {@code FROM x} for the bare {@code x} of {@code JOIN x}: the relation that {@code FROM x} parses to, except that its
      * source is just {@code x}. So x resolves as it would there: views, datasets and named subquery names are all substituted for
      * {@code FROM} relations, wherever they are in the plan.
+     * <p>
+     * Unlike {@code FROM}, x names a single index pattern, view, dataset or named subquery: a quoted list such as {@code "a,b"} is
+     * rejected, and joining more than one takes a subquery, {@code JOIN (FROM a, b)}.
      */
     private LogicalPlan fromRelation(EsqlBaseParser.IndexPatternContext ctx) {
         Source source = source(ctx);
-        IndexPattern table = new IndexPattern(source, visitIndexPattern(List.of(ctx)));
+        String pattern = visitIndexPattern(List.of(ctx));
+        if (pattern.contains(",")) {
+            throw new ParsingException(
+                source,
+                "JOIN target must be one index pattern, view, dataset or named subquery, found [{}]; use [(FROM {})] for a list",
+                source.text(),
+                source.text()
+            );
+        }
+        IndexPattern table = new IndexPattern(source, pattern);
         return new UnresolvedRelation(source, table, false, emptyList(), null, SourceCommand.FROM);
     }
 

@@ -501,6 +501,152 @@ teardown:
   - length: { results: 0 }
 
 ---
+"Recall searches AI indices with the privileges of the caller":
+  - requires:
+      test_runner_features: [ headers ]
+
+  - do:
+      cluster.put_component_template:
+        name: ai-index@custom
+        body:
+          template:
+            settings:
+              index.semantic_text.default_inference_id: context-engine-test-inference
+
+  - do:
+      indices.create:
+        index: ai-index-idx-recall-secured
+
+  - do:
+      indices.create:
+        index: ai-index-idx-recall-hidden
+
+  - do:
+      headers: { X-elastic-product-origin: kibana }
+      indices.create:
+        index: .contextengine-ai-indices
+        ignore: 400
+        body:
+          mappings:
+            properties:
+              id: { type: keyword }
+              space: { type: keyword }
+              dest:
+                properties:
+                  type: { type: keyword }
+                  value: { type: keyword }
+
+  - do:
+      headers: { X-elastic-product-origin: kibana }
+      bulk:
+        index: .contextengine-ai-indices
+        refresh: true
+        body:
+          - { index: { } }
+          - { id: "secured", space: "secured-space", dest: { type: "index", value: "ai-index-idx-recall-secured" } }
+          - { index: { } }
+          - { id: "hidden", space: "secured-space", dest: { type: "index", value: "ai-index-idx-recall-hidden" } }
+
+  - match: { errors: false }
+
+  - do:
+      bulk:
+        index: ai-index-idx-recall-secured
+        refresh: true
+        body:
+          - { index: { } }
+          - { id: "ki-public", content: "Deploy freeze runbook", tags: [ "public" ], attributes: { team: "ops" } }
+          - { index: { } }
+          - { id: "ki-restricted", content: "Deploy freeze exceptions", tags: [ "restricted" ] }
+
+  - match: { errors: false }
+
+  - do:
+      bulk:
+        index: ai-index-idx-recall-hidden
+        refresh: true
+        body:
+          - { index: { } }
+          - { id: "ki-hidden", content: "Deploy freeze plan" }
+
+  - match: { errors: false }
+
+  - do:
+      context_engine.remember:
+        refresh: true
+        body:
+          space: "secured-space"
+          user_id: "recall-user-8"
+          session_id: "session-1"
+          content: "The deploy freeze starts on Friday."
+
+  - set: { id: memory_id }
+
+  # The recall-reader role in roles.yml has a query that hides ki-restricted, does not grant the attributes field, and cannot read the
+  # hidden AI index.
+  - do:
+      headers: { Authorization: "Basic cmVjYWxsLXJlYWRlcjpyZWNhbGwtcmVhZGVyLXBhc3N3b3Jk" }  # recall-reader
+      context_engine.recall:
+        body:
+          space: "secured-space"
+          user_id: "recall-user-8"
+          query: "deploy freeze"
+          include: [ "session_memory", "ai_index:*" ]
+
+  - length: { results: 2 }
+  - match: { results.0.id: "ki-public" }
+  - match: { results.0.source: "ai_index:secured" }
+  - match: { results.0.content: "Deploy freeze runbook" }
+  - is_false: results.0.attributes
+  - match: { results.1.id: $memory_id }
+  - match: { results.1.source: "session_memory" }
+
+  - do:
+      headers: { Authorization: "Basic cmVjYWxsLXJlYWRlcjpyZWNhbGwtcmVhZGVyLXBhc3N3b3Jk" }  # recall-reader
+      context_engine.recall:
+        body:
+          space: "secured-space"
+          user_id: "recall-user-8"
+          query: "deploy freeze"
+          include: [ "ai_index:hidden" ]
+
+  - length: { results: 0 }
+
+  # A caller that can read everything gets every document and field.
+  - do:
+      context_engine.recall:
+        body:
+          space: "secured-space"
+          user_id: "recall-user-8"
+          query: "deploy freeze"
+          include: [ "session_memory", "ai_index:*" ]
+
+  - length: { results: 4 }
+  - match: { results.0.id: "ki-hidden" }
+  - match: { results.0.source: "ai_index:hidden" }
+  - match: { results.1.id: "ki-public" }
+  - match: { results.1.attributes: { team: "ops" } }
+  - match: { results.2.id: "ki-restricted" }
+  - match: { results.3.id: $memory_id }
+
+---
+"Recall requires a privilege that covers it":
+  - requires:
+      test_runner_features: [ headers ]
+
+  - do:
+      catch: forbidden
+      headers: { Authorization: "Basic cmVjYWxsLWRlbmllZDpyZWNhbGwtZGVuaWVkLXBhc3N3b3Jk" }  # recall-denied
+      context_engine.recall:
+        body:
+          space: "default"
+          user_id: "recall-user-9"
+          query: "anything"
+          include: [ "session_memory" ]
+
+  - match: { error.type: "security_exception" }
+
+---
 "Recall rejects an invalid request":
   - do:
       catch: bad_request

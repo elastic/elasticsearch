@@ -15,6 +15,7 @@ import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.HandledTransportAction;
 import org.elasticsearch.action.support.IndicesOptions;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.OriginSettingClient;
 import org.elasticsearch.cluster.service.ClusterService;
@@ -40,6 +41,7 @@ import org.elasticsearch.xpack.contextengine.ContextEnginePlugin;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -49,6 +51,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 import static org.elasticsearch.xpack.contextengine.ContextEnginePlugin.CONTEXT_ENGINE_SESSION_EVENTS_DATA_STREAM_NAME;
 import static org.elasticsearch.xpack.contextengine.ContextEnginePlugin.CONTEXT_ENGINE_SESSION_MEMORY_DATA_STREAM_NAME;
@@ -65,8 +68,9 @@ import static org.elasticsearch.xpack.contextengine.memory.SessionMemoryFields.s
 import static org.elasticsearch.xpack.core.ClientHelper.CONTEXT_ENGINE_ORIGIN;
 
 /**
- * Recalls from session memory, session events and AI indices with one search: the candidates of all requested stores are fused, reranked
- * together, and returned most relevant first.
+ * Recalls from session memory, session events and AI indices. Session memory and session events are searched as the plugin. AI indices
+ * are searched as the caller, so the caller's index privileges and document and field level security apply. Each search fuses and
+ * reranks its candidates, and the two reranked lists are merged by score and returned most relevant first.
  */
 public class TransportRecallAction extends HandledTransportAction<RecallAction.Request, RecallAction.Response> {
 
@@ -81,6 +85,7 @@ public class TransportRecallAction extends HandledTransportAction<RecallAction.R
     private static final Pattern BACKING_INDEX_PATTERN = Pattern.compile("^\\.ds-(.+)-\\d{4}\\.\\d{2}\\.\\d{2}-\\d+$");
 
     private final Client client;
+    private final Client originClient;
     private final ThreadPool threadPool;
     private final NamedXContentRegistry xContentRegistry;
     private final String rerankInferenceId;
@@ -95,7 +100,8 @@ public class TransportRecallAction extends HandledTransportAction<RecallAction.R
         ClusterService clusterService
     ) {
         super(RecallAction.NAME, transportService, actionFilters, RecallAction.Request::new, EsExecutors.DIRECT_EXECUTOR_SERVICE);
-        this.client = new OriginSettingClient(client, CONTEXT_ENGINE_ORIGIN);
+        this.client = client;
+        this.originClient = new OriginSettingClient(client, CONTEXT_ENGINE_ORIGIN);
         this.threadPool = threadPool;
         this.xContentRegistry = xContentRegistry;
         this.rerankInferenceId = ContextEnginePlugin.RECALL_RERANK_INFERENCE_ID.exists(clusterService.getSettings())
@@ -106,47 +112,83 @@ public class TransportRecallAction extends HandledTransportAction<RecallAction.R
     /** An AI index and where its documents are stored. */
     record AiIndex(String id, boolean dataStream, String dest) {}
 
-    /** One hit of the reranked search, with the store it came from. */
-    record Hit(String index, String docId, Map<String, Object> source) {}
+    /** One hit of a reranked search, with the store it came from. */
+    record Hit(String index, String docId, float score, Map<String, Object> source) {}
 
     record LatestRevision(String docId, Map<String, Object> revision) {}
+
+    /** The hits of one search and the latest revisions of the documents they belong to. */
+    record Found(List<Hit> hits, Map<String, Map<String, LatestRevision>> latest) {}
 
     @Override
     protected void doExecute(Task task, RecallAction.Request request, ActionListener<RecallAction.Response> responseListener) {
         ActionListener<RecallAction.Response> listener = SessionMemoryFields.dependencyFailureListener(responseListener);
         long startedAt = threadPool.rawRelativeTimeInMillis();
         resolveAiIndices(request, listener.delegateFailureAndWrap((l, aiIndices) -> {
-            List<String> indices = new ArrayList<>();
             boolean memory = request.include().contains(RecallAction.SESSION_MEMORY);
             boolean events = request.include().contains(RecallAction.SESSION_EVENTS);
-            if (memory) {
-                indices.add(CONTEXT_ENGINE_SESSION_MEMORY_DATA_STREAM_NAME);
-            }
-            if (events) {
-                indices.add(CONTEXT_ENGINE_SESSION_EVENTS_DATA_STREAM_NAME);
-            }
-            aiIndices.forEach(aiIndex -> indices.add(aiIndex.dest()));
-            if (indices.isEmpty()) {
-                l.onResponse(new RecallAction.Response(took(startedAt), List.of()));
-                return;
-            }
             Set<String> sessionIds = new LinkedHashSet<>(request.sessionIds());
-            SearchRequest searchRequest = new SearchRequest(indices.toArray(String[]::new)).indicesOptions(
-                IndicesOptions.lenientExpandOpen()
-            ).allowPartialSearchResults(false).source(rerankedSource(request, sessionIds, memory, events, aiIndices.isEmpty() == false));
-            client.search(searchRequest, l.delegateFailureAndWrap((l2, response) -> {
-                List<Hit> hits = new ArrayList<>();
-                for (SearchHit hit : response.getHits().getHits()) {
-                    hits.add(new Hit(hit.getIndex(), hit.getId(), hit.getSourceAsMap()));
-                }
-                findLatestRevisions(
-                    request,
-                    hits,
-                    aiIndices,
-                    l2.map(latest -> new RecallAction.Response(took(startedAt), toResults(hits, aiIndices, latest, sessionIds)))
-                );
-            }));
+            SubscribableListener<Found> sessions = SubscribableListener.newForked(
+                sl -> search(originClient, request, sessionIds, memory, events, List.of(), sl)
+            );
+            SubscribableListener<Found> ai = SubscribableListener.newForked(
+                sl -> search(client, request, sessionIds, false, false, aiIndices, sl)
+            );
+            sessions.addListener(l.delegateFailureAndWrap((l2, fromSessions) -> ai.addListener(l2.map(fromAi -> {
+                Map<String, Map<String, LatestRevision>> latest = new HashMap<>(fromSessions.latest());
+                latest.putAll(fromAi.latest());
+                List<Hit> hits = merge(fromSessions.hits(), fromAi.hits());
+                return new RecallAction.Response(took(startedAt), toResults(hits, aiIndices, latest, sessionIds));
+            }))));
         }));
+    }
+
+    /**
+     * Runs the reranked search over the given stores with the given client, then finds the latest revisions of its hits with the same
+     * client. An AI index the caller cannot read is left out of the search.
+     */
+    private void search(
+        Client searchClient,
+        RecallAction.Request request,
+        Set<String> sessionIds,
+        boolean memory,
+        boolean events,
+        List<AiIndex> aiIndices,
+        ActionListener<Found> listener
+    ) throws IOException {
+        List<String> indices = new ArrayList<>();
+        if (memory) {
+            indices.add(CONTEXT_ENGINE_SESSION_MEMORY_DATA_STREAM_NAME);
+        }
+        if (events) {
+            indices.add(CONTEXT_ENGINE_SESSION_EVENTS_DATA_STREAM_NAME);
+        }
+        aiIndices.forEach(aiIndex -> indices.add(aiIndex.dest()));
+        if (indices.isEmpty()) {
+            listener.onResponse(new Found(List.of(), Map.of()));
+            return;
+        }
+        SearchRequest searchRequest = new SearchRequest(indices.toArray(String[]::new)).indicesOptions(IndicesOptions.lenientExpandOpen())
+            .allowPartialSearchResults(false)
+            .source(rerankedSource(request, sessionIds, memory, events, aiIndices.isEmpty() == false));
+        searchClient.search(searchRequest, listener.delegateFailureAndWrap((l, response) -> {
+            List<Hit> hits = new ArrayList<>();
+            for (SearchHit hit : response.getHits().getHits()) {
+                hits.add(new Hit(hit.getIndex(), hit.getId(), hit.getScore(), hit.getSourceAsMap()));
+            }
+            findLatestRevisions(searchClient, request, hits, aiIndices, l.map(latest -> new Found(hits, latest)));
+        }));
+    }
+
+    /**
+     * Merges the hits of the two searches into one list, best score first. Both searches rerank with the same model against the same
+     * query, and the reranker scores each document on its own, so the scores of the two lists compare directly.
+     */
+    static List<Hit> merge(List<Hit> sessionHits, List<Hit> aiHits) {
+        return Stream.concat(sessionHits.stream(), aiHits.stream())
+            .sorted(Comparator.comparingDouble(Hit::score).reversed())
+            .limit(SIZE)
+            .toList();
     }
 
     /**
@@ -173,7 +215,7 @@ public class TransportRecallAction extends HandledTransportAction<RecallAction.R
         }
         SearchRequest registryRequest = new SearchRequest(AI_INDEX_REGISTRY).indicesOptions(IndicesOptions.lenientExpandOpen())
             .source(new SearchSourceBuilder().query(query).size(MAX_AI_INDICES).sort(ID.getPreferredName(), SortOrder.ASC));
-        client.search(registryRequest, listener.map(response -> {
+        originClient.search(registryRequest, listener.map(response -> {
             Map<String, AiIndex> byDest = new LinkedHashMap<>();
             for (SearchHit hit : response.getHits().getHits()) {
                 Map<String, Object> record = hit.getSourceAsMap();
@@ -190,7 +232,7 @@ public class TransportRecallAction extends HandledTransportAction<RecallAction.R
     }
 
     /**
-     * One search over every requested store. The lexical and the two semantic matches are fused with RRF, and the fused candidates are
+     * One search over the given stores. The lexical and the two semantic matches are fused with RRF, and the fused candidates are
      * reranked against the query. Written as JSON because the retrievers live in other plugins.
      */
     SearchSourceBuilder rerankedSource(
@@ -316,6 +358,7 @@ public class TransportRecallAction extends HandledTransportAction<RecallAction.R
      * under another session still supersedes an older revision from the requested session.
      */
     private void findLatestRevisions(
+        Client searchClient,
         RecallAction.Request request,
         List<Hit> hits,
         List<AiIndex> aiIndices,
@@ -351,7 +394,7 @@ public class TransportRecallAction extends HandledTransportAction<RecallAction.R
                     )
             );
         }
-        client.multiSearch(multiSearchRequest, listener.map(response -> {
+        searchClient.multiSearch(multiSearchRequest, listener.map(response -> {
             Map<String, Map<String, LatestRevision>> latest = new HashMap<>();
             MultiSearchResponse.Item[] items = response.getResponses();
             for (int i = 0; i < items.length; i++) {

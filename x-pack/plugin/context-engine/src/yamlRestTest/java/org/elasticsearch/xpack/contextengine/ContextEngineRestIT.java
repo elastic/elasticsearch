@@ -14,6 +14,7 @@ import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
+import org.elasticsearch.test.cluster.util.resource.Resource;
 import org.elasticsearch.test.rest.yaml.ClientYamlTestCandidate;
 import org.elasticsearch.test.rest.yaml.ESClientYamlSuiteTestCase;
 import org.junit.ClassRule;
@@ -34,7 +35,10 @@ public class ContextEngineRestIT extends ESClientYamlSuiteTestCase {
         .setting("xpack.context_engine.recall.rerank_inference_id", "context-engine-test-rerank")
         .setting("xpack.security.enabled", "true")
         .setting("xpack.license.self_generated.type", "trial")
+        .rolesFile(Resource.fromClasspath("roles.yml"))
         .user(USER, PASSWORD)
+        .user("recall-reader", "recall-reader-password", "recall-reader", false)
+        .user("recall-denied", "recall-denied-password", "recall-denied", false)
         .build();
 
     public ContextEngineRestIT(@Name("yaml") final ClientYamlTestCandidate testCandidate) {

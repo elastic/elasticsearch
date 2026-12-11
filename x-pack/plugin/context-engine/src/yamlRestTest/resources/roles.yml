@@ -1,0 +1,17 @@
+recall-reader:
+  cluster:
+    - recall_context_engine
+    # The reranking retriever reads the rerank inference endpoint as the caller.
+    - monitor_inference
+  indices:
+    - names: [ "ai-index-idx-recall-secured" ]
+      privileges: [ "read" ]
+      query: '{"term": {"tags": "public"}}'
+      field_security:
+        grant: [ "*" ]
+        except: [ "attributes", "attributes.*" ]
+
+recall-denied:
+  indices:
+    - names: [ "ai-index-*" ]
+      privileges: [ "read" ]

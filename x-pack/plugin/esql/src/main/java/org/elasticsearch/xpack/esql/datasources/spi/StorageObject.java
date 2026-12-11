@@ -17,6 +17,7 @@ import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Unified interface for storage object access.
@@ -275,8 +276,12 @@ public interface StorageObject {
             listener.onFailure(e);
             return;
         }
+        // Set when the task starts: a direct executor runs the task inline, so a throw from the listener comes out of execute() after
+        // the task has released the buffer, and only a task that never started leaves the buffer to the finally below.
+        final AtomicBoolean started = new AtomicBoolean();
         try {
             executor.execute(() -> {
+                started.set(true);
                 try {
                     int read = Math.max(0, readBytes(position, drb.buffer()));
                     drb.buffer().position(0).limit(read);
@@ -300,7 +305,7 @@ public interface StorageObject {
             });
             submitted = true;
         } finally {
-            if (submitted == false) {
+            if (submitted == false && started.get() == false) {
                 // Executor rejected (saturated queue, shutdown) — release the buffer eagerly so it
                 // does not stay charged against the breaker for the lifetime of the JVM.
                 drb.close();

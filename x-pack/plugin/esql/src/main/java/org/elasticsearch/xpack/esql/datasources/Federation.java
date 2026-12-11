@@ -150,6 +150,7 @@ public final class Federation {
         settings.add(FEDERATION_ENABLED);
         settings.addAll(ExternalSourceSettings.settings());
         settings.addAll(ExternalSourceCacheSettings.settings());
+        settings.addAll(DatasetByteCache.settings());
         settings.add(DataSourceService.MAX_DATA_SOURCES_COUNT_SETTING);
         settings.add(DatasetService.MAX_DATASETS_COUNT_SETTING);
         return List.copyOf(settings);

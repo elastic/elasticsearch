@@ -42,6 +42,8 @@ import java.util.function.BooleanSupplier;
  * <p>
  * This wrapper is applied on top of the global {@link ConcurrencyLimitedStorageObject} to provide
  * two-level concurrency control: per-query fairness (this layer) + global hard cap (inner layer).
+ * When the node's byte cache is on, it sits above this layer, so only reads the cache cannot serve
+ * take a permit here.
  */
 class QueryBudgetedStorageObject implements StorageObject, ResumeBypassingStorageObject {
 

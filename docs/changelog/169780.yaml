@@ -1,6 +1,0 @@
-area: TSDB
-issues:
- - 168777
-pr: 169780
-summary: Make synthetic `_id` terms follow the Lucene terms spec
-type: bug

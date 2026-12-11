@@ -51,6 +51,7 @@ public abstract class FilteringJarTransform implements TransformAction<Filtering
     public void transform(TransformOutputs outputs) {
         File original = getInputArtifact().get().getAsFile();
         File transformed = outputs.file(original.getName());
+        List<PathMatcher> includes = createMatchers(getParameters().getIncludes());
         List<PathMatcher> excludes = createMatchers(getParameters().getExcludes());
 
         try (
@@ -60,7 +61,9 @@ public abstract class FilteringJarTransform implements TransformAction<Filtering
             Enumeration<? extends ZipEntry> entries = input.entries();
             while (entries.hasMoreElements()) {
                 ZipEntry entry = entries.nextElement();
-                if (excludes.stream().noneMatch(e -> e.matches(Path.of(entry.getName())))) {
+                Path path = Path.of(entry.getName());
+                if ((includes.isEmpty() || includes.stream().anyMatch(i -> i.matches(path)))
+                    && excludes.stream().noneMatch(e -> e.matches(path))) {
                     output.putNextEntry(entry);
                     input.getInputStream(entry).transferTo(output);
                     output.closeEntry();
@@ -87,7 +90,21 @@ public abstract class FilteringJarTransform implements TransformAction<Filtering
     }
 
     public abstract static class Parameters implements TransformParameters, Serializable {
+        private List<String> includes = new ArrayList<>();
         private List<String> excludes = new ArrayList<>();
+
+        @Input
+        public List<String> getIncludes() {
+            return includes;
+        }
+
+        /**
+         * Keeps only the entries matching one of the included glob patterns, rather than all entries, minus the excluded ones.
+         * Directory entries are only kept if matched as well, which jars do not need.
+         */
+        public void include(String include) {
+            includes.add(include);
+        }
 
         @Input
         public List<String> getExcludes() {

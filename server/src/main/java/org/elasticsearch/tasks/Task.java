@@ -80,6 +80,22 @@ public class Task implements Traceable {
 
     public static final String PARENT_APM_TRACE_CONTEXT = "parent_" + Task.APM_TRACE_CONTEXT;
 
+    /**
+     * Transient header holding the {@link TaskContext.RestOrigin} of the REST request that caused the current work. It is set by the
+     * {@link org.elasticsearch.rest.RestController} and, being transient, stays on the node that received the request. Tasks registered
+     * in its context keep it, see {@link TaskContext#getRestOrigin()}.
+     */
+    public static final String REST_ORIGIN = "rest.origin";
+
+    /**
+     * Transient header holding the {@link TaskContext} of the task the current thread is working on behalf of. Set when a task is
+     * registered, see
+     * {@link org.elasticsearch.common.util.concurrent.ThreadContext#setTaskContextListener}.
+     */
+    public static final String TASK_CONTEXT = "task.context";
+
+    public static final String PARENT_TASK_CONTEXT = "parent_" + Task.TASK_CONTEXT;
+
     public static final Set<String> HEADERS_TO_COPY = Set.of(
         X_OPAQUE_ID_HTTP_HEADER,
         TRACE_PARENT_HTTP_HEADER,
@@ -88,17 +104,14 @@ public class Task implements Traceable {
         X_ELASTIC_PROJECT_ID_HTTP_HEADER
     );
 
-    private final long id;
+    /**
+     * Holds the id, action, parent task and headers.
+     */
+    private final TaskContext context;
 
     private final String type;
 
-    private final String action;
-
     private final String description;
-
-    private final TaskId parentTask;
-
-    private final Map<String, String> headers;
 
     /**
      * The task's start time as a wall clock time since epoch ({@link System#currentTimeMillis()} style).
@@ -124,14 +137,11 @@ public class Task implements Traceable {
         long startTimeNanos,
         Map<String, String> headers
     ) {
-        this.id = id;
+        this.context = new TaskContext(id, action, parentTask, headers);
         this.type = type;
-        this.action = action;
         this.description = description;
-        this.parentTask = parentTask;
         this.startTime = startTime;
         this.startTimeNanos = startTimeNanos;
-        this.headers = headers;
     }
 
     /**
@@ -171,8 +181,8 @@ public class Task implements Traceable {
             System.nanoTime() - startTimeNanos,
             this instanceof CancellableTask,
             this instanceof CancellableTask && ((CancellableTask) this).isCancelled(),
-            parentTask,
-            headers,
+            context.getParentTaskId(),
+            context.headers(),
             originalTaskInfo.map(OriginalTaskInfo::originalTaskId).orElse(taskId),
             originalTaskInfo.map(OriginalTaskInfo::originalStartTimeMillis).orElse(startTime)
         );
@@ -182,7 +192,7 @@ public class Task implements Traceable {
      * Returns task id
      */
     public long getId() {
-        return id;
+        return context.getId();
     }
 
     /**
@@ -196,7 +206,7 @@ public class Task implements Traceable {
      * Returns task action
      */
     public String getAction() {
-        return action;
+        return context.getAction();
     }
 
     /**
@@ -224,7 +234,7 @@ public class Task implements Traceable {
      * Returns id of the parent task or NO_PARENT_ID if the task doesn't have any parent tasks
      */
     public TaskId getParentTaskId() {
-        return parentTask;
+        return context.getParentTaskId();
     }
 
     /**
@@ -240,19 +250,19 @@ public class Task implements Traceable {
     @Override
     public String toString() {
         return "Task{id="
-            + id
+            + context.getId()
             + ", type='"
             + type
             + "', action='"
-            + action
+            + context.getAction()
             + "', description='"
             + description
             + "', parentTask="
-            + parentTask
+            + context.getParentTaskId()
             + ", startTime="
             + startTime
             + ", headers="
-            + headers
+            + context.headers()
             + ", startTimeNanos="
             + startTimeNanos
             + '}';
@@ -276,7 +286,7 @@ public class Task implements Traceable {
      * Returns stored task header associated with the task
      */
     public String getHeader(String header) {
-        return headers.get(header);
+        return context.getHeader(header);
     }
 
     @Nullable
@@ -285,7 +295,14 @@ public class Task implements Traceable {
     }
 
     public Map<String, String> headers() {
-        return headers;
+        return context.headers();
+    }
+
+    /**
+     * What identifies this task in the thread context of the work done on behalf of it, see {@link #TASK_CONTEXT}.
+     */
+    public TaskContext getTaskContext() {
+        return context;
     }
 
     /**

@@ -377,6 +377,7 @@ public class DesiredBalanceComputer {
         if (startShardsInline) {
             // the shard of each move is started as the allocator makes it, so that it is applied for the allocator's next decision
             routingAllocation.setInlineShardStarter(initializingShard -> {
+                assert initializingShard.isRelocationTarget() : "Unexpected shard passed to in-line shard starter " + initializingShard;
                 clusterInfoSimulator.simulateShardStarted(initializingShard);
                 final var startedShard = routingNodes.startShard(initializingShard, changes, 0L);
                 routingAllocation.setSimulatedClusterInfo(clusterInfoSimulator.getClusterInfo());

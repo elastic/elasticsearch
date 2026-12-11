@@ -73,6 +73,7 @@ public final class IntoTestTypes {
         ),
         new TypeCase(DataType.HISTOGRAM, "{\"values\": [0.1, 0.5], \"counts\": [3, 7]}"),
         new TypeCase(DataType.EXPONENTIAL_HISTOGRAM, "{\"scale\": 0, \"positive\": {\"indices\": [0, 1], \"counts\": [1, 1]}}"),
+        new TypeCase(DataType.TDIGEST, "{\"centroids\": [1.0, 2.0], \"counts\": [1, 2]}"),
         // The columnar index modes leave a dense_vector unindexed by default, which the batch path does not take
         TypeCase.withParameters(DataType.DENSE_VECTOR, Map.of("dims", 3, "index", true, "similarity", "cosine"), "[0.5, 1.5, 2.5]"),
         new TypeCase(DataType.FLATTENED, "{\"a\": \"b\"}")
@@ -84,6 +85,7 @@ public final class IntoTestTypes {
         DataType.DATE_RANGE,
         DataType.DOUBLE_RANGE,
         DataType.AGGREGATE_METRIC_DOUBLE,
+        DataType.TDIGEST,
         DataType.CARTESIAN_POINT,
         DataType.GEO_SHAPE,
         DataType.CARTESIAN_SHAPE

@@ -34,6 +34,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
@@ -98,11 +99,19 @@ public class IntoTypesIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testStandardIndex() {
-        assertEveryTypeIsWritten("standard");
+        assertEveryTypeIsWritten("standard", "strict");
     }
 
     public void testColumnarIndex() {
-        assertEveryTypeIsWritten("columnar");
+        assertEveryTypeIsWritten("columnar", "strict");
+    }
+
+    public void testStandardIndexWithDynamicTrue() {
+        assertEveryTypeIsWritten("standard", "true");
+    }
+
+    public void testColumnarIndexWithDynamicTrue() {
+        assertEveryTypeIsWritten("columnar", "true");
     }
 
     // The first write adds the fields to the mapping, so the second write finds them mapped already; both must write the same values.
@@ -160,7 +169,7 @@ public class IntoTypesIT extends AbstractEsqlIntegTestCase {
         return Strings.format("{\"dynamic\": \"%s\", \"properties\": {%s}}", dynamic, properties);
     }
 
-    private void assertEveryTypeIsWritten(String indexMode) {
+    private void assertEveryTypeIsWritten(String indexMode, String dynamic) {
         // Every type is written before the test asserts, so that a failure lists all the types that cannot be written, and not only
         // the first.
         Map<String, String> problems = new LinkedHashMap<>();
@@ -169,7 +178,7 @@ public class IntoTypesIT extends AbstractEsqlIntegTestCase {
                 continue;
             }
             try {
-                writeAndCheck(type, "types-" + indexMode + "-" + type.name(), indexMode);
+                writeAndCheck(type, "types-" + indexMode + "-" + dynamic + "-" + type.name(), indexMode, dynamic);
             } catch (Exception | AssertionError e) {
                 problems.put(type.name(), ExceptionsHelper.stackTrace(e));
             }
@@ -184,14 +193,21 @@ public class IntoTypesIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    private void writeAndCheck(TypeCase type, String destination, String indexMode) {
+    private void writeAndCheck(TypeCase type, String destination, String indexMode, String dynamic) {
         assertAcked(
             indicesAdmin().prepareCreate(destination)
                 .setSettings(Settings.builder().put("index.mode", indexMode).put("index.number_of_shards", 1))
-                .setMapping(mapping("strict", List.of(type)))
+                .setMapping(mapping(dynamic, dynamic.equals("strict") ? List.of(type) : List.of()))
         );
         writeColumns(destination, type.name());
         refresh(destination);
+        if (dynamic.equals("true")) {
+            // The mapping is inferred from the value, so it need not be the type of the source field; the value must only be there.
+            try (EsqlQueryResponse readBack = run("FROM " + destination + " | KEEP " + type.name() + "*")) {
+                assertThat(getValuesList(readBack).getFirst().stream().anyMatch(Objects::nonNull), equalTo(true));
+            }
+            return;
+        }
         if (indexMode.equals("columnar") && type.type() == DataType.GEO_POINT) {
             // A columnar index keeps a geo_point in the 32 bits per coordinate of its doc values, so the point is not exactly the one
             // that was written; the source index reads it back unquantized.

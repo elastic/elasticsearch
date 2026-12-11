@@ -338,11 +338,37 @@ public class PageToEscfBatchTests extends ComputeTestCase {
         }
     }
 
-    // A multi-value range has no sub-column form, so it goes as the array of strings that ES|QL shows, as it did before ranges were objects
-    public void testMultiValuedDoubleRangeIsAnArrayOfStrings() throws IOException {
+    // The same shape as a single-valued range, so that a dynamic destination accepts both
+    public void testMultiValuedDoubleRangeIsAnArrayOfObjects() throws IOException {
         try (DoubleRangeBlockBuilder b = blockFactory().newDoubleRangeBlockBuilder(1)) {
-            b.beginPositionEntry().appendDoubleRange(1.0, 2.0).appendDoubleRange(3.0, 4.0).endPositionEntry();
-            assertThat(rows(List.of(DataType.DOUBLE_RANGE), b.build()), equalTo(List.of(Map.of("c0", List.of("1.0..2.0", "3.0..4.0")))));
+            b.beginPositionEntry().appendDoubleRange(1.0, 2.0).appendDoubleRange(3.0, Double.POSITIVE_INFINITY).endPositionEntry();
+            assertThat(
+                rows(List.of(DataType.DOUBLE_RANGE), b.build()),
+                equalTo(List.of(Map.of("c0", List.of(Map.of("gte", 1.0, "lt", 2.0), nullableMap("gte", 3.0, "lt", null)))))
+            );
+        }
+    }
+
+    public void testMultiValuedDateRangeIsAnArrayOfObjects() throws IOException {
+        try (LongRangeBlockBuilder b = blockFactory().newLongRangeBlockBuilder(1)) {
+            b.beginPositionEntry()
+                .appendLongRange(1_768_480_496_789L, 1_768_566_896_789L)
+                .appendLongRange(Long.MIN_VALUE, 0L)
+                .endPositionEntry();
+            assertThat(
+                rows(List.of(DataType.DATE_RANGE), b.build()),
+                equalTo(
+                    List.of(
+                        Map.of(
+                            "c0",
+                            List.of(
+                                Map.of("gte", "2026-01-15T12:34:56.789Z", "lt", "2026-01-16T12:34:56.789Z"),
+                                nullableMap("gte", null, "lt", "1970-01-01T00:00:00.000Z")
+                            )
+                        )
+                    )
+                )
+            );
         }
     }
 

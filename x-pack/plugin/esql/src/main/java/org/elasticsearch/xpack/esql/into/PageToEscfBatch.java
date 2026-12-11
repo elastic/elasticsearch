@@ -49,6 +49,7 @@ import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.IntFunction;
 
 /**
  * Appends an ES|QL {@link Page} into an {@link EscfBatchBuilder}, one row at a time.
@@ -247,21 +248,40 @@ final class PageToEscfBatch {
                 yield SourceValueType.STRING;
             }
             case SOURCE -> throw new EsqlIllegalArgumentException("INTO cannot write a multi-value SOURCE column");
+            // An array of objects, so that a dynamic destination sees the same shape as for a single value.
             case GEO_POINT -> {
-                // An array of lat and lon objects, so that a dynamic destination sees the same shape as for a single-valued point.
-                byte[] types = new byte[count];
-                for (int i = 0; i < count; i++) {
-                    Point point = SpatialCoordinateTypes.GEO.wkbAsPoint(((BytesRefBlock) block).getBytesRef(start + i, scratch));
-                    types[i] = SourceValueType.KEY_VALUE;
-                    vars[i] = keyValue(new BytesRef("{\"lat\":" + point.getY() + ",\"lon\":" + point.getX() + "}"));
-                }
-                var packed = SourceBatchEncodeHelper.packAccumulatedElements(types, numeric, vars, count, true);
-                row.arrayField(name, packed.arrayType(), packed.packed());
+                BytesRefBlock points = (BytesRefBlock) block;
+                writeObjectArray(row, name, count, i -> {
+                    Point point = SpatialCoordinateTypes.GEO.wkbAsPoint(points.getBytesRef(start + i, scratch));
+                    return "{\"lat\":" + point.getY() + ",\"lon\":" + point.getX() + "}";
+                });
                 yield null;
             }
-            // A multi-value position of an object-valued type has no sub-column form: its values go as the array of the strings that
-            // ES|QL shows, as they did before these types were written as objects.
-            case STRINGIFIED, DATE_RANGE, DOUBLE_RANGE, AGGREGATE_METRIC_DOUBLE, HISTOGRAM, JSON_OBJECT -> {
+            case DATE_RANGE -> {
+                LongRangeBlock ranges = (LongRangeBlock) block;
+                writeObjectArray(row, name, count, i -> {
+                    long from = ranges.getFromBlock().getLong(start + i);
+                    long to = ranges.getToBlock().getLong(start + i);
+                    return "{\"gte\":" + dateBoundJson(from, Long.MIN_VALUE) + ",\"lt\":" + dateBoundJson(to, Long.MAX_VALUE) + "}";
+                });
+                yield null;
+            }
+            case DOUBLE_RANGE -> {
+                DoubleRangeBlock ranges = (DoubleRangeBlock) block;
+                writeObjectArray(row, name, count, i -> {
+                    double from = ranges.getDoubleFromBlock().getDouble(start + i);
+                    double to = ranges.getDoubleToBlock().getDouble(start + i);
+                    return "{\"gte\":"
+                        + doubleBoundJson(from, Double.NEGATIVE_INFINITY)
+                        + ",\"lt\":"
+                        + doubleBoundJson(to, Double.POSITIVE_INFINITY)
+                        + "}";
+                });
+                yield null;
+            }
+            // A multi-value position of any other object-valued type has no sub-column form: its values go as the array of the strings
+            // that ES|QL shows, as they did before these types were written as objects.
+            case STRINGIFIED, AGGREGATE_METRIC_DOUBLE, HISTOGRAM, JSON_OBJECT -> {
                 ResponseValueUtils.BlockValueExtractor extractor = ResponseValueUtils.valueExtractorFor(type, ZoneOffset.UTC);
                 for (int i = 0; i < count; i++) {
                     vars[i] = new Text(extractor.extract(block, start + i, scratch).toString()).bytes();
@@ -272,6 +292,25 @@ final class PageToEscfBatch {
         if (elemType != null) {
             row.arrayField(name, SourceValueType.FIXED_ARRAY, SourceBatchEncodeHelper.packFixedArray(elemType, numeric, vars, count));
         }
+    }
+
+    private static void writeObjectArray(EscfRowBuffer row, String name, int count, IntFunction<String> json) {
+        byte[] types = new byte[count];
+        Object[] vars = new Object[count];
+        for (int i = 0; i < count; i++) {
+            types[i] = SourceValueType.KEY_VALUE;
+            vars[i] = keyValue(new BytesRef(json.apply(i)));
+        }
+        var packed = SourceBatchEncodeHelper.packAccumulatedElements(types, new long[count], vars, count, true);
+        row.arrayField(name, packed.arrayType(), packed.packed());
+    }
+
+    private static String dateBoundJson(long millis, long open) {
+        return millis == open ? "null" : "\"" + EsqlDataTypeConverter.dateTimeToString(millis) + "\"";
+    }
+
+    private static String doubleBoundJson(double value, double open) {
+        return value == open ? "null" : Double.toString(value);
     }
 
     private enum Kind {
@@ -309,7 +348,7 @@ final class PageToEscfBatch {
             case DOUBLE_RANGE -> Kind.DOUBLE_RANGE;
             case AGGREGATE_METRIC_DOUBLE -> Kind.AGGREGATE_METRIC_DOUBLE;
             case HISTOGRAM -> Kind.HISTOGRAM;
-            case EXPONENTIAL_HISTOGRAM, FLATTENED -> Kind.JSON_OBJECT;
+            case EXPONENTIAL_HISTOGRAM, FLATTENED, TDIGEST -> Kind.JSON_OBJECT;
             default -> throw EsqlIllegalArgumentException.illegalDataType(type);
         };
     }

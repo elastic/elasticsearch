@@ -20,6 +20,8 @@ import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.ExponentialHistogramBlockBuilder;
 import org.elasticsearch.compute.data.FloatBlock;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.data.TDigestBlockBuilder;
+import org.elasticsearch.compute.test.BlockTestUtils;
 import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfBatchBuilder;
@@ -101,6 +103,11 @@ public class IntoColumnarBatchPathTests extends AbstractShardBatchMapperResolveT
             try (ExponentialHistogramBlockBuilder b = f.newExponentialHistogramBlockBuilder(1)) {
                 b.append(ExponentialHistogram.create(4, ExponentialHistogramCircuitBreaker.noop(), 1.0, 2.0, 3.0));
                 return b.build();
+            }
+        }),
+        Map.entry(DataType.TDIGEST, f -> {
+            try (TDigestBlockBuilder b = f.newTDigestBlockBuilder(1)) {
+                return b.appendTDigest(BlockTestUtils.randomTDigest()).build();
             }
         }),
         Map.entry(DataType.DENSE_VECTOR, f -> {

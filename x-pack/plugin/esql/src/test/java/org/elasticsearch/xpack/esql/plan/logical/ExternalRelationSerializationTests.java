@@ -13,6 +13,7 @@ import org.elasticsearch.common.io.stream.NamedWriteableAwareStreamInput;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.SerializationTestUtils.TestNameIdMapper;
+import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
@@ -210,6 +211,31 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
 
         assertEquals(output, roundTripped.output());
         assertEquals(schema, roundTripped.metadata().schema());
+    }
+
+    /**
+     * An analyzed relation plans with attributes built from the schema's fields, so its {@code output} and its
+     * {@code metadata.schema()} describe the same columns and {@link ExternalRelation#writeTo} writes both lists.
+     * Both must read back with the names, types and nullability they were written with.
+     */
+    public void testAnalyzedOutputAndSchemaRoundTrip() throws IOException {
+        List<DatasetField> schema = ExternalSchema.fieldsOf(randomFieldAttributes(1, 5, false));
+        List<Attribute> output = Analyzer.datasetFieldsAsAttributes(Source.EMPTY, schema);
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(schema, "csv", "s3://bucket/x.csv", null, null, Map.of(), Map.of());
+        ExternalRelation original = new ExternalRelation(
+            randomSource(),
+            metadata.location(),
+            metadata,
+            output,
+            FileList.UNRESOLVED,
+            Map.of()
+        );
+
+        ExternalRelation roundTripped = copyInstance(original, TransportVersion.current());
+
+        assertThat(roundTripped.output(), equalTo(output));
+        assertThat(roundTripped.metadata().schema(), equalTo(schema));
+        assertThat(ExternalSchema.fieldsOf(roundTripped.output()), equalTo(roundTripped.metadata().schema()));
     }
 
     /** The declared read-instructions ride the wire on a node supporting {@code dataset_declared_schema}. */

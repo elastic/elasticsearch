@@ -806,7 +806,7 @@ public class AnalyzerExternalTests extends ESTestCase {
      * One dataset read twice in one query: each relation has attributes of its own, as each read of an index has.
      */
     public void testSameDatasetTwiceHasAttributesOfItsOwn() {
-        LogicalPlan analyzed = analyzeUnionOf("sales", "sales");
+        LogicalPlan analyzed = analyzeUnionOf("sales");
 
         List<ExternalRelation> relations = new ArrayList<>();
         analyzed.forEachDown(ExternalRelation.class, relations::add);
@@ -822,7 +822,7 @@ public class AnalyzerExternalTests extends ESTestCase {
      * an index have.
      */
     public void testDescribeSameDatasetTwice() {
-        Map<String, ColumnDescription> columns = describe(analyzeUnionOf("sales", "sales"), List.of());
+        Map<String, ColumnDescription> columns = describe(analyzeUnionOf("sales"), List.of());
 
         assertThat(columns.get("id").origin(), equalTo("dataset"));
         assertThat(columns.get("id").field(), equalTo("id"));
@@ -832,7 +832,17 @@ public class AnalyzerExternalTests extends ESTestCase {
      * DESCRIBE reports a column that two datasets have as their column, like a field two indices have.
      */
     public void testDescribeTwoDatasetsWithOneColumn() {
-        Map<String, ColumnDescription> columns = describe(analyzeUnionOf("sales", "returns"), List.of());
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+        Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
+        List<LogicalPlan> reads = new ArrayList<>();
+        for (String dataset : List.of("sales", "returns")) {
+            reads.add(
+                datasetRead(sources, dataset, List.of(datasetColumn("id", LONG, false), datasetColumn("name", KEYWORD, false)), List.of())
+            );
+        }
+        TestAnalyzer testAnalyzer = analyzer().externalSourceResolution(new ExternalSourceResolution(sources));
+
+        Map<String, ColumnDescription> columns = describe(analyzeUnion(testAnalyzer, reads), List.of());
 
         assertThat(columns.get("id").origin(), equalTo("dataset"));
         assertThat(columns.get("id").field(), equalTo("id"));
@@ -898,19 +908,28 @@ public class AnalyzerExternalTests extends ESTestCase {
     }
 
     /**
-     * One read of each of {@code first} and {@code second}, both with columns {@code id} and {@code name}, under one
-     * {@link UnionAll}, analyzed.
+     * Two reads of {@code dataset}, with columns {@code id} and {@code name}, under one {@link UnionAll}, analyzed.
      */
-    private LogicalPlan analyzeUnionOf(String first, String second) {
+    private LogicalPlan analyzeUnionOf(String dataset) {
         assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
-        Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
-        List<LogicalPlan> reads = new ArrayList<>();
-        for (String dataset : List.of(first, second)) {
-            reads.add(
-                datasetRead(sources, dataset, List.of(datasetColumn("id", LONG, false), datasetColumn("name", KEYWORD, false)), List.of())
+        Map<String, Object> config = Map.of("format", "csv", ExternalSourceResolver.DATASET_CONTEXT_KEY, Map.of("dataset", dataset));
+        ExternalSourceResolution resolution = new ExternalSourceResolution(
+            Map.of(
+                new ExternalSourceSpec(S3_PATH, config),
+                resolvedSourceWith(List.of(datasetColumn("id", LONG, false), datasetColumn("name", KEYWORD, false)))
+            )
+        );
+        LogicalPlan plan = TEST_PARSER.parseQuery("FROM sales")
+            .transformUp(
+                UnresolvedRelation.class,
+                r -> new UnionAll(
+                    r.source(),
+                    List.of(externalRelation(r.source(), config, dataset), externalRelation(r.source(), config, dataset)),
+                    List.of()
+                )
             );
-        }
-        return analyzeUnion(analyzer().externalSourceResolution(new ExternalSourceResolution(sources)), reads);
+
+        return analyzer().externalSourceResolution(resolution).buildAnalyzer().analyze(plan);
     }
 
     /**

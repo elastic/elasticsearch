@@ -1179,7 +1179,7 @@ public class ExchangeServiceTests extends ESTestCase {
             assertFalse(drained.isDone());
 
             exchange0.finishUnusedRemoteSink(node0, connection, "unused");
-            // the target answers the request before it removes the sink
+            // This call does not wait for the request. The sink is removed before the target answers.
             assertBusy(() -> assertTrue(exchange1.isEmpty()));
             safeAwait(drained);
         }
@@ -1251,8 +1251,8 @@ public class ExchangeServiceTests extends ESTestCase {
                         Exception e = expectThrows(ExecutionException.class, () -> fetch.get(10, TimeUnit.SECONDS));
                         assertNotNull(ExceptionsHelper.unwrap(e, TaskCancelledException.class));
                     }
-                    // The target answers the close before it removes the sink, so the coordinator can be done first.
-                    assertBusy(() -> assertThat(exchange1.sinkKeys(), equalTo(Set.of("holder"))));
+                    // The close response is sent only after the sink is removed.
+                    assertThat(exchange1.sinkKeys(), equalTo(Set.of("holder")));
                     // "holder" is answered only below, so a ban that is still there once the sink is gone was there when the close
                     // arrived.
                     assertTrue(

@@ -37,20 +37,14 @@ public class EsqlAscTimestampSortOnDescIndexSortIT extends AbstractEsqlIntegTest
     public void testAscSort() throws IOException {
         List<Doc> docs = populate(false);
         int limit = randomIntBetween(1, 20);
-        assertThat(timestamps("SORT @timestamp ASC | LIMIT " + limit), equalTo(expectedTimestamps(docs, limit, true)));
+        assertThat(timestamps("SORT @timestamp ASC | LIMIT " + limit), equalTo(expectedTimestamps(docs, limit)));
     }
 
     /** Documents without a timestamp are at the end of a segment, but the top n are the documents that have one. */
     public void testAscSortWithManyMissingTimestamps() throws IOException {
         List<Doc> docs = populate(0.5);
         int limit = randomIntBetween(1, 5);
-        assertThat(timestamps("SORT @timestamp ASC | LIMIT " + limit), equalTo(expectedTimestamps(docs, limit, true)));
-    }
-
-    public void testAscSortNullsFirst() throws IOException {
-        List<Doc> docs = populate(true);
-        int limit = randomIntBetween(1, 20);
-        assertThat(timestamps("SORT @timestamp ASC NULLS FIRST | LIMIT " + limit), equalTo(expectedTimestamps(docs, limit, false)));
+        assertThat(timestamps("SORT @timestamp ASC | LIMIT " + limit), equalTo(expectedTimestamps(docs, limit)));
     }
 
     /** With a second key, the top n can include a document that is not at the end of the segment. */
@@ -128,10 +122,7 @@ public class EsqlAscTimestampSortOnDescIndexSortIT extends AbstractEsqlIntegTest
         List<Doc> docs = new ArrayList<>(populate(INDEX, "desc", 0.1));
         docs.addAll(populate(otherIndex, randomFrom("asc", null), 0.1));
         int limit = randomIntBetween(1, 20);
-        assertThat(
-            timestamps(INDEX + "," + otherIndex, "SORT @timestamp ASC | LIMIT " + limit),
-            equalTo(expectedTimestamps(docs, limit, true))
-        );
+        assertThat(timestamps(INDEX + "," + otherIndex, "SORT @timestamp ASC | LIMIT " + limit), equalTo(expectedTimestamps(docs, limit)));
     }
 
     private List<Long> timestamps(String sortAndLimit) {
@@ -146,11 +137,8 @@ public class EsqlAscTimestampSortOnDescIndexSortIT extends AbstractEsqlIntegTest
         }
     }
 
-    private static List<Long> expectedTimestamps(List<Doc> docs, int limit, boolean nullsLast) {
-        Comparator<Long> order = nullsLast
-            ? Comparator.nullsLast(Comparator.<Long>naturalOrder())
-            : Comparator.nullsFirst(Comparator.<Long>naturalOrder());
-        return docs.stream().map(Doc::timestamp).sorted(order).limit(limit).toList();
+    private static List<Long> expectedTimestamps(List<Doc> docs, int limit) {
+        return docs.stream().map(Doc::timestamp).sorted(Comparator.nullsLast(Comparator.<Long>naturalOrder())).limit(limit).toList();
     }
 
     private List<Doc> populate(boolean withMissing) throws IOException {

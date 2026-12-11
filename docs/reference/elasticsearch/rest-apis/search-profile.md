@@ -3,6 +3,7 @@ mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/search-profile.html
 applies_to:
   stack: all
+  serverless: ga
 ---
 
 # Profile search requests
@@ -348,6 +349,10 @@ Based on the profile structure, we can see that our `match` query was rewritten 
 The `time_in_nanos` field shows that this query took ~11.9ms for the entire BooleanQuery to execute. The recorded time is inclusive of all children.
 
 The `breakdown` field will give detailed stats about how the time was spent, we’ll look at that in a moment. Finally, the `children` array lists any sub-queries that may be present. Because we searched for two values ("get search"), our BooleanQuery holds two children TermQueries. They have identical information (type, time, breakdown, etc). Children are allowed to have their own children.
+
+::::{note}
+A `MatchNoDocsQuery` in the `query` section means Elasticsearch rewrote the query to match no documents, for example because a `term` query targets a field that doesn't exist. Its `description` gives the reason. If a `must` or `filter` clause of a `bool` query is rewritten this way, Elasticsearch rewrites the whole `bool` query into one `MatchNoDocsQuery`. Its `description` then gives a generic reason, and the profile doesn't show which clause caused the rewrite.
+::::
 
 
 ### Timing breakdown [_timing_breakdown]

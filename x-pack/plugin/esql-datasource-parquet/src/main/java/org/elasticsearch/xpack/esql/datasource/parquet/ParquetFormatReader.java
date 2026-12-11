@@ -3711,19 +3711,18 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         boolean[] flags = new boolean[blocks.size()];
         int bloomSkipped = 0;
         if (statsSurvivors != null) {
+            assert predicateColumnPaths != null : "statistics survivors are only seeded on the pushed-predicate path";
             List<BlockMetaData> bloomCandidates = new ArrayList<>(blocks.size());
             for (int i = 0; i < blocks.size(); i++) {
-                BlockMetaData block = blocks.get(i);
-                boolean bloom = predicateColumnPaths == null || bloomFilterLevelApplies(block, predicateColumnPaths, preWarmedChunks);
-                if (bloom == false) {
-                    bloomSkipped++;
+                if (statsSurvivors[i] == false) {
+                    continue;
                 }
-                if (statsSurvivors[i]) {
-                    if (bloom) {
-                        bloomCandidates.add(block);
-                    } else {
-                        flags[i] = true;
-                    }
+                BlockMetaData block = blocks.get(i);
+                if (bloomFilterLevelApplies(block, predicateColumnPaths, preWarmedChunks)) {
+                    bloomCandidates.add(block);
+                } else {
+                    flags[i] = true;
+                    bloomSkipped++;
                 }
             }
             markSurvivors(blocks, filterRowGroups(ROW_GROUP_FILTER_LEVELS_BLOOM_ONLY, recordFilter, bloomCandidates, reader), flags);

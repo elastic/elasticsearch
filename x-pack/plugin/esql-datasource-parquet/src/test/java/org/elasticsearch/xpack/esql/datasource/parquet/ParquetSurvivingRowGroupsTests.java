@@ -98,10 +98,10 @@ public class ParquetSurvivingRowGroupsTests extends ESTestCase {
             assertTrue("fixture must drop at least one row group by statistics", countTrue(statsSurvivors) < blocks.size());
             assertTrue("fixture must keep at least one row group by statistics", countTrue(statsSurvivors) > 0);
 
-            boolean[] seeded = surviving(reader, blocks, filter, predicate, null, statsSurvivors);
+            boolean[] seeded = surviving(reader, blocks, filter, predicate, Set.of("id"), statsSurvivors);
             assertEquals("seeded pass must not evaluate row-group statistics", 0, CountingThreshold.EVALUATIONS.getAndSet(0));
 
-            boolean[] unseeded = surviving(reader, blocks, filter, predicate, null, null);
+            boolean[] unseeded = surviving(reader, blocks, filter, predicate, Set.of("id"), null);
             assertEquals("unseeded pass evaluates each row group once", blocks.size(), CountingThreshold.EVALUATIONS.get());
 
             assertArrayEquals(unseeded, seeded);
@@ -131,8 +131,8 @@ public class ParquetSurvivingRowGroupsTests extends ESTestCase {
                 boolean[] statsSurvivors = statisticsSurvivors(reader, blocks, filter);
                 assertArrayEquals(
                     predicate.toString(),
-                    surviving(reader, blocks, filter, predicate, null, null),
-                    surviving(reader, blocks, filter, predicate, null, statsSurvivors)
+                    surviving(reader, blocks, filter, predicate, Set.of("id"), null),
+                    surviving(reader, blocks, filter, predicate, Set.of("id"), statsSurvivors)
                 );
             }
         }

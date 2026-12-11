@@ -285,27 +285,43 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     private final List<Expression> pushedExpressions;
     private final FilterPushdownSupport pushdownSupport;
     private final Closeable onClose;
+    private static final int OPERATOR_UNSTARTED = 0;
+    static final int OPERATOR_CLOSED = -1;
+
     /**
-     * Live count of in-flight producer tasks plus unclosed source operators created by {@link #get}.
-     * Each {@code get()} takes two refs before the producer starts: one released when that instance's
-     * producer finishes or fails ({@link #releaseOperator} sites), and one released from
-     * {@link AsyncExternalSourceOperator#close()} (or from {@code get()}'s catch if construction
-     * fails before an operator is returned). Hitting zero runs {@link #closeDynamicThreshold()}
-     * then {@link #onClose} (or {@link #releaseDeferredCloseRef()} when deferred extraction is on).
-     * Dual refs keep the storage lease alive until every operator built during pipeline construction
-     * has closed, even if an earlier producer fails while later {@code get()} calls are still pending.
-     * While the count is zero {@link #dynamicThreshold()} builds nothing, so a late probe cannot
-     * acquire a side-channel reference that no {@link #releaseOperator} would release.
+     * Single atomic lifecycle state and active hold count of in-flight producer tasks plus unclosed
+     * source operators created by {@link #get}:
+     * <ul>
+     *     <li>{@link #OPERATOR_UNSTARTED} ({@code 0}): initial state before any {@link #get} call
+     *         (planning probes such as {@link ExternalSliceQueue#kickPrefetch()} must not treat this
+     *         as closed and must not acquire the side-channel threshold).</li>
+     *     <li>Positive count: active operator/producer holds. Each {@code get()} takes two refs
+     *         before the producer starts: one released when that instance's producer finishes or
+     *         fails ({@link #releaseOperator} sites), and one released from
+     *         {@link AsyncExternalSourceOperator#close()} (or from {@code get()}'s catch if
+     *         construction fails before an operator is returned). Dual refs keep the storage lease
+     *         alive until every operator built during pipeline construction has closed, even if an
+     *         earlier producer fails while later {@code get()} calls are still pending.</li>
+     *     <li>{@link #OPERATOR_CLOSED} ({@code -1}): terminal state entered atomically when the
+     *         final active hold transitions {@code 1 -> OPERATOR_CLOSED}, which runs
+     *         {@link ExternalSliceQueue#close()}, {@link #closeDynamicThreshold()}, and {@link #onClose}
+     *         (or {@link #releaseDeferredCloseRef()} when deferred extraction is on). While the
+     *         state is {@code <= 0} ({@link #OPERATOR_UNSTARTED} or {@link #OPERATOR_CLOSED}),
+     *         {@link #dynamicThreshold()} builds nothing so neither planning probes nor late probes
+     *         acquire a side-channel reference that no {@link #releaseOperator} would release; once
+     *         {@link #OPERATOR_CLOSED}, {@link #noFurtherCandidates()} returns {@code true} for any
+     *         TopN-threshold query and {@link #get} throws {@link IllegalStateException}.</li>
+     * </ul>
      */
-    private final AtomicInteger operatorRefCount = new AtomicInteger(0);
+    private final AtomicInteger operatorRefCount = new AtomicInteger(OPERATOR_UNSTARTED);
     /**
      * Refcount controlling when {@link #onClose} runs when {@link #deferredExtraction} is on.
      * Increments: one for the factory itself (held while any source operator is in flight; released
-     * when {@link #operatorRefCount} drops to zero) plus one per {@link SourceExtractors} registry
-     * created (released when the registry is closed by the paired
-     * {@link ExternalFieldExtractOperator}). The last release closes {@code onClose}. This keeps
-     * the per-query concurrency budget alive across the seam between the source's last produced
-     * page and the late materialization read that runs after TopN — see
+     * when {@link #operatorRefCount} transitions from {@code 1} to {@link #OPERATOR_CLOSED}) plus
+     * one per {@link SourceExtractors} registry created (released when the registry is closed by
+     * the paired {@link ExternalFieldExtractOperator}). The last release closes {@code onClose}.
+     * This keeps the per-query concurrency budget alive across the seam between the source's last
+     * produced page and the late materialization read that runs after TopN — see
      * {@link #attachOnCloseToRegistry}.
      */
     private final AtomicInteger deferredCloseRefCount = new AtomicInteger(0);
@@ -524,7 +540,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         }
         this.externalSourceMetrics = externalSourceMetrics == null ? ExternalSourceMetrics.NOOP : externalSourceMetrics;
         if (deferredExtraction && onClose != null) {
-            // Hold one ref on behalf of the factory; released when operatorRefCount hits zero.
+            // Hold one ref on behalf of the factory; released when operatorRefCount enters OPERATOR_CLOSED.
             // Each registry creation (one per driver) takes an additional ref. See deferredCloseRefCount.
             deferredCloseRefCount.incrementAndGet();
         }
@@ -894,7 +910,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         boolean ascending,
         boolean nullsFirst
     ) {
-        if (operatorRefCount.get() != 0) {
+        if (operatorRefCount.get() != OPERATOR_UNSTARTED) {
             throw new IllegalStateException("numeric threshold must be installed before source operators are created");
         }
         this.thresholdSupplier = thresholdSupplier;
@@ -921,7 +937,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         boolean ascending,
         boolean nullsFirst
     ) {
-        if (operatorRefCount.get() != 0) {
+        if (operatorRefCount.get() != OPERATOR_UNSTARTED) {
             throw new IllegalStateException("min competitive threshold must be installed before source operators are created");
         }
         this.minCompetitiveSupplier = minCompetitiveSupplier;
@@ -940,13 +956,21 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * tighten the bound open first. Safe to call after threshold installation and before source
      * operators start claiming splits; no-op if no threshold or slice queue is configured.
      */
-    public synchronized void reorderSplitsForThreshold() {
-        if (sliceQueue == null || thresholdColumnName == null || thresholdElementType == null) {
+    public void reorderSplitsForThreshold() {
+        if (sliceQueue == null) {
             return;
         }
-        sliceQueue.reorder(
-            SplitThresholdSkip.bestFirstOrder(thresholdColumnName, thresholdElementType, thresholdAscending, thresholdNullsFirst)
-        );
+        final SplitThresholdSkip.SplitOrder order;
+        synchronized (this) {
+            if (thresholdColumnName == null || thresholdElementType == null) {
+                return;
+            }
+            order = SplitThresholdSkip.bestFirstOrder(thresholdColumnName, thresholdElementType, thresholdAscending, thresholdNullsFirst);
+        }
+        // Invoke outside the factory monitor: sliceQueue methods acquire queue.lock and call back
+        // into skipPlan/thresholdSkip -> dynamicThreshold(), so holding both locks in opposite
+        // orders would invert the lock hierarchy.
+        sliceQueue.reorder(order);
     }
 
     /**
@@ -956,7 +980,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * {@link #sourceLimiter} is present: a pushed LIMIT behind a pushed filter ramps without it.
      */
     public void setObservedLimiter(Limiter limiter) {
-        if (operatorRefCount.get() != 0) {
+        if (operatorRefCount.get() != OPERATOR_UNSTARTED) {
             throw new IllegalStateException("observed limiter must be installed before source operators are created");
         }
         this.observedLimiter = limiter;
@@ -989,7 +1013,12 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         boolean producerOwnsHold = false;
         boolean succeeded = false;
         try {
-            operatorRefCount.addAndGet(2);
+            operatorRefCount.getAndUpdate(cur -> {
+                if (cur < 0) {
+                    throw new IllegalStateException("source operator factory is already closed");
+                }
+                return cur + 2;
+            });
             refsTaken = true;
             // The operator's close also returns the producers' reserve; see ProducerMemory.
             ProducerMemory producerMemory = ProducerMemory.open(driverContext);
@@ -1698,16 +1727,15 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     }
 
     /**
-     * The shared TopN threshold for this factory's readers, built on first use and torn down by
-     * {@link #closeDynamicThreshold()} once the last operator hold is released. Returns {@code null}
-     * when no threshold supplier is installed, and also once {@link #operatorRefCount} has reached
-     * zero: building the threshold acquires a reference on the TopN side channel, and after the
-     * final {@link #releaseOperator} nothing runs {@link #closeDynamicThreshold()} again, so a
-     * threshold built by a late {@link #noFurtherCandidates()} probe would hold that reference (and
-     * the channel's request-breaker bytes) for the life of the node. The check is made under the
-     * monitor {@link #closeDynamicThreshold()} takes, after the decrement that precedes it, so a
-     * caller either observes zero and builds nothing, or builds before the decrement and is torn
-     * down by the closer.
+     * The shared TopN threshold for this factory's readers, built on first active use and torn down
+     * by {@link #closeDynamicThreshold()} once the last operator hold is released. Returns
+     * {@code null} when no threshold supplier is installed, before the first {@link #get} call
+     * ({@link #OPERATOR_UNSTARTED}), and once the factory has reached {@link #OPERATOR_CLOSED}:
+     * building the threshold acquires a reference on the TopN side channel, and outside the active
+     * window no {@link #releaseOperator} will run {@link #closeDynamicThreshold()}. Unstarted and
+     * closed probes skip the factory monitor entirely; active probes recheck {@link #operatorRefCount}
+     * under the same monitor {@link #closeDynamicThreshold()} takes so a caller either observes
+     * {@code <= 0} and builds nothing, or builds before the closer tears it down.
      */
     @Nullable
     private DynamicThreshold dynamicThreshold() {
@@ -1715,13 +1743,22 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         if (threshold != null || thresholdInstalled() == false) {
             return threshold;
         }
+        int state = operatorRefCount.get();
+        if (state <= 0) {
+            if (state < 0 && logger.isDebugEnabled()) {
+                logger.debug(
+                    () -> "threshold probe after the last operator hold was released; not building a threshold for [" + path + "]",
+                    new IllegalStateException("late threshold probe")
+                );
+            }
+            return null;
+        }
         synchronized (this) {
             threshold = cachedThreshold;
             if (threshold == null) {
                 int holds = operatorRefCount.get();
-                assert holds >= 0 : "operator hold released more often than acquired: " + holds;
                 if (holds <= 0) {
-                    if (logger.isDebugEnabled()) {
+                    if (holds < 0 && logger.isDebugEnabled()) {
                         logger.debug(
                             () -> "threshold probe after the last operator hold was released; not building a threshold for [" + path + "]",
                             new IllegalStateException("late threshold probe")
@@ -1763,20 +1800,29 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
 
     /**
      * Whether the readers can stop opening units: the TopN threshold reports no further
-     * candidates, the pushed/observed LIMIT is exhausted, or a threshold is installed but can no
-     * longer be built because the last operator hold is gone. In that last case the threshold and
-     * the storage lease have been closed and no consumer is left, so a probe that outlived its
-     * operator must stop rather than fall through to a limiter that may still report "keep going".
+     * candidates, the pushed/observed LIMIT is exhausted, or a threshold is installed and the
+     * factory has reached {@link #OPERATOR_CLOSED}. Before the first {@link #get} call
+     * ({@link #OPERATOR_UNSTARTED}), probes skip threshold creation and fall through to the
+     * limiter rather than treating an unstarted factory as closed (a listing prefetch kicked
+     * during planning can probe while {@link #operatorRefCount} is still zero).
      * Package-private so tests can issue a probe after the last operator hold was released (see
      * {@link #dynamicThreshold()}).
      */
     boolean noFurtherCandidates() {
         if (thresholdInstalled()) {
-            DynamicThreshold threshold = dynamicThreshold();
-            // With a supplier installed, dynamicThreshold() only yields null once the holds are gone (and it has
-            // logged the late caller).
-            if (threshold == null || threshold.noFurtherCandidates()) {
+            int state = operatorRefCount.get();
+            if (state < 0) {
                 return true;
+            }
+            if (state > 0) {
+                DynamicThreshold threshold = dynamicThreshold();
+                if (threshold != null) {
+                    if (threshold.noFurtherCandidates()) {
+                        return true;
+                    }
+                } else if (operatorRefCount.get() < 0) {
+                    return true;
+                }
             }
         }
         Limiter limiter = activeRampLimiter();
@@ -2012,7 +2058,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     }
 
     void setFilteredLimitRampProgressPages(int pages) {
-        if (operatorRefCount.get() != 0) {
+        if (operatorRefCount.get() != OPERATOR_UNSTARTED) {
             throw new IllegalStateException("filtered limit ramp progress pages must be set before source operators are created");
         }
         readerRamp.setProgressPages(pages);
@@ -3817,8 +3863,13 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         });
     }
 
-    private void releaseOperator() {
-        if (operatorRefCount.decrementAndGet() == 0) {
+    /** Package-private for tests verifying over-release clamps at {@link #OPERATOR_CLOSED}. */
+    void releaseOperator() {
+        int prev = operatorRefCount.getAndUpdate(cur -> {
+            assert cur > 0 : "operator hold released more often than acquired: " + cur;
+            return releaseStateTransition(cur);
+        });
+        if (prev >= 0 && prev <= 1) {
             if (sliceQueue != null) {
                 sliceQueue.close();
             }
@@ -3836,6 +3887,20 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 }
             }
         }
+    }
+
+    /**
+     * Pure release state transition: decrements active holds and clamps {@code <= 1} to
+     * {@link #OPERATOR_CLOSED} so an unexpected over-release in production never escapes the
+     * closed state. Package-private for unit tests.
+     */
+    static int releaseStateTransition(int cur) {
+        return cur <= 1 ? OPERATOR_CLOSED : cur - 1;
+    }
+
+    /** Package-private for tests verifying lifecycle state clamping. */
+    int operatorStateForTest() {
+        return operatorRefCount.get();
     }
 
     /**

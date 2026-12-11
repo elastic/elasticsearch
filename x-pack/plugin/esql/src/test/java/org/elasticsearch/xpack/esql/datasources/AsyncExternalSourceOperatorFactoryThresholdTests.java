@@ -31,12 +31,16 @@ import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThresholdAware;
+import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
+import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -50,6 +54,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -140,6 +146,86 @@ public class AsyncExternalSourceOperatorFactoryThresholdTests extends ESTestCase
         // caller to stop rather than fall through to the (absent) limiter and report "keep going".
         assertTrue(factory.noFurtherCandidates());
         assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
+     * A {@code noFurtherCandidates()} probe that runs before the first
+     * {@link AsyncExternalSourceOperatorFactory#get} call (for instance from a listing prefetch
+     * kicked during planning) must not build the threshold early, and must not treat
+     * {@code operatorRefCount == 0} as post-close cancellation.
+     */
+    public void testProbeBeforeFirstOperatorDoesNotCancelOrAcquireSideChannel() {
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
+        CountingReader reader = new CountingReader(false);
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "parquet", "s3://bucket/*.parquet"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        ListingContinuation continuation = new ListingContinuation(seed, new ListingResume("tok-2", 0, 0));
+        FileSplit split = new FileSplit("test", PATH, 0, 100, "parquet", Map.of(), Map.of());
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(split), continuation, 1, 0);
+        AtomicReference<BooleanSupplier> prefetchCancelled = new AtomicReference<>();
+        queue.setPrefetch((cont, cancelled, listener) -> prefetchCancelled.set(cancelled));
+
+        AsyncExternalSourceOperatorFactory factory = AsyncExternalSourceOperatorFactory.builder(
+            new TestStorageProvider(),
+            reader,
+            PATH,
+            KEYWORD_ATTRIBUTES,
+            100,
+            10,
+            Runnable::run
+        ).sliceQueue(queue).build();
+        SharedMinCompetitive.KeyConfig keyConfig = new SharedMinCompetitive.KeyConfig(ElementType.BYTES_REF, TopNEncoder.UTF8, true, false);
+        factory.setMinCompetitiveSupplier(
+            new SharedMinCompetitive.Supplier(breaker, List.of(keyConfig)),
+            "name",
+            ElementType.BYTES_REF,
+            true,
+            false
+        );
+        factory.reorderSplitsForThreshold();
+
+        assertFalse(factory.noFurtherCandidates());
+        assertThat(breaker.getUsed(), equalTo(0L));
+        queue.kickPrefetch();
+        assertNotNull(prefetchCancelled.get());
+        assertFalse("pre-operator prefetch must not be cancelled as closed", prefetchCancelled.get().getAsBoolean());
+        assertThat(breaker.getUsed(), equalTo(0L));
+
+        SourceOperator first = factory.get(driverContext());
+        SourceOperator second = factory.get(driverContext());
+        assertFalse(factory.noFurtherCandidates());
+        assertThat(breaker.getUsed(), greaterThan(0L));
+
+        first.close();
+        assertFalse(factory.noFurtherCandidates());
+        assertThat(breaker.getUsed(), greaterThan(0L));
+
+        second.close();
+        assertTrue(factory.noFurtherCandidates());
+        assertThat(breaker.getUsed(), equalTo(0L));
+        assertEquals(AsyncExternalSourceOperatorFactory.OPERATOR_CLOSED, factory.operatorStateForTest());
+        expectThrows(IllegalStateException.class, () -> factory.get(driverContext()));
+
+        // Over-release transition clamps at OPERATOR_CLOSED rather than decrementing below it.
+        assertEquals(AsyncExternalSourceOperatorFactory.OPERATOR_CLOSED, AsyncExternalSourceOperatorFactory.releaseStateTransition(1));
+        assertEquals(AsyncExternalSourceOperatorFactory.OPERATOR_CLOSED, AsyncExternalSourceOperatorFactory.releaseStateTransition(0));
+        assertEquals(
+            AsyncExternalSourceOperatorFactory.OPERATOR_CLOSED,
+            AsyncExternalSourceOperatorFactory.releaseStateTransition(AsyncExternalSourceOperatorFactory.OPERATOR_CLOSED)
+        );
+        assertEquals(
+            AsyncExternalSourceOperatorFactory.OPERATOR_CLOSED,
+            AsyncExternalSourceOperatorFactory.releaseStateTransition(AsyncExternalSourceOperatorFactory.OPERATOR_CLOSED - 1)
+        );
+        expectThrows(AssertionError.class, factory::releaseOperator);
+        assertEquals(AsyncExternalSourceOperatorFactory.OPERATOR_CLOSED, factory.operatorStateForTest());
+        assertTrue(factory.noFurtherCandidates());
+        expectThrows(IllegalStateException.class, () -> factory.get(driverContext()));
     }
 
     public void testNoFurtherCandidatesShortCircuitsSyncWrapperRead() {

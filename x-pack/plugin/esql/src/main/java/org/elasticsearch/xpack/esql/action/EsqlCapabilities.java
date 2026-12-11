@@ -5407,6 +5407,12 @@ public class EsqlCapabilities {
         FIX_FOLDING_AT_LEFT_JOIN_AND_UNION,
 
         /**
+         * {@code DESCRIBE} describes a dataset column like an index field: a {@code METADATA} column, such as
+         * {@code _file.path}, reads no field, and a column's role follows from its type.
+         */
+        DESCRIBE_DATASET_FIELD_SEMANTICS,
+
+        /**
          * A filter on {@code METADATA _score} ({@code ==}, {@code !=} or {@code IN}) was pushed to Lucene as a query on a
          * nonexistent {@code _score} field, so the pushed query never reflected the actual scores. A sort on a metadata
          * field other than {@code _score}, next to a pushable {@code EVAL} alias such as {@code ST_DISTANCE}, was pushed as a

@@ -190,7 +190,7 @@ Unified metadata output from any schema discovery mechanism:
 
 ```java
 public interface SourceMetadata {
-    List<Attribute> schema();
+    List<DatasetField> schema();
     String sourceType();
     String location();
     Optional<SourceStatistics> statistics();

@@ -13,6 +13,7 @@ import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.DimensionValues;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.PackDimsAgg;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.UnaryAggregateFunction;
@@ -90,19 +91,25 @@ public final class ColumnSemantics {
     }
 
     /**
-     * Returns the dataset column of every attribute in {@code plan} that reads one, keyed by attribute id. A dataset has a
-     * schema but no mapping, so the column is all that is known.
+     * Returns the dataset field each attribute in {@code plan} reads, keyed by attribute id; a metadata column reads none.
      */
-    public static Map<NameId, Attribute> datasetColumns(LogicalPlan plan) {
-        Map<NameId, Attribute> columns = new HashMap<>();
+    public static Map<NameId, DatasetField> datasetColumns(LogicalPlan plan) {
+        Map<NameId, DatasetField> columns = new HashMap<>();
         plan.forEachUp(ExternalRelation.class, relation -> {
+            Map<String, DatasetField> fields = new HashMap<>();
+            for (DatasetField field : relation.metadata().schema()) {
+                fields.putIfAbsent(field.name(), field);
+            }
             for (Attribute attribute : relation.output()) {
                 if (attribute instanceof ExternalMetadataAttribute == false) {
-                    columns.put(attribute.id(), attribute);
+                    DatasetField field = fields.get(attribute.name());
+                    if (field != null) {
+                        columns.put(attribute.id(), field);
+                    }
                 }
             }
         });
-        followAliases(plan, columns, (a, b) -> a.name().equals(b.name()) ? a : null);
+        followAliases(plan, columns, (a, b) -> a.equals(b) ? a : null);
         return columns;
     }
 
@@ -112,7 +119,11 @@ public final class ColumnSemantics {
      * {@code ROUND_TO}) or converted ({@code TO_DATETIME}, {@code TO_DATE_NANOS}), nested or not. Renames keep it, and
      * so do merges whose branches all hold time.
      */
-    public static Set<NameId> timeColumns(LogicalPlan plan, Map<NameId, FieldSemantics> semantics, Map<NameId, Attribute> datasetColumns) {
+    public static Set<NameId> timeColumns(
+        LogicalPlan plan,
+        Map<NameId, FieldSemantics> semantics,
+        Map<NameId, DatasetField> datasetColumns
+    ) {
         Set<NameId> time = new HashSet<>();
         datasetColumns.forEach((id, column) -> {
             if (MetadataAttribute.TIMESTAMP_FIELD.equals(column.name()) && column.dataType().isDate()) {

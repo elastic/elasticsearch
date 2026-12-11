@@ -787,7 +787,6 @@ public class AuthorizationService {
             authorizeCreateIndexAliases(
                 requestInfo,
                 requestId,
-                authzInfo,
                 authzEngine,
                 authzContext,
                 resolvedIndicesAsyncSupplier,
@@ -798,7 +797,6 @@ public class AuthorizationService {
             authorizeRolloverOrResizeNames(requestInfo, requestId, authzEngine, authzContext, projectMetadata, listener);
         } else if (action.equals(ModifyDataStreamsAction.NAME)) {
             authorizeModifyDataStreams(requestInfo, requestId, authzInfo, authzEngine, projectMetadata, listener);
-
         } else if (action.equals(TransportShardBulkAction.ACTION_NAME)) {
             // if this is performing multiple actions on the index, then check each of those actions.
             assert request instanceof BulkShardRequest
@@ -827,7 +825,6 @@ public class AuthorizationService {
     private void authorizeCreateIndexAliases(
         final RequestInfo requestInfo,
         final String requestId,
-        final AuthorizationInfo authzInfo,
         final AuthorizationEngine authzEngine,
         final AuthorizationContext authzContext,
         final AsyncSupplier<ResolvedIndices> resolvedIndicesAsyncSupplier,
@@ -835,6 +832,7 @@ public class AuthorizationService {
         final ActionListener<Void> listener
     ) {
         final TransportRequest request = requestInfo.getRequest();
+        final AuthorizationInfo authzInfo = authzContext.getAuthorizationInfo();
         assert (request instanceof CreateIndexRequest)
             || (request instanceof MigrateToDataStreamAction.Request)
             || (request instanceof CreateDataStreamAction.Request)
@@ -854,29 +852,21 @@ public class AuthorizationService {
             TransportIndicesAliasesAction.NAME,
             authzContext
         );
-        authzEngine.authorizeIndexAction(aliasesRequestInfo, authzInfo, () -> {
-            SubscribableListener<ResolvedIndices> ril = new SubscribableListener<>();
-            resolvedIndicesAsyncSupplier.getAsync().addListener(ril.delegateFailureAndWrap((l, resolvedIndices) -> {
+        authorizeSecondaryPass(
+            aliasesRequestInfo,
+            requestId,
+            authzInfo,
+            authzEngine,
+            () -> resolvedIndicesAsyncSupplier.getAsync().andThenApply(resolvedIndices -> {
                 List<String> aliasesAndIndices = new ArrayList<>(resolvedIndices.getLocal());
                 for (Alias alias : aliases) {
                     aliasesAndIndices.add(alias.name());
                 }
-                l.onResponse(new ResolvedIndices(aliasesAndIndices, Collections.emptyList()));
-            }));
-            return ril;
-        }, projectMetadata)
-            .addListener(
-                wrapPreservingContext(
-                    new AuthorizationResultListener<>(
-                        authorizationResult -> runRequestInterceptors(requestInfo, authzInfo, authorizationEngine, listener),
-                        listener::onFailure,
-                        aliasesRequestInfo,
-                        requestId,
-                        authzInfo
-                    ),
-                    threadContext
-                )
-            );
+                return new ResolvedIndices(aliasesAndIndices, Collections.emptyList());
+            }),
+            projectMetadata,
+            listener.delegateFailureIgnoreResponseAndWrap(l -> runRequestInterceptors(requestInfo, authzInfo, authorizationEngine, l))
+        );
     }
 
     /**
@@ -979,12 +969,33 @@ public class AuthorizationService {
         final SecondaryAuthorizationRequest request = SecondaryAuthorizationRequest.forRolloverOrResize(requestInfo.getRequest(), names);
         final AuthorizationInfo authzInfo = authzContext.getAuthorizationInfo();
         final RequestInfo additionalRequestInfo = new RequestInfo(requestInfo.getAuthentication(), request, action.name(), authzContext);
-        authzEngine.authorizeIndexAction(
+        authorizeSecondaryPass(
             additionalRequestInfo,
+            requestId,
             authzInfo,
+            authzEngine,
             () -> SubscribableListener.newSucceeded(new ResolvedIndices(names, List.of())),
-            projectMetadata
-        )
+            projectMetadata,
+            passListener
+        );
+    }
+
+    /**
+     * Runs an additional authorization pass: authorizes the action and the request of {@code additionalRequestInfo} for the indices
+     * that {@code resolvedIndices} supplies. The request and the action are what the audit trail and a denial refer to, and the
+     * originating authorization context decides whether the pass is independent of the original authorization. Completes the
+     * {@code passListener} if the pass is granted, and fails it with the denial otherwise.
+     */
+    private void authorizeSecondaryPass(
+        final RequestInfo additionalRequestInfo,
+        final String requestId,
+        final AuthorizationInfo authzInfo,
+        final AuthorizationEngine authzEngine,
+        final AsyncSupplier<ResolvedIndices> resolvedIndices,
+        final ProjectMetadata projectMetadata,
+        final ActionListener<Void> passListener
+    ) {
+        authzEngine.authorizeIndexAction(additionalRequestInfo, authzInfo, resolvedIndices, projectMetadata)
             .addListener(
                 wrapPreservingContext(
                     new AuthorizationResultListener<>(
@@ -1040,24 +1051,15 @@ public class AuthorizationService {
             requestInfo.getAction(),
             null // passing null for originatingContext so this runs as an independent authorization check
         );
-        authzEngine.authorizeIndexAction(
+        authorizeSecondaryPass(
             dsRequestInfo,
+            requestId,
             authzInfo,
+            authzEngine,
             () -> SubscribableListener.newSucceeded(new ResolvedIndices(dataStreamNames, Collections.emptyList())),
-            projectMetadata
-        )
-            .addListener(
-                wrapPreservingContext(
-                    new AuthorizationResultListener<>(
-                        authorizationResult -> runRequestInterceptors(requestInfo, authzInfo, authorizationEngine, listener),
-                        listener::onFailure,
-                        dsRequestInfo,
-                        requestId,
-                        authzInfo
-                    ),
-                    threadContext
-                )
-            );
+            projectMetadata,
+            listener.delegateFailureIgnoreResponseAndWrap(l -> runRequestInterceptors(requestInfo, authzInfo, authorizationEngine, l))
+        );
     }
 
     private void setIndexResolutionException(

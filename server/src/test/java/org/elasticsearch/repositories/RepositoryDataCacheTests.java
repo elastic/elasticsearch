@@ -35,6 +35,8 @@ import java.util.concurrent.Executor;
 
 /** Exercises the ordering and lifetime of claims independently of repository I/O. */
 public class RepositoryDataCacheTests extends ESTestCase {
+    private static final RepositoryMetadata REPOSITORY_METADATA = new RepositoryMetadata("repo", "test", Settings.EMPTY);
+
     private ClusterState currentState;
     private final RepositoryDataCache cache = new RepositoryDataCache(() -> currentState);
     private SubscribableListener<RepositoryData> load = new SubscribableListener<>();
@@ -43,7 +45,7 @@ public class RepositoryDataCacheTests extends ESTestCase {
     private final Repository repository = new RestoreOnlyRepository(ProjectId.DEFAULT, "unused") {
         @Override
         public RepositoryMetadata getMetadata() {
-            return new RepositoryMetadata("repo", "test", Settings.EMPTY);
+            return repositoryMetadata(currentState);
         }
 
         @Override
@@ -71,7 +73,7 @@ public class RepositoryDataCacheTests extends ESTestCase {
                     .coordinationMetadata(CoordinationMetadata.builder().term(term).build())
                     .putCustom(
                         RepositoriesMetadata.TYPE,
-                        new RepositoriesMetadata(List.of(repository.getMetadata().withGeneration(safe, pending)))
+                        new RepositoriesMetadata(List.of(REPOSITORY_METADATA.withGeneration(safe, pending)))
                     )
             )
             .build();
@@ -270,7 +272,7 @@ public class RepositoryDataCacheTests extends ESTestCase {
         }
     }
 
-    public void testRepositorySettingsChangePreservesClaimsWithTheSameGeneration() {
+    public void testRepositorySettingsChangeRejectsStaleDataWithTheSameGeneration() {
         final var initial = state(1, 0, 0);
         final var data = RepositoryData.EMPTY.withGenId(0);
         load.onResponse(data);
@@ -282,18 +284,22 @@ public class RepositoryDataCacheTests extends ESTestCase {
                     return replacementMetadata;
                 }
             };
-            final var base = state(3, 0, 0);
-            final var updated = ClusterState.builder(base)
+            final var updated = ClusterState.builder(initial)
                 .metadata(
-                    Metadata.builder(base.metadata())
+                    Metadata.builder(initial.metadata())
                         .putCustom(RepositoriesMetadata.TYPE, new RepositoriesMetadata(List.of(replacementMetadata)))
                 )
                 .build();
-            load = SubscribableListener.newFailed(new RepositoryException("repo", "must reuse data across the settings change"));
-            final var loaded = acquire(replacement, updated);
-            try (var newClaim = safeAwait(loaded)) {
-                assertSame(data, available(queued, updated));
-                assertSame(data, available(newClaim, updated));
+            final var reloaded = RepositoryData.EMPTY.withGenId(0);
+            load = SubscribableListener.newSucceeded(reloaded);
+            try (var newClaim = safeAwait(acquire(replacement, updated))) {
+                assertNull(available(newClaim, updated));
+                assertNull(available(queued, updated));
+                try (var retried = safeAwait(acquire(replacement, updated))) {
+                    assertSame(reloaded, available(retried, updated));
+                }
+                assertSame(reloaded, available(queued, updated));
+                assertSame(reloaded, available(newClaim, updated));
             }
         }
     }
@@ -411,15 +417,25 @@ public class RepositoryDataCacheTests extends ESTestCase {
         try (var reference = safeAwait(acquire(current))) {
             update(current, RepositoryData.EMPTY.withGenId(data.getGenId()));
             assertSame(data, available(reference, current));
-            final var exception = expectThrows(
-                RepositoryException.class,
-                () -> reference.getIfAvailable(repositoryMetadata(current).withUuid("replacement-repository"))
-            );
+            assertNull(reference.getIfAvailable(repositoryMetadata(current).withUuid("replacement-repository")));
+        }
+
+        final var replaced = ClusterState.builder(current)
+            .metadata(
+                Metadata.builder(current.metadata())
+                    .putCustom(
+                        RepositoriesMetadata.TYPE,
+                        RepositoriesMetadata.get(current.metadata().getProject()).withUuid("repo", "replacement-repository")
+                    )
+            )
+            .build();
+        try (var reference = safeAwait(acquire(replaced))) {
+            final var exception = expectThrows(RepositoryException.class, () -> available(reference, replaced));
             assertEquals(
                 "[repo] repository data UUID [current-repository] differs from the cluster state UUID [replacement-repository]",
                 exception.getMessage()
             );
-            assertNull(available(reference, current));
+            assertNull(available(reference, replaced));
         }
     }
 

@@ -21,11 +21,12 @@ import java.util.Map;
 import java.util.concurrent.Executor;
 import java.util.function.Supplier;
 
-/// Shares the latest safe data for each repository between queued snapshot creation tasks, retaining it while tasks hold references.
-/// Writes call [#update] on the master-service thread after publishing their safe generation.
-/// Claims may outlive an election and use refreshed data that matches the current repository metadata.
-/// This assumes a registered repository's backing storage is stable. Replacing it with another store that has the same UUID and
-/// generation is indistinguishable from continued use of the original store. Legacy repositories may have no UUID to check.
+/// Shares the latest safe data for each repository between queued snapshot-related cluster-state update tasks, retaining it while tasks
+/// hold references. Writes call [#update] on the master-service thread after publishing their safe generation. Claims may remain live
+/// across an election and a repository re-registration (potentially changing settings) but will indicate a retry if the cached data doesn't
+/// match the current cluster state at use time and will fail the request if obvious bad behaviour (UUID mismatch or vanishing contents) is
+/// observed.
+///
 /// The entries map guards acquisition, loading, and release on other threads. Data is only exposed on the master-service thread.
 /// An entry stays in the map until all its claims close.
 public final class RepositoryDataCache {
@@ -47,13 +48,30 @@ public final class RepositoryDataCache {
     /// Loads data while holding a claim, so a concurrent write can replace the loaded value before the claim is read.
     /// Load failures release the claim and are not cached, allowing subsequent requests to recover from repository outages.
     public void acquire(Repository repository, Executor executor, ActionListener<Reference> listener) {
-        final var projectRepo = new ProjectRepo(repository.getProjectId(), repository.getMetadata().name());
-        // Blob store repositories update their metadata before they update the generation used by getRepositoryData.
-        final var repositoryMetadata = repositoryMetadata(currentStateSupplier.get(), projectRepo);
-        if (repositoryMetadata == null) {
+
+        // We must capture RepositoryMetadata both from the repository itself and from the ClusterState, because the repository instance may
+        // already be stale. The one from the repository goes into the Entry to trigger a retry on repository instance replacement: we
+        // cannot trust the result of `getRepositoryData` in that case, but the retry will pick up the new repository instance. The one from
+        // the ClusterState is only used as the authoritative record of the safe generation: if the repository instance is stale then it may
+        // not have the latest version.
+        //
+        // We do not attempt to detect or handle all cases where the user swaps the repository contents out from under us without changing
+        // the repository registration. Such shenanigans are documented as forbidden, with potentially repository-corrupting consequences,
+        // and that's enough.
+        //
+        // BUG: even if fresh it updates its `metadata` and `latestKnownRepoGen` fields racily so its `getRepositoryData` does not reliably
+        // expose the `RepositoryData` generation that its own metadata claims to be safe. Using the last-applied state mitigates this too.
+
+        final var repositoryInstanceMetadata = repository.getMetadata();
+        final var projectRepo = new ProjectRepo(repository.getProjectId(), repositoryInstanceMetadata.name());
+        final var appliedRepositoryMetadata = repositoryMetadata(currentStateSupplier.get(), projectRepo);
+
+        if (appliedRepositoryMetadata == null) {
             listener.onFailure(new RepositoryMissingException(projectRepo.name()));
             return;
         }
+        final var appliedSafeGeneration = appliedRepositoryMetadata.generation();
+
         final Reference repositoryDataRef;
         final boolean cached;
         synchronized (mutex) {
@@ -61,7 +79,7 @@ public final class RepositoryDataCache {
             final var entry = entries.computeIfAbsent(projectRepo, RepositoryEntry::new);
             entry.references += 1;
             repositoryDataRef = new Reference(entry);
-            cached = entry.data != null && repositoryMetadata.generation() != RepositoryData.UNKNOWN_REPO_GEN;
+            cached = entry.data != null && appliedSafeGeneration != RepositoryData.UNKNOWN_REPO_GEN;
         }
         if (cached) {
             listener.onResponse(repositoryDataRef);
@@ -75,6 +93,7 @@ public final class RepositoryDataCache {
                 // Loads only seed an empty entry. Thereafter, publication callbacks advance it.
                 if (repositoryDataRef.entry.data == null) {
                     repositoryDataRef.entry.data = data;
+                    repositoryDataRef.entry.dataRepositoryMetadata = repositoryInstanceMetadata;
                     // Also capture the safe generation observed before calling getRepositoryData(), which may differ from the loaded
                     // generation:
                     // - If we haven't even loaded RepositoryData yet so the safe generation is set to `UNKNOWN_REPO_GEN`. The load will
@@ -86,7 +105,7 @@ public final class RepositoryDataCache {
                     // - If this node completes a cleanup RepositoryData write concurrently. We're ok with a retry for that, see #166848.
                     // - If some other node completes a RepositoryData write concurrently, and then this node is re-elected master and runs
                     // the requesting task. In general in that case a retry is required.
-                    repositoryDataRef.entry.safeGeneration = repositoryMetadata.generation();
+                    repositoryDataRef.entry.safeGeneration = appliedSafeGeneration;
                 }
             }
             ll.onResponse(repositoryDataRef);
@@ -104,6 +123,7 @@ public final class RepositoryDataCache {
             final var metadata = repositoryMetadata(currentStateSupplier.get(), repository);
             if (metadata != null && metadata.generation() == data.getGenId() && metadata.uuid().equals(data.getUuid())) {
                 entry.data = data;
+                entry.dataRepositoryMetadata = metadata;
                 entry.safeGeneration = data.getGenId();
             }
         }
@@ -126,6 +146,7 @@ public final class RepositoryDataCache {
         final ProjectRepo repository;
         int references;
         RepositoryData data;
+        RepositoryMetadata dataRepositoryMetadata;
         long safeGeneration;
 
         RepositoryEntry(ProjectRepo repository) {
@@ -153,6 +174,11 @@ public final class RepositoryDataCache {
                 assert closed == false;
                 final var data = entry.data;
                 if (data == null) {
+                    return null;
+                }
+                if (entry.dataRepositoryMetadata.equalsIgnoreGenerations(metadata) == false) {
+                    // something important changed about the repository since we obtained the cached data, so we must retry.
+                    entry.data = null;
                     return null;
                 }
                 final var dataUuid = data.getUuid();

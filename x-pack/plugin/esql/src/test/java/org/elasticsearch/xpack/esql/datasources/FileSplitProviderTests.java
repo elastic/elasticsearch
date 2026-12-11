@@ -59,6 +59,7 @@ import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
@@ -157,6 +158,7 @@ import java.util.function.LongConsumer;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -3602,7 +3604,15 @@ public class FileSplitProviderTests extends ESTestCase {
 
     private static ExternalRelation demandRelation() {
         List<Attribute> output = List.of(fieldAttr("year"));
-        SimpleSourceMetadata metadata = new SimpleSourceMetadata(output, "csv", "s3://b/*.csv", null, null, Map.of(), Map.of());
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(
+            ExternalSchema.fieldsOf(output),
+            "csv",
+            "s3://b/*.csv",
+            null,
+            null,
+            Map.of(),
+            Map.of()
+        );
         return new ExternalRelation(SRC, "s3://b/*.csv", metadata, output, FileList.UNRESOLVED, Map.of());
     }
 
@@ -6274,7 +6284,7 @@ public class FileSplitProviderTests extends ESTestCase {
         );
         StorageEntry entry = new StorageEntry(StoragePath.of("s3://b/data.parquet"), 2000, Instant.EPOCH);
         FileList fileList = GlobExpander.fileListOf(List.of(entry), "s3://b/*.parquet");
-        List<Attribute> attributes = List.of(new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG));
+        List<DatasetField> attributes = List.of(datasetColumn("id", DataType.LONG, false));
         Map<String, DataType> types = Map.of("id", DataType.LONG);
         ExternalSchema schema = new ExternalSchema(attributes);
         SplitDiscoveryContext ctx = new SplitDiscoveryContext(
@@ -6395,8 +6405,8 @@ public class FileSplitProviderTests extends ESTestCase {
         FileSplitProvider splitter = splitterFor(createMockRangeReader(List.of(new SplitRange(100, 500, raw).withSplitStats(built))));
         StorageEntry entry = new StorageEntry(StoragePath.of("s3://b/data.parquet"), 2000, Instant.EPOCH);
         FileList fileList = GlobExpander.fileListOf(List.of(entry), "s3://b/*.parquet");
-        List<Attribute> fileAttrs = List.of(new ReferenceAttribute(Source.EMPTY, "ts", fileType));
-        List<Attribute> unifiedAttrs = List.of(new ReferenceAttribute(Source.EMPTY, "ts", reconciledType));
+        List<DatasetField> fileAttrs = List.of(datasetColumn("ts", fileType, false));
+        List<DatasetField> unifiedAttrs = List.of(datasetColumn("ts", reconciledType, false));
         ExternalSchema unified = new ExternalSchema(unifiedAttrs);
         SourceMetadata metadata = folded == null
             ? null
@@ -6450,9 +6460,9 @@ public class FileSplitProviderTests extends ESTestCase {
 
         // Overlaid (logical) read schema + unified schema: emp_id:long, price:keyword. Pre-overlay inferred file types
         // (physical): id:long, amount:long.
-        List<Attribute> overlaid = List.of(
-            new ReferenceAttribute(Source.EMPTY, "emp_id", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, "price", DataType.KEYWORD)
+        List<DatasetField> overlaid = List.of(
+            datasetColumn("emp_id", DataType.LONG, false),
+            datasetColumn("price", DataType.KEYWORD, false)
         );
         Map<String, DataType> inferredTypes = Map.of("id", DataType.LONG, "amount", DataType.LONG);
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(
@@ -6516,7 +6526,7 @@ public class FileSplitProviderTests extends ESTestCase {
         StorageEntry entry = new StorageEntry(StoragePath.of("s3://b/data.parquet"), 2000, Instant.EPOCH);
         FileList fileList = GlobExpander.fileListOf(List.of(entry), "s3://b/*.parquet");
 
-        List<Attribute> overlaid = List.of(new ReferenceAttribute(SRC, "@timestamp", DataType.DATETIME));
+        List<DatasetField> overlaid = List.of(datasetColumn("@timestamp", DataType.DATETIME, false));
         ExternalSchema schema = new ExternalSchema(overlaid);
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(
             entry.path(),
@@ -6580,7 +6590,7 @@ public class FileSplitProviderTests extends ESTestCase {
         FileSplitProvider splitter = splitterFor(mockReader);
         StorageEntry entry = new StorageEntry(StoragePath.of("s3://b/data.parquet"), 2000, Instant.EPOCH);
         FileList fileList = GlobExpander.fileListOf(List.of(entry), "s3://b/*.parquet");
-        List<Attribute> overlaid = List.of(new ReferenceAttribute(SRC, "@timestamp", DataType.DATETIME));
+        List<DatasetField> overlaid = List.of(datasetColumn("@timestamp", DataType.DATETIME, false));
         ExternalSchema schema = new ExternalSchema(overlaid);
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(
             entry.path(),
@@ -6629,8 +6639,8 @@ public class FileSplitProviderTests extends ESTestCase {
         long rawMax = 1_763_597_100L;
         RangeAwareFormatReader mockReader = createMockRangeReader(List.of(new SplitRange(100, 500, harvestStats("start", rawMin, rawMax))));
         FileSplitProvider splitter = splitterFor(mockReader);
-        List<Attribute> overlaid = List.of(new ReferenceAttribute(SRC, "@timestamp", DataType.DATETIME));
-        ExternalSchema unified = new ExternalSchema(List.of(new ReferenceAttribute(SRC, "@timestamp", DataType.DATE_NANOS)));
+        List<DatasetField> overlaid = List.of(datasetColumn("@timestamp", DataType.DATETIME, false));
+        ExternalSchema unified = new ExternalSchema(List.of(datasetColumn("@timestamp", DataType.DATE_NANOS, false)));
         StorageEntry entry = new StorageEntry(StoragePath.of("s3://b/part-a.parquet"), 2000, Instant.EPOCH);
         FileList fileList = GlobExpander.fileListOf(List.of(entry), "s3://b/*.parquet");
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(
@@ -6669,7 +6679,7 @@ public class FileSplitProviderTests extends ESTestCase {
             List.of(new SplitRange(100, 500, harvestStats("start", 20251120L, 20251120L)))
         );
         FileSplitProvider splitter = splitterFor(mockReader);
-        List<Attribute> overlaid = List.of(new ReferenceAttribute(SRC, "@timestamp", DataType.DATETIME));
+        List<DatasetField> overlaid = List.of(datasetColumn("@timestamp", DataType.DATETIME, false));
         ExternalSchema schema = new ExternalSchema(overlaid);
         StorageEntry entry = new StorageEntry(StoragePath.of("s3://b/data.parquet"), 2000, Instant.EPOCH);
         FileList fileList = GlobExpander.fileListOf(List.of(entry), "s3://b/*.parquet");
@@ -6763,7 +6773,7 @@ public class FileSplitProviderTests extends ESTestCase {
             List.of(new StorageEntry(goodPath, 2000, Instant.EPOCH), new StorageEntry(badPath, 2000, Instant.EPOCH)),
             "s3://b/*.parquet"
         );
-        List<Attribute> overlaid = List.of(new ReferenceAttribute(SRC, "@timestamp", DataType.DATETIME));
+        List<DatasetField> overlaid = List.of(datasetColumn("@timestamp", DataType.DATETIME, false));
         ExternalSchema schema = new ExternalSchema(overlaid);
         SchemaReconciliation.FileSchemaInfo info = new SchemaReconciliation.FileSchemaInfo(
             schema,
@@ -6827,7 +6837,7 @@ public class FileSplitProviderTests extends ESTestCase {
         StorageEntry entry = new StorageEntry(StoragePath.of("s3://b/data.parquet"), 2000, Instant.EPOCH);
         FileList fileList = GlobExpander.fileListOf(List.of(entry), "s3://b/*.parquet");
 
-        List<Attribute> pinned = List.of(new ReferenceAttribute(SRC, "v", DataType.DOUBLE));
+        List<DatasetField> pinned = List.of(datasetColumn("v", DataType.DOUBLE, false));
         ExternalSchema unified = new ExternalSchema(pinned);
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(
             entry.path(),
@@ -7147,9 +7157,9 @@ public class FileSplitProviderTests extends ESTestCase {
             1,
             Map.of("id", columnStats(0L, 99L, 100L), "amount", columnStats(5L, null, 100L))
         );
-        List<Attribute> overlaid = List.of(
-            new ReferenceAttribute(Source.EMPTY, "emp_id", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, "price", DataType.KEYWORD)
+        List<DatasetField> overlaid = List.of(
+            datasetColumn("emp_id", DataType.LONG, false),
+            datasetColumn("price", DataType.KEYWORD, false)
         );
         Map<String, DataType> inferredTypes = Map.of("id", DataType.LONG, "amount", DataType.LONG);
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(
@@ -7197,7 +7207,7 @@ public class FileSplitProviderTests extends ESTestCase {
         StorageEntry entry = new StorageEntry(StoragePath.of("s3://b/small.parquet"), 500, Instant.EPOCH);
         FileList fileList = GlobExpander.fileListOf(List.of(entry), "s3://b/*.parquet");
 
-        List<Attribute> pinned = List.of(new ReferenceAttribute(SRC, "v", DataType.DOUBLE));
+        List<DatasetField> pinned = List.of(datasetColumn("v", DataType.DOUBLE, false));
         ExternalSchema unified = new ExternalSchema(pinned);
         SourceStatistics harvested = statsWithColumns(1L, 1, Map.of("v", columnStats(notExactDouble, notExactDouble, 1L)));
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(
@@ -7235,8 +7245,8 @@ public class FileSplitProviderTests extends ESTestCase {
         Map<String, Object> rawStats = harvestStats("ts", 1000L, 5000L);
         RangeAwareFormatReader mockReader = createMockRangeReader(List.of(new SplitRange(100, 500, rawStats)));
         FileSplitProvider splitter = splitterFor(mockReader);
-        List<Attribute> fileSchema = List.of(new ReferenceAttribute(SRC, "ts", DataType.DATETIME));
-        ExternalSchema unified = new ExternalSchema(List.of(new ReferenceAttribute(SRC, "ts", DataType.DATE_NANOS)));
+        List<DatasetField> fileSchema = List.of(datasetColumn("ts", DataType.DATETIME, false));
+        ExternalSchema unified = new ExternalSchema(List.of(datasetColumn("ts", DataType.DATE_NANOS, false)));
         SplitDiscoveryContext ctx = singleFileStatsContext(
             "s3://b/part-a.parquet",
             "s3://b/*.parquet",
@@ -7259,7 +7269,7 @@ public class FileSplitProviderTests extends ESTestCase {
         Map<String, Object> rawStats = harvestStats("x", -10L, 20L);
         RangeAwareFormatReader mockReader = createMockRangeReader(List.of(new SplitRange(100, 500, rawStats)));
         FileSplitProvider splitter = splitterFor(mockReader);
-        ExternalSchema unified = new ExternalSchema(List.of(new ReferenceAttribute(SRC, "x", DataType.INTEGER)));
+        ExternalSchema unified = new ExternalSchema(List.of(datasetColumn("x", DataType.INTEGER, false)));
         SplitDiscoveryContext ctx = singleFileStatsContext(
             "s3://b/part-b.parquet",
             "s3://b/*.parquet",
@@ -7284,7 +7294,7 @@ public class FileSplitProviderTests extends ESTestCase {
         Map<String, Object> rawStats = harvestStats("x", -10L, 20L);
         RangeAwareFormatReader mockReader = createMockRangeReader(List.of(new SplitRange(100, 500, rawStats)));
         FileSplitProvider splitter = splitterFor(mockReader);
-        ExternalSchema unified = new ExternalSchema(List.of(new ReferenceAttribute(SRC, "x", DataType.INTEGER)));
+        ExternalSchema unified = new ExternalSchema(List.of(datasetColumn("x", DataType.INTEGER, false)));
         SplitDiscoveryContext ctx = singleFileStatsContext(
             "s3://b/part-b.parquet",
             "s3://b/*.parquet",
@@ -7302,7 +7312,7 @@ public class FileSplitProviderTests extends ESTestCase {
         AtomicInteger discoverCalls = new AtomicInteger();
         RangeAwareFormatReader mockReader = createMockRangeReader(List.of(), discoverCalls);
         FileSplitProvider splitter = splitterFor(mockReader);
-        ExternalSchema unified = new ExternalSchema(List.of(new ReferenceAttribute(SRC, "x", DataType.INTEGER)));
+        ExternalSchema unified = new ExternalSchema(List.of(datasetColumn("x", DataType.INTEGER, false)));
         SourceStatistics harvested = statsWithColumns(2L, 1, Map.of("x", columnStats(-10L, 20L, 2L)));
         SplitDiscoveryContext ctx = singleFileStatsContext(
             "s3://b/part-b.parquet",
@@ -7322,7 +7332,7 @@ public class FileSplitProviderTests extends ESTestCase {
         Map<String, Object> rawStats = harvestStats("x", -10L, 20L);
         RangeAwareFormatReader mockReader = createMockRangeReader(List.of(new SplitRange(100, 500, rawStats)));
         FileSplitProvider splitter = rangeAwareProvider(mockReader, EsExecutors.DIRECT_EXECUTOR_SERVICE);
-        ExternalSchema unified = new ExternalSchema(List.of(new ReferenceAttribute(SRC, "x", DataType.INTEGER)));
+        ExternalSchema unified = new ExternalSchema(List.of(datasetColumn("x", DataType.INTEGER, false)));
         SplitDiscoveryContext ctx = singleFileStatsContext(
             "s3://b/part-b.parquet",
             "s3://b/*.parquet",
@@ -7342,7 +7352,7 @@ public class FileSplitProviderTests extends ESTestCase {
         Map<String, Object> rawStats = harvestStats("x", -10L, 20L);
         RangeAwareFormatReader mockReader = createCachedRangeReader(List.of(new SplitRange(0, 2000, rawStats)));
         FileSplitProvider splitter = rangeAwareProvider(mockReader, EsExecutors.DIRECT_EXECUTOR_SERVICE);
-        ExternalSchema unified = new ExternalSchema(List.of(new ReferenceAttribute(SRC, "x", DataType.INTEGER)));
+        ExternalSchema unified = new ExternalSchema(List.of(datasetColumn("x", DataType.INTEGER, false)));
         SplitDiscoveryContext ctx = singleFileStatsContext(
             "s3://b/part-b.parquet",
             "s3://b/*.parquet",
@@ -7362,7 +7372,7 @@ public class FileSplitProviderTests extends ESTestCase {
         Map<String, Object> rawStats = harvestStats("x", -10L, 20L);
         RangeAwareFormatReader mockReader = createMockRangeReader(List.of(new SplitRange(100, 500, rawStats)));
         FileSplitProvider splitter = splitterFor(mockReader);
-        ExternalSchema unified = new ExternalSchema(List.of(new ReferenceAttribute(SRC, "x", DataType.INTEGER)));
+        ExternalSchema unified = new ExternalSchema(List.of(datasetColumn("x", DataType.INTEGER, false)));
         SplitDiscoveryContext ctx = singleFileStatsContext(
             "s3://b/part-b.parquet",
             "s3://b/part-b.parquet",
@@ -7382,7 +7392,7 @@ public class FileSplitProviderTests extends ESTestCase {
         Map<String, Object> rawStats = harvestStats("x", -10L, 20L);
         RangeAwareFormatReader mockReader = createMockRangeReader(List.of(new SplitRange(100, 500, rawStats)));
         FileSplitProvider splitter = splitterFor(mockReader);
-        ExternalSchema unified = new ExternalSchema(List.of(new ReferenceAttribute(SRC, "x", DataType.INTEGER)));
+        ExternalSchema unified = new ExternalSchema(List.of(datasetColumn("x", DataType.INTEGER, false)));
         StorageEntry entry = new StorageEntry(StoragePath.of("s3://b/part-b.parquet"), 2000, Instant.EPOCH);
         SplitDiscoveryContext ctx = new SplitDiscoveryContext(
             null,
@@ -7408,7 +7418,7 @@ public class FileSplitProviderTests extends ESTestCase {
         Map<String, Object> rawStats = harvestStats("x", -10L, 20L);
         RangeAwareFormatReader mockReader = createMockRangeReader(List.of(new SplitRange(100, 500, rawStats)));
         FileSplitProvider splitter = splitterFor(mockReader);
-        ExternalSchema overlaid = new ExternalSchema(List.of(new ReferenceAttribute(SRC, "y", DataType.INTEGER)));
+        ExternalSchema overlaid = new ExternalSchema(List.of(datasetColumn("y", DataType.INTEGER, false)));
         StorageEntry entry = new StorageEntry(StoragePath.of("s3://b/part-b.parquet"), 2000, Instant.EPOCH);
         SplitDiscoveryContext ctx = new SplitDiscoveryContext(
             null,
@@ -7507,7 +7517,7 @@ public class FileSplitProviderTests extends ESTestCase {
         SchemaProvenance provenance
     ) {
         FileSplitProvider splitter = splitterFor(createMockRangeReader(List.of(range)));
-        List<Attribute> overlaid = List.of(new ReferenceAttribute(SRC, "@timestamp", DataType.DATETIME));
+        List<DatasetField> overlaid = List.of(datasetColumn("@timestamp", DataType.DATETIME, false));
         ExternalSchema schema = new ExternalSchema(overlaid);
         StorageEntry entry = new StorageEntry(StoragePath.of("s3://b/part-b.parquet"), 2000, Instant.EPOCH);
         // The anchor's harvest, overlaid exactly as resolution does for a declared date format it cannot rescale.
@@ -7550,14 +7560,14 @@ public class FileSplitProviderTests extends ESTestCase {
         rawStats.putAll(harvestStats("year", 1990L, 2000L));
         RangeAwareFormatReader mockReader = createMockRangeReader(List.of(new SplitRange(100, 500, rawStats)));
         ExternalSchema fileSchema = new ExternalSchema(
-            List.of(new ReferenceAttribute(SRC, "year", DataType.LONG), new ReferenceAttribute(SRC, "y", DataType.INTEGER))
+            List.of(datasetColumn("year", DataType.LONG, false), datasetColumn("y", DataType.INTEGER, false))
         );
-        ExternalSchema dataSchema = new ExternalSchema(List.of(new ReferenceAttribute(SRC, "y", DataType.INTEGER)));
+        ExternalSchema dataSchema = new ExternalSchema(List.of(datasetColumn("y", DataType.INTEGER, false)));
         ExternalSchema querySchema = new ExternalSchema(
             List.of(
-                new ReferenceAttribute(SRC, "y", DataType.INTEGER),
-                new ReferenceAttribute(SRC, "year", DataType.INTEGER),
-                new ReferenceAttribute(SRC, "month", DataType.INTEGER)
+                datasetColumn("y", DataType.INTEGER, false),
+                datasetColumn("year", DataType.INTEGER, false),
+                datasetColumn("month", DataType.INTEGER, false)
             )
         );
         StorageEntry entry = new StorageEntry(StoragePath.of("s3://b/year=2024/month=01/part-b.parquet"), 2000, Instant.EPOCH);
@@ -7603,7 +7613,7 @@ public class FileSplitProviderTests extends ESTestCase {
         Map<String, Object> rawStats = harvestStats("x", -10L, 20L);
         RangeAwareFormatReader mockReader = createCachedRangeReader(List.of(new SplitRange(0, 2000, rawStats)));
         FileSplitProvider splitter = rangeAwareProvider(mockReader, EsExecutors.DIRECT_EXECUTOR_SERVICE);
-        ExternalSchema unified = new ExternalSchema(List.of(new ReferenceAttribute(SRC, "x", DataType.INTEGER)));
+        ExternalSchema unified = new ExternalSchema(List.of(datasetColumn("x", DataType.INTEGER, false)));
         SplitDiscoveryContext ctx = singleFileStatsContext(
             "s3://b/part-b",
             "s3://b/part-b",
@@ -7970,10 +7980,7 @@ public class FileSplitProviderTests extends ESTestCase {
         List<StorageEntry> prefix = List.of(everyFile.get(0));
         PartitionMetadata overThePrefix = HivePartitionDetector.INSTANCE.detect(prefix, w -> {});
         ExternalSchema anchor = new ExternalSchema(
-            List.of(
-                new ReferenceAttribute(Source.EMPTY, "v", DataType.LONG),
-                new ReferenceAttribute(Source.EMPTY, "hour", DataType.INTEGER)
-            )
+            List.of(datasetColumn("v", DataType.LONG, false), datasetColumn("hour", DataType.INTEGER, false))
         );
         SplitDiscoveryContext handed = new SplitDiscoveryContext(
             new SimpleSourceMetadata(anchor.attributes(), "parquet", "s3://b/" + "**/*.parquet"),
@@ -8026,7 +8033,7 @@ public class FileSplitProviderTests extends ESTestCase {
         PartitionMetadata overThePrefix = HivePartitionDetector.INSTANCE.detect(prefix, w -> {});
         assertEquals("the sampled folder types the column as a number", DataType.INTEGER, overThePrefix.partitionColumns().get("hour"));
 
-        ExternalSchema anchor = new ExternalSchema(List.of(new ReferenceAttribute(Source.EMPTY, "v", DataType.LONG)));
+        ExternalSchema anchor = new ExternalSchema(List.of(datasetColumn("v", DataType.LONG, false)));
         SplitDiscoveryContext handed = new SplitDiscoveryContext(
             new SimpleSourceMetadata(anchor.attributes(), "parquet", "s3://b/" + "**/*.parquet"),
             GlobExpander.truncatedFileListOf(prefix, "s3://b/" + "**/*.parquet"),
@@ -8078,7 +8085,7 @@ public class FileSplitProviderTests extends ESTestCase {
             .detect(prefix, w -> {});
         assertEquals(DataType.INTEGER, overThePrefix.partitionColumns().get("hour"));
 
-        ExternalSchema anchor = new ExternalSchema(List.of(new ReferenceAttribute(Source.EMPTY, "v", DataType.LONG)));
+        ExternalSchema anchor = new ExternalSchema(List.of(datasetColumn("v", DataType.LONG, false)));
         SplitDiscoveryContext handed = new SplitDiscoveryContext(
             new SimpleSourceMetadata(anchor.attributes(), "parquet", "s3://b/" + "**/*.parquet"),
             GlobExpander.truncatedFileListOf(prefix, "s3://b/" + "**/*.parquet"),
@@ -8122,7 +8129,7 @@ public class FileSplitProviderTests extends ESTestCase {
         PartitionMetadata overThePrefix = HivePartitionDetector.INSTANCE.detect(prefix, w -> {});
         assertFalse("the sample does detect a partition column", overThePrefix.isEmpty());
 
-        ExternalSchema anchor = new ExternalSchema(List.of(new ReferenceAttribute(Source.EMPTY, "v", DataType.LONG)));
+        ExternalSchema anchor = new ExternalSchema(List.of(datasetColumn("v", DataType.LONG, false)));
         SplitDiscoveryContext handed = new SplitDiscoveryContext(
             new SimpleSourceMetadata(anchor.attributes(), "parquet", "s3://b/" + "**/*.parquet"),
             GlobExpander.truncatedFileListOf(prefix, "s3://b/" + "**/*.parquet"),
@@ -8216,7 +8223,7 @@ public class FileSplitProviderTests extends ESTestCase {
      */
     private static SplitDiscoveryContext overAPrefixOf(List<StorageEntry> everyFile) {
         List<StorageEntry> prefix = List.of(everyFile.get(0));
-        ExternalSchema anchor = new ExternalSchema(List.of(new ReferenceAttribute(Source.EMPTY, "v", DataType.LONG)));
+        ExternalSchema anchor = new ExternalSchema(List.of(datasetColumn("v", DataType.LONG, false)));
         return new SplitDiscoveryContext(
             new SimpleSourceMetadata(anchor.attributes(), "parquet", "s3://b/*.parquet"),
             GlobExpander.truncatedFileListOf(prefix, "s3://b/*.parquet"),
@@ -8431,7 +8438,7 @@ public class FileSplitProviderTests extends ESTestCase {
                 everyFile.add(new StorageEntry(StoragePath.of("s3://b/year=202" + i + "/f" + i + ".parquet"), 2000, Instant.EPOCH));
             }
             Settings settings = Settings.builder().put(ExternalSourceSettings.FIRST_ATTEMPT_LISTING_FILES.getKey(), 3).build();
-            ExternalSchema anchor = new ExternalSchema(List.of(new ReferenceAttribute(Source.EMPTY, "v", DataType.LONG)));
+            ExternalSchema anchor = new ExternalSchema(List.of(datasetColumn("v", DataType.LONG, false)));
             // Handed only the first file, with a read contract for it alone and year typed from that one path.
             SplitDiscoveryContext handed = new SplitDiscoveryContext(
                 new SimpleSourceMetadata(anchor.attributes(), "parquet", "s3://b/year=*/*.parquet"),
@@ -8739,7 +8746,7 @@ public class FileSplitProviderTests extends ESTestCase {
      */
     private static long phase2For(List<StorageEntry> everyFile, int files) {
         return Phase2Reservation.bytesForDiscovered(
-            new ExternalSchema(List.of(new ReferenceAttribute(Source.EMPTY, "v", DataType.LONG))),
+            new ExternalSchema(List.of(datasetColumn("v", DataType.LONG, false))),
             Set.of(),
             GlobExpander.fileListOf(everyFile.subList(0, files), "s3://b/*.parquet"),
             files
@@ -9045,7 +9052,7 @@ public class FileSplitProviderTests extends ESTestCase {
         );
         List<StorageEntry> prefix = List.of(everyFile.get(0));
 
-        ExternalSchema anchor = new ExternalSchema(List.of(new ReferenceAttribute(Source.EMPTY, "v", DataType.LONG)));
+        ExternalSchema anchor = new ExternalSchema(List.of(datasetColumn("v", DataType.LONG, false)));
         SplitDiscoveryContext handed = new SplitDiscoveryContext(
             new SimpleSourceMetadata(anchor.attributes(), "csv", "s3://b/**"),
             GlobExpander.truncatedFileListOf(prefix, "s3://b/**"),
@@ -9084,7 +9091,7 @@ public class FileSplitProviderTests extends ESTestCase {
         }
         List<StorageEntry> prefix = List.of(everyFile.get(0));
         PartitionMetadata overThePrefix = HivePartitionDetector.INSTANCE.detect(prefix, w -> {});
-        ExternalSchema anchor = new ExternalSchema(List.of(new ReferenceAttribute(Source.EMPTY, "v", DataType.LONG)));
+        ExternalSchema anchor = new ExternalSchema(List.of(datasetColumn("v", DataType.LONG, false)));
         Function<String, SplitDiscoveryContext> over = location -> new SplitDiscoveryContext(
             new SimpleSourceMetadata(anchor.attributes(), "parquet", location),
             GlobExpander.truncatedFileListOf(prefix, location),
@@ -9151,7 +9158,7 @@ public class FileSplitProviderTests extends ESTestCase {
         }
         List<StorageEntry> prefix = List.of(everyFile.get(0));
         PartitionMetadata overThePrefix = HivePartitionDetector.INSTANCE.detect(prefix, w -> {});
-        ExternalSchema anchorSchema = new ExternalSchema(List.of(new ReferenceAttribute(Source.EMPTY, "v", DataType.LONG)));
+        ExternalSchema anchorSchema = new ExternalSchema(List.of(datasetColumn("v", DataType.LONG, false)));
         SplitDiscoveryContext handed = new SplitDiscoveryContext(
             new SimpleSourceMetadata(anchorSchema.attributes(), "parquet", "s3://b/" + "**/*.parquet"),
             GlobExpander.truncatedFileListOf(prefix, "s3://b/" + "**/*.parquet"),
@@ -9189,7 +9196,7 @@ public class FileSplitProviderTests extends ESTestCase {
             everyFile.add(new StorageEntry(StoragePath.of("s3://b/hour=" + i + "/" + objectName), 2000, Instant.EPOCH));
         }
         List<StorageEntry> prefix = List.of(everyFile.get(0));
-        ExternalSchema anchor = new ExternalSchema(List.of(new ReferenceAttribute(Source.EMPTY, "v", DataType.LONG)));
+        ExternalSchema anchor = new ExternalSchema(List.of(datasetColumn("v", DataType.LONG, false)));
         SplitDiscoveryContext handed = new SplitDiscoveryContext(
             new SimpleSourceMetadata(anchor.attributes(), "parquet", "s3://b/" + "**/*.parquet"),
             GlobExpander.truncatedFileListOf(prefix, "s3://b/" + "**/*.parquet"),
@@ -10859,7 +10866,7 @@ public class FileSplitProviderTests extends ESTestCase {
         );
         Attribute size = new ReferenceAttribute(SRC, FileMetadataColumns.SIZE, DataType.LONG);
         Expression filter = new GreaterThan(SRC, size, new Literal(SRC, 100L, DataType.LONG), null);
-        ExternalSchema schema = new ExternalSchema(List.of(refAttr("id"), size));
+        ExternalSchema schema = new ExternalSchema(List.of(refAttr("id"), datasetColumn(FileMetadataColumns.SIZE, DataType.LONG, false)));
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemas = Map.of(
             small,
             new SchemaReconciliation.FileSchemaInfo(schema, null, null),
@@ -10898,7 +10905,7 @@ public class FileSplitProviderTests extends ESTestCase {
             Map.of(),
             PartitionMetadata.EMPTY,
             List.of(filter),
-            new ExternalSchema(List.of(refAttr("id"), size)),
+            new ExternalSchema(List.of(refAttr("id"), datasetColumn(FileMetadataColumns.SIZE, DataType.LONG, false))),
             Set.of()
         );
         assertEquals(0, provider.discoverSplits(ctx).splits().size());
@@ -10937,7 +10944,9 @@ public class FileSplitProviderTests extends ESTestCase {
         );
         for (String name : ExternalMetadataColumns.PER_FILE_CONSTANT_NAMES) {
             Attribute column = new ReferenceAttribute(SRC, name, MetadataAttribute.dataType(name));
-            ExternalSchema unified = new ExternalSchema(List.of(refAttr("id"), column));
+            ExternalSchema unified = new ExternalSchema(
+                List.of(refAttr("id"), datasetColumn(name, MetadataAttribute.dataType(name), false))
+            );
             Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemas = Map.of(
                 pathA,
                 new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(List.of(refAttr("id"))), null, null),
@@ -10969,8 +10978,8 @@ public class FileSplitProviderTests extends ESTestCase {
     public void testRecordRefIsKeptForReaderRegardlessOfBinding() {
         StoragePath path = StoragePath.of("s3://b/a.parquet");
         FileList fileList = GlobExpander.fileListOf(List.of(new StorageEntry(path, 100, Instant.EPOCH)), path.toString());
-        Attribute value = refAttr("value");
-        ExternalSchema fileSchema = new ExternalSchema(List.of(value));
+        Attribute value = new ReferenceAttribute(SRC, "value", DataType.KEYWORD);
+        ExternalSchema fileSchema = new ExternalSchema(List.of(refAttr("value")));
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemas = Map.of(
             path,
             new SchemaReconciliation.FileSchemaInfo(fileSchema, null, null)
@@ -11889,7 +11898,11 @@ public class FileSplitProviderTests extends ESTestCase {
     }
 
     public void testScorePhysicalColumnStillPrunesNormally() {
-        Expression filter = new Equals(SRC, refAttr(ExternalMetadataColumns.SCORE), new Literal(SRC, new BytesRef("b"), DataType.KEYWORD));
+        Expression filter = new Equals(
+            SRC,
+            new ReferenceAttribute(SRC, ExternalMetadataColumns.SCORE, DataType.KEYWORD),
+            new Literal(SRC, new BytesRef("b"), DataType.KEYWORD)
+        );
         assertEquals(Boolean.FALSE, FileSplitProvider.evaluateFilter(filter, Map.of(ExternalMetadataColumns.SCORE, new BytesRef("a"))));
     }
 
@@ -12009,8 +12022,8 @@ public class FileSplitProviderTests extends ESTestCase {
         return new Literal(SRC, value, DataType.INTEGER);
     }
 
-    private static Attribute refAttr(String name) {
-        return new ReferenceAttribute(SRC, name, DataType.KEYWORD);
+    private static DatasetField refAttr(String name) {
+        return datasetColumn(name, DataType.KEYWORD, false);
     }
 
     private static Attribute metadataAttr(String name) {

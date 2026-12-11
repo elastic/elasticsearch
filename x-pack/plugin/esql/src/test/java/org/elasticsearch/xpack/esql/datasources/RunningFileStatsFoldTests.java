@@ -8,12 +8,10 @@
 package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ReadConfigFingerprint;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
@@ -29,6 +27,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.not;
 
@@ -140,7 +139,7 @@ public class RunningFileStatsFoldTests extends ESTestCase {
             List<SourceMetadata> files = new ArrayList<>();
             for (int i = 0; i < n; i++) {
                 long rows = randomBoolean() ? 0L : randomLongBetween(1, 20);
-                List<Attribute> schema = new ArrayList<>();
+                List<DatasetField> schema = new ArrayList<>();
                 Map<String, Object> harvest = new HashMap<>();
                 harvest.put(SourceStatisticsSerializer.STATS_ROW_COUNT, rows);
                 for (int c = 0; c < names.length; c++) {
@@ -380,7 +379,7 @@ public class RunningFileStatsFoldTests extends ESTestCase {
         return stats(rows, Map.of("ts", col(tsMin, tsMax, rows, 0L), "id", col(idMin, idMax, rows, 0L)));
     }
 
-    private static SimpleSourceMetadata file(String location, List<Attribute> schema, Map<String, Object> harvest) {
+    private static SimpleSourceMetadata file(String location, List<DatasetField> schema, Map<String, Object> harvest) {
         int dot = location.lastIndexOf('.');
         String sourceType = location.substring(dot + 1);
         return new SimpleSourceMetadata(schema, sourceType, location, null, null, harvest, null);
@@ -434,8 +433,8 @@ public class RunningFileStatsFoldTests extends ESTestCase {
         harvest.put(SourceStatisticsSerializer.columnNullCountKey(column), 0L);
     }
 
-    private static Attribute attr(String name, DataType type) {
-        return new ReferenceAttribute(Source.EMPTY, null, name, type);
+    private static DatasetField attr(String name, DataType type) {
+        return datasetColumn(name, type, false);
     }
 
     private static FileList listingOf(StoragePath... paths) {

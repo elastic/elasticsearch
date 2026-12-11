@@ -46,6 +46,7 @@ import org.elasticsearch.tasks.CancellableTask;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -238,6 +239,7 @@ class FieldCapabilitiesFetcher {
         boolean includeEmptyFields
     ) {
         boolean includeParentObjects = checkIncludeParents(filters);
+        boolean excludeNested = Arrays.asList(filters).contains("-nested");
         boolean includeDimensions = checkIncludeDimensions(filters);
 
         Predicate<MappedFieldType> filter = buildFilter(filters, types, context);
@@ -303,9 +305,13 @@ class FieldCapabilitiesFetcher {
                         break;
                     }
                     // checks if the parent field contains sub-fields
-                    if (context.getFieldType(parentField) == null && isUnderSubobjectsFalseMapper(parentField, objectMappers) == false) {
+                    boolean nested = context.nestedLookup().getNestedMappers().get(parentField) != null;
+                    // A nested object is a nested field itself, even above a runtime field that -nested keeps
+                    if (context.getFieldType(parentField) == null
+                        && isUnderSubobjectsFalseMapper(parentField, objectMappers) == false
+                        && (nested == false || excludeNested == false)) {
                         // no field type and not under a subobjects:false context, it must be an object field
-                        String type = context.nestedLookup().getNestedMappers().get(parentField) != null ? "nested" : "object";
+                        String type = nested ? "nested" : "object";
                         // A synthesized object may have no backing ObjectMapper, e.g. for a dotted leaf under a root-level
                         // subobjects:false mapping. It is reported as a plain object nonetheless, so it must carry the
                         // same passthrough status as one, unless prefix properties identify it as an auto-flattened
@@ -349,7 +355,8 @@ class FieldCapabilitiesFetcher {
      * Indices with the same key share one response. Besides the mapping, the key includes the settings that change the response
      * without changing the mapping: {@code index.analysis} and {@code index.mapping.doc_values.multi_value}. It ends with
      * {@link #RUNTIME_FIELD_HASH_MARKER}, so it never equals the key of a node before
-     * {@link FieldCapabilities#FIELD_CAPS_RUNTIME_FIELD}, whose response for the same mapping does not flag runtime fields.
+     * {@link FieldCapabilities#FIELD_CAPS_RUNTIME_FIELD}, whose response for the same mapping does not flag runtime fields and
+     * leaves a runtime field named under a nested object out of {@code -nested}.
      */
     static String mappingDedupHash(MappingMetadata mapping, IndexMode indexMode, SearchExecutionContext context) {
         return mapping.getSha256() + indexMode + analyzerNamesDigest(configuredAnalyzerNames(context))
@@ -470,7 +477,8 @@ class FieldCapabilitiesFetcher {
             Predicate<MappedFieldType> next = switch (filter) {
                 case "+metadata" -> ft -> context.isMetadataField(ft.name());
                 case "-metadata" -> ft -> context.isMetadataField(ft.name()) == false;
-                case "-nested" -> ft -> context.nestedLookup().getNestedParent(ft.name()) == null;
+                // A runtime field is defined at the root of the mapping, so one named under a nested object is not a nested field
+                case "-nested" -> ft -> context.isRuntimeField(ft.name(), ft) || context.nestedLookup().getNestedParent(ft.name()) == null;
                 case "-multifield" -> ft -> context.isMultiField(ft.name()) == false;
                 default -> throw new IllegalArgumentException("Unknown field caps filter [" + filter + "]");
             };

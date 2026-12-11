@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.session;
 
 import org.elasticsearch.TransportVersion;
-import org.elasticsearch.action.fieldcaps.FieldCapabilities;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.compress.CompressorFactory;
 import org.elasticsearch.common.io.stream.StreamInput;
@@ -85,7 +84,6 @@ public class Configuration implements Writeable {
     private final boolean allowPartialResults;
     private final boolean explainOnly;
     private final boolean flattenedKeys;
-    private final boolean nestedScope;
 
     private final Map<String, Map<String, Column>> tables;
     private final long queryStartTimeNanos;
@@ -140,7 +138,6 @@ public class Configuration implements Writeable {
             resolvedSettings,
             viewQueries,
             false,
-            false,
             false
         );
     }
@@ -167,8 +164,7 @@ public class Configuration implements Writeable {
         ResolvedSettings resolvedSettings,
         Map<String, String> viewQueries,
         boolean explainOnly,
-        boolean flattenedKeys,
-        boolean nestedScope
+        boolean flattenedKeys
     ) {
         this.now = now;
         this.username = username;
@@ -190,7 +186,6 @@ public class Configuration implements Writeable {
         assert viewQueries != null;
         this.explainOnly = explainOnly;
         this.flattenedKeys = flattenedKeys;
-        this.nestedScope = nestedScope;
     }
 
     public Configuration(BlockStreamInput in) throws IOException {
@@ -240,7 +235,6 @@ public class Configuration implements Writeable {
             this.explainOnly = false;
         }
         this.flattenedKeys = in.getTransportVersion().supports(ESQL_FLATTENED_KEYS) && in.readBoolean();
-        this.nestedScope = in.getTransportVersion().supports(FieldCapabilities.FIELD_CAPS_RUNTIME_FIELD) && in.readBoolean();
         if (readLegacySettings) {
             // project_routing is intentionally not synthesized here — data nodes never had it on the wire.
             this.resolvedSettings = synthesizeResolvedFromLegacy(zi, legacyApproximation);
@@ -301,9 +295,6 @@ public class Configuration implements Writeable {
         }
         if (out.getTransportVersion().supports(ESQL_FLATTENED_KEYS)) {
             out.writeBoolean(flattenedKeys);
-        }
-        if (out.getTransportVersion().supports(FieldCapabilities.FIELD_CAPS_RUNTIME_FIELD)) {
-            out.writeBoolean(nestedScope);
         }
         if (writeLegacySettings == false) {
             resolvedSettings.writeTo(out);
@@ -445,21 +436,6 @@ public class Configuration implements Writeable {
     }
 
     /**
-     * Whether the query uses {@code NESTED_EXPAND} or {@code NESTED_ANY}, so field caps was asked for the fields under nested objects.
-     * Only then is a runtime field named under a nested object a column, of the parent documents, so only then do shards read it.
-     */
-    public boolean nestedScope() {
-        return nestedScope;
-    }
-
-    /**
-     * Returns a new Configuration for a query that uses {@code NESTED_EXPAND} or {@code NESTED_ANY} or not.
-     */
-    public Configuration withNestedScope(boolean nestedScope) {
-        return new ConfigurationBuilder(this).nestedScope(nestedScope).build();
-    }
-
-    /**
      * Returns the map of view names to their query strings.
      */
     public Map<String, String> viewQueries() {
@@ -525,8 +501,7 @@ public class Configuration implements Writeable {
             && Objects.equals(resolvedSettings, that.resolvedSettings)
             && viewQueries.equals(that.viewQueries)
             && explainOnly == that.explainOnly
-            && flattenedKeys == that.flattenedKeys
-            && nestedScope == that.nestedScope;
+            && flattenedKeys == that.flattenedKeys;
     }
 
     @Override
@@ -548,8 +523,7 @@ public class Configuration implements Writeable {
             resolvedSettings,
             viewQueries,
             explainOnly,
-            flattenedKeys,
-            nestedScope
+            flattenedKeys
         );
     }
 
@@ -587,8 +561,6 @@ public class Configuration implements Writeable {
             + explainOnly
             + ", flattenedKeys="
             + flattenedKeys
-            + ", nestedScope="
-            + nestedScope
             + '}';
     }
 

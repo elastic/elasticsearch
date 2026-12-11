@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.session;
 
 import org.elasticsearch.TransportVersion;
-import org.elasticsearch.action.fieldcaps.FieldCapabilities;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.io.stream.Writeable;
@@ -53,7 +52,7 @@ public class ConfigurationSerializationTests extends AbstractWireSerializingTest
     @Override
     protected Configuration mutateInstance(Configuration in) {
         ConfigurationBuilder builder = new ConfigurationBuilder(in);
-        switch (between(0, 12)) {
+        switch (between(0, 11)) {
             case 0 -> builder.setting(
                 QuerySettings.TIME_ZONE,
                 randomValueOtherThan(QuerySettings.TIME_ZONE.get(in.resolvedSettings()), () -> randomZone().normalized())
@@ -72,7 +71,6 @@ public class ConfigurationSerializationTests extends AbstractWireSerializingTest
             case 8 -> builder.query(in.query() + randomAlphaOfLength(2));
             case 9 -> builder.profile(in.profile() == false);
             case 11 -> builder.flattenedKeys(in.flattenedKeys() == false);
-            case 12 -> builder.nestedScope(in.nestedScope() == false);
             case 10 -> {
                 while (true) {
                     Map<String, Map<String, Column>> newTables = null;
@@ -149,13 +147,6 @@ public class ConfigurationSerializationTests extends AbstractWireSerializingTest
         );
         Configuration old = copyInstance(configuration, preResolvedSettings);
         assertThat(QuerySettings.PARAM_ANY_VALUE.get(old.resolvedSettings()), equalTo("__ANY__"));
-    }
-
-    public void testNestedScope() throws IOException {
-        Configuration configuration = randomConfiguration().withNestedScope(true);
-        assertThat(copyInstance(configuration, TransportVersion.current()).nestedScope(), is(true));
-        TransportVersion older = TransportVersionUtils.getPreviousVersion(FieldCapabilities.FIELD_CAPS_RUNTIME_FIELD);
-        assertThat(copyInstance(configuration, older).nestedScope(), is(false));
     }
 
     public void testFlattenedKeys() throws IOException {

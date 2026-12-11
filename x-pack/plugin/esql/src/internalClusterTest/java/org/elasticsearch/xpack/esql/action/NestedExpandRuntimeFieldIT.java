@@ -23,9 +23,8 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 /**
- * A runtime field is defined at the root of the mapping, so one named under a nested field is a field of the parent documents. In a
- * query that uses {@code NESTED_EXPAND} or {@code NESTED_ANY} it is a column, repeated on each row the expansion makes of a parent.
- * Elsewhere it stays hidden, like every other field under a nested object.
+ * A runtime field is defined at the root of the mapping, so one named under a nested field is a column of the parent documents in
+ * every query. {@code NESTED_EXPAND} repeats it on each row it makes of a parent.
  */
 public class NestedExpandRuntimeFieldIT extends AbstractEsqlIntegTestCase {
 
@@ -110,20 +109,39 @@ public class NestedExpandRuntimeFieldIT extends AbstractEsqlIntegTestCase {
         assertRows("FROM rt | WHERE NESTED_ANY(items.qty > 1) | KEEP id, items.calc", List.of(List.of("a", List.of(3L, 4L))));
     }
 
-    public void testRuntimeFieldIsUnknownWithoutNestedExpandOrNestedAny() {
+    public void testRuntimeFieldIsAColumnWithoutNestedExpandOrNestedAny() {
         createIndex("rt", RUNTIME_FROM_SOURCE, randomBoolean());
-        VerificationException e = expectThrows(VerificationException.class, () -> run("FROM rt | KEEP id, items.calc").close());
-        assertThat(e.getMessage(), containsString("Unknown column [items.calc]"));
+        assertRows("FROM rt | KEEP id, items.calc", List.of(List.of("a", List.of(3L, 4L))));
+        try (var response = run("FROM rt")) {
+            assertThat(response.columns().stream().map(c -> c.name()).toList(), equalTo(List.of("id", "items.calc")));
+        }
     }
 
-    public void testRuntimeFieldIsNullWithoutNestedExpandOrNestedAnyWhereAnotherIndexMapsTheName() {
+    public void testRuntimeFieldAndAnObjectFieldOfTheSameNameAreBothReadWithoutNestedExpand() {
         createIndex("rt", RUNTIME_FROM_SOURCE, randomBoolean());
         createIndex("obj", OBJECT, false);
         assertRows(
             "FROM rt, obj METADATA _index | KEEP _index, items.calc | SORT _index",
-            List.of(List.of("obj", List.of(3L, 4L)), Arrays.asList("rt", null))
+            List.of(List.of("obj", List.of(3L, 4L)), List.of("rt", List.of(3L, 4L)))
         );
-        assertRows("FROM rt, obj METADATA _index | WHERE items.calc IS NULL | KEEP _index", List.of(List.of("rt")));
+        assertRows("FROM rt, obj | WHERE items.calc IS NULL | STATS n = COUNT(*)", List.of(List.of(0L)));
+    }
+
+    public void testRuntimeFieldWithoutNestedExpandIsNullInAnIndexWhereTheNameIsANestedChild() {
+        createRuntimeAndChildIndices();
+        assertRows(
+            "FROM rt, mp METADATA _index | KEEP _index, id, items.calc | SORT _index, id",
+            List.of(
+                Arrays.asList("mp", "a", null),
+                Arrays.asList("mp", "b", null),
+                List.of("rt", "a", List.of(3L, 4L)),
+                Arrays.asList("rt", "b", null)
+            )
+        );
+        assertRows(
+            "FROM rt, mp METADATA _index | WHERE items.calc IS NOT NULL | STATS n = COUNT(*) BY _index, id",
+            List.of(List.of(1L, "rt", "a"))
+        );
     }
 
     public void testRuntimeFieldBeforeTheExpansion() {

@@ -360,12 +360,12 @@ setup:
   - length: { values: 2 }
   - match: { values.0: [1, 5] }
   - match: { values.1: [2, 5] }
-  # The runtime field is a column of the parent before the command, and unknown in a query without NESTED_EXPAND or NESTED_ANY
+  # The runtime field is a column of the parent, with or without NESTED_EXPAND
   - do:
-      catch: /Unknown column \[items.calculated\]/
       esql.query:
         body:
           query: 'FROM ne_runtime | KEEP parent_value, items.calculated | LIMIT 10'
+  - match: { values: [[5, 5]] }
   - do:
       esql.query:
         body:

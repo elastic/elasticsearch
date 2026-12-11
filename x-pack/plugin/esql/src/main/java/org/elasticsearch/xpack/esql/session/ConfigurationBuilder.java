@@ -37,7 +37,6 @@ public class ConfigurationBuilder {
     private boolean allowPartialResults;
     private boolean explainOnly;
     private boolean flattenedKeys;
-    private boolean nestedScope;
     private Map<String, Map<String, Column>> tables;
     private long queryStartTimeNanos;
     private Map<String, String> viewQueries;
@@ -58,7 +57,6 @@ public class ConfigurationBuilder {
         allowPartialResults = configuration.allowPartialResults();
         explainOnly = configuration.explainOnly();
         flattenedKeys = configuration.flattenedKeys();
-        nestedScope = configuration.nestedScope();
         tables = configuration.tables();
         queryStartTimeNanos = configuration.queryStartTimeNanos();
         viewQueries = configuration.viewQueries();
@@ -134,11 +132,6 @@ public class ConfigurationBuilder {
         return this;
     }
 
-    public ConfigurationBuilder nestedScope(boolean nestedScope) {
-        this.nestedScope = nestedScope;
-        return this;
-    }
-
     public ConfigurationBuilder tables(Map<String, Map<String, Column>> tables) {
         this.tables = tables;
         return this;
@@ -184,8 +177,7 @@ public class ConfigurationBuilder {
             resolvedSettings,
             viewQueries,
             explainOnly,
-            flattenedKeys,
-            nestedScope
+            flattenedKeys
         );
     }
 }

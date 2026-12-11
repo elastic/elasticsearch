@@ -416,8 +416,7 @@ public final class FetchService {
                     searchContext.getSearchExecutionContext(),
                     QueryWarnings.EMIT,
                     unmappedFieldNames,
-                    request.configuration().flattenedKeys(),
-                    request.configuration().nestedScope()
+                    request.configuration().flattenedKeys()
                 );
                 searchContext.addReleasable(executionContext::releaseQueryConstructionMemory);
                 // the request's reference, the first on the context. The search context closes once every reference is gone.

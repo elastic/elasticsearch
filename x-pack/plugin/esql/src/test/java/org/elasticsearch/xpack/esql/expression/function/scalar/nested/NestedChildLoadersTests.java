@@ -622,8 +622,9 @@ public class NestedChildLoadersTests extends ComputeTestCase {
         reader = ElasticsearchDirectoryReader.wrap(DirectoryReader.open(directory), new ShardId(mapperService.index(), 0));
         assertThat(reader.leaves().size(), equalTo(1));
         SearchExecutionContext context = mapperHelper.createSearchExecutionContext(mapperService, newSearcher(reader, false));
-        // Reads as a query that uses NESTED_EXPAND or NESTED_ANY does
-        context = new EsqlSearchExecutionContext(context, QueryWarnings.EMIT, Set.of(), flattenedKeys, true);
+        if (flattenedKeys) {
+            context = new EsqlSearchExecutionContext(context, QueryWarnings.EMIT, Set.of(), true);
+        }
         shard = new EsPhysicalOperationProviders.DefaultShardContext(0, new NoOpReleasable(), context, AliasFilter.EMPTY);
     }
 

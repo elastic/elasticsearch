@@ -943,7 +943,7 @@ public class SearchContextStatsTests extends MapperServiceTestCase {
         }
     }
 
-    public void testRuntimeFieldNamedUnderANestedFieldIsExtractableOnlyInNestedScope() throws IOException {
+    public void testRuntimeFieldNamedUnderANestedFieldIsExtractable() throws IOException {
         final MapperService mapper = createMapperService("""
             { "doc": {
                 "runtime": { "item.calc": { "type": "long" } },
@@ -959,15 +959,10 @@ public class SearchContextStatsTests extends MapperServiceTestCase {
             reader = writer.getReader();
         }
         try {
-            SearchExecutionContext base = createSearchExecutionContext(mapper, newSearcher(reader));
-            SearchExecutionContext nested = new EsqlSearchExecutionContext(base, QueryWarnings.EMIT, Set.of(), false, true);
-            SearchExecutionContext ordinary = new EsqlSearchExecutionContext(base, QueryWarnings.EMIT, Set.of(), false, false);
-            assertThat(SearchContextStats.isExtractableMappedField(nested, "item.calc"), is(true));
-            assertThat(SearchContextStats.isExtractableMappedField(nested, "item.value"), is(false));
-            assertThat(SearchContextStats.from(List.of(nested)).exists(new FieldAttribute.FieldName("item.calc")), is(true));
-            assertThat(SearchContextStats.isExtractableMappedField(ordinary, "item.calc"), is(false));
-            assertThat(SearchContextStats.isExtractableMappedField(base, "item.calc"), is(false));
-            assertThat(SearchContextStats.from(List.of(ordinary)).exists(new FieldAttribute.FieldName("item.calc")), is(false));
+            SearchExecutionContext context = createSearchExecutionContext(mapper, newSearcher(reader));
+            assertThat(SearchContextStats.isExtractableMappedField(context, "item.calc"), is(true));
+            assertThat(SearchContextStats.isExtractableMappedField(context, "item.value"), is(false));
+            assertThat(SearchContextStats.from(List.of(context)).exists(new FieldAttribute.FieldName("item.calc")), is(true));
         } finally {
             IOUtils.close(reader, mapper, dir);
         }

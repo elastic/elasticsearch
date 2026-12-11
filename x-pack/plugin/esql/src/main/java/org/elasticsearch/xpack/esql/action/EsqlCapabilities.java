@@ -5211,8 +5211,8 @@ public class EsqlCapabilities {
         NESTED_EXPAND(Build.current().isSnapshot()),
 
         /**
-         * A runtime field named under a nested path is a column of the parent in a query that uses {@code NESTED_EXPAND} or
-         * {@code NESTED_ANY}: {@code NESTED_EXPAND} repeats it on each child row and {@code NESTED_ANY} rejects it.
+         * A runtime field named under a nested path is a column of the parent in every query: {@code NESTED_EXPAND} repeats it on
+         * each child row and {@code NESTED_ANY} rejects it.
          */
         NESTED_RUNTIME_FIELDS(NESTED_EXPAND.isEnabled()),
 

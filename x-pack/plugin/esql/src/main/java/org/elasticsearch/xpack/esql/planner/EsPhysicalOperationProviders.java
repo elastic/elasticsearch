@@ -229,12 +229,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         }
 
         public boolean isExtractableMappedField(String name) {
-            return isMappedField(name) && (mappingLookup().nestedLookup().hasNestedParent(name) == false || readsRuntimeParentColumn(name));
-        }
-
-        /** Whether this shard reads {@code name}, a runtime field it names under a nested object, as a column of the parent documents. */
-        protected boolean readsRuntimeParentColumn(String name) {
-            return false;
+            // A runtime field is defined at the root of the mapping, so one named under a nested object is a column of the parent documents
+            return isMappedField(name)
+                && (mappingLookup().nestedLookup().hasNestedParent(name) == false || mappingLookup().isRuntimeField(name));
         }
     }
 
@@ -960,11 +957,6 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         /** Whether this shard reads the field {@code name} from {@code _source}, as it maps no field and keeps no key of that name. */
         boolean readsFromSource(String name) {
             return ctx instanceof EsqlSearchExecutionContext esql && esql.readsFromSource(name);
-        }
-
-        @Override
-        protected boolean readsRuntimeParentColumn(String name) {
-            return ctx instanceof EsqlSearchExecutionContext esql && esql.readsRuntimeParentColumn(name);
         }
 
         /** Whether this shard reads the field {@code name} as the key of a {@code flattened} field, a {@code keyword}. */

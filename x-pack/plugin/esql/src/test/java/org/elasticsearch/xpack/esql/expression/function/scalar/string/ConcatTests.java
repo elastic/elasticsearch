@@ -11,9 +11,10 @@ import com.carrotsearch.randomizedtesting.annotations.Name;
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
-import org.elasticsearch.xpack.esql.EsqlClientException;
+import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -30,7 +31,9 @@ import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
 import static org.elasticsearch.compute.data.BlockUtils.toJavaObject;
+import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.is;
 
 public class ConcatTests extends AbstractScalarFunctionTestCase {
@@ -141,7 +144,7 @@ public class ConcatTests extends AbstractScalarFunctionTestCase {
         Expression expression = build(testCase.getSource(), mix);
 
         int totalLength = testDataLength();
-        if (totalLength >= Concat.MAX_CONCAT_LENGTH || rarely()) {
+        if (totalLength > Concat.MAX_CONCAT_LENGTH || rarely()) {
             boolean hasNulls = mix.stream().anyMatch(x -> x instanceof Literal l && l.value() == null)
                 || fieldValues.stream().anyMatch(Objects::isNull);
             if (hasNulls == false) {
@@ -156,15 +159,30 @@ public class ConcatTests extends AbstractScalarFunctionTestCase {
     }
 
     private void testOversized(int totalLen, List<Expression> mix, List<Object> fieldValues) {
-        for (int len; totalLen < Concat.MAX_CONCAT_LENGTH; totalLen += len) {
-            len = randomIntBetween(1, (int) Concat.MAX_CONCAT_LENGTH);
-            mix.add(new Literal(Source.EMPTY, new BytesRef(randomAlphaOfLength(len)), DataType.KEYWORD));
+        if (totalLen <= Concat.MAX_CONCAT_LENGTH) {
+            // Pad to one byte over the limit. ConcatStaticTests covers a result of exactly the limit.
+            int padding = (int) Concat.MAX_CONCAT_LENGTH + 1 - totalLen;
+            mix.add(new Literal(Source.EMPTY, new BytesRef(randomAlphaOfLength(padding)), DataType.KEYWORD));
         }
         Expression expression = build(testCase.getSource(), mix);
-        Exception e = expectThrows(EsqlClientException.class, () -> {
-            try (ExpressionEvaluator eval = evaluator(expression).get(driverContext()); Block block = eval.eval(row(fieldValues))) {}
-        });
-        assertThat(e.getMessage(), is("concatenating more than [1048576] bytes is not supported"));
+        // Not driverContext(): the base class fails the test if one of those ends with warnings
+        List<CircuitBreaker> breakers = new ArrayList<>();
+        DriverContext context = driverContext(breakers);
+        try (ExpressionEvaluator eval = evaluator(expression).get(context); Block block = eval.eval(row(fieldValues))) {
+            assertThat(block.isNull(0), is(true));
+        }
+        context.finish();
+        String warning = "java.lang.IllegalArgumentException: concatenating more than [1048576] bytes is not supported";
+        if (expression.foldable()) {
+            // evaluator() folds a CONCAT of constants, and folding reports warnings as response headers
+            assertWarnings(
+                "Line 1:1: evaluation of [source] failed, treating result as null. Only first 20 failures recorded.",
+                "Line 1:1: " + warning
+            );
+        } else {
+            assertThat(context.warnings(), hasItem(endsWith(warning)));
+        }
+        assertThat(breakers.get(0).getUsed(), equalTo(0L));
     }
 
     private int testDataLength() {

@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.util.List;
 import java.util.Set;
@@ -181,6 +182,24 @@ public class ExternalSchemaTests extends ESTestCase {
         ExternalSchema filtered = ExternalSchema.dataAttributesOf(attributes, Set.of("does_not_exist"));
         assertEquals(2, filtered.size());
         assertEquals(Set.of("a", "b"), filtered.names());
+    }
+
+    public void testFieldsOfKeepsNameTypeNullabilityAndOrder() {
+        List<Attribute> attributes = List.of(
+            new ReferenceAttribute(Source.EMPTY, null, "z", DataType.KEYWORD, Nullability.TRUE, null, false),
+            new ReferenceAttribute(Source.EMPTY, null, "a", DataType.LONG, Nullability.FALSE, null, false)
+        );
+        assertEquals(
+            List.of(DatasetField.value("z", DataType.KEYWORD, true), DatasetField.value("a", DataType.LONG, false)),
+            ExternalSchema.fieldsOf(attributes)
+        );
+        assertEquals(List.of(), ExternalSchema.fieldsOf(List.of()));
+    }
+
+    /** An attribute without a nullability becomes a nullable field. */
+    public void testFieldsOfMissingNullabilityIsNullable() {
+        Attribute attribute = new ReferenceAttribute(Source.EMPTY, null, "a", DataType.LONG, null, null, false);
+        assertEquals(List.of(DatasetField.value("a", DataType.LONG, true)), ExternalSchema.fieldsOf(List.of(attribute)));
     }
 
     private static ExternalSchema schema(String... names) {

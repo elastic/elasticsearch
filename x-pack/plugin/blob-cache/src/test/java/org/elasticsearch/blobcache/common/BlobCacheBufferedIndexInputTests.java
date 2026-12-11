@@ -111,7 +111,7 @@ public class BlobCacheBufferedIndexInputTests extends ESTestCase {
         input.failAfterBytes = between(1, bufferSize - 1);
         expectThrows(SimulatedReadFailure.class, input::readByte);
         assertThat(input.getFilePointer(), equalTo(0L));
-        assertBytesRead(input, data, bufferSize, smallReadSize);
+        assertReadBytesMatch(input, data, bufferSize, smallReadSize);
 
         // a large read fails partway
         final var otherInput = new PositionTrackingInput(data);
@@ -120,10 +120,23 @@ public class BlobCacheBufferedIndexInputTests extends ESTestCase {
         expectThrows(SimulatedReadFailure.class, () -> otherInput.readBytes(new byte[largeReadSize], 0, largeReadSize));
         // the remaining buffered bytes were served, the failed read started after them
         assertThat(otherInput.getFilePointer(), equalTo((long) bufferSize));
-        assertBytesRead(otherInput, data, largeReadSize, largeReadSize);
+        assertReadBytesMatch(otherInput, data, largeReadSize, largeReadSize);
     }
 
-    private static void assertBytesRead(IndexInput input, byte[] data, int length, int chunkSize) throws IOException {
+    /**
+     * When {@code seekInternal} fails before the first read, nothing is buffered and the next read seeks again.
+     */
+    public void testReadAfterFailedSeekInternal() throws IOException {
+        final byte[] data = randomByteArrayOfLength(between(1, 4 * BlobCacheBufferedIndexInput.BUFFER_SIZE));
+        final var input = new PositionTrackingInput(data);
+        input.failNextSeek = true;
+        expectThrows(SimulatedReadFailure.class, input::readByte);
+        assertThat(input.getFilePointer(), equalTo(0L));
+        assertReadBytesMatch(input, data, data.length, between(1, BlobCacheBufferedIndexInput.BUFFER_SIZE - 1));
+    }
+
+    // reads chunkSize bytes at a time
+    private static void assertReadBytesMatch(IndexInput input, byte[] data, int length, int chunkSize) throws IOException {
         final int from = Math.toIntExact(input.getFilePointer());
         final byte[] read = new byte[length];
         for (int offset = 0; offset < length; offset += chunkSize) {
@@ -222,6 +235,7 @@ public class BlobCacheBufferedIndexInputTests extends ESTestCase {
         private final byte[] data;
         private long position;
         private int failAfterBytes = -1;
+        private boolean failNextSeek;
 
         PositionTrackingInput(byte[] data) {
             super("position tracking input", BlobCacheBufferedIndexInput.BUFFER_SIZE, data.length);
@@ -244,7 +258,11 @@ public class BlobCacheBufferedIndexInputTests extends ESTestCase {
         }
 
         @Override
-        protected void seekInternal(long pos) {
+        protected void seekInternal(long pos) throws IOException {
+            if (failNextSeek) {
+                failNextSeek = false;
+                throw new SimulatedReadFailure(pos);
+            }
             position = pos;
         }
 

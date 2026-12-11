@@ -112,6 +112,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.time.DateTimeException;
@@ -232,11 +233,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     static final long DEFAULT_ROW_GROUP_MACRO_SPLIT_TARGET_BYTES = 32L * 1024 * 1024;
 
     /**
-     * Bytes prefetched from the tail of a Parquet file by {@link #metadataAsync} to cover the footer
-     * in a single async read. The Parquet trailer is 8 bytes (4-byte little-endian footer length +
-     * 4-byte {@code PAR1} magic); footers for typical files fit comfortably within this window, so a
-     * single {@link StorageObject#readBytesAsync} suffices. When a footer exceeds this window a
-     * second exact-range read is issued (see {@link #metadataAsync}).
+     * Bytes prefetched from the tail of a Parquet file to cover the footer in a single read on both
+     * {@link #metadataAsync} and the synchronous {@link #readFooterFromStorage} path. The Parquet
+     * trailer is 8 bytes (4-byte little-endian footer length + 4-byte {@code PAR1} magic); footers
+     * for typical files fit comfortably within this window, so a single tail read suffices. When a
+     * footer exceeds this window a second exact-range read is issued.
      */
     static final int FOOTER_TAIL_PREFETCH_BYTES = 64 * 1024;
 
@@ -283,6 +284,10 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     /** Footer-only STATISTICS pass before dictionary/bloom preload, and groups where neither level is pre-warmed. */
     private static final List<RowGroupFilter.FilterLevel> ROW_GROUP_FILTER_LEVELS_STATISTICS_ONLY = List.of(
         RowGroupFilter.FilterLevel.STATISTICS
+    );
+
+    private static final List<RowGroupFilter.FilterLevel> ROW_GROUP_FILTER_LEVELS_BLOOM_ONLY = List.of(
+        RowGroupFilter.FilterLevel.BLOOMFILTER
     );
 
     /** Clears both footer caches held by this reader. Intended for test isolation only. */
@@ -1248,11 +1253,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             if (adapter.cacheKey() == null) {
                 // An unversioned object has no key to cache under, so its footer is always read from storage.
                 missed[0] = true;
-                footer = readUncachedFooter(adapter);
+                footer = readUncachedFooter(object, adapter);
             } else {
                 footer = parsedFooters.getOrLoad(adapter.cacheKey(), key -> {
                     missed[0] = true;
-                    return readFooterFromStorage(adapter);
+                    return readFooterFromStorage(object, adapter);
                 });
             }
             if (counters != null) {
@@ -1314,20 +1319,34 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         if (footerStart < magicLen || footerStart >= footerIndexPos) {
             throw new RuntimeException("corrupted file: the footer index is not within the file: " + footerStart);
         }
-        stream.seek(footerStart);
         FileDecryptionProperties decryption = options.getDecryptionProperties();
         InternalFileDecryptor decryptor = decryption == null ? null : new InternalFileDecryptor(decryption);
-        ByteBuffer footerBuffer = options.getAllocator().allocate(footerLen);
+        if (encrypted && decryptor == null) {
+            throw new ParquetCryptoRuntimeException("Trying to read file with encrypted footer. No keys available");
+        }
+        ByteBuffer allocatedFooterBuffer = null;
+        final ByteBuffer footerView;
+        if (inputFile instanceof TailBackedInputFile tailFile
+            && footerLen + (long) PARQUET_TRAILER_BYTES > ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE) {
+            footerView = tailFile.footerView(footerStart, footerLen);
+        } else {
+            stream.seek(footerStart);
+            allocatedFooterBuffer = options.getAllocator().allocate(footerLen);
+            try {
+                stream.readFully(allocatedFooterBuffer);
+            } catch (Throwable t) {
+                options.getAllocator().release(allocatedFooterBuffer);
+                throw t;
+            }
+            allocatedFooterBuffer.flip();
+            footerView = allocatedFooterBuffer;
+        }
         try {
-            stream.readFully(footerBuffer);
-            footerBuffer.flip();
-            ByteBufferInputStream in = ByteBufferInputStream.wrap(footerBuffer);
+            ByteBufferInputStream in = ByteBufferInputStream.wrap(footerView);
             ParsedParquetFooter.ExactnessCapturingConverter converter = new ParsedParquetFooter.ExactnessCapturingConverter(options);
             ParquetMetadata metadata;
             if (encrypted == false) {
                 metadata = converter.readParquetMetadata(in, options.getMetadataFilter(), decryptor, false, footerLen);
-            } else if (decryptor == null) {
-                throw new ParquetCryptoRuntimeException("Trying to read file with encrypted footer. No keys available");
             } else {
                 FileCryptoMetaData crypto = Util.readFileCryptoMetaData(in);
                 decryptor.setFileCryptoMetaData(crypto.getEncryption_algorithm(), true, crypto.getKey_metadata());
@@ -1335,37 +1354,140 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             }
             return new ParsedParquetFooter(metadata, converter.exactness());
         } finally {
-            options.getAllocator().release(footerBuffer);
+            if (allocatedFooterBuffer != null) {
+                options.getAllocator().release(allocatedFooterBuffer);
+            }
         }
     }
 
     /**
-     * Reads and parses the footer of {@code adapter} from storage, for a cache miss or an unversioned object. Always
-     * parses the full footer (no range filter) so the cached entry is reusable by any split. ParquetFileReader.open with
-     * a range only retains blocks whose midpoint falls in the range, which would make getFooter() unusable for other
-     * splits.
+     * Reads and parses the footer of {@code object} from storage, for a cache miss or an unversioned
+     * object. Always parses the full footer (no range filter) so the cached entry is reusable by any
+     * split. ParquetFileReader.open with a range only retains blocks whose midpoint falls in the
+     * range, which would make getFooter() unusable for other splits.
      *
-     * <p>The adapter stores the tail it reads here in the {@code FooterByteCache} when that read is admitted — a
-     * suffix read of an object larger than the adapter window, or the whole of an object that fits
-     * {@link #FOOTER_TAIL_PREFETCH_BYTES} — and a later parse of this key then reads no bytes while the entry
-     * lives. Between those two sizes the fill is whole-file but not admitted, so nothing is stored and the next
-     * parse reads again. A parsed hit reads nothing either way, so it never renews the byte entry; for a small
-     * object the optimized scan re-seeds it
-     * ({@link ParquetStorageObjectAdapter#refillWholeFileFooter}).
+     * <p>Consults {@link #footerBytes} first (when {@code adapter} has a key covering the whole file);
+     * on a miss, reads {@code [0, length)} directly when the file fits in {@code adapter}'s window
+     * ({@link ParquetStorageObjectAdapter#fitsInWindow()}, storing it in {@link #footerBytes} only
+     * when {@code length <= FOOTER_TAIL_PREFETCH_BYTES}, matching {@code wholeFileIsFooter}), or
+     * otherwise reads {@link #FOOTER_TAIL_PREFETCH_BYTES} from EOF (with a second exact read only
+     * when {@code footer + 8 > tail}) and stores the read bytes (or the exact {@code footer + 8}
+     * slice when the tail exceeds {@link FooterByteCache#maxEntryBytes()} and the exact footer fits)
+     * via {@link FooterByteCache#put}. Direct reads allocate through
+     * {@link ParquetIoWatermark#bufferFactory} so both the request breaker (with G1 region rounding)
+     * and the node-wide {@link #ioWatermark} hold and release the buffer across read and parse. A
+     * parsed hit reads nothing either way, so it never renews the byte entry; for a small object
+     * the optimized scan re-seeds it ({@link ParquetStorageObjectAdapter#refillWholeFileFooter}).
      */
-    private ParsedParquetFooter readFooterFromStorage(ParquetStorageObjectAdapter adapter) throws IOException {
-        // Note: this variant of readFooter doesn't close the stream.
-        try (SeekableInputStream stream = adapter.newStream()) {
-            // The async path's read cap, before anything is charged or parsed, so an oversized footer is
-            // the same 400 on both. A missing or corrupt trailer is left to readFooter, whose message names
-            // the file and what it found there.
-            int footerLength = declaredFooterLength(adapter, stream);
-            long footerRegion = (long) footerLength + PARQUET_TRAILER_BYTES;
-            if (footerLength > 0 && footerRegion <= adapter.getLength() && footerRegion > maxFooterReadBytes) {
+    private ParsedParquetFooter readFooterFromStorage(StorageObject object, ParquetStorageObjectAdapter adapter) throws IOException {
+        long length = adapter.getLength();
+        if (length < PARQUET_TRAILER_BYTES) {
+            return parseFooterForSync(object, length, new byte[0]);
+        }
+        FooterByteCache.Key cacheKey = adapter.cacheKey();
+        boolean cacheable = cacheKey != null && length == cacheKey.fileLength();
+
+        byte[] cached = cacheable ? footerBytes.get(cacheKey) : null;
+        boolean fromCache = cached != null && cached.length >= PARQUET_TRAILER_BYTES;
+        boolean fitsInWindow = adapter.fitsInWindow();
+        int tailLen = fitsInWindow ? (int) length : (int) Math.min(FOOTER_TAIL_PREFETCH_BYTES, length);
+
+        final long footerRegion;
+        try (DirectReadBuffer tailBuffer = fromCache ? null : readTailDirect(object, length - tailLen, tailLen)) {
+            byte[] availableTail = tailBuffer != null ? tailBuffer.buffer().array() : cached;
+            int footerLength = footerLengthFromTrailer(ByteBuffer.wrap(availableTail));
+            footerRegion = (long) footerLength + PARQUET_TRAILER_BYTES;
+            if (footerLength <= 0 || footerRegion > length) {
+                return parseFooterForSync(object, length, availableTail);
+            }
+            if (footerRegion > maxFooterReadBytes) {
                 throw new InvalidFooterException(footerOverReadCap(footerLength));
             }
-            try (Releasable parseCharge = chargeFooterParse(footerLength, adapter.getLength())) {
-                return readFooterKeepingExactness(adapter, readOptionsBuilder().build(), stream);
+            if (footerRegion <= availableTail.length) {
+                ParsedParquetFooter parsed = parseFooterForSync(object, length, availableTail);
+                if (cacheable && fromCache == false && (fitsInWindow == false || length <= FOOTER_TAIL_PREFETCH_BYTES)) {
+                    putFooterBytes(cacheKey, availableTail, (int) footerRegion);
+                }
+                return parsed;
+            }
+        }
+        return readExactAndParseFooter(object, length, cacheKey, cacheable, (int) footerRegion);
+    }
+
+    private void putFooterBytes(FooterByteCache.Key cacheKey, byte[] availableTail, int exactLen) {
+        long maxEntry = footerBytes.maxEntryBytes();
+        if (availableTail.length <= maxEntry) {
+            footerBytes.put(cacheKey, availableTail);
+        } else if (exactLen <= maxEntry) {
+            footerBytes.put(cacheKey, Arrays.copyOfRange(availableTail, availableTail.length - exactLen, availableTail.length));
+        }
+    }
+
+    private ParsedParquetFooter readExactAndParseFooter(
+        StorageObject object,
+        long length,
+        @Nullable FooterByteCache.Key cacheKey,
+        boolean cacheable,
+        int exactLen
+    ) throws IOException {
+        try (DirectReadBuffer exactBuffer = readTailDirect(object, length - exactLen, exactLen)) {
+            byte[] exactBytes = exactBuffer.buffer().array();
+            ParsedParquetFooter parsed = parseFooterForSync(object, length, exactBytes);
+            if (cacheable) {
+                footerBytes.put(cacheKey, exactBytes);
+            }
+            return parsed;
+        }
+    }
+
+    private ParsedParquetFooter parseFooterForSync(StorageObject object, long length, byte[] tailBytes) throws IOException {
+        try {
+            return parseFooterFromTail(object, length, tailBytes);
+        } catch (IllegalArgumentException e) {
+            throw new InvalidFooterException(e);
+        }
+    }
+
+    private DirectReadBuffer readTailDirect(StorageObject object, long position, int toRead) throws IOException {
+        DirectBufferFactory factory = ParquetIoWatermark.bufferFactory(blockFactory.breaker(), ioWatermark);
+        DirectReadBuffer tailBuffer = factory.allocateWritableWindow(toRead);
+        boolean transferred = false;
+        try {
+            ByteBuffer bb = tailBuffer.buffer();
+            if (bb.hasArray() == false || bb.arrayOffset() != 0 || bb.array().length != toRead) {
+                throw new IllegalStateException("Expected heap byte[] buffer of length [" + toRead + "]");
+            }
+            byte[] buf = bb.array();
+            try (InputStream in = object.newStream(position, toRead)) {
+                int totalRead = 0;
+                while (totalRead < toRead) {
+                    int chunk = Math.min(256 * 1024, toRead - totalRead);
+                    int n = in.read(buf, totalRead, chunk);
+                    if (n < 0) {
+                        break;
+                    }
+                    if (n == 0 && chunk > 0) {
+                        throw new IOException("InputStream.read returned 0 while " + chunk + " bytes were requested");
+                    }
+                    totalRead += n;
+                }
+                if (totalRead != toRead) {
+                    throw new IOException(
+                        "Unexpected end of stream while reading ["
+                            + toRead
+                            + "] bytes at position ["
+                            + position
+                            + "]: read ["
+                            + totalRead
+                            + "]"
+                    );
+                }
+            }
+            transferred = true;
+            return tailBuffer;
+        } finally {
+            if (transferred == false) {
+                tailBuffer.close();
             }
         }
     }
@@ -1374,9 +1496,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * The uncached counterpart of {@link ParsedFooterCache#getOrLoad}. Failures are wrapped in an
      * {@link ExecutionException} so the caller maps them exactly as it maps a failed cache load.
      */
-    private ParsedParquetFooter readUncachedFooter(ParquetStorageObjectAdapter adapter) throws ExecutionException {
+    private ParsedParquetFooter readUncachedFooter(StorageObject object, ParquetStorageObjectAdapter adapter) throws ExecutionException {
         try {
-            return readFooterFromStorage(adapter);
+            return readFooterFromStorage(object, adapter);
         } catch (IOException | RuntimeException e) {
             throw new ExecutionException(e);
         }
@@ -1870,27 +1992,35 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
 
     /**
      * Parses a Parquet {@link ParquetMetadata} footer from an in-memory suffix of the file
-     * ({@code tailBytes} covering {@code [length - tailBytes.length, length)}). The flight
-     * publishes into {@link #parsedFooters} after this parse and integrity check succeed.
+     * ({@code tailBytes} covering {@code [length - tailBytes.length, length)}) and runs
+     * {@link #validateFooterIntegrity} before async flight publication into {@link #parsedFooters}.
      * Malformed footers surface as the same invalid-Parquet {@link IllegalArgumentException}
      * the synchronous path produces. {@link CircuitBreakingException} and other
      * {@link ElasticsearchException}s pass through.
      */
     private ParsedParquetFooter parseParsedFooterFromTail(StorageObject object, long length, byte[] tailBytes) throws IOException {
-        TailBackedInputFile inputFile = new TailBackedInputFile(length, tailBytes);
+        ParsedParquetFooter footer = parseFooterFromTail(object, length, tailBytes);
+        validateFooterIntegrity(footer.metadata().getFileMetaData().getSchema(), footer.metadata().getBlocks());
+        return footer;
+    }
+
+    /**
+     * Parses a Parquet {@link ParquetMetadata} footer from an in-memory suffix of the file
+     * ({@code tailBytes} covering {@code [length - tailBytes.length, length)}) without running
+     * {@link #validateFooterIntegrity}, preserving the synchronous parse/validation boundary.
+     */
+    private ParsedParquetFooter parseFooterFromTail(StorageObject object, long length, byte[] tailBytes) throws IOException {
+        TailBackedInputFile inputFile = new TailBackedInputFile(safeObjectName(object.path()), length, tailBytes);
         ParquetReadOptions options = readOptionsBuilder().build();
         try (
             SeekableInputStream stream = inputFile.newStream();
             Releasable parseCharge = chargeFooterParse(footerLengthFromTrailer(ByteBuffer.wrap(tailBytes)), length)
         ) {
-            ParsedParquetFooter footer;
             try {
-                footer = readFooterKeepingExactness(inputFile, options, stream);
+                return readFooterKeepingExactness(inputFile, options, stream);
             } catch (RuntimeException e) {
                 throw rethrowStructuralFooterFailure(e);
             }
-            validateFooterIntegrity(footer.metadata().getFileMetaData().getSchema(), footer.metadata().getBlocks());
-            return footer;
         }
     }
 
@@ -1901,10 +2031,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * read below that throws, which for a footer-only parse never happens.
      */
     private static final class TailBackedInputFile implements org.apache.parquet.io.InputFile {
+        private final String objectName;
         private final long fileLength;
         private final byte[] tail;
 
-        TailBackedInputFile(long fileLength, byte[] tail) {
+        TailBackedInputFile(String objectName, long fileLength, byte[] tail) {
+            this.objectName = objectName;
             this.fileLength = fileLength;
             this.tail = tail;
         }
@@ -1915,8 +2047,22 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
 
         @Override
+        public String toString() {
+            return objectName;
+        }
+
+        @Override
         public SeekableInputStream newStream() {
             return new TailBackedSeekableInputStream(fileLength - tail.length, tail);
+        }
+
+        ByteBuffer footerView(long footerStart, int footerLen) throws IOException {
+            long tailStart = fileLength - tail.length;
+            long rel = footerStart - tailStart;
+            if (rel < 0 || rel + footerLen > tail.length) {
+                throw new IOException("Parquet footer read at " + footerStart + " outside prefetched tail of length " + tail.length);
+            }
+            return ByteBuffer.wrap(tail, (int) rel, footerLen).slice();
         }
     }
 
@@ -2045,18 +2191,6 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return () -> breaker.addWithoutBreaking(-bytes);
     }
 
-    /** Reads the trailer through {@code stream} for the declared footer length; {@code -1} when it is unusable. */
-    private static int declaredFooterLength(ParquetStorageObjectAdapter adapter, SeekableInputStream stream) throws IOException {
-        long length = adapter.getLength();
-        if (length < PARQUET_TRAILER_BYTES) {
-            return -1;
-        }
-        byte[] trailer = new byte[PARQUET_TRAILER_BYTES];
-        stream.seek(length - PARQUET_TRAILER_BYTES);
-        stream.readFully(trailer);
-        return footerLengthFromTrailer(ByteBuffer.wrap(trailer));
-    }
-
     /**
      * Reads the Parquet footer length from a buffer that ends at the file's final byte, i.e. the
      * last 8 readable bytes are the trailer {@code [footerLength:int32-le][PAR1]}. Returns {@code -1}
@@ -2136,10 +2270,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         MessageType parquetSchema,
         ParsedParquetFooter.BoundExactness exactness
     ) {
-        if (rowGroups.isEmpty()) {
-            return null;
-        }
-
+        // No row groups is a real row count of 0, not a missing footer.
         long totalRows = 0;
         long totalSize = 0;
         Map<String, long[]> nullCounts = new HashMap<>();
@@ -3351,6 +3482,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         // ParquetStorageObjectAdapter#refillWholeFileFooter for why nothing else on this path would.
         adapter.refillWholeFileFooter();
         List<BlockMetaData> blocks = reader.getRowGroups();
+        boolean[] statsSurvivors = null;
         boolean[] dictUseful = null;
         boolean[] bloomUseful = null;
         List<Set<String>> dictionaryColumns = null;
@@ -3366,7 +3498,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             && predicateColumnPaths != null
             && filterPredicate != null
             && skipFilterLevelUsefulness == false) {
-            boolean[] statsSurvivors = new boolean[blocks.size()];
+            statsSurvivors = new boolean[blocks.size()];
             markSurvivors(blocks, filterRowGroups(ROW_GROUP_FILTER_LEVELS_STATISTICS_ONLY, recordFilter, blocks, reader), statsSurvivors);
             dictUseful = new boolean[blocks.size()];
             bloomUseful = new boolean[blocks.size()];
@@ -3401,6 +3533,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     recordFilter,
                     filterPredicate,
                     predicateColumnPaths,
+                    statsSurvivors,
                     dictionaryColumns,
                     preloadedMetadata.preWarmedChunks(),
                     fileLocation,
@@ -3651,7 +3784,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * Computes the per-row-group survival flag using parquet-mr's {@link RowGroupFilter}, which
      * applies row-group level statistics, dictionary, and bloom filters (in that order). Page-level
      * column-index filtering is intentionally excluded — the optimized iterator handles that itself
-     * via the {@link RowRanges} path. Returns {@code null} when no filter is set.
+     * via the {@link RowRanges} path. Returns {@code null} when no filter is set. When
+     * {@code statsSurvivors} is given, STATISTICS is not evaluated again here.
      * <p>
      * BLOOMFILTER runs only when every bloom page it would read was pre-warmed (see
      * {@link #bloomFilterLevelApplies}). parquet-mr reads those pages through the reader's
@@ -3671,15 +3805,18 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      *
      * @param predicateColumnPaths dot-string paths of the pushed predicate's columns, or {@code null}
      *                             on the legacy {@code FilterPredicateCompat} path
+     * @param statsSurvivors       groups that survived the footer STATISTICS pass already run at open, or
+     *                             {@code null} to run STATISTICS here
      * @param dictionaryColumns    per-row-group probe columns, or {@code null} to select them here
      * @param preWarmedChunks      {@link PreloadedRowGroupMetadata#preWarmedChunks()} for this file
      */
-    private static boolean[] computeSurvivingRowGroups(
+    static boolean[] computeSurvivingRowGroups(
         ParquetFileReader reader,
         List<BlockMetaData> blocks,
         FilterCompat.Filter recordFilter,
         @Nullable FilterPredicate filterPredicate,
         @Nullable Set<String> predicateColumnPaths,
+        @Nullable boolean[] statsSurvivors,
         @Nullable List<Set<String>> dictionaryColumns,
         NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> preWarmedChunks,
         String fileLocation,
@@ -3701,20 +3838,38 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
         // Statistics and bloom still go through RowGroupFilter. Dictionary probing is separate so a
         // range column is not fetched or decoded just because another column can prune.
-        List<BlockMetaData> withBloom = new ArrayList<>(blocks.size());
-        List<BlockMetaData> statsOnly = new ArrayList<>();
-        for (BlockMetaData block : blocks) {
-            boolean bloom = predicateColumnPaths == null || bloomFilterLevelApplies(block, predicateColumnPaths, preWarmedChunks);
-            if (bloom) {
-                withBloom.add(block);
-            } else {
-                statsOnly.add(block);
-            }
-        }
         boolean[] flags = new boolean[blocks.size()];
-        markSurvivors(blocks, filterRowGroups(ROW_GROUP_FILTER_LEVELS_WITHOUT_DICTIONARY, recordFilter, withBloom, reader), flags);
-        markSurvivors(blocks, filterRowGroups(ROW_GROUP_FILTER_LEVELS_STATISTICS_ONLY, recordFilter, statsOnly, reader), flags);
-        int bloomSkipped = statsOnly.size();
+        int bloomSkipped = 0;
+        if (statsSurvivors != null) {
+            assert predicateColumnPaths != null : "statistics survivors are only seeded on the pushed-predicate path";
+            List<BlockMetaData> bloomCandidates = new ArrayList<>(blocks.size());
+            for (int i = 0; i < blocks.size(); i++) {
+                if (statsSurvivors[i] == false) {
+                    continue;
+                }
+                BlockMetaData block = blocks.get(i);
+                if (bloomFilterLevelApplies(block, predicateColumnPaths, preWarmedChunks)) {
+                    bloomCandidates.add(block);
+                } else {
+                    flags[i] = true;
+                    bloomSkipped++;
+                }
+            }
+            markSurvivors(blocks, filterRowGroups(ROW_GROUP_FILTER_LEVELS_BLOOM_ONLY, recordFilter, bloomCandidates, reader), flags);
+        } else {
+            List<BlockMetaData> withBloom = new ArrayList<>(blocks.size());
+            List<BlockMetaData> statsOnly = new ArrayList<>();
+            for (BlockMetaData block : blocks) {
+                if (predicateColumnPaths == null || bloomFilterLevelApplies(block, predicateColumnPaths, preWarmedChunks)) {
+                    withBloom.add(block);
+                } else {
+                    statsOnly.add(block);
+                }
+            }
+            markSurvivors(blocks, filterRowGroups(ROW_GROUP_FILTER_LEVELS_WITHOUT_DICTIONARY, recordFilter, withBloom, reader), flags);
+            markSurvivors(blocks, filterRowGroups(ROW_GROUP_FILTER_LEVELS_STATISTICS_ONLY, recordFilter, statsOnly, reader), flags);
+            bloomSkipped = statsOnly.size();
+        }
         // Legacy FilterPredicateCompat has no pre-warm and is allowed the synchronous dictionary read.
         boolean allowSyncDictionaryRead = predicateColumnPaths == null;
         int dictionarySkipped = 0;

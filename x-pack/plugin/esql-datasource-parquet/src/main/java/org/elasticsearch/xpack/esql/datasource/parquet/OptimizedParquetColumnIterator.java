@@ -1913,7 +1913,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * {@code columnNamesOf} without preserving that contract.
      */
     private static List<EvalStage> buildEvalStages(
-        List<Attribute> attributes,
+        List<DatasetField> attributes,
         ColumnInfo[] columnInfos,
         boolean[] isPredicateColumn,
         ParquetPushedExpressions pushed

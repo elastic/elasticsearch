@@ -593,9 +593,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         this.rowDropHelper = sharedErrorBudget != null
             ? ColumnarRowDropHelper.forSharedBudget(sharedErrorBudget)
             : ColumnarRowDropHelper.forPolicy(errorPolicy, fileLocation);
-        // Gate staging off under skip_row (rowDropHelper != null): PR0 (#3002) arms rowDropHelper
-        // in source coordinates on Phase 1, and PageColumnReader#readBatchFiltered requires
-        // castSurvivors == false || failedPositionSink == null.
+        // Staged scalar casts report failures in compacted survivor coordinates.
+        // Keep staging disabled for skip_row, which needs failed positions in source coordinates.
         if (rowDropHelper == null && pushedExpressions != null && pushedExpressions.expressions().size() > 1) {
             this.evalStages = buildEvalStages(attributes, columnInfos, isPredicateColumn, pushedExpressions);
         } else {

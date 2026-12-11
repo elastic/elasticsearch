@@ -8371,7 +8371,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * Staged late-mat (Test 1): when a cast predicate ({@code x >= 40}) precedes a non-cast
+     * Staged late-mat: when a cast predicate ({@code x >= 40}) precedes a non-cast
      * predicate ({@code keep == 1}), Stage 0 evaluates {@code keep == 1} first and rejects the
      * bad row before Stage 1 casts {@code x}, so {@code fail_fast} succeeds with zero warnings.
      */
@@ -8393,7 +8393,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * Staged late-mat (Test 2): under {@code null_field} only surviving rows of Stage 0 are cast
+     * Staged late-mat: under {@code null_field} only surviving rows of Stage 0 are cast
      * for a Stage-1 cast predicate; rejected {@code "bad"} produces no warning while surviving
      * {@code "nope"} warns once and is filtered out by {@code x >= 40}.
      */
@@ -8418,7 +8418,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * Staged late-mat (Test 3, single-phase): single row group and single page spanning two
+     * Staged late-mat (single-phase): single row group and single page spanning two
      * batches, where batch 0 has {@code keep = 1} and batch 1 is all {@code keep = 0} with
      * {@code x = "bad"}. Stats min/max {@code [0, 1]} cannot prune, so Stage 0 must skip casting
      * batch 1 entirely under {@code fail_fast}.
@@ -8444,7 +8444,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * Staged late-mat (Test 4): two cast predicate columns ({@code x} declared {@code long},
+     * Staged late-mat: two cast predicate columns ({@code x} declared {@code long},
      * {@code y} declared {@code double}) narrow sequentially in separate cast stages so {@code x}
      * rejects row 1 before {@code y} is cast.
      */
@@ -8496,7 +8496,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * Staged late-mat (Test 7): {@code NOT} and {@code IS NULL} over a cast predicate column run
+     * Staged late-mat: {@code NOT} and {@code IS NULL} over a cast predicate column run
      * after Stage 0 rejects rows and evaluate on cast values.
      */
     public void testStagedNotAndIsNullOnCastPredicateColumn() throws Exception {
@@ -8574,7 +8574,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * Staged late-mat (Test 8, single-phase): fused {@code STRING_PARSE} ({@code BINARY UTF8}
+     * Staged late-mat (single-phase): fused {@code STRING_PARSE} ({@code BINARY UTF8}
      * declared {@code datetime}) uses {@code readSurvivors -> readBatchSparse} in Stage 1 so
      * {@code fail_fast} ignores unparseable values on Stage-0 rejected rows.
      */
@@ -8612,7 +8612,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * Staged late-mat (Test 10): soundness &amp; LIST guards — a surviving bad value still throws
+     * Staged late-mat: soundness &amp; LIST guards — a surviving bad value still throws
      * {@code fail_fast}, a {@code LIST} cast column stays eager in Stage 0, and {@code skip_row}
      * disables staging cleanly.
      */

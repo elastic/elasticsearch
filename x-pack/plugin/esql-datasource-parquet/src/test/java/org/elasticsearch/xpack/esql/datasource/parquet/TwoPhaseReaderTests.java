@@ -2048,7 +2048,7 @@ public class TwoPhaseReaderTests extends ESTestCase {
     }
 
     /**
-     * Staged late-mat (Test 5): composition alignment {@code stage0Positions[stage1Positions[j]]}
+     * Staged late-mat: composition alignment {@code stage0Positions[stage1Positions[j]]}
      * on non-contiguous Stage-0 survivors across non-zero {@code rowsConsumedSoFar} batches inside
      * an oversized 3-RG fixture, verified row-by-row via both {@code label} and {@code _rowPosition}
      * in single-phase and two-phase.
@@ -2142,7 +2142,7 @@ public class TwoPhaseReaderTests extends ESTestCase {
     }
 
     /**
-     * Staged late-mat (Test 6): a Stage-1 mixed conjunct reading a Stage-0 dictionary-encoded
+     * Staged late-mat: a Stage-1 mixed conjunct reading a Stage-0 dictionary-encoded
      * column ({@code flag == 1 AND keep != "drop" AND (keep == "vip" OR x >= 40)}) evaluates against
      * the compacted Stage-0 ordinal block in single-phase and two-phase.
      */
@@ -2229,7 +2229,7 @@ public class TwoPhaseReaderTests extends ESTestCase {
     }
 
     /**
-     * Staged late-mat (Test 8, two-phase): fused {@code STRING_PARSE} ({@code BINARY UTF8} declared
+     * Staged late-mat (two-phase): fused {@code STRING_PARSE} ({@code BINARY UTF8} declared
      * {@code datetime}) uses {@code readSurvivors -> readBatchSparse} in two-phase so
      * {@code fail_fast} ignores unparseable rows in rejected batches/row groups and saves Phase-2 I/O.
      */
@@ -2268,7 +2268,7 @@ public class TwoPhaseReaderTests extends ESTestCase {
     }
 
     /**
-     * Staged late-mat (Test 9): rejects RG 0 in Phase 1 before RG 1 throws in Stage 1 after
+     * Staged late-mat: rejects RG 0 in Phase 1 before RG 1 throws in Stage 1 after
      * Batch 0 entered {@code predicateBatches} and Stage 0 compacted Batch 1's blocks; asserts
      * {@code twoPhaseRowGroupsAllFiltered() == 1} and {@code breaker.getUsed() == 0}.
      */
@@ -2337,13 +2337,13 @@ public class TwoPhaseReaderTests extends ESTestCase {
     }
 
     /**
-     * Regression for staged predicate reordering on top of #3003:
+     * Regression for staged predicate reordering with a column-valued {@code IN}:
      * {@code x >= 40 AND ((keep == 1 AND b IN ("target", c)) OR tag == "yes")} with {@code x}
      * declared {@code LONG} over strings and {@code keep}, {@code b}, {@code c}, {@code tag}
-     * native. Without #3003, staging runs the {@code OR} in Stage 0 before {@code x >= 40} rejects
-     * the batch and throws {@code Expected literal} on {@code c}; with #3003, non-literal
-     * {@code IN} is declined under {@code RECHECK} so rejected batches return 0 rows and matching
-     * {@code b = c} rows survive.
+     * native. A staged compound {@code OR} can reach the column-valued {@code IN} before the
+     * cast predicate rejects rows; treat the unsupported {@code IN} as unconstrained for the
+     * reader under {@code RECHECK} and retain the engine recheck so rejected batches return 0 rows
+     * and matching {@code b = c} rows survive.
      */
     public void testStagedCompoundOrWithNestedAndColumnValuedInDoesNotThrow() throws Exception {
         MessageType schema = Types.buildMessage()
@@ -2368,8 +2368,8 @@ public class TwoPhaseReaderTests extends ESTestCase {
             .named("label")
             .named("staged_compound_in_schema");
 
-        // Batch 0..8 (RG 0 & RG 1 prefix): all x = "10" with keep = 1 (previously short-circuited on
-        // main, failed in Stage 0 without #3003). Row 4501 (RG 1): matches via x = "50", keep = 1, b = c.
+        // Batch 0..8 (RG 0 & RG 1 prefix): all x = "10" with keep = 1 (previously short-circuited,
+        // and would fail in Stage 0 if column-valued IN were pushed). Row 4501 (RG 1): matches via x = "50", keep = 1, b = c.
         byte[] data = buildThreeRgStagedFixture(schema, 9_000, 3_000, 500, null, i -> {
             Group g = new SimpleGroupFactory(schema).newGroup();
             g.add("id", (long) i);

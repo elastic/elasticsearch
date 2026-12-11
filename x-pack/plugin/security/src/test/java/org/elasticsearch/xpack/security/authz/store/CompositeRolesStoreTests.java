@@ -571,7 +571,7 @@ public class CompositeRolesStoreTests extends ESTestCase {
         );
     }
 
-    /** The store completes subscribers of a pending lookup on the generic pool. Running it inline keeps tests that don't target that synchronous. */
+    /** The store completes pending lookup subscribers on the generic pool. Running it inline keeps other tests synchronous. */
     private static ThreadPool threadPoolWithInlineGenericExecutor() {
         final ThreadPool threadPool = mock(ThreadPool.class);
         when(threadPool.generic()).thenReturn(EsExecutors.DIRECT_EXECUTOR_SERVICE);

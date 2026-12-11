@@ -178,4 +178,20 @@ public class SageMakerElasticTextEmbeddingServiceSettingsTests extends Inference
             elementType
         );
     }
+
+    @Override
+    protected ElasticTextEmbeddingPayload.ApiServiceSettings mutateInstance(ElasticTextEmbeddingPayload.ApiServiceSettings instance) {
+        var dimensions = instance.dimensions();
+        var dimensionsSetByUser = instance.dimensionsSetByUser();
+        var similarity = instance.similarity();
+        var elementType = instance.elementType();
+        switch (randomInt(3)) {
+            case 0 -> dimensions = randomValueOtherThan(dimensions, () -> randomIntBetween(1, 100));
+            case 1 -> dimensionsSetByUser = dimensionsSetByUser == false;
+            case 2 -> similarity = randomValueOtherThan(similarity, () -> randomFrom(SimilarityMeasure.values()));
+            case 3 -> elementType = randomValueOtherThan(elementType, () -> randomFrom(DenseVectorFieldMapper.ElementType.values()));
+            default -> throw new AssertionError("Illegal randomisation branch");
+        }
+        return new ElasticTextEmbeddingPayload.ApiServiceSettings(dimensions, dimensionsSetByUser, similarity, elementType);
+    }
 }

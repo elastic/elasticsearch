@@ -35,4 +35,9 @@ public class SageMakerOpenAiTaskSettingsTests extends InferenceSettingsTestCase<
     static SageMakerOpenAiTaskSettings randomApiTaskSettings() {
         return new SageMakerOpenAiTaskSettings(randomOptionalString());
     }
+
+    @Override
+    protected SageMakerOpenAiTaskSettings mutateInstance(SageMakerOpenAiTaskSettings instance) {
+        return new SageMakerOpenAiTaskSettings(randomValueOtherThan(instance.user(), InferenceSettingsTestCase::randomOptionalString));
+    }
 }

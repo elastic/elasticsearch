@@ -123,4 +123,16 @@ public class SageMakerOpenAiServiceSettingsTests extends InferenceSettingsTestCa
         // ...but the filtered form returned in the GET response must not expose it.
         assertThat(toMap(settings.getFilteredXContentObject()), not(hasKey("dimensions_set_by_user")));
     }
+
+    @Override
+    protected OpenAiTextEmbeddingPayload.ApiServiceSettings mutateInstance(OpenAiTextEmbeddingPayload.ApiServiceSettings instance) {
+        var dimensions = instance.dimensions();
+        var dimensionsSetByUser = instance.dimensionsSetByUser();
+        switch (randomInt(1)) {
+            case 0 -> dimensions = randomValueOtherThan(dimensions, () -> randomBoolean() ? randomIntBetween(1, 100) : null);
+            case 1 -> dimensionsSetByUser = dimensionsSetByUser == false;
+            default -> throw new AssertionError("Illegal randomisation branch");
+        }
+        return new OpenAiTextEmbeddingPayload.ApiServiceSettings(dimensions, dimensionsSetByUser);
+    }
 }

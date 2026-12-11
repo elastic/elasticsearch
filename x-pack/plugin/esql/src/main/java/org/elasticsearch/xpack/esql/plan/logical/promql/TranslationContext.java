@@ -115,8 +115,8 @@ public record TranslationContext(
     private static final String RESERVED = "$prom_";
 
     /**
-     * The name of a key derived from a label container to group by, as Prometheus calls the labels a node matches or ranks
-     * within a signature. A key is not a label container: it stands beside the one it derives from until the node is done.
+     * The name of a key derived from time series metadata to group by, as Prometheus calls the labels a node matches or ranks
+     * within a signature. A key is not time series metadata: it stands beside the one it derives from until the node is done.
      */
     public static final String SIGNATURE = RESERVED + "sig";
 
@@ -154,34 +154,34 @@ public record TranslationContext(
     }
 
     /**
-     * {@code table} under the narrower {@code schema}. With the label container functions a table carries one label container,
-     * the finest packing of its schema: when the finest packing changes, the container is rewritten to leave the further labels
-     * out and replaces the one it came from, and when no packing is left it is dropped. A raw table has no container yet; its
-     * collapse builds the right one.
+     * {@code table} under the narrower {@code schema}. With the time series metadata functions a table carries one time series
+     * metadata column, the finest packing of its schema: when the finest packing changes, the time series metadata is rewritten
+     * to leave the further labels out and replaces the one it came from, and when no packing is left it is dropped. A raw table
+     * has no time series metadata yet, and its collapse builds the right one.
      */
     private IntermediateResult reshape(IntermediateResult table, TranslationSchema schema) {
         Set<String> from = table.schema().finestSkip();
         Set<String> to = schema.finestSkip();
-        Attribute container = from == null ? null : packed(table, from);
-        if (enableTsMetaFunctions() == false || container == null || to != null && to.equals(from)) {
+        Attribute metadata = from == null ? null : packed(table, from);
+        if (enableTsMetaFunctions() == false || metadata == null || to != null && to.equals(from)) {
             return table.with(table.plan(), schema, table.value());
         }
         if (to == null) {
             var output = new ArrayList<NamedExpression>(table.plan().output());
-            output.remove(container);
+            output.remove(metadata);
             return table.with(new Project(cmd.source(), table.plan(), output), schema, table.value());
         }
         NamedExpression packing = packing(table, to);
-        assert packing instanceof Alias : "invariant: packing " + to + " must be derived from the container " + from;
+        assert packing instanceof Alias : "invariant: packing " + to + " must be derived from the time series metadata " + from;
         LogicalPlan plan = new Eval(cmd.source(), table.plan(), List.of((Alias) packing));
         var output = new ArrayList<NamedExpression>(plan.output());
-        output.remove(container);
+        output.remove(metadata);
         return table.with(new Project(cmd.source(), plan, output), schema, table.value());
     }
 
     /**
      * Whether results drop the metric name as Prometheus does: only a source storing it as a dimension holds one to drop,
-     * and only with the label container functions, as an {@code or} matches its branches on the labels without it.
+     * and only with the time series metadata functions, as an {@code or} matches its branches on the labels without it.
      */
     public boolean dropsMetricName() {
         return cmd.storesMetricName() && enableTsMetaFunctions();
@@ -199,8 +199,11 @@ public record TranslationContext(
     public IntermediateResult translate(LogicalPlan node) {
         if (node instanceof PromqlPlan promql) {
             IntermediateResult table = promql.translate(this);
-            assert enableTsMetaFunctions() == false || labelContainers(table.plan()).size() <= 1
-                : "invariant: a table carries at most one label container, got " + labelContainers(table.plan()) + " from " + node;
+            assert enableTsMetaFunctions() == false || timeSeriesMetadataColumns(table.plan()).size() <= 1
+                : "invariant: a table carries at most one time series metadata column, got "
+                    + timeSeriesMetadataColumns(table.plan())
+                    + " from "
+                    + node;
             return table;
         }
         throw new QlIllegalArgumentException("Unsupported PromQL plan node: {}", node);
@@ -225,7 +228,7 @@ public record TranslationContext(
     }
 
     /**
-     * Whether the translation may read and rewrite labels in a {@code _timeseries} with the label container functions: only
+     * Whether the translation may read and rewrite labels in a {@code _timeseries} with the time series metadata functions: only
      * in a snapshot build, and only when every node knows them. See {@link PromqlCommand#enableTsMetaFunctions}.
      */
     public boolean enableTsMetaFunctions() {
@@ -296,24 +299,24 @@ public record TranslationContext(
     }
 
     /**
-     * The label containers {@code plan} outputs. With the label container functions a table carries one, as
-     * {@code _timeseries}: a node changing its labels replaces it rather than adding another. A label container is
+     * The time series metadata columns {@code plan} outputs. With the time series metadata functions a table carries one, as
+     * {@code _timeseries}: a node changing its labels replaces it rather than adding another. Time series metadata is
      * {@code _timeseries} or a value derived from one by leaving labels out of it or writing labels into it. A node may hold
-     * more of them while it works, as a key to group by or the containers of the operands it joins, but not in its result.
+     * more of them while it works, as a key to group by or the time series metadata of the operands it joins, but not in its result.
      */
-    private static List<Attribute> labelContainers(LogicalPlan plan) {
+    private static List<Attribute> timeSeriesMetadataColumns(LogicalPlan plan) {
         Set<NameId> derived = new HashSet<>();
         plan.forEachUp(node -> node.forEachExpression(Alias.class, alias -> {
-            if (isLabelContainer(alias.child(), derived)) {
+            if (isTimeSeriesMetadata(alias.child(), derived)) {
                 derived.add(alias.id());
             }
         }));
-        return plan.output().stream().filter(attribute -> isLabelContainer(attribute, derived)).toList();
+        return plan.output().stream().filter(attribute -> isTimeSeriesMetadata(attribute, derived)).toList();
     }
 
-    private static boolean isLabelContainer(Expression expression, Set<NameId> containers) {
+    private static boolean isTimeSeriesMetadata(Expression expression, Set<NameId> derived) {
         return switch (expression) {
-            case Attribute attribute -> containers.contains(attribute.id()) || MetadataAttribute.isTimeSeriesAttribute(attribute);
+            case Attribute attribute -> derived.contains(attribute.id()) || MetadataAttribute.isTimeSeriesAttribute(attribute);
             case TimeSeriesWithout without -> true;
             case TimeSeriesMetadataFilter filter -> true;
             case TimeSeriesMetadataSet set -> true;
@@ -324,8 +327,8 @@ public record TranslationContext(
     /**
      * A finished table exposes its packing under the canonical {@code _timeseries} name. Packings travel under
      * their derived names so nodes can tell them apart; the one surviving at a root is whatever the enclosing
-     * regroups left, and the command declares it as {@code _timeseries}. With the label container functions it is
-     * the label container of the labels not output as columns, in the form the source holds it, and the table already
+     * regroups left, and the command declares it as {@code _timeseries}. With the time series metadata functions it is
+     * the time series metadata of the labels not output as columns, in the form the source holds it, and the table already
      * carries it as {@code _timeseries}.
      */
     private LogicalPlan emitTimeSeriesAlias(IntermediateResult table, NameId id) {
@@ -616,7 +619,7 @@ public record TranslationContext(
         // Every packing is materialized under its derived name, finest first, and every label the relation has is a
         // key too. Every column is functionally dependent on the finest packing, so grouping by all of them
         // preserves per-series granularity while making the full schema available to the surrounding query.
-        // With the label container functions the finest packing is the table's one label container, as _timeseries: a node
+        // With the time series metadata functions the finest packing is the table's one time series metadata column, as _timeseries: a node
         // needing a coarser one leaves more labels out of it where it uses it (see #packing).
         var groupKeys = new ArrayList<NamedExpression>();
         var outKeys = new ArrayList<NamedExpression>();
@@ -664,8 +667,8 @@ public record TranslationContext(
 
     /**
      * The packing of every label of {@code table} but {@code skip}: the table's own column for it, or null when it lacks
-     * one. With the label container functions a table carries one label container, its finest packing, and every coarser
-     * packing is that container with the further labels left out of it, defined where it is used in place of it.
+     * one. With the time series metadata functions a table carries one time series metadata column, its finest packing, and every coarser
+     * packing is that time series metadata with the further labels left out of it, defined where it is used in place of it.
      */
     public NamedExpression packing(IntermediateResult table, Set<String> skip) {
         Attribute carried = packed(table, skip);
@@ -673,20 +676,20 @@ public record TranslationContext(
             return carried;
         }
         Set<String> finest = table.schema().finestSkip();
-        Attribute container = finest == null ? null : packed(table, finest);
-        if (container == null || skip.containsAll(finest) == false) {
+        Attribute metadata = finest == null ? null : packed(table, finest);
+        if (metadata == null || skip.containsAll(finest) == false) {
             return null;
         }
         var extra = new TreeSet<>(skip);
         extra.removeAll(finest);
-        return new Alias(cmd.source(), packingName(skip), unset(container, extra.stream()));
+        return new Alias(cmd.source(), packingName(skip), unset(metadata, extra.stream()));
     }
 
     /**
-     * The packing of every label of {@code table} but {@code skip} as a key to group by, beside the table's label container:
-     * a node ranking within the key still outputs every label of the rows it keeps. With the label container functions a key
-     * the table does not carry is derived from its one label container under a name of its own, where {@link #packing}
-     * defines it in place of the container.
+     * The packing of every label of {@code table} but {@code skip} as a key to group by, beside the table's time series metadata:
+     * a node ranking within the key still outputs every label of the rows it keeps. With the time series metadata functions a key
+     * the table does not carry is derived from its one time series metadata column under a name of its own, where {@link #packing}
+     * defines it in place of the time series metadata.
      */
     public NamedExpression signature(IntermediateResult table, Set<String> skip) {
         NamedExpression packing = packing(table, skip);
@@ -694,8 +697,8 @@ public record TranslationContext(
     }
 
     /**
-     * The name the packing of every label but {@code skip} travels under. With the label container functions a table carries
-     * one label container, always as {@code _timeseries}: a node leaving more labels out of it replaces it.
+     * The name the packing of every label but {@code skip} travels under. With the time series metadata functions a table carries
+     * one time series metadata column, always as {@code _timeseries}: a node leaving more labels out of it replaces it.
      */
     private String packingName(Set<String> skip) {
         return enableTsMetaFunctions() ? MetadataAttribute.TIMESERIES : mapOpen(skip);
@@ -721,7 +724,7 @@ public record TranslationContext(
     }
 
     /**
-     * {@code packing} leaving {@code labels} out as well: the label container of the remaining labels, {@code packing} itself
+     * {@code packing} leaving {@code labels} out as well: the time series metadata of the remaining labels, {@code packing} itself
      * when there are none.
      */
     private Expression unset(Expression packing, Stream<String> labels) {
@@ -735,7 +738,7 @@ public record TranslationContext(
 
     /**
      * The PromQL label {@code name} names: {@code foo}, {@code labels.foo} and {@code attributes.foo} are one label {@code foo},
-     * as the label container functions match it at the root and below any of the {@link #roots}.
+     * as the time series metadata functions match it at the root and below any of the {@link #roots}.
      */
     public String labelName(String name) {
         return AbstractTimeSeriesMetadataFunction.labelName(name, roots);
@@ -765,7 +768,7 @@ public record TranslationContext(
             }
             keys.add(packing.toAttribute());
             if (enableTsMetaFunctions()) {
-                // the finest packing is the result's one label container
+                // the finest packing is the result's one time series metadata column
                 break;
             }
         }

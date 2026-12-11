@@ -115,14 +115,14 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     }
 
     /**
-     * Whether the plan uses the label container functions, see {@link PromqlCommand#enableTsMetaFunctions}: analysis resolves it
+     * Whether the plan uses the time series metadata functions, see {@link PromqlCommand#enableTsMetaFunctions}: analysis resolves it
      * once for the whole command. Only then does the operator drop the metric name as Prometheus does.
      */
     public boolean enableTsMetaFunctions() {
         return enableTsMetaFunctions;
     }
 
-    /** This operator under the analysis' decision on the label container functions. */
+    /** This operator under the analysis' decision on the time series metadata functions. */
     public abstract VectorBinaryOperator withEnableTsMetaFunctions(boolean enableTsMetaFunctions);
 
     public BinaryOp binaryOp() {
@@ -151,7 +151,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         }
         Set<String> outputLabels;
         // Labels the translation guarantees as result columns even when no operand declares them as attributes (an
-        // operand can be opaque - its identity packed into `_timeseries` - and the translation materializes or
+        // operand can keep its labels in its time series metadata, and the translation materializes or
         // null-fills the columns): the match keys named by on(...) and the group modifier labels. Ones that resolve
         // against neither operand are declared as synthesized references.
         Set<String> guaranteed = new HashSet<>();
@@ -220,14 +220,14 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         }
         List<Attribute> leftAttrs = left().output();
         List<Attribute> rightAttrs = right().output();
-        if (hasPackedLabels(leftAttrs) || hasPackedLabels(rightAttrs)) {
+        if (hasTimeSeriesMetadata(leftAttrs) || hasTimeSeriesMetadata(rightAttrs)) {
             return false;
         }
         return extractLabelNames(leftAttrs).equals(extractLabelNames(rightAttrs)) == false;
     }
 
-    /** Whether the operand carries a packed {@code _timeseries} column, i.e. does not name every label it exposes. */
-    private static boolean hasPackedLabels(List<Attribute> attrs) {
+    /** Whether the operand carries time series metadata, so it does not name every label it exposes. */
+    private static boolean hasTimeSeriesMetadata(List<Attribute> attrs) {
         return attrs.stream().anyMatch(attribute -> MetadataAttribute.isTimeSeriesAttributeName(attribute.name()));
     }
 
@@ -374,21 +374,21 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
      */
     public IntermediateResult translateJoin(TranslationContext context) {
         // A join result is finite: its label set is the operator schema plus whatever the enclosing translation asks
-        // for by name (null-filled when the match dropped it). Packed columns stop here as they do at a `by`.
+        // for by name (null-filled when the match dropped it). Time series metadata stops here as it does at a `by`.
         TranslationSchema schema = union(finite(TranslationContext.mapFinite(output())), finite(context.required().labels()));
         TranslationSchema childSchema = schema;
         VectorMatch match = match();
         if (match.filter() == VectorMatch.Filter.ON) {
             childSchema = union(childSchema, finite(match.filterLabels()));
         } else if (match.filter() == VectorMatch.Filter.IGNORING) {
-            // The key is each operand's own label set minus the ignored labels: a packed column for an opaque operand.
+            // The key is each operand's own label set minus the ignored labels: its time series metadata without them.
             childSchema = union(childSchema, open(match.filterLabels()));
         } else {
             // No on/ignoring: the key is each operand's whole label set. The verifier admits only operands with
             // concrete label sets here, so the operator's declared output already names every label of both sides
             // and the schema needs no widening.
             assert match.filter() == VectorMatch.Filter.NONE : "unexpected vector match filter " + match.filter();
-            assert hasPackedLabels(left().output()) == false && hasPackedLabels(right().output()) == false
+            assert hasTimeSeriesMetadata(left().output()) == false && hasTimeSeriesMetadata(right().output()) == false
                 : "invariant: an unmatched join needs operands with concrete label sets [" + sourceText() + "]";
         }
         TranslationContext childTranslation = context.withRequired(childSchema);
@@ -532,8 +532,8 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     }
 
     /**
-     * The operand's match key columns: its packed columns surviving the ignored labels (an opaque operand under
-     * ignoring), then the shared key labels, each as the operand's own column or a null where it lacks the label.
+     * The operand's match key columns: its time series metadata without the ignored labels, then the shared key labels,
+     * each as the operand's own column or a null where it lacks the label.
      */
     private List<NamedExpression> joinKey(TranslationContext context, IntermediateResult input, List<String> keyLabels) {
         var key = new ArrayList<NamedExpression>();

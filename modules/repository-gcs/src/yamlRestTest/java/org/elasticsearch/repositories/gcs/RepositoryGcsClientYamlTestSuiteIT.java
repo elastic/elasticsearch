@@ -10,6 +10,7 @@
 package org.elasticsearch.repositories.gcs;
 
 import fixture.gcs.GoogleCloudStorageHttpFixture;
+import fixture.gcs.GoogleCloudStorageHttpHandler.ListFieldsMode;
 import fixture.gcs.TestUtils;
 
 import com.carrotsearch.randomizedtesting.annotations.Name;
@@ -31,7 +32,12 @@ import java.nio.charset.StandardCharsets;
 public class RepositoryGcsClientYamlTestSuiteIT extends ESClientYamlSuiteTestCase {
     private static final boolean USE_FIXTURE = Booleans.parseBoolean(System.getProperty("test.google.fixture", "true"));
 
-    private static GoogleCloudStorageHttpFixture fixture = new GoogleCloudStorageHttpFixture(USE_FIXTURE, "bucket", "o/oauth2/token");
+    private static GoogleCloudStorageHttpFixture fixture = new GoogleCloudStorageHttpFixture(
+        USE_FIXTURE,
+        "bucket",
+        "o/oauth2/token",
+        ListFieldsMode.REQUIRED
+    );
 
     protected static LocalClusterConfigProvider clusterConfig = b -> {};
 

@@ -141,6 +141,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
     private final boolean federationAvailable;
     /** {@link ExternalSourceSettings#WORKER_READY_TIMEOUT}, tracked live; see {@link #awaitFirstClusterState}. */
     private final AtomicReference<TimeValue> workerReadyTimeout = new AtomicReference<>();
+    private final AtomicReference<TimeValue> shardRoutingWaitTimeout = new AtomicReference<>();
     private final ShardResolutionMetrics shardResolutionMetrics;
 
     DataNodeComputeHandler(
@@ -168,6 +169,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         // watched otherwise, like the other dynamic external-source settings in EsqlPlugin.
         clusterService.getClusterSettings()
             .initializeAndWatchIfRegistered(ExternalSourceSettings.WORKER_READY_TIMEOUT, workerReadyTimeout::set);
+        clusterService.getClusterSettings().initializeAndWatch(EsqlPlugin.SHARD_ROUTING_WAIT_TIMEOUT, shardRoutingWaitTimeout::set);
         transportService.registerRequestHandler(ComputeService.DATA_ACTION_NAME, searchExecutor, DataNodeRequest::new, this);
     }
 
@@ -207,9 +209,20 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             configuration.allowPartialResults(),
             maxConcurrentNodesPerCluster == null ? -1 : maxConcurrentNodesPerCluster,
             configuration.pragmas().unavailableShardResolutionAttempts(),
+            shardRoutingWaitTimeout.get(),
             shardResolutionMetrics,
             replicaSelectionStats
         ) {
+            @Override
+            boolean isQueryFinished() {
+                return exchangeSource.isFinished();
+            }
+
+            @Override
+            void addQueryFinishedListener(ActionListener<Void> listener) {
+                exchangeSource.addCompletionListener(listener);
+            }
+
             @Override
             protected void sendRequest(
                 DiscoveryNode node,
@@ -249,11 +262,13 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 var childSessionId = computeService.newChildSession(sessionId);
                 // For each target node, first open a remote exchange on the remote node, then link the exchange source to
                 // the new remote exchange sink, and initialize the computation on the target node via data-node-request.
+                // A node that is shutting down may refuse the open, and this sender then retries the shards elsewhere.
                 ExchangeService.openExchange(
                     transportService,
                     connection,
                     childSessionId,
                     queryPragmas.exchangeBufferSize(),
+                    ExchangeService.OpenKind.SHARD_BOUND,
                     searchExecutor,
                     listener.delegateFailureAndWrap((l, unused) -> {
                         computeNodeFailure.set(DataNodeRequestSender.NodeFailure.OTHER);

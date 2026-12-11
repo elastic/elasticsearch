@@ -14,6 +14,7 @@ import com.ibm.icu.util.ULocale;
 
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.IndexOptions;
+import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.index.IndexableFieldType;
 import org.apache.lucene.util.BytesRef;
@@ -456,5 +457,12 @@ public class ICUCollationKeywordFieldMapperTests extends MapperTestCase {
             "parent.icu must appear in _ignored when nullability is violated with on_failure=ignore",
             doc.rootDoc().getFields("_ignored").stream().anyMatch(f -> "parent.icu".equals(f.stringValue()))
         );
+    }
+
+    public void testImmenseCollationKeyIsRejected() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        String value = randomAlphanumericOfLength(IndexWriter.MAX_TERM_LENGTH + between(1, 100));
+        DocumentParsingException e = expectThrows(DocumentParsingException.class, () -> mapper.parse(source(b -> b.field("field", value))));
+        assertThat(e.getCause().getMessage(), containsString("immense term in field=\"field\""));
     }
 }

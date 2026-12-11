@@ -13,7 +13,6 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.ActionTestUtils;
 import org.elasticsearch.action.support.TestPlainActionFuture;
 import org.elasticsearch.common.Strings;
-import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.xcontent.XContentHelper;
@@ -105,11 +104,8 @@ public class OpenShiftAiServiceTests extends InferenceServiceTestCase {
             ActionListener<Model> modelVerificationListener = ActionListener.wrap(
                 m -> fail("Expected exception, but got model: " + m),
                 exception -> {
-                    assertThat(exception, instanceOf(ValidationException.class));
-                    assertThat(
-                        exception.getMessage(),
-                        is("Validation Failed: 1: [service_settings] does not contain the required setting [url];")
-                    );
+                    assertThat(exception, instanceOf(IllegalArgumentException.class));
+                    assertThat(exception.getMessage(), is("[service_settings] does not contain the required setting [url]"));
                 }
             );
 

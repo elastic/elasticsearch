@@ -30,6 +30,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -100,19 +101,21 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
      */
     public void testEmptyPageOneStillRefills() throws Exception {
         assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
-        String dataset = registerCsvActionDataset("empty_page1", FILES, ROWS_PER_FILE, f -> f >= PAGE_SIZE);
+        String dataset = registerCsvActionDataset(
+            "empty_page1",
+            FILES,
+            ROWS_PER_FILE,
+            f -> f >= PAGE_SIZE,
+            Map.of("partition_sample_size", 1)
+        );
         String coordinator = internalCluster().getNodeNames()[0];
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(PAGE_SIZE);
         try (
-            EsqlQueryResponse response = query(
-                coordinator,
-                "FROM " + dataset + " | WHERE action == \"REJECT\" | STATS c = COUNT(*)",
-                pagedReducers()
-            )
+            EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE action == \"REJECT\" | SORT id", pagedReducers())
         ) {
-            long rejectRows = (long) (FILES - PAGE_SIZE) * ROWS_PER_FILE;
-            assertThat(getValuesList(response).get(0).get(0), equalTo(rejectRows));
+            int rejectRows = (FILES - PAGE_SIZE) * ROWS_PER_FILE;
+            assertThat(getValuesList(response).size(), equalTo(rejectRows));
         }
         assertThat(
             "operator must list later pages rather than stop after a filter-empty page 1",
@@ -141,16 +144,19 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
             Files.writeString(dir.resolve(String.format(Locale.ROOT, "part-%04d.csv", f)), sb.toString(), StandardCharsets.UTF_8);
         }
         String glob = CountingStorageProvider.location(dir) + "/*.csv";
-        String dataset = registerDataset("zero_split_page1", glob, Map.of("format", "csv", "schema_resolution", "first_file_wins"));
+        String dataset = registerDataset(
+            "zero_split_page1",
+            glob,
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+        );
         String coordinator = internalCluster().getNodeNames()[0];
         warmSchema(coordinator, dataset);
-        // SUM(id) avoids warm COUNT(*) short-circuiting on the second run after paged harvests row_count.
-        String q = "FROM " + dataset + " | STATS s = SUM(id), c = COUNT(*)";
+        String q = "FROM " + dataset + " | SORT id";
         List<List<Object>> pagedRows;
         EsqlQueryProfile pagedProfile;
         try (EsqlQueryResponse response = queryWithProfile(coordinator, q, pagedReducers())) {
             pagedRows = getValuesList(response);
-            assertThat(pagedRows.get(0).get(1), equalTo((long) FILES * ROWS_PER_FILE));
+            assertThat(pagedRows.size(), equalTo(FILES * ROWS_PER_FILE));
             pagedProfile = response.getExecutionInfo().queryProfile();
         }
         assertThat(
@@ -187,7 +193,7 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
             CountingStorageProvider.listPageSize(PAGE_SIZE);
             CountingStorageProvider.recordPlanningIoPerList(planningBytesPerList);
             try (EsqlQueryResponse response = queryWithProfile(coordinator, q, pagedReducers(tc))) {
-                assertThat("tc=" + tc, CountingStorageProvider.listingPages(), equalTo((long) FILES / PAGE_SIZE));
+                assertThat("tc=" + tc, CountingStorageProvider.listingPages(), equalTo(0L));
                 if (tc == 1) {
                     pagedRows = getValuesList(response);
                     pagedTc1 = response.getExecutionInfo().queryProfile();
@@ -212,19 +218,13 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
             assertThat(pagedProfile.splitsScanned(), equalTo(eagerProfile.splitsScanned()));
             assertThat(pagedProfile.bytesPlanned(), equalTo(eagerProfile.bytesPlanned()));
             assertThat(pagedProfile.bytesScanned(), equalTo(eagerProfile.bytesScanned()));
-            // Subtract resolution I/O (tc=1 warms remaining file stats at resolution) to isolate Page-1 + refill LIST I/O.
-            assertThat(
-                pagedProfile.externalPlanningRequests() - pagedProfile.externalResolutionRequests(),
-                equalTo((long) FILES / PAGE_SIZE)
-            );
-            assertThat(
-                pagedProfile.externalPlanningBytesRead() - pagedProfile.externalResolutionBytesRead(),
-                equalTo((long) (FILES / PAGE_SIZE) * planningBytesPerList)
-            );
+            // Phase 2 reuses Phase 1's complete listing, so paged adds 0 planning LISTs.
+            assertThat(pagedProfile.externalPlanningRequests() - pagedProfile.externalResolutionRequests(), equalTo(0L));
+            assertThat(pagedProfile.externalPlanningBytesRead() - pagedProfile.externalResolutionBytesRead(), equalTo(0L));
         }
         assertThat(pagedTc4.externalResolutionRequests(), equalTo(0L));
-        assertThat(pagedTc4.externalPlanningRequests(), equalTo((long) FILES / PAGE_SIZE));
-        assertThat(pagedTc4.externalPlanningBytesRead(), equalTo((long) (FILES / PAGE_SIZE) * planningBytesPerList));
+        assertThat(pagedTc4.externalPlanningRequests(), equalTo(0L));
+        assertThat(pagedTc4.externalPlanningBytesRead(), equalTo(0L));
     }
 
     /**
@@ -296,30 +296,30 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
      */
     public void testAdaptiveSingleNodePagesWithoutPin() throws Exception {
         assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
-        String dataset = registerCsvDataset("adaptive_single", FILES, ROWS_PER_FILE);
+        String dataset = registerCsvDataset("adaptive_single", FILES, ROWS_PER_FILE, Map.of("partition_sample_size", 1));
         String coordinator = internalCluster().getNodeNames()[0];
         warmSchema(coordinator, dataset);
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(PAGE_SIZE);
         QueryPragmas adaptive = new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), true).build());
-        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | STATS c = COUNT(*)", adaptive)) {
-            assertThat(getValuesList(response).get(0).get(0), equalTo((long) FILES * ROWS_PER_FILE));
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | SORT id", adaptive)) {
+            assertThat(getValuesList(response).size(), equalTo(FILES * ROWS_PER_FILE));
         }
         assertThat(CountingStorageProvider.listingPages(), equalTo((long) FILES / PAGE_SIZE));
     }
 
     /**
-     * One streamed leaf (multi-page) plus one eager leaf (single file, no continuation).
+     * One streamed leaf (multi-page) plus one eager leaf (single file, complete Phase 1 listing).
      */
     public void testUnionStreamedAndEagerLeaf() throws Exception {
         assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
-        String streamed = registerCsvDataset("union_streamed", FILES, ROWS_PER_FILE);
+        String streamed = registerCsvDataset("union_streamed", FILES, ROWS_PER_FILE, Map.of("partition_sample_size", 1));
         String eager = registerCsvDataset("union_eager", 1, ROWS_PER_FILE);
         String coordinator = internalCluster().getNodeNames()[0];
         warmSchema(coordinator, streamed);
         warmSchema(coordinator, eager);
 
-        String q = "FROM " + streamed + ", " + eager + " | STATS s = SUM(id), c = COUNT(*)";
+        String q = "FROM " + streamed + ", " + eager + " | SORT id";
         List<List<Object>> expected;
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(PAGE_SIZE);
@@ -329,9 +329,9 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
             pagedProfile = response.getExecutionInfo().queryProfile();
         }
         assertThat(
-            "streamed leaf must page (3 pages) plus 1 page from the eager leaf",
+            "streamed leaf must page (3 pages); single-file eager leaf reuses Phase 1 listing (0 pages)",
             CountingStorageProvider.listingPages(),
-            equalTo((long) FILES / PAGE_SIZE + 1)
+            equalTo((long) FILES / PAGE_SIZE)
         );
         EsqlQueryProfile eagerProfile;
         try (EsqlQueryResponse response = queryWithProfile(coordinator, q, eagerPragmas())) {
@@ -348,13 +348,14 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
 
     public void testStreamedStatsReturnsPlanningBreakerToBaseline() throws Exception {
         assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
-        String dataset = registerCsvDataset("breaker_stats", FILES, ROWS_PER_FILE);
+        String dataset = registerCsvDataset("breaker_stats", FILES, ROWS_PER_FILE, Map.of("partition_sample_size", 1));
         String coordinator = internalCluster().getNodeNames()[0];
         warmSchema(coordinator, dataset);
         long before = requestBreakerUsed(coordinator);
-        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | STATS c = COUNT(*)", pagedReducers())) {
-            assertThat(getValuesList(response).get(0).get(0), equalTo((long) FILES * ROWS_PER_FILE));
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | SORT id", pagedReducers())) {
+            assertThat(getValuesList(response).size(), equalTo(FILES * ROWS_PER_FILE));
         }
+        assertThat("breaker cleanup test must exercise multiple Phase 2 pages", CountingStorageProvider.listingPages(), greaterThan(1L));
         assertBusy(() -> assertThat(requestBreakerUsed(coordinator), equalTo(before)));
     }
 
@@ -362,29 +363,37 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
         assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("stats_list_once", FILES, ROWS_PER_FILE);
         String coordinator = internalCluster().getNodeNames()[0];
-        warmSchema(coordinator, dataset);
 
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(PAGE_SIZE);
-        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | STATS c = COUNT(*)", pagedReducers())) {
-            assertThat(getValuesList(response).get(0).get(0), equalTo((long) FILES * ROWS_PER_FILE));
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | STATS s = SUM(id), c = COUNT(*)", pagedReducers())) {
+            assertThat(getValuesList(response).get(0).get(1), equalTo((long) FILES * ROWS_PER_FILE));
         }
-        assertThat("one LIST per page, no relist", CountingStorageProvider.listingPages(), equalTo((long) FILES / PAGE_SIZE));
+        assertThat("cold STATS lists once in Phase 1, 0 in Phase 2", CountingStorageProvider.listingPasses(), equalTo(1L));
+        assertThat("cold STATS reuses Phase 1 listing without Phase 2 pages", CountingStorageProvider.listingPages(), equalTo(0L));
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | STATS s = SUM(id), c = COUNT(*)", pagedReducers())) {
+            assertThat(getValuesList(response).get(0).get(1), equalTo((long) FILES * ROWS_PER_FILE));
+        }
+        assertThat("warm STATS hits cache in Phase 1", CountingStorageProvider.listingPasses(), equalTo(0L));
+        assertThat("warm STATS reuses Phase 1 listing without Phase 2 pages", CountingStorageProvider.listingPages(), equalTo(0L));
     }
 
     /**
-     * Cancel while parked on a STATS refill LIST. The query task must not leak.
+     * Cancel while parked on a reducing refill LIST. The query task must not leak.
      */
     public void testCancelWhileParkedOnStatsRefill() throws Exception {
         assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
-        String dataset = registerCsvDataset("stats_cancel_refill", FILES, ROWS_PER_FILE);
+        String dataset = registerCsvDataset("stats_cancel_refill", FILES, ROWS_PER_FILE, Map.of("partition_sample_size", 1));
         String coordinator = internalCluster().getNodeNames()[0];
         warmSchema(coordinator, dataset);
         long before = requestBreakerUsed(coordinator);
 
         CountingStorageProvider.holdOnResume();
         String marker = "paged_stats_refill_cancel_" + System.nanoTime();
-        String q = "// " + marker + "\nFROM " + dataset + " | STATS c = COUNT(*)";
+        String q = "// " + marker + "\nFROM " + dataset + " | SORT id";
         EsqlQueryRequest request = syncEsqlQueryRequest(q);
         request.pragmas(pagedReducers()).acceptedPragmaRisks(true);
         ActionFuture<EsqlQueryResponse> future = client(coordinator).execute(EsqlQueryAction.INSTANCE, request);
@@ -508,6 +517,10 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
     }
 
     private String registerCsvDataset(String name, int fileCount, int rowsPerFile) throws IOException {
+        return registerCsvDataset(name, fileCount, rowsPerFile, Map.of());
+    }
+
+    private String registerCsvDataset(String name, int fileCount, int rowsPerFile, Map<String, Object> extraSettings) throws IOException {
         Path dir = createTempDir();
         for (int f = 0; f < fileCount; f++) {
             StringBuilder sb = new StringBuilder("id,grp\n");
@@ -518,10 +531,23 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
             Files.writeString(dir.resolve(String.format(Locale.ROOT, "part-%04d.csv", f)), sb.toString(), StandardCharsets.UTF_8);
         }
         String glob = CountingStorageProvider.location(dir) + "/*.csv";
-        return registerDataset(name, glob, Map.of("format", "csv", "schema_resolution", "first_file_wins"));
+        Map<String, Object> settings = new HashMap<>(extraSettings);
+        settings.put("format", "csv");
+        settings.put("schema_resolution", "first_file_wins");
+        return registerDataset(name, glob, settings);
     }
 
     private String registerCsvActionDataset(String name, int fileCount, int rowsPerFile, IntPredicate matchingFile) throws IOException {
+        return registerCsvActionDataset(name, fileCount, rowsPerFile, matchingFile, Map.of());
+    }
+
+    private String registerCsvActionDataset(
+        String name,
+        int fileCount,
+        int rowsPerFile,
+        IntPredicate matchingFile,
+        Map<String, Object> extraSettings
+    ) throws IOException {
         Path dir = createTempDir();
         for (int f = 0; f < fileCount; f++) {
             boolean reject = matchingFile.test(f);
@@ -533,6 +559,9 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
             Files.writeString(dir.resolve(String.format(Locale.ROOT, "part-%04d.csv", f)), sb.toString(), StandardCharsets.UTF_8);
         }
         String glob = CountingStorageProvider.location(dir) + "/*.csv";
-        return registerDataset(name, glob, Map.of("format", "csv", "schema_resolution", "first_file_wins"));
+        Map<String, Object> settings = new HashMap<>(extraSettings);
+        settings.put("format", "csv");
+        settings.put("schema_resolution", "first_file_wins");
+        return registerDataset(name, glob, settings);
     }
 }

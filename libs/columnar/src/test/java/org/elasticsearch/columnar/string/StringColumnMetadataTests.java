@@ -14,6 +14,7 @@ import org.apache.lucene.store.ByteArrayDataInput;
 import org.apache.lucene.store.ByteArrayDataOutput;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.columnar.FormatVersion;
+import org.elasticsearch.columnar.substrate.ColumnIteratorMetadata;
 import org.elasticsearch.columnar.substrate.MonotonicWriter;
 
 import java.io.IOException;
@@ -296,6 +297,53 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
             (metadata, reader) -> {
                 assertEquals(StringColumnLayout.DICTIONARY, metadata.layout());
                 assertArrayEquals(written(metadata, FormatVersion.BASELINE), written(metadata, FormatVersion.VERSION_SKIP_INDEX_PLAIN));
+            }
+        );
+    }
+
+    /**
+     * Every version writes the column counts in the order it always has. The bytes are decoded here rather than by
+     * {@code readFrom}, so a change to an existing version's layout fails even when the writer and the reader change together.
+     */
+    public void testEveryVersionKeepsTheLayoutOfItsColumnCounts() throws IOException {
+        final BytesRef[][] docSlots = randomDocSlots(between(20, 400), 6, randomBoolean(), true);
+        docSlots[0] = new BytesRef[] { null, new BytesRef("a") };
+        long valueBytes = 0;
+        int minLength = Integer.MAX_VALUE;
+        int maxLength = 0;
+        for (BytesRef[] slots : docSlots) {
+            for (BytesRef slot : slots == null ? new BytesRef[0] : slots) {
+                if (slot != null) {
+                    valueBytes += slot.length;
+                    minLength = Math.min(minLength, slot.length);
+                    maxLength = Math.max(maxLength, slot.length);
+                }
+            }
+        }
+        final long expectedValueBytes = valueBytes;
+        final int expectedMinLength = minLength;
+        final int expectedMaxLength = maxLength;
+        // The counts come before the layout, so a plain column, whose valueBytes is exactly the sum of its values, pins them for both.
+        withColumn(
+            docSlots,
+            randomValidBlockSize(),
+            randomChunkCodec(),
+            randomTargetChunkBytes(),
+            DictionaryPolicy.NONE,
+            (metadata, reader) -> {
+                for (int v = FormatVersion.BASELINE.version(); v <= FormatVersion.CURRENT.version(); v++) {
+                    final FormatVersion version = new FormatVersion(v);
+                    final String label = "v" + v + " ";
+                    final ByteArrayDataInput in = new ByteArrayDataInput(written(metadata, version));
+                    ColumnIteratorMetadata.readFrom(in, docSlots.length, version);
+                    assertEquals(label + "numDocsWithField", numDocsWithField(docSlots), in.readVInt());
+                    assertEquals(label + "numValues", numValues(docSlots), in.readVLong());
+                    assertEquals(label + "numNullSlots", numNullSlots(docSlots), in.readVLong());
+                    assertEquals(label + "valueBytes", expectedValueBytes, in.readVLong());
+                    // Both lengths are shifted by one on disk.
+                    assertEquals(label + "minLength", expectedMinLength + 1, in.readVInt());
+                    assertEquals(label + "maxLength", expectedMaxLength + 1, in.readVInt());
+                }
             }
         );
     }

@@ -13,10 +13,12 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.ProfileSchema;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.ToXContentFragment;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -46,7 +48,15 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
     public static final String SPLIT_DISCOVERY = "split_discovery_nanos";
     public static final String SPLIT_DISCOVERY_CPU = "split_discovery_cpu_nanos";
     public static final String PLANNING_CPU = "planning_cpu_nanos";
+    /**
+     * External storage bytes read during coordinator planning, including schema resolution,
+     * Page-1 split discovery, and refill-time planning I/O performed while execution runs.
+     */
     public static final String PLANNING_BYTES_READ = "planning_bytes_read";
+    /**
+     * External storage requests issued during coordinator planning, including schema resolution,
+     * Page-1 split discovery, and refill-time planning I/O performed while execution runs.
+     */
     public static final String PLANNING_REQUESTS = "planning_requests";
     public static final String RESOLUTION_BYTES_READ = "external_resolution_bytes_read";
     public static final String RESOLUTION_REQUESTS = "external_resolution_requests";
@@ -81,8 +91,8 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
             )
         )
         .optional("external_warm_aggregates", ProfileSchema.integer())
-        .optional(SPLIT_DISCOVERY, ProfileSchema.integer())
-        .optional(SPLIT_DISCOVERY_CPU, ProfileSchema.integer())
+        .required(SPLIT_DISCOVERY, ProfileSchema.integer())
+        .required(SPLIT_DISCOVERY_CPU, ProfileSchema.integer())
         .optional(PLANNING_BYTES_READ, ProfileSchema.integer())
         .optional(PLANNING_REQUESTS, ProfileSchema.integer())
         .optional(RESOLUTION_BYTES_READ, ProfileSchema.integer())
@@ -138,9 +148,9 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
     private final AtomicLong planningCpuNanos;
     /** Record-boundary probe GETs issued during split discovery. */
     private final AtomicInteger splitDiscoveryProbes;
-    /** Physical bytes received during coordinator schema resolution and split-discovery probes. */
+    /** Physical bytes received during coordinator schema resolution, split-discovery probes, and refill-time planning I/O. */
     private final AtomicLong externalPlanningBytesRead;
-    /** Storage requests issued during coordinator schema resolution and split-discovery probes. */
+    /** Storage requests issued during coordinator schema resolution, split-discovery probes, and refill-time planning I/O. */
     private final AtomicLong externalPlanningRequests;
     /** First planning-I/O fold: schema resolution only, before split-discovery probes. */
     private final AtomicLong externalResolutionBytesRead;
@@ -787,13 +797,33 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
     }
 
     /**
-     * Records the post-prune external scan accounting discovered for the query. Adds to any
-     * previously recorded counts so multiple split-discovery paths can contribute.
+     * Records post-prune, pre-coalesce external scan accounting discovered for the query across
+     * Page 1 and any appended paged-listing refill pages. Adds to previously recorded counts so
+     * multiple split-discovery paths and paged refills accumulate. Exact on full scans; under early
+     * stop ({@code LIMIT}, async STOP), refill counts reflect only pages appended before
+     * the completion fold and may observe a torn snapshot or miss late post-fold appends.
      */
     public void addExternalScanStats(int files, int splits, long plannedBytes) {
-        filesScanned.addAndGet(files);
-        splitsScanned.addAndGet(splits);
-        bytesPlanned.addAndGet(plannedBytes);
+        saturatingAdd(filesScanned, files);
+        saturatingAdd(splitsScanned, splits);
+        saturatingAdd(bytesPlanned, plannedBytes);
+    }
+
+    private static void saturatingAdd(AtomicInteger target, int delta) {
+        if (delta <= 0) {
+            return;
+        }
+        target.getAndUpdate(current -> {
+            long sum = (long) current + delta;
+            return sum >= Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) sum;
+        });
+    }
+
+    private static void saturatingAdd(AtomicLong target, long delta) {
+        if (delta <= 0) {
+            return;
+        }
+        target.getAndUpdate(current -> current > Long.MAX_VALUE - delta ? Long.MAX_VALUE : current + delta);
     }
 
     /**
@@ -866,9 +896,7 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
      * the estimated {@code bytes_planned} and from {@code bytes_scanned}, which is execution only.
      */
     public void addExternalPlanningIo(long bytes, long requests) {
-        if (bytes > 0) {
-            externalPlanningBytesRead.addAndGet(bytes);
-        }
+        saturatingAdd(externalPlanningBytesRead, bytes);
         if (requests > 0) {
             externalPlanningRequests.addAndGet(requests);
         }
@@ -878,9 +906,7 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
      * Adds the end-of-planning fold (schema resolution) next to the running planning totals.
      */
     public void addExternalResolutionIo(long bytes, long requests) {
-        if (bytes > 0) {
-            externalResolutionBytesRead.addAndGet(bytes);
-        }
+        saturatingAdd(externalResolutionBytesRead, bytes);
         if (requests > 0) {
             externalResolutionRequests.addAndGet(requests);
         }
@@ -906,6 +932,20 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         }
         long[] snap = reservation.planningIo().snapshotAndReset();
         addExternalPlanningIo(snap[0], snap[1]);
+    }
+
+    /**
+     * Completion-time fold of remaining query-scoped planning I/O and streamed-refill scan stats
+     * from {@code reservation}. Snapshots and resets both tallies so Page-1 counts are not
+     * double-counted and repeat calls are idempotent.
+     */
+    public void foldCompletionExternalStats(@Nullable ExternalPlanningReservation reservation) {
+        if (reservation == null) {
+            return;
+        }
+        foldPlanningIo(reservation);
+        ExternalPlanningIo.RefillScanStats snap = reservation.planningIo().snapshotAndResetRefillScanStats();
+        addExternalScanStats(snap.filesScanned(), snap.splitsScanned(), snap.bytesPlanned());
     }
 
     public Collection<TimeSpanMarker> timeSpanMarkers() {
@@ -983,14 +1023,11 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         if (warm > 0) {
             builder.field("external_warm_aggregates", warm);
         }
-        long splitDiscovery = profile.splitDiscoveryNanos.get();
-        if (splitDiscovery > 0) {
-            builder.field(SPLIT_DISCOVERY, splitDiscovery);
-        }
-        long splitDiscoveryCpu = profile.splitDiscoveryCpuNanos.get();
-        if (splitDiscoveryCpu > 0) {
-            builder.field(SPLIT_DISCOVERY_CPU, splitDiscoveryCpu);
-        }
+        // Always emitted, with its CPU sibling and like planning_cpu_nanos: the CPU is one of the four billed CPU components, and a
+        // consumer that sums them, or compares the CPU with the wall time, cannot tell a zero (e.g. a Parquet query answered from
+        // the footer, or thread CPU time not measurable) from an absent field.
+        builder.field(SPLIT_DISCOVERY, profile.splitDiscoveryNanos.get());
+        builder.field(SPLIT_DISCOVERY_CPU, profile.splitDiscoveryCpuNanos.get());
         long planningBytes = profile.externalPlanningBytesRead.get();
         if (planningBytes > 0) {
             builder.field(PLANNING_BYTES_READ, planningBytes);

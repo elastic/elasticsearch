@@ -434,6 +434,14 @@ setup:
 
 ---
 "A source-only runtime field under a nested name reads the parent's synthetic source":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_runtime_fields]
+      reason: "a runtime field under a nested name is a column of the parent"
   - do:
       indices.create:
         index: ne_runtime_synthetic
@@ -1523,6 +1531,14 @@ setup:
 
 ---
 "A source-only runtime keyword under a nested name reads the parent's synthetic source like stored source":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_runtime_fields]
+      reason: "a runtime field under a nested name is a column of the parent"
   - do:
       indices.create:
         index: ne_runtime_keyword_synthetic

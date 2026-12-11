@@ -14,6 +14,7 @@ import org.apache.lucene.analysis.tokenattributes.TermToBytesRefAttribute;
 import org.apache.lucene.document.FieldType;
 import org.apache.lucene.document.KnnByteVectorField;
 import org.apache.lucene.document.KnnFloatVectorField;
+import org.apache.lucene.document.NumericDocValuesField;
 import org.apache.lucene.document.column.BinaryColumn;
 import org.apache.lucene.document.column.BytesRefValuesCursor;
 import org.apache.lucene.document.column.Column;
@@ -40,7 +41,6 @@ import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.ColumnarPayloadColumn;
 import org.elasticsearch.escf.EscfBatch;
-import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
@@ -51,6 +51,7 @@ import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.plugins.internal.DocumentParsingProvider;
 import org.elasticsearch.plugins.internal.XContentMeteringParserDecorator;
 import org.elasticsearch.sourcebatch.MappedColumns;
+import org.elasticsearch.sourcebatch.SourceRowXContentParser;
 import org.elasticsearch.sourcebatch.SourceSchema;
 import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -163,7 +164,7 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
         boolean floatElementsFromMapping,
         Batch... scenarios
     ) throws IOException {
-        assertColumnarMatchesXContent(mapping, indexSettings, encoder, floatElementsFromMapping, List.of(), scenarios);
+        assertColumnarMatchesXContent(mapping, indexSettings, encoder, floatElementsFromMapping, List.of(), false, scenarios);
     }
 
     // Parity check for batches that are one shard's part of a bulk. The documents of otherShardSources go to another shard of the
@@ -174,7 +175,7 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
         List<String> otherShardSources,
         Batch... scenarios
     ) throws IOException {
-        assertColumnarMatchesXContent(mapping, indexSettings, SourceEncoder.SIMD, randomBoolean(), otherShardSources, scenarios);
+        assertColumnarMatchesXContent(mapping, indexSettings, SourceEncoder.SIMD, randomBoolean(), otherShardSources, false, scenarios);
     }
 
     private void assertColumnarMatchesXContent(
@@ -183,17 +184,18 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
         SourceEncoder encoder,
         boolean floatElementsFromMapping,
         List<String> otherShardSources,
+        boolean rowPathReference,
         Batch... scenarios
     ) throws IOException {
         final MapperService mapperService = createMapperService(indexSettings, mapping);
         for (Batch scenario : scenarios) {
-            assertScenario(mapperService, scenario, encoder, floatElementsFromMapping, otherShardSources);
+            assertScenario(mapperService, scenario, encoder, floatElementsFromMapping, otherShardSources, rowPathReference);
         }
         final Settings columnarStored = withColumnarStoredSource(indexSettings);
         if (columnarStored != null) {
             final MapperService columnarStoredService = createMapperService(columnarStored, mapping);
             for (Batch scenario : scenarios) {
-                assertScenario(columnarStoredService, scenario, encoder, floatElementsFromMapping, otherShardSources);
+                assertScenario(columnarStoredService, scenario, encoder, floatElementsFromMapping, otherShardSources, rowPathReference);
             }
         }
     }
@@ -211,15 +213,37 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
         final boolean floatElementsFromMapping = randomBoolean();
         final MapperService mapperService = createMapperService(indexVersion, indexSettings, mapping);
         for (Batch scenario : scenarios) {
-            assertScenario(mapperService, scenario, SourceEncoder.SIMD, floatElementsFromMapping, List.of());
+            assertScenario(mapperService, scenario, SourceEncoder.SIMD, floatElementsFromMapping, List.of(), false);
         }
         final Settings columnarStored = withColumnarStoredSource(indexSettings);
         if (columnarStored != null) {
             final MapperService columnarStoredService = createMapperService(indexVersion, columnarStored, mapping);
             for (Batch scenario : scenarios) {
-                assertScenario(columnarStoredService, scenario, SourceEncoder.SIMD, floatElementsFromMapping, List.of());
+                assertScenario(columnarStoredService, scenario, SourceEncoder.SIMD, floatElementsFromMapping, List.of(), false);
             }
         }
+    }
+
+    /**
+     * Like {@link #assertColumnarMatchesXContent(XContentBuilder, Settings, SourceEncoder, Batch...)}, but the reference is parsed as
+     * {@code TransportShardBulkAction} parses a batch that falls back: each document in place from its row of the batch, with
+     * {@code SourceRowXContentParser}, instead of from its JSON bytes. Use it where the two parses differ, so that the batch path is
+     * held to what a fallback of the same documents indexes. The known differences are that a number too large for a long is a string
+     * in a row (https://github.com/elastic/elasticsearch/issues/169525), and that a floating point number is a double however the mapper reads it.
+     */
+    protected final void assertColumnarMatchesRowPath(
+        XContentBuilder mapping,
+        Settings indexSettings,
+        SourceEncoder encoder,
+        Batch... scenarios
+    ) throws IOException {
+        assertColumnarMatchesXContent(mapping, indexSettings, encoder, randomBoolean(), List.of(), true, scenarios);
+    }
+
+    /** As {@link #assertColumnarMatchesRowPath(XContentBuilder, Settings, SourceEncoder, Batch...)}, with the default encoder. */
+    protected final void assertColumnarMatchesRowPath(XContentBuilder mapping, Settings indexSettings, Batch... scenarios)
+        throws IOException {
+        assertColumnarMatchesRowPath(mapping, indexSettings, SourceEncoder.SIMD, scenarios);
     }
 
     /**
@@ -339,7 +363,8 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
         Batch scenario,
         SourceEncoder encoder,
         boolean floatElementsFromMapping,
-        List<String> otherShardSources
+        List<String> otherShardSources,
+        boolean rowPathReference
     ) throws IOException {
         final List<Doc> docs = scenario.docs();
         final int docCount = docs.size();
@@ -385,30 +410,9 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                             + describeRefusal(mappingLookup, indexSettings, escfBatch)
                     );
                 }
-                // Drive every metadata mapper through its columnar hooks, mirroring the preParse-all / postParse-all ordering of the
-                // row-major path. resolveMappers has already refused the batch if any of them cannot take part.
-                final MetadataFieldMapper[] metadataMappers = mappingLookup.getMapping().getSortedMetadataMappers();
-                for (MetadataFieldMapper m : metadataMappers) {
-                    m.preColumnarParse(ctx);
-                }
-                final FieldMapper[] columnMappers = resolution.columnMappers();
-                for (int c = 0; c < columnMappers.length; c++) {
-                    if (columnMappers[c] != null) {
-                        columnMappers[c].mapColumnBatch(ctx, escfBatch.column(c));
-                    }
-                }
-                for (ColumnGroupResolver.ColumnGroupResolution group : resolution.columnGroups()) {
-                    final int[] leafIndexes = group.leafIndexes();
-                    final EscfColumn[] groupColumns = new EscfColumn[leafIndexes.length];
-                    for (int i = 0; i < leafIndexes.length; i++) {
-                        groupColumns[i] = escfBatch.column(leafIndexes[i]);
-                    }
-                    group.mapper().mapColumnGroupBatch(ctx, groupColumns, group.relativePaths());
-                }
-
-                for (MetadataFieldMapper m : metadataMappers) {
-                    m.postColumnarParse(ctx);
-                }
+                // Map the batch exactly as production does: the metadata mappers before and after the field mappers, the group mappers
+                // and the nested children. resolveMappers has already refused the batch if any of them cannot take part.
+                ShardBatchMapper.mapInto(ctx, escfBatch, resolution);
 
                 // Apply engine values to the backing byte arrays before reading via either cursor path.
                 final MappedColumns mc = ctx.columns();
@@ -426,8 +430,19 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                     // When the doc carries a coordinator-computed tsid (time-series path), pass it to
                     // SourceToParse so the row-path DocumentParser reads the same tsid bytes via
                     // SourceToParse#tsid() rather than re-building it from source dimensions.
-                    final SourceToParse sourceToParse = doc.tsid() != null
-                        ? new SourceToParse(
+                    final SourceToParse sourceToParse;
+                    if (rowPathReference) {
+                        sourceToParse = new SourceToParse(
+                            doc.id(),
+                            new RowSource(SourceRowXContentParser.buildSchemaTree(escfBatch.schema()), escfBatch.row(i), XContentType.JSON),
+                            doc.routing(),
+                            Map.of(),
+                            Map.of(),
+                            XContentMeteringParserDecorator.NOOP,
+                            doc.tsid()
+                        );
+                    } else if (doc.tsid() != null) {
+                        sourceToParse = new SourceToParse(
                             doc.id(),
                             new BytesSource(sourceBytesArray[i], XContentType.JSON, true),
                             doc.routing(),
@@ -435,9 +450,14 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                             Map.of(),
                             XContentMeteringParserDecorator.NOOP,
                             doc.tsid()
-                        )
-                        : new SourceToParse(doc.id(), sourceBytesArray[i], XContentType.JSON, doc.routing());
+                        );
+                    } else {
+                        sourceToParse = new SourceToParse(doc.id(), sourceBytesArray[i], XContentType.JSON, doc.routing());
+                    }
                     final ParsedDocument pd = mapperService.documentMapper().parse(sourceToParse);
+                    if (rowPathReference) {
+                        useJsonSourceSize(pd, sourceBytesArray[i].length());
+                    }
                     // Apply the same engine values as the columnar path (mirrors InternalEngine lines 1910-1911).
                     pd.updateSeqID(doc.seqNo(), scenario.primaryTerm());
                     pd.version().setLongValue(doc.version());
@@ -449,13 +469,13 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                     xcBlocks.add(toBlock(pd.docs(), indexVersionCreated));
                 }
 
-                // Compare the blocks that the row cursor hands to the engine's row write with x-content.
-                final MappedColumns.RowCursor rowCursor = mc.rowCursor();
+                // Compare the blocks that the block cursor hands to the engine's row write with x-content.
+                final MappedColumns.BlockCursor blockCursor = mc.blockCursor();
                 for (int i = 0; i < docCount; i++) {
                     assertBlocksEqual(
                         xcBlocks.get(i),
-                        actualBlock(rowCursor),
-                        "Batch [" + scenario.name() + "] doc[" + i + "] id=[" + docs.get(i).id() + "]: x-content vs row-cursor"
+                        actualBlock(blockCursor, indexVersionCreated),
+                        "Batch [" + scenario.name() + "] doc[" + i + "] id=[" + docs.get(i).id() + "]: x-content vs block cursor"
                     );
                 }
 
@@ -486,6 +506,19 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                 }
 
                 assertFilteredColumnBatchHoldsRemainingDocs(mc, docCount, scenario.name());
+            }
+        }
+    }
+
+    /**
+     * A row reports the size of its encoded values as its source size, a stand-in that differs from the length of the JSON, which the
+     * batch records. The size says nothing about the fields under test, so the row-path reference takes the exact length.
+     */
+    private static void useJsonSourceSize(ParsedDocument parsed, int jsonLength) {
+        final List<IndexableField> fields = parsed.rootDoc().getFields();
+        for (int f = 0; f < fields.size(); f++) {
+            if (fields.get(f).name().equals(SourceFieldMapper.RECOVERY_SOURCE_SIZE_NAME)) {
+                fields.set(f, new NumericDocValuesField(SourceFieldMapper.RECOVERY_SOURCE_SIZE_NAME, jsonLength));
             }
         }
     }
@@ -571,13 +604,9 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
         return new DocBlock(children, toDescriptors(documents.getLast().getFields()));
     }
 
-    /**
-     * Reads the next document from the row cursor. For now a batch only has a root document, so the block has no children. Phase 1 of
-     * elastic/elasticsearch#167077 changes this when {@code MappedColumns} gets a block cursor.
-     */
-    private static DocBlock actualBlock(MappedColumns.RowCursor rowCursor) {
-        rowCursor.advance();
-        return new DocBlock(Map.of(), toDescriptors(rowCursor.fields()));
+    /** Reads the next block from the block cursor: the children of the document, then the document. */
+    private static DocBlock actualBlock(MappedColumns.BlockCursor blockCursor, IndexVersion indexVersionCreated) {
+        return toBlock(blockCursor.advance(), indexVersionCreated);
     }
 
     /** Asserts that two blocks have the same nested paths, the same children for each path in source order, and the same root. */
@@ -650,7 +679,9 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                 resolution,
                 Engine.Operation.Origin.PRIMARY,
                 new BytesRefRecycler(new MockPageCacheRecycler(Settings.EMPTY)),
-                DocumentParsingProvider.EMPTY_INSTANCE
+                DocumentParsingProvider.EMPTY_INSTANCE,
+                // map the nested values, so that the pins test the rules of the nested mapping and not the temporary refusal of them
+                true
             );
             if (mapped != null) {
                 mapped.close();

@@ -21,6 +21,7 @@ import org.apache.lucene.search.Scorer;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.Bits;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
@@ -108,10 +109,51 @@ public class BatchedTopNCollectorTests extends MapperServiceTestCase {
             int limit = between(1, 300);
             List<Long> expected = topN(reader, limit, ascending, "_first".equals(missing), docsOf(searcher, query));
             for (var kind : LuceneTopNSourceOperator.CollectorKind.values()) {
-                List<Integer> emitted = run(shardContext, query, List.of(sort), limit, kind);
+                LimitedBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(100));
+                List<Integer> emitted = run(shardContext, query, List.of(sort), limit, kind, breaker);
+                assertThat(breaker.getUsed(), equalTo(0L));
                 List<Long> actual = topN(reader, limit, ascending, "_first".equals(missing), emitted);
                 assertThat(kind + " " + sort + " limit " + limit, actual, equalTo(expected));
             }
+        });
+    }
+
+    /**
+     * A breaker too small for the arrays of the collector breaks while they grow, and the collector releases what it charged.
+     */
+    public void testBreaks() throws IOException {
+        MapperService mapperService = createMapperService("""
+            {"_doc": {"properties": {"v": {"type": "long"}}}}""");
+        int docCount = between(5000, 20000);
+        withLuceneIndex(mapperService, iw -> {
+            for (int i = 0; i < docCount; i++) {
+                long value = i;
+                iw.addDocuments(mapperService.documentMapper().parse(source(Integer.toString(i), b -> b.field("v", value), null)).docs());
+            }
+        }, reader -> {
+            IndexSearcher searcher = new ContextIndexSearcher(
+                reader,
+                IndexSearcher.getDefaultSimilarity(),
+                null,
+                TrivialQueryCachingPolicy.NEVER,
+                false
+            );
+            var ctx = createSearchExecutionContext(mapperService, searcher);
+            ShardContext shardContext = new EsPhysicalOperationProviders.DefaultShardContext(0, () -> {}, ctx, AliasFilter.EMPTY);
+            FieldSortBuilder sort = new FieldSortBuilder("v").order(randomFrom(SortOrder.values()));
+            LimitedBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofBytes(between(1024, 8 * 1024)));
+            expectThrows(
+                CircuitBreakingException.class,
+                () -> run(
+                    shardContext,
+                    new MatchAllDocsQuery(),
+                    List.of(sort),
+                    between(1, 10000),
+                    LuceneTopNSourceOperator.CollectorKind.BATCHED,
+                    breaker
+                )
+            );
+            assertThat(breaker.getUsed(), equalTo(0L));
         });
     }
 
@@ -130,7 +172,8 @@ public class BatchedTopNCollectorTests extends MapperServiceTestCase {
         Query query,
         List<SortBuilder<?>> sorts,
         int limit,
-        LuceneTopNSourceOperator.CollectorKind kind
+        LuceneTopNSourceOperator.CollectorKind kind,
+        CircuitBreaker breaker
     ) throws IOException {
         int drivers = between(1, 3);
         LuceneTopNSourceOperator.Factory factory = new LuceneTopNSourceOperator.Factory(
@@ -149,7 +192,6 @@ public class BatchedTopNCollectorTests extends MapperServiceTestCase {
             randomBoolean() ? new SharedSortBound(sorts.size()) : null,
             kind
         );
-        LimitedBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(100));
         BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
         List<SourceOperator> operators = new ArrayList<>();
         List<Integer> docs = new ArrayList<>();
@@ -177,7 +219,6 @@ public class BatchedTopNCollectorTests extends MapperServiceTestCase {
         } finally {
             Releasables.close(operators);
         }
-        assertThat(breaker.getUsed(), equalTo(0L));
         return docs;
     }
 

@@ -20,6 +20,7 @@ import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.SortedNumericSelector;
 import org.apache.lucene.search.SortedNumericSortField;
+import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.DocIdSetBuilder;
 import org.apache.lucene.util.IntroSelector;
 import org.apache.lucene.util.IntroSorter;
@@ -91,20 +92,26 @@ final class BatchedTopNCollector implements TopNCollector {
 
     /**
      * The candidates: keys and shard doc ids. They are cut back to the best {@link #limit} when {@link #size} reaches
-     * {@link #compactAt}.
+     * {@link #compactAt}. They start at the limit and grow with the candidates.
      */
-    private final long[] keys;
-    private final int[] docs;
+    private long[] keys;
+    private int[] docs;
     private final int compactAt;
     private int size;
-    private final long reservedBytes;
+    /**
+     * The bytes of {@link #keys}, {@link #docs} and {@link #batch} charged to the breaker.
+     */
+    private long reservedBytes;
     /**
      * Whether {@link #boundKey} holds the N-th best key.
      */
     private boolean hasBound;
     private long boundKey;
 
-    private final int[] batch = new int[BATCH + RANGE];
+    /**
+     * The gathered documents. They start at the limit, where the first batch is read, and grow up to a full batch and range.
+     */
+    private int[] batch;
     private int batchSize;
     private final BatchDocs batchDocs = new BatchDocs();
     private final LeafCollector leafCollector = new LeafCollector() {
@@ -113,6 +120,9 @@ final class BatchedTopNCollector implements TopNCollector {
 
         @Override
         public void collect(int doc) {
+            if (batchSize == batch.length) {
+                batch = grow(batch, batchSize + 1);
+            }
             batch[batchSize++] = doc;
         }
 
@@ -198,11 +208,6 @@ final class BatchedTopNCollector implements TopNCollector {
         this.resolution = shared != null && fieldType instanceof DateFieldMapper.DateFieldType date ? date.resolution() : null;
         this.hasPoints = fieldType.indexType().hasPoints();
         this.compactAt = 2 * limit;
-        long bytes = (long) (compactAt + BATCH + RANGE) * (Long.BYTES + Integer.BYTES) + RamUsageEstimator.sizeOf(batch);
-        breaker.addEstimateBytesAndMaybeBreak(bytes, "esql batched topn");
-        this.reservedBytes = bytes;
-        this.keys = new long[compactAt + BATCH + RANGE];
-        this.docs = new int[compactAt + BATCH + RANGE];
         this.loader = shardContext.blockLoader(
             sort.getFieldName(),
             false,
@@ -213,6 +218,11 @@ final class BatchedTopNCollector implements TopNCollector {
             ByteSizeValue.ZERO
         );
         this.loaderFactory = new ComputeBlockLoaderFactory(driverContext.blockFactory());
+        int initial = Math.min(limit, BATCH + RANGE);
+        charge(longsBytes(limit) + intsBytes(limit) + intsBytes(initial));
+        this.keys = new long[limit];
+        this.docs = new int[limit];
+        this.batch = new int[initial];
     }
 
     @Override
@@ -294,6 +304,9 @@ final class BatchedTopNCollector implements TopNCollector {
         boolean bounded = hasBound();
         long bound = bounded ? effectiveBoundKey() : 0;
         int docBase = leaf.docBase;
+        if (size + batchSize > keys.length) {
+            growCandidates(size + batchSize);
+        }
         try (Block block = (Block) reader.read(loaderFactory, batchDocs, 0, false)) {
             LongBlock values = (LongBlock) block;
             for (int i = 0; i < batchSize; i++) {
@@ -309,6 +322,48 @@ final class BatchedTopNCollector implements TopNCollector {
         if (size >= compactAt || (this.hasBound == false && size >= limit)) {
             compact();
         }
+    }
+
+    private void charge(long bytes) {
+        breaker.addEstimateBytesAndMaybeBreak(bytes, "esql batched topn");
+        reservedBytes += bytes;
+    }
+
+    private void release(long bytes) {
+        breaker.addWithoutBreaking(-bytes);
+        reservedBytes -= bytes;
+    }
+
+    /**
+     * Grows the gathered documents to hold at least {@code minSize}, at most a full batch and range.
+     */
+    private int[] grow(int[] array, int minSize) {
+        int length = Math.min(BATCH + RANGE, ArrayUtil.oversize(minSize, Integer.BYTES));
+        charge(intsBytes(length));
+        int[] grown = ArrayUtil.growExact(array, length);
+        release(intsBytes(array.length));
+        return grown;
+    }
+
+    /**
+     * Grows the candidates to hold at least {@code minSize}, at most what a batch appended to {@link #compactAt} needs.
+     */
+    private void growCandidates(int minSize) {
+        int length = Math.min(compactAt + BATCH + RANGE, ArrayUtil.oversize(minSize, Long.BYTES));
+        charge(longsBytes(length) + intsBytes(length));
+        long[] grownKeys = ArrayUtil.growExact(keys, length);
+        int[] grownDocs = ArrayUtil.growExact(docs, length);
+        release(longsBytes(keys.length) + intsBytes(docs.length));
+        keys = grownKeys;
+        docs = grownDocs;
+    }
+
+    private static long longsBytes(int length) {
+        return RamUsageEstimator.alignObjectSize(RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) length * Long.BYTES);
+    }
+
+    private static long intsBytes(int length) {
+        return RamUsageEstimator.alignObjectSize(RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) length * Integer.BYTES);
     }
 
     private long key(LongBlock values, int position) {
@@ -544,7 +599,7 @@ final class BatchedTopNCollector implements TopNCollector {
 
     @Override
     public void close() {
-        Releasables.close(reader, loaderFactory, () -> breaker.addWithoutBreaking(-reservedBytes));
+        Releasables.close(reader, loaderFactory, () -> release(reservedBytes));
     }
 
     private int compare(int i, int j) {

@@ -112,6 +112,23 @@ public class SageMakerElasticTextEmbeddingServiceSettingsTests extends Inference
         assertThat(withoutDimensions.dimensionsSetByUser(), is(false));
     }
 
+    public void testFromRequest_ExplicitNullDimensions_TreatedAsAbsent() {
+        var map = validMap();
+        map.put("dimensions", null);
+        var settings = ElasticTextEmbeddingPayload.ApiServiceSettings.fromMap(map, ConfigurationParseContext.REQUEST);
+        assertThat(settings.dimensions(), is(nullValue()));
+        assertThat(settings.dimensionsSetByUser(), is(false));
+        assertThat(map, not(hasKey("dimensions")));
+    }
+
+    public void testFromStorage_ExplicitNullDimensions_TreatedAsAbsent() {
+        var map = validMap();
+        map.put("dimensions", null);
+        map.put("dimensions_set_by_user", false);
+        var settings = ElasticTextEmbeddingPayload.ApiServiceSettings.fromMap(map, ConfigurationParseContext.PERSISTENT);
+        assertThat(settings.dimensions(), is(nullValue()));
+    }
+
     public void testFromRequest_DoesNotConsumeDimensionsSetByUser() {
         // In a request, dimensions_set_by_user is not consumed, so it remains in the map for the service to reject as unknown.
         var map = validMap();

@@ -27,6 +27,7 @@ import org.elasticsearch.xcontent.ObjectParser;
 import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.ToXContentObject;
 import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xpack.core.inference.InferenceUtils;
 import org.elasticsearch.xpack.core.inference.results.DenseEmbeddingBitResults;
@@ -386,7 +387,13 @@ public class ElasticTextEmbeddingPayload implements ElasticPayload {
 
         private static ObjectParser<Builder, ConfigurationParseContext> createParser() {
             var parser = new ObjectParser<Builder, ConfigurationParseContext>(SERVICE_SETTINGS.toString(), true, Builder::new);
-            parser.declareInt(Builder::setDimensions, new ParseField(DIMENSIONS_FIELD));
+            // An explicit null is treated the same as an omitted dimensions field.
+            parser.declareField(
+                Builder::setDimensions,
+                p -> p.currentToken() == XContentParser.Token.VALUE_NULL ? null : p.intValue(),
+                new ParseField(DIMENSIONS_FIELD),
+                ObjectParser.ValueType.INT_OR_NULL
+            );
             parser.declareBoolean(Builder::setDimensionsSetByUser, new ParseField(DIMENSIONS_SET_BY_USER_FIELD));
             parser.declareString(Builder::setSimilarity, EnumParser::parseSimilarity, new ParseField(SIMILARITY_FIELD));
             parser.declareString(

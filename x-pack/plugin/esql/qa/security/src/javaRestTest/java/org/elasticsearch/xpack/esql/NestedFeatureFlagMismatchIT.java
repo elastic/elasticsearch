@@ -5,7 +5,7 @@
  * 2.0.
  */
 
-package org.elasticsearch.xpack.esql.qa.multi_node;
+package org.elasticsearch.xpack.esql;
 
 import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
 

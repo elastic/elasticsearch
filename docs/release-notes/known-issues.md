@@ -34,10 +34,10 @@ Known issues are significant defects or limitations that may impact your impleme
 
   Refer to [#163402](https://github.com/elastic/elasticsearch/issues/163402) for further details.
 
-* On `dense_vector` fields with no `index_options`, the HNSW graph is built with `ef_construction` set to 16 instead of the documented default of 100. A lower `ef_construction` builds a lower quality graph, which can reduce recall at a given `num_candidates`. Segments flushed or merged on an affected version keep the lower quality graph until they are rewritten. The following fields are affected:
+* On `dense_vector` fields with no `index_options`, the HNSW graph is built with `ef_construction` set to 16 instead of the documented default of 100. A lower `ef_construction` builds a lower quality graph, which can reduce recall at a given `num_candidates`. This affects {{es}} 9.3.0 through 9.5.8 and 9.6.0. Which segments are affected depends on the version that writes the segment. The following fields are affected:
 
-  * Fields with `element_type: bit`, in indices created on any version.
-  * Fields with `element_type: bfloat16`, only in indices created on {{es}} 9.3.0 through 9.3.2. Indices created on 9.3.3 or later get default `index_options` and are not affected.
+  * Fields with `element_type: bit`.
+  * Fields with `element_type: bfloat16` in indices created on {{es}} 9.3.0 through 9.3.2. Indices created on 9.3.3 or later give `bfloat16` fields default `index_options`, so they are not affected.
 
   This issue is fixed in [#169433](https://github.com/elastic/elasticsearch/pull/169433), released in {{es}} 9.5.9, 9.6.1, and 9.7.0. To avoid the issue on an affected version, set `index_options` explicitly, for example `"index_options": { "type": "hnsw" }`, and reindex existing data.
 
@@ -65,10 +65,10 @@ Known issues are significant defects or limitations that may impact your impleme
 
   Refer to [#158212](https://github.com/elastic/elasticsearch/issues/158212) for further details, including information about determining whether your cluster has been affected by this issue and our recommended workarounds should any be needed.
 
-* On `dense_vector` fields with no `index_options`, the HNSW graph is built with `ef_construction` set to 16 instead of the documented default of 100. A lower `ef_construction` builds a lower quality graph, which can reduce recall at a given `num_candidates`. Segments flushed or merged on an affected version keep the lower quality graph until they are rewritten. The following fields are affected:
+* On `dense_vector` fields with no `index_options`, the HNSW graph is built with `ef_construction` set to 16 instead of the documented default of 100. A lower `ef_construction` builds a lower quality graph, which can reduce recall at a given `num_candidates`. This affects {{es}} 9.3.0 through 9.5.8 and 9.6.0. Which segments are affected depends on the version that writes the segment. The following fields are affected:
 
-  * Fields with `element_type: bit`, in indices created on any version.
-  * Fields with `element_type: bfloat16`, only in indices created on {{es}} 9.3.0 through 9.3.2. Indices created on 9.3.3 or later get default `index_options` and are not affected.
+  * Fields with `element_type: bit`.
+  * Fields with `element_type: bfloat16` in indices created on {{es}} 9.3.0 through 9.3.2. Indices created on 9.3.3 or later give `bfloat16` fields default `index_options`, so they are not affected.
 
   This issue is fixed in [#169433](https://github.com/elastic/elasticsearch/pull/169433), released in {{es}} 9.5.9, 9.6.1, and 9.7.0. To avoid the issue on an affected version, set `index_options` explicitly, for example `"index_options": { "type": "hnsw" }`, and reindex existing data.
 
@@ -107,10 +107,10 @@ Known issues are significant defects or limitations that may impact your impleme
 
   Refer to [#158212](https://github.com/elastic/elasticsearch/issues/158212) for further details, including information about determining whether your cluster has been affected by this issue and our recommended workarounds should any be needed.
 
-* On `dense_vector` fields with no `index_options`, the HNSW graph is built with `ef_construction` set to 16 instead of the documented default of 100. A lower `ef_construction` builds a lower quality graph, which can reduce recall at a given `num_candidates`. Segments flushed or merged on an affected version keep the lower quality graph until they are rewritten. The following fields are affected:
+* On `dense_vector` fields with no `index_options`, the HNSW graph is built with `ef_construction` set to 16 instead of the documented default of 100. A lower `ef_construction` builds a lower quality graph, which can reduce recall at a given `num_candidates`. This affects {{es}} 9.3.0 through 9.5.8 and 9.6.0. Which segments are affected depends on the version that writes the segment. The following fields are affected:
 
-  * Fields with `element_type: bit`, in indices created on any version.
-  * Fields with `element_type: bfloat16`, only in indices created on {{es}} 9.3.0 through 9.3.2. Indices created on 9.3.3 or later get default `index_options` and are not affected.
+  * Fields with `element_type: bit`.
+  * Fields with `element_type: bfloat16` in indices created on {{es}} 9.3.0 through 9.3.2. Indices created on 9.3.3 or later give `bfloat16` fields default `index_options`, so they are not affected.
 
   This issue is fixed in [#169433](https://github.com/elastic/elasticsearch/pull/169433), released in {{es}} 9.5.9, 9.6.1, and 9.7.0. To avoid the issue on an affected version, set `index_options` explicitly, for example `"index_options": { "type": "hnsw" }`, and reindex existing data.
 
@@ -148,10 +148,10 @@ Known issues are significant defects or limitations that may impact your impleme
 
   Refer to [#155678](https://github.com/elastic/elasticsearch/issues/155678) for further details.
 
-* On `dense_vector` fields with no `index_options`, the HNSW graph is built with `ef_construction` set to 16 instead of the documented default of 100. A lower `ef_construction` builds a lower quality graph, which can reduce recall at a given `num_candidates`. Segments flushed or merged on an affected version keep the lower quality graph until they are rewritten. The following fields are affected:
+* On `dense_vector` fields with no `index_options`, the HNSW graph is built with `ef_construction` set to 16 instead of the documented default of 100. A lower `ef_construction` builds a lower quality graph, which can reduce recall at a given `num_candidates`. This affects {{es}} 9.3.0 through 9.5.8 and 9.6.0. Which segments are affected depends on the version that writes the segment. The following fields are affected:
 
-  * Fields with `element_type: bit`, in indices created on any version.
-  * Fields with `element_type: bfloat16`, only in indices created on {{es}} 9.3.0 through 9.3.2. Indices created on 9.3.3 or later get default `index_options` and are not affected.
+  * Fields with `element_type: bit`.
+  * Fields with `element_type: bfloat16` in indices created on {{es}} 9.3.0 through 9.3.2. Indices created on 9.3.3 or later give `bfloat16` fields default `index_options`, so they are not affected.
 
   This issue is fixed in [#169433](https://github.com/elastic/elasticsearch/pull/169433), released in {{es}} 9.5.9, 9.6.1, and 9.7.0. To avoid the issue on an affected version, set `index_options` explicitly, for example `"index_options": { "type": "hnsw" }`, and reindex existing data.
 
@@ -163,10 +163,10 @@ Known issues are significant defects or limitations that may impact your impleme
 
   Refer to [#155678](https://github.com/elastic/elasticsearch/issues/155678) for further details.
 
-* On `dense_vector` fields with no `index_options`, the HNSW graph is built with `ef_construction` set to 16 instead of the documented default of 100. A lower `ef_construction` builds a lower quality graph, which can reduce recall at a given `num_candidates`. Segments flushed or merged on an affected version keep the lower quality graph until they are rewritten. The following fields are affected:
+* On `dense_vector` fields with no `index_options`, the HNSW graph is built with `ef_construction` set to 16 instead of the documented default of 100. A lower `ef_construction` builds a lower quality graph, which can reduce recall at a given `num_candidates`. This affects {{es}} 9.3.0 through 9.5.8 and 9.6.0. Which segments are affected depends on the version that writes the segment. The following fields are affected:
 
-  * Fields with `element_type: bit`, in indices created on any version.
-  * Fields with `element_type: bfloat16`, only in indices created on {{es}} 9.3.0 through 9.3.2. Indices created on 9.3.3 or later get default `index_options` and are not affected.
+  * Fields with `element_type: bit`.
+  * Fields with `element_type: bfloat16` in indices created on {{es}} 9.3.0 through 9.3.2. Indices created on 9.3.3 or later give `bfloat16` fields default `index_options`, so they are not affected.
 
   This issue is fixed in [#169433](https://github.com/elastic/elasticsearch/pull/169433), released in {{es}} 9.5.9, 9.6.1, and 9.7.0. To avoid the issue on an affected version, set `index_options` explicitly, for example `"index_options": { "type": "hnsw" }`, and reindex existing data.
 
@@ -182,10 +182,10 @@ Known issues are significant defects or limitations that may impact your impleme
 
   The [fix](https://github.com/elastic/elasticsearch/pull/152000) is included in 9.3.7.
 
-* On `dense_vector` fields with no `index_options`, the HNSW graph is built with `ef_construction` set to 16 instead of the documented default of 100. A lower `ef_construction` builds a lower quality graph, which can reduce recall at a given `num_candidates`. Segments flushed or merged on an affected version keep the lower quality graph until they are rewritten. The following fields are affected:
+* On `dense_vector` fields with no `index_options`, the HNSW graph is built with `ef_construction` set to 16 instead of the documented default of 100. A lower `ef_construction` builds a lower quality graph, which can reduce recall at a given `num_candidates`. This affects {{es}} 9.3.0 through 9.5.8 and 9.6.0. Which segments are affected depends on the version that writes the segment. The following fields are affected:
 
-  * Fields with `element_type: bit`, in indices created on any version.
-  * Fields with `element_type: bfloat16`, only in indices created on {{es}} 9.3.0 through 9.3.2. Indices created on 9.3.3 or later get default `index_options` and are not affected.
+  * Fields with `element_type: bit`.
+  * Fields with `element_type: bfloat16` in indices created on {{es}} 9.3.0 through 9.3.2. Indices created on 9.3.3 or later give `bfloat16` fields default `index_options`, so they are not affected.
 
   This issue is fixed in [#169433](https://github.com/elastic/elasticsearch/pull/169433), released in {{es}} 9.5.9, 9.6.1, and 9.7.0. To avoid the issue on an affected version, set `index_options` explicitly, for example `"index_options": { "type": "hnsw" }`, and reindex existing data.
 
@@ -207,10 +207,10 @@ Known issues are significant defects or limitations that may impact your impleme
     -Des.entitlements.policy.repository-gcs=dmVyc2lvbnM6CiAgLSA5LjMuMwpwb2xpY3k6CiAgQUxMLVVOTkFNRUQ6CiAgICAtIHNldF9odHRwc19jb25uZWN0aW9uX3Byb3BlcnRpZXMKICAgIC0gb3V0Ym91bmRfbmV0d29yawogICAgLSBmaWxlczoKICAgICAgICAtIHJlbGF0aXZlX3BhdGg6ICIuY29uZmlnL2djbG91ZCIKICAgICAgICAgIHJlbGF0aXZlX3RvOiBob21lCiAgICAgICAgICBtb2RlOiByZWFkCg==
     ```
 
-* On `dense_vector` fields with no `index_options`, the HNSW graph is built with `ef_construction` set to 16 instead of the documented default of 100. A lower `ef_construction` builds a lower quality graph, which can reduce recall at a given `num_candidates`. Segments flushed or merged on an affected version keep the lower quality graph until they are rewritten. The following fields are affected:
+* On `dense_vector` fields with no `index_options`, the HNSW graph is built with `ef_construction` set to 16 instead of the documented default of 100. A lower `ef_construction` builds a lower quality graph, which can reduce recall at a given `num_candidates`. This affects {{es}} 9.3.0 through 9.5.8 and 9.6.0. Which segments are affected depends on the version that writes the segment. The following fields are affected:
 
-  * Fields with `element_type: bit`, in indices created on any version.
-  * Fields with `element_type: bfloat16`, only in indices created on {{es}} 9.3.0 through 9.3.2. Indices created on 9.3.3 or later get default `index_options` and are not affected.
+  * Fields with `element_type: bit`.
+  * Fields with `element_type: bfloat16` in indices created on {{es}} 9.3.0 through 9.3.2. Indices created on 9.3.3 or later give `bfloat16` fields default `index_options`, so they are not affected.
 
   This issue is fixed in [#169433](https://github.com/elastic/elasticsearch/pull/169433), released in {{es}} 9.5.9, 9.6.1, and 9.7.0. To avoid the issue on an affected version, set `index_options` explicitly, for example `"index_options": { "type": "hnsw" }`, and reindex existing data.
 
@@ -243,10 +243,19 @@ Known issues are significant defects or limitations that may impact your impleme
 
   This bug is fixed in version 9.3.2.
 
-* On `dense_vector` fields with no `index_options`, the HNSW graph is built with `ef_construction` set to 16 instead of the documented default of 100. A lower `ef_construction` builds a lower quality graph, which can reduce recall at a given `num_candidates`. Segments flushed or merged on an affected version keep the lower quality graph until they are rewritten. The following fields are affected:
+* On `dense_vector` fields with no `index_options`, the HNSW graph is built with `ef_construction` set to 16 instead of the documented default of 100. A lower `ef_construction` builds a lower quality graph, which can reduce recall at a given `num_candidates`. This affects {{es}} 9.3.0 through 9.5.8 and 9.6.0. Which segments are affected depends on the version that writes the segment. The following fields are affected:
 
-  * Fields with `element_type: bit`, in indices created on any version.
-  * Fields with `element_type: bfloat16`, only in indices created on {{es}} 9.3.0 through 9.3.2. Indices created on 9.3.3 or later get default `index_options` and are not affected.
+  * Fields with `element_type: bit`.
+  * Fields with `element_type: bfloat16` in indices created on {{es}} 9.3.0 through 9.3.2. Indices created on 9.3.3 or later give `bfloat16` fields default `index_options`, so they are not affected.
+
+  This issue is fixed in [#169433](https://github.com/elastic/elasticsearch/pull/169433), released in {{es}} 9.5.9, 9.6.1, and 9.7.0. To avoid the issue on an affected version, set `index_options` explicitly, for example `"index_options": { "type": "hnsw" }`, and reindex existing data.
+
+## 9.3.0 [elasticsearch-9.3.0-known-issues]
+
+* On `dense_vector` fields with no `index_options`, the HNSW graph is built with `ef_construction` set to 16 instead of the documented default of 100. A lower `ef_construction` builds a lower quality graph, which can reduce recall at a given `num_candidates`. This affects {{es}} 9.3.0 through 9.5.8 and 9.6.0. Which segments are affected depends on the version that writes the segment. The following fields are affected:
+
+  * Fields with `element_type: bit`.
+  * Fields with `element_type: bfloat16` in indices created on {{es}} 9.3.0 through 9.3.2. Indices created on 9.3.3 or later give `bfloat16` fields default `index_options`, so they are not affected.
 
   This issue is fixed in [#169433](https://github.com/elastic/elasticsearch/pull/169433), released in {{es}} 9.5.9, 9.6.1, and 9.7.0. To avoid the issue on an affected version, set `index_options` explicitly, for example `"index_options": { "type": "hnsw" }`, and reindex existing data.
 
@@ -361,6 +370,7 @@ To mitigate this issue, the disk space checker is disabled by default in 9.0.3 b
   * reducing the grouping key cardinality, by filtering out values before STATS
 
 ## 9.0.0 [elasticsearch-9.0.0-known-issues]
+
 * A `simple_pattern` tokenizer whose regex does not compile to a Deterministic Finite Automaton (DFA) fails to instantiate on 9.x with `java.lang.IllegalArgumentException: please determinize the incoming automaton first`. Indices whose analyzers reference such a tokenizer cannot open their shards on 9.x nodes, so during a rolling upgrade from 8.x their replicas fail to allocate on upgraded nodes, and once all nodes are on 9.x their primaries cannot open either. Simple regexes (e.g. `[a-z]+`, `foo|bar`) are unaffected; patterns such as `ab|ac` or `[0-9]{2}/[0-9]{2}/[0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2}` fail. The sibling `simple_pattern_split` tokenizer is not affected.
 
   This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0 and is fixed in [#164859](https://github.com/elastic/elasticsearch/pull/164859), released in Elasticsearch v9.5.7, v9.6.1, and v9.7.0. We recommend upgrading directly to a fixed version.

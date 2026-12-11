@@ -53,10 +53,22 @@ public final class QueryDslTimestampBoundsExtractor {
     /**
      * Represents the {@code @timestamp} lower and upper bounds extracted from a query DSL filter.
      *
-     * @param start the lower bound
-     * @param end   the upper bound
+     * <p>
+     * A bound is exclusive when the range that set it leaves the bound itself out, with {@code gt} or {@code lt}. That is for
+     * a caller that reports the range. The bound is the same date either way, so a caller that only reads the dates takes
+     * both as inclusive, which is never narrower than the filter.
+     *
+     * @param start          the lower bound
+     * @param end            the upper bound
+     * @param startExclusive whether {@code start} itself is outside of the range
+     * @param endExclusive   whether {@code end} itself is outside of the range
      */
-    public record TimestampBounds(Instant start, Instant end) {}
+    public record TimestampBounds(Instant start, Instant end, boolean startExclusive, boolean endExclusive) {
+        /** Bounds that are both inclusive. */
+        public TimestampBounds(Instant start, Instant end) {
+            this(start, end, false, false);
+        }
+    }
 
     /**
      * The {@code @timestamp} bounds of a query DSL filter that may leave an end open, unlike {@link TimestampBounds}. At
@@ -207,6 +219,8 @@ public final class QueryDslTimestampBoundsExtractor {
         private final BoundSemantics semantics;
         private Instant start;
         private Instant end;
+        private boolean startExclusive;
+        private boolean endExclusive;
         private boolean foundTimestampRange;
         private boolean invalid;
 
@@ -232,11 +246,22 @@ public final class QueryDslTimestampBoundsExtractor {
                 invalid = true;
                 return;
             }
-            if (lowerBound != null && (start == null || lowerBound.isAfter(start))) {
-                start = lowerBound;
+            // Of two ranges with the same bound, the one that leaves it out is the narrower one
+            if (lowerBound != null) {
+                if (start == null || lowerBound.isAfter(start)) {
+                    start = lowerBound;
+                    startExclusive = range.includeLower() == false;
+                } else if (lowerBound.equals(start)) {
+                    startExclusive |= range.includeLower() == false;
+                }
             }
-            if (upperBound != null && (end == null || upperBound.isBefore(end))) {
-                end = upperBound;
+            if (upperBound != null) {
+                if (end == null || upperBound.isBefore(end)) {
+                    end = upperBound;
+                    endExclusive = range.includeUpper() == false;
+                } else if (upperBound.equals(end)) {
+                    endExclusive |= range.includeUpper() == false;
+                }
             }
         }
 
@@ -245,7 +270,7 @@ public final class QueryDslTimestampBoundsExtractor {
             if (invalid || foundTimestampRange == false || start == null || end == null || start.isAfter(end)) {
                 return null;
             }
-            return new TimestampBounds(start, end);
+            return new TimestampBounds(start, end, startExclusive, endExclusive);
         }
 
         @Nullable

@@ -17,6 +17,7 @@ import java.time.Duration;
 import java.time.Instant;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.nullValue;
@@ -29,6 +30,11 @@ public class RequestedTimeRangeIT extends AbstractEsqlIntegTestCase {
 
     private static final Instant FROM = Instant.parse("2026-01-01T00:00:00Z");
     private static final Instant TO = Instant.parse("2026-01-01T01:00:00Z");
+    /**
+     * Where a filter up to and including {@link #TO} ends. The range query takes a date as all of the unit that it is given to,
+     * here the second, so that it matches up to the last millisecond of it.
+     */
+    private static final Instant TO_INCLUDED = TO.plusMillis(999);
 
     @Before
     public void createIndex() {
@@ -45,7 +51,7 @@ public class RequestedTimeRangeIT extends AbstractEsqlIntegTestCase {
         );
         client().execute(EsqlQueryAction.INSTANCE, request).actionGet().close();
         RequestedTimeRange range = request.requestedTimeRange();
-        assertThat(range, equalTo(new RequestedTimeRange(FROM, TO, range.now())));
+        assertThat(range, equalTo(new RequestedTimeRange(FROM, TO_INCLUDED, range.now())));
     }
 
     public void testFailure() {
@@ -54,7 +60,7 @@ public class RequestedTimeRangeIT extends AbstractEsqlIntegTestCase {
         );
         expectThrows(VerificationException.class, () -> client().execute(EsqlQueryAction.INSTANCE, request).actionGet());
         RequestedTimeRange range = request.requestedTimeRange();
-        assertThat(range, equalTo(new RequestedTimeRange(FROM, TO, range.now())));
+        assertThat(range, equalTo(new RequestedTimeRange(FROM, TO_INCLUDED, range.now())));
     }
 
     public void testRelativeRange() {
@@ -79,7 +85,58 @@ public class RequestedTimeRangeIT extends AbstractEsqlIntegTestCase {
         );
         client().execute(EsqlQueryAction.INSTANCE, narrowed).actionGet().close();
         range = narrowed.requestedTimeRange();
-        assertThat(range, equalTo(new RequestedTimeRange(mid, TO, range.now())));
+        assertThat(range, equalTo(new RequestedTimeRange(mid, TO_INCLUDED, range.now())));
+    }
+
+    public void testExclusiveBoundsInQuery() {
+        // A bound that the query leaves out is told apart from one that it keeps, and the document on neither is not read.
+        var request = syncEsqlQueryRequest("FROM logs | WHERE @timestamp > \"" + FROM + "\" AND @timestamp < \"2026-01-01T00:30:00Z\"");
+        try (EsqlQueryResponse response = client().execute(EsqlQueryAction.INSTANCE, request).actionGet()) {
+            assertThat(getValuesList(response).size(), equalTo(0));
+        }
+        RequestedTimeRange range = request.requestedTimeRange();
+        assertThat(range, equalTo(new RequestedTimeRange(FROM, Instant.parse("2026-01-01T00:30:00Z"), range.now(), true, true)));
+
+        var inclusive = syncEsqlQueryRequest("FROM logs | WHERE @timestamp > \"" + FROM + "\" AND @timestamp <= \"2026-01-01T00:30:00Z\"");
+        try (EsqlQueryResponse response = client().execute(EsqlQueryAction.INSTANCE, inclusive).actionGet()) {
+            assertThat(getValuesList(response).size(), equalTo(1));
+        }
+        range = inclusive.requestedTimeRange();
+        assertThat(range, equalTo(new RequestedTimeRange(FROM, Instant.parse("2026-01-01T00:30:00Z"), range.now(), true, false)));
+    }
+
+    public void testExclusiveBoundsInFilter() {
+        var request = syncEsqlQueryRequest("FROM logs | LIMIT 1").filter(
+            new RangeQueryBuilder("@timestamp").gt(FROM.toString()).lt(TO.toString())
+        );
+        client().execute(EsqlQueryAction.INSTANCE, request).actionGet().close();
+        RequestedTimeRange range = request.requestedTimeRange();
+        // After a date that is given to the second is after all of that second, and before it is before all of it
+        assertThat(range, equalTo(new RequestedTimeRange(FROM.plusMillis(999), TO, range.now(), true, true)));
+
+        // A date that is given to the millisecond is that millisecond, whichever way it is compared
+        var exact = syncEsqlQueryRequest("FROM logs | LIMIT 1").filter(
+            new RangeQueryBuilder("@timestamp").gt("2026-01-01T00:00:00.000Z").lte("2026-01-01T01:00:00.000Z")
+        );
+        client().execute(EsqlQueryAction.INSTANCE, exact).actionGet().close();
+        range = exact.requestedTimeRange();
+        assertThat(range, equalTo(new RequestedTimeRange(FROM, TO, range.now(), true, false)));
+
+        // A date that is rounded is all of the unit that it is rounded to
+        var rounded = syncEsqlQueryRequest("FROM logs | LIMIT 1").filter(
+            new RangeQueryBuilder("@timestamp").gte("2026-01-01T00:30:00Z||/d").lte("2026-01-01T00:30:00Z||/d")
+        );
+        client().execute(EsqlQueryAction.INSTANCE, rounded).actionGet().close();
+        range = rounded.requestedTimeRange();
+        assertThat(range, equalTo(new RequestedTimeRange(FROM, Instant.parse("2026-01-01T23:59:59.999Z"), range.now())));
+
+        // The query narrows one bound, the other one stays as the filter has it.
+        var narrowed = syncEsqlQueryRequest("FROM logs | WHERE @timestamp >= \"" + FROM + "\" | LIMIT 1").filter(
+            new RangeQueryBuilder("@timestamp").gte("2025-01-01T00:00:00Z").lt(TO.toString())
+        );
+        client().execute(EsqlQueryAction.INSTANCE, narrowed).actionGet().close();
+        range = narrowed.requestedTimeRange();
+        assertThat(range, equalTo(new RequestedTimeRange(FROM, TO, range.now(), false, true)));
     }
 
     public void testFailureBeforeAnalysis() {

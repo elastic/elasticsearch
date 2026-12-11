@@ -189,7 +189,8 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
             new RangeQueryBuilder("@timestamp").gte("2026-01-01T00:00:00Z").lte("2026-01-01T00:15:00Z")
         );
         expectThrows(VerificationException.class, () -> run(request));
-        assertRequestedTimeRange(appender.getLastEventAndReset(), "2026-01-01T00:00:00.000Z", "2026-01-01T00:15:00.000Z");
+        // An inclusive upper bound that is given to the second matches all of that second
+        assertRequestedTimeRange(appender.getLastEventAndReset(), "2026-01-01T00:00:00.000Z", "2026-01-01T00:15:00.999Z");
     }
 
     public void testStreamingLoggingRequestedTimeRange() throws Exception {
@@ -199,7 +200,7 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
         );
         var subscriber = new StreamQueryTestUtils.CountingStreamSubscriber();
         StreamQueryTestUtils.executeStreamRequest(client(), request, subscriber);
-        assertRequestedTimeRange(appender.getLastEventAndReset(), "2026-01-01T00:00:00.000Z", "2026-01-01T04:00:00.000Z");
+        assertRequestedTimeRange(appender.getLastEventAndReset(), "2026-01-01T00:00:00.000Z", "2026-01-01T04:00:00.999Z");
     }
 
     public void testLoggingRequestedTimeRangeWithSingleBound() {

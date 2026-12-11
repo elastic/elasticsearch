@@ -335,6 +335,69 @@ public class QueryDslTimestampBoundsExtractorTests extends ESTestCase {
         );
     }
 
+    /** A bound is exclusive when the range that sets it leaves it out, whatever the semantics that the dates are read with. */
+    public void testExclusiveBounds() {
+        LongSupplier now = () -> 0L;
+        // Down to the millisecond, so that none of the semantics has anything to round
+        String start = "2025-01-01T00:00:00.000Z";
+        String later = "2025-01-01T12:00:00.000Z";
+        String end = "2025-01-02T00:00:00.000Z";
+        Instant startInstant = Instant.parse(start);
+        Instant endInstant = Instant.parse(end);
+        for (BoundSemantics semantics : BoundSemantics.values()) {
+            assertThat(
+                QueryDslTimestampBoundsExtractor.extractTimestampBounds(range().gte(start).lte(end), now, semantics),
+                equalTo(new TimestampBounds(startInstant, endInstant, false, false))
+            );
+            assertThat(
+                QueryDslTimestampBoundsExtractor.extractTimestampBounds(range().gt(start).lte(end), now, semantics),
+                equalTo(new TimestampBounds(startInstant, endInstant, true, false))
+            );
+            assertThat(
+                QueryDslTimestampBoundsExtractor.extractTimestampBounds(range().gte(start).lt(end), now, semantics),
+                equalTo(new TimestampBounds(startInstant, endInstant, false, true))
+            );
+            // Of two ranges with the same bound, the one that leaves it out decides, in either order
+            assertThat(
+                QueryDslTimestampBoundsExtractor.extractTimestampBounds(
+                    new BoolQueryBuilder().filter(range().gt(start).lte(end)).filter(range().gte(start).lt(end)),
+                    now,
+                    semantics
+                ),
+                equalTo(new TimestampBounds(startInstant, endInstant, true, true))
+            );
+            assertThat(
+                QueryDslTimestampBoundsExtractor.extractTimestampBounds(
+                    new BoolQueryBuilder().filter(range().gte(start).lt(end)).filter(range().gt(start).lte(end)),
+                    now,
+                    semantics
+                ),
+                equalTo(new TimestampBounds(startInstant, endInstant, true, true))
+            );
+            // With different bounds, the narrower one does
+            assertThat(
+                QueryDslTimestampBoundsExtractor.extractTimestampBounds(
+                    new BoolQueryBuilder().filter(range().gt(start).lt(end)).filter(range().gte(later).lte(end)),
+                    now,
+                    semantics
+                ),
+                equalTo(new TimestampBounds(Instant.parse(later), endInstant, false, true))
+            );
+            assertThat(
+                QueryDslTimestampBoundsExtractor.extractTimestampBounds(
+                    new BoolQueryBuilder().filter(range().gte(start).lte(end)).filter(range().gt(later).lt(end)),
+                    now,
+                    semantics
+                ),
+                equalTo(new TimestampBounds(Instant.parse(later), endInstant, true, true))
+            );
+        }
+    }
+
+    private static RangeQueryBuilder range() {
+        return new RangeQueryBuilder("@timestamp");
+    }
+
     public void testExtractTimestampBoundsReturnsNullForUnparseableValue() {
         var filter = new RangeQueryBuilder("@timestamp").format("strict_date_optional_time").gte("not-a-date").lte("also-not-a-date");
 

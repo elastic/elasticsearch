@@ -12,6 +12,8 @@ import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.RangeQueryBuilder;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.action.RequestedTimeRange;
+import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor;
+import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor.BoundSemantics;
 import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor.TimestampBounds;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
@@ -48,13 +50,85 @@ public class QueryTimeRangeExtractorTests extends ESTestCase {
 
     public void testComparisons() {
         assertRange("@timestamp >= \"2024-05-01T00:00:00Z\"", T1, null);
-        assertRange("@timestamp > \"2024-05-01T00:00:00Z\"", T1, null);
+        assertRange("@timestamp > \"2024-05-01T00:00:00Z\"", TimeRange.from(T1, true));
         assertRange("@timestamp <= \"2024-05-01T00:00:00Z\"", null, T1);
-        assertRange("@timestamp < \"2024-05-01T00:00:00Z\"", null, T1);
+        assertRange("@timestamp < \"2024-05-01T00:00:00Z\"", TimeRange.to(T1, true));
         assertRange("@timestamp == \"2024-05-01T00:00:00Z\"", T1, T1);
         // With the constant on the left the comparison reads the other way around.
         assertRange("\"2024-05-01T00:00:00Z\" <= @timestamp", T1, null);
-        assertRange("\"2024-05-01T00:00:00Z\" > @timestamp", null, T1);
+        assertRange("\"2024-05-01T00:00:00Z\" > @timestamp", TimeRange.to(T1, true));
+        assertRange("\"2024-05-01T00:00:00Z\" < @timestamp", TimeRange.from(T1, true));
+    }
+
+    /**
+     * A comparison that leaves the constant out makes for an exclusive end, unless the constant is some nanoseconds into its
+     * millisecond: the millisecond that it is rounded down to is then partly within the range.
+     */
+    public void testExclusiveEnds() {
+        for (String date : new String[] {
+            "\"2024-05-01T00:00:00Z\"",
+            "\"2024-05-01T00:00:00.000Z\"::datetime",
+            "TO_DATETIME(" + T1 + ")",
+            "\"2024-05-01T00:00:00Z\"::date_nanos",
+            "TO_DATE_NANOS(" + T1 + "000000)",
+            "DATE_TRUNC(1 day, \"2024-05-01T13:14:15Z\")",
+            "\"2024-05-02T00:00:00Z\" - 1 day" }) {
+            assertRange("@timestamp > " + date, TimeRange.from(T1, true));
+            assertRange("@timestamp < " + date, TimeRange.to(T1, true));
+            assertRange(date + " < @timestamp", TimeRange.from(T1, true));
+            assertRange("@timestamp >= " + date, T1, null);
+            assertRange("@timestamp <= " + date, null, T1);
+        }
+        for (String date : new String[] {
+            "\"2024-05-01T00:00:00.000000001Z\"",
+            "\"2024-05-01T00:00:00.000999999Z\"::date_nanos",
+            "TO_DATE_NANOS(" + T1 + "000001)" }) {
+            assertRange("@timestamp > " + date, T1, null);
+            assertRange("@timestamp < " + date, null, T1);
+        }
+        assertRange("@timestamp > NOW() - 15 minutes AND @timestamp < NOW()", new TimeRange(NOW - MINUTES_15, NOW, true, true));
+        // A date that nanoseconds cannot hold is not known to be a whole millisecond
+        assertRange("@timestamp > \"1969-05-01T00:00:00Z\"", Instant.parse("1969-05-01T00:00:00Z").toEpochMilli(), null);
+    }
+
+    /** Of two conditions on the same end, the narrower one decides whether a conjunction is exclusive, the wider one a disjunction. */
+    public void testExclusiveEndsOfConjunctionsAndDisjunctions() {
+        String gt1 = "@timestamp > \"2024-05-01T00:00:00Z\"";
+        String gte1 = "@timestamp >= \"2024-05-01T00:00:00Z\"";
+        String gt2 = "@timestamp > \"2024-05-02T00:00:00Z\"";
+        String gte2 = "@timestamp >= \"2024-05-02T00:00:00Z\"";
+        String lt1 = "@timestamp < \"2024-05-01T00:00:00Z\"";
+        String lte1 = "@timestamp <= \"2024-05-01T00:00:00Z\"";
+        String lt2 = "@timestamp < \"2024-05-02T00:00:00Z\"";
+        String lte2 = "@timestamp <= \"2024-05-02T00:00:00Z\"";
+
+        assertRange(gt1 + " AND " + lt2, new TimeRange(T1, T2, true, true));
+        assertRange(gt1 + " AND " + lte2, new TimeRange(T1, T2, true, false));
+        assertRange(gte1 + " AND " + lt2, new TimeRange(T1, T2, false, true));
+        // The same end twice: leaving it out once leaves it out of a conjunction, and keeping it once keeps it in a disjunction.
+        assertRange(gt1 + " AND " + gte1, TimeRange.from(T1, true));
+        assertRange(gte1 + " AND " + gt1, TimeRange.from(T1, true));
+        assertRange(lt2 + " AND " + lte2, TimeRange.to(T2, true));
+        assertRange(gt1 + " OR " + gte1, T1, null);
+        assertRange(gt1 + " OR " + gt1, TimeRange.from(T1, true));
+        assertRange(lt2 + " OR " + lte2, null, T2);
+        assertRange(lt2 + " OR " + lt2, TimeRange.to(T2, true));
+        // Different ends: the one that the range ends up with says whether it is exclusive.
+        assertRange(gt1 + " AND " + gte2, T2, null);
+        assertRange(gte1 + " AND " + gt2, TimeRange.from(T2, true));
+        assertRange(lt1 + " AND " + lte2, TimeRange.to(T1, true));
+        assertRange(lte1 + " AND " + lt2, null, T1);
+        assertRange(gt1 + " OR " + gte2, TimeRange.from(T1, true));
+        assertRange(gte1 + " OR " + gt2, T1, null);
+        assertRange(lt1 + " OR " + lte2, null, T2);
+        assertRange(lte1 + " OR " + lt2, TimeRange.to(T2, true));
+        assertRange("(" + gt1 + " AND " + lt1 + ") OR (" + gte2 + " AND " + lte2 + ")", new TimeRange(T1, T2, true, false));
+        // An end that a disjunction leaves open is not exclusive either.
+        assertRange(gt1 + " OR " + lt2, null, null);
+        assertThat(new TimeRange(null, null, true, true), equalTo(TimeRange.UNBOUNDED));
+        assertThat(TimeRange.from(T1, true).cover(TimeRange.to(T2, true)), equalTo(TimeRange.UNBOUNDED));
+        assertThat(TimeRange.from(T1, true).intersect(TimeRange.UNBOUNDED), equalTo(TimeRange.from(T1, true)));
+        assertThat(TimeRange.UNBOUNDED.intersect(TimeRange.to(T2, true)), equalTo(TimeRange.to(T2, true)));
     }
 
     public void testNow() {
@@ -99,7 +173,7 @@ public class QueryTimeRangeExtractorTests extends ESTestCase {
         assertRange("@timestamp >= date_trunc(1 day, NOW()) - 1 day", today - Duration.ofDays(1).toMillis(), null);
         assertRange("@timestamp >= DATE_TRUNC(1 day, NOW() - 1 day)", today - Duration.ofDays(1).toMillis(), null);
         assertRange("@timestamp >= DATE_TRUNC(1 day, \"2024-05-01T13:14:15Z\")", T1, null);
-        assertRange("@timestamp < DATE_TRUNC(1 hour, \"2024-05-01T00:59:59Z\"::datetime)", null, T1);
+        assertRange("@timestamp < DATE_TRUNC(1 hour, \"2024-05-01T00:59:59Z\"::datetime)", TimeRange.to(T1, true));
         assertRange("@timestamp >= DATE_TRUNC(1 month, \"2024-05-17T13:14:15Z\")", T1, null);
         assertRange("@timestamp >= DATE_TRUNC(1 day, TO_DATE_NANOS(\"2024-05-01T13:14:15.123456789Z\"))", T1, null);
     }
@@ -127,7 +201,10 @@ public class QueryTimeRangeExtractorTests extends ESTestCase {
         assertRange("DATE_TRUNC(1 day, @timestamp) == \"2024-05-01T00:00:00Z\"", T1, endOfT1Day);
         assertRange("\"2024-05-01T00:00:00Z\" == date_trunc(1 day, @timestamp)", T1, endOfT1Day);
         assertRange("DATE_TRUNC(1 day, @timestamp) >= \"2024-05-01T00:00:00Z\"", T1, null);
-        assertRange("DATE_TRUNC(1 day, @timestamp) > \"2024-05-01T00:00:00Z\"", T1, null);
+        // A date is never before its truncation, so it is after whatever its truncation is after.
+        assertRange("DATE_TRUNC(1 day, @timestamp) > \"2024-05-01T00:00:00Z\"", TimeRange.from(T1, true));
+        assertRange("DATE_TRUNC(1 day, @timestamp) > \"2024-05-01T00:00:00.000000001Z\"", T1, null);
+        assertRange("\"2024-05-01T12:00:00Z\" < DATE_TRUNC(1 day, @timestamp)", TimeRange.from(noon, true));
         assertRange("DATE_TRUNC(1 day, @timestamp) <= \"2024-05-01T00:00:00Z\"", null, endOfT1Day);
         assertRange("\"2024-05-01T00:00:00Z\" >= DATE_TRUNC(1 day, @timestamp)", null, endOfT1Day);
         // Before the start of a bucket is before the bucket: a date within it truncates to its start, which does not match.
@@ -164,8 +241,13 @@ public class QueryTimeRangeExtractorTests extends ESTestCase {
 
     public void testTRange() {
         assertRange("TRANGE(15 minutes)", NOW - MINUTES_15, NOW);
-        assertRange("TRANGE(\"2024-05-01T00:00:00Z\", \"2024-05-02T00:00:00Z\")", T1, T2);
-        assertRange("TRANGE(" + T1 + ", " + T2 + ")", T1, T2);
+        // The start is left out, unless it is some nanoseconds into its millisecond.
+        TimeRange afterT1 = new TimeRange(T1, T2, true, false);
+        assertRange("TRANGE(\"2024-05-01T00:00:00Z\", \"2024-05-02T00:00:00Z\")", afterT1);
+        assertRange("TRANGE(" + T1 + ", " + T2 + ")", afterT1);
+        assertRange("TRANGE(TO_DATETIME(\"2024-05-01T00:00:00Z\"), TO_DATETIME(\"2024-05-02T00:00:00Z\"))", afterT1);
+        assertRange("TRANGE(TO_DATE_NANOS(\"2024-05-01T00:00:00Z\"), TO_DATE_NANOS(\"2024-05-02T00:00:00Z\"))", afterT1);
+        assertRange("TRANGE(\"2024-05-01T00:00:00.000000001Z\", \"2024-05-02T00:00:00.000000001Z\")", T1, T2);
         assertRange("TRANGE(15 minutes) AND level == \"error\"", NOW - MINUTES_15, NOW);
     }
 
@@ -460,6 +542,16 @@ public class QueryTimeRangeExtractorTests extends ESTestCase {
         assertThat(new TimeRange(T1, T2).toQuery(), equalTo(new RangeQueryBuilder("@timestamp").format("epoch_millis").gte(T1).lt(T2 + 1)));
         assertThat(new TimeRange(T1, null).toQuery(), equalTo(new RangeQueryBuilder("@timestamp").format("epoch_millis").gte(T1)));
         assertThat(new TimeRange(null, T2).toQuery(), equalTo(new RangeQueryBuilder("@timestamp").format("epoch_millis").lt(T2 + 1)));
+        // An exclusive upper end is sent as it is. An exclusive lower end is not: gt would leave out all of its millisecond.
+        assertThat(
+            new TimeRange(T1, T2, true, true).toQuery(),
+            equalTo(new RangeQueryBuilder("@timestamp").format("epoch_millis").gte(T1).lt(T2))
+        );
+        assertThat(TimeRange.from(T1, true).toQuery(), equalTo(new TimeRange(T1, null).toQuery()));
+        assertThat(
+            TimeRange.to(Long.MAX_VALUE, true).toQuery(),
+            equalTo(new RangeQueryBuilder("@timestamp").format("epoch_millis").lt(Long.MAX_VALUE))
+        );
 
         Map<IndexPattern, QueryBuilder> filters = QueryTimeRangeExtractor.extract(
             TEST_PARSER.parseQuery("FROM logs, (FROM metrics | LIMIT 1) | WHERE @timestamp >= \"2024-05-01T00:00:00Z\""),
@@ -489,6 +581,47 @@ public class QueryTimeRangeExtractorTests extends ESTestCase {
         // The request filter and the query narrow each other.
         Instant noon = t1.plus(Duration.ofHours(12));
         assertRequestedTimeRange("FROM logs | WHERE @timestamp >= \"" + noon + "\"", filter, new RequestedTimeRange(noon, t2, now));
+        // A bound that the query leaves out is exclusive, also when the request filter has the same bound.
+        assertRequestedTimeRange(
+            "FROM logs | WHERE @timestamp > \"" + noon + "\"",
+            filter,
+            new RequestedTimeRange(noon, t2, now, true, false)
+        );
+        assertRequestedTimeRange(
+            "FROM logs | WHERE @timestamp > \"2024-05-01T00:00:00Z\" AND @timestamp < \"2024-05-02T00:00:00Z\"",
+            randomBoolean() ? filter : null,
+            new RequestedTimeRange(t1, t2, now, true, true)
+        );
+        assertRequestedTimeRange(
+            "FROM logs | WHERE @timestamp < \"2024-05-02T00:00:00Z\"",
+            null,
+            new RequestedTimeRange(null, t2, now, false, true)
+        );
+        // A bound of the request filter that the query does not narrow stays as the filter has it.
+        assertRequestedTimeRange(
+            "FROM logs | WHERE @timestamp > \"2024-04-01T00:00:00Z\" AND @timestamp < \"" + noon + "\"",
+            filter,
+            new RequestedTimeRange(t1, noon, now, false, true)
+        );
+        TimestampBounds exclusiveFilter = new TimestampBounds(t1, t2, true, true);
+        assertRequestedTimeRange("FROM logs", exclusiveFilter, new RequestedTimeRange(t1, t2, now, true, true));
+        assertRequestedTimeRange(
+            "FROM logs | WHERE @timestamp >= \"2024-05-01T00:00:00Z\" AND @timestamp <= \"2024-05-02T00:00:00Z\"",
+            exclusiveFilter,
+            new RequestedTimeRange(t1, t2, now, true, true)
+        );
+        assertRequestedTimeRange(
+            "FROM logs | WHERE @timestamp >= \"" + noon + "\"",
+            exclusiveFilter,
+            new RequestedTimeRange(noon, t2, now, false, true)
+        );
+        // An upper bound within a millisecond keeps the start of that millisecond, a lower one is after it either way.
+        assertRequestedTimeRange(
+            "FROM logs",
+            new TimestampBounds(t1.plusNanos(1), t2.plusNanos(1), true, true),
+            new RequestedTimeRange(t1, t2, now, true, false)
+        );
+        assertThat(new RequestedTimeRange(null, null, now, true, true), equalTo(new RequestedTimeRange(null, null, now)));
         // A query that reads several relations asks for the range that covers them all, which is unbounded if one of them is.
         String bounded = "FROM logs | WHERE @timestamp >= \"2024-05-01T00:00:00Z\" AND @timestamp <= \"2024-05-01T12:00:00Z\"";
         assertRequestedTimeRange(
@@ -498,12 +631,144 @@ public class QueryTimeRangeExtractorTests extends ESTestCase {
         );
         assertRequestedTimeRange("FROM (" + bounded + "), metrics", null, null);
         // A request filter beyond the epoch millisecond range does not fail the query.
-        Instant farFuture = Instant.ofEpochMilli(Long.MAX_VALUE).plusSeconds(1);
         assertRequestedTimeRange(
             "ROW a = 1",
-            new TimestampBounds(t1, farFuture),
+            new TimestampBounds(t1, farFuture()),
             new RequestedTimeRange(t1, Instant.ofEpochMilli(Long.MAX_VALUE), now)
         );
+        // A bound that is clamped to the furthest millisecond is within the range, whatever the filter says of the bound itself.
+        assertRequestedTimeRange(
+            "FROM logs",
+            new TimestampBounds(Instant.ofEpochMilli(Long.MIN_VALUE).minusSeconds(1), farFuture(), true, true),
+            new RequestedTimeRange(Instant.ofEpochMilli(Long.MIN_VALUE), Instant.ofEpochMilli(Long.MAX_VALUE), now)
+        );
+        // Of several relations, the widest one says whether a bound is exclusive, and all of them when they share it.
+        String after = "@timestamp > \"2024-05-01T00:00:00Z\"";
+        String until = "@timestamp <= \"2024-05-02T00:00:00Z\"";
+        String before = "@timestamp < \"2024-05-02T00:00:00Z\"";
+        assertRequestedTimeRange(
+            "FROM (FROM logs | WHERE " + after + " AND " + before + "), (FROM metrics | WHERE " + after + " AND " + before + ")",
+            null,
+            new RequestedTimeRange(t1, t2, now, true, true)
+        );
+        assertRequestedTimeRange(
+            "FROM (FROM logs | WHERE " + after + " AND " + before + "), (FROM metrics | WHERE " + after + " AND " + until + ")",
+            null,
+            new RequestedTimeRange(t1, t2, now, true, false)
+        );
+        assertRequestedTimeRange(
+            "FROM (FROM logs | WHERE "
+                + after
+                + " AND "
+                + before
+                + "), (FROM metrics | WHERE @timestamp >= \""
+                + noon
+                + "\" AND "
+                + until
+                + ")",
+            null,
+            new RequestedTimeRange(t1, t2, now, true, false)
+        );
+        assertRequestedTimeRange(
+            "FROM (FROM logs | WHERE @timestamp >= \""
+                + noon
+                + "\" AND "
+                + before
+                + "), (FROM metrics | WHERE "
+                + after
+                + " AND @timestamp <= \""
+                + noon
+                + "\")",
+            null,
+            new RequestedTimeRange(t1, t2, now, true, true)
+        );
+    }
+
+    /**
+     * The bounds of a request filter as the range query matches them: a date stands for all of the unit that it is given or
+     * rounded to, so that after it is after the end of that unit.
+     */
+    public void testRequestedTimeRangeOfRoundedFilter() {
+        Instant now = Instant.ofEpochMilli(NOW);
+        TimestampBounds days = QueryDslTimestampBoundsExtractor.extractTimestampBounds(
+            new RangeQueryBuilder("@timestamp").gt("2024-05-01T12:00:00Z||/d").lt("2024-05-03T12:00:00Z||/d"),
+            () -> NOW,
+            BoundSemantics.ZONED_RANGE_QUERY
+        );
+        assertRequestedTimeRange(
+            "FROM logs",
+            days,
+            new RequestedTimeRange(Instant.ofEpochMilli(T2 - 1), Instant.parse("2024-05-03T00:00:00Z"), now, true, true)
+        );
+        TimestampBounds inclusiveDays = QueryDslTimestampBoundsExtractor.extractTimestampBounds(
+            new RangeQueryBuilder("@timestamp").gte("2024-05-01T12:00:00Z||/d").lte("2024-05-01T12:00:00Z||/d"),
+            () -> NOW,
+            BoundSemantics.ZONED_RANGE_QUERY
+        );
+        assertRequestedTimeRange(
+            "FROM logs",
+            inclusiveDays,
+            new RequestedTimeRange(Instant.ofEpochMilli(T1), Instant.ofEpochMilli(T2 - 1), now)
+        );
+        // The query narrows it to the millisecond that the filter starts after, which it keeps and the filter does not.
+        assertRequestedTimeRange(
+            "FROM logs | WHERE @timestamp >= \"2024-05-01T23:59:59.999Z\"",
+            days,
+            new RequestedTimeRange(Instant.ofEpochMilli(T2 - 1), Instant.parse("2024-05-03T00:00:00Z"), now, true, true)
+        );
+    }
+
+    /** Checks {@link TimeRange#intersect} and {@link TimeRange#cover} against the dates that the ranges hold. */
+    public void testIntersectAndCoverAgainstMembership() {
+        for (int i = 0; i < 2000; i++) {
+            TimeRange a = randomRange();
+            TimeRange b = randomRange();
+            TimeRange both = a.intersect(b);
+            TimeRange either = a.cover(b);
+            assertThat(b.intersect(a), equalTo(both));
+            assertThat(b.cover(a), equalTo(either));
+            boolean aAny = false;
+            boolean bAny = false;
+            for (long date = -2; date <= 8; date++) {
+                aAny |= holds(a, date);
+                bAny |= holds(b, date);
+            }
+            for (long date = -2; date <= 8; date++) {
+                String reason = a + " and " + b + " at " + date;
+                assertThat(reason, holds(both, date), equalTo(holds(a, date) && holds(b, date)));
+                if (holds(a, date) || holds(b, date)) {
+                    assertTrue(reason, holds(either, date));
+                } else if (aAny && bAny && holds(either, date)) {
+                    // A date that neither range holds is only covered when it is between dates that they hold
+                    boolean heldBefore = false;
+                    boolean heldAfter = false;
+                    for (long other = -2; other <= 8; other++) {
+                        heldBefore |= other < date && (holds(a, other) || holds(b, other));
+                        heldAfter |= other > date && (holds(a, other) || holds(b, other));
+                    }
+                    assertTrue(reason, heldBefore && heldAfter);
+                }
+            }
+        }
+    }
+
+    private static TimeRange randomRange() {
+        return new TimeRange(
+            randomBoolean() ? null : Long.valueOf(randomIntBetween(0, 6)),
+            randomBoolean() ? null : Long.valueOf(randomIntBetween(0, 6)),
+            randomBoolean(),
+            randomBoolean()
+        );
+    }
+
+    private static boolean holds(TimeRange range, long date) {
+        boolean afterFrom = range.from() == null || date > range.from() || (date == range.from() && range.fromExclusive() == false);
+        boolean beforeTo = range.to() == null || date < range.to() || (date == range.to() && range.toExclusive() == false);
+        return afterFrom && beforeTo;
+    }
+
+    private static Instant farFuture() {
+        return Instant.ofEpochMilli(Long.MAX_VALUE).plusSeconds(1);
     }
 
     private static void assertRequestedTimeRange(String query, @Nullable TimestampBounds filter, @Nullable RequestedTimeRange expected) {
@@ -517,7 +782,11 @@ public class QueryTimeRangeExtractorTests extends ESTestCase {
     }
 
     private static void assertRange(String condition, Long from, Long to) {
-        assertRanges("FROM logs | WHERE " + condition, Map.of("logs", new TimeRange(from, to)));
+        assertRange(condition, new TimeRange(from, to));
+    }
+
+    private static void assertRange(String condition, TimeRange expected) {
+        assertRanges("FROM logs | WHERE " + condition, Map.of("logs", expected));
     }
 
     private static void assertRanges(String query, Map<String, TimeRange> expected) {

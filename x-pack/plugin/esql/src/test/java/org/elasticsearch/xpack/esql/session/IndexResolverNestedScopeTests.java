@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.hamcrest.Matchers.aMapWithSize;
+import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.instanceOf;
@@ -213,12 +214,52 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         return mapping.get(object).getProperties().get(name);
     }
 
+    public void testARuntimeFieldOfOneIndexHidesAKeyOfANestedFlattenedFieldOfAnother() {
+        FieldCapabilitiesIndexResponse runtime = index(
+            "runtime",
+            field("items", "nested"),
+            new IndexFieldCapabilitiesBuilder("items.attrs.color", "keyword").isRuntimeField(true).build()
+        );
+        FieldCapabilitiesIndexResponse flattened = index("flattened", field("items", "nested"), field("items.attrs", "flattened"));
+        IndexResolver.NamedFields named = new IndexResolver.NamedFields(Set.of("items.attrs.color"), Set.of());
+        Map<String, EsField> mapping = resolve(named, true, runtime, flattened);
+        assertThat(nestedLeaf(mapping, "items", "attrs").getProperties(), anEmptyMap());
+        assertThat(ordinary(mapping, "items", "attrs").getProperties().get("color").getDataType(), equalTo(DataType.KEYWORD));
+    }
+
     private static EsField nestedLeaf(Map<String, EsField> mapping, String collection, String name) {
         return mapping.get(NestedScopeField.NAMESPACE).getProperties().get(collection).getProperties().get(name);
     }
 
     private static FieldCapabilitiesIndexResponse nestedIndex(String name) {
         return index(name, field("id", "keyword"), field("items", "nested"), field("items.sku", "keyword"), field("items.qty", "long"));
+    }
+
+    private static Map<String, EsField> resolve(
+        IndexResolver.NamedFields namedFields,
+        boolean nestedScope,
+        FieldCapabilitiesIndexResponse... indices
+    ) {
+        FieldCapabilitiesResponse caps = FieldCapabilitiesResponse.builder().withIndexResponses(List.of(indices)).build();
+        return IndexResolver.mergedMappings(
+            "*",
+            false,
+            new IndexResolver.FieldsInfo(
+                caps,
+                TransportVersion.current(),
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                namedFields,
+                nestedScope
+            ),
+            false,
+            IndexResolver.DO_NOT_GROUP
+        ).get().mapping();
     }
 
     private static Map<String, EsField> resolve(boolean nestedScope, FieldCapabilitiesIndexResponse... indices) {

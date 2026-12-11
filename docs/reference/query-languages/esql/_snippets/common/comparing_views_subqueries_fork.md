@@ -28,16 +28,14 @@ when the nested branches can be flattened into one branch point.
 
 ::::{applies-switch}
 :::{applies-item} { "stack": "ga 9.6+", "serverless": "ga" }
-* **Maximum branch count.** A single `FORK` is capped at 8 branches by default
-  (`esql.query.max_branch_count_per_merge`).
+
+* **Maximum branch count.** A single `FORK` is capped at the number of branches specified in the [`esql.query.max_branch_count_per_merge`](/reference/elasticsearch/configuration-reference/esql-settings.md#esql-query-max-branch-count-per-merge) setting.
 * View
   [query compaction](/reference/query-languages/esql/esql-views.md#query-compaction)
-  flattens nested view unions only when the flat width is within
-  `esql.query.max_branch_count` (20 by default). The same setting caps nested
+  flattens nested view unions only when the flat width is within the limit specified in the [`esql.query.max_branch_count`](/reference/elasticsearch/configuration-reference/esql-settings.md#esql-query-max-branch-count) setting. The same setting caps nested
   leaves across the whole query.
 * **Maximum branch level.** Nested branch points created by views, `FROM`
-  subqueries, and `FORK` are capped at 5 levels by default
-  (`esql.query.max_branch_level`). This limit counts nested branch points, not
+  subqueries, and `FORK` are capped at the number of levels specified in the [`esql.query.max_branch_level`](/reference/elasticsearch/configuration-reference/esql-settings.md#esql-query-max-branch-level) setting. This limit counts nested branch points, not
   view nesting depth.
 :::
 :::{applies-item} stack: preview 9.1-9.3, ga 9.4-9.5

@@ -1,0 +1,6 @@
+area: ES|QL
+issues: []
+pr: 169289
+summary: "ESQL:DS: Drop Parquet row groups when no dictionary entry matches a string\
+  \ filter"
+type: enhancement

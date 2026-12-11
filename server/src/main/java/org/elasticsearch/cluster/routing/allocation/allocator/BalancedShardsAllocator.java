@@ -1140,6 +1140,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                 type.recoveryPriority()
             );
             final var inlineShardStarter = allocation.inlineShardStarter();
+            assert inlineShardStarter == null || allocation.isSimulating() : "In-line shard starter should only be active when simulating";
             // the model, and the next decision, must see the started shard if the simulation starts it as the allocator moves it
             final ShardRouting shard = inlineShardStarter == null ? relocatingShards.v2() : inlineShardStarter.apply(relocatingShards.v2());
             targetNode.addShard(projectIndex(shard), shard);

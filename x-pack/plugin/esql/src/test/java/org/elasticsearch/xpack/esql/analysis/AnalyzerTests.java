@@ -5125,6 +5125,17 @@ public class AnalyzerTests extends AnalyzerTestCase {
             """);
     }
 
+    /**
+     * A single input that only resolves after implicit casting is not converted to a string, so it is rejected.
+     */
+    public void testDecisionSingleInputMustBeString() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        decisionBooks().error("""
+            FROM books
+            | DECISION p = PREDICATE("P?") ON d = "2024-01-01" + 1 day WITH { "inference_id" : "decision-inference-id" }
+            """, containsString("DECISION input [d] must be a string, found [datetime]; use TO_STRING"));
+    }
+
     private TestAnalyzer decisionBooks() {
         return books().minimumTransportVersion(minimumVersionAtLeast(Decision.ESQL_DECISION_COMMAND));
     }

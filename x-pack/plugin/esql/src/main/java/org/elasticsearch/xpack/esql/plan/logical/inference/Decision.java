@@ -159,6 +159,13 @@ public class Decision extends InferencePlan<Decision> implements TelemetryAware,
 
     @Override
     public void postAnalysisVerification(Failures failures) {
+        // The analyzer converts a single input to a string, unless it only resolves in a later rule
+        if (inputFields.size() == 1 && inputFields.getFirst().resolved() && DataType.isString(inputFields.getFirst().dataType()) == false) {
+            Alias input = inputFields.getFirst();
+            failures.add(
+                fail(input, "DECISION input [{}] must be a string, found [{}]; use TO_STRING", input.name(), input.dataType().typeName())
+            );
+        }
         if (confidence == false) {
             return;
         }

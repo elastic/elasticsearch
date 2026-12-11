@@ -308,6 +308,10 @@ public abstract class AbstractMultiClusterSpecIT extends EsqlSpecTestCase {
             "DENSE_VECTOR command is not supported in CCS unless all nodes support it",
             bothClustersAtCurrentVersion() == false && testCase.requiredCapabilities.contains(DENSE_VECTOR_COMMAND.capabilityName())
         );
+        assumeFalse(
+            "DECISION command is not supported in CCS unless all nodes support it",
+            bothClustersAtCurrentVersion() == false && testCase.requiredCapabilities.contains(DECISION_COMMAND.capabilityName())
+        );
 
         // This harness rewrites a FROM command's index pattern to the remote (*:index) form, but does not rewrite the
         // EQL command's leading index pattern the same way, so its specs cannot target the remote here. The EQL command

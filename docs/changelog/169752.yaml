@@ -1,5 +1,0 @@
-pr: 169752
-summary: Refactor SageMaker Elastic text embedding settings to use `ObjectParser`
-area: Inference
-type: enhancement
-issues: []

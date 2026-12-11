@@ -51,15 +51,10 @@ import java.util.List;
 /**
  * Collects the top N documents on one long or date field, a batch of matching documents at a time.
  * <p>
- *     The matching documents of a range are gathered first, then their keys are read in one call with the field's
- *     {@link BlockLoader}. Keys that can't beat the N-th best key so far are dropped, the others are appended to the
- *     candidates. Once the candidates outgrow the limit they are cut back to the best N, which sets the bound. The bound
- *     skips the blocks of the field's {@link DocValuesSkipper} and whole segments, and is shared with the other drivers
- *     of the request when the field is a date.
- * </p>
- * <p>
- *     Keys are kept so that a smaller key is better: a descending sort stores the complement of the value. Ties go to
- *     the smaller doc id, like Lucene's collectors.
+ *     The keys of the gathered documents are read in one call with the field's {@link BlockLoader}. The candidates are
+ *     cut back to the best N when they outgrow the limit, which sets the bound that skips segments and the blocks of
+ *     the field's {@link DocValuesSkipper}. A smaller key is better: a descending sort keeps the complement of the
+ *     value. Ties go to the smaller doc id.
  * </p>
  */
 final class BatchedTopNCollector implements TopNCollector {
@@ -91,8 +86,7 @@ final class BatchedTopNCollector implements TopNCollector {
     private final boolean hasPoints;
 
     /**
-     * The candidates: keys and shard doc ids. They are cut back to the best {@link #limit} when {@link #size} reaches
-     * {@link #compactAt}. They start at the limit and grow with the candidates.
+     * The candidates: keys and shard doc ids, cut back to the best {@link #limit} at {@link #compactAt}.
      */
     private long[] keys;
     private int[] docs;
@@ -109,7 +103,7 @@ final class BatchedTopNCollector implements TopNCollector {
     private long boundKey;
 
     /**
-     * The gathered documents. They start at the limit, where the first batch is read, and grow up to a full batch and range.
+     * The gathered documents whose keys aren't read yet.
      */
     private int[] batch;
     private int batchSize;
@@ -147,8 +141,7 @@ final class BatchedTopNCollector implements TopNCollector {
     @Nullable
     private BlockSkipper blockSkipper;
     /**
-     * The points of the field in the current leaf when they prune it, or {@code null}. A field with a doc values skipper is
-     * pruned by {@link #blockSkipper} instead.
+     * The points of the field in the current leaf, or {@code null} if they don't prune it.
      */
     @Nullable
     private PointValues points;
@@ -334,9 +327,6 @@ final class BatchedTopNCollector implements TopNCollector {
         reservedBytes -= bytes;
     }
 
-    /**
-     * Grows the gathered documents to hold at least {@code minSize}, at most a full batch and range.
-     */
     private int[] grow(int[] array, int minSize) {
         int length = Math.min(BATCH + RANGE, ArrayUtil.oversize(minSize, Integer.BYTES));
         charge(intsBytes(length));
@@ -345,9 +335,6 @@ final class BatchedTopNCollector implements TopNCollector {
         return grown;
     }
 
-    /**
-     * Grows the candidates to hold at least {@code minSize}, at most what a batch appended to {@link #compactAt} needs.
-     */
     private void growCandidates(int minSize) {
         int length = Math.min(compactAt + BATCH + RANGE, ArrayUtil.oversize(minSize, Long.BYTES));
         charge(longsBytes(length) + intsBytes(length));
@@ -442,8 +429,7 @@ final class BatchedTopNCollector implements TopNCollector {
     }
 
     /**
-     * The points of the field in a leaf, if they can prune it: the field has no skipper and documents without a value
-     * can't beat a bound.
+     * The points of the field in a leaf if the field has no skipper and documents without a value can't beat a bound.
      */
     @Nullable
     private PointValues pruningPoints(LeafReader reader) throws IOException {
@@ -458,8 +444,8 @@ final class BatchedTopNCollector implements TopNCollector {
     }
 
     /**
-     * Narrows the documents of the leaf to those whose value can beat the bound, like Lucene's numeric comparators: only
-     * when the bound changed and the points estimate cuts the current documents at least 8 times.
+     * Narrows the leaf to the documents that can beat the bound when the points cut them at least 8 times, like Lucene's
+     * numeric comparators.
      */
     private void updateCompetitiveDocs() throws IOException {
         if (hasBound() == false) {

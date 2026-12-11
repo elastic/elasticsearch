@@ -119,8 +119,7 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Runs the ES|QL Lucene top N source ({@code FROM idx | WHERE ... | SORT @timestamp | LIMIT n}) over an index built with the
- * real mapping, codec and index sort of the chosen index mode, so the query sort, the index sort and their pruning are the
- * ones a node uses. {@code collector} picks the top N collector.
+ * mapping, codec and index sort of an index mode. {@code collector} picks the top N collector.
  * <p>
  *     Indices are written once under {@code java.io.tmpdir} and reused by the forks with the same index parameters.
  * </p>

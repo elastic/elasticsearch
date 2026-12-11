@@ -16,7 +16,7 @@ import org.elasticsearch.core.Nullable;
 import java.io.IOException;
 
 /**
- * Skips the blocks of a {@link DocValuesSkipper} whose values all fall outside a range, ahead of a {@link LuceneOperator.LuceneScorer}.
+ * Skips the blocks of a {@link DocValuesSkipper} whose values all fall outside a range, ahead of a {@link LuceneScorer}.
  */
 final class BlockSkipper {
     private final LuceneScorer scorer;

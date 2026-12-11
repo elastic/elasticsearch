@@ -14,7 +14,6 @@ import org.apache.lucene.index.ReaderUtil;
 import org.apache.lucene.index.SortedNumericDocValues;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexSearcher;
-import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Scorer;
@@ -22,6 +21,7 @@ import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.Bits;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
@@ -58,8 +58,8 @@ import java.util.List;
 import static org.hamcrest.Matchers.equalTo;
 
 /**
- * Checks the sort keys of the top N of {@link LuceneTopNSourceOperator.CollectorKind#BATCHED} and {@link LuceneTopNSourceOperator.CollectorKind#LUCENE}
- * against the top N of every matching document, on fields with missing and multiple values, ties, and random index sorts.
+ * Checks the sort keys of the top N of every {@link LuceneTopNSourceOperator.CollectorKind} against the top N of all matching
+ * documents, on fields with missing and multiple values, ties and random index sorts.
  */
 public class BatchedTopNCollectorTests extends MapperServiceTestCase {
     private static final long START = 1_600_000_000_000L;
@@ -73,7 +73,7 @@ public class BatchedTopNCollectorTests extends MapperServiceTestCase {
             settings.putList("index.sort.missing", randomFrom("_first", "_last"));
         }
         MapperService mapperService = createMapperService(settings.build(), """
-            {"_doc": {"properties": {"v": {"type": "%s"}, "k": {"type": "keyword"}}}}""".formatted(type));
+            {"_doc": {"properties": {"v": {"type": "%s"}, "k": {"type": "keyword"}}}}""".replace("%s", type));
         int docCount = between(0, 3000);
         int distinct = between(1, 100);
         withLuceneIndex(mapperService, iw -> {
@@ -102,7 +102,7 @@ public class BatchedTopNCollectorTests extends MapperServiceTestCase {
             );
             var ctx = createSearchExecutionContext(mapperService, searcher);
             ShardContext shardContext = new EsPhysicalOperationProviders.DefaultShardContext(0, () -> {}, ctx, AliasFilter.EMPTY);
-            Query query = randomBoolean() ? new MatchAllDocsQuery() : new TermQueryBuilder("k", "a").toQuery(ctx);
+            Query query = randomBoolean() ? Queries.ALL_DOCS_INSTANCE : new TermQueryBuilder("k", "a").toQuery(ctx);
             boolean ascending = randomBoolean();
             String missing = randomFrom("_first", "_last");
             FieldSortBuilder sort = new FieldSortBuilder("v").order(ascending ? SortOrder.ASC : SortOrder.DESC).missing(missing);
@@ -146,7 +146,7 @@ public class BatchedTopNCollectorTests extends MapperServiceTestCase {
                 CircuitBreakingException.class,
                 () -> run(
                     shardContext,
-                    new MatchAllDocsQuery(),
+                    Queries.ALL_DOCS_INSTANCE,
                     List.of(sort),
                     between(1, 10000),
                     LuceneTopNSourceOperator.CollectorKind.BATCHED,

@@ -224,7 +224,6 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
         }
 
         /**
-         * @param sortBound     the bound shared by the operators of the request, used when the first sort key is a field, or {@code null}
          * @param collectorKind the collector the operators collect with
          */
         public Factory(
@@ -359,37 +358,7 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
             perShardCollectorProvider,
             directoryBytesRead,
             singleValueQueryWarnings,
-            null
-        );
-    }
-
-    public LuceneTopNSourceOperator(
-        IndexedByShardId<? extends ShardContext> contexts,
-        DriverContext driverContext,
-        int maxPageSize,
-        List<SortBuilder<?>> sorts,
-        long estimatedPerRowSortSize,
-        int limit,
-        LuceneSliceQueue sliceQueue,
-        boolean needsScore,
-        PerShardCollectorProvider perShardCollectorProvider,
-        LongSupplier directoryBytesRead,
-        QueryWarnings singleValueQueryWarnings,
-        @Nullable SharedSortBound sortBound
-    ) {
-        this(
-            contexts,
-            driverContext,
-            maxPageSize,
-            sorts,
-            estimatedPerRowSortSize,
-            limit,
-            sliceQueue,
-            needsScore,
-            perShardCollectorProvider,
-            directoryBytesRead,
-            singleValueQueryWarnings,
-            sortBound,
+            null,
             CollectorKind.LUCENE
         );
     }

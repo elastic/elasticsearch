@@ -42,6 +42,7 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -291,7 +292,7 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         assertThat(esql.reads.stream().filter(r -> r.endMs() - r.startMs() > SPAN).count(), equalTo(1L));
     }
 
-    public void testParentBreakerShouldNotPinWindowsToOneBucket() throws IOException {
+    public void testParentBreakerShouldCapLaterWindowsAtHalfTheTrippedWidth() throws IOException {
         String parentMessage = "[parent] Data too large, data for [indices:admin/search/search_shards] would be ";
         FakeEsql esql = new FakeEsql((start, end) -> {
             if (end - start > SPAN) {
@@ -305,7 +306,11 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
             extractor.next();
         }
 
-        assertThat(esql.reads.stream().filter(r -> r.endMs() - r.startMs() > SPAN).count(), greaterThan(1L));
+        // Sparse buckets regrow the window after every read, so only the cap keeps wide reads from tripping again and again. Each
+        // trip halves the cap, so the trips are bounded by log2 of the first width (about 11 for 2000 buckets).
+        long wideReads = esql.reads.stream().filter(r -> r.endMs() - r.startMs() > SPAN).count();
+        assertThat(wideReads, greaterThan(1L));
+        assertThat(wideReads, lessThanOrEqualTo(12L));
     }
 
     public void testBreakerOnSingleBucketFailsOnce() {

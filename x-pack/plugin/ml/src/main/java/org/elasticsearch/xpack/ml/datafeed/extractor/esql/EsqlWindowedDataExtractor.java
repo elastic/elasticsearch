@@ -146,11 +146,11 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
         return new EsqlResult(covered, Optional.empty(), linkedClusterStates, 0);
     }
 
-    /** Re-reads a multi-bucket window as single buckets after a breaker failure. A window of one bucket or less fails. */
+    /** Re-reads a multi-bucket window in narrower windows after a breaker failure. A window of one bucket or less fails. */
     private void splitAfterBreaker(SearchInterval window, Exception failure, CircuitBreakingException breaker) {
         if (planner.isCurrentMultiBucket()) {
             LOGGER.debug("[{}] window [{}, {}) hit the memory breaker, splitting it", context.jobId(), window.startMs(), window.endMs());
-            planner.readCurrentAsSingleBuckets(isParentBreaker(breaker) == false);
+            planner.readCurrentAfterBreaker(isParentBreaker(breaker));
             return;
         }
         String message = Messages.getMessage(

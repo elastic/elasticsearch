@@ -19,6 +19,7 @@ import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryVisitor;
 import org.apache.lucene.search.ScoreMode;
+import org.apache.lucene.search.Scorer;
 import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
@@ -27,24 +28,18 @@ import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.common.hash.MurmurHash3;
-import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.TimeSeriesIdFieldMapper;
 import org.elasticsearch.xpack.esql.expression.function.scalar.approximate.TsidHash;
 
 import java.io.IOException;
-import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Matches the docs of the time series in a sample of whole time series: those whose {@code _tsid} hashes to less than the
- * probability (see {@link TsidHash}). It's the Lucene query of {@code TSID_HASH(_tsid, seed) < probability}, and matches the
- * same docs.
+ * Matches the docs of a sample of whole time series: those whose {@code _tsid} hashes below the probability (see
+ * {@link TsidHash}). Equivalent to {@code TSID_HASH(_tsid, seed) < probability}.
  * <p>
- * Per segment, each distinct {@code _tsid} is hashed once, and docs are matched by the ordinal of their {@code _tsid}.
- * Time-series segments are sorted by {@code _tsid}, so the docs of a time series are adjacent. With a doc values skipper
- * on {@code _tsid} in such a segment, blocks of docs whose time series aren't sampled are skipped without reading their
- * doc values.
+ * In segments sorted by {@code _tsid} with a doc values skipper, the {@code _tsid}s of a block of docs are hashed when the
+ * scorer reaches it, and unsampled blocks are skipped. Otherwise, each doc's {@code _tsid} is hashed when it's checked.
  */
 public final class TsidSampleQuery extends Query {
     private final double probability;
@@ -66,12 +61,6 @@ public final class TsidSampleQuery extends Query {
     @Override
     public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) {
         return new ConstantScoreWeight(this, boost) {
-            /**
-             * The sampled ordinals of each segment. Several scorers can be built for one segment: one per slice of it,
-             * and again when an ES|QL driver resumes on another thread. Each segment is only hashed once.
-             */
-            private final Map<LeafReaderContext, SegmentSample> segmentSamples = new ConcurrentHashMap<>();
-
             @Override
             public ScorerSupplier scorerSupplier(LeafReaderContext context) throws IOException {
                 LeafReader reader = context.reader();
@@ -79,38 +68,53 @@ public final class TsidSampleQuery extends Query {
                 if (tsids == null) {
                     return null;
                 }
-                FixedBitSet sampled = segmentSamples.computeIfAbsent(context, c -> new SegmentSample()).sampledOrds(tsids);
-                if (sampled == null) {
-                    return null;
-                }
-                DocValuesSkipper skipper = sortedByTsid(reader) ? reader.getDocValuesSkipper(TimeSeriesIdFieldMapper.NAME) : null;
-                DocIdSetIterator approximation = skipper == null ? tsids : new SkippingIterator(tsids, skipper, sampled, reader.maxDoc());
-                TwoPhaseIterator iterator = new TwoPhaseIterator(approximation) {
+                return new ScorerSupplier() {
                     @Override
-                    public boolean matches() throws IOException {
-                        return sampled.get(tsids.ordValue());
+                    public Scorer get(long leadCost) throws IOException {
+                        return new ConstantScoreScorer(score(), scoreMode, sampledDocs(reader, tsids, leadCost));
                     }
 
                     @Override
-                    public float matchCost() {
-                        // Reading the ordinal, and looking it up in the bit set.
-                        return 2;
+                    public long cost() {
+                        return tsids.cost();
                     }
                 };
-                return new DefaultScorerSupplier(new ConstantScoreScorer(score(), scoreMode, iterator));
             }
 
             @Override
             public boolean isCacheable(LeafReaderContext context) {
-                // Every query picks a random seed, so the same query is hardly ever run again.
+                // Each query has a random seed, so it's hardly ever repeated.
                 return false;
             }
         };
     }
 
     /**
-     * Whether the docs of the segment are sorted by {@code _tsid} first, so that the {@code _tsid} ordinals don't decrease
-     * with the doc ID, which {@link SkippingIterator} relies on.
+     * Returns the sampled docs of the segment.
+     */
+    private TwoPhaseIterator sampledDocs(LeafReader reader, SortedDocValues tsids, long leadCost) throws IOException {
+        DocValuesSkipper skipper = sortedByTsid(reader) ? reader.getDocValuesSkipper(TimeSeriesIdFieldMapper.NAME) : null;
+        // Hash per doc if fewer docs will be checked than the segment has time series.
+        if (skipper == null || leadCost < tsids.getValueCount()) {
+            return hashedPerDoc(tsids);
+        }
+        SkippingIterator skippingIterator = new SkippingIterator(tsids, skipper, reader.maxDoc());
+        return new TwoPhaseIterator(skippingIterator) {
+            @Override
+            public boolean matches() throws IOException {
+                return skippingIterator.sampled.get(tsids.ordValue());
+            }
+
+            @Override
+            public float matchCost() {
+                // Read the ordinal, look up its bit.
+                return 2;
+            }
+        };
+    }
+
+    /**
+     * Whether the {@code _tsid} ordinals don't decrease with the doc ID, which {@link SkippingIterator} relies on.
      */
     private static boolean sortedByTsid(LeafReader reader) {
         Sort sort = reader.getMetaData().sort();
@@ -122,68 +126,67 @@ public final class TsidSampleQuery extends Query {
     }
 
     /**
-     * The sampled ordinals of a segment, computed by the first scorer built for the segment, and reused by the others.
+     * Returns the sampled docs, hashing the {@code _tsid} of each doc that's checked.
+     * Remembers the last ordinal, so sorted segments hash each time series once.
      */
-    private final class SegmentSample {
-        private boolean computed;
-        @Nullable
-        private FixedBitSet sampled;
-
-        /**
-         * Returns the ordinals of the sampled time series in the segment, or {@code null} if there are none. Scorers of
-         * the segment built at the same time wait for the first one to hash the {@code _tsid}s.
-         */
-        @Nullable
-        synchronized FixedBitSet sampledOrds(SortedDocValues tsids) throws IOException {
-            if (computed == false) {
-                sampled = hashOrds(tsids);
-                computed = true;
-            }
-            return sampled;
-        }
-    }
-
-    /**
-     * Hashes the {@code _tsid}s of the segment, and returns the ordinals of the sampled time series, or {@code null} if
-     * there are none.
-     */
-    @Nullable
-    private FixedBitSet hashOrds(SortedDocValues tsids) throws IOException {
-        int valueCount = tsids.getValueCount();
-        if (valueCount == 0) {
-            return null;
-        }
-        FixedBitSet sampled = new FixedBitSet(valueCount);
-        TermsEnum terms = tsids.termsEnum();
+    private TwoPhaseIterator hashedPerDoc(SortedDocValues tsids) {
         MurmurHash3.Hash128 scratch = new MurmurHash3.Hash128();
-        for (BytesRef tsid = terms.next(); tsid != null; tsid = terms.next()) {
-            if (TsidHash.process(tsid, seed, scratch) < probability) {
-                sampled.set((int) terms.ord());
+        return new TwoPhaseIterator(tsids) {
+            private int lastOrd = -1;
+            private boolean lastSampled;
+
+            @Override
+            public boolean matches() throws IOException {
+                int ord = tsids.ordValue();
+                if (ord != lastOrd) {
+                    lastSampled = isSampled(tsids.lookupOrd(ord), scratch);
+                    lastOrd = ord;
+                }
+                return lastSampled;
             }
-        }
-        return sampled.nextSetBit(0) == DocIdSetIterator.NO_MORE_DOCS ? null : sampled;
+
+            @Override
+            public float matchCost() {
+                // For a new ordinal: look up and hash its _tsid.
+                // A sparse lookup decompresses a new block of the terms dictionary, about a microsecond.
+                return 1000;
+            }
+        };
+    }
+
+    private boolean isSampled(BytesRef tsid, MurmurHash3.Hash128 scratch) {
+        return TsidHash.process(tsid, seed, scratch) < probability;
     }
 
     /**
-     * Iterates over the docs of the {@code _tsid} doc values, except blocks of docs, according to the skipper, that
-     * have no sampled ordinal. It's the approximation of a two-phase iterator that checks the ordinal of each doc.
-     * <p>
-     * The segment is sorted by {@code _tsid}, so the ordinals don't decrease with the doc ID. So the next block with a
-     * sampled ordinal is the next block with the smallest sampled ordinal that isn't smaller than the ordinals of the
-     * current block, and the skipper finds it by that one ordinal.
+     * The approximation for sorted segments: iterates over the docs, skipping blocks without sampled time series. Hashes
+     * the {@code _tsid}s of a block when entering it. The ordinal ranges of the blocks don't decrease, so each
+     * {@code _tsid} is hashed at most once, reading the terms dictionary forward.
      */
-    private static final class SkippingIterator extends DocIdSetIterator {
+    private final class SkippingIterator extends DocIdSetIterator {
         private final SortedDocValues tsids;
         private final DocValuesSkipper skipper;
-        private final FixedBitSet sampled;
         private final int maxDoc;
+        private final TermsEnum terms;
+        private final MurmurHash3.Hash128 scratch = new MurmurHash3.Hash128();
         private int doc = -1;
 
-        SkippingIterator(SortedDocValues tsids, DocValuesSkipper skipper, FixedBitSet sampled, int maxDoc) {
+        /**
+         * Whether each ordinal is sampled. Only set for the ordinals of the blocks reached.
+         */
+        private final FixedBitSet sampled;
+
+        /**
+         * The largest hashed ordinal, where {@link #terms} is positioned, or -1 before the first.
+         */
+        private long hashedUpTo = -1;
+
+        SkippingIterator(SortedDocValues tsids, DocValuesSkipper skipper, int maxDoc) throws IOException {
             this.tsids = tsids;
             this.skipper = skipper;
-            this.sampled = sampled;
             this.maxDoc = maxDoc;
+            this.terms = tsids.termsEnum();
+            this.sampled = new FixedBitSet(tsids.getValueCount());
         }
 
         @Override
@@ -204,24 +207,43 @@ public final class TsidSampleQuery extends Query {
         }
 
         /**
-         * Returns the first doc on or after {@code target} that isn't in a block without sampled ordinals.
+         * Returns the first doc at or after {@code target} in a block with sampled time series.
          */
         private int skipUnsampledBlocks(int target) throws IOException {
-            if (target >= maxDoc) {
-                return NO_MORE_DOCS;
+            // The current block has sampled time series, or the loop below would have left it
+            if (target <= skipper.maxDocID(0)) {
+                return target;
             }
-            if (target > skipper.maxDocID(0)) {
+            while (target < maxDoc) {
                 skipper.advance(target);
                 if (skipper.minDocID(0) == NO_MORE_DOCS) {
-                    return NO_MORE_DOCS;
+                    break;
+                }
+                // The skipper's values are the block's _tsid ordinals
+                if (hashBlock((int) skipper.minValue(0), (int) skipper.maxValue(0))) {
+                    return Math.max(target, skipper.minDocID(0));
+                }
+                target = skipper.maxDocID(0) + 1;
+            }
+            return NO_MORE_DOCS;
+        }
+
+        /**
+         * Hashes the block's {@code _tsid}s that aren't hashed yet. Returns whether any ordinal of the block is sampled.
+         */
+        private boolean hashBlock(int minOrd, int maxOrd) throws IOException {
+            for (long ord = Math.max(minOrd, hashedUpTo + 1); ord <= maxOrd; ord++) {
+                if (ord == hashedUpTo + 1) {
+                    terms.next();
+                } else {
+                    terms.seekExact(ord);
+                }
+                hashedUpTo = ord;
+                if (isSampled(terms.term(), scratch)) {
+                    sampled.set((int) ord);
                 }
             }
-            int next = sampled.nextSetBit((int) skipper.minValue(0));
-            if (next == NO_MORE_DOCS) {
-                return NO_MORE_DOCS;
-            }
-            skipper.advance(next, next);
-            return skipper.minDocID(0) == NO_MORE_DOCS ? NO_MORE_DOCS : Math.max(target, skipper.minDocID(0));
+            return sampled.nextSetBit(minOrd, maxOrd + 1) != NO_MORE_DOCS;
         }
 
         @Override

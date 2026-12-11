@@ -1,0 +1,5 @@
+area: Vector Search
+issues: []
+pr: 168030
+summary: Use mmap hints instead of direct I/O for rescoring
+type: enhancement

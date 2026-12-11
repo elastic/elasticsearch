@@ -106,6 +106,7 @@ public class HybridDirectoryVectorMergeTests extends ESTestCase {
                 new FsDirectoryFactory.HybridDirectory(
                     NativeFSLockFactory.INSTANCE,
                     shardMmap(createTempDir("directIO")),
+                    MMapDirectory.NO_FILES,
                     () -> FsDirectoryFactoryTests.vectorField(onDiskRescore, onDiskMerge)
                 )
             );
@@ -155,7 +156,12 @@ public class HybridDirectoryVectorMergeTests extends ESTestCase {
         IndexWriterConfig config = newConfig(new FieldKnnVectorsFormat(FIELD, format)).setUseCompoundFile(true);
         config.getMergePolicy().setNoCFSRatio(1.0);
         try (
-            Directory dir = new FsDirectoryFactory.HybridDirectory(NativeFSLockFactory.INSTANCE, mmap, () -> mapping);
+            Directory dir = new FsDirectoryFactory.HybridDirectory(
+                NativeFSLockFactory.INSTANCE,
+                mmap,
+                MMapDirectory.NO_FILES,
+                () -> mapping
+            );
             IndexWriter writer = new IndexWriter(dir, config)
         ) {
             addSegment(writer, 64);
@@ -177,6 +183,7 @@ public class HybridDirectoryVectorMergeTests extends ESTestCase {
                 new FsDirectoryFactory.HybridDirectory(
                     NativeFSLockFactory.INSTANCE,
                     shardMmap(createTempDir("directIOMerge")),
+                    MMapDirectory.NO_FILES,
                     () -> FsDirectoryFactoryTests.vectorField(false, true)
                 )
             );

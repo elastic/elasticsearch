@@ -33,6 +33,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Setting.Property;
 import org.elasticsearch.core.IOUtils;
+import org.elasticsearch.core.UpdateForV10;
 import org.elasticsearch.index.IndexModule;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.StandardIOBehaviorHint;
@@ -88,6 +89,7 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
     }, Property.IndexScope, Property.NodeScope);
 
     /** Has no effect, only registered for the nodes and indices that set it. */
+    @UpdateForV10(owner = UpdateForV10.Owner.SEARCH_RELEVANCE) // remove
     public static final Setting<Integer> ASYNC_PREFETCH_LIMIT = Setting.intSetting(
         "index.store.fs.directio_async_prefetch_limit",
         64,
@@ -134,7 +136,9 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
         } else {
             type = IndexModule.Type.fromSettingsKey(storeType);
         }
-        Set<String> preLoadExtensions = new HashSet<>(indexSettings.getValue(IndexModule.INDEX_STORE_PRE_LOAD_SETTING));
+        BiPredicate<String, IOContext> preload = getPreloadFunc(
+            new HashSet<>(indexSettings.getValue(IndexModule.INDEX_STORE_PRE_LOAD_SETTING))
+        );
         switch (type) {
             case HYBRIDFS:
                 // Use Lucene defaults
@@ -143,8 +147,8 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
                     mMapDirectory = adjustSharedArenaGrouping(mMapDirectory);
                     return new HybridDirectory(
                         lockFactory,
-                        setMMapFunctions(mMapDirectory, preLoadExtensions, mappingLookup),
-                        getPreloadFunc(preLoadExtensions),
+                        setMMapFunctions(mMapDirectory, preload, mappingLookup),
+                        preload,
                         mappingLookup
                     );
                 } else {
@@ -152,7 +156,7 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
                 }
             case MMAPFS:
                 MMapDirectory mMapDirectory = adjustSharedArenaGrouping(new MMapDirectory(location, lockFactory));
-                return setMMapFunctions(mMapDirectory, preLoadExtensions, mappingLookup);
+                return setMMapFunctions(mMapDirectory, preload, mappingLookup);
             case SIMPLEFS:
             case NIOFS:
                 return new NIOFSDirectory(location, lockFactory);
@@ -162,16 +166,16 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
     }
 
     /**
-     * Sets the preload, if any, on the given directory based on the extensions, and the read advice based on the mapping.
+     * Sets the given preload on the given directory, and the read advice based on the mapping.
      * Returns the same directory instance.
      */
     // visibility and extensibility for testing
     public MMapDirectory setMMapFunctions(
         MMapDirectory mMapDirectory,
-        Set<String> preLoadExtensions,
+        BiPredicate<String, IOContext> preload,
         Supplier<MappingLookup> mappingLookup
     ) {
-        mMapDirectory.setPreload(getPreloadFunc(preLoadExtensions));
+        mMapDirectory.setPreload(preload);
         mMapDirectory.setReadAdvice(getReadAdviceFunc(mappingLookup));
         return mMapDirectory;
     }
@@ -184,7 +188,7 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
     }
 
     /** Gets a preload function based on the given preLoadExtensions. */
-    static BiPredicate<String, IOContext> getPreloadFunc(Set<String> preLoadExtensions) {
+    public static BiPredicate<String, IOContext> getPreloadFunc(Set<String> preLoadExtensions) {
         if (preLoadExtensions.isEmpty() == false) {
             if (preLoadExtensions.contains("*")) {
                 return MMapDirectory.ALL_FILES;
@@ -261,10 +265,6 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
         private final AtomicLong nextDirectIOTempFile = new AtomicLong();
         private final BiPredicate<String, IOContext> preload;
         private final Supplier<MappingLookup> mappingLookup;
-
-        public HybridDirectory(LockFactory lockFactory, MMapDirectory delegate, Supplier<MappingLookup> mappingLookup) throws IOException {
-            this(lockFactory, delegate, MMapDirectory.NO_FILES, mappingLookup);
-        }
 
         /**
          * @param preload       the files {@code delegate} preloads

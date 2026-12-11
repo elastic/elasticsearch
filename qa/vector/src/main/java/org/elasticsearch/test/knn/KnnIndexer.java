@@ -313,7 +313,7 @@ public class KnnIndexer {
         if (dir instanceof MMapDirectory mmapDir) {
             MappingLookup mapping = vectorFieldMapping(onDiskRescore);
             mmapDir.setReadAdvice(getReadAdviceFunc(() -> mapping)); // enable madvise
-            dir = new FsDirectoryFactory.HybridDirectory(NativeFSLockFactory.INSTANCE, mmapDir, () -> mapping);
+            dir = new FsDirectoryFactory.HybridDirectory(NativeFSLockFactory.INSTANCE, mmapDir, MMapDirectory.NO_FILES, () -> mapping);
         }
         // per-shard codec state, as a shard's Store provides it; each call starts with empty state, as a shard does when it opens
         return ShardCodecStateDirectory.wrap(dir);

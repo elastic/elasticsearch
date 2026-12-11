@@ -265,7 +265,12 @@ public class SequentialVectorReadsTests extends MapperServiceTestCase {
         MMapDirectory mmap = new MMapDirectory(createTempDir());
         MapperService mappings = mapperService;
         mmap.setReadAdvice(FsDirectoryFactory.getReadAdviceFunc(mappings::mappingLookup));
-        Directory hybrid = new FsDirectoryFactory.HybridDirectory(NativeFSLockFactory.INSTANCE, mmap, mappings::mappingLookup);
+        Directory hybrid = new FsDirectoryFactory.HybridDirectory(
+            NativeFSLockFactory.INSTANCE,
+            mmap,
+            MMapDirectory.NO_FILES,
+            mappings::mappingLookup
+        );
         return new FilterDirectory(new RecordingDirectory(hybrid, opens)) {
             @Override
             public IndexInput openInput(String name, IOContext context) throws IOException {

@@ -144,10 +144,10 @@ public class FsDirectoryFactoryTests extends ESTestCase {
             @Override
             public MMapDirectory setMMapFunctions(
                 MMapDirectory mMapDirectory,
-                Set<String> preLoadExtensions,
+                BiPredicate<String, IOContext> preload,
                 Supplier<MappingLookup> mappingLookup
             ) {
-                super.setMMapFunctions(mMapDirectory, preLoadExtensions, mappingLookup);
+                super.setMMapFunctions(mMapDirectory, preload, mappingLookup);
                 var readAdvice = FsDirectoryFactory.getReadAdviceFunc();
                 // the read advice function sees every mmap open with its context, which is all the test needs to record
                 mMapDirectory.setReadAdvice((name, context) -> {
@@ -200,12 +200,11 @@ public class FsDirectoryFactoryTests extends ESTestCase {
         @Override
         public MMapDirectory setMMapFunctions(
             MMapDirectory mMapDirectory,
-            Set<String> preLoadExtensions,
+            BiPredicate<String, IOContext> preload,
             Supplier<MappingLookup> mappingLookup
         ) {
-            var preLoadFunc = FsDirectoryFactory.getPreloadFunc(preLoadExtensions);
-            mMapDirectory.setPreload(preLoadFunc);
-            preLoadFuncMap.put(mMapDirectory, preLoadFunc);
+            mMapDirectory.setPreload(preload);
+            preLoadFuncMap.put(mMapDirectory, preload);
             return mMapDirectory;
         }
     }
@@ -463,7 +462,7 @@ public class FsDirectoryFactoryTests extends ESTestCase {
         MappingLookup mapping = vectorField(onDiskRescore, false);
         MMapDirectory mmap = new MMapDirectory(createTempDir("ownMergeInput"));
         mmap.setReadAdvice(FsDirectoryFactory.getReadAdviceFunc(() -> mapping));
-        try (var dir = new FsDirectoryFactory.HybridDirectory(NativeFSLockFactory.INSTANCE, mmap, () -> mapping)) {
+        try (var dir = new FsDirectoryFactory.HybridDirectory(NativeFSLockFactory.INSTANCE, mmap, MMapDirectory.NO_FILES, () -> mapping)) {
             // larger than a page, so its mapping is advised
             try (IndexOutput out = dir.createOutput("_0.vec", IOContext.DEFAULT)) {
                 out.writeBytes(new byte[1 << 16], 1 << 16);
@@ -492,7 +491,7 @@ public class FsDirectoryFactoryTests extends ESTestCase {
             mapping.set(vectorField(true, false));
             return advice;
         });
-        try (var dir = new FsDirectoryFactory.HybridDirectory(NativeFSLockFactory.INSTANCE, mmap, mapping::get)) {
+        try (var dir = new FsDirectoryFactory.HybridDirectory(NativeFSLockFactory.INSTANCE, mmap, MMapDirectory.NO_FILES, mapping::get)) {
             try (IndexOutput out = dir.createOutput("_0.vec", IOContext.DEFAULT)) {
                 out.writeBytes(new byte[1 << 16], 1 << 16);
             }
@@ -718,6 +717,7 @@ public class FsDirectoryFactoryTests extends ESTestCase {
             FsDirectoryFactory.HybridDirectory dir = new FsDirectoryFactory.HybridDirectory(
                 NativeFSLockFactory.INSTANCE,
                 new MMapDirectory(counting.wrapPath(path)),
+                MMapDirectory.NO_FILES,
                 mapping::get
             )
         ) {
@@ -786,6 +786,7 @@ public class FsDirectoryFactoryTests extends ESTestCase {
             FsDirectoryFactory.HybridDirectory dir = new FsDirectoryFactory.HybridDirectory(
                 NativeFSLockFactory.INSTANCE,
                 new MMapDirectory(counting.wrapPath(path)),
+                MMapDirectory.NO_FILES,
                 () -> mapping
             )
         ) {
@@ -826,6 +827,7 @@ public class FsDirectoryFactoryTests extends ESTestCase {
             FsDirectoryFactory.HybridDirectory dir = new FsDirectoryFactory.HybridDirectory(
                 NativeFSLockFactory.INSTANCE,
                 new MMapDirectory(counting.wrapPath(path)),
+                MMapDirectory.NO_FILES,
                 () -> mapping
             )
         ) {
@@ -857,6 +859,7 @@ public class FsDirectoryFactoryTests extends ESTestCase {
             FsDirectoryFactory.HybridDirectory dir = new FsDirectoryFactory.HybridDirectory(
                 NativeFSLockFactory.INSTANCE,
                 new MMapDirectory(counting.wrapPath(path)),
+                MMapDirectory.NO_FILES,
                 () -> mapping
             )
         ) {
@@ -877,6 +880,7 @@ public class FsDirectoryFactoryTests extends ESTestCase {
             FsDirectoryFactory.HybridDirectory dir = new FsDirectoryFactory.HybridDirectory(
                 NativeFSLockFactory.INSTANCE,
                 new MMapDirectory(path),
+                MMapDirectory.NO_FILES,
                 () -> ON_DISK_VECTOR_FIELD
             )
         ) {
@@ -964,6 +968,7 @@ public class FsDirectoryFactoryTests extends ESTestCase {
             FsDirectoryFactory.HybridDirectory dir = new FsDirectoryFactory.HybridDirectory(
                 NativeFSLockFactory.INSTANCE,
                 new MMapDirectory(path),
+                MMapDirectory.NO_FILES,
                 () -> ON_DISK_VECTOR_FIELD
             )
         ) {
@@ -1018,6 +1023,7 @@ public class FsDirectoryFactoryTests extends ESTestCase {
             FsDirectoryFactory.HybridDirectory dir = new FsDirectoryFactory.HybridDirectory(
                 NativeFSLockFactory.INSTANCE,
                 new MMapDirectory(root),
+                MMapDirectory.NO_FILES,
                 () -> ON_DISK_VECTOR_FIELD
             )
         ) {
@@ -1067,6 +1073,7 @@ public class FsDirectoryFactoryTests extends ESTestCase {
             FsDirectoryFactory.HybridDirectory dir = new FsDirectoryFactory.HybridDirectory(
                 NativeFSLockFactory.INSTANCE,
                 new MMapDirectory(failing.wrapPath(path)),
+                MMapDirectory.NO_FILES,
                 () -> ON_DISK_VECTOR_FIELD
             )
         ) {
@@ -1110,6 +1117,7 @@ public class FsDirectoryFactoryTests extends ESTestCase {
             FsDirectoryFactory.HybridDirectory dir = new FsDirectoryFactory.HybridDirectory(
                 NativeFSLockFactory.INSTANCE,
                 new MMapDirectory(root),
+                MMapDirectory.NO_FILES,
                 () -> ON_DISK_VECTOR_FIELD
             )
         ) {
@@ -1150,6 +1158,7 @@ public class FsDirectoryFactoryTests extends ESTestCase {
             FsDirectoryFactory.HybridDirectory dir = new FsDirectoryFactory.HybridDirectory(
                 NativeFSLockFactory.INSTANCE,
                 new MMapDirectory(root),
+                MMapDirectory.NO_FILES,
                 () -> ON_DISK_VECTOR_FIELD
             )
         ) {

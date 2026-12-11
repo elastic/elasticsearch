@@ -1937,6 +1937,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 mock(WarmingRatioProvider.class),
                 Map.of(), // don't do any warming besides the regular shard recovery kind: FakeStatelessNode has no BCC blob data
                 () -> {},
+                SubscribableListener.newSucceeded(Map.of()),
                 future
             );
 
@@ -2288,6 +2289,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 mock(WarmingRatioProvider.class),
                 null,
                 () -> {},
+                SubscribableListener.newSucceeded(Map.of()),
                 refillCacheCompletionListener
             );
             safeGet(refillCacheCompletionListener);

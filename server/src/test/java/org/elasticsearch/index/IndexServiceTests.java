@@ -9,6 +9,7 @@
 
 package org.elasticsearch.index;
 
+import org.apache.logging.log4j.Level;
 import org.apache.lucene.search.TopDocs;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.routing.SplitShardCountSummary;
@@ -31,6 +32,7 @@ import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.ESSingleNodeTestCase;
 import org.elasticsearch.test.InternalSettingsPlugin;
+import org.elasticsearch.test.MockLog;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
@@ -52,6 +54,12 @@ import static org.hamcrest.core.IsEqual.equalTo;
 
 /** Unit test(s) for IndexService */
 public class IndexServiceTests extends ESSingleNodeTestCase {
+
+    @Override
+    protected Settings nodeSettings() {
+        // log every shard close, however short, so that the test can check what is logged
+        return Settings.builder().put(super.nodeSettings()).put(Store.SLOW_CLOSE_LOG_THRESHOLD_SETTING.getKey(), TimeValue.ZERO).build();
+    }
 
     @Override
     protected Collection<Class<? extends Plugin>> getPlugins() {
@@ -526,7 +534,18 @@ public class IndexServiceTests extends ESSingleNodeTestCase {
 
         store.incRef(); // keeps the shard lock after the shard has closed, as something that never lets go of its store would
         boolean extraReferenceReleased = false;
-        try {
+        try (var mockLog = MockLog.capture(Store.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "slow close",
+                    Store.class.getCanonicalName(),
+                    Level.INFO,
+                    "slow shard close: shard lock released [*] after the close began, timeline:*close began*"
+                        + "before-closed listeners done*engine close queued*engine close started*engine closed*"
+                        + "after-closed listeners done, waiting for the other store references*last store reference released]"
+                )
+            );
+
             indexService.removeShard(0, "test", EsExecutors.DIRECT_EXECUTOR_SERVICE, () -> {});
 
             // The close is done with every reference but ours, which is what the details of the lock say. Which event is the latest depends
@@ -538,6 +557,7 @@ public class IndexServiceTests extends ESSingleNodeTestCase {
             extraReferenceReleased = true;
             store.decRef();
             nodeEnvironment.shardLock(shardId, "test", TimeUnit.SECONDS.toMillis(30)).close();
+            mockLog.assertAllExpectationsMatched();
         } finally {
             if (extraReferenceReleased == false) {
                 store.decRef();

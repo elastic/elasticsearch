@@ -285,6 +285,7 @@ public final class ClusterSettings extends AbstractScopedSettings {
         IndicesService.INDICES_ID_FIELD_DATA_ENABLED_SETTING,
         IndicesService.WRITE_DANGLING_INDICES_INFO_SETTING,
         Store.STORE_METRICS_ENABLED_SETTING,
+        Store.SLOW_CLOSE_LOG_THRESHOLD_SETTING,
         MappingUpdatedAction.INDICES_MAPPING_DYNAMIC_TIMEOUT_SETTING,
         MappingUpdatedAction.INDICES_MAX_IN_FLIGHT_UPDATES_SETTING,
         Metadata.SETTING_READ_ONLY_SETTING,

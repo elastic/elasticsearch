@@ -8,6 +8,7 @@
  */
 package org.elasticsearch.index.store;
 
+import org.apache.logging.log4j.Level;
 import org.apache.lucene.codecs.CodecUtil;
 import org.apache.lucene.document.BinaryDocValuesField;
 import org.apache.lucene.document.Document;
@@ -69,6 +70,7 @@ import org.elasticsearch.indices.store.TransportNodesListShardStoreMetadata;
 import org.elasticsearch.test.DummyShardLock;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.IndexSettingsModule;
+import org.elasticsearch.test.MockLog;
 import org.hamcrest.Matchers;
 
 import java.io.ByteArrayInputStream;
@@ -1308,5 +1310,77 @@ public class StoreTests extends ESTestCase {
         store.decRef(); // the last reference, which releases the shard lock
         store.recordCloseEvent("too late");
         assertThat("the shard lock is not updated once it was released", lock.details, hasSize(updates));
+    }
+
+    public void testSlowCloseIsLoggedWhenTheLastReferenceIsReleased() throws IOException {
+        final ShardId shardId = new ShardId("index", "_na_", 1);
+        final var indexSettings = IndexSettingsModule.newIndexSettings(
+            shardId.getIndex(),
+            Settings.EMPTY,
+            Settings.builder().put(Store.SLOW_CLOSE_LOG_THRESHOLD_SETTING.getKey(), TimeValue.ZERO).build()
+        );
+        final Store store = new Store(shardId, indexSettings, newDirectory(random()), new DummyShardLock(shardId));
+        store.incRef();
+
+        try (var mockLog = MockLog.capture(Store.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "slow close",
+                    Store.class.getCanonicalName(),
+                    Level.INFO,
+                    "slow shard close: shard lock released [*] after the close began, timeline: [+* close began, 2 store reference(s) held]"
+                        + " [+* engine close queued, 2 store reference(s) held]"
+                        + " [+* store closed by the shard closer, 1 store reference(s) held]"
+                        + " [+* last store reference released]"
+                )
+            );
+            store.beforeClose();
+            store.recordCloseEvent("engine close queued");
+            store.close();
+            store.decRef();
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    public void testFastCloseIsNotLogged() throws IOException {
+        final ShardId shardId = new ShardId("index", "_na_", 1);
+        final Store store = new Store(shardId, INDEX_SETTINGS, newDirectory(random()), new DummyShardLock(shardId));
+        store.incRef();
+
+        try (var mockLog = MockLog.capture(Store.class)) {
+            mockLog.addExpectation(
+                new MockLog.UnseenEventExpectation(
+                    "no log for a fast close",
+                    Store.class.getCanonicalName(),
+                    Level.INFO,
+                    "slow shard close*"
+                )
+            );
+            store.beforeClose();
+            store.close();
+            store.decRef();
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    public void testSlowCloseLoggingCanBeDisabled() throws IOException {
+        final ShardId shardId = new ShardId("index", "_na_", 1);
+        final var indexSettings = IndexSettingsModule.newIndexSettings(
+            shardId.getIndex(),
+            Settings.EMPTY,
+            Settings.builder().put(Store.SLOW_CLOSE_LOG_THRESHOLD_SETTING.getKey(), TimeValue.MINUS_ONE).build()
+        );
+        final Store store = new Store(shardId, indexSettings, newDirectory(random()), new DummyShardLock(shardId));
+        store.incRef();
+
+        try (var mockLog = MockLog.capture(Store.class)) {
+            mockLog.addExpectation(
+                new MockLog.UnseenEventExpectation("disabled", Store.class.getCanonicalName(), Level.INFO, "slow shard close*")
+            );
+            store.beforeClose();
+            store.close();
+            store.decRef();
+            mockLog.assertAllExpectationsMatched();
+        }
     }
 }

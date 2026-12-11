@@ -596,6 +596,32 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
         }
     }
 
+    public void testEvictNotCoveredByManifestLeavesRegionsOutOfScopeAlone() throws Exception {
+        final long regionSize = size(100L);
+        try (var testCache = new ManifestTestCache(regionSize)) {
+            final var firstHalf = ByteRange.of(0, size(50));
+            final var inScope = generateCacheKey();
+            final var outOfScope = generateCacheKey();
+            assumeFalse("the keys are of different indices", inScope.shardId().getIndex().equals(outOfScope.shardId().getIndex()));
+            testCache.populate(inScope, 0, firstHalf, 1L);
+            testCache.populate(outOfScope, 0, firstHalf, 2L);
+            final var manifest = testCache.cacheService.captureManifest(Set.of(inScope.shardId().getIndex()), key -> true);
+            // the manifest only records the regions of its indices
+            assertThat(manifest.regionCount(), equalTo(1));
+            assertThat(manifest.get(outOfScope, 0), nullValue());
+
+            // both keys now hold a region that the manifest does not describe
+            testCache.populate(inScope, 1, firstHalf, 1L);
+            testCache.populate(outOfScope, 1, firstHalf, 2L);
+
+            // the manifest has no region of the other key at all, but that key is of another index
+            assertThat(testCache.cacheService.evictNotCoveredBy(manifest), equalTo(1));
+
+            assertThat(testCache.cacheService.captureManifest(inScope::equals).regionCount(), equalTo(1));
+            assertThat(testCache.cacheService.captureManifest(outOfScope::equals).regionCount(), equalTo(2));
+        }
+    }
+
     public void testEvictNotCoveredByManifestConsidersTimestamps() throws Exception {
         final long regionSize = size(100L);
         try (var testCache = new ManifestTestCache(regionSize)) {

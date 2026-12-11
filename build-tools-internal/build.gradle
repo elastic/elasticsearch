@@ -204,6 +204,10 @@ gradlePlugin {
       id = 'elasticsearch.esql-datasource-bwc'
       implementationClass = 'org.elasticsearch.gradle.internal.esql.EsqlDataSourceBwcPlugin'
     }
+    esqlQaFixtures {
+      id = 'elasticsearch.esql-qa-fixtures'
+      implementationClass = 'org.elasticsearch.gradle.internal.esql.EsqlQaFixturesPlugin'
+    }
     releaseTools {
       id = 'elasticsearch.release-tools'
       implementationClass = 'org.elasticsearch.gradle.internal.release.ReleaseToolsPlugin'

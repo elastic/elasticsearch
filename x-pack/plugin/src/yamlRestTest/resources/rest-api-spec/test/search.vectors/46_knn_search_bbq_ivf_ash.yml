@@ -11,6 +11,7 @@ setup:
           settings:
             index:
               number_of_shards: 1
+              dense_vector.experimental_features: true
           mappings:
             properties:
               vector:
@@ -113,6 +114,7 @@ setup:
           settings:
             index:
               number_of_shards: 1
+              dense_vector.experimental_features: true
           mappings:
             properties:
               vector:
@@ -136,6 +138,7 @@ setup:
           settings:
             index:
               number_of_shards: 1
+              dense_vector.experimental_features: true
           mappings:
             properties:
               vector:
@@ -159,6 +162,7 @@ setup:
           settings:
             index:
               number_of_shards: 1
+              dense_vector.experimental_features: true
           mappings:
             properties:
               vector:

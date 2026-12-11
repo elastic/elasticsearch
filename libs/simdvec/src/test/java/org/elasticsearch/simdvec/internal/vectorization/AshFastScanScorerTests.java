@@ -37,7 +37,7 @@ import static org.hamcrest.Matchers.instanceOf;
  */
 public class AshFastScanScorerTests extends BaseVectorizationTests {
 
-    /** How many pairs of groups the native kernels add up in 16-bit lanes before widening the sums. */
+    /** How many pairs the native kernels add up in 16-bit lanes before widening the sums: their {@code flush_pairs}. */
     private static final int KERNEL_FLUSH_PAIRS = 256;
 
     private final DirectoryType directoryType;
@@ -63,9 +63,8 @@ public class AshFastScanScorerTests extends BaseVectorizationTests {
     }
 
     /**
-     * The native kernels add table entries in 16-bit lanes and widen the sums every {@link #KERNEL_FLUSH_PAIRS} pairs of
-     * groups: vectors spanning more than one flush, with every table entry at its maximum, give the largest sums the lanes
-     * ever hold.
+     * The native kernels add table entries in 16-bit lanes and widen the sums every {@link #KERNEL_FLUSH_PAIRS} pairs:
+     * vectors spanning more than one flush, with every table entry at its maximum, give the largest sums the lanes ever hold.
      */
     public void testLargestSumsAcrossKernelFlushes() throws IOException {
         int bitsPerDim = randomFrom(1, 2);
@@ -73,6 +72,19 @@ public class AshFastScanScorerTests extends BaseVectorizationTests {
         byte[] tables = new byte[AshFastScan.pairs(nDims, bitsPerDim) * AshFastScan.TABLE_BYTES_PER_PAIR];
         Arrays.fill(tables, (byte) AshFastScan.MAX_ENTRY);
         assertScorersMatchReference(nDims, bitsPerDim, new ScoringQuery(tables));
+    }
+
+    /** The Panama provider has no FastScan kernel of its own, so it gives the scalar scorer. */
+    public void testPanamaProviderGivesScalarScorer() throws IOException {
+        try (Directory dir = newParametrizedDirectory(directoryType)) {
+            try (IndexOutput out = dir.createOutput("fastscan.bin", IOContext.DEFAULT)) {
+                CodecUtil.writeFooter(out);
+            }
+            try (IndexInput in = dir.openInput("fastscan.bin", IOContext.DEFAULT)) {
+                AshBlockScorer scorer = panamaProvider().getVectorScorerFactory().newAshFastScanScorer(in, 8, randomFrom(1, 2));
+                assertThat(scorer, instanceOf(AshFastScanScorer.class));
+            }
+        }
     }
 
     private void assertScorersMatchReference(int nDims, int bitsPerDim, ScoringQuery tables) throws IOException {
@@ -102,10 +114,6 @@ public class AshFastScanScorerTests extends BaseVectorizationTests {
                 AshBlockScorer scalarScorer = defaultProvider().getVectorScorerFactory()
                     .newAshFastScanScorer(scalarInput, nDims, bitsPerDim);
                 assertThat(scalarScorer, instanceOf(AshFastScanScorer.class));
-                assertThat(
-                    panamaProvider().getVectorScorerFactory().newAshFastScanScorer(in.clone(), nDims, bitsPerDim),
-                    instanceOf(AshFastScanScorer.class)
-                );
                 assertScoresMatchReference(scalarScorer, scalarInput, tables, levels, nDims, bitsPerDim, numVectors);
             }
         }

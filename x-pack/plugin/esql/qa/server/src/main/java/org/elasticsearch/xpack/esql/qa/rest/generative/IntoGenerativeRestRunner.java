@@ -118,7 +118,9 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
     /**
      * Calls whose result differs from one run to the next: random draws and the clock; {@code FIRST} and {@code LAST} (which also
      * match {@code MV_FIRST} and {@code MV_LAST}), because two runs can break ties for the first or last value of a group differently;
-     * and the functions that turn the order of a multi-value into a result, as the order of {@code VALUES} is not guaranteed.
+     * the functions that turn the order of a multi-value into a result, as the order of {@code VALUES} is not guaranteed; and the
+     * approximate aggregations ({@code MEDIAN}, {@code PERCENTILE}, {@code MEDIAN_ABSOLUTE_DEVIATION}), which can return other
+     * numbers when run twice against the same data.
      */
     private static final List<String> NONDETERMINISTIC_CALLS = List.of(
         "NOW(",
@@ -130,11 +132,17 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
         "MV_SLICE(",
         "MV_CONCAT(",
         "MV_ZIP(",
-        "MV_DIFFERENCE("
+        "MV_DIFFERENCE(",
+        "MEDIAN(",
+        "PERCENTILE(",
+        "MEDIAN_ABSOLUTE_DEVIATION("
     );
 
     /** Commands that sample, or that label the row of a tie in their sort key ({@code CHANGE_POINT}) differently from one run to the next. */
     private static final Set<String> NONDETERMINISTIC_COMMANDS = Set.of("sample", "change_point");
+
+    /** The row counts at which the implicit limit of a plain query, or the truncation of a time series aggregation, may have cut it. */
+    private static final Set<Integer> IMPLICIT_LIMITS = Set.of(1000, 10_000);
 
     private static final Pattern SAMPLES_OR_TRUNCATES = Pattern.compile("\\b(SAMPLE|LIMIT)\\b", Pattern.CASE_INSENSITIVE);
 
@@ -243,6 +251,9 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
         String commandName = current.commandName();
         // A FORK, or a FROM with subqueries, holds whole branches in its text, and a branch can sample or truncate rows without a SORT.
         boolean branchesSampleOrTruncate = Set.of("fork", "from").contains(commandName) && SAMPLES_OR_TRUNCATES.matcher(cmdText).find();
+        // A subquery in FROM can hold any command, including one of the nondeterministic ones.
+        boolean branchesHoldNondeterministicCommand = "from".equals(commandName)
+            && NONDETERMINISTIC_COMMANDS.stream().anyMatch(command -> cmdText.contains(command.toUpperCase(Locale.ROOT)));
         boolean truncatedRows = Set.of("limit", "limit_by").contains(commandName)
             && prevRef != null
             && prevRef.result() != null
@@ -252,9 +263,11 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
             && NONDETERMINISTIC_CALLS.stream().noneMatch(cmdText::contains)
             && NONDETERMINISTIC_COMMANDS.contains(commandName) == false
             && branchesSampleOrTruncate == false
+            && branchesHoldNondeterministicCommand == false
             && truncatedRows == false
-            // The implicit LIMIT 1000 may have kept an arbitrary 1000 rows.
-            && (refResult.result() == null || refResult.result().size() != 1000);
+            // The implicit LIMIT 1000 may have kept an arbitrary 1000 rows, and so may the 10000 rows that a time series aggregation
+            // returns by default (INTO itself is not truncated, so it would write more).
+            && (refResult.result() == null || IMPLICIT_LIMITS.contains(refResult.result().size()) == false);
     }
 
     /** Writes the rows of {@code ref} to a fresh target and checks the statistics row and what is read back. */
@@ -318,9 +331,10 @@ public abstract class IntoGenerativeRestRunner extends PerFeatureGenerativeRestT
                 return;
             }
 
+            // One row more than was reported, so that a destination that holds extra documents shows in the row count.
             boolean hasId = written.stream().anyMatch(c -> c.name().equals(IdFieldMapper.NAME));
             QueryExecuted back = execute(
-                "FROM " + target + (hasId ? " METADATA " + IdFieldMapper.NAME : "") + " | LIMIT " + totalWritten,
+                "FROM " + target + (hasId ? " METADATA " + IdFieldMapper.NAME : "") + " | LIMIT " + (totalWritten + 1),
                 ref.depth()
             );
             if (back.exception() != null

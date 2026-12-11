@@ -299,7 +299,10 @@ public class Node implements Closeable {
             injector.getInstance(CompatibilityVersions.class)
         );
         // TODO: Do not expect that the legacy metadata file is always present https://github.com/elastic/elasticsearch/issues/95211
-        if (Assertions.ENABLED && DiscoveryNode.isStateless(settings()) == false) {
+        // Coordinating-only nodes may defer writing legacy node metadata until their first commit.
+        if (Assertions.ENABLED
+            && DiscoveryNode.isStateless(settings()) == false
+            && (DiscoveryNode.isMasterNode(settings()) || DiscoveryNode.canContainData(settings()))) {
             try {
                 final NodeMetadata nodeMetadata = NodeMetadata.FORMAT.loadLatestState(
                     logger,

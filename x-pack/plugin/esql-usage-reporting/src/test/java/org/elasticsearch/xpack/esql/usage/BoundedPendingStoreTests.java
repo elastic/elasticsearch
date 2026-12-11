@@ -12,8 +12,12 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
 
+import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -52,6 +56,35 @@ public class BoundedPendingStoreTests extends ESTestCase {
         return result;
     }
 
+    /** The exact text of the loss line that alerts match; {@code detail} may hold a glob. */
+    private static String lossLine(String reason, int records, long quantityMillis, String ids, String detail) {
+        // The ids of the records of this test end in their number, which is how many seconds after BASE their window starts.
+        List<Integer> numbers = Arrays.stream(ids.split(",")).map(id -> Integer.parseInt(id.substring("id-".length()))).toList();
+        String window = UsageReportingLogs.window(
+            BASE.plusSeconds(Collections.min(numbers)),
+            BASE.plusSeconds(Collections.max(numbers) + 300)
+        );
+        return lossLine(reason, records, quantityMillis, window, ids, detail);
+    }
+
+    private static String lossLine(String reason, int records, long quantityMillis, String window, String ids, String detail) {
+        return "usage-reporting records-dropped: deployment=\"deployment\" type=\""
+            + UsageTypes.EXTERNAL_SOURCES_CPU
+            + "\" reason=\""
+            + reason
+            + "\" records=\""
+            + records
+            + "\" quantity_ms=\""
+            + quantityMillis
+            + "\" window=\""
+            + window
+            + "\" ids=\""
+            + ids
+            + "\" detail=\""
+            + detail
+            + "\"";
+    }
+
     private static List<String> ids(List<UsageRecord> records) {
         return records.stream().map(UsageRecord::id).toList();
     }
@@ -77,25 +110,20 @@ public class BoundedPendingStoreTests extends ESTestCase {
         assertThat(store.size(), equalTo(2));
     }
 
-    public void testDropsOldestBeyondTheBoundAndLogsEachLoss() {
+    public void testDropsOldestBeyondTheBoundAndLogsOneLineForThem() {
         BoundedPendingStore store = new BoundedPendingStore(3);
         store.add(records(0, 3));
         MockLog.assertThatLogger(
             () -> store.add(records(3, 5)),
             BoundedPendingStore.class,
             new MockLog.SeenEventExpectation(
-                "first loss",
+                "one line for both losses",
                 LOGGER_NAME,
                 Level.ERROR,
-                "dropping usage record [id-0] of type [" + UsageTypes.EXTERNAL_SOURCES_CPU + "] with quantity [1000] ms: *"
+                lossLine("bound", 2, 2001, "id-0,id-1", "*")
             ),
-            new MockLog.SeenEventExpectation(
-                "second loss",
-                LOGGER_NAME,
-                Level.ERROR,
-                "dropping usage record [id-1] of type [" + UsageTypes.EXTERNAL_SOURCES_CPU + "] with quantity [1001] ms: *"
-            ),
-            new MockLog.UnseenEventExpectation("no other loss", LOGGER_NAME, Level.ERROR, "dropping usage record [id-2]*")
+            new MockLog.UnseenEventExpectation("no line per record", LOGGER_NAME, Level.ERROR, "*ids=\"id-0\"*"),
+            new MockLog.UnseenEventExpectation("no other loss", LOGGER_NAME, Level.ERROR, "*id-2*")
         );
         assertThat(ids(store.next(10)), contains("id-2", "id-3", "id-4"));
         assertThat(store.size(), equalTo(3));
@@ -107,9 +135,7 @@ public class BoundedPendingStoreTests extends ESTestCase {
         MockLog.assertThatLogger(
             () -> store.add(records(0, 5)),
             BoundedPendingStore.class,
-            new MockLog.SeenEventExpectation("loss 0", LOGGER_NAME, Level.ERROR, "dropping usage record [id-0]*"),
-            new MockLog.SeenEventExpectation("loss 1", LOGGER_NAME, Level.ERROR, "dropping usage record [id-1]*"),
-            new MockLog.SeenEventExpectation("loss 2", LOGGER_NAME, Level.ERROR, "dropping usage record [id-2]*")
+            new MockLog.SeenEventExpectation("one line", LOGGER_NAME, Level.ERROR, lossLine("bound", 3, 3003, "id-0,id-1,id-2", "*"))
         );
         assertThat(ids(store.next(10)), contains("id-3", "id-4"));
         assertThat(store.droppedCount(), equalTo(3L));
@@ -155,7 +181,14 @@ public class BoundedPendingStoreTests extends ESTestCase {
                 "conflict",
                 LOGGER_NAME,
                 Level.ERROR,
-                "dropping usage record [id-1] of type [" + UsageTypes.EXTERNAL_SOURCES_CPU + "] with quantity [42] ms: *"
+                lossLine(
+                    "conflict",
+                    1,
+                    42,
+                    UsageReportingLogs.window(BASE, BASE.plusSeconds(300)),
+                    "id-1",
+                    "a different record with the same id is pending; ids must identify one record"
+                )
             )
         );
         assertThat(store.next(10), contains(record(1)));
@@ -180,7 +213,7 @@ public class BoundedPendingStoreTests extends ESTestCase {
         MockLog.assertThatLogger(
             () -> store.add(List.of(record(3))),
             BoundedPendingStore.class,
-            new MockLog.SeenEventExpectation("oldest lost", LOGGER_NAME, Level.ERROR, "dropping usage record [id-0]*")
+            new MockLog.SeenEventExpectation("oldest lost", LOGGER_NAME, Level.ERROR, lossLine("bound", 1, 1000, "id-0", "*"))
         );
         assertThat(ids(store.next(10)), contains("id-1", "id-2", "id-3"));
     }
@@ -207,11 +240,9 @@ public class BoundedPendingStoreTests extends ESTestCase {
                 "dropped",
                 LOGGER_NAME,
                 Level.ERROR,
-                "dropping usage record [id-1] of type ["
-                    + UsageTypes.EXTERNAL_SOURCES_CPU
-                    + "] with quantity [1001] ms: rejected as invalid"
+                lossLine("invalid", 1, 1001, "id-1", "rejected as invalid")
             ),
-            new MockLog.UnseenEventExpectation("unknown id is not logged", LOGGER_NAME, Level.ERROR, "dropping usage record [unknown]*")
+            new MockLog.UnseenEventExpectation("unknown id is not logged", LOGGER_NAME, Level.ERROR, "*unknown*")
         );
         assertThat(ids(store.next(10)), contains("id-0", "id-2"));
         assertThat(store.droppedCount(), equalTo(1L));
@@ -251,7 +282,7 @@ public class BoundedPendingStoreTests extends ESTestCase {
             }
         }),
             BoundedPendingStore.class,
-            new MockLog.SeenEventExpectation("losses are logged", LOGGER_NAME, Level.ERROR, "dropping usage record [*")
+            new MockLog.SeenEventExpectation("losses are logged", LOGGER_NAME, Level.ERROR, "usage-reporting records-dropped: *")
         );
 
         assertFalse("the bound was exceeded", boundExceeded.get());
@@ -264,7 +295,7 @@ public class BoundedPendingStoreTests extends ESTestCase {
         MockLog.assertThatLogger(
             () -> store.add(records(0, 2)),
             BoundedPendingStore.class,
-            new MockLog.SeenEventExpectation("loss", LOGGER_NAME, Level.ERROR, "dropping usage record [id-0]*")
+            new MockLog.SeenEventExpectation("loss", LOGGER_NAME, Level.ERROR, lossLine("bound", 1, 1000, "id-0", "*"))
         );
         assertThat(ids(store.next(10)), contains("id-1"));
     }
@@ -292,13 +323,63 @@ public class BoundedPendingStoreTests extends ESTestCase {
 
     public void testFactoryBuildsTheBoundedStoreWithPendingMax() {
         Settings settings = Settings.builder().put(UsageReportingSettings.PENDING_MAX.getKey(), 2).build();
-        PendingStore store = UsageComponents.newPendingStore(UsageReportingSettings.of(settings));
+        PendingStore store = UsageComponents.newPendingStore(UsageReportingSettings.of(settings), UsageReportingMetrics.noop());
         assertThat(store, instanceOf(BoundedPendingStore.class));
         MockLog.assertThatLogger(
             () -> store.add(records(0, 3)),
             BoundedPendingStore.class,
-            new MockLog.SeenEventExpectation("loss", LOGGER_NAME, Level.ERROR, "dropping usage record [id-0]*")
+            new MockLog.SeenEventExpectation("loss", LOGGER_NAME, Level.ERROR, lossLine("bound", 1, 1000, "id-0", "*"))
         );
         assertThat(store.size(), equalTo(2));
+    }
+
+    private static long dropped(RecordedMetrics recorded, String reason) {
+        return recorded.counter(UsageReportingMetrics.RECORDS_DROPPED_TOTAL, Map.of(UsageReportingMetrics.REASON_ATTRIBUTE, reason));
+    }
+
+    public void testEveryLossIsCountedByReason() {
+        RecordedMetrics recorded = new RecordedMetrics(Clock.systemUTC());
+        BoundedPendingStore store = new BoundedPendingStore(2, recorded.metrics);
+
+        store.add(records(0, 3)); // id-0 is evicted by the bound
+        store.add(List.of(new UsageRecord("id-1", BASE, BASE, UsageTypes.EXTERNAL_SOURCES_CPU, 7, 300, Map.of(), null, null)));
+        store.drop(Set.of("id-2"), "rejected as invalid");
+
+        assertThat(dropped(recorded, "bound"), equalTo(1L));
+        assertThat(dropped(recorded, "conflict"), equalTo(1L));
+        assertThat(dropped(recorded, "invalid"), equalTo(1L));
+        assertThat(store.droppedCount(), equalTo(3L));
+    }
+
+    public void testTheGaugesFollowTheStoreAndAreUnregisteredWithTheMetrics() {
+        RecordedMetrics recorded = new RecordedMetrics(Clock.fixed(BASE.plusSeconds(100), ZoneOffset.UTC));
+        BoundedPendingStore store = new BoundedPendingStore(5, recorded.metrics);
+        store.add(records(0, 3));
+
+        assertThat(recorded.gauge(UsageReportingMetrics.RECORDS_PENDING), equalTo(3L));
+        // The record id-0 has the earliest usage timestamp, BASE.
+        assertThat(recorded.gauge(UsageReportingMetrics.RECORDS_PENDING_OLDEST_AGE), equalTo(100_000L));
+
+        recorded.metrics.close();
+        assertThat(recorded.registeredAsync(), empty());
+    }
+
+    /** A loss line that lacks the deployment cannot be assessed per customer; the identity of a record is never absent in production. */
+    public void testALossLineOfARecordWithoutIdentityStillLogs() {
+        BoundedPendingStore store = new BoundedPendingStore(1);
+        store.add(List.of(new UsageRecord("a", BASE, BASE, UsageTypes.EXTERNAL_SOURCES_CPU, 1, 300, Map.of(), null, null)));
+        MockLog.assertThatLogger(
+            () -> store.add(List.of(new UsageRecord("b", BASE, BASE, UsageTypes.EXTERNAL_SOURCES_CPU, 1, 300, Map.of(), null, null))),
+            BoundedPendingStore.class,
+            new MockLog.SeenEventExpectation(
+                "loss",
+                LOGGER_NAME,
+                Level.ERROR,
+                "usage-reporting records-dropped: deployment=\"unknown\" type=\""
+                    + UsageTypes.EXTERNAL_SOURCES_CPU
+                    + "\" reason=\"bound\" records=\"1\" quantity_ms=\"1\" "
+                    + "window=\"2026-11-20T10:00:00Z/2026-11-20T10:05:00Z\" ids=\"a\" detail=\"*"
+            )
+        );
     }
 }

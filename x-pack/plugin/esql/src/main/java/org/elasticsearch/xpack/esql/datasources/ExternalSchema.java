@@ -8,8 +8,10 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.VirtualAttribute;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -25,7 +27,8 @@ import java.util.stream.Collectors;
  * at the prune / skip / map-filter seams. Not a wire form — schemas that travel across nodes go
  * through their own paths (post-prune {@code attributes} on {@code ExternalSourceExec} via the
  * planner contract, and {@code FileSplit.readSchema} via primitive {@code (name, type, nullable)}
- * tuples).
+ * tuples). It also hosts {@link #fieldsOf}, the stateless conversion of schema attributes to
+ * {@link DatasetField}s.
  */
 public final class ExternalSchema implements Iterable<Attribute> {
 
@@ -72,6 +75,18 @@ public final class ExternalSchema implements Iterable<Attribute> {
             }
         }
         return new ExternalSchema(data);
+    }
+
+    /**
+     * The schema fields for {@code attributes}, one per attribute, in order. A field is nullable unless its attribute
+     * says {@link Nullability#FALSE}.
+     */
+    public static List<DatasetField> fieldsOf(List<? extends Attribute> attributes) {
+        List<DatasetField> fields = new ArrayList<>(attributes.size());
+        for (Attribute attr : attributes) {
+            fields.add(DatasetField.value(attr.name(), attr.dataType(), attr.nullable() != Nullability.FALSE));
+        }
+        return fields;
     }
 
     private final List<Attribute> attributes;

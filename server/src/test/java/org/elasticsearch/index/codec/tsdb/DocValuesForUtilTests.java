@@ -32,6 +32,7 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.Random;
 
+@LuceneTestCase.SuppressReproduceLine
 @RunWith(ESRandomizedRunner.class)
 public class DocValuesForUtilTests extends LuceneTestCase {
     int NUMERIC_BLOCK_SIZE = 1 << random().nextInt(7, 14);

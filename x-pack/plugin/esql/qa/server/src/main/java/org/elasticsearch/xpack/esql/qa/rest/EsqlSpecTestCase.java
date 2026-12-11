@@ -17,6 +17,7 @@ import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.client.RestClient;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.index.mapper.MappedFieldType;
@@ -78,6 +79,7 @@ import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.DENSE_VEC
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.DENSE_VECTOR_COMMAND_V2;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.DENSE_VECTOR_COMMAND_V3;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.EMBEDDING_FUNCTION;
+import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.JOIN_ON_SUBQUERY;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.KNN_FUNCTION_V5;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.ML_ANOMALIES;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.RERANK;
@@ -429,9 +431,10 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
      */
     public String randomlyNullify(String query) {
         return randomBoolean()
-            && testCase.expectedWarnings().isEmpty() // avoid shifting warnings positions in source query
-            && testCase.expectedWarningsRegex().isEmpty() // regexp might also contain line/position
+            && testCase.expectedWarningsHavePositions() == false // avoid shifting warnings positions in source query
             && query.startsWith("SET") == false // avoid conflicts with provided settings
+            // a JOIN on a subquery only supports unmapped_fields="default"
+            && testCase.requiredCapabilities.contains(JOIN_ON_SUBQUERY.capabilityName()) == false
                 ? "SET unmapped_fields=" + randomFrom("\"nullify\"; ", "\"default\"; ") + query
                 : query;
     }
@@ -643,6 +646,10 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
         // by default the fetch phase runs only where it pays off, the pragma runs it for every plan that can use it
         if (randomBoolean() && coordinatorHasTheFetchPhase()) {
             pragma.put(QueryPragmas.FETCH_PHASE.getKey(), true);
+        }
+        if (randomInt(100) < 20 && hasCapabilities(client(), List.of(EsqlCapabilities.Cap.SPLIT_TIME_SERIES_QUERIES.capabilityName()))) {
+            pragma.put(QueryPragmas.TIME_SERIES_MAX_SPLITS.getKey(), between(2, 10))
+                .put(QueryPragmas.TIME_SERIES_SPLIT_TARGET_MEMORY.getKey(), ByteSizeValue.ofBytes(randomLongBetween(2048, 1024 * 1024)));
         }
     }
 

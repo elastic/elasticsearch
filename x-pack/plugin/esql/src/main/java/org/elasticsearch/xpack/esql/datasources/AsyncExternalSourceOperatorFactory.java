@@ -84,6 +84,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -182,8 +183,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     /**
      * Downstream {@link org.elasticsearch.compute.operator.LimitOperator} limiter, installed by the
      * planner when a Filter/Eval/Project chain sits between LIMIT and this source. Read-only: used
-     * only to stop producing once the operator has filled the limit. Ignored when
-     * {@link #sourceLimiter} is non-null (pushed LIMIT wins).
+     * only to stop producing once the operator has filled the limit, and to enable the filtered-LIMIT
+     * reader ramp when no LIMIT was pushed. Ignored when {@link #sourceLimiter} is non-null (pushed
+     * LIMIT wins); a pushed LIMIT behind a pushed filter drives the ramp from {@link #sourceLimiter}.
      */
     @Nullable
     private volatile Limiter observedLimiter;
@@ -233,23 +235,39 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     private final int maxConcurrentOpenSegments;
     /**
      * In-split open-segment window for filtered LIMIT (observed limiter, no pushed source
-     * limiter). A match in segment 0 must not fan out the rest of the split. Pushed LIMIT
-     * skips parallel parse; STATS / full scans keep {@link #maxConcurrentOpenSegments}.
+     * limiter). A match in segment 0 must not fan out the rest of the split. Any pushed LIMIT,
+     * with or without a pushed filter, skips parallel parse; STATS / full scans keep
+     * {@link #maxConcurrentOpenSegments}.
      */
     static final int FILTERED_LIMIT_SEGMENT_WINDOW = 2;
     /**
-     * Initial concurrent producers for a filtered LIMIT. Driver count is already
+     * Initial concurrent producers for a filtered LIMIT: a LIMIT observed above an unpushed
+     * filter, or a LIMIT pushed behind a pushed filter. Driver count is already
      * {@code task_concurrency}; this ramps start inside {@link #startSliceQueueRead}. A
      * match on the first split must not open one reader per driver. The cap doubles when a
      * unit finishes or after {@link FilteredLimitReaderRamp#PROGRESS_PAGES} processed pages,
-     * while the observed limiter still has remaining rows, so a filter that matches nothing
-     * early still reaches full parallelism.
+     * while the LIMIT (observed or pushed) still has remaining rows. Two widenings that accept
+     * no new hits start the parked producers together, so a needle is not scanned in doubling
+     * waves. A hit keeps the doubling. A pushed LIMIT behind a pushed filter starts
+     * at the readers the same LIMIT would start without the filter (see
+     * {@link Builder#filteredLimitRampStart}), never below this.
      */
     static final int FILTERED_LIMIT_READER_RAMP = 1;
     private final FilteredLimitReaderRamp<ParkedProducer> readerRamp = new FilteredLimitReaderRamp<>(
         this::noFurtherCandidates,
-        parked -> parked.state().buffer.noMoreInputs()
+        parked -> parked.state().buffer.noMoreInputs(),
+        this::activeRampLimiter
     );
+    /**
+     * Live operator buffers for this factory. Observed-LIMIT refill waits until every buffer is
+     * empty and LimitOperator has charged the pages that left them.
+     */
+    private final List<AsyncExternalSourceBuffer> liveBuffers = new CopyOnWriteArrayList<>();
+    /** Pages returned from {@code getOutput} that LimitOperator has not yet charged. */
+    private final AtomicInteger outstandingEmitted = new AtomicInteger();
+    private final Object caughtUpLock = new Object();
+    @Nullable
+    private SubscribableListener<Void> caughtUp;
     private final int maxRecordBytes;
     /** Canonical-stripe grid for per-stripe stats accounting; {@code <= 0} disables. Accounting overlay only. */
     private final long statsStripeSize;
@@ -267,27 +285,43 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     private final List<Expression> pushedExpressions;
     private final FilterPushdownSupport pushdownSupport;
     private final Closeable onClose;
+    private static final int OPERATOR_UNSTARTED = 0;
+    static final int OPERATOR_CLOSED = -1;
+
     /**
-     * Live count of in-flight producer tasks plus unclosed source operators created by {@link #get}.
-     * Each {@code get()} takes two refs before the producer starts: one released when that instance's
-     * producer finishes or fails ({@link #releaseOperator} sites), and one released from
-     * {@link AsyncExternalSourceOperator#close()} (or from {@code get()}'s catch if construction
-     * fails before an operator is returned). Hitting zero runs {@link #closeDynamicThreshold()}
-     * then {@link #onClose} (or {@link #releaseDeferredCloseRef()} when deferred extraction is on).
-     * Dual refs keep the storage lease alive until every operator built during pipeline construction
-     * has closed, even if an earlier producer fails while later {@code get()} calls are still pending.
-     * While the count is zero {@link #dynamicThreshold()} builds nothing, so a late probe cannot
-     * acquire a side-channel reference that no {@link #releaseOperator} would release.
+     * Single atomic lifecycle state and active hold count of in-flight producer tasks plus unclosed
+     * source operators created by {@link #get}:
+     * <ul>
+     *     <li>{@link #OPERATOR_UNSTARTED} ({@code 0}): initial state before any {@link #get} call
+     *         (planning probes such as {@link ExternalSliceQueue#kickPrefetch()} must not treat this
+     *         as closed and must not acquire the side-channel threshold).</li>
+     *     <li>Positive count: active operator/producer holds. Each {@code get()} takes two refs
+     *         before the producer starts: one released when that instance's producer finishes or
+     *         fails ({@link #releaseOperator} sites), and one released from
+     *         {@link AsyncExternalSourceOperator#close()} (or from {@code get()}'s catch if
+     *         construction fails before an operator is returned). Dual refs keep the storage lease
+     *         alive until every operator built during pipeline construction has closed, even if an
+     *         earlier producer fails while later {@code get()} calls are still pending.</li>
+     *     <li>{@link #OPERATOR_CLOSED} ({@code -1}): terminal state entered atomically when the
+     *         final active hold transitions {@code 1 -> OPERATOR_CLOSED}, which runs
+     *         {@link ExternalSliceQueue#close()}, {@link #closeDynamicThreshold()}, and {@link #onClose}
+     *         (or {@link #releaseDeferredCloseRef()} when deferred extraction is on). While the
+     *         state is {@code <= 0} ({@link #OPERATOR_UNSTARTED} or {@link #OPERATOR_CLOSED}),
+     *         {@link #dynamicThreshold()} builds nothing so neither planning probes nor late probes
+     *         acquire a side-channel reference that no {@link #releaseOperator} would release; once
+     *         {@link #OPERATOR_CLOSED}, {@link #noFurtherCandidates()} returns {@code true} for any
+     *         TopN-threshold query and {@link #get} throws {@link IllegalStateException}.</li>
+     * </ul>
      */
-    private final AtomicInteger operatorRefCount = new AtomicInteger(0);
+    private final AtomicInteger operatorRefCount = new AtomicInteger(OPERATOR_UNSTARTED);
     /**
      * Refcount controlling when {@link #onClose} runs when {@link #deferredExtraction} is on.
      * Increments: one for the factory itself (held while any source operator is in flight; released
-     * when {@link #operatorRefCount} drops to zero) plus one per {@link SourceExtractors} registry
-     * created (released when the registry is closed by the paired
-     * {@link ExternalFieldExtractOperator}). The last release closes {@code onClose}. This keeps
-     * the per-query concurrency budget alive across the seam between the source's last produced
-     * page and the late materialization read that runs after TopN — see
+     * when {@link #operatorRefCount} transitions from {@code 1} to {@link #OPERATOR_CLOSED}) plus
+     * one per {@link SourceExtractors} registry created (released when the registry is closed by
+     * the paired {@link ExternalFieldExtractOperator}). The last release closes {@code onClose}.
+     * This keeps the per-query concurrency budget alive across the seam between the source's last
+     * produced page and the late materialization read that runs after TopN — see
      * {@link #attachOnCloseToRegistry}.
      */
     private final AtomicInteger deferredCloseRefCount = new AtomicInteger(0);
@@ -307,9 +341,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     @Nullable
     private volatile SharedNumericThreshold.Supplier thresholdSupplier;
     /**
-     * BytesRef competitive bound for a single keyword/text sort key, published by the generic
-     * {@code TopNOperator}. Mutually exclusive with {@link #thresholdSupplier} (a query's TopN over
-     * this source has a single sort key of one type).
+     * Competitive bound for a sort key, published by the generic {@code TopNOperator}. Mutually
+     * exclusive with {@link #thresholdSupplier} (a query's TopN over this source uses one or the
+     * other channel).
      */
     @Nullable
     private volatile SharedMinCompetitive.Supplier minCompetitiveSupplier;
@@ -342,6 +376,13 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * {@link Builder#build} validates this invariant.
      */
     private final boolean deferredExtraction;
+
+    /**
+     * True when the pushed {@link #sourceLimiter} sits behind a filter pushed into the reader: the limit caps the rows
+     * delivered, but not the rows scanned to find them. Such a read opens splits through the filtered-LIMIT
+     * {@link #readerRamp} like an observed-only LIMIT, instead of one reader per driver at once.
+     */
+    private final boolean limitBehindPushedFilter;
 
     /**
      * Per-driver source-extractor registries. Lazily created the first time
@@ -391,6 +432,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         @Nullable Closeable onClose,
         int parallelism,
         boolean deferredExtraction,
+        boolean limitBehindPushedFilter,
+        int filteredLimitRampStart,
         ExternalSourceMetrics externalSourceMetrics
     ) {
         if (storageProvider == null) {
@@ -471,6 +514,13 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         this.readConfigFingerprinter = readConfigFingerprinter == null ? schema -> "" : readConfigFingerprinter;
         this.unifiedReadSchema = unifiedReadSchema;
         this.sliceQueue = sliceQueue;
+        if (this.sliceQueue != null) {
+            this.sliceQueue.setThresholdSkip(split -> {
+                DynamicThreshold live = dynamicThreshold();
+                return live != null && SplitThresholdSkip.dominated(split, live, thresholdColumnName);
+            });
+            this.sliceQueue.setSkipPlan(this::noFurtherCandidates);
+        }
         this.errorPolicy = errorPolicy != null ? errorPolicy : formatReader.defaultErrorPolicy();
         this.parsingParallelism = Math.max(1, parsingParallelism);
         this.statsStripeSize = statsStripeSize;
@@ -484,9 +534,13 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         this.onClose = onClose;
         this.parallelism = Math.max(1, parallelism);
         this.deferredExtraction = deferredExtraction;
+        this.limitBehindPushedFilter = limitBehindPushedFilter;
+        if (limitBehindPushedFilter && rowLimit != FormatReader.NO_LIMIT) {
+            readerRamp.setInitialCap(Math.max(FILTERED_LIMIT_READER_RAMP, filteredLimitRampStart));
+        }
         this.externalSourceMetrics = externalSourceMetrics == null ? ExternalSourceMetrics.NOOP : externalSourceMetrics;
         if (deferredExtraction && onClose != null) {
-            // Hold one ref on behalf of the factory; released when operatorRefCount hits zero.
+            // Hold one ref on behalf of the factory; released when operatorRefCount enters OPERATOR_CLOSED.
             // Each registry creation (one per driver) takes an additional ref. See deferredCloseRefCount.
             deferredCloseRefCount.incrementAndGet();
         }
@@ -567,6 +621,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         private Closeable onClose;
         private int parallelism = 1;
         private boolean deferredExtraction = false;
+        private boolean limitBehindPushedFilter = false;
+        private int filteredLimitRampStart = FILTERED_LIMIT_READER_RAMP;
         private ExternalSourceMetrics externalSourceMetrics = ExternalSourceMetrics.NOOP;
 
         private Builder(
@@ -750,6 +806,24 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             return this;
         }
 
+        /**
+         * Marks the {@link #rowLimit} as sitting behind a filter pushed into the reader, so the number of rows to scan is
+         * unknown and splits open through the filtered-LIMIT reader ramp. Ignored without a row limit.
+         */
+        public Builder limitBehindPushedFilter(boolean limitBehindPushedFilter) {
+            this.limitBehindPushedFilter = limitBehindPushedFilter;
+            return this;
+        }
+
+        /**
+         * Readers the ramp starts with for a LIMIT pushed behind a pushed filter: the drivers the same LIMIT would start
+         * without the filter, so a large LIMIT never starts below what it did before it ramped. Ignored otherwise.
+         */
+        public Builder filteredLimitRampStart(int filteredLimitRampStart) {
+            this.filteredLimitRampStart = filteredLimitRampStart;
+            return this;
+        }
+
         /** Node telemetry sink for object-store read metrics; defaults to {@link ExternalSourceMetrics#NOOP}. */
         public Builder externalSourceMetrics(ExternalSourceMetrics externalSourceMetrics) {
             this.externalSourceMetrics = externalSourceMetrics == null ? ExternalSourceMetrics.NOOP : externalSourceMetrics;
@@ -818,6 +892,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 onClose,
                 parallelism,
                 deferredExtraction,
+                limitBehindPushedFilter,
+                filteredLimitRampStart,
                 externalSourceMetrics
             );
         }
@@ -834,7 +910,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         boolean ascending,
         boolean nullsFirst
     ) {
-        if (operatorRefCount.get() != 0) {
+        if (operatorRefCount.get() != OPERATOR_UNSTARTED) {
             throw new IllegalStateException("numeric threshold must be installed before source operators are created");
         }
         this.thresholdSupplier = thresholdSupplier;
@@ -849,18 +925,19 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     }
 
     /**
-     * Installs the shared {@code BYTES_REF} competitive threshold for a single keyword/text sort
-     * key, fed by the generic {@code TopNOperator}'s {@link SharedMinCompetitive} side-channel. Must
-     * be called during planning, before the first {@link #get(DriverContext)} call creates source
-     * operators from this factory.
+     * Installs the shared competitive threshold for a leading sort key (keyword/text or fixed-width
+     * numeric), fed by the generic {@code TopNOperator}'s {@link SharedMinCompetitive} side-channel.
+     * Must be called during planning, before the first {@link #get(DriverContext)} call creates
+     * source operators from this factory.
      */
     public synchronized void setMinCompetitiveSupplier(
         SharedMinCompetitive.Supplier minCompetitiveSupplier,
         String columnName,
+        ElementType elementType,
         boolean ascending,
         boolean nullsFirst
     ) {
-        if (operatorRefCount.get() != 0) {
+        if (operatorRefCount.get() != OPERATOR_UNSTARTED) {
             throw new IllegalStateException("min competitive threshold must be installed before source operators are created");
         }
         this.minCompetitiveSupplier = minCompetitiveSupplier;
@@ -868,19 +945,42 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         // picked up by dynamicThreshold().
         this.thresholdSupplier = null;
         this.thresholdColumnName = columnName;
-        this.thresholdElementType = ElementType.BYTES_REF;
+        this.thresholdElementType = elementType;
         this.thresholdAscending = ascending;
         this.thresholdNullsFirst = nullsFirst;
         closeDynamicThreshold();
     }
 
     /**
+     * Reorders queued splits best-first for the installed TopN threshold so splits most likely to
+     * tighten the bound open first. Safe to call after threshold installation and before source
+     * operators start claiming splits; no-op if no threshold or slice queue is configured.
+     */
+    public void reorderSplitsForThreshold() {
+        if (sliceQueue == null) {
+            return;
+        }
+        final SplitThresholdSkip.SplitOrder order;
+        synchronized (this) {
+            if (thresholdColumnName == null || thresholdElementType == null) {
+                return;
+            }
+            order = SplitThresholdSkip.bestFirstOrder(thresholdColumnName, thresholdElementType, thresholdAscending, thresholdNullsFirst);
+        }
+        // Invoke outside the factory monitor: sliceQueue methods acquire queue.lock and call back
+        // into skipPlan/thresholdSkip -> dynamicThreshold(), so holding both locks in opposite
+        // orders would invert the lock hierarchy.
+        sliceQueue.reorder(order);
+    }
+
+    /**
      * Installs the downstream {@link org.elasticsearch.compute.operator.LimitOperator} limiter so this source can stop producing once
-     * that limiter is exhausted. Must be called during planning, before the first
-     * {@link #get(DriverContext)} call. Ignored when a pushed {@link #sourceLimiter} is present.
+     * that limiter is exhausted, and so a LIMIT above an unpushed filter opens splits through the filtered-LIMIT reader
+     * ramp. Must be called during planning, before the first {@link #get(DriverContext)} call. Ignored when a pushed
+     * {@link #sourceLimiter} is present: a pushed LIMIT behind a pushed filter ramps without it.
      */
     public void setObservedLimiter(Limiter limiter) {
-        if (operatorRefCount.get() != 0) {
+        if (operatorRefCount.get() != OPERATOR_UNSTARTED) {
             throw new IllegalStateException("observed limiter must be installed before source operators are created");
         }
         this.observedLimiter = limiter;
@@ -913,15 +1013,29 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         boolean producerOwnsHold = false;
         boolean succeeded = false;
         try {
-            operatorRefCount.addAndGet(2);
+            operatorRefCount.getAndUpdate(cur -> {
+                if (cur < 0) {
+                    throw new IllegalStateException("source operator factory is already closed");
+                }
+                return cur + 2;
+            });
             refsTaken = true;
-            operatorHold = Releasables.releaseOnce(this::releaseOperator);
+            // The operator's close also returns the producers' reserve; see ProducerMemory.
+            ProducerMemory producerMemory = ProducerMemory.open(driverContext);
             long maxBufferBytes = (long) maxBufferSize * Operator.TARGET_PAGE_SIZE;
             AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(maxBufferBytes);
+            liveBuffers.add(buffer);
+            operatorHold = Releasables.releaseOnce(() -> {
+                liveBuffers.remove(buffer);
+                notifyCaughtUp();
+                Releasables.close(producerMemory, this::releaseOperator);
+            });
             driverContext.addAsyncAction();
             // Implements async STOP semantics for coordinator-only EXTERNAL plans: when the user fires
             // {@code POST /_query/async/{id}/stop}, the task's stop-hook list fans out to each driver's
-            // {@link DriverContext}, which calls this hook. {@code buffer.finish(false)} flips
+            // {@link DriverContext}, which calls this hook. {@code buffer.stop()} is {@code finish(false)}
+            // that also records the cut in the same transition, so the operator status reports it as partial
+            // even if the query stores its async response before STOP gets to mark it. It flips
             // {@code noMoreInputs} on the buffer — the {@code false} here (not draining) is what keeps
             // pages already accepted into the queue reachable to the driver loop so they flow through
             // the pipeline, while producer threads observe the flag and exit instead of accepting more
@@ -937,7 +1051,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             // {@code buffer.noMoreInputs()} and {@code buffer.finish(false)}: STOP marking the response
             // {@code is_partial=true} now requires a genuine live cut, not merely observing "already
             // finished".
-            driverContext.addStopHook(() -> buffer.finish(false));
+            driverContext.addStopHook(buffer::stop);
 
             // Mint per-operator counters so each parallel driver's reads accumulate independently.
             // The operator reader is the factory's shared reader — node-shared caches (footer
@@ -948,10 +1062,10 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             String scheme = path.scheme();
             String formatName = formatReader.formatName();
             if (sliceQueue != null) {
-                startSliceQueueRead(buffer, driverContext, operatorReader, formatCounters);
+                startSliceQueueRead(buffer, driverContext, producerMemory, operatorReader, formatCounters);
             } else if (fileList != null && fileList.isResolved()) {
                 List<String> projectedColumns = dataProjectedColumns();
-                startMultiFileRead(projectedColumns, buffer, driverContext, operatorReader, formatCounters);
+                startMultiFileRead(projectedColumns, buffer, driverContext, producerMemory, operatorReader, formatCounters);
             } else {
                 List<String> projectedColumns = dataProjectedColumns();
                 StorageObject storageObject = storageProvider.newObject(path);
@@ -961,9 +1075,25 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 attachStorageMetrics(storageObject);
                 buffer.trackStorageObject(storageObject);
                 if (formatReader.supportsNativeAsync()) {
-                    startNativeAsyncRead(storageObject, projectedColumns, buffer, driverContext, operatorReader, formatCounters);
+                    startNativeAsyncRead(
+                        storageObject,
+                        projectedColumns,
+                        buffer,
+                        driverContext,
+                        producerMemory,
+                        operatorReader,
+                        formatCounters
+                    );
                 } else {
-                    startSyncWrapperRead(storageObject, projectedColumns, buffer, driverContext, operatorReader, formatCounters);
+                    startSyncWrapperRead(
+                        storageObject,
+                        projectedColumns,
+                        buffer,
+                        driverContext,
+                        producerMemory,
+                        operatorReader,
+                        formatCounters
+                    );
                 }
             }
             producerOwnsHold = true;
@@ -976,7 +1106,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 formatName,
                 operatorHold,
                 datasetLabel,
-                filteredLimitRamp() ? this::onFilteredLimitPagePolled : null
+                filteredLimitRamp() ? this::onDriverPageCharged : null,
+                filteredLimitRamp() ? this::onPageEmitted : null,
+                filteredLimitRamp() ? this::notifyCaughtUp : null
             );
             succeeded = true;
             return operator;
@@ -1205,7 +1337,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     /**
      * Wraps {@code pages} in a {@link VirtualColumnIterator} when this factory has any virtual
      * partition / {@code _file.*} columns. The iterator allocates the constant blocks against
-     * the producer {@link BlockFactory} (request-level root, never the driver-local factory wrapping
+     * the producer {@link BlockFactory} ({@link ProducerMemory#blockFactory()}, never the driver-local factory wrapping
      * {@link org.elasticsearch.compute.data.LocalCircuitBreaker}). Returns
      * {@code pages} unchanged when there are no virtual columns to materialise — either the
      * dataset is unpartitioned, or the query projects no output columns at all (a zero-projection
@@ -1234,6 +1366,10 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         return new VirtualColumnIterator(pages, attributes, partitionColumnNames, partitionValuesForFile, producerFactory);
     }
 
+    /**
+     * The driver's request-level root factory, whose thread-safe breaker {@link ProducerMemory} reserves from.
+     * Producers allocate from {@link ProducerMemory#blockFactory()}, not from this one directly.
+     */
     @Nullable
     static BlockFactory producerBlockFactory(DriverContext driverContext) {
         BlockFactory factory = driverContext.blockFactory();
@@ -1261,13 +1397,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         return factory == null ? null : factory.breaker();
     }
 
-    @Nullable
-    private static CircuitBreaker producerBreaker(DriverContext driverContext) {
-        return producerBreaker(producerBlockFactory(driverContext));
-    }
-
-    private static CircuitBreaker streamingBreaker(DriverContext driverContext) {
-        CircuitBreaker breaker = producerBreaker(driverContext);
+    private static CircuitBreaker streamingBreaker(@Nullable BlockFactory producerFactory) {
+        CircuitBreaker breaker = producerBreaker(producerFactory);
         if (breaker == null) {
             throw new IllegalArgumentException("streaming parse requires a block factory");
         }
@@ -1596,16 +1727,15 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     }
 
     /**
-     * The shared TopN threshold for this factory's readers, built on first use and torn down by
-     * {@link #closeDynamicThreshold()} once the last operator hold is released. Returns {@code null}
-     * when no threshold supplier is installed, and also once {@link #operatorRefCount} has reached
-     * zero: building the threshold acquires a reference on the TopN side channel, and after the
-     * final {@link #releaseOperator} nothing runs {@link #closeDynamicThreshold()} again, so a
-     * threshold built by a late {@link #noFurtherCandidates()} probe would hold that reference (and
-     * the channel's request-breaker bytes) for the life of the node. The check is made under the
-     * monitor {@link #closeDynamicThreshold()} takes, after the decrement that precedes it, so a
-     * caller either observes zero and builds nothing, or builds before the decrement and is torn
-     * down by the closer.
+     * The shared TopN threshold for this factory's readers, built on first active use and torn down
+     * by {@link #closeDynamicThreshold()} once the last operator hold is released. Returns
+     * {@code null} when no threshold supplier is installed, before the first {@link #get} call
+     * ({@link #OPERATOR_UNSTARTED}), and once the factory has reached {@link #OPERATOR_CLOSED}:
+     * building the threshold acquires a reference on the TopN side channel, and outside the active
+     * window no {@link #releaseOperator} will run {@link #closeDynamicThreshold()}. Unstarted and
+     * closed probes skip the factory monitor entirely; active probes recheck {@link #operatorRefCount}
+     * under the same monitor {@link #closeDynamicThreshold()} takes so a caller either observes
+     * {@code <= 0} and builds nothing, or builds before the closer tears it down.
      */
     @Nullable
     private DynamicThreshold dynamicThreshold() {
@@ -1613,13 +1743,22 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         if (threshold != null || thresholdInstalled() == false) {
             return threshold;
         }
+        int state = operatorRefCount.get();
+        if (state <= 0) {
+            if (state < 0 && logger.isDebugEnabled()) {
+                logger.debug(
+                    () -> "threshold probe after the last operator hold was released; not building a threshold for [" + path + "]",
+                    new IllegalStateException("late threshold probe")
+                );
+            }
+            return null;
+        }
         synchronized (this) {
             threshold = cachedThreshold;
             if (threshold == null) {
                 int holds = operatorRefCount.get();
-                assert holds >= 0 : "operator hold released more often than acquired: " + holds;
                 if (holds <= 0) {
-                    if (logger.isDebugEnabled()) {
+                    if (holds < 0 && logger.isDebugEnabled()) {
                         logger.debug(
                             () -> "threshold probe after the last operator hold was released; not building a threshold for [" + path + "]",
                             new IllegalStateException("late threshold probe")
@@ -1642,8 +1781,12 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                         thresholdSupplier.get()
                     );
                 } else if (minCompetitiveSupplier != null) {
+                    if (thresholdElementType == null) {
+                        throw new IllegalStateException("min competitive threshold descriptor is incomplete");
+                    }
                     threshold = new DynamicThreshold(
                         PhysicalNames.translate(thresholdColumnName, renames),
+                        thresholdElementType,
                         thresholdAscending,
                         thresholdNullsFirst,
                         minCompetitiveSupplier.get()
@@ -1657,23 +1800,32 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
 
     /**
      * Whether the readers can stop opening units: the TopN threshold reports no further
-     * candidates, the pushed/observed LIMIT is exhausted, or a threshold is installed but can no
-     * longer be built because the last operator hold is gone. In that last case the threshold and
-     * the storage lease have been closed and no consumer is left, so a probe that outlived its
-     * operator must stop rather than fall through to a limiter that may still report "keep going".
+     * candidates, the pushed/observed LIMIT is exhausted, or a threshold is installed and the
+     * factory has reached {@link #OPERATOR_CLOSED}. Before the first {@link #get} call
+     * ({@link #OPERATOR_UNSTARTED}), probes skip threshold creation and fall through to the
+     * limiter rather than treating an unstarted factory as closed (a listing prefetch kicked
+     * during planning can probe while {@link #operatorRefCount} is still zero).
      * Package-private so tests can issue a probe after the last operator hold was released (see
      * {@link #dynamicThreshold()}).
      */
     boolean noFurtherCandidates() {
         if (thresholdInstalled()) {
-            DynamicThreshold threshold = dynamicThreshold();
-            // With a supplier installed, dynamicThreshold() only yields null once the holds are gone (and it has
-            // logged the late caller).
-            if (threshold == null || threshold.noFurtherCandidates()) {
+            int state = operatorRefCount.get();
+            if (state < 0) {
                 return true;
             }
+            if (state > 0) {
+                DynamicThreshold threshold = dynamicThreshold();
+                if (threshold != null) {
+                    if (threshold.noFurtherCandidates()) {
+                        return true;
+                    }
+                } else if (operatorRefCount.get() < 0) {
+                    return true;
+                }
+            }
         }
-        Limiter limiter = sourceLimiter != null ? sourceLimiter : observedLimiter;
+        Limiter limiter = activeRampLimiter();
         return limiter != null && limiter.remaining() == 0;
     }
 
@@ -1722,6 +1874,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     private void startSliceQueueRead(
         AsyncExternalSourceBuffer buffer,
         DriverContext driverContext,
+        ProducerMemory memory,
         FormatReader operatorReader,
         @Nullable FormatReadCounters formatCounters
     ) {
@@ -1735,7 +1888,16 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             releaseOperator();
         }));
         buffer.setSplitsTotal(sliceQueue.totalSlices());
-        ProducerState state = new ProducerState(sliceQueue, null, null, buffer, driverContext, operatorReader, formatCounters);
+        ProducerState state = new ProducerState(
+            sliceQueue,
+            null,
+            null,
+            buffer,
+            driverContext,
+            memory.blockFactory(),
+            operatorReader,
+            formatCounters
+        );
         try {
             submitSliceQueueProducer(state, finishBuffer);
         } catch (Exception e) {
@@ -1745,8 +1907,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
 
     /**
      * Starts the producer immediately, parks it until a filtered-LIMIT slot opens, or completes
-     * it without I/O once the observed limiter is exhausted. Pushed LIMIT and full scans skip
-     * the ramp: every {@link #get(DriverContext)} submits as before.
+     * it without I/O once the LIMIT is exhausted. A pushed LIMIT without a pushed filter and full
+     * scans skip the ramp: every {@link #get(DriverContext)} submits as before.
      */
     private void submitSliceQueueProducer(ProducerState state, ActionListener<Void> finishBuffer) {
         if (filteredLimitRamp() == false) {
@@ -1773,8 +1935,13 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         }
     }
 
+    /**
+     * Whether splits open through the filtered-LIMIT reader ramp, because nothing tells the source how many rows it must
+     * scan: either no LIMIT was pushed and a downstream LIMIT is observed (a filter stays above the source), or the
+     * pushed LIMIT sits behind a pushed filter ({@link #limitBehindPushedFilter}).
+     */
     private boolean filteredLimitRamp() {
-        return sourceLimiter == null && observedLimiter != null;
+        return sourceLimiter == null ? observedLimiter != null : limitBehindPushedFilter;
     }
 
     private void onFilteredLimitProducerFinished() {
@@ -1786,16 +1953,96 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     }
 
     /**
-     * A unit finished and the observed limiter still wants rows, so open more of the parked
-     * drivers. Doubling (rather than +1) is what lets a selective filter reach
-     * {@code task_concurrency} without waiting out one split per extra reader.
+     * A unit finished and the LIMIT (observed, or pushed behind a pushed filter) still wants rows,
+     * so open more of the parked drivers. Doubling (rather than +1) is what lets a selective filter reach
+     * {@code task_concurrency} without waiting out one split per extra reader. Two such widenings that
+     * accept no new hits start the rest at once.
      */
-    private void maybeRampAfterUnit() {
+    private void maybeRampAfterUnit(ProducerState state) {
         if (filteredLimitRamp() == false || noFurtherCandidates()) {
             return;
         }
-        FilteredLimitReaderRamp.Drain<ParkedProducer> drain = readerRamp.doubleCap();
+        // A pushed LIMIT is charged in deliverPage. An observed one is not until LimitOperator sees the page:
+        // read size() before outstandingEmitted, as pollPage raises the latter before dropping the former.
+        boolean uncharged = sourceLimiter == null && (state.buffer.size() > 0 || outstandingEmitted.get() > 0);
+        FilteredLimitReaderRamp.Drain<ParkedProducer> drain = readerRamp.onUnitEof(uncharged);
         dispatchParked(drain.toStart(), drain.toSkip());
+    }
+
+    /** Limiter the ramp watches. Pushed LIMIT wins over the downstream observed one. */
+    @Nullable
+    private Limiter activeRampLimiter() {
+        return sourceLimiter != null ? sourceLimiter : observedLimiter;
+    }
+
+    private void onPageEmitted() {
+        outstandingEmitted.incrementAndGet();
+    }
+
+    /**
+     * LimitOperator has charged the previous page ({@code pendingPagePolled} handshake). Remaining
+     * is current; a parked refill can decide whether another LIST is needed.
+     */
+    private void onDriverPageCharged() {
+        outstandingEmitted.decrementAndGet();
+        notifyCaughtUp();
+        onFilteredLimitPagePolled();
+    }
+
+    private boolean allBuffersEmpty() {
+        for (AsyncExternalSourceBuffer buffer : liveBuffers) {
+            if (buffer.size() > 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Empty-buffer before outstanding: {@code pollPage} increments outstanding, then drops
+     * {@code size()}. Reading outstanding first lets a producer see 0, then empty, and LIST
+     * while the page is still on its way to Limit.
+     */
+    private boolean isCaughtUp() {
+        if (sliceQueue != null && sliceQueue.claimed() > 0) {
+            return false;
+        }
+        if (allBuffersEmpty() == false) {
+            return false;
+        }
+        return outstandingEmitted.get() == 0;
+    }
+
+    private void notifyCaughtUp() {
+        if (isCaughtUp() == false) {
+            return;
+        }
+        SubscribableListener<Void> toNotify;
+        synchronized (caughtUpLock) {
+            if (isCaughtUp() == false) {
+                return;
+            }
+            toNotify = caughtUp;
+            caughtUp = null;
+        }
+        if (toNotify != null) {
+            toNotify.onResponse(null);
+        }
+    }
+
+    private SubscribableListener<Void> waitUntilCaughtUp() {
+        if (isCaughtUp()) {
+            return SubscribableListener.newSucceeded(null);
+        }
+        synchronized (caughtUpLock) {
+            if (isCaughtUp()) {
+                return SubscribableListener.newSucceeded(null);
+            }
+            if (caughtUp == null) {
+                caughtUp = new SubscribableListener<>();
+            }
+            return caughtUp;
+        }
     }
 
     private void onFilteredLimitPagePolled() {
@@ -1811,7 +2058,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     }
 
     void setFilteredLimitRampProgressPages(int pages) {
-        if (operatorRefCount.get() != 0) {
+        if (operatorRefCount.get() != OPERATOR_UNSTARTED) {
             throw new IllegalStateException("filtered limit ramp progress pages must be set before source operators are created");
         }
         readerRamp.setProgressPages(pages);
@@ -1819,6 +2066,11 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
 
     int filteredLimitRampCap() {
         return readerRamp.cap();
+    }
+
+    /** Whether this factory opens splits through the filtered-LIMIT reader ramp. Visible for tests. */
+    boolean filteredLimitRampEnabled() {
+        return filteredLimitRamp();
     }
 
     int filteredLimitParkedCount() {
@@ -1851,6 +2103,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         List<String> projectedColumns,
         AsyncExternalSourceBuffer buffer,
         DriverContext driverContext,
+        ProducerMemory memory,
         FormatReader operatorReader,
         @Nullable FormatReadCounters formatCounters
     ) {
@@ -1864,7 +2117,16 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             releaseOperator();
         }));
         buffer.setSplitsTotal(fileList.fileCount());
-        ProducerState state = new ProducerState(null, fileList, projectedColumns, buffer, driverContext, operatorReader, formatCounters);
+        ProducerState state = new ProducerState(
+            null,
+            fileList,
+            projectedColumns,
+            buffer,
+            driverContext,
+            memory.blockFactory(),
+            operatorReader,
+            formatCounters
+        );
         state.schemaInfo = schemaMap;
         try {
             // Initial submit is not force-execution. Park resumes are; T8 covers resume only.
@@ -1893,9 +2155,10 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         final AsyncExternalSourceBuffer buffer;
         final DriverContext driverContext;
         /**
-         * Root factory resolved once at producer start from {@link #producerBlockFactory(DriverContext)}.
-         * Never the driver-local factory wrapping {@link org.elasticsearch.compute.data.LocalCircuitBreaker}.
-         * Null when tests mock a {@link DriverContext} with no factory.
+         * The operator's producer factory from {@link ProducerMemory#blockFactory()}: thread-safe, charging the
+         * operator's own reserve. Never the driver-local factory wrapping
+         * {@link org.elasticsearch.compute.data.LocalCircuitBreaker}. Null when tests mock a {@link DriverContext}
+         * with no factory.
          */
         @Nullable
         final BlockFactory producerBlockFactory;
@@ -1917,6 +2180,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         @Nullable
         List<ExternalSplit> leaves;
         int leafIndex;
+        /** Splits from {@link ExternalSliceQueue#nextSplit()} not yet {@link ExternalSliceQueue#releaseClaim()}ed. */
+        final AtomicInteger holdingClaims = new AtomicInteger();
         @Nullable
         CloseableIterator<Page> pages;
         @Nullable
@@ -1957,6 +2222,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
          * start a second {@code advanceToNextUnit}.
          */
         final AtomicBoolean opening = new AtomicBoolean();
+        /** Set when {@link ExternalSliceQueue#nextSplit()} is null but a listing page may still arrive. */
+        @Nullable
+        SubscribableListener<Void> refillSignal;
 
         ProducerState(
             @Nullable ExternalSliceQueue queue,
@@ -1964,6 +2232,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             @Nullable List<String> projectedColumns,
             AsyncExternalSourceBuffer buffer,
             DriverContext driverContext,
+            @Nullable BlockFactory producerBlockFactory,
             FormatReader operatorReader,
             @Nullable FormatReadCounters formatCounters
         ) {
@@ -1975,7 +2244,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             this.projectedColumns = projectedColumns;
             this.buffer = buffer;
             this.driverContext = driverContext;
-            this.producerBlockFactory = producerBlockFactory(driverContext);
+            this.producerBlockFactory = producerBlockFactory;
             this.operatorReader = operatorReader;
             this.formatCounters = formatCounters;
         }
@@ -2044,15 +2313,34 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                     // open probes (length()/computeSegments/reader open) so a parked storage retry/throttle backoff on
                     // the runtime read path aborts on cancel instead of sleeping out its budget. Mirrors the scope the
                     // coordinator installs in ExternalSourceResolver for discovery/resolution footer reads.
-                    boolean opened = StorageRetryCancellation.callWithCancellation(
-                        state.buffer::readCancelled,
-                        () -> advanceToNextUnit(state)
-                    );
-                    if (opened == false) {
-                        state.buffer.commitInFlightBytes();
-                        snapshotFormatReaderStatus(state);
-                        completeProducer(state, completionListener);
-                        return;
+                    boolean opened;
+                    while (true) {
+                        opened = StorageRetryCancellation.callWithCancellation(state.buffer::readCancelled, () -> advanceToNextUnit(state));
+                        if (opened) {
+                            break;
+                        }
+                        SubscribableListener<Void> refill = state.refillSignal;
+                        state.refillSignal = null;
+                        if (refill == null || noFurtherCandidates() || state.buffer.noMoreInputs()) {
+                            state.buffer.commitInFlightBytes();
+                            snapshotFormatReaderStatus(state);
+                            completeProducer(state, completionListener);
+                            return;
+                        }
+                        if (refill.isDone() == false) {
+                            state.opening.set(false);
+                            handedOff = true;
+                            parkUntilReady(refill, state, completionListener);
+                            return;
+                        }
+                        Holder<Exception> failure = new Holder<>();
+                        refill.addListener(ActionListener.wrap(v -> {}, failure::set));
+                        if (failure.get() != null) {
+                            abortProducer(state, completionListener, failure.get());
+                            return;
+                        }
+                        state.buffer.setSplitsTotal(state.queue.totalSlices());
+                        emitPageWarnings(state);
                     }
                     if (state.producerFinished.get()) {
                         // Duplicate signal already failed the query; this thread owns the iterator.
@@ -2128,7 +2416,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                     snapshotFormatReaderStatus(state);
                     state.buffer.incSplitsProcessed();
                     closeCurrentIteratorAndFinishBytes(state);
-                    maybeRampAfterUnit();
+                    maybeRampAfterUnit(state);
                     runProducerLoop(state, completionListener);
                 }
                 case BLOCKED -> {
@@ -2353,6 +2641,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         releaseProducerRun(state);
         state.buffer.waitForReadyOrFinished(signal).addListener(ActionListener.wrap(v -> {
             try {
+                emitPageWarnings(state);
                 executeProducer(state, completionListener, () -> runProducerLoop(state, completionListener));
             } catch (Exception e) {
                 clearCurrentIterator(state);
@@ -2463,7 +2752,23 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         producerExecutor.execute(task);
     }
 
+    /**
+     * Later LIST pages run on the blob-store pool. Deposit into the source buffer so
+     * {@code AsyncExternalSourceOperator#close} re-emits on the driver thread into
+     * {@link DriverContext}, which {@code DriverCompletionInfo} carries to the response.
+     */
+    private static void emitPageWarnings(ProducerState state) {
+        if (state.queue == null) {
+            return;
+        }
+        for (String warning : state.queue.takePageWarnings()) {
+            state.buffer.recordInformationalWarning(warning);
+        }
+    }
+
     private static void completeProducer(ProducerState state, ActionListener<Void> listener) {
+        releaseQueueClaim(state);
+        emitPageWarnings(state);
         if (state.producerFinished.compareAndSet(false, true) == false) {
             deliverProducerFailure(state, listener);
             return;
@@ -2491,6 +2796,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     }
 
     private static void failProducer(ProducerState state, ActionListener<Void> listener, Exception e) {
+        releaseQueueClaim(state);
         markProducerFailed(state, e);
         deliverProducerFailure(state, listener);
     }
@@ -2503,6 +2809,13 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     private static void abortProducer(ProducerState state, ActionListener<Void> listener, Exception e) {
         releaseProducerResources(state);
         failProducer(state, listener, e);
+    }
+
+    private static void releaseQueueClaim(ProducerState state) {
+        int n = state.holdingClaims.getAndSet(0);
+        if (n > 0 && state.queue != null) {
+            state.queue.releaseClaims(n);
+        }
     }
 
     private void deliverPage(Page page, ProducerState state) {
@@ -2576,6 +2889,100 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     }
 
     /**
+     * Starts a LIST refill, or parks until every claimed split is released, every buffer is empty,
+     * and LimitOperator has charged those pages. Otherwise page N+1 is listed while remaining still
+     * counts the matches sitting in the pipeline.
+     * <p>
+     * Splits that land after {@code nextSplit() == null} set a done {@code refillSignal} so the
+     * open loop retries {@code nextSplit} instead of parking on caught-up. {@link
+     * ExternalSliceQueue#listingState()} is one lock hold so remaining and needsRefill cannot
+     * disagree. Always calling {@link ExternalSliceQueue#refill} here would skip the quiesce wait.
+     */
+    private void maybeStartRefill(ProducerState state) {
+        if (noFurtherCandidates() || state.buffer.noMoreInputs()) {
+            return;
+        }
+        ExternalSliceQueue.ListingState listing = state.queue.listingState();
+        // Splits landed after nextSplit() returned null. Retry instead of parking on caught-up:
+        // a sibling would claim them and this producer would sleep through the whole page.
+        if (listing.remaining() > 0) {
+            state.refillSignal = SubscribableListener.nullSuccess();
+            return;
+        }
+        if (listing.needsRefill() == false) {
+            return;
+        }
+        if (shouldQuiesceBeforeRefill() && isCaughtUp() == false) {
+            state.refillSignal = quiesceThenRefill(state);
+            return;
+        }
+        SubscribableListener<Void> refill = state.queue.refill(state.buffer::readCancelled);
+        if (refill.isDone()) {
+            Holder<Exception> failure = new Holder<>();
+            refill.addListener(ActionListener.wrap(v -> {}, failure::set));
+            if (failure.get() != null) {
+                state.refillSignal = refill;
+                return;
+            }
+            // Listing exhausted: do not set refillSignal or the open loop retries forever.
+            // A 0-split page that still has a continuation must retry (needsRefill stays true).
+            listing = state.queue.listingState();
+            if (listing.remaining() == 0 && listing.needsRefill() == false) {
+                return;
+            }
+        }
+        state.refillSignal = refill;
+        state.buffer.setSplitsTotal(state.queue.totalSlices());
+    }
+
+    /**
+     * Unpushed WHERE | LIMIT: remaining lives on {@link #observedLimiter}, charged by LimitOperator
+     * after it polls. Pushed LIMIT charges in {@link #deliverPage} and does not need this wait.
+     * <p>
+     * Sink backpressure can count {@code outstandingEmitted} as charged on the source's next
+     * {@code isBlocked} while a page still sits in Filter/Eval/Project. Worst case is one extra
+     * LIST page per query, not per page; {@link #noFurtherCandidates()} then stops further refills.
+     */
+    private boolean shouldQuiesceBeforeRefill() {
+        return sourceLimiter == null && observedLimiter != null;
+    }
+
+    private SubscribableListener<Void> quiesceThenRefill(ProducerState state) {
+        SubscribableListener<Void> done = new SubscribableListener<>();
+        class Arm implements ActionListener<Void> {
+            @Override
+            public void onResponse(Void ignored) {
+                if (state.buffer.noMoreInputs() || noFurtherCandidates()) {
+                    done.onResponse(null);
+                    return;
+                }
+                if (state.queue.claimed() > 0) {
+                    state.queue.waitForNoClaimed().addListener(this);
+                    return;
+                }
+                if (isCaughtUp() == false) {
+                    waitUntilCaughtUp().addListener(this);
+                    return;
+                }
+                // refill() re-checks pending/continuation under the lock. Do not gate on
+                // needsRefill() here: a concurrent append between that check and refill()
+                // would complete the producer while splits sit in pending.
+                state.queue.refill(state.buffer::readCancelled).addListener(ActionListener.wrap(v -> {
+                    state.buffer.setSplitsTotal(state.queue.totalSlices());
+                    done.onResponse(null);
+                }, done::onFailure));
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                done.onFailure(e);
+            }
+        }
+        new Arm().onResponse(null);
+        return done;
+    }
+
+    /**
      * Open the next leaf iterator in the slice-queue path. Pulls a new split from the queue when
      * the current split's leaves are exhausted. Returns {@code false} if the queue is exhausted.
      * <p>
@@ -2583,23 +2990,39 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * process multiple splits at once via {@link RangeAwareFormatReader#readAll}.
      */
     private boolean openNextSliceQueueLeaf(ProducerState state) throws IOException {
-        if (noFurtherCandidates()) {
-            return false;
-        }
         if (batchReadCapable && state.leaves == null) {
-            return openNextBatch(state);
-        }
-        if (state.leaves == null || state.leafIndex >= state.leaves.size()) {
-            ExternalSplit split = state.queue.nextSplit();
-            if (split == null) {
+            if (noFurtherCandidates()) {
                 return false;
             }
-            state.leaves = flattenToLeaves(split);
-            state.leafIndex = 0;
-            state.currentSplitIndex++;
-            state.buffer.setCurrentSplit(state.currentSplitIndex);
+            return openNextBatch(state);
         }
-        ExternalSplit leaf = state.leaves.get(state.leafIndex++);
+        ExternalSplit leaf;
+        while (true) {
+            if (noFurtherCandidates()) {
+                return false;
+            }
+            if (state.leaves == null || state.leafIndex >= state.leaves.size()) {
+                releaseQueueClaim(state);
+                ExternalSplit split = state.queue.nextSplit();
+                if (split == null) {
+                    maybeStartRefill(state);
+                    return false;
+                }
+                state.holdingClaims.set(1);
+                state.buffer.setSplitsTotal(state.queue.totalSlices());
+                state.leaves = flattenToLeaves(split);
+                state.leafIndex = 0;
+                state.currentSplitIndex++;
+                state.buffer.setCurrentSplit(state.currentSplitIndex);
+            }
+            leaf = state.leaves.get(state.leafIndex++);
+            DynamicThreshold threshold = dynamicThreshold();
+            if (threshold != null && SplitThresholdSkip.dominated(leaf, threshold, thresholdColumnName)) {
+                state.queue.recordThresholdSkip();
+                continue;
+            }
+            break;
+        }
         if (leaf instanceof FileSplit == false) {
             throw new IllegalArgumentException("Unsupported split type: " + leaf.getClass().getName());
         }
@@ -2746,7 +3169,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                     bufferedInformationalWarningSink(state.buffer),
                     state.buffer.readCounters(),
                     state.formatCounters,
-                    state.driverContext,
+                    state.producerBlockFactory,
                     headerColumns
                 );
                 adapterOwnsRowCount = pages != null;
@@ -2871,13 +3294,18 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         }
         int remaining = state.queue.remaining();
         if (remaining == 0) {
+            releaseQueueClaim(state);
+            maybeStartRefill(state);
             return false;
         }
         int claimSize = Math.max(1, Math.ceilDiv(remaining, parallelism * 2));
+        releaseQueueClaim(state);
         List<ExternalSplit> claims = state.queue.nextSplits(claimSize);
         if (claims.isEmpty()) {
+            maybeStartRefill(state);
             return false;
         }
+        state.holdingClaims.set(claims.size());
 
         List<RangeAwareFormatReader.SplitRef> splitRefs = new ArrayList<>(claims.size());
         for (ExternalSplit claim : claims) {
@@ -3014,7 +3442,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 bufferedInformationalWarningSink(state.buffer),
                 state.buffer.readCounters(),
                 state.formatCounters,
-                state.driverContext
+                state.producerBlockFactory
             );
             boolean adapterOwnsRowCount = pages != null;
             if (pages == null) {
@@ -3117,6 +3545,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         List<String> projectedColumns,
         AsyncExternalSourceBuffer buffer,
         DriverContext driverContext,
+        ProducerMemory memory,
         FormatReader operatorReader,
         @Nullable FormatReadCounters formatCounters
     ) {
@@ -3145,7 +3574,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 readerWithDynamicThreshold(operatorReader).withReadConfig(readConfigFingerprinter.apply(unifiedReadSchema)),
                 objectNameOf(storageObject)
             ),
-            producerBlockFactory(driverContext)
+            memory.blockFactory()
         );
         long wallStart = System.nanoTime();
         reader.readAsync(storageObject, ctx, executor, buffer.readCounters(), ActionListener.wrap(iterator -> {
@@ -3160,7 +3589,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 closeMinted(reader);
                 throw ex;
             }
-            consumePagesInBackground(wrapped, buffer, driverContext, storageObject, projectedColumns, formatCounters);
+            consumePagesInBackground(wrapped, buffer, driverContext, memory, storageObject, projectedColumns, formatCounters);
         }, e -> {
             closeMinted(reader);
             buffer.onFailure(e);
@@ -3174,6 +3603,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         List<String> projectedColumns,
         AsyncExternalSourceBuffer buffer,
         DriverContext driverContext,
+        ProducerMemory memory,
         FormatReader operatorReader,
         @Nullable FormatReadCounters formatCounters
     ) {
@@ -3193,7 +3623,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                     readerWithDynamicThreshold(operatorReader).withReadConfig(readConfigFingerprinter.apply(unifiedReadSchema)),
                     objectNameOf(storageObject)
                 ),
-                producerBlockFactory(driverContext)
+                memory.blockFactory()
             );
             boolean owned = false;
             try {
@@ -3216,7 +3646,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                         bufferedInformationalWarningSink(buffer),
                         buffer.readCounters(),
                         formatCounters,
-                        driverContext
+                        memory.blockFactory()
                     );
                     if (opened == null) {
                         FormatReadContext ctx = FormatReadContext.builder()
@@ -3228,7 +3658,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                             .statsColumnScope(statsColumnScope)
                             .statsMaxExtremumBytes(statsMaxExtremumBytes)
                             .informationalWarningSink(bufferedInformationalWarningSink(buffer))
-                            .breaker(producerBreaker(driverContext))
+                            .breaker(memory.breaker())
                             .readCounters(formatCounters)
                             .build();
                         opened = buffer.readCounters().meteredCpu(() -> reader.read(storageObject, ctx));
@@ -3244,11 +3674,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                     pages = StatsCapturingIterator.wrap(pages, statisticsCaptureSink(buffer));
                     CloseableIterator<Page> withEncoder = wrapWithEncoderIfNeeded(pages, projectedColumns, driverContext);
                     finalPages = releasingReader(
-                        wrapWithVirtualColumns(
-                            withEncoder,
-                            overlayFileLocation(partitionValues, path),
-                            producerBlockFactory(driverContext)
-                        ),
+                        wrapWithVirtualColumns(withEncoder, overlayFileLocation(partitionValues, path), memory.blockFactory()),
                         reader
                     );
                     owned = true;
@@ -3313,6 +3739,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         CloseableIterator<Page> pages,
         AsyncExternalSourceBuffer buffer,
         DriverContext driverContext,
+        ProducerMemory memory,
         StorageObject storageObject,
         List<String> projectedColumns,
         @Nullable FormatReadCounters formatCounters
@@ -3331,7 +3758,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             CloseableIterator<Page> wrapped = wrapWithVirtualColumns(
                 withEncoder,
                 overlayFileLocation(partitionValues, path),
-                producerBlockFactory(driverContext)
+                memory.blockFactory()
             );
             drainPagesAsync(
                 wrapped,
@@ -3436,8 +3863,16 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         });
     }
 
-    private void releaseOperator() {
-        if (operatorRefCount.decrementAndGet() == 0) {
+    /** Package-private for tests verifying over-release clamps at {@link #OPERATOR_CLOSED}. */
+    void releaseOperator() {
+        int prev = operatorRefCount.getAndUpdate(cur -> {
+            assert cur > 0 : "operator hold released more often than acquired: " + cur;
+            return releaseStateTransition(cur);
+        });
+        if (prev >= 0 && prev <= 1) {
+            if (sliceQueue != null) {
+                sliceQueue.close();
+            }
             closeDynamicThreshold();
             FormatReaders.closeDistinctFrom(formatReader, registryPrototype);
             if (onClose != null) {
@@ -3452,6 +3887,20 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 }
             }
         }
+    }
+
+    /**
+     * Pure release state transition: decrements active holds and clamps {@code <= 1} to
+     * {@link #OPERATOR_CLOSED} so an unexpected over-release in production never escapes the
+     * closed state. Package-private for unit tests.
+     */
+    static int releaseStateTransition(int cur) {
+        return cur <= 1 ? OPERATOR_CLOSED : cur - 1;
+    }
+
+    /** Package-private for tests verifying lifecycle state clamping. */
+    int operatorStateForTest() {
+        return operatorRefCount.get();
     }
 
     /**
@@ -3536,6 +3985,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         return ParallelDispatchMode.SEGMENTABLE_UNCOMPRESSED;
     }
 
+    /**
+     * As the overload with file header columns, without any.
+     */
     CloseableIterator<Page> openWithParallelism(
         FormatReader reader,
         StorageObject obj,
@@ -3551,7 +4003,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         @Nullable Consumer<String> warningSink,
         @Nullable ExternalReadCounters readCounters,
         @Nullable FormatReadCounters formatCounters,
-        DriverContext driverContext
+        @Nullable BlockFactory producerFactory
     ) throws IOException {
         return openWithParallelism(
             reader,
@@ -3568,7 +4020,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             warningSink,
             readCounters,
             formatCounters,
-            driverContext,
+            producerFactory,
             null
         );
     }
@@ -3592,7 +4044,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         @Nullable Consumer<String> warningSink,
         @Nullable ExternalReadCounters readCounters,
         @Nullable FormatReadCounters formatCounters,
-        DriverContext driverContext,
+        @Nullable BlockFactory producerFactory,
         @Nullable List<String> fileHeaderColumns
     ) throws IOException {
         if (rowLimit != FormatReader.NO_LIMIT || parsingParallelism <= 1) {
@@ -3714,7 +4166,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                     statsMaxExtremumBytes,
                     new StreamingParallelParsingCoordinator.WarningSinks(partialResultsWarningSink, warningSink),
                     streamingSegmentatorAdmission,
-                    streamingBreaker(driverContext),
+                    streamingBreaker(producerFactory),
                     readCounters,
                     formatCounters,
                     this::noFurtherCandidates,
@@ -3731,7 +4183,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 DecompressionCodec codec = cdr.codec();
                 // Shared by both the codec's native-footprint accounting and the coordinator's chunk
                 // buffers, so the whole streaming pipeline reports against a single breaker.
-                var streamingBreaker = streamingBreaker(driverContext);
+                var streamingBreaker = streamingBreaker(producerFactory);
                 // Route through the production decorator so every failure path releases both the codec's
                 // native handle (e.g. the PanamaZstdInputStream Arena) and the raw connection without
                 // draining it. DecompressingStorageObject.newStream() wraps raw in UncloseableInputStream
@@ -3831,6 +4283,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         } else {
             asyncMode = "sync-wrapper";
         }
+        String skipped = sliceQueue != null && sliceQueue.skippedByThreshold() > 0
+            ? ", splits_skipped_by_threshold=" + sliceQueue.skippedByThreshold()
+            : "";
         return "ExternalDataSourceOperator["
             + "storage="
             + storageProvider.getClass().getSimpleName()
@@ -3844,6 +4299,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             + batchSize
             + ", maxBufferBytes="
             + ((long) maxBufferSize * Operator.TARGET_PAGE_SIZE)
+            + skipped
             + "]";
     }
 

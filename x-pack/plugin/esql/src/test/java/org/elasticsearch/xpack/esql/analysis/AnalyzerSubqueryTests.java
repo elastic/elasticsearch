@@ -21,7 +21,6 @@ import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.VersionMode;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
@@ -52,6 +51,7 @@ import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
@@ -106,14 +106,6 @@ public class AnalyzerSubqueryTests extends AnalyzerTestCase {
 
     private static final String SALARIES_INT_RESOURCE = "s3://bucket/salaries_int.parquet";
     private static final String SALARIES_LONG_RESOURCE = "s3://bucket/salaries_long.parquet";
-
-    private static void requireExternalDatasetSupport() {
-        assumeTrue("Requires external dataset in FROM command support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
-    }
-
-    private static void requireNullifySupport() {
-        assumeTrue("Requires OPTIONAL_FIELDS_NULLIFY_TECH_PREVIEW", EsqlCapabilities.Cap.OPTIONAL_FIELDS_NULLIFY_TECH_PREVIEW.isEnabled());
-    }
 
     /*
      * Casts the same field ({@code emp_no}) to multiple types in one query, producing several synthetic
@@ -575,7 +567,6 @@ public class AnalyzerSubqueryTests extends AnalyzerTestCase {
      *           \_ExternalRelation[s3://bucket/salaries_long.parquet][parquet][emp_no{r}#6, name{r}#7, salary{r}#8]
      */
     public void testUnionAllWithConflictingTypesFromExternalDatasetSubqueries() {
-        requireExternalDatasetSupport();
         LogicalPlan plan = analyzeExternalDatasetSubquery("""
             FROM (FROM salaries_int), (FROM salaries_long)
             | KEEP salary
@@ -607,7 +598,6 @@ public class AnalyzerSubqueryTests extends AnalyzerTestCase {
      *         \_ExternalRelation[s3://bucket/salaries_long.parquet][parquet][emp_no{r}#5, name{r}#6, salary{r}#7]
      */
     public void testUnionAllWithConflictingTypesFromExternalDatasetSubqueriesWithoutUsage() {
-        requireExternalDatasetSupport();
         LogicalPlan plan = analyzeExternalDatasetSubquery("""
             FROM (FROM salaries_int), (FROM salaries_long)
             """);
@@ -730,7 +720,6 @@ public class AnalyzerSubqueryTests extends AnalyzerTestCase {
      * equal conversion must be replaced with that same union output attribute instead of pushing another same-named alias.
      */
     public void testSameConversionResolvedOnLaterPassOverSubqueryUnionNullify() {
-        requireNullifySupport();
         assertSameConversionResolvedOnLaterPassOverSubqueryUnion("nullify");
     }
 
@@ -746,7 +735,6 @@ public class AnalyzerSubqueryTests extends AnalyzerTestCase {
      * The subquery union is allowed, so analysis has to terminate and reuse the converted attribute.
      */
     public void testSameConversionResolvedOnLaterPassOverSubqueryUnionLoadAll() {
-        assumeTrue("Requires OPTIONAL_FIELDS_LOAD_ALL_V2", EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_V2.isEnabled());
         assertSameConversionResolvedOnLaterPassOverSubqueryUnion("LOAD_ALL");
     }
 
@@ -1649,7 +1637,6 @@ public class AnalyzerSubqueryTests extends AnalyzerTestCase {
      * Same shape as {@code testSubqueryRenameKeepOnDateAndLongTimestampWithExplicitCast()} with {@code SET unmapped_fields="nullify"}.
      */
     public void testSubqueryRenameKeepOnDateAndLongTimestampWithExplicitCastAndNullify() {
-        requireNullifySupport();
         LogicalPlan plan = analyzer().addSampleData().addIndex(sampleDataTsLongIndex()).statement("""
             SET unmapped_fields="nullify";
             FROM sample_data, (FROM sample_data_ts_long)
@@ -2165,7 +2152,6 @@ public class AnalyzerSubqueryTests extends AnalyzerTestCase {
      * The union must still return it, right after the column that precedes it in the subquery, as the subquery does on its own.
      */
     public void testUnionAllKeepsImplicitTimeSeriesColumnOfBareTimeSeriesAggregate() {
-        assumeTrue("Requires TS in subqueries", EsqlCapabilities.Cap.SUBQUERY_WITH_TS.isEnabled());
         LogicalPlan plan = analyzer().addEmployees("test").addK8s().query("""
             FROM test, (TS k8s | STATS rate = rate(network.total_bytes_in) BY tbucket = TBUCKET(1 hour))
             """);
@@ -2330,6 +2316,88 @@ public class AnalyzerSubqueryTests extends AnalyzerTestCase {
             assertThat(from, score, instanceOf(ReferenceAttribute.class));
             assertThat(from, score.dataType(), is(DOUBLE));
         }
+    }
+
+    /** FORK classifies the merged {@code _score} from its branches the same way a union does. */
+    public void testForkMergesScoreAsMetadataWhenABranchScores() {
+        for (String query : List.of(
+            "FROM test METADATA _score | FORK (WHERE emp_no > 1 | LIMIT 5) (WHERE emp_no < 1 | LIMIT 5)",
+            "FROM test METADATA _score | FORK (WHERE emp_no > 1 | LIMIT 5) (WHERE emp_no < 1 | EVAL _score = null::double | LIMIT 5)",
+            "FROM test METADATA _score | FORK (WHERE emp_no > 1 | LIMIT 5) (WHERE emp_no < 1 | KEEP emp_no | LIMIT 5)"
+        )) {
+            Attribute score = forkScore(query);
+            assertThat(query, score, instanceOf(MetadataAttribute.class));
+            assertThat(query, score.dataType(), is(DOUBLE));
+        }
+    }
+
+    /** A FORK branch that computed its own {@code _score} keeps the merged column out of scoring. */
+    public void testForkMergesScoreAsReferenceWhenABranchComputesIt() {
+        for (String query : List.of(
+            "FROM test METADATA _score | FORK (WHERE emp_no > 1 | EVAL _score = 1.0 | LIMIT 5) (WHERE emp_no < 1 | LIMIT 5)",
+            "FROM test METADATA _score | FORK (WHERE emp_no > 1 | LIMIT 5) (WHERE emp_no < 1 | EVAL _score = salary::double | LIMIT 5)"
+        )) {
+            Attribute score = forkScore(query);
+            assertThat(query, score, instanceOf(ReferenceAttribute.class));
+            assertThat(query, score.dataType(), is(DOUBLE));
+        }
+    }
+
+    /** No metadata {@code _score} in the top level query, so the merged column is a plain reference. */
+    public void testForkMergesScoreAsReferenceWhenNoBranchScores() {
+        Attribute score = forkScore(
+            "FROM test | FORK (WHERE emp_no > 1 | EVAL _score = null::double | LIMIT 5) (WHERE emp_no < 1 | LIMIT 5)"
+        );
+        assertThat(score, instanceOf(ReferenceAttribute.class));
+    }
+
+    /**
+     * First sub-query produces {@code _score} metadata attribute, second sub-query has no {@code _score}.
+     * Merged {@code _score} should be a {@link MetadataAttribute}
+     */
+    public void testUnionAllWithNestedForkMergesScoreAsMetadataAttribute() {
+        Attribute score = mergedScore("""
+            FROM (FROM test METADATA _score
+                    | FORK (WHERE emp_no > 1 | LIMIT 5)
+                           (WHERE emp_no < 1 | EVAL _score = null::double | LIMIT 5)
+                    | LIMIT 5),
+                 (FROM test
+                    | FORK (WHERE emp_no > 1 | LIMIT 5)
+                           (WHERE emp_no < 1 | LIMIT 5)
+                    | LIMIT 5)
+            """);
+        assertThat(score, instanceOf(MetadataAttribute.class));
+    }
+
+    /**
+     * First sub-query produces {@code _score} metadata attribute, however second sub-query has user-defined {@code _score}.
+     * Merged {@code _score} should be a {@link ReferenceAttribute}
+     */
+    public void testUnionAllWithNestedForkMergesScoreAsReferenceAttribute() {
+        Attribute score = mergedScore("""
+            FROM (FROM test METADATA _score
+                    | FORK (WHERE emp_no > 1 | LIMIT 5)
+                           (WHERE emp_no < 1 | EVAL _score = null::double | LIMIT 5)
+                    | LIMIT 5),
+                 (FROM test
+                    | FORK (WHERE emp_no > 1 | LIMIT 5)
+                           (WHERE emp_no < 1 | EVAL _score = salary::double | LIMIT 5)
+                    | LIMIT 5)
+            """);
+        assertThat(score, instanceOf(ReferenceAttribute.class));
+    }
+
+    private Attribute forkScore(String query) {
+        LogicalPlan plan = analyzer().addEmployees("test").query(query);
+        Fork fork = plan.collect(Fork.class).getFirst();
+        Attribute score = null;
+        for (Attribute attr : fork.output()) {
+            if (attr.name().equals(MetadataAttribute.SCORE)) {
+                score = attr;
+            }
+        }
+        assertNotNull(query, score);
+        return score;
     }
 
     /** The {@code _score} column of the {@link UnionAll} that {@code from} resolves to, with every branch aligned to it. */

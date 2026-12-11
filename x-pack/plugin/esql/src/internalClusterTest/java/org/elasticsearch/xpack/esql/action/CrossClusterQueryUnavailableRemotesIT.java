@@ -9,12 +9,17 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.apache.lucene.util.Constants;
 import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.transport.Transport;
 import org.elasticsearch.transport.TransportMessageListener;
 import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.xpack.core.security.authc.Authentication;
+import org.elasticsearch.xpack.core.security.authc.AuthenticationField;
+import org.elasticsearch.xpack.core.security.authc.support.AuthenticationContextSerializer;
+import org.elasticsearch.xpack.core.security.user.User;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo.Cluster.Status;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -428,6 +433,41 @@ public class CrossClusterQueryUnavailableRemotesIT extends AbstractCrossClusterT
             assertThat("is_partial must be true because the remote was skipped", footer.isPartial(), is(true));
             assertThat("clusters payload must be non-null for a partial CCS stream", footer.clusters(), notNullValue());
 
+        } finally {
+            clearSkipUnavailable(numClusters);
+        }
+    }
+
+    /**
+     * A query that ends with an empty result because its only remote is skipped runs no plan that produces rows, so its stream is
+     * started after the query has finished. A stream that is started there has the owner of the query too.
+     */
+    public void testStreamingRemoteOnlyCCSAgainstDisconnectedRemoteHasTheOwner() throws Exception {
+        int numClusters = 3;
+        setupClusters(numClusters);
+        setSkipUnavailable(REMOTE_CLUSTER_1, true);
+
+        try {
+            cluster(REMOTE_CLUSTER_1).close();
+
+            Authentication owner = Authentication.newRealmAuthentication(
+                new User("owner", "role"),
+                new Authentication.RealmRef("realm", "file", "node")
+            );
+            // The security plugin is not loaded in this cluster, so the authentication is put into the request as it would do it.
+            Client asOwner = client(LOCAL_CLUSTER).filterWithHeader(Map.of(AuthenticationField.AUTHENTICATION_KEY, owner.encode()));
+            EsqlQueryRequest source = EsqlQueryRequest.syncEsqlQueryRequest(
+                "FROM " + REMOTE_CLUSTER_1 + ":logs-* | " + randomStats() + " sum(v)"
+            );
+            StreamQueryTestUtils.CountingStreamSubscriber subscriber = new StreamQueryTestUtils.CountingStreamSubscriber();
+            EsqlStreamQueryAction.ResultStream resultStream = StreamQueryTestUtils.executeStreamRequest(asOwner, source, subscriber);
+
+            assertThat("the query ended with an empty result", resultStream.columns().get(0).name(), equalTo("<no-fields>"));
+            assertThat(resultStream.originHeaders().keySet(), equalTo(Set.of(AuthenticationField.AUTHENTICATION_KEY)));
+            assertThat(
+                AuthenticationContextSerializer.decode(resultStream.originHeaders().get(AuthenticationField.AUTHENTICATION_KEY)),
+                equalTo(owner)
+            );
         } finally {
             clearSkipUnavailable(numClusters);
         }

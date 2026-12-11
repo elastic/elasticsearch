@@ -11,6 +11,7 @@ package org.elasticsearch.repositories.gcs;
 
 import fixture.gcs.FakeOAuth2HttpHandler;
 import fixture.gcs.GoogleCloudStorageHttpHandler;
+import fixture.gcs.GoogleCloudStorageHttpHandler.ListFieldsMode;
 import fixture.gcs.TestUtils;
 
 import com.google.api.gax.rpc.HeaderProvider;
@@ -27,7 +28,6 @@ import org.apache.lucene.util.BytesRefBuilder;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.RepositoryMetadata;
-import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.BackoffPolicy;
 import org.elasticsearch.common.Strings;
@@ -339,13 +339,13 @@ public class GoogleCloudStorageBlobStoreRepositoryTests extends ESMockAPIBasedRe
         }
 
         @Override
-        protected GoogleCloudStorageService createStorageService(ClusterService clusterService, ProjectResolver projectResolver) {
+        protected GoogleCloudStorageClientBuilder createClientBuilder() {
             // We generate the client ID here, otherwise it gets generated on each nodes' snapshot thread(s)
             // and the chance of collision is greatly increased because of deterministic randomness
             final String clientId = randomUUID();
-            return new GoogleCloudStorageService(clusterService, projectResolver) {
+            return new GoogleCloudStorageClientBuilder() {
                 @Override
-                StorageOptions createStorageOptions(
+                protected StorageOptions createStorageOptions(
                     final GoogleCloudStorageClientSettings gcsClientSettings,
                     final HttpTransportOptions httpTransportOptions
                 ) {
@@ -426,7 +426,7 @@ public class GoogleCloudStorageBlobStoreRepositoryTests extends ESMockAPIBasedRe
     private static class GoogleCloudStorageBlobStoreHttpHandler extends GoogleCloudStorageHttpHandler implements BlobStoreHttpHandler {
 
         GoogleCloudStorageBlobStoreHttpHandler(final String bucket) {
-            super(bucket);
+            super(bucket, ListFieldsMode.REQUIRED);
         }
 
         @Override

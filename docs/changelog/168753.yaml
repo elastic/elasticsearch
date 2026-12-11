@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168753
+summary: Fix multi-valued shapes in ST_SIMPLIFY and ST_BUFFER
+type: bug

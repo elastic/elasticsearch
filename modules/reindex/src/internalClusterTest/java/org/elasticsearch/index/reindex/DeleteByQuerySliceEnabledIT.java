@@ -10,10 +10,11 @@
 package org.elasticsearch.index.reindex;
 
 import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.action.search.SearchRequestBuilder;
 import org.elasticsearch.client.Request;
+import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.reindex.ReindexPlugin;
 import org.elasticsearch.test.ESIntegTestCase;
@@ -25,6 +26,7 @@ import java.util.List;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitCount;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 
@@ -46,34 +48,31 @@ public class DeleteByQuerySliceEnabledIT extends ESIntegTestCase {
     }
 
     public void testDeleteByQueryWithSlicePath() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         String index = "dbq-slice";
         createSliceIndexWithDocs(index);
 
         ObjectPath response = deleteByQuery(index, "tenant-a");
         assertThat(response.evaluate("deleted"), equalTo(2));
         assertThat(response.evaluate("failures"), empty());
-        assertHitCount(prepareSearch(index).setSize(0), 1L);
+        assertSliceDocCount(index, "tenant-a,tenant-b", 1L);
 
-        response = deleteByQuery(index, null);
-        assertThat(response.evaluate("deleted"), equalTo(1));
-        assertThat(response.evaluate("failures"), empty());
-        assertHitCount(prepareSearch(index).setSize(0), 0L);
+        // without a slice the request is rejected: a search of a slice-enabled index must name its slices
+        ResponseException e = expectThrows(ResponseException.class, () -> deleteByQuery(index, null));
+        assertThat(e.getMessage(), containsString("[_slice] is required when [index.slice.enabled] is true"));
+        assertSliceDocCount(index, "tenant-a,tenant-b", 1L);
     }
 
     public void testDeleteByQueryWithMultipleSlicesPath() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         String index = "dbq-multi-slice";
         createSliceIndexWithDocs(index);
 
         ObjectPath response = deleteByQuery(index, "tenant-a,tenant-b");
         assertThat(response.evaluate("deleted"), equalTo(3));
         assertThat(response.evaluate("failures"), empty());
-        assertHitCount(prepareSearch(index).setSize(0), 0L);
+        assertSliceDocCount(index, "tenant-a,tenant-b", 0L);
     }
 
     public void testSlicePathOnNonSliceIndexMatchesNothing() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         String index = "dbq-plain";
         assertAcked(prepareCreate(index).setSettings(Settings.builder().put("number_of_replicas", 0)).get());
         client().index(new IndexRequest(index).id("1").source("value", "a")).get();
@@ -81,6 +80,12 @@ public class DeleteByQuerySliceEnabledIT extends ESIntegTestCase {
 
         assertThat(deleteByQuery(index, "tenant-a").evaluate("deleted"), equalTo(0));
         assertHitCount(prepareSearch(index).setSize(0), 1L);
+    }
+
+    private void assertSliceDocCount(String index, String slices, long expected) {
+        SearchRequestBuilder search = prepareSearch(index).setSize(0);
+        search.request().searchSlice(slices);
+        assertHitCount(search, expected);
     }
 
     private void createSliceIndexWithDocs(String index) throws Exception {

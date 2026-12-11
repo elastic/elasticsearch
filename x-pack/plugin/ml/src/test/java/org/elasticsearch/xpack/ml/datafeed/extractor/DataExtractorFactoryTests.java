@@ -16,6 +16,8 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.index.IndexNotFoundException;
+import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.search.SearchModule;
 import org.elasticsearch.search.aggregations.AggregationBuilders;
 import org.elasticsearch.search.aggregations.AggregatorFactories;
@@ -63,6 +65,7 @@ import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import static org.elasticsearch.xpack.core.security.cloud.CloudCredentialTestUtils.randomCloudCredentialEncryptedData;
@@ -70,6 +73,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
@@ -722,6 +726,34 @@ public class DataExtractorFactoryTests extends ESTestCase {
             )
         );
         verify(client, never()).execute(same(GetRollupIndexCapsAction.INSTANCE), any(), any());
+    }
+
+    public void testCreateGivenEsqlQueryShouldPassExtraFiltersToTheEsqlFactory() {
+        DataDescription.Builder dataDescription = new DataDescription.Builder();
+        dataDescription.setTimeField("time");
+        Job.Builder jobBuilder = DatafeedRunnerTests.createDatafeedJob();
+        jobBuilder.setDataDescription(dataDescription);
+        DatafeedConfig datafeedConfig = esqlDatafeedBuilder("esql-datafeed", "foo").setChunkingConfig(ChunkingConfig.newAuto()).build();
+        QueryBuilder extraFilters = QueryBuilders.boolQuery().mustNot(QueryBuilders.termsQuery("_tier", "data_frozen", "data_cold"));
+        AtomicReference<DataExtractorFactory> created = new AtomicReference<>();
+
+        withEsqlDescribingDateColumn(
+            "time",
+            () -> DataExtractorFactory.create(
+                client,
+                cloudCredentialManager,
+                datafeedConfig,
+                extraFilters,
+                jobBuilder.build(new Date()),
+                xContentRegistry(),
+                timingStatsReporter,
+                DatafeedSearchTelemetry.NOOP,
+                ActionTestUtils.assertNoFailureListener(created::set)
+            )
+        );
+
+        EsqlDataExtractorFactory esqlFactory = (EsqlDataExtractorFactory) ((ChunkedDataExtractorFactory) created.get()).getDelegate();
+        assertThat(esqlFactory.extraFilters(), sameInstance(extraFilters));
     }
 
     /** Runs {@code body} with the ES|QL request builder stubbed so that every query is answered by {@code answer}. */

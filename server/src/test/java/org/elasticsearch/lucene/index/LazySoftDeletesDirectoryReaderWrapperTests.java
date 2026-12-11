@@ -39,6 +39,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 @ThreadLeakFilters(filters = { GraalVMThreadsFilter.class })
+@LuceneTestCase.SuppressReproduceLine
 @RunWith(ESRandomizedRunner.class)
 public class LazySoftDeletesDirectoryReaderWrapperTests extends LuceneTestCase {
 

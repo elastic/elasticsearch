@@ -444,6 +444,69 @@ public class DataSourceCrudRestIT extends ESRestTestCase {
         deleteDataSource(parent);
     }
 
+    public void testCloseOpenRoundTrip() throws IOException {
+        final String parent = "toggle_parent";
+        final String dataset = "toggle_child";
+        putDataSource(parent, "s3", Map.of("region", "us-east-1", "auth", "anonymous"));
+        putDataset(dataset, parent, "s3://x/*.parquet", Map.of());
+
+        Map<String, Object> got = getDataSource(parent);
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> dsHits = (List<Map<String, Object>>) got.get("data_sources");
+        assertThat(dsHits.get(0).get("state"), equalTo("open"));
+
+        assertThat(
+            client().performRequest(new Request("POST", "/_query/data_source/" + parent + "/_close")).getStatusLine().getStatusCode(),
+            equalTo(200)
+        );
+        got = getDataSource(parent);
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> closedHits = (List<Map<String, Object>>) got.get("data_sources");
+        assertThat(closedHits.get(0).get("state"), equalTo("closed"));
+
+        // A dataset keeps its own state when its data source is closed, and shows that queries cannot read it
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> underClosed = (List<Map<String, Object>>) getDataset(dataset).get("datasets");
+        assertThat(underClosed.get(0).get("state"), equalTo("open"));
+        assertThat(underClosed.get(0).get("effective_state"), equalTo("closed"));
+
+        ResponseException createEx = expectThrows(
+            ResponseException.class,
+            () -> putDataset("new_against_closed", parent, "s3://y/*.parquet", Map.of())
+        );
+        assertThat(createEx.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+        assertThat(EntityUtils.toString(createEx.getResponse().getEntity()), containsString("closed data source"));
+
+        assertThat(
+            client().performRequest(new Request("POST", "/_query/data_source/" + parent + "/_open")).getStatusLine().getStatusCode(),
+            equalTo(200)
+        );
+
+        Map<String, Object> dsetGot = getDataset(dataset);
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> dsetHits = (List<Map<String, Object>>) dsetGot.get("datasets");
+        assertThat(dsetHits.get(0).get("state"), equalTo("open"));
+        assertThat(dsetHits.get(0).get("effective_state"), equalTo("open"));
+
+        assertThat(
+            client().performRequest(new Request("POST", "/_query/dataset/" + dataset + "/_close")).getStatusLine().getStatusCode(),
+            equalTo(200)
+        );
+        dsetGot = getDataset(dataset);
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> closedDset = (List<Map<String, Object>>) dsetGot.get("datasets");
+        assertThat(closedDset.get(0).get("state"), equalTo("closed"));
+        assertThat(closedDset.get(0).get("effective_state"), equalTo("closed"));
+
+        assertThat(
+            client().performRequest(new Request("POST", "/_query/dataset/" + dataset + "/_open")).getStatusLine().getStatusCode(),
+            equalTo(200)
+        );
+
+        deleteDataset(dataset);
+        deleteDataSource(parent);
+    }
+
     public void testValidatorRejectsUnknownType() throws IOException {
         ResponseException ex = expectThrows(
             ResponseException.class,
@@ -459,6 +522,23 @@ public class DataSourceCrudRestIT extends ESRestTestCase {
             () -> putDataSource("bad_setting", "s3", Map.of("region", "us-east-1", "not_a_real_setting", "x"))
         );
         assertThat(ex.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+    }
+
+    public void testValidatorRejectsS3WithoutSettings() throws IOException {
+        ResponseException missing = expectThrows(ResponseException.class, () -> putDataSource("no_settings", "s3", Map.of()));
+        assertThat(missing.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+        assertThat(EntityUtils.toString(missing.getResponse().getEntity()), containsString("S3 data source requires credentials"));
+
+        Request req = new Request("PUT", "/_query/data_source/empty_settings");
+        req.setJsonEntity("{\"type\": \"s3\", \"settings\": {}}");
+        ResponseException empty = expectThrows(ResponseException.class, () -> client().performRequest(req));
+        assertThat(empty.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+        assertThat(EntityUtils.toString(empty.getResponse().getEntity()), containsString("S3 data source requires credentials"));
+
+        Request nullSettings = new Request("PUT", "/_query/data_source/null_settings");
+        nullSettings.setJsonEntity("{\"type\": \"s3\", \"settings\": null}");
+        ResponseException nullResponse = expectThrows(ResponseException.class, () -> client().performRequest(nullSettings));
+        assertThat(nullResponse.getResponse().getStatusLine().getStatusCode(), equalTo(400));
     }
 
     public void testValidatorRejectsInvalidName() {

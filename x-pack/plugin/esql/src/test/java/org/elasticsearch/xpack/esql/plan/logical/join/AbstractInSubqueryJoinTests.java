@@ -45,10 +45,8 @@ import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.local.ImmediateLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
+import org.elasticsearch.xpack.esql.session.SubPlans;
 
-import java.util.Collections;
-import java.util.HashSet;
-import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -65,7 +63,7 @@ import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 
 /**
- * Unit tests for {@link AbstractInSubqueryJoin} static methods (inlineData, firstSubPlan, newMainPlan)
+ * Unit tests for {@link AbstractInSubqueryJoin}: inlineData, and its sub-plan as extracted and substituted by {@link SubPlans}
  * exercised through its {@link SemiJoin} / {@link AntiJoin} / {@link MarkJoin} subclasses.
  */
 public class AbstractInSubqueryJoinTests extends ESTestCase {
@@ -953,17 +951,20 @@ public class AbstractInSubqueryJoinTests extends ESTestCase {
             List.of(rightField)
         );
 
-        var subPlan = AbstractInSubqueryJoin.firstSubPlan(semiJoin, new HashSet<>());
+        var subPlan = SubPlans.of(semiJoin).next();
         assertThat(subPlan, notNullValue());
+        assertThat(subPlan.plan(), sameInstance(rightPlan));
+        assertThat(subPlan.kind(), equalTo("semi_join"));
     }
 
     public void testFirstSubPlanReturnsNullWithNoSemiJoin() {
         LogicalPlan plan = emptyLocalRelation(List.of(getFieldAttribute("x", DataType.INTEGER)));
-        var subPlan = AbstractInSubqueryJoin.firstSubPlan(plan, new HashSet<>());
-        assertThat(subPlan, nullValue());
+        SubPlans subPlans = SubPlans.of(plan);
+        assertThat(subPlans.next(), nullValue());
+        assertThat(subPlans.mainPlan(), sameInstance(plan));
     }
 
-    public void testFirstSubPlanSkipsAlreadyProcessedResults() {
+    public void testNoSubPlanAfterResult() {
         FieldAttribute leftField = getFieldAttribute("emp_no", DataType.INTEGER);
         FieldAttribute rightField = getFieldAttribute("emp_no", DataType.INTEGER);
 
@@ -981,11 +982,9 @@ public class AbstractInSubqueryJoinTests extends ESTestCase {
             List.of(rightField)
         );
 
-        Set<LocalRelation> subPlansResults = Collections.newSetFromMap(new IdentityHashMap<>());
-        subPlansResults.add(alreadyProcessed);
-
-        var subPlan = AbstractInSubqueryJoin.firstSubPlan(semiJoin, subPlansResults);
-        assertThat(subPlan, nullValue());
+        SubPlans subPlans = SubPlans.of(semiJoin);
+        subPlans.complete(subPlans.next().id(), alreadyProcessed, resultContext(HASH_JOIN_THRESHOLD, 0));
+        assertThat(subPlans.next(), nullValue());
     }
 
     // -- newMainPlan tests --
@@ -1003,21 +1002,15 @@ public class AbstractInSubqueryJoinTests extends ESTestCase {
             List.of(rightField)
         );
 
-        var subPlan = AbstractInSubqueryJoin.firstSubPlan(semiJoin, new HashSet<>());
+        SubPlans subPlans = SubPlans.of(semiJoin);
+        var subPlan = subPlans.next();
         assertThat(subPlan, notNullValue());
 
         Block[] blocks = new Block[] { BlockUtils.constantBlock(TestBlockFactory.getNonBreakingInstance(), 42, 1) };
         LocalRelation result = new LocalRelation(Source.EMPTY, List.of(rightField), LocalSupplier.of(new Page(blocks)));
 
-        LogicalPlan newPlan = AbstractInSubqueryJoin.newMainPlan(
-            semiJoin,
-            subPlan,
-            result,
-            HASH_JOIN_THRESHOLD,
-            relation -> 0,
-            BLOCK_FACTORY,
-            null
-        );
+        subPlans.complete(subPlan.id(), result, resultContext(HASH_JOIN_THRESHOLD, 0));
+        LogicalPlan newPlan = subPlans.mainPlan();
         var filter = as(newPlan, Filter.class);
         assertThat(filter.condition(), instanceOf(In.class));
     }
@@ -1195,8 +1188,8 @@ public class AbstractInSubqueryJoinTests extends ESTestCase {
     }
 
     /**
-     * End to end through {@link AbstractInSubqueryJoin#newMainPlan}: above the default limit, a subquery over an indexed key stays an IN
-     * filter on the relation, and the same one over a key with no index behind it becomes a hash join.
+     * End to end through {@link AbstractInSubqueryJoin#withSubPlanResult}: above the default limit, a subquery over an indexed key stays
+     * an IN filter on the relation, and the same one over a key with no index behind it becomes a hash join.
      */
     public void testNewMainPlanKeepsInFilterOnIndexedFieldAboveDefaultLimit() {
         int values = AbstractInSubqueryJoin.DEFAULT_FILTER_PATH_MAX_VALUES * 10;
@@ -1244,11 +1237,17 @@ public class AbstractInSubqueryJoinTests extends ESTestCase {
         int threshold,
         int maxIndexedValues
     ) {
-        var subPlan = AbstractInSubqueryJoin.firstSubPlan(join, new HashSet<>());
+        SubPlans subPlans = SubPlans.of(join);
+        var subPlan = subPlans.next();
         assertThat(subPlan, notNullValue());
         Block[] blocks = new Block[] { distinctKeywordBlock(values) };
         LocalRelation result = new LocalRelation(Source.EMPTY, List.of(rightField), LocalSupplier.of(new Page(blocks)));
-        return AbstractInSubqueryJoin.newMainPlan(join, subPlan, result, threshold, relation -> maxIndexedValues, BLOCK_FACTORY, null);
+        subPlans.complete(subPlan.id(), result, resultContext(threshold, maxIndexedValues));
+        return subPlans.mainPlan();
+    }
+
+    private static SubPlanJoin.ResultContext resultContext(int threshold, int maxIndexedValues) {
+        return new SubPlanJoin.ResultContext(threshold, relation -> maxIndexedValues, BLOCK_FACTORY, null);
     }
 
     // -- helpers --

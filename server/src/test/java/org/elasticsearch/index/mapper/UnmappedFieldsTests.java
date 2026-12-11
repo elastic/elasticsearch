@@ -27,6 +27,7 @@ import org.elasticsearch.search.lookup.Source;
 import org.elasticsearch.search.lookup.SourceFilter;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
+import org.elasticsearch.xcontent.XContentParseException;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
 
@@ -915,10 +916,10 @@ public class UnmappedFieldsTests extends MapperServiceTestCase {
             long inherited = breaker.getUsed();
             BlockLoader.Builder builder = loader.builder(TestBlock.factory(), 1);
 
-            // Deeper than a parser accepts. Such a document cannot be indexed either.
-            int depth = 5_000;
-            String tooDeep = "{\"n\":".repeat(depth) + "1" + "}".repeat(depth);
-            expectThrows(Exception.class, () -> reader.read(0, storedFields(json(tooDeep)), builder));
+            // Cut off after a field the walk wrote. Not nested past the parser's depth limit: the walk recurses down to that limit first,
+            // which overflows small thread stacks.
+            Exception e = expectThrows(XContentParseException.class, () -> reader.read(0, storedFields(json("{\"field\":1,")), builder));
+            assertThat(e.getMessage(), containsString("Unexpected end-of-input"));
             assertThat(breaker.getUsed(), equalTo(inherited));
 
             String tooLarge = "{\"field\":\"" + "x".repeat((int) ByteSizeValue.ofKb(600).getBytes()) + "\"}";

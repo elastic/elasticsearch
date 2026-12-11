@@ -2777,10 +2777,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                 } else {
                     final RepositoryData loaded = getRepositoryData(genToLoad);
                     if (cached == null || cached.getGenId() < genToLoad) {
-                        // We can cache in the most recent version here without regard to the actual repository metadata version since
-                        // we're only caching the information that we just wrote and thus won't accidentally cache any information that
-                        // isn't safe
-                        cacheRepositoryData(loaded, IndexVersion.current());
+                        cacheRepositoryData(loaded);
                     }
                     if (loaded.getUuid().equals(metadata.uuid())) {
                         listener.onResponse(loaded);
@@ -2840,31 +2837,18 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
      * Cache repository data if repository data caching is enabled.
      *
      * @param repositoryData repository data to cache
-     * @param version        repository metadata version used when writing the data to the repository
      */
-    private void cacheRepositoryData(RepositoryData repositoryData, IndexVersion version) {
+    private void cacheRepositoryData(RepositoryData repositoryData) {
         if (cacheRepositoryData == false) {
             return;
         }
-        final RepositoryData toCache;
-        if (SnapshotsServiceUtils.useShardGenerations(version)) {
-            toCache = repositoryData;
-        } else {
-            // don't cache shard generations here as they may be unreliable
-            toCache = repositoryData.withoutShardGenerations();
-            assert repositoryData.indexMetaDataGenerations().equals(IndexMetaDataGenerations.EMPTY)
-                : "repository data should not contain index generations at version ["
-                    + version.toReleaseVersion()
-                    + "] but saw ["
-                    + repositoryData.indexMetaDataGenerations()
-                    + "]";
-        }
-        assert toCache.getGenId() >= 0 : "No need to cache abstract generations but attempted to cache [" + toCache.getGenId() + "]";
+        assert repositoryData.getGenId() >= 0
+            : "No need to cache abstract generations but attempted to cache [" + repositoryData.getGenId() + "]";
         latestKnownRepositoryData.updateAndGet(known -> {
-            if (known.getGenId() > toCache.getGenId()) {
+            if (known.getGenId() > repositoryData.getGenId()) {
                 return known;
             }
-            return toCache;
+            return repositoryData;
         });
     }
 
@@ -3266,8 +3250,12 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                 @Override
                 public void clusterStateProcessed(ClusterState oldState, ClusterState newState) {
                     logger.trace("[{}] successfully set safe repository generation to [{}]", metadata.name(), newGen);
-                    cacheRepositoryData(newRepositoryData, version);
-                    delegate.onResponse(newRepositoryData);
+                    // Legacy root blobs omit shard generations, so expose the same generations a reader would see.
+                    final RepositoryData writtenRepositoryData = SnapshotsServiceUtils.useShardGenerations(version)
+                        ? newRepositoryData
+                        : newRepositoryData.withoutShardGenerations();
+                    cacheRepositoryData(writtenRepositoryData);
+                    delegate.onResponse(writtenRepositoryData);
                 }
 
                 @Override
@@ -3284,6 +3272,13 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
     }
 
     private RepositoryData updateRepositoryData(RepositoryData repositoryData, IndexVersion repositoryMetaversion, long newGen) {
+        assert SnapshotsServiceUtils.useShardGenerations(repositoryMetaversion)
+            || repositoryData.indexMetaDataGenerations().equals(IndexMetaDataGenerations.EMPTY)
+            : "repository data should not contain index generations at version ["
+                + repositoryMetaversion.toReleaseVersion()
+                + "] but saw ["
+                + repositoryData.indexMetaDataGenerations()
+                + "]";
         if (SnapshotsServiceUtils.includesUUIDs(repositoryMetaversion)) {
             final String clusterUUID = clusterService.state().metadata().clusterUUID();
             if (repositoryData.getClusterUUID().equals(clusterUUID) == false) {
@@ -3622,40 +3617,46 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                 // TODO apparently we don't use the MetadataSnapshot#.recoveryDiff(...) here but we should
                 metadataFromStore = context.metadataSnapshot();
                 fileNames = context.fileNames();
-                for (String fileName : fileNames) {
+
+                if (!fileNames.isEmpty()) {
+                    ensureNotAborted(shardId, snapshotId, snapshotStatus, fileNames.iterator().next());
+                }
+                indexTotalNumberOfFiles = fileNames.size();
+                final var filesForSnapshot = snapshots.partitionSnapshotFiles(fileNames, metadataFromStore);
+
+                // a commit point file with the same name, size and checksum was already copied to repository
+                // we will reuse it for this snapshot
+                for (BlobStoreIndexShardSnapshot.FileInfo existingFileInfo : filesForSnapshot.reusableFiles()) {
+                    final String fileName = existingFileInfo.physicalName();
                     ensureNotAborted(shardId, snapshotId, snapshotStatus, fileName);
-
                     logger.trace("[{}] [{}] Processing [{}]", shardId, snapshotId, fileName);
-                    final StoreFileMetadata md = metadataFromStore.get(fileName);
-                    BlobStoreIndexShardSnapshot.FileInfo existingFileInfo = snapshots.findPhysicalIndexFile(md);
+                    indexTotalFileSize += existingFileInfo.length();
+                    indexCommitPointFiles.add(existingFileInfo);
+                }
 
+                for (StoreFileMetadata md : filesForSnapshot.newFiles()) {
+                    final String fileName = md.name();
+                    ensureNotAborted(shardId, snapshotId, snapshotStatus, fileName);
+                    logger.trace("[{}] [{}] Processing [{}]", shardId, snapshotId, fileName);
                     // We can skip writing blobs where the metadata hash is equal to the blob's contents because we store the hash/contents
                     // directly in the shard level metadata in this case
                     final boolean needsWrite = md.hashEqualsContents() == false;
                     indexTotalFileSize += md.length();
-                    indexTotalNumberOfFiles++;
-
-                    if (existingFileInfo == null) {
-                        indexIncrementalFileCount++;
-                        indexIncrementalSize += md.length();
-                        // create a new FileInfo
-                        BlobStoreIndexShardSnapshot.FileInfo snapshotFileInfo = new BlobStoreIndexShardSnapshot.FileInfo(
-                            (needsWrite ? UPLOADED_DATA_BLOB_PREFIX : VIRTUAL_DATA_BLOB_PREFIX) + UUIDs.randomBase64UUID(),
-                            md,
-                            chunkSize()
-                        );
-                        indexCommitPointFiles.add(snapshotFileInfo);
-                        if (needsWrite) {
-                            filesToSnapshot.add(snapshotFileInfo);
-                        } else {
-                            assert context.assertFileContentsMatchHash(snapshotFileInfo);
-                            filesInShardMetadataCount += 1;
-                            filesInShardMetadataSize += md.length();
-                        }
+                    indexIncrementalFileCount++;
+                    indexIncrementalSize += md.length();
+                    // create a new FileInfo
+                    BlobStoreIndexShardSnapshot.FileInfo snapshotFileInfo = new BlobStoreIndexShardSnapshot.FileInfo(
+                        (needsWrite ? UPLOADED_DATA_BLOB_PREFIX : VIRTUAL_DATA_BLOB_PREFIX) + UUIDs.randomBase64UUID(),
+                        md,
+                        chunkSize()
+                    );
+                    indexCommitPointFiles.add(snapshotFileInfo);
+                    if (needsWrite) {
+                        filesToSnapshot.add(snapshotFileInfo);
                     } else {
-                        // a commit point file with the same name, size and checksum was already copied to repository
-                        // we will reuse it for this snapshot
-                        indexCommitPointFiles.add(existingFileInfo);
+                        assert context.assertFileContentsMatchHash(snapshotFileInfo);
+                        filesInShardMetadataCount += 1;
+                        filesInShardMetadataSize += md.length();
                     }
                 }
             } else {

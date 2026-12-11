@@ -744,7 +744,10 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
               }
             } }
             """);
-        SearchExecutionContext sec = createSearchExecutionContext(mapperService, Map.of("items.calc", Map.of("type", "long")));
+        SearchExecutionContext sec = createSearchExecutionContextWithRuntimeMappings(
+            mapperService,
+            Map.of("items.calc", Map.of("type", "long"))
+        );
 
         Map<String, IndexFieldCapabilities> response = retrieveFieldCaps(sec);
 
@@ -765,7 +768,10 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
               }
             } }
             """);
-        SearchExecutionContext sec = createSearchExecutionContext(mapperService, Map.of("items.calc", Map.of("type", "long")));
+        SearchExecutionContext sec = createSearchExecutionContextWithRuntimeMappings(
+            mapperService,
+            Map.of("items.calc", Map.of("type", "long"))
+        );
 
         Map<String, IndexFieldCapabilities> response = retrieveFieldCaps(sec);
 
@@ -786,7 +792,7 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
               }
             } }
             """);
-        SearchExecutionContext sec = createSearchExecutionContext(
+        SearchExecutionContext sec = createSearchExecutionContextWithRuntimeMappings(
             mapperService,
             Map.of("items.calc", Map.of("type", "long"), "items.unmapped.calc", Map.of("type", "long"))
         );

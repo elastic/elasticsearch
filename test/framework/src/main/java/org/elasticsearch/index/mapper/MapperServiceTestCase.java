@@ -1015,7 +1015,10 @@ public abstract class MapperServiceTestCase extends FieldTypeTestCase {
         return createSearchExecutionContext(mapperService, searcher, settings, Collections.emptyMap());
     }
 
-    protected SearchExecutionContext createSearchExecutionContext(MapperService mapperService, Map<String, Object> runtimeMappings) {
+    protected SearchExecutionContext createSearchExecutionContextWithRuntimeMappings(
+        MapperService mapperService,
+        Map<String, Object> runtimeMappings
+    ) {
         return createSearchExecutionContext(mapperService, null, Settings.EMPTY, runtimeMappings);
     }
 

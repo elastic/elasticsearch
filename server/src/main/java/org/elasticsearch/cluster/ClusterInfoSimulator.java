@@ -171,15 +171,15 @@ public class ClusterInfoSimulator {
         if (nodeHeapCalculation == null) {
             return initialNodeHeapMetrics;
         }
-        assert nodeHeapCalculation.calculation()
-            .equals(
-                NodeHeapUsageCalculator.calculateForRoutingNodes(
-                    allocation.routingNodes(),
-                    nonShardHeapUsage(),
-                    new ShardHeapUsageEstimates(estimatedShardHeapUsages, defaultShardHeapUsageForShardsWithoutMetrics)
-                )
-            ) : "incremental node heap calculation has drifted from the routing table, a shard start was not reported to the simulator";
-        final Map<String, NodeHeapEstimates> calculated = nodeHeapCalculation.calculation().nodeHeapEstimates();
+        final var calculation = nodeHeapCalculation.calculation();
+        assert calculation.equals(
+            NodeHeapUsageCalculator.calculateForRoutingNodes(
+                allocation.routingNodes(),
+                nonShardHeapUsage(),
+                new ShardHeapUsageEstimates(estimatedShardHeapUsages, defaultShardHeapUsageForShardsWithoutMetrics)
+            )
+        ) : "incremental node heap calculation has drifted from the routing table, a shard start was not reported to the simulator";
+        final Map<String, NodeHeapEstimates> calculated = calculation.nodeHeapEstimates();
         final Map<String, NodeHeapMetrics> updatedMetrics = Maps.newHashMapWithExpectedSize(initialNodeHeapMetrics.size());
         for (var entry : initialNodeHeapMetrics.entrySet()) {
             final NodeHeapEstimates recalculated = calculated.get(entry.getKey());

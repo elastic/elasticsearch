@@ -885,8 +885,16 @@ public class EsqlSession {
             request.filter(),
             finalConfiguration::absoluteStartedTimeInMillis
         );
+        // What is reported is the range that the filter matches. The bounds above are not: they round every date down, while
+        // the range query takes a date as all of the unit it is given to, so that lte "00:00:00" goes on to the end of that second
+        // and gt "00:00:00" starts after it.
+        TimestampBounds requestedBounds = QueryDslTimestampBoundsExtractor.extractTimestampBounds(
+            request.filter(),
+            finalConfiguration::absoluteStartedTimeInMillis,
+            QueryDslTimestampBoundsExtractor.BoundSemantics.ZONED_RANGE_QUERY
+        );
         request.setRequestedTimeRange(
-            QueryTimeRangeExtractor.requestedTimeRange(plan, timestampBounds, finalConfiguration, functionRegistry)
+            QueryTimeRangeExtractor.requestedTimeRange(plan, requestedBounds, finalConfiguration, functionRegistry)
         );
         // The time range of a WHERE ahead of each METRICS_INFO and TS_INFO, which is read from the plan before it is analyzed
         final MetricsInfoTimeRangeRewriter.QueryTimeRanges infoCommandsTimeRanges = MetricsInfoTimeRangeRewriter.queryTimeRanges(

@@ -71,7 +71,9 @@ import java.util.Map;
  *     only hold commands that neither depend on other rows nor redefine {@code @timestamp}, see
  *     {@link PartitionFilterHintExtractor#forEachGuardedRelation}.</li>
  *     <li>The range is only ever wider than the condition. Unsupported parts of a conjunction are ignored, an unsupported part
- *     of a disjunction drops the range, and both ends are inclusive at millisecond resolution.</li>
+ *     of a disjunction drops the range, and both ends are at millisecond resolution. An end is only exclusive when the
+ *     condition leaves out that very millisecond, as {@code @timestamp > "2026-01-01T00:00:00Z"} does. Index resolution
+ *     only makes use of that for the upper end, see {@link TimeRange#toQuery}.</li>
  * </ul>
  * Like the request filter, a range that prunes an index also removes the fields that only that index maps from the resolved
  * mapping, and with that from the columns of a query that does not name its columns.
@@ -85,14 +87,55 @@ final class QueryTimeRangeExtractor {
     private QueryTimeRangeExtractor() {}
 
     /**
-     * A range of {@code @timestamp} in epoch milliseconds, inclusive on both ends, each of which is {@code null} when open.
+     * A range of {@code @timestamp} in epoch milliseconds, each end of which is {@code null} when open.
+     * <p>
+     * An end is inclusive unless the condition it was read from leaves out exactly that millisecond, which is what a caller
+     * that reports the range needs to tell {@code >} from {@code >=}. Where it cannot be told, the end is inclusive, so that
+     * the range is never narrower than the condition.
+     *
+     * @param fromExclusive whether {@code from} itself is outside of the range, never set for an open end
+     * @param toExclusive   whether {@code to} itself is outside of the range, never set for an open end
      */
-    record TimeRange(@Nullable Long from, @Nullable Long to) {
+    record TimeRange(@Nullable Long from, @Nullable Long to, boolean fromExclusive, boolean toExclusive) {
         static final TimeRange UNBOUNDED = new TimeRange(null, null);
 
-        /** The range of a request filter, with a date beyond the epoch millisecond range clamped to the furthest millisecond. */
+        TimeRange {
+            // An open end is neither, which keeps the ranges that are open on an end equal
+            fromExclusive = fromExclusive && from != null;
+            toExclusive = toExclusive && to != null;
+        }
+
+        /** A range that is inclusive on both ends. */
+        TimeRange(@Nullable Long from, @Nullable Long to) {
+            this(from, to, false, false);
+        }
+
+        /** The range of the dates after {@code from}, or from it on. */
+        static TimeRange from(long from, boolean exclusive) {
+            return new TimeRange(from, null, exclusive, false);
+        }
+
+        /** The range of the dates before {@code to}, or up to it. */
+        static TimeRange to(long to, boolean exclusive) {
+            return new TimeRange(null, to, false, exclusive);
+        }
+
+        /**
+         * The range of a request filter, with a date beyond the epoch millisecond range clamped to the furthest millisecond.
+         * <p>
+         * A bound that the filter leaves out is exclusive here as well, as long as that does not narrow the range: an upper
+         * bound that is some nanoseconds into its millisecond leaves the start of that millisecond in, and so does a bound
+         * that was clamped.
+         */
         static TimeRange of(TimestampBounds bounds) {
-            return of(bounds.start(), bounds.end());
+            Long from = saturatedEpochMilli(bounds.start());
+            Long to = saturatedEpochMilli(bounds.end());
+            return new TimeRange(
+                from,
+                to,
+                bounds.startExclusive() && from != Long.MIN_VALUE,
+                bounds.endExclusive() && to != Long.MAX_VALUE && bounds.end().getNano() % 1_000_000 == 0
+            );
         }
 
         /** The range between two dates, each of which is {@code null} when open, clamped like {@link #of(TimestampBounds)}. */
@@ -115,32 +158,52 @@ final class QueryTimeRangeExtractor {
             return from == null && to == null;
         }
 
-        /** The range that both ranges allow. */
+        /** The range that both ranges allow. An end that both share is exclusive if either leaves it out. */
         TimeRange intersect(TimeRange other) {
+            boolean sameFrom = from != null && from.equals(other.from);
+            boolean otherFrom = from == null || (other.from != null && other.from > from);
+            boolean sameTo = to != null && to.equals(other.to);
+            boolean otherTo = to == null || (other.to != null && other.to < to);
             return new TimeRange(
-                from == null ? other.from : other.from == null ? from : Long.valueOf(Math.max(from, other.from)),
-                to == null ? other.to : other.to == null ? to : Long.valueOf(Math.min(to, other.to))
+                otherFrom ? other.from : from,
+                otherTo ? other.to : to,
+                sameFrom ? fromExclusive || other.fromExclusive : otherFrom ? other.fromExclusive : fromExclusive,
+                sameTo ? toExclusive || other.toExclusive : otherTo ? other.toExclusive : toExclusive
             );
         }
 
-        /** The smallest range that covers both ranges. */
+        /** The smallest range that covers both ranges. An end that both share is exclusive only if both leave it out. */
         TimeRange cover(TimeRange other) {
+            boolean openFrom = from == null || other.from == null;
+            boolean sameFrom = openFrom == false && from.equals(other.from);
+            boolean otherFrom = openFrom == false && other.from < from;
+            boolean openTo = to == null || other.to == null;
+            boolean sameTo = openTo == false && to.equals(other.to);
+            boolean otherTo = openTo == false && other.to > to;
             return new TimeRange(
-                from == null || other.from == null ? null : Long.valueOf(Math.min(from, other.from)),
-                to == null || other.to == null ? null : Long.valueOf(Math.max(to, other.to))
+                openFrom ? null : otherFrom ? other.from : from,
+                openTo ? null : otherTo ? other.to : to,
+                sameFrom ? fromExclusive && other.fromExclusive : otherFrom ? other.fromExclusive : fromExclusive,
+                sameTo ? toExclusive && other.toExclusive : otherTo ? other.toExclusive : toExclusive
             );
         }
 
         /**
          * The range as a filter for field caps. The upper end is sent as the start of the next millisecond, exclusive, so that
          * a {@code date_nanos} field keeps the values that fall within the last millisecond of the range.
+         * <p>
+         * An exclusive upper end is sent as it is, rather than as the start of the millisecond after it. An exclusive lower end
+         * is sent as if it were inclusive: {@code gt} with {@code epoch_millis} leaves out all of the millisecond, and with it
+         * the values of a {@code date_nanos} field that are later within the millisecond, which the condition keeps.
          */
         QueryBuilder toQuery() {
             RangeQueryBuilder range = new RangeQueryBuilder(TIMESTAMP).format("epoch_millis");
             if (from != null) {
                 range.gte(from);
             }
-            if (to != null && to < Long.MAX_VALUE) {
+            if (to != null && toExclusive) {
+                range.lt(to);
+            } else if (to != null && to < Long.MAX_VALUE) {
                 range.lt(to + 1);
             }
             return range;
@@ -188,7 +251,9 @@ final class QueryTimeRangeExtractor {
         return new RequestedTimeRange(
             range.from() == null ? null : Instant.ofEpochMilli(range.from()),
             range.to() == null ? null : Instant.ofEpochMilli(range.to()),
-            Instant.ofEpochMilli(configuration.absoluteStartedTimeInMillis())
+            Instant.ofEpochMilli(configuration.absoluteStartedTimeInMillis()),
+            range.fromExclusive(),
+            range.toExclusive()
         );
     }
 
@@ -339,20 +404,20 @@ final class QueryTimeRangeExtractor {
         if (value == null) {
             return TimeRange.UNBOUNDED;
         }
+        // A constant that is later than the millisecond it was read as does not leave that millisecond out
+        boolean strict = (comparison instanceof LessThan || comparison instanceof GreaterThan) && isWholeMillisecond(constant, context);
         TimeRange range = switch (comparison) {
             case Equals eq -> new TimeRange(value, value);
-            case GreaterThan gt -> timestampOnLeft ? new TimeRange(value, null) : new TimeRange(null, value);
-            case GreaterThanOrEqual gte -> timestampOnLeft ? new TimeRange(value, null) : new TimeRange(null, value);
-            case LessThan lt -> timestampOnLeft ? new TimeRange(null, value) : new TimeRange(value, null);
-            case LessThanOrEqual lte -> timestampOnLeft ? new TimeRange(null, value) : new TimeRange(value, null);
+            case GreaterThan gt -> timestampOnLeft ? TimeRange.from(value, strict) : TimeRange.to(value, strict);
+            case GreaterThanOrEqual gte -> timestampOnLeft ? TimeRange.from(value, false) : TimeRange.to(value, false);
+            case LessThan lt -> timestampOnLeft ? TimeRange.to(value, strict) : TimeRange.from(value, strict);
+            case LessThanOrEqual lte -> timestampOnLeft ? TimeRange.to(value, false) : TimeRange.from(value, false);
             default -> TimeRange.UNBOUNDED;
         };
         TemporalAmount interval = truncationOfTimestamp(timestamp);
         if (interval == null) {
             return range;
         }
-        // A constant that is later than the millisecond it was read as does not leave that millisecond out
-        boolean strict = (comparison instanceof LessThan || comparison instanceof GreaterThan) && isWholeMillisecond(constant, context);
         return rangeOfTruncated(range, strict, interval, context);
     }
 
@@ -366,8 +431,8 @@ final class QueryTimeRangeExtractor {
 
     /**
      * The range of {@code @timestamp} given the range of its truncation to the interval. A truncated date is never after the
-     * date itself, so the lower end holds as it is. An upper end of the truncated date allows any date up to the end of the
-     * bucket that this end falls into.
+     * date itself, so the lower end holds as it is, exclusive or not. An upper end of the truncated date allows any date up to
+     * the end of the bucket that this end falls into, which is an inclusive end whatever the comparison.
      * <p>
      * The exception is an upper end that is the start of a bucket, of a comparison that leaves the end itself out. A date of
      * that bucket truncates to its start and does not match, so the range ends right before the bucket. Ending it with the
@@ -384,7 +449,7 @@ final class QueryTimeRangeExtractor {
             Rounding.Prepared rounding = DateTrunc.createRounding(interval, context.zone(), null, null);
             long bucket = rounding.round(truncated.to());
             long to = strict && bucket == truncated.to() ? bucket - 1 : rounding.nextRoundingValue(bucket) - 1;
-            return new TimeRange(truncated.from(), to);
+            return new TimeRange(truncated.from(), to, truncated.fromExclusive(), false);
         } catch (RuntimeException e) {
             // An interval that cannot be rounded to, which is for the analyzer to report.
             return TimeRange.UNBOUNDED;
@@ -393,6 +458,9 @@ final class QueryTimeRangeExtractor {
 
     /**
      * {@code TRANGE(offset)} keeps the rows from {@code offset} ago until now, {@code TRANGE(start, end)} those in between.
+     * <p>
+     * Both leave the start itself out and keep the end. The start of {@code TRANGE(offset)} is still taken as inclusive: it is
+     * relative to a now that is finer than a millisecond for a {@code date_nanos} field, which is not known here.
      */
     private static TimeRange rangeOfTRange(UnresolvedFunction trange, Context context) {
         List<Expression> arguments = trange.arguments();
@@ -405,19 +473,26 @@ final class QueryTimeRangeExtractor {
             Long from = trangeEnd(arguments.get(0), context);
             Long to = trangeEnd(arguments.get(1), context);
             // An end that is not understood leaves the function to fail or to filter on its own, nothing to conclude from it.
-            return from == null || to == null ? TimeRange.UNBOUNDED : new TimeRange(from, to);
+            if (from == null || to == null) {
+                return TimeRange.UNBOUNDED;
+            }
+            return new TimeRange(from, to, isEpochMillis(arguments.get(0)) || isWholeMillisecond(arguments.get(0), context), false);
         }
         return TimeRange.UNBOUNDED;
     }
 
     /** An end of a two argument {@code TRANGE}, which also takes epoch milliseconds as a number. */
     private static Long trangeEnd(Expression expression, Context context) {
-        if (expression instanceof Literal literal
-            && (literal.dataType() == DataType.LONG || literal.dataType() == DataType.INTEGER)
-            && literal.value() instanceof Number number) {
-            return number.longValue();
+        if (isEpochMillis(expression)) {
+            return ((Number) ((Literal) expression).value()).longValue();
         }
         return millis(expression, context);
+    }
+
+    private static boolean isEpochMillis(Expression expression) {
+        return expression instanceof Literal literal
+            && (literal.dataType() == DataType.LONG || literal.dataType() == DataType.INTEGER)
+            && literal.value() instanceof Number;
     }
 
     private static boolean isTimestamp(Expression expression) {

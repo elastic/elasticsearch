@@ -9,9 +9,16 @@ setup:
       reason: "columnar index modes required"
 
 ---
-"columnar: dynamic field beyond the limit is dropped and recorded in _ignored with ignore_dynamic_beyond_limit":
+"columnar: ignore_dynamic_beyond_limit true is ignored and a dynamic field beyond the limit is rejected":
+  - requires:
+      cluster_features: [ "mapper.columnar.ignores_dynamic_beyond_limit" ]
+      test_runner_features: [ warnings ]
+      reason: "ignore_dynamic_beyond_limit is ignored in columnar modes since mapper.columnar.ignores_dynamic_beyond_limit"
+
   # The two mapped fields use up the whole budget of total_fields.limit, so every dynamic field is beyond the limit.
   - do:
+      warnings:
+        - "[index.mapping.total_fields.ignore_dynamic_beyond_limit: true] is ignored in columnar index modes, because fields beyond the limit can't be kept in _source. Documents that exceed the limit are rejected instead."
       indices.create:
         index: test_columnar_beyond_limit
         body:
@@ -27,20 +34,16 @@ setup:
                 type: keyword
 
   - do:
+      catch: /Limit of total fields \[2\] has been exceeded/
       index:
         index: test_columnar_beyond_limit
         id: "1"
-        refresh: true
         body:
           known: "a"
           other: "b"
           beyond_limit: 42
-          beyond_object:
-            nested: "c"
 
-  - match: { result: created }
-
-  # The document without any dynamic field must not be reported as ignored.
+  # Documents within the limit are still indexed.
   - do:
       index:
         index: test_columnar_beyond_limit
@@ -49,52 +52,12 @@ setup:
         body:
           known: "a"
           other: "b"
+  - match: { result: created }
 
-  # A single request answers if the copy has _ignored for document 1 and if exists sees it. Failures of the
-  # next section are then easy to attribute. The node that served the request ends up in the stash dump.
-  - do:
-      search:
-        index: test_columnar_beyond_limit
-        body:
-          query:
-            ids:
-              values: [ "1" ]
-          explain: true
-          docvalue_fields: [ _ignored ]
-          aggs:
-            with_ignored:
-              filter:
-                exists:
-                  field: _ignored
-  - match: { hits.total.value: 1 }
-  - set: { hits.hits.0._node: served_by_node }
-  - match: { hits.hits.0.fields._ignored.0: "beyond_limit" }
-  - match: { aggregations.with_ignored.doc_count: 1 }
-
-  - do:
-      search:
-        index: test_columnar_beyond_limit
-        body:
-          query:
-            exists:
-              field: _ignored
-  - match: { hits.total.value: 1 }
-  - match: { hits.hits.0._id: "1" }
-
-  # Columnar modes rebuild _source from doc values only, so the dropped values are lost.
-  - do:
-      get:
-        index: test_columnar_beyond_limit
-        id: "1"
-  - match: { _source: { known: "a", other: "b" } }
-
-  # The dropped fields are never added to the mapping.
   - do:
       indices.get_mapping:
         index: test_columnar_beyond_limit
   - is_false: test_columnar_beyond_limit.mappings.properties.beyond_limit
-  - is_false: test_columnar_beyond_limit.mappings.properties.beyond_object
-  - is_false: test_columnar_beyond_limit.mappings.properties.beyond_object\.nested
 
 ---
 "columnar: dynamic field beyond the limit is rejected by default":

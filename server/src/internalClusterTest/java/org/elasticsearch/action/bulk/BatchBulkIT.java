@@ -2252,7 +2252,7 @@ public class BatchBulkIT extends ESIntegTestCase {
         );
     }
 
-    public void testBatchModeWithDynamicFieldsBeyondFieldLimit() throws IOException {
+    public void testBatchModeRejectsDynamicFieldsBeyondFieldLimitInColumnarMode() throws IOException {
         String index = "test-batch-beyond-field-limit";
 
         // The two mapped fields use up the whole budget of the limit, so every dynamic field is beyond it.
@@ -2315,10 +2315,16 @@ public class BatchBulkIT extends ESIntegTestCase {
                     handler.messageReceived(request, channel, task);
                 });
         }
+        Set<String> failedIds = new LinkedHashSet<>();
         try {
             BulkResponse bulkResponse = client(findCoordinatingNode()).bulk(bulkRequest).actionGet();
-            assertNoFailures(bulkResponse);
             assertThat(bulkResponse.getItems().length, equalTo(numDocs));
+            for (BulkItemResponse item : bulkResponse.getItems()) {
+                if (item.isFailed()) {
+                    assertThat(item.getFailureMessage(), containsString("Limit of total fields [2] has been exceeded"));
+                    failedIds.add(item.getId());
+                }
+            }
         } finally {
             for (String node : internalCluster().getNodeNames()) {
                 MockTransportService.getInstance(node).clearAllRules();
@@ -2326,36 +2332,25 @@ public class BatchBulkIT extends ESIntegTestCase {
         }
         assertThat(indicesWithBatch, equalTo(Set.of(index)));
         assertThat(indicesWithoutBatch, equalTo(Set.of()));
+        // ignore_dynamic_beyond_limit is ignored in columnar modes, so only the documents without a field beyond the limit are indexed.
+        assertThat(failedIds, equalTo(idsWithExtraField));
 
         refresh(index);
 
-        assertResponse(prepareSearch(index).setQuery(QueryBuilders.matchAllQuery()).setSize(0).setTrackTotalHits(true), searchResponse -> {
-            assertNoFailures(searchResponse);
-            assertThat(searchResponse.getHits().getTotalHits().value(), equalTo((long) numDocs));
-        });
-
-        // Only the documents that carried a field beyond the limit are reported in _ignored.
-        for (QueryBuilder ignoredQuery : List.of(
-            QueryBuilders.existsQuery("_ignored"),
-            QueryBuilders.termQuery("_ignored", "extra_field")
-        )) {
-            assertResponse(prepareSearch(index).setQuery(ignoredQuery).setSize(numDocs).setTrackTotalHits(true), searchResponse -> {
+        assertResponse(
+            prepareSearch(index).setQuery(QueryBuilders.matchAllQuery()).setSize(numDocs).setTrackTotalHits(true),
+            searchResponse -> {
                 assertNoFailures(searchResponse);
-                Set<String> ignoredIds = new LinkedHashSet<>();
+                assertThat(searchResponse.getHits().getTotalHits().value(), equalTo((long) (numDocs - idsWithExtraField.size())));
                 for (SearchHit hit : searchResponse.getHits().getHits()) {
-                    ignoredIds.add(hit.getId());
+                    assertThat(hit.getSourceAsMap().keySet(), equalTo(Set.of("name", "host")));
                 }
-                assertThat(ignoredIds, equalTo(idsWithExtraField));
-            });
-        }
-
-        // Columnar modes rebuild _source from doc values, so the dropped values are lost.
-        assertResponse(prepareSearch(index).setQuery(QueryBuilders.matchAllQuery()).setSize(numDocs), searchResponse -> {
-            assertNoFailures(searchResponse);
-            for (SearchHit hit : searchResponse.getHits().getHits()) {
-                assertThat(hit.getSourceAsMap().keySet(), equalTo(Set.of("name", "host")));
             }
-        });
+        );
+        assertResponse(
+            prepareSearch(index).setQuery(QueryBuilders.existsQuery("_ignored")).setTrackTotalHits(true),
+            searchResponse -> assertThat(searchResponse.getHits().getTotalHits().value(), equalTo(0L))
+        );
 
         // The fields beyond the limit are not mapped.
         var mappings = indicesAdmin().prepareGetMappings(TEST_REQUEST_TIMEOUT, index).get().getMappings().get(index);

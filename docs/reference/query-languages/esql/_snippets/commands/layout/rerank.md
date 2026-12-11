@@ -113,6 +113,10 @@ reduced to the top results (for example, 100) using `LIMIT`. The `RERANK`
 command then processes this smaller, refined subset, which is a good balance
 between performance and accuracy.
 
+`RERANK` writes the new scores but doesn't sort the rows by them. To get the
+rows in reranked order, add a [`SORT`](/reference/query-languages/esql/commands/sort.md)
+on the score column, descending, after `RERANK`.
+
 When using `RERANK` with a multivalue column, each value is ranked individually.
 The score column is then assigned the maximum score resulting from ranking the
 individual values.
@@ -132,6 +136,9 @@ available by default.
 For improved relevance, you can use the preconfigured
 `.jina-reranker-v3` endpoint, powered by the
 [Elastic Inference Service (EIS)](docs-content://explore-analyze/elastic-inference/eis.md).
+`.jina-reranker-v3` is a listwise model: it scores each batch of 10 rows relative to
+each other, so scores from different batches can't be compared. Sorting more than
+10 rows by its score doesn't give a reliable ranking.
 To use a different model, create a `rerank` inference endpoint and specify
 its ID in the `WITH` clause. Refer to
 [semantic reranking](docs-content://solutions/search/ranking/semantic-reranking.md)

@@ -2590,7 +2590,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         final boolean preWarmEnabled = usually();
         final boolean preWarmRequested = usually();
         final boolean shouldPreWarmForIdLookup = preWarmEnabled && preWarmRequested;
-        final boolean alsoPrewarmIdDictionary = randomBoolean();
+        final boolean prewarmIdDictionary = randomBoolean();
         final long regionSize = SharedBytes.PAGE_SIZE;
 
         try (
@@ -2599,7 +2599,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 regionSize,
                 SharedBytes.PAGE_SIZE,
                 preWarmEnabled,
-                alsoPrewarmIdDictionary
+                prewarmIdDictionary
             )
         ) {
             final IndexShard indexShard = mockIndexShard(node);
@@ -2653,7 +2653,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             // For each file, verify the expected caching behavior based on shouldPreWarmForIdLookup.
             // When shouldPreWarmForIdLookup:
             // .tip/.bfi: fully cached
-            // `_id`'s .tim: fully cached if `alsoPrewarmIdDictionary` and `INDEXING_EARLY` (i.e., before the handoff), else header = 1024
+            // `_id`'s .tim: fully cached if `prewarmIdDictionary` and `INDEXING_EARLY` (i.e., before the handoff), else header = 1024
             // other .tim/.dvd: header = 1024
             // When disabled:
             // all files: header = 1024 only
@@ -2664,7 +2664,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 boolean shouldBeFullyWarmed = shouldPreWarmForIdLookup
                     && (ext == LuceneFilesExtensions.TIP
                         || ext == LuceneFilesExtensions.BFI
-                        || (alsoPrewarmIdDictionary && type == INDEXING_EARLY && fileName.equals(idTermsDictionary)));
+                        || (prewarmIdDictionary && type == INDEXING_EARLY && fileName.equals(idTermsDictionary)));
 
                 if (shouldBeFullyWarmed) {
                     // All regions of the file should be cached
@@ -2720,11 +2720,11 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         // With the `_id` bloom filter disabled, an older version (before `ID_FIELD_OWN_POSTINGS_FILES`)
         // shares its `.tim` file between `_id` and `other`. With the filter enabled, it writes a separate `.tim` for `_id`.
         final boolean bloomFilterEnabled = randomBoolean();
-        final boolean alsoPrewarmIdDictionary = randomBoolean();
+        final boolean pewarmIdDictionary = randomBoolean();
         final long regionSize = SharedBytes.PAGE_SIZE;
 
         try (
-            var node = createFakeNodeForPreWarming(ByteSizeValue.ofMb(16), regionSize, regionSize, true, alsoPrewarmIdDictionary);
+            var node = createFakeNodeForPreWarming(ByteSizeValue.ofMb(16), regionSize, regionSize, true, pewarmIdDictionary);
             var dir = newDirectory();
             var mapperService = MapperTestUtils.newMapperService(xContentRegistry(), createTempDir(), indexSettings, "test")
         ) {
@@ -2821,7 +2821,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 assertThat(
                     fileName,
                     cacheFile.tryRead(ByteBuffer.allocate(1), interiorPosition), // returns true if it is cached
-                    equalTo(alsoPrewarmIdDictionary && type == INDEXING_EARLY && fileName.equals(idTermsDictionary))
+                    equalTo(pewarmIdDictionary && type == INDEXING_EARLY && fileName.equals(idTermsDictionary))
                 );
             }
         }
@@ -2836,7 +2836,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         long rangeSize,
         long stepSize,
         boolean preWarmForIdLookupEnabled,
-        boolean alsoPrewarmIdDictionary
+        boolean prewarmIdDictionary
     ) throws IOException {
         return new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry()) {
             @Override
@@ -2849,7 +2849,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                     .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(rangeSize))
                     .put(SharedBlobCacheWarmingService.PREWARMING_RANGE_MINIMIZATION_STEP.getKey(), ByteSizeValue.ofBytes(stepSize))
                     .put(SharedBlobCacheWarmingService.PREWARM_INDEX_SHARD_FOR_ID_LOOKUPS_SETTING.getKey(), preWarmForIdLookupEnabled)
-                    .put(SharedBlobCacheWarmingService.PREWARM_ID_DICTIONARY_FOR_ID_LOOKUPS_SETTING.getKey(), alsoPrewarmIdDictionary)
+                    .put(SharedBlobCacheWarmingService.PREWARM_ID_DICTIONARY_FOR_ID_LOOKUPS_SETTING.getKey(), prewarmIdDictionary)
                     .build();
             }
 

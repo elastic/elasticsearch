@@ -289,7 +289,7 @@ public class SharedBlobCacheWarmingService {
     /// This setting is combined with [PREWARM_INDEX_SHARD_FOR_ID_LOOKUPS_SETTING] and when both are enabled, we attempt to
     /// fully prewarm the term dictionary (`.tim`) of the `_id` field before the handoff of a primary relocation ([Type#INDEXING_EARLY]).
     public static final Setting<Boolean> PREWARM_ID_DICTIONARY_FOR_ID_LOOKUPS_SETTING = Setting.boolSetting(
-        "stateless.blob_cache_warming.also_prewarm_id_dictionary_for_id_lookups",
+        "stateless.blob_cache_warming.prewarm_id_dictionary_for_id_lookups",
         false,
         Setting.Property.NodeScope,
         Setting.Property.Dynamic
@@ -487,7 +487,7 @@ public class SharedBlobCacheWarmingService {
     private final long prewarmingRangeMinimizationStep;
     private volatile boolean searchOfflineWarmingEarlyRegionsFirstEnabled;
     private volatile boolean prewarmIndexShardForIdLookupsEnabled;
-    private volatile boolean alsoPrewarmIdDictionary;
+    private volatile boolean prewarmIdDictionary;
     private volatile long maxUploadPrewarmSize;
     private volatile int warmByteRangePerFileConcurrency;
     private final SearchRecoveryTimeoutCalculationService searchRecoveryTimeoutCalculationService;
@@ -630,10 +630,7 @@ public class SharedBlobCacheWarmingService {
             PREWARM_INDEX_SHARD_FOR_ID_LOOKUPS_SETTING,
             value -> this.prewarmIndexShardForIdLookupsEnabled = value
         );
-        clusterSettings.initializeAndWatch(
-            PREWARM_ID_DICTIONARY_FOR_ID_LOOKUPS_SETTING,
-            value -> this.alsoPrewarmIdDictionary = value
-        );
+        clusterSettings.initializeAndWatch(PREWARM_ID_DICTIONARY_FOR_ID_LOOKUPS_SETTING, value -> this.prewarmIdDictionary = value);
         this.searchRecoveryTimeoutCalculationService = searchRecoveryTimeoutCalculationService;
         clusterSettings.initializeAndWatch(
             WARM_BYTE_RANGE_PER_FILE_CONCURRENCY_SETTING,
@@ -1576,7 +1573,7 @@ public class SharedBlobCacheWarmingService {
                 luceneFileName,
                 fileExtension,
                 preWarmForIdLookup,
-                alsoPrewarmIdDictionary && warmingRun.type == Type.INDEXING_EARLY // only before the handoff
+                prewarmIdDictionary && warmingRun.type == Type.INDEXING_EARLY // only before the handoff
             ) || blobLocation.fileLength() <= BUFFER_SIZE) {
                 // warm entire file when it is small or required for id lookup
                 addLocation(blobLocation, fileName, listeners.acquire());
@@ -1704,13 +1701,13 @@ public class SharedBlobCacheWarmingService {
         // - `luceneFileName`: the name of the Lucene file (i.e., for files embedded in a `.cfs`, the entry's name)
         // - `fileExtension`: the extension of `luceneFileName`, or `null` if it has none
         // - `preWarmForIdLookup`: whether to fully warm the files (e.g., terms and bloom filter index) that `_id` lookups read
-        // - `alsoPrewarmIdDictionary`: whether to also fully warm the terms dictionary of `_id`; no effect without `preWarmForIdLookup`
+        // - `prewarmIdDictionary`: whether to also fully warm the terms dictionary of `_id`; no effect without `preWarmForIdLookup`
         private static boolean shouldFullyWarmUp(
             String fileName,
             String luceneFileName,
             @Nullable LuceneFilesExtensions fileExtension,
             boolean preWarmForIdLookup,
-            boolean alsoPrewarmIdDictionary
+            boolean prewarmIdDictionary
         ) {
             return fileExtension == null // segments_N are fully warmed up in cache
                 || fileExtension.isMetadata() // metadata files
@@ -1718,7 +1715,7 @@ public class SharedBlobCacheWarmingService {
                 || (preWarmForIdLookup && fileExtension == LuceneFilesExtensions.TIP) // term index for id lookup
                 || (preWarmForIdLookup && fileExtension == LuceneFilesExtensions.BFI) // bloom filter index for id lookup
                 || (preWarmForIdLookup
-                    && alsoPrewarmIdDictionary
+                    && prewarmIdDictionary
                     && fileExtension == LuceneFilesExtensions.TIM
                     && IdPostingsFormat.isIdPostingsFile(luceneFileName)); // terms dictionary of `_id` for id lookup
         }

@@ -287,7 +287,7 @@ public class SharedBlobCacheWarmingService {
 
     /// Used to prewarm the terms dictionary (`.tim`) of the `_id` field.
     /// This setting is combined with [PREWARM_INDEX_SHARD_FOR_ID_LOOKUPS_SETTING] and when both are enabled, we attempt to
-    /// fully prewarm the term dictionary (`.tim`) of the `_id` field before the handoff of a primary relocation ([Type#INDEXING_EARLY]).
+    /// fully prewarm the term dictionary (`.tim`) of the `_id` field
     public static final Setting<Boolean> PREWARM_ID_DICTIONARY_FOR_ID_LOOKUPS_SETTING = Setting.boolSetting(
         "stateless.blob_cache_warming.prewarm_id_dictionary_for_id_lookups",
         false,
@@ -1568,27 +1568,22 @@ public class SharedBlobCacheWarmingService {
                     // parse it and schedule warming of corresponding parts of CFS file
                     .andThenAccept(ignored -> addCfe(fileName))
                     .addListener(listeners.acquire());
-            } else if (shouldFullyWarmUp(
-                fileName,
-                luceneFileName,
-                fileExtension,
-                preWarmForIdLookup,
-                prewarmIdDictionary && warmingRun.type == Type.INDEXING_EARLY // only before the handoff
-            ) || blobLocation.fileLength() <= BUFFER_SIZE) {
-                // warm entire file when it is small or required for id lookup
-                addLocation(blobLocation, fileName, listeners.acquire());
-            } else {
-                // header
-                addLocation(blobLocation, fileName, blobLocation.offset(), BUFFER_SIZE, listeners.acquire());
-                // footer
-                addLocation(
-                    blobLocation,
-                    fileName,
-                    blobLocation.offset() + blobLocation.fileLength() - CodecUtil.footerLength(),
-                    CodecUtil.footerLength(),
-                    listeners.acquire()
-                );
-            }
+            } else if (shouldFullyWarmUp(fileName, luceneFileName, fileExtension, preWarmForIdLookup, prewarmIdDictionary)
+                || blobLocation.fileLength() <= BUFFER_SIZE) {
+                    // warm entire file when it is small or required for id lookup
+                    addLocation(blobLocation, fileName, listeners.acquire());
+                } else {
+                    // header
+                    addLocation(blobLocation, fileName, blobLocation.offset(), BUFFER_SIZE, listeners.acquire());
+                    // footer
+                    addLocation(
+                        blobLocation,
+                        fileName,
+                        blobLocation.offset() + blobLocation.fileLength() - CodecUtil.footerLength(),
+                        CodecUtil.footerLength(),
+                        listeners.acquire()
+                    );
+                }
         }
 
         private void addLocation(BlobLocation location, String fileName, ActionListener<Void> listener) {

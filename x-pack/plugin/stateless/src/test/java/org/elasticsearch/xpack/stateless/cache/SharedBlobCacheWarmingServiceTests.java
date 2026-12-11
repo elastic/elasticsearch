@@ -2653,7 +2653,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             // For each file, verify the expected caching behavior based on shouldPreWarmForIdLookup.
             // When shouldPreWarmForIdLookup:
             // .tip/.bfi: fully cached
-            // `_id`'s .tim: fully cached if `prewarmIdDictionary` and `INDEXING_EARLY` (i.e., before the handoff), else header = 1024
+            // `_id`'s .tim: fully cached if `prewarmIdDictionary`, else header = 1024
             // other .tim/.dvd: header = 1024
             // When disabled:
             // all files: header = 1024 only
@@ -2664,7 +2664,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 boolean shouldBeFullyWarmed = shouldPreWarmForIdLookup
                     && (ext == LuceneFilesExtensions.TIP
                         || ext == LuceneFilesExtensions.BFI
-                        || (prewarmIdDictionary && type == INDEXING_EARLY && fileName.equals(idTermsDictionary)));
+                        || (prewarmIdDictionary && fileName.equals(idTermsDictionary)));
 
                 if (shouldBeFullyWarmed) {
                     // All regions of the file should be cached
@@ -2821,7 +2821,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 assertThat(
                     fileName,
                     cacheFile.tryRead(ByteBuffer.allocate(1), interiorPosition), // returns true if it is cached
-                    equalTo(pewarmIdDictionary && type == INDEXING_EARLY && fileName.equals(idTermsDictionary))
+                    equalTo(pewarmIdDictionary && fileName.equals(idTermsDictionary))
                 );
             }
         }

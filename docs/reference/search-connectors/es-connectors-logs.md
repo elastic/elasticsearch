@@ -4,28 +4,31 @@ mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-logs.html
 ---
 
-# Connector logs [es-connectors-logs]
+# Content crawler logs [es-connectors-logs]
+
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
 
 
-This document describes logs for connectors.
+This document describes logs for content crawlers.
 
 
 ## Enable logs [es-connectors-logs-enable]
 
-### Self-managed connectors [es-connectors-logs-enable-self-managed]
+### Self-managed content crawlers [es-connectors-logs-enable-self-managed]
 
-Note that self-managed deployments and self-managed connector logs are written to `STDOUT`.
+Note that self-managed deployments and self-managed content crawler logs are written to `STDOUT`.
 
-Self-managed connectors have the following logging options:
+Self-managed content crawlers have the following logging options:
 
-* Use the `service.log_level` setting in your connector service configuration file to specify the log level for the service.
+* Use the `service.log_level` setting in your content crawler service configuration file to specify the log level for the service.
 
-    * Enable `elasticsearch.bulk.enable_operations_logging` to log the result of sending documents to Elasticsearch from connectors, for auditing and debugging. This setting depends on the `service.log_level` and will be logged at `DEBUG` level .
+    * Enable `elasticsearch.bulk.enable_operations_logging` to log the result of sending documents to Elasticsearch from content crawlers, for auditing and debugging. This setting depends on the `service.log_level` and will be logged at `DEBUG` level .
 
-* Use the `elasticsearch.log_level` setting to specify the log level for the Elasticsearch *client* used by the connector service.
+* Use the `elasticsearch.log_level` setting to specify the log level for the Elasticsearch *client* used by the content crawler service.
 
 
-## View connector logs [es-connectors-logs-view]
+## View content crawler logs [es-connectors-logs-view]
 
 You can view logs in Kibana.
 

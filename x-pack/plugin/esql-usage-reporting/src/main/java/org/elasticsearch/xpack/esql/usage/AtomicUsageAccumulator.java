@@ -40,22 +40,41 @@ public final class AtomicUsageAccumulator implements UsageAccumulator {
     /** The cell of component {@code c} of outcome {@code o} is {@code o.ordinal() * COMPONENTS + c}. */
     private final AtomicLongArray cells = new AtomicLongArray(OUTCOMES.length * COMPONENTS);
 
+    /**
+     * Everything ever recorded per outcome, in nanoseconds, never reset by a drain: what the metric of the CPU time of this node
+     * reads. It costs the query thread one more atomic addition, and no callback or lock.
+     */
+    private final AtomicLongArray cumulative = new AtomicLongArray(OUTCOMES.length);
+
+    public AtomicUsageAccumulator() {
+        this(UsageReportingMetrics.noop());
+    }
+
+    public AtomicUsageAccumulator(UsageReportingMetrics metrics) {
+        metrics.observeCpuNanos(outcome -> cumulative.get(outcome.ordinal()));
+    }
+
     @Override
     public void record(Outcome outcome, Map<String, Long> metrics) {
         // One small record per completed query: the hot path stays free of locks and I/O, and the key names stay in CpuComponents.
         CpuComponents components = CpuComponents.fromMetrics(metrics);
         int base = outcome.ordinal() * COMPONENTS;
-        add(base + PLANNING, components.planningNanos());
-        add(base + SPLIT_DISCOVERY, components.splitDiscoveryNanos());
-        add(base + EXECUTION, components.executionNanos());
-        add(base + READ, components.readNanos());
+        long total = add(base + PLANNING, components.planningNanos());
+        total += add(base + SPLIT_DISCOVERY, components.splitDiscoveryNanos());
+        total += add(base + EXECUTION, components.executionNanos());
+        total += add(base + READ, components.readNanos());
+        if (total > 0) {
+            cumulative.addAndGet(outcome.ordinal(), total);
+        }
     }
 
     /** A negative value cannot be real CPU time; counting it would lower the bill, so it counts as 0. */
-    private void add(int cell, long nanos) {
+    private long add(int cell, long nanos) {
         if (nanos > 0) {
             cells.addAndGet(cell, nanos);
+            return nanos;
         }
+        return 0;
     }
 
     /**

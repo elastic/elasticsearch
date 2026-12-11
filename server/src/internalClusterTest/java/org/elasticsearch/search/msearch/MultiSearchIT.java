@@ -593,7 +593,6 @@ public class MultiSearchIT extends ESIntegTestCase {
     }
 
     public void testTopLevelSliceParamIsAppliedToAllSubRequests() throws IOException {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         String body = """
             {"index": "index-1" }
             {"query" : {"match" : { "message": "this is a test"}}}
@@ -610,7 +609,6 @@ public class MultiSearchIT extends ESIntegTestCase {
     }
 
     public void testRoutingAndSliceCannotBeMixedAcrossRequestLevels() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         String body = """
             {"_slice": "s1" }
             {"query" : {"match_all" : {}}}
@@ -619,8 +617,7 @@ public class MultiSearchIT extends ESIntegTestCase {
         assertThat(ex.getMessage(), Matchers.is("[routing] and [_slice] cannot be combined in the same _msearch request"));
     }
 
-    public void testSliceEnabledIndexDefaultsToAllAndRejectsRoutingInExecution() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+    public void testSliceEnabledIndexRequiresSliceAndRejectsRoutingInExecution() throws Exception {
         createIndex("slice-enabled", Settings.builder().put("index.slice.enabled", true).put("number_of_shards", 1).build());
         ensureGreen("slice-enabled");
 
@@ -636,7 +633,11 @@ public class MultiSearchIT extends ESIntegTestCase {
         );
         assertResponse(client().multiSearch(request), response -> {
             assertThat(response.getResponses().length, equalTo(2));
-            assertFalse(response.getResponses()[0].isFailure());
+            assertTrue(response.getResponses()[0].isFailure());
+            assertThat(
+                response.getResponses()[0].getFailure().getMessage(),
+                containsString("[_slice] is required when [index.slice.enabled] is true")
+            );
             assertTrue(response.getResponses()[1].isFailure());
             assertThat(
                 response.getResponses()[1].getFailure().getMessage(),
@@ -647,7 +648,6 @@ public class MultiSearchIT extends ESIntegTestCase {
     }
 
     public void testExecutionWithMultipleRoutingAndSliceMetadataOptions() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         createIndex("routing-index", Settings.builder().put("number_of_shards", 1).build());
         createIndex("slice-index", Settings.builder().put("index.slice.enabled", true).put("number_of_shards", 1).build());
         ensureGreen("routing-index", "slice-index");

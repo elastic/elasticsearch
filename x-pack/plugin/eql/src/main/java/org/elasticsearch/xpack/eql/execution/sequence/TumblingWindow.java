@@ -24,6 +24,8 @@ import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.SearchHits;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.sort.SortOrder;
+import org.elasticsearch.xpack.eql.action.EqlClusterShards;
+import org.elasticsearch.xpack.eql.action.EventDocReference;
 import org.elasticsearch.xpack.eql.execution.assembler.BoxedQueryRequest;
 import org.elasticsearch.xpack.eql.execution.assembler.Executable;
 import org.elasticsearch.xpack.eql.execution.assembler.SequenceCriterion;
@@ -56,6 +58,7 @@ import static org.elasticsearch.action.ActionListener.runAfter;
 import static org.elasticsearch.xpack.eql.execution.ExecutionUtils.copySource;
 import static org.elasticsearch.xpack.eql.execution.search.RuntimeUtils.combineFilters;
 import static org.elasticsearch.xpack.eql.util.SearchHitUtils.addShardFailures;
+import static org.elasticsearch.xpack.eql.util.SearchHitUtils.mergeShardFailures;
 import static org.elasticsearch.xpack.eql.util.SearchHitUtils.qualifiedIndex;
 
 /**
@@ -110,6 +113,7 @@ public class TumblingWindow implements Executable {
     private final List<List<Attribute>> listOfKeys;
     private final boolean allowPartialSearchResults;
     private final boolean allowPartialSequenceResults;
+    private final boolean withDocReferences;
     private Map<String, ShardSearchFailure> shardFailures = new HashMap<>();
 
     // flag used for DESC sequences to indicate whether
@@ -154,6 +158,7 @@ public class TumblingWindow implements Executable {
         this.listOfKeys = listOfKeys;
         this.allowPartialSearchResults = allowPartialSearchResults;
         this.allowPartialSequenceResults = allowPartialSequenceResults;
+        this.withDocReferences = client.usesExternalPointInTime();
     }
 
     @Override
@@ -565,6 +570,7 @@ public class TumblingWindow implements Executable {
         log.trace("Querying until stage {}", request);
 
         client.query(request, listener.delegateFailureAndWrap((delegate, r) -> {
+            addShardFailures(shardFailures, client.searchFailures(r));
             List<SearchHit> hits = Arrays.asList(r.getHits().getHits());
 
             log.trace("Found [{}] hits", hits.size());
@@ -596,6 +602,7 @@ public class TumblingWindow implements Executable {
         log.trace("Querying (secondary) stage [{}] {}", criterion.stage(), request);
 
         client.query(request, listener.delegateFailureAndWrap((delegate, r) -> {
+            addShardFailures(shardFailures, client.searchFailures(r));
             List<SearchHit> hits = Arrays.asList(r.getHits().getHits());
 
             // filter hits that are escaping the window (same timestamp but different tiebreaker)
@@ -761,10 +768,22 @@ public class TumblingWindow implements Executable {
         log.trace("Sending payload for [{}] sequences", completed.size());
 
         if (completed.isEmpty() || (allowPartialSequenceResults == false && shardFailures.isEmpty() == false)) {
-            listener.onResponse(new EmptyPayload(Type.SEQUENCE, timeTook(), List.copyOf(shardFailures.values())));
+            List<ShardSearchFailure> failures = mergeShardFailures(shardFailures, client.fetchedShardFailures());
+            listener.onResponse(
+                new EmptyPayload(
+                    Type.SEQUENCE,
+                    timeTook(),
+                    failures,
+                    EqlClusterShards.withSearchFailures(client.clusterShards(), failures, client.pitUnavailableShards())
+                )
+            );
             return;
         }
 
+        if (withDocReferences) {
+            listener.onResponse(sequencesFromReferences(completed));
+            return;
+        }
         // get results through search (to keep using PIT)
         client.fetchHits(hits(completed), ActionListeners.map(listener, listOfHits -> sequencesFromFetch(completed, listOfHits)));
     }
@@ -782,12 +801,33 @@ public class TumblingWindow implements Executable {
             kept,
             keptHits
         );
-        List<ShardSearchFailure> failures = FetchedHits.reportDrops(shardFailures.values(), drops);
-        if (drops.isEmpty() == false && allowPartialSequenceResults == false) {
+        List<ShardSearchFailure> failures = FetchedHits.reportDrops(
+            mergeShardFailures(shardFailures, client.fetchedShardFailures()),
+            drops
+        );
+        List<EqlClusterShards> clusterShards = EqlClusterShards.withSearchFailures(
+            client.clusterShards(),
+            failures,
+            client.pitUnavailableShards()
+        );
+        if (allowPartialSequenceResults == false && failures.isEmpty() == false) {
             FetchedHits.releaseRows(keptHits);
-            return new EmptyPayload(Type.SEQUENCE, timeTook(), failures);
+            return new EmptyPayload(Type.SEQUENCE, timeTook(), failures, clusterShards);
         }
-        return new SequencePayload(kept, addMissingEventPlaceholders(keptHits), false, timeTook(), failures);
+        return new SequencePayload(kept, addMissingEventPlaceholders(keptHits), false, timeTook(), failures, clusterShards);
+    }
+
+    Payload sequencesFromReferences(List<Sequence> completed) {
+        if (criteria.get(matcher.firstPositiveStage).descending()) {
+            Collections.reverse(completed);
+        }
+        List<ShardSearchFailure> failures = mergeShardFailures(shardFailures, client.fetchedShardFailures());
+        List<EqlClusterShards> clusterShards = EqlClusterShards.withSearchFailures(
+            client.clusterShards(),
+            failures,
+            client.pitUnavailableShards()
+        );
+        return new SequencePayload(completed, false, timeTook(), failures, clusterShards);
     }
 
     private List<List<SearchHit>> addMissingEventPlaceholders(List<List<SearchHit>> hitLists) {
@@ -936,9 +976,10 @@ public class TumblingWindow implements Executable {
 
                     SequenceKey k = key(joinKeys);
                     Ordinal o = criterion.ordinal(lastFetchedHit);
+                    EventDocReference docReference = withDocReferences ? EventDocReference.of(lastFetchedHit) : null;
                     return new Tuple<>(
                         new KeyAndOrdinal(k, o),
-                        new HitReference(cache(qualifiedIndex(lastFetchedHit)), lastFetchedHit.getId())
+                        new HitReference(cache(qualifiedIndex(lastFetchedHit)), lastFetchedHit.getId(), docReference)
                     );
                 }
             };

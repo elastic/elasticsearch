@@ -56,7 +56,7 @@ import static org.hamcrest.Matchers.nullValue;
 
 /**
  * Tests how metric data points are rendered into documents. Subclasses build the document through one of the two
- * writers, the XContent based {@link MetricDocumentBuilder} or the columnar {@link OTLPMetricBatchBuilder}, so that both
+ * writers, the XContent based {@link MetricDocumentBuilder} or the columnar {@link OTLPMetricBatchWriter}, so that both
  * are held to the same expectations.
  */
 public abstract class MetricDocumentTestCase extends ESTestCase {

@@ -180,8 +180,17 @@ public final class AsymmetricHashingQuantizer {
     }
 
     /** A newly learned projection, with a new id. */
-    private static TrainedProjection newProjection(float[] wT, int originalDim, int nDims, int trainingSampleSize) {
-        return withW(AshProjectionMatrix.of(wT, originalDim, nDims, UUID.randomUUID(), trainingSampleSize));
+    private static TrainedProjection newProjection(float[] wT, int originalDim, int nDims, int trainingSampleSize, float retainedEnergy) {
+        return withW(AshProjectionMatrix.of(wT, originalDim, nDims, UUID.randomUUID(), trainingSampleSize, retainedEnergy));
+    }
+
+    /**
+     * The fraction of the energy of the second-moment matrix {@code secondMoment} that the subspace spanned by the
+     * orthonormal rows of {@code basisT} retains, see {@link AshProjectionMatrix#retainedEnergy}; 0 if it has none.
+     */
+    private float retainedFraction(float[] secondMoment, float[] basisT, int originalDim, int nDims) {
+        double trace = trace(secondMoment, originalDim);
+        return trace <= 0 ? 0f : (float) (AshUtils.retainedEnergy(secondMoment, basisT, originalDim, nDims, executor) / trace);
     }
 
     /**
@@ -199,6 +208,82 @@ public final class AsymmetricHashingQuantizer {
     /** An existing projection, unchanged, keeping its id and training sample size. */
     static TrainedProjection unchangedProjection(AshProjectionMatrix matrix) {
         return withW(matrix);
+    }
+
+    /** The most vectors of a segment on which {@link #useSharedIfFits} estimates the energy a W retains. */
+    static final int FIT_CHECK_SAMPLE_SIZE = 1024;
+
+    /**
+     * Returns the seeded projection for a segment too small to learn W from; {@code shared} unchanged if, on a sample of
+     * the segment's vectors, it retains at least {@code 1 - tolerance} of its {@link AshProjectionMatrix#retainedEnergy};
+     * and otherwise a W learned as {@link #train} learns it. See {@link AshProjectionMatrix}.
+     */
+    TrainedProjection useSharedIfFits(
+        CheckedIntFunction<float[], IOException> vectors,
+        int count,
+        int originalDim,
+        CheckedIntFunction<float[], IOException> centroids,
+        AshProjectionMatrix shared,
+        double tolerance
+    ) throws IOException {
+        int nDims = nDims(originalDim);
+        shared.requireShape(originalDim, nDims);
+        if (count < nDims * 2) {
+            return seededProjection(originalDim, nDims);
+        }
+        // W unchanged, transposed, as encoding needs it; the check uses that transposed W too
+        TrainedProjection unchanged = unchangedProjection(shared);
+        double retained = sampledRetainedEnergy(vectors, count, centroids, originalDim, unchanged.w(), nDims);
+        boolean fits = retained >= (1 - tolerance) * shared.retainedEnergy();
+        logger.debug(
+            "ASH shared projection check: [{}] retains [{}] of the segment's energy, [{}] of what it retained when learned, [{}]",
+            shared.id(),
+            retained,
+            retained / shared.retainedEnergy(),
+            fits ? "used" : "replaced"
+        );
+        return fits ? unchanged : train(vectors, count, originalDim, centroids);
+    }
+
+    /**
+     * The mean fraction of a segment's vectors, centered by cluster and normalized, that the subspace of W, row-major
+     * {@code (originalDim x nDims)}, retains, on up to {@link #FIT_CHECK_SAMPLE_SIZE} of them; vectors equal to their
+     * centroid are left out, and 1 if all are.
+     */
+    double sampledRetainedEnergy(
+        CheckedIntFunction<float[], IOException> vectors,
+        int count,
+        CheckedIntFunction<float[], IOException> centroids,
+        int originalDim,
+        float[] w,
+        int nDims
+    ) throws IOException {
+        int[] sample = sampleIndices(count, Math.min(count, FIT_CHECK_SAMPLE_SIZE));
+        int blockRows = Math.min(sample.length, SECOND_MOMENT_BLOCK_ROWS);
+        float[] block = new float[blockRows * originalDim];
+        float[] projected = new float[blockRows * nDims];
+        double energy = 0;
+        int directions = 0;
+        for (int start = 0; start < sample.length; start += blockRows) {
+            int rows = 0;
+            for (int i = start; i < Math.min(sample.length, start + blockRows); i++) {
+                int base = rows * originalDim;
+                System.arraycopy(vectors.apply(sample[i]), 0, block, base, originalDim);
+                ESVectorUtil.linearCombination(-1f, centroids.apply(sample[i]), 0, block, base, originalDim); // vector - centroid
+                // a vector equal to its centroid has no direction: l2Normalize leaves it, and returns 0
+                if (ESVectorUtil.l2Normalize(block, base, originalDim) > 0) {
+                    rows++;
+                }
+            }
+            if (rows > 0) {
+                ESVectorUtil.matrixMultiply(block, w, rows, originalDim, nDims, projected, executor);
+                for (int r = 0; r < rows; r++) {
+                    energy += ESVectorUtil.dotProduct(projected, r * nDims, projected, r * nDims, nDims);
+                }
+                directions += rows;
+            }
+        }
+        return directions == 0 ? 1 : energy / directions;
     }
 
     /**
@@ -272,8 +357,10 @@ public final class AsymmetricHashingQuantizer {
         // Only the span of the top nDims eigenvectors matters, so we iterate to a subspace rather than
         // resolving eigenvectors, and then rotate it to spread the variance over the projected coordinates.
         float[] pT = AshUtils.dominantSubspace(secondMoment, originalDim, nDims, seed, executor);
+        // before rotating, which does not change it
+        float retainedEnergy = retainedFraction(secondMoment, pT, originalDim, nDims);
         float[] wT = rotated(pT, vectors, count, centroids, originalDim, nDims, trainingSize);
-        return newProjection(wT, originalDim, nDims, trainingSize);
+        return newProjection(wT, originalDim, nDims, trainingSize, retainedEnergy);
     }
 
     /**
@@ -358,8 +445,9 @@ public final class AsymmetricHashingQuantizer {
 
     /**
      * Returns {@code candidate} unchanged if its subspace retains at least {@code 1 - tolerance} of the energy of the
-     * segment's training sample that the subspace refined from it does, and otherwise a new W learned from the sample, as
-     * {@link #train} learns it. See {@link AshProjectionMatrix} for the reasoning and its limits.
+     * segment's training sample that the subspace refined from it does, and at least {@code 1 - retainedEnergyTolerance}
+     * of the fraction it retained of its own training sample ({@link AshProjectionMatrix#retainedEnergy}); otherwise a new
+     * W learned from the sample, as {@link #train} learns it. See {@link AshProjectionMatrix} for why both.
      */
     TrainedProjection reuseIfFits(
         CheckedIntFunction<float[], IOException> vectors,
@@ -368,7 +456,8 @@ public final class AsymmetricHashingQuantizer {
         CheckedIntFunction<float[], IOException> centroids,
         AshProjectionMatrix candidate,
         int refineIterations,
-        double tolerance
+        double tolerance,
+        double retainedEnergyTolerance
     ) throws IOException {
         Refinement refinement = refine(vectors, count, originalDim, centroids, candidate, refineIterations);
         if (refinement == null) {
@@ -377,12 +466,16 @@ public final class AsymmetricHashingQuantizer {
         int nDims = nDims(originalDim);
         double candidateEnergy = refinement.inheritedEnergy();
         double refinedEnergy = AshUtils.retainedEnergy(refinement.secondMoment(), refinement.refinedT(), originalDim, nDims, executor);
-        boolean fits = candidateEnergy >= (1 - tolerance) * refinedEnergy;
+        double retained = candidateEnergy / trace(refinement.secondMoment(), originalDim);
+        boolean fits = candidateEnergy >= (1 - tolerance) * refinedEnergy
+            && retained >= (1 - retainedEnergyTolerance) * candidate.retainedEnergy();
         logger.debug(
-            "ASH reuse check: candidate [{}] retains [{}] of the refined subspace's energy, [{}]",
+            "ASH reuse check: candidate [{}] retains [{}] of the refined subspace's energy, and [{}] of what it retained when"
+                + " learned, [{}]",
             candidate.id(),
             candidateEnergy / refinedEnergy,
-            fits ? "reused" : "refined"
+            retained / candidate.retainedEnergy(),
+            fits ? "reused" : "replaced"
         );
         return fits
             ? unchangedProjection(candidate)
@@ -440,8 +533,9 @@ public final class AsymmetricHashingQuantizer {
         int originalDim
     ) throws IOException {
         int nDims = nDims(originalDim);
+        float retainedEnergy = retainedFraction(refinement.secondMoment(), refinement.refinedT(), originalDim, nDims);
         float[] wT = rotated(refinement.refinedT(), vectors, count, centroids, originalDim, nDims, refinement.trainingSize());
-        return newProjection(wT, originalDim, nDims, refinement.trainingSize());
+        return newProjection(wT, originalDim, nDims, refinement.trainingSize(), retainedEnergy);
     }
 
     /**

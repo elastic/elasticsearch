@@ -61,10 +61,13 @@ public class GetStreamResultRequest extends UntypedActionRequest {
      * @param offset      first row to return, {@code >= 0}
      * @param maxRows     stop after this many rows, {@code >= 0}, or {@link #NO_LIMIT}. {@code 0} returns the status only.
      * @param maxBytes    stop after about this many bytes of rows, {@code >= 0}, or {@link #NO_LIMIT}. {@code 0} returns the status only.
-     * @param waitTimeout how long to wait for rows when there are none yet. {@code null}, zero or negative means do not wait,
-     *                    as an unset {@code wait_for_completion_timeout} does for the async API. Over REST the only negative value that
-     *                    can be sent is {@code -1}, with or without a unit such as {@code -1s}, because the time parser rejects every other
-     *                    negative duration. Must not exceed {@link #MAX_WAIT_TIMEOUT}.
+     * @param waitTimeout how long to wait for rows when there are none yet.
+     *                    TODO (follow-up): it is validated and carried, but not honored yet: a read does not wait for rows that are not
+     *                     stored yet.
+     *                    {@code null}, zero or negative means do not wait, as an unset {@code wait_for_completion_timeout} does for the
+     *                    async API. Over REST the only negative value that can be sent is {@code -1}, with or without a unit such as
+     *                    {@code -1s}, because the time parser rejects every other negative duration. Must not exceed
+     *                    {@link #MAX_WAIT_TIMEOUT}.
      */
     public GetStreamResultRequest(String streamId, long offset, long maxRows, long maxBytes, TimeValue waitTimeout) {
         this(streamId, offset, maxRows, maxBytes, waitTimeout, null);
@@ -144,7 +147,6 @@ public class GetStreamResultRequest extends UntypedActionRequest {
         return maxBytes != NO_LIMIT;
     }
 
-    /** {@code max_rows=0} or {@code max_bytes=0}: only the status is returned, no pages are read and there is no wait. */
     public boolean statusOnly() {
         return maxRows == 0 || maxBytes == 0;
     }

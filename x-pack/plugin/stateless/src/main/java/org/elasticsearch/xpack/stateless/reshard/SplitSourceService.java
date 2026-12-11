@@ -23,6 +23,7 @@ import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexReshardingMetadata;
 import org.elasticsearch.cluster.metadata.IndexReshardingState;
 import org.elasticsearch.cluster.node.DiscoveryNode;
+import org.elasticsearch.cluster.routing.RecoveryPriority;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
@@ -61,6 +62,7 @@ import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static org.elasticsearch.core.Strings.format;
@@ -470,10 +472,10 @@ public class SplitSourceService {
 
     /**
      * Throttles handoff for offline warming of the search shards, only allow {@link #RESHARD_SPLIT_MAX_CONCURRENT_HANDOFF_PERCENTAGE} of
-     * the split's target shards to be in or preparing for state HANDOFF. This is best-effort and can be exceeded, since shards waiting on
-     * the same cluster state all proceed, a shard stops counting as preparing after its second flush before its target reaches HANDOFF,
-     * and {@link #shardsPreparingForHandoff} is local to each node.
-     * Proceeds after a 1 hour timeout and fails if the task is cancelled.
+     * the split's target shards to be in or preparing for state HANDOFF. Only targets that are active or initializing for the first time
+     * are considered. This is best-effort and can be exceeded, since shards waiting on the same cluster state all proceed, a shard stops
+     * counting as preparing after its second flush before its target reaches HANDOFF, and {@link #shardsPreparingForHandoff} is local to
+     * each node. Proceeds after a 1 hour timeout and fails if the task is cancelled.
      */
     void awaitHandoffSlot(CancellableTask task, ActionListener<Void> listener, ShardId targetShardId) {
         final var threadPool = clusterService.threadPool();
@@ -518,7 +520,26 @@ public class SplitSourceService {
                 .stream()
                 .filter(shardId -> shardId.getIndex().equals(targetShardId.getIndex()))
                 .count();
-            long handoffCount = split.targetStates().filter(s -> s == IndexReshardingState.Split.TargetShardState.HANDOFF).count();
+            // A target in HANDOFF that is recovering again (e.g. after a failure) must not hold a slot since it may be queued behind a
+            // recovery waiting for a slot. Only count targets that are active or initializing for the first time after HANDOFF, which keep
+            // the original recovery priority.
+            var indexRoutingTable = state.routingTable(state.metadata().projectFor(targetShardId.getIndex()).id())
+                .index(targetShardId.getIndex());
+            if (indexRoutingTable == null) {
+                return true;
+            }
+            long handoffCount = IntStream.range(split.shardCountBefore(), split.shardCountAfter())
+                .filter(shardId -> split.getTargetShardState(shardId) == IndexReshardingState.Split.TargetShardState.HANDOFF)
+                .filter(shardId -> {
+                    var shardRoutingTable = indexRoutingTable.shard(shardId);
+                    if (shardRoutingTable == null) {
+                        return false;
+                    }
+                    var primary = shardRoutingTable.primaryShard();
+                    return primary.active()
+                        || (primary.initializing() && primary.recoveryPriority() == RecoveryPriority.UNASSIGNED_RESHARD_SPLIT_TARGET);
+                })
+                .count();
             long maxConcurrentHandoffs = Math.max(1, (long) (totalTargetShards * maxConcurrentHandoffPercentage / 100.0));
             return preHandoffCount + handoffCount < maxConcurrentHandoffs;
         }, TimeValue.timeValueHours(1), logger);
@@ -1018,15 +1039,23 @@ public class SplitSourceService {
                     monitorTargetShardsState();
                 }
                 case State.TargetShardsDone ignored -> {
-                    /// This code already runs on generic thread pool.
-                    /// We use `scheduleUnlessShuttingDown` just to implement a delay.
-                    /// See [RESHARD_SPLIT_DELETE_UNOWNED_GRACE_PERIOD] for the explanation of this delay.
-                    clusterService.threadPool()
-                        .scheduleUnlessShuttingDown(
-                            deleteUnownedDelay,
-                            clusterService.threadPool().generic(),
-                            this::changeStateToReadyForCleanup
-                        );
+                    var currentSplit = getSplit(clusterService.state(), indexShard.shardId().getIndex());
+                    var shardNum = indexShard.shardId().id();
+                    if (currentSplit != null
+                        && currentSplit.sourceStateAtLeast(shardNum, IndexReshardingState.Split.SourceShardState.READY_FOR_CLEANUP)) {
+                        // A previous instance of this shard (e.g. before a relocation) already waited out the grace period.
+                        changeStateToReadyForCleanup();
+                    } else {
+                        /// This code already runs on generic thread pool.
+                        /// We use `scheduleUnlessShuttingDown` just to implement a delay.
+                        /// See [RESHARD_SPLIT_DELETE_UNOWNED_GRACE_PERIOD] for the explanation of this delay.
+                        clusterService.threadPool()
+                            .scheduleUnlessShuttingDown(
+                                deleteUnownedDelay,
+                                clusterService.threadPool().generic(),
+                                this::changeStateToReadyForCleanup
+                            );
+                    }
                 }
                 case State.ReadyForCleanup ignored -> {
                     deleteUnownedData();

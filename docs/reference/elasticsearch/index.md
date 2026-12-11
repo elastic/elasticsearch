@@ -1,3 +1,9 @@
+---
+applies_to:
+  stack: ga
+  serverless: ga
+---
+
 # {{es}}
 
 {{es}} is a distributed search and analytics engine, scalable data store, and vector database built on Apache Lucene. It’s optimized for speed and relevance on production-scale workloads. Use {{es}} to search, index, store, and analyze data of all shapes and sizes in near real time.
@@ -51,7 +57,7 @@ Install, secure, upgrade, monitor, and tune {{es}}.
 Add data to {{es}}, map fields, and manage data over its lifecycle.
 
 - [Adding data to {{es}}](docs-content://manage-data/ingest.md)
-- [Connectors](/reference/search-connectors/index.md)
+- [Content crawlers](/reference/search-connectors/index.md)
 - [Web crawler](https://www.elastic.co/search-labs/blog/elastic-open-crawler-release)
 - [Data streams](docs-content://manage-data/data-store/data-streams.md)
 - [Ingest pipelines](docs-content://manage-data/ingest/transform-enrich/ingest-pipelines.md)

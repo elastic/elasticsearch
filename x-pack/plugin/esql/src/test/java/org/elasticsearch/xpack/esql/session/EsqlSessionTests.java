@@ -113,8 +113,10 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.core.tree.Source.EMPTY;
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.not;
@@ -669,7 +671,6 @@ public class EsqlSessionTests extends ESTestCase {
     }
 
     public void testComputeLookupJoinIndexScopeWhereInSubquery() {
-        assumeTrue("Requires WHERE IN subquery support", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
 
         {
             // LOOKUP JOIN inside IN subquery on a local index
@@ -726,7 +727,6 @@ public class EsqlSessionTests extends ESTestCase {
      * a sibling FROM-union branch nor to an IN subquery used only as a row filter.
      */
     public void testComputeLookupJoinIndexScopeMixedSubqueries() {
-        assumeTrue("Requires WHERE IN subquery support", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
 
         {
             // FROM subquery has a WHERE IN subquery, the LOOKUP JOIN sits AFTER that WHERE inside the same FROM subquery.
@@ -927,7 +927,6 @@ public class EsqlSessionTests extends ESTestCase {
     }
 
     public void testComputeEnrichScopeWhereInSubquery() {
-        assumeTrue("Requires WHERE IN subquery support", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
 
         {
             // ENRICH inside IN subquery on a local index
@@ -995,7 +994,6 @@ public class EsqlSessionTests extends ESTestCase {
      * only as a row filter.
      */
     public void testComputeEnrichScopeMixedSubqueries() {
-        assumeTrue("Requires WHERE IN subquery support", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
 
         {
             // FROM subquery has a WHERE IN subquery, the ENRICH sits AFTER that WHERE inside the same FROM subquery. It reads
@@ -1043,7 +1041,6 @@ public class EsqlSessionTests extends ESTestCase {
 
     public void testComputeLookupJoinIndexScopeEqlSource() {
         assumeTrue("Requires EQL in subqueries", EsqlCapabilities.Cap.EQL_IN_SUBQUERY.isEnabled());
-        assumeTrue("Requires WHERE IN subquery support", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
 
         String local = RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
         for (String eqlPattern : List.of("events", "remote:events")) {
@@ -1094,7 +1091,6 @@ public class EsqlSessionTests extends ESTestCase {
 
     public void testComputeEnrichScopeEqlSource() {
         assumeTrue("Requires EQL in subqueries", EsqlCapabilities.Cap.EQL_IN_SUBQUERY.isEnabled());
-        assumeTrue("Requires WHERE IN subquery support", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
 
         String local = RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
         for (String eqlPattern : List.of("events", "remote:events")) {
@@ -1675,7 +1671,6 @@ public class EsqlSessionTests extends ESTestCase {
     }
 
     public void testEqlPatternConflictsWithATimeSeriesSourceOnItsPatternEvenUnderARequestFilterOrATimeRange() {
-        assumeTrue("Requires subquery with TS source support", EsqlCapabilities.Cap.SUBQUERY_WITH_TS.isEnabled());
         assumeTrue("Requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         LogicalPlan plan = TEST_PARSER.parseQuery(
             randomFrom("FROM (TS p), (EQL p \"any where true\")", "FROM (EQL p \"any where true\"), (TS p)")
@@ -1759,23 +1754,28 @@ public class EsqlSessionTests extends ESTestCase {
     public void testClosedDatasetRefusalFlagsTheQueryAsExternalSource() {
         EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
         AtomicReference<Exception> failure = new AtomicReference<>();
-        ActionListener<String> listener = EsqlSession.markExternalSourceOnClosedRefusal(
+        ActionListener<String> listener = EsqlSession.recordClosedRefusal(
             ActionListener.wrap(r -> fail("no response expected"), failure::set),
+            PROJECT,
             executionInfo
         );
 
-        Exception refusal = new DatasetClosedException("logs");
+        Exception refusal = new DatasetClosedException("sales");
         listener.onFailure(refusal);
 
         assertTrue(executionInfo.externalSource());
+        // only the refused dataset, not the others in the project
+        assertThat(executionInfo.datasets(), contains("sales"));
+        assertThat(executionInfo.dataSources(), contains("s3_main"));
         assertThat(failure.get(), sameInstance(refusal));
     }
 
     public void testOtherFailuresAreNotFlaggedAsExternalSource() {
         EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
         AtomicReference<Exception> failure = new AtomicReference<>();
-        ActionListener<String> listener = EsqlSession.markExternalSourceOnClosedRefusal(
+        ActionListener<String> listener = EsqlSession.recordClosedRefusal(
             ActionListener.wrap(r -> fail("no response expected"), failure::set),
+            ProjectMetadata.builder(ProjectId.DEFAULT).build(),
             executionInfo
         );
 
@@ -1783,6 +1783,7 @@ public class EsqlSessionTests extends ESTestCase {
         listener.onFailure(other);
 
         assertFalse(executionInfo.externalSource());
+        assertThat(executionInfo.datasets(), empty());
         assertThat(failure.get(), sameInstance(other));
     }
 
@@ -1802,7 +1803,11 @@ public class EsqlSessionTests extends ESTestCase {
             }
         };
 
-        ActionListener<String> listener = EsqlSession.markExternalSourceOnClosedRefusal(throwing, executionInfo);
+        ActionListener<String> listener = EsqlSession.recordClosedRefusal(
+            throwing,
+            ProjectMetadata.builder(ProjectId.DEFAULT).build(),
+            executionInfo
+        );
 
         expectThrows(IllegalStateException.class, () -> listener.onResponse("ok"));
         assertThat(failures.get(), equalTo(0));

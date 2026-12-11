@@ -58,9 +58,7 @@ public class TSDBDocValuesFormatSelectorTests extends ESTestCase {
     }
 
     private static List<IndexMode> noStrictColumnar(List<IndexMode> modes) {
-        return modes.stream()
-            .filter(m -> m.isStrictColumnar() == false)
-            .collect(Collectors.toList());
+        return modes.stream().filter(m -> m.isStrictColumnar() == false).collect(Collectors.toList());
     }
 
     public void testES819SelectedAcrossModesWhenSettingDisabled() {

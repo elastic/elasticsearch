@@ -15,18 +15,22 @@ import org.elasticsearch.action.search.ClosePointInTimeRequest;
 import org.elasticsearch.action.search.ClosePointInTimeResponse;
 import org.elasticsearch.action.search.OpenPointInTimeRequest;
 import org.elasticsearch.action.search.OpenPointInTimeResponse;
+import org.elasticsearch.action.search.SearchContextId;
+import org.elasticsearch.action.search.SearchContextIdForNode;
 import org.elasticsearch.action.search.TransportClosePointInTimeAction;
 import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
+import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.TimeValue;
-import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.index.mapper.Uid;
-import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
-import org.elasticsearch.indices.IndicesService;
+import org.elasticsearch.search.SearchService;
+import org.elasticsearch.search.internal.AliasFilter;
+import org.elasticsearch.search.internal.ReaderContext;
+import org.elasticsearch.search.internal.ShardSearchRequest;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -59,8 +63,9 @@ public class ExternalPointInTimeIT extends AbstractEqlIntegTestCase {
         indexDocs(INDICES);
 
         OpenPointInTimeResponse pit = openPointInTime(INDICES);
-        Map<ShardId, Engine.Searcher> searchers = acquireSearchers();
+        Map<ShardId, Engine.Searcher> searchers = new HashMap<>();
         try {
+            acquireSearchers(pit, searchers);
             prepareIndex(INDICES[0]).setId(LATE_DOC)
                 .setSource("@timestamp", BASE_TIMESTAMP + 1_000_000_000L, "event.category", "process", "key", "k0", "value", 0)
                 .get();
@@ -89,8 +94,9 @@ public class ExternalPointInTimeIT extends AbstractEqlIntegTestCase {
         indexDocs(indices);
 
         OpenPointInTimeResponse pit = openPointInTime(indices);
-        Map<ShardId, Engine.Searcher> searchers = acquireSearchers();
+        Map<ShardId, Engine.Searcher> searchers = new HashMap<>();
         try {
+            acquireSearchers(pit, searchers);
             ExternalPointInTime external = new ExternalPointInTime(pit.getPointInTimeId(), id -> {});
             Set<String> searched = new HashSet<>();
             for (String query : queries()) {
@@ -178,8 +184,9 @@ public class ExternalPointInTimeIT extends AbstractEqlIntegTestCase {
         refresh(index);
 
         OpenPointInTimeResponse pit = openPointInTime(index);
-        Map<ShardId, Engine.Searcher> searchers = acquireSearchers();
+        Map<ShardId, Engine.Searcher> searchers = new HashMap<>();
         try {
+            acquireSearchers(pit, searchers);
             ExternalPointInTime external = new ExternalPointInTime(pit.getPointInTimeId(), id -> {});
             for (String query : List.of(
                 "sequence [any where value == 0] [any where value == 1]",
@@ -213,10 +220,7 @@ public class ExternalPointInTimeIT extends AbstractEqlIntegTestCase {
             assertAcked(
                 indicesAdmin().prepareCreate(index)
                     .setSettings(
-                        Settings.builder()
-                            .put("index.number_of_shards", randomIntBetween(1, 3))
-                            .put("index.number_of_replicas", 0)
-                            .put("index.merge.policy.segments_per_tier", 100)
+                        Settings.builder().put("index.number_of_shards", randomIntBetween(1, 3)).put("index.number_of_replicas", 0)
                     )
                     .setMapping("@timestamp", "type=date", "event.category", "type=keyword", "key", "type=keyword", "value", "type=long")
             );
@@ -290,15 +294,16 @@ public class ExternalPointInTimeIT extends AbstractEqlIntegTestCase {
         assertThat(event.id(), reference.doc(), equalTo(topDocs.scoreDocs[0].doc));
     }
 
-    private Map<ShardId, Engine.Searcher> acquireSearchers() {
-        Map<ShardId, Engine.Searcher> searchers = new HashMap<>();
-        for (IndicesService indices : internalCluster().getDataNodeInstances(IndicesService.class)) {
-            for (IndexService indexService : indices) {
-                for (IndexShard shard : indexService) {
-                    searchers.put(shard.shardId(), shard.acquireSearcher("test"));
-                }
-            }
+    // the point in time's own readers: a merge after it opened renumbers the doc ids that a live searcher sees
+    private void acquireSearchers(OpenPointInTimeResponse pit, Map<ShardId, Engine.Searcher> searchers) {
+        SearchContextId id = SearchContextId.decode(writableRegistry(), pit.getPointInTimeId());
+        DiscoveryNodes nodes = internalCluster().clusterService().state().nodes();
+        for (Map.Entry<ShardId, SearchContextIdForNode> shard : id.shards().entrySet()) {
+            String node = nodes.get(shard.getValue().getNode()).getName();
+            SearchService searchService = internalCluster().getInstance(SearchService.class, node);
+            ShardSearchRequest request = new ShardSearchRequest(shard.getKey(), System.currentTimeMillis(), AliasFilter.EMPTY);
+            ReaderContext reader = searchService.findReaderContext(shard.getValue().getSearchContextId(), request, shard.getKey());
+            searchers.put(shard.getKey(), reader.acquireSearcher("test"));
         }
-        return searchers;
     }
 }

@@ -191,8 +191,7 @@ public class DedicatedClusterSnapshotRestoreIT extends AbstractSnapshotIntegTest
             .cluster()
             .prepareDeleteSnapshot(TEST_REQUEST_TIMEOUT, "test-repo", "test-snap")
             .execute();
-        // Make sure that abort makes some progress
-        Thread.sleep(100);
+        awaitNDeletionsInProgress(1);
         unblockNode("test-repo", blockedNode);
         logger.info("--> stopping node [{}]", blockedNode);
         stopNode(blockedNode);
@@ -203,21 +202,10 @@ public class DedicatedClusterSnapshotRestoreIT extends AbstractSnapshotIntegTest
             // completely stopping. In this case the retried delete snapshot operation on the new master can fail
             // with SnapshotMissingException
         } catch (RepositoryException ex) {
-            // The stopped node was the master, which fails pending deletes on master failover. Retry the delete on the new master.
+            // The stopped node was the master, which fails pending deletes on master failover. The new master completes the delete.
             assertThat(ExceptionsHelper.unwrap(ex, NotMasterException.class), instanceOf(NotMasterException.class));
-            assertBusy(() -> {
-                try {
-                    assertAcked(clusterAdmin().prepareDeleteSnapshot(TEST_REQUEST_TIMEOUT, "test-repo", "test-snap").get());
-                } catch (SnapshotMissingException e) {
-                    // The original delete already completed
-                } catch (RepositoryException e) {
-                    if (ExceptionsHelper.unwrap(e, NotMasterException.class) == null) {
-                        throw e;
-                    }
-                    throw new AssertionError("delete failed on master failover, retrying", e);
-                }
-            });
         }
+        awaitNoMoreRunningOperations();
 
         logger.info("--> making sure that snapshot no longer exists");
         expectThrows(

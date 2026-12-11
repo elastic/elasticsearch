@@ -25,6 +25,8 @@ import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
 import org.elasticsearch.plugins.ShutdownAwarePlugin;
 import org.elasticsearch.tasks.Task;
+import org.elasticsearch.telemetry.Measurement;
+import org.elasticsearch.telemetry.TestTelemetryPlugin;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.test.transport.MockTransportService;
@@ -54,7 +56,9 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItemInArray;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
@@ -84,6 +88,9 @@ public class EsqlNodeShutdownIT extends AbstractPausableIntegTestCase {
      */
     private static final TimeValue HELD_SEND_TIMEOUT = TimeValue.timeValueMinutes(3);
 
+    private static final String REFUSED_SHARD_BOUND_OPENS = "es.esql.shutdown.shard_bound.opens.refused.total";
+    private static final String DRAIN_DURATION = "es.esql.shutdown.drain.duration.histogram";
+
     private String coordinator;
     private String dataNode;
 
@@ -92,6 +99,7 @@ public class EsqlNodeShutdownIT extends AbstractPausableIntegTestCase {
         List<Class<? extends Plugin>> plugins = new ArrayList<>(super.nodePlugins());
         plugins.add(EsqlAsyncActionIT.LocalStateEsqlAsync.class);
         plugins.add(MockTransportService.TestPlugin.class);
+        plugins.add(TestTelemetryPlugin.class);
         return plugins;
     }
 
@@ -201,6 +209,49 @@ public class EsqlNodeShutdownIT extends AbstractPausableIntegTestCase {
     }
 
     /**
+     * A drain records its duration once it completes: once after it waited for an exchange, also when a second shutdown service drains
+     * the node again, and once after a drain with nothing to wait for, which completes before the plugin subscribes to it.
+     */
+    public void testDrainDurationIsRecorded() throws Exception {
+        CountDownLatch openAdmitted = new CountDownLatch(1);
+        SubscribableListener<Void> releaseOpenReply = new SubscribableListener<>();
+        EsqlUnclaimedExchangeSinkIT.holdReplies(
+            List.of(MockTransportService.getInstance(dataNode)),
+            ExchangeService.OPEN_EXCHANGE_ACTION_NAME,
+            openAdmitted,
+            releaseOpenReply
+        );
+        try {
+            ActionFuture<EsqlQueryResponse> query = startQuery();
+            safeAwait(openAdmitted);
+
+            PlainActionFuture<Void> shutdown = prepareForShutdownAsync(shutdownServiceWithReadyHandler(dataNode), dataNode);
+            ExchangeService exchangeService = internalCluster().getInstance(ExchangeService.class, dataNode);
+            assertBusy(() -> assertTrue(exchangeService.isAdmissionClosed()));
+            expectThrows(TimeoutException.class, () -> shutdown.get(1, TimeUnit.SECONDS));
+            assertThat("not recorded before the drain completes", drainDurations(dataNode), empty());
+
+            releaseOpenReply.onResponse(null);
+            scriptPermits.release(numberOfDocs());
+            assertQueryResult(query);
+            safeGet(shutdown);
+        } finally {
+            releaseOpenReply.onResponse(null);
+        }
+        List<Measurement> waited = drainDurations(dataNode);
+        assertThat(waited, hasSize(1));
+        // the drain waited for at least the second above, far more than a step of the cached clock
+        assertThat(waited.getFirst().getDouble(), greaterThan(0.0));
+
+        safeGet(prepareForShutdownAsync(shutdownServiceWithReadyHandler(dataNode), dataNode));
+        assertThat("a second drain records nothing", drainDurations(dataNode), hasSize(1));
+
+        // nothing was opened on the coordinator, so its drain completes at the cutoff
+        safeGet(prepareForShutdownAsync(shutdownServiceWithReadyHandler(coordinator), coordinator));
+        assertThat(drainDurations(coordinator), hasSize(1));
+    }
+
+    /**
      * With {@code esql.shutdown.admission_gate.enabled} turned off on the running cluster, a node that shuts down keeps admitting
      * exchanges and does not wait for those it admitted: its shutdown is prepared while an open is held, and a query that comes
      * afterwards still opens its exchange there.
@@ -225,6 +276,7 @@ public class EsqlNodeShutdownIT extends AbstractPausableIntegTestCase {
             safeGet(prepareForShutdownAsync(shutdownServiceWithReadyHandler(dataNode), dataNode));
             assertFalse(exchangeService.isAdmissionClosed());
             assertFalse("the exchange was not waited for", exchangeService.isEmpty());
+            assertThat("there was no drain to time", drainDurations(dataNode), empty());
 
             releaseOpenReply.onResponse(null);
             scriptPermits.release(numberOfDocs());
@@ -319,6 +371,7 @@ public class EsqlNodeShutdownIT extends AbstractPausableIntegTestCase {
             assertThat(getValuesList(response), equalTo(List.of(List.of((long) numberOfDocs()))));
         }
         assertThat(opensOnDataNode.get(), equalTo(refuse ? 1 : 0));
+        assertThat(refusedShardBoundOpens(dataNode), equalTo(refuse ? 1L : 0L));
         assertThat(opensOnReplacement.get(), equalTo(1));
         assertThat("no data node request reaches the node the shard left", dataRequestsOnDataNode.get(), equalTo(0));
         assertTrue("an open that was refused or not sent leaves no sink", dataNodeExchanges.isEmpty());
@@ -595,6 +648,25 @@ public class EsqlNodeShutdownIT extends AbstractPausableIntegTestCase {
                 && index.allShards()
                     .allMatch(shard -> shard.primaryShard().started() && movedToId.equals(shard.primaryShard().currentNodeId()));
         });
+    }
+
+    private static TestTelemetryPlugin telemetry(String nodeName) {
+        TestTelemetryPlugin telemetry = internalCluster().getInstance(PluginsService.class, nodeName)
+            .filterPlugins(TestTelemetryPlugin.class)
+            .findFirst()
+            .orElseThrow();
+        telemetry.collect();
+        return telemetry;
+    }
+
+    private static long refusedShardBoundOpens(String nodeName) {
+        List<Measurement> measurements = telemetry(nodeName).getLongAsyncCounterMeasurement(REFUSED_SHARD_BOUND_OPENS);
+        assertFalse("the counter is registered", measurements.isEmpty());
+        return measurements.getLast().getLong();
+    }
+
+    private static List<Measurement> drainDurations(String nodeName) {
+        return telemetry(nodeName).getDoubleHistogramMeasurement(DRAIN_DURATION);
     }
 
     private static AtomicInteger countOpens(String nodeName) {

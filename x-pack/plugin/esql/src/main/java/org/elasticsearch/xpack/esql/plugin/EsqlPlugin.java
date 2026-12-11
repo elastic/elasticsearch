@@ -321,7 +321,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
 
     /**
      * Whether a node that shuts down gracefully stops admitting the exchanges of new shard-bound data node work once its shards can be
-     * served elsewhere, and of new work over external splits, and waits for those it admitted, see {@link #startDrainOnShutdown()}.
+     * served elsewhere, and of new work over external splits, and waits for those it admitted, as well as for the cross-cluster
+     * exchanges it admitted before then, see {@link #startDrainOnShutdown()}.
      * Read when the drain starts; changing it later has no effect on a drain in progress. Set to false, the node refuses nothing and
      * does not drain: it only waits for its awaited tasks. An escape hatch for operators.
      */
@@ -457,6 +458,10 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
     private final SetOnce<StreamMetrics> streamMetrics = new SetOnce<>();
     /** Set by {@link #createComponents}; closes its admission in {@link #startDrainOnShutdown()}. */
     private final SetOnce<ExchangeService> exchangeService = new SetOnce<>();
+    /** Set by {@link #createComponents}; records the duration of the drain in {@link #startDrainOnShutdown()}. */
+    private final SetOnce<ShutdownAdmissionMetrics> shutdownAdmissionMetrics = new SetOnce<>();
+    /** The listener the first {@link #startDrainOnShutdown()} that closed admission returned, returned again by any later call. */
+    private SubscribableListener<Void> drain; // guarded by this
     /** The current value of {@link #SHUTDOWN_ADMISSION_GATE_ENABLED}, read by {@link #startDrainOnShutdown()}. */
     private volatile boolean shutdownAdmissionGateEnabled = true;
 
@@ -752,7 +757,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 blockFactoryProvider.blockFactory()
             )
         );
-        new ShutdownAdmissionMetrics(services.telemetryProvider().getMeterRegistry(), exchangeService.get());
+        shutdownAdmissionMetrics.set(new ShutdownAdmissionMetrics(services.telemetryProvider().getMeterRegistry(), exchangeService.get()));
         return List.of(
             new PlanExecutor(
                 new IndexResolver(services.client(), flattenedDataTypeEnabled::get),
@@ -960,7 +965,9 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
      *     <li>on the coordinator, the async query tasks, which outlive the HTTP request that started them and only complete once the
      *     result is stored;</li>
      *     <li>on the nodes holding the queried shards, the data node tasks;</li>
-     *     <li>on the node of a remote cluster that a cross-cluster query enters through, the cluster tasks;</li>
+     *     <li>on the node of a remote cluster that a cross-cluster query enters through, the cluster tasks, and the field resolution
+     *     tasks, which are how the planning of the query reaches that cluster. On the coordinator the field resolution runs within the
+     *     planning of a query whose HTTP request or async task is waited for already, so the name adds nothing there;</li>
      *     <li>on the nodes holding the lookup or enrich shards, the lookup tasks.</li>
      * </ul>
      * The compute and exchange tasks are not listed: they only run while one of the above is still running, since those tasks wait
@@ -974,6 +981,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             EsqlQueryAction.NAME + AsyncTaskManagementService.ASYNC_ACTION_SUFFIX,
             ComputeService.DATA_ACTION_NAME,
             ComputeService.CLUSTER_ACTION_NAME,
+            EsqlResolveFieldsAction.NAME,
             EnrichLookupService.LOOKUP_ACTION_NAME,
             LookupFromIndexService.LOOKUP_ACTION_NAME
         );
@@ -985,25 +993,41 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
      * follows; until the latter arrives no task represents it, so {@link #getActionsToAwaitOnShutdown()} alone could close the node in
      * between. A coordinator whose open is refused resolves the shards again and retries them on another node, or hands the external
      * splits to another worker. Any data node request that is
-     * still running when the exchanges have finished is covered by the task wait that follows. Exchanges opened without a kind are
-     * still admitted and not waited for.
+     * still running when the exchanges have finished is covered by the task wait that follows. The drain also waits for the
+     * exchanges a remote coordinator opened here for a cross-cluster query before the cutoff; those opened after it are still
+     * admitted, and not waited for, as are exchanges opened without a kind.
      * <p>
      * No deadline is passed in: with {@code node.maximum_shutdown_grace_period} set the server stops waiting for the drain at its
      * deadline, and with the default there is none. The exchanges end by themselves, at the latest through the inactive-sink reaper.
      * <p>
+     * Once the drain completes it is logged and its duration recorded, see {@link ShutdownAdmissionMetrics}. A failure to do either
+     * fails the returned listener, which the server takes as a completed drain. A later call returns the same listener, and logs and
+     * records nothing more.
+     * <p>
      * With {@link #SHUTDOWN_ADMISSION_GATE_ENABLED} set to false, admission stays open and there is nothing to wait for here.
      */
     @Override
-    public SubscribableListener<Void> startDrainOnShutdown() {
+    public synchronized SubscribableListener<Void> startDrainOnShutdown() {
         ExchangeService service = exchangeService.get();
         if (service == null) {
             return SubscribableListener.nullSuccess();
+        }
+        if (drain != null) {
+            return drain;
         }
         if (shutdownAdmissionGateEnabled == false) {
             logger.info("still admitting new exchanges while shutting down, as [{}] is [false]", SHUTDOWN_ADMISSION_GATE_ENABLED.getKey());
             return SubscribableListener.nullSuccess();
         }
-        return service.closeAdmission();
+        drain = service.closeAdmission().andThenAccept(summary -> {
+            logger.info(
+                "all [{}] exchanges admitted before the cutoff finished, after [{}]",
+                summary.admittedAtCutoff(),
+                summary.duration()
+            );
+            shutdownAdmissionMetrics.get().recordDrainDuration(summary.duration());
+        });
+        return drain;
     }
 
     @Override

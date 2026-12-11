@@ -92,6 +92,7 @@ public final class ExchangeService extends AbstractLifecycleComponent {
 
     static final TransportVersion ESQL_OPEN_EXCHANGE_KIND = TransportVersion.fromName("esql_open_exchange_kind");
     static final TransportVersion ESQL_OPEN_EXCHANGE_DATA_FEDERATION = TransportVersion.fromName("esql_open_exchange_data_federation");
+    static final TransportVersion ESQL_OPEN_EXCHANGE_CROSS_CLUSTER = TransportVersion.fromName("esql_open_exchange_cross_cluster");
 
     /**
      * What a peer opens an exchange for. A draining node admits, records or refuses an open by its kind, see
@@ -102,7 +103,12 @@ public final class ExchangeService extends AbstractLifecycleComponent {
         /** A data node leg over shards. Its sender resolves the shards again when the open is refused. */
         SHARD_BOUND(ESQL_OPEN_EXCHANGE_KIND),
         /** A worker leg over external splits. Its sender hands the splits to another worker when the open is refused. */
-        DATA_FEDERATION(ESQL_OPEN_EXCHANGE_DATA_FEDERATION);
+        DATA_FEDERATION(ESQL_OPEN_EXCHANGE_DATA_FEDERATION),
+        /**
+         * The entry of a cross-cluster query into a remote cluster. Recorded, and so waited for, when admitted before the cutoff; never
+         * refused, and admitted without a record after the cutoff.
+         */
+        CROSS_CLUSTER(ESQL_OPEN_EXCHANGE_CROSS_CLUSTER);
 
         /** The transport version a node reads this constant from. */
         private final TransportVersion since;
@@ -111,6 +117,15 @@ public final class ExchangeService extends AbstractLifecycleComponent {
             this.since = since;
         }
     }
+
+    /**
+     * What a completed drain of {@link #closeAdmission()} waited for.
+     *
+     * @param admittedAtCutoff how many admitted exchanges were outstanding when admission was closed
+     * @param duration         the time from the cutoff until the last of them finished, measured by the cached clock of the thread pool,
+     *                         see {@link ThreadPool#relativeTimeInNanos()}: zero when there was nothing to wait for
+     */
+    public record DrainSummary(int admittedAtCutoff, TimeValue duration) {}
 
     private final ThreadPool threadPool;
     private final Executor executor;
@@ -148,17 +163,23 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     /** Set once by {@link #closeAdmission()}, and never cleared: the node is shutting down. */
     private boolean admissionClosed; // guarded by admissionMutex
     /**
-     * The exchanges admitted through an open with a kind that are not over yet. An exchange stays here while its sink is registered
-     * and, after that, until the abort of the sink has returned, see {@link #finishSinkHandler}.
+     * The exchanges admitted through an open with a kind before the cutoff that are not over yet. An exchange stays here while its sink
+     * is registered and, after that, until the abort of the sink has returned, see {@link #finishSinkHandler}.
      */
     private final Set<String> admittedExchanges = new HashSet<>(); // guarded by admissionMutex
+    /** The {@link OpenKind#SHARD_BOUND shard-bound} opens refused since admission was closed. */
+    private final LongAdder refusedShardBoundOpens = new LongAdder();
     /** The {@link OpenKind#DATA_FEDERATION data federation} opens refused since admission was closed. */
     private final LongAdder refusedDataFederationOpens = new LongAdder();
+    /** When admission was closed, in {@link ThreadPool#relativeTimeInNanos()}. */
+    private long admissionClosedNanos; // guarded by admissionMutex
+    /** How many exchanges of {@link #admittedExchanges} were outstanding when admission was closed. */
+    private int admittedAtCutoff; // guarded by admissionMutex
     /**
      * Completes once admission is closed and every exchange in {@link #admittedExchanges} has been removed. It is completed
      * by the call that closes admission if there is nothing to wait for then, and otherwise by the finisher of the last exchange.
      */
-    private final SubscribableListener<Void> admittedExchangesFinished = new SubscribableListener<>();
+    private final SubscribableListener<DrainSummary> admittedExchangesFinished = new SubscribableListener<>();
     /**
      * The exchanges admitted through an open with a kind that their opener has not claimed yet, by the channel the open came over. An
      * exchange is claimed once a page fetch for it arrives or the compute request resolves its sink, see {@link #claimSinkHandler}:
@@ -371,21 +392,26 @@ public final class ExchangeService extends AbstractLifecycleComponent {
             }
             if (lastAdmittedExchange) {
                 logger.debug("all admitted exchanges finished after admission was closed");
-                completeDrain();
+                completeDrain(threadPool.relativeTimeInNanos());
             }
         }
     }
 
-    private void completeDrain() {
+    private void completeDrain(long endNanos) {
         assert admittedExchangesFinished.isDone() == false : "the drain is completed once";
-        admittedExchangesFinished.onResponse(null);
+        final DrainSummary summary;
+        synchronized (admissionMutex) {
+            summary = new DrainSummary(admittedAtCutoff, TimeValue.timeValueNanos(endNanos - admissionClosedNanos));
+        }
+        admittedExchangesFinished.onResponse(summary);
     }
 
     /**
-     * Creates the sink of an exchange that a peer opens, unless admission has been closed by {@link #closeAdmission()} and the open has
-     * a kind. An open of either kind is recorded until its sink is removed, so that the drain waits for it. An open without a kind,
-     * from a node that predates the kind, for work that has none, or that a node sends to itself, is always admitted and not
-     * recorded.
+     * Creates the sink of an exchange that a peer opens, unless admission has been closed by {@link #closeAdmission()} and the open is
+     * shard-bound or data federation: those are refused after the cutoff. Every open with a kind that is admitted before the cutoff is
+     * recorded until its sink is removed, so that the drain waits for it. A cross-cluster open is never refused: after the cutoff it is
+     * admitted and not recorded. An open without a kind, from a node that predates the kind, for work that has none, or that a node
+     * sends to itself, is always admitted and not recorded.
      *
      * @return {@code false} if the open was refused, in which case no sink was created
      */
@@ -396,8 +422,10 @@ public final class ExchangeService extends AbstractLifecycleComponent {
                 // the check, the sink and the record are one step: see admissionMutex
                 synchronized (admissionMutex) {
                     if (admissionClosed) {
-                        if (kind == OpenKind.DATA_FEDERATION) {
-                            refusedDataFederationOpens.increment();
+                        switch (kind) {
+                            case SHARD_BOUND -> refusedShardBoundOpens.increment();
+                            case DATA_FEDERATION -> refusedDataFederationOpens.increment();
+                            case CROSS_CLUSTER -> throw new AssertionError(kind);
                         }
                         return false;
                     }
@@ -405,29 +433,44 @@ public final class ExchangeService extends AbstractLifecycleComponent {
                     admittedExchanges.add(exchangeId);
                 }
             }
+            case CROSS_CLUSTER -> {
+                synchronized (admissionMutex) {
+                    createSinkHandler(exchangeId, maxBufferSize);
+                    if (admissionClosed == false) {
+                        admittedExchanges.add(exchangeId);
+                    }
+                }
+            }
         }
         return true;
     }
 
     /**
-     * Stops admitting exchanges opened with a kind, and returns a listener that completes once all of those admitted so far are
-     * over. Called when the node shuts down gracefully, once its shards can be served elsewhere; admission
+     * Stops admitting shard-bound and data federation exchanges, and returns a listener that completes once all exchanges admitted
+     * with a kind so far are over. Called when the node shuts down gracefully, once its shards can be served elsewhere; admission
      * is not reopened. The exchanges are removed when their compute finishes, when the coordinator finishes them early, or, for one
      * that is never claimed, when the connection of its opener closes, see {@link #watchUnclaimedOpen}, and at the latest by the
      * inactive-sink reaper, so the listener always completes eventually. An exchange whose sink is being aborted when this is called
-     * is still waited for.
+     * is still waited for. The listener completes with a {@link DrainSummary}, and never fails.
      * <p>
-     * Opens without a kind are still admitted and are not waited for, see {@link #admitOpen}. Repeated calls return the same
-     * listener and change nothing.
+     * A cross-cluster exchange admitted before the cutoff holds the drain for as long as its compute runs, as its cluster task would
+     * hold the task wait anyway. Cross-cluster opens and opens without a kind are still admitted after it and are not waited for,
+     * see {@link #admitOpen}. Repeated calls return the same listener and change nothing.
      */
-    public SubscribableListener<Void> closeAdmission() {
+    public SubscribableListener<DrainSummary> closeAdmission() {
         final boolean firstCall;
         final int outstanding;
+        final long cutoffNanos;
         final List<String> outstandingIds;
         synchronized (admissionMutex) {
             firstCall = admissionClosed == false;
+            if (firstCall) {
+                admissionClosedNanos = threadPool.relativeTimeInNanos();
+                admittedAtCutoff = admittedExchanges.size();
+            }
             admissionClosed = true;
-            outstanding = admittedExchanges.size();
+            outstanding = admittedAtCutoff;
+            cutoffNanos = admissionClosedNanos;
             // names what a drain that does not end waits for
             outstandingIds = firstCall && logger.isDebugEnabled() ? List.copyOf(admittedExchanges) : List.of();
         }
@@ -435,11 +478,20 @@ public final class ExchangeService extends AbstractLifecycleComponent {
             logger.info("stopped admitting new exchanges, waiting for [{}] admitted exchanges to finish", outstanding);
             logger.debug("admitted exchanges to wait for: {}", outstandingIds);
             if (outstanding == 0) {
-                // Later calls leave the completion to the finisher of the last exchange, which may still be at it.
-                completeDrain();
+                // Later calls leave the completion to the finisher of the last exchange, which may still be at it. The cutoff is
+                // the end too: nothing was waited for.
+                completeDrain(cutoffNanos);
             }
         }
         return admittedExchangesFinished;
+    }
+
+    /**
+     * How many {@link OpenKind#SHARD_BOUND shard-bound} opens this node refused because admission was closed, including those it sent
+     * to itself.
+     */
+    public long refusedShardBoundOpens() {
+        return refusedShardBoundOpens.sum();
     }
 
     /**
@@ -477,7 +529,7 @@ public final class ExchangeService extends AbstractLifecycleComponent {
      * Opens a remote sink handler on the remote node for the given session ID.
      *
      * @param kind what the exchange is opened for, which is what a remote node that is shutting down goes by, see
-     *             {@link #closeAdmission()}. It refuses an open with a kind: the listener then fails with a
+     *             {@link #closeAdmission()}. It refuses a shard-bound or data federation open: the listener then fails with a
      *             {@link NodeClosedException} from the remote node. A kind is not sent to a node that predates it, which admits
      *             the open.
      */
@@ -613,10 +665,10 @@ public final class ExchangeService extends AbstractLifecycleComponent {
      * Has the exchange just admitted through an open with a kind removed if the channel the open came over closes before the
      * exchange is {@link #unclaimedOpens claimed}. The opener sends every request for an exchange over the connection it opened it
      * on, and a connection closes all its channels when one of them closes. So it cannot use the exchange any more, whether or not
-     * the reply to its open reached it: it moves the work to another node, and the sink left here would hold a
-     * {@link #closeAdmission() drain} until the reaper removes it.
+     * the reply to its open reached it: it moves the work to another node or gives it up, and the sink left here would
+     * stay, and hold a {@link #closeAdmission() drain} if it was recorded, until the reaper removes it.
      * <p>
-     * Not for an open without a kind, which no drain waits for. An open that a node sends to itself comes over no channel that
+     * Not for an open without a kind, which is never recorded. An open that a node sends to itself comes over no channel that
      * could close.
      */
     private void watchUnclaimedOpen(String exchangeId, TransportChannel channel) {

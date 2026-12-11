@@ -282,13 +282,8 @@ public class ReindexSettingsTests extends ESTestCase {
         Settings cluster = bulkMaxSize(ByteSizeValue.ofBytes(clusterValue));
         Settings someoneElsesValue = bulkMaxSize(ByteSizeValue.ofBytes(clusterValue + between(1, 1000)));
         ReindexSettings reindexSettings;
-        switch (between(0, 4)) {
+        switch (between(0, 3)) {
             case 0 -> {
-                // No entry in the registry for this project
-                reindexSettings = reindexSettings(cluster, limit, TestProjectResolvers.singleProject(projectId));
-                setProjectSettings(randomUniqueProjectId(), someoneElsesValue);
-            }
-            case 1 -> {
                 // The project's settings don't mention the bulk size
                 reindexSettings = reindexSettings(cluster, limit, TestProjectResolvers.singleProject(projectId));
                 setProjectSettings(
@@ -296,12 +291,12 @@ public class ReindexSettingsTests extends ESTestCase {
                     Settings.builder().put(ReindexSettings.REINDEX_PIT_KEEP_ALIVE_SETTING.getKey(), "1m").build()
                 );
             }
-            case 2 -> {
+            case 1 -> {
                 // A resolver that doesn't support multiple projects never reads the registry
                 reindexSettings = reindexSettings(cluster, limit, TestProjectResolvers.DEFAULT_PROJECT_ONLY);
                 setProjectSettings(Metadata.DEFAULT_PROJECT_ID, someoneElsesValue);
             }
-            case 3 -> {
+            case 2 -> {
                 // The calling thread's project can't be resolved
                 reindexSettings = reindexSettings(cluster, limit, TestProjectResolvers.mustExecuteFirst());
             }

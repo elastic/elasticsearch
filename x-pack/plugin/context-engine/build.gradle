@@ -23,6 +23,8 @@ dependencies {
   compileOnly project(path: xpackModule('core'))
   testImplementation(testArtifact(project(xpackModule('core'))))
   clusterModules project(':modules:data-streams')
+  // The security index of the recall tests' native users and roles needs the pattern_capture filter
+  clusterModules project(':modules:analysis-common')
   // Required to support semantic_text fields in defined templates
   clusterModules project(xpackModule('inference'))
   // Recall ranks session memories with the RRF retriever
@@ -32,7 +34,7 @@ dependencies {
 
 restResources {
   restApi {
-    include '_common', 'bulk', 'cluster', 'context_engine', 'indices', 'index', 'inference', 'search'
+    include '_common', 'bulk', 'cluster', 'context_engine', 'indices', 'index', 'inference', 'search', 'security'
   }
 }
 

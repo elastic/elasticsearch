@@ -27,6 +27,7 @@ public class ContextEngineRestIT extends ESClientYamlSuiteTestCase {
     public static ElasticsearchCluster cluster = ElasticsearchCluster.local()
         .module("x-pack-context-engine")
         .module("data-streams")
+        .module("analysis-common")
         .module("x-pack-inference")
         .module("rank-rrf")
         .plugin("inference-service-test")

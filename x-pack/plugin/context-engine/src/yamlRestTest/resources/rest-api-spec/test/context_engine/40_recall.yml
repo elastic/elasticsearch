@@ -442,6 +442,7 @@ teardown:
               content: "Deploy freeze date?"
 
   - do:
+      headers: { es-secondary-authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA==" }
       context_engine.recall:
         body:
           space: "recall-space"
@@ -468,6 +469,7 @@ teardown:
   - match: { results.3.content: "The deploy freeze is one week long. It starts on Thursday." }
 
   - do:
+      headers: { es-secondary-authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA==" }
       context_engine.recall:
         body:
           space: "recall-space"
@@ -480,6 +482,7 @@ teardown:
   - match: { results.1.source: "ai_index:notes" }
 
   - do:
+      headers: { es-secondary-authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA==" }
       context_engine.recall:
         body:
           space: "recall-space"
@@ -491,6 +494,7 @@ teardown:
   - match: { results.0.id: "ki-1" }
 
   - do:
+      headers: { es-secondary-authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA==" }
       context_engine.recall:
         body:
           space: "recall-space"

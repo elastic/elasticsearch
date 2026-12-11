@@ -36,9 +36,9 @@ public class TransportRecallActionTests extends ESTestCase {
         Map<String, Object> ki = new HashMap<>(Map.of("id", "ki-1", "content", "Runbook", "updated_at", "2026-11-15T00:00:00.000Z"));
         ki.put("attributes", Map.of("team", "ops"));
         List<Hit> hits = List.of(
-            new Hit("ai-index-idx-ops", "doc-ki", ki),
-            new Hit(EVENTS_INDEX, "doc-e", event("e1", "s-1", "user", "When does it run?")),
-            new Hit(MEMORY_INDEX, "doc-m", memory("m1", "s-1", Map.of("incident", "INC-4211")))
+            new Hit("ai-index-idx-ops", "doc-ki", ki, 1f),
+            new Hit(EVENTS_INDEX, "doc-e", event("e1", "s-1", "user", "When does it run?"), 1f),
+            new Hit(MEMORY_INDEX, "doc-m", memory("m1", "s-1", Map.of("incident", "INC-4211")), 1f)
         );
         List<RecallAction.Result> results = TransportRecallAction.toResults(
             hits,
@@ -65,7 +65,7 @@ public class TransportRecallActionTests extends ESTestCase {
     }
 
     public void testDropsAMemoryWhenTheHitIsNotItsLatestRevision() {
-        List<Hit> hits = List.of(new Hit(MEMORY_INDEX, "doc-old", memory("m1", "s-1", Map.of())));
+        List<Hit> hits = List.of(new Hit(MEMORY_INDEX, "doc-old", memory("m1", "s-1", Map.of()), 1f));
         Map<String, Map<String, LatestRevision>> latest = Map.of(MEMORY_STORE, Map.of("m1", new LatestRevision("doc-new", Map.of())));
         assertThat(TransportRecallAction.toResults(hits, AI_INDICES, latest, Set.of()), empty());
         assertThat(TransportRecallAction.toResults(hits, AI_INDICES, Map.of(), Set.of()), empty());
@@ -73,8 +73,8 @@ public class TransportRecallActionTests extends ESTestCase {
 
     public void testDropsAMemoryThatMovedOutOfTheRequestedSessions() {
         List<Hit> hits = List.of(
-            new Hit(MEMORY_INDEX, "doc-a", memory("a", "s-2", Map.of())),
-            new Hit(MEMORY_INDEX, "doc-b", memory("b", "s-1", Map.of()))
+            new Hit(MEMORY_INDEX, "doc-a", memory("a", "s-2", Map.of()), 1f),
+            new Hit(MEMORY_INDEX, "doc-b", memory("b", "s-1", Map.of()), 1f)
         );
         Map<String, Map<String, LatestRevision>> latest = Map.of(
             MEMORY_STORE,
@@ -87,11 +87,11 @@ public class TransportRecallActionTests extends ESTestCase {
 
     public void testDropsResentAndUnsearchableEvents() {
         List<Hit> hits = List.of(
-            new Hit(EVENTS_INDEX, "doc-1", event("e1", "s-1", "user", "When does it run?")),
-            new Hit(EVENTS_INDEX, "doc-2", event("e1", "s-1", "user", "When does it run?")),
-            new Hit(EVENTS_INDEX, "doc-3", event("e1", "s-2", "assistant", "At midnight.")),
-            new Hit(EVENTS_INDEX, "doc-4", event("e2", "s-1", "tool", "ignored")),
-            new Hit(EVENTS_INDEX, "doc-5", event("e3", "s-1", "user", " "))
+            new Hit(EVENTS_INDEX, "doc-1", event("e1", "s-1", "user", "When does it run?"), 1f),
+            new Hit(EVENTS_INDEX, "doc-2", event("e1", "s-1", "user", "When does it run?"), 1f),
+            new Hit(EVENTS_INDEX, "doc-3", event("e1", "s-2", "assistant", "At midnight."), 1f),
+            new Hit(EVENTS_INDEX, "doc-4", event("e2", "s-1", "tool", "ignored"), 1f),
+            new Hit(EVENTS_INDEX, "doc-5", event("e3", "s-1", "user", " "), 1f)
         );
         List<RecallAction.Result> results = TransportRecallAction.toResults(hits, AI_INDICES, Map.of(), Set.of());
         assertThat(
@@ -103,7 +103,7 @@ public class TransportRecallActionTests extends ESTestCase {
     public void testKeepsOnlyTheLatestRevisionOfADataStreamAiIndexDocument() {
         String backingIndex = ".ds-ai-index-ds-notes-2026.11.16-000001";
         Map<String, Object> revision = new HashMap<>(Map.of("id", "ki-1", "content", "Note", "@timestamp", "2026-11-16T10:00:00.000Z"));
-        List<Hit> hits = List.of(new Hit(backingIndex, "doc-old", revision), new Hit(backingIndex, "doc-new", revision));
+        List<Hit> hits = List.of(new Hit(backingIndex, "doc-old", revision, 1f), new Hit(backingIndex, "doc-new", revision, 1f));
         List<RecallAction.Result> results = TransportRecallAction.toResults(
             hits,
             AI_INDICES,
@@ -118,11 +118,29 @@ public class TransportRecallActionTests extends ESTestCase {
 
     public void testAiIndexDocumentFallsBackToTheDocumentIdAndSkipsUnknownIndices() {
         List<Hit> hits = List.of(
-            new Hit("ai-index-idx-ops", "doc-1", new HashMap<>(Map.of("content", "No id field"))),
-            new Hit("some-other-index", "doc-2", new HashMap<>(Map.of("id", "x", "content", "Not an AI index")))
+            new Hit("ai-index-idx-ops", "doc-1", new HashMap<>(Map.of("content", "No id field")), 1f),
+            new Hit("some-other-index", "doc-2", new HashMap<>(Map.of("id", "x", "content", "Not an AI index")), 1f)
         );
         List<RecallAction.Result> results = TransportRecallAction.toResults(hits, AI_INDICES, Map.of(), Set.of());
         assertThat(results, contains(new RecallAction.Result("doc-1", null, "ai_index:ops", null, null, "No id field", null)));
+    }
+
+    public void testMergesTheHitsOfBothSearchesByRerankScore() {
+        List<Hit> sessionHits = List.of(
+            new Hit(EVENTS_INDEX, "doc-e", event("e1", "s-1", "user", "When does it run?"), 4f),
+            new Hit(MEMORY_INDEX, "doc-m", memory("m1", "s-1", Map.of()), 2f)
+        );
+        List<Hit> aiIndexHits = List.of(
+            new Hit("ai-index-idx-ops", "doc-1", Map.of("content", "Runbook"), 3f),
+            new Hit("ai-index-idx-ops", "doc-2", Map.of("content", "Notes"), 2f),
+            new Hit("ai-index-idx-ops", "doc-3", Map.of("content", "Draft"), 1f)
+        );
+        assertThat(
+            TransportRecallAction.merge(sessionHits, aiIndexHits).stream().map(Hit::docId).toList(),
+            contains("doc-e", "doc-1", "doc-m", "doc-2", "doc-3")
+        );
+        assertThat(TransportRecallAction.merge(List.of(), aiIndexHits), equalTo(aiIndexHits));
+        assertThat(TransportRecallAction.merge(sessionHits, List.of()), equalTo(sessionHits));
     }
 
     public void testResolvesAnAiIndexFromItsIndexOrBackingIndex() {

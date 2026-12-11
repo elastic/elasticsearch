@@ -1,0 +1,362 @@
+setup:
+  - requires:
+      test_runner_features: [ headers ]
+
+  - do:
+      inference.put:
+        task_type: sparse_embedding
+        inference_id: context-engine-test-inference
+        body: >
+          {
+            "service": "test_service",
+            "service_settings": {
+              "model": "my_model",
+              "api_key": "abc64"
+            },
+            "task_settings": {
+            }
+          }
+
+  # Scores a candidate by one over the length of its content, so the shortest content ranks first.
+  - do:
+      inference.put:
+        task_type: rerank
+        inference_id: context-engine-test-rerank
+        body: >
+          {
+            "service": "test_reranking_service",
+            "service_settings": {
+              "model_id": "my_model",
+              "api_key": "abc64"
+            },
+            "task_settings": {
+              "use_text_length": true
+            }
+          }
+
+  - do:
+      cluster.put_component_template:
+        name: ai-index@custom
+        body:
+          template:
+            settings:
+              index.semantic_text.default_inference_id: context-engine-test-inference
+
+  # Reads the public documents of one AI index, without their attributes.
+  - do:
+      security.put_role:
+        name: "recall_dls_role"
+        body: >
+          {
+            "cluster": [ "monitor_inference" ],
+            "indices": [
+              {
+                "names": [ "ai-index-idx-recall-secure" ],
+                "privileges": [ "read" ],
+                "query": { "term": { "tags": "public" } },
+                "field_security": { "grant": [ "*" ], "except": [ "attributes", "attributes.*" ] }
+              }
+            ]
+          }
+
+  - do:
+      security.put_user:
+        username: "recall_dls_user"
+        body: >
+          {
+            "password": "x-pack-test-password",
+            "roles": [ "recall_dls_role" ]
+          }
+
+  - do:
+      security.put_user:
+        username: "recall_no_access_user"
+        body: >
+          {
+            "password": "x-pack-test-password",
+            "roles": [ ]
+          }
+
+  - do:
+      security.put_role:
+        name: "recall_no_rerank_role"
+        body: >
+          {
+            "indices": [
+              {
+                "names": [ "ai-index-idx-recall-secure" ],
+                "privileges": [ "read" ]
+              }
+            ]
+          }
+
+  - do:
+      security.put_user:
+        username: "recall_no_rerank_user"
+        body: >
+          {
+            "password": "x-pack-test-password",
+            "roles": [ "recall_no_rerank_role" ]
+          }
+
+  - do:
+      indices.create:
+        index: ai-index-idx-recall-secure
+
+  - do:
+      indices.create:
+        index: ai-index-idx-recall-private
+
+  - do:
+      headers: { X-elastic-product-origin: kibana }
+      indices.create:
+        index: .contextengine-ai-indices
+        ignore: 400
+        body:
+          mappings:
+            properties:
+              id: { type: keyword }
+              space: { type: keyword }
+              dest:
+                properties:
+                  type: { type: keyword }
+                  value: { type: keyword }
+
+  - do:
+      headers: { X-elastic-product-origin: kibana }
+      bulk:
+        index: .contextengine-ai-indices
+        refresh: true
+        body:
+          - { index: { _id: "secure-space-secure" } }
+          - { id: "secure", space: "secure-space", dest: { type: "index", value: "ai-index-idx-recall-secure" } }
+          - { index: { _id: "secure-space-private" } }
+          - { id: "private", space: "secure-space", dest: { type: "index", value: "ai-index-idx-recall-private" } }
+
+  - do:
+      bulk:
+        index: ai-index-idx-recall-secure
+        refresh: true
+        body:
+          - { index: { } }
+          - { id: "ki-public", content: "Deploy freeze runbook", tags: [ "public" ], attributes: { team: "ops" } }
+          - { index: { } }
+          - { id: "ki-restricted", content: "Deploy freeze exceptions", tags: [ "restricted" ] }
+
+  - do:
+      bulk:
+        index: ai-index-idx-recall-private
+        refresh: true
+        body:
+          - { index: { } }
+          - { id: "ki-private", content: "Deploy freeze plan" }
+
+  - do:
+      context_engine.remember:
+        refresh: true
+        body:
+          space: "secure-space"
+          user_id: "recall-user-8"
+          session_id: "session-1"
+          content: "The deploy freeze starts on Friday."
+
+---
+teardown:
+  - do:
+      inference.delete:
+        inference_id: context-engine-test-inference
+        force: true
+        ignore: 404
+
+  - do:
+      inference.delete:
+        inference_id: context-engine-test-rerank
+        force: true
+        ignore: 404
+
+  - do:
+      cluster.delete_component_template:
+        name: ai-index@custom
+        ignore: 404
+
+  - do:
+      security.delete_user:
+        username: "recall_dls_user"
+        ignore: 404
+
+  - do:
+      security.delete_user:
+        username: "recall_no_access_user"
+        ignore: 404
+
+  - do:
+      security.delete_user:
+        username: "recall_no_rerank_user"
+        ignore: 404
+
+  - do:
+      security.delete_role:
+        name: "recall_dls_role"
+        ignore: 404
+
+  - do:
+      security.delete_role:
+        name: "recall_no_rerank_role"
+        ignore: 404
+
+---
+"Recall applies the document level security of the secondary user to an AI index":
+  # x_pack_rest_user reads every document.
+  - do:
+      headers: { es-secondary-authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA==" }
+      context_engine.recall:
+        body:
+          space: "secure-space"
+          user_id: "recall-user-8"
+          query: "deploy freeze"
+          include: [ "ai_index:secure" ]
+
+  - length: { results: 2 }
+  - match: { results.0.id: "ki-public" }
+  - match: { results.1.id: "ki-restricted" }
+
+  # recall_dls_user
+  - do:
+      headers: { es-secondary-authorization: "Basic cmVjYWxsX2Rsc191c2VyOngtcGFjay10ZXN0LXBhc3N3b3Jk" }
+      context_engine.recall:
+        body:
+          space: "secure-space"
+          user_id: "recall-user-8"
+          query: "deploy freeze"
+          include: [ "ai_index:secure" ]
+
+  - length: { results: 1 }
+  - match: { results.0.id: "ki-public" }
+  - match: { results.0.source: "ai_index:secure" }
+  - match: { results.0.content: "Deploy freeze runbook" }
+
+---
+"Recall leaves out a field that field level security hides from the secondary user":
+  # x_pack_rest_user reads every field.
+  - do:
+      headers: { es-secondary-authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA==" }
+      context_engine.recall:
+        body:
+          space: "secure-space"
+          user_id: "recall-user-8"
+          query: "deploy freeze"
+          include: [ "ai_index:secure" ]
+
+  - match: { results.0.id: "ki-public" }
+  - match: { results.0.attributes: { team: "ops" } }
+
+  # recall_dls_user
+  - do:
+      headers: { es-secondary-authorization: "Basic cmVjYWxsX2Rsc191c2VyOngtcGFjay10ZXN0LXBhc3N3b3Jk" }
+      context_engine.recall:
+        body:
+          space: "secure-space"
+          user_id: "recall-user-8"
+          query: "deploy freeze"
+          include: [ "ai_index:secure" ]
+
+  - match: { results.0.id: "ki-public" }
+  - match: { results.0.content: "Deploy freeze runbook" }
+  - is_false: results.0.attributes
+
+---
+"Recall returns nothing from an AI index the secondary user cannot read":
+  # x_pack_rest_user reads both AI indices.
+  - do:
+      headers: { es-secondary-authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA==" }
+      context_engine.recall:
+        body:
+          space: "secure-space"
+          user_id: "recall-user-8"
+          query: "deploy freeze"
+          include: [ "session_memory", "ai_index:*" ]
+
+  - length: { results: 4 }
+  - match: { results.0.id: "ki-private" }
+  - match: { results.1.id: "ki-public" }
+  - match: { results.2.id: "ki-restricted" }
+  - match: { results.3.source: "session_memory" }
+
+  # recall_dls_user reads one of the two AI indices.
+  - do:
+      headers: { es-secondary-authorization: "Basic cmVjYWxsX2Rsc191c2VyOngtcGFjay10ZXN0LXBhc3N3b3Jk" }
+      context_engine.recall:
+        body:
+          space: "secure-space"
+          user_id: "recall-user-8"
+          query: "deploy freeze"
+          include: [ "session_memory", "ai_index:secure", "ai_index:private" ]
+
+  - length: { results: 2 }
+  - match: { results.0.id: "ki-public" }
+  - match: { results.1.source: "session_memory" }
+  - match: { results.1.content: "The deploy freeze starts on Friday." }
+
+  # recall_no_access_user reads no index.
+  - do:
+      headers: { es-secondary-authorization: "Basic cmVjYWxsX25vX2FjY2Vzc191c2VyOngtcGFjay10ZXN0LXBhc3N3b3Jk" }
+      context_engine.recall:
+        body:
+          space: "secure-space"
+          user_id: "recall-user-8"
+          query: "deploy freeze"
+          include: [ "session_memory", "ai_index:*" ]
+
+  - length: { results: 1 }
+  - match: { results.0.source: "session_memory" }
+  - match: { results.0.content: "The deploy freeze starts on Friday." }
+
+---
+"Recall rejects AI indices without secondary authentication":
+  - do:
+      catch: bad_request
+      context_engine.recall:
+        body:
+          space: "secure-space"
+          user_id: "recall-user-8"
+          query: "deploy freeze"
+          include: [ "session_memory", "ai_index:secure" ]
+
+  - match:
+      error.reason: "[include] has AI indices, which are searched as the end user: pass the credentials of the end user in the [es-secondary-authorization] header"
+
+  - do:
+      context_engine.recall:
+        body:
+          space: "secure-space"
+          user_id: "recall-user-8"
+          query: "deploy freeze"
+          include: [ "session_memory" ]
+
+  - length: { results: 1 }
+  - match: { results.0.source: "session_memory" }
+
+---
+"Recall rejects a secondary user that cannot rerank":
+  # recall_no_rerank_user reads the AI index and lacks monitor_inference.
+  - do:
+      catch: /user \[recall_no_rerank_user\] needs the \[monitor_inference\] cluster privilege to recall from AI indices/
+      headers: { es-secondary-authorization: "Basic cmVjYWxsX25vX3JlcmFua191c2VyOngtcGFjay10ZXN0LXBhc3N3b3Jk" }
+      context_engine.recall:
+        body:
+          space: "secure-space"
+          user_id: "recall-user-8"
+          query: "deploy freeze"
+          include: [ "session_memory", "ai_index:secure" ]
+
+  - do:
+      headers: { es-secondary-authorization: "Basic cmVjYWxsX25vX3JlcmFua191c2VyOngtcGFjay10ZXN0LXBhc3N3b3Jk" }
+      context_engine.recall:
+        body:
+          space: "secure-space"
+          user_id: "recall-user-8"
+          query: "deploy freeze"
+          include: [ "session_memory", "ai_index:private" ]
+
+  - length: { results: 1 }
+  - match: { results.0.source: "session_memory" }

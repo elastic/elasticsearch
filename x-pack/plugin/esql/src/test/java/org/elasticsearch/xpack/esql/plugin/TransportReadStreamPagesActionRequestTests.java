@@ -14,6 +14,7 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.ESTestCase;
@@ -34,29 +35,29 @@ import static org.hamcrest.Matchers.nullValue;
 public class TransportReadStreamPagesActionRequestTests extends ESTestCase {
 
     public void testValid() {
-        assertThat(Request.fromSeq("r", 0).validate(), nullValue());
-        assertThat(Request.fromRow("r", 0, TimeValue.ZERO).validate(), nullValue());
+        assertThat(fromSeq("r", 0).validate(), nullValue());
+        assertThat(fromRow("r", 0, TimeValue.ZERO).validate(), nullValue());
     }
 
     public void testInvalid() {
         // seq -1 is the metadata document, not a page
-        assertInvalid(Request.fromSeq("r", -1), "[fromSeq] or [fromRow] must be at least 0");
-        assertInvalid(Request.fromRow("r", -5, TimeValue.ZERO), "got [-1] and [-5]");
-        assertInvalid(Request.fromSeq("r", randomIntBetween(Integer.MIN_VALUE, -2)), "[fromSeq]");
+        assertInvalid(fromSeq("r", -1), "[fromSeq] or [fromRow] must be at least 0");
+        assertInvalid(fromRow("r", -5, TimeValue.ZERO), "got [-1] and [-5]");
+        assertInvalid(fromSeq("r", randomIntBetween(Integer.MIN_VALUE, -2)), "[fromSeq]");
     }
 
     public void testWaitTimeoutBounds() {
-        assertThat(Request.fromRow("r", 0, Request.MAX_WAIT_TIMEOUT).validate(), nullValue());
-        assertInvalid(Request.fromRow("r", 0, TimeValue.timeValueMillis(Request.MAX_WAIT_TIMEOUT.millis() + 1)), "[waitTimeout]");
-        assertInvalid(Request.fromRow("r", 0, TimeValue.MINUS_ONE), "[waitTimeout]");
+        assertThat(fromRow("r", 0, Request.MAX_WAIT_TIMEOUT).validate(), nullValue());
+        assertInvalid(fromRow("r", 0, TimeValue.timeValueMillis(Request.MAX_WAIT_TIMEOUT.millis() + 1)), "[waitTimeout]");
+        assertInvalid(fromRow("r", 0, TimeValue.MINUS_ONE), "[waitTimeout]");
     }
 
     public void testRequestRoundTrip() throws IOException {
         String streamId = randomAlphaOfLength(8);
         TimeValue waitTimeout = TimeValue.timeValueMillis(randomLongBetween(0, Request.MAX_WAIT_TIMEOUT.millis()));
         Request request = randomBoolean()
-            ? Request.fromSeq(streamId, randomIntBetween(-1, Integer.MAX_VALUE))
-            : Request.fromRow(streamId, randomLongBetween(-1, Long.MAX_VALUE), waitTimeout);
+            ? fromSeq(streamId, randomIntBetween(-1, Integer.MAX_VALUE))
+            : fromRow(streamId, randomLongBetween(-1, Long.MAX_VALUE), waitTimeout);
         Request copy = copyWriteable(request, new NamedWriteableRegistry(List.of()), Request::new);
         assertThat(copy.waitTimeout(), equalTo(request.waitTimeout()));
         assertThat(copy.streamId(), equalTo(request.streamId()));
@@ -133,5 +134,21 @@ public class TransportReadStreamPagesActionRequestTests extends ESTestCase {
 
     private static void assertInvalid(Request request, String message) {
         assertThat(request.validate().getMessage(), containsString(message));
+    }
+
+    public static final int DEFAULT_MAX_BATCH_ROWS = TransportEsqlStreamGetResultsAction.STREAM_MAX_BATCH_ROWS_SETTING.getDefault(
+        Settings.EMPTY
+    );
+
+    public static final long DEFAULT_MAX_BATCH_BYTES = TransportEsqlStreamGetResultsAction.STREAM_MAX_BATCH_BYTES_SETTING.getDefault(
+        Settings.EMPTY
+    ).getBytes();
+
+    public static Request fromSeq(String streamId, int fromSeq) {
+        return Request.fromSeq(streamId, fromSeq, DEFAULT_MAX_BATCH_ROWS, DEFAULT_MAX_BATCH_BYTES);
+    }
+
+    public static Request fromRow(String streamId, long fromRow, TimeValue waitTimeout) {
+        return Request.fromRow(streamId, fromRow, DEFAULT_MAX_BATCH_ROWS, DEFAULT_MAX_BATCH_BYTES, waitTimeout);
     }
 }

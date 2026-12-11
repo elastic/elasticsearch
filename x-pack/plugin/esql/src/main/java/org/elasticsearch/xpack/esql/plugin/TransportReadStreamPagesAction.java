@@ -39,7 +39,6 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
-import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockStreamInput;
 import org.elasticsearch.compute.data.Page;
@@ -112,8 +111,6 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
     public static final ActionType<Response> TYPE = new ActionType<>(NAME);
 
     static final String BREAKER_LABEL = "esql_stored_result_pages";
-    public static final int MAX_BATCH_ROWS = 1000;
-    public static final long MAX_BATCH_BYTES = ByteSizeValue.ofMb(1).getBytes();
 
     private final IndicesService indicesService;
     private final CircuitBreaker breaker;
@@ -573,16 +570,12 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
         private final long maxBytes;
         private final TimeValue waitTimeout;
 
-        public static Request fromSeq(String streamId, int fromSeq) {
-            return new Request(streamId, fromSeq, -1, MAX_BATCH_ROWS, MAX_BATCH_BYTES, TimeValue.ZERO);
+        public static Request fromSeq(String streamId, int fromSeq, int maxRows, long maxBytes) {
+            return new Request(streamId, fromSeq, -1, maxRows, maxBytes, TimeValue.ZERO);
         }
 
-        public static Request fromRow(String streamId, long fromRow, TimeValue waitTimeout) {
-            return new Request(streamId, METADATA_SEQ, fromRow, MAX_BATCH_ROWS, MAX_BATCH_BYTES, waitTimeout);
-        }
-
-        public Request withMaxBytes(long maxBytes) {
-            return new Request(streamId, fromSeq, fromRow, maxRows, maxBytes, waitTimeout);
+        public static Request fromRow(String streamId, long fromRow, int maxRows, long maxBytes, TimeValue waitTimeout) {
+            return new Request(streamId, METADATA_SEQ, fromRow, maxRows, maxBytes, waitTimeout);
         }
 
         private Request(String streamId, int fromSeq, long fromRow, int maxRows, long maxBytes, TimeValue waitTimeout) {

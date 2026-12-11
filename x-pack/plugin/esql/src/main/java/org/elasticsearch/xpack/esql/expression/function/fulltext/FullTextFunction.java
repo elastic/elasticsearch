@@ -79,6 +79,7 @@ import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
@@ -98,7 +99,6 @@ import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.BiConsumer;
-import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 import static org.elasticsearch.xpack.esql.common.Failure.fail;
@@ -528,7 +528,7 @@ public abstract class FullTextFunction extends Function
             if (exp instanceof FullTextFunction ftf && ftf.isRuntimeSearch()) {
                 return;
             }
-            forEachDownInMainScope(commands, lp -> {
+            IndependentSubqueryJoin.forEachDownInMainScope(commands, LogicalPlan.class, lp -> {
                 if (commandCheck.test(lp) == false) {
                     if (lp instanceof ExternalRelation externalRelation) {
                         // Federated sources are never Lucene-backed, so functions gated to Lucene-only relations (e.g. KQL/QSTR)
@@ -551,6 +551,9 @@ public abstract class FullTextFunction extends Function
                         // TopN is the optimized SORT + LIMIT. Its source is the SORT command, so the first
                         // token would be "SORT", which is misleading: SORT alone is allowed before full-text.
                         errorMessage = "SORT and LIMIT";
+                    } else if (lp instanceof SubqueryJoin subqueryJoin) {
+                        // The first token, LEFT or INNER, doesn't name the command.
+                        errorMessage = subqueryJoin.config().type().joinName() + " JOIN";
                     } else if (inheritedSourceTexts.contains(sourceText)) {
                         // UnionAll and analyzer-generated nodes around it can inherit the complete multi-source FROM clause. Report that
                         // clause instead of its misleading first token.
@@ -569,19 +572,6 @@ public abstract class FullTextFunction extends Function
                 }
             });
         });
-    }
-
-    /**
-     * Applies {@code action} to {@code plan} and to the commands below it that feed its rows. The right side of an
-     * {@link IndependentSubqueryJoin}, like the subquery of {@code WHERE x IN (FROM ...)} or of a {@link SubqueryJoin}, is not
-     * one of them: it runs as a query of its own, so a {@code LIMIT} or a {@code STATS} in it says nothing about where the rows
-     * of {@code plan} are.
-     */
-    private static void forEachDownInMainScope(LogicalPlan plan, Consumer<LogicalPlan> action) {
-        action.accept(plan);
-        for (LogicalPlan child : IndependentSubqueryJoin.mainScopeChildren(plan)) {
-            forEachDownInMainScope(child, action);
-        }
     }
 
     /**
@@ -649,7 +639,24 @@ public abstract class FullTextFunction extends Function
         if (Expressions.isGuaranteedNull(field)) {
             return;
         }
-        var fieldAttribute = resolveToFieldAttribute(plan, field);
+        var searched = resolveSearchedColumn(plan, field);
+        if (searched.subqueryJoin() != null) {
+            // As for a LOOKUP JOIN field below, HIGHLIGHT analyzes the values of each row and doesn't search an index.
+            if (plan instanceof Highlight == false) {
+                failures.add(
+                    fail(
+                        field,
+                        "[{}] {} cannot operate on [{}], supplied by a JOIN on a subquery [{}]",
+                        function.functionName(),
+                        function.functionType(),
+                        field.sourceText(),
+                        searched.subqueryJoin().sourceText()
+                    )
+                );
+            }
+            return;
+        }
+        var fieldAttribute = searched.field();
         if (fieldAttribute == null) {
             if (function.isRuntimeSearch()) {
                 return;
@@ -724,6 +731,28 @@ public abstract class FullTextFunction extends Function
         }
     }
 
+    /**
+     * Returns {@code plan} as a {@link Join} when it adds {@code column} from a query of its own: a {@code JOIN} on a subquery,
+     * or the {@link HashJoin} the optimizer replaces it with, whose build side is that query. A PromQL vector match is a
+     * {@link HashJoin} too, but its build side is an operand of the same expression, so the labels it adds are searched as the
+     * operand outputs them. Returns {@code null} otherwise.
+     */
+    @Nullable
+    private static Join subqueryJoinSupplying(LogicalPlan plan, Attribute column) {
+        Join join;
+        List<Attribute> subqueryColumns;
+        if (plan instanceof SubqueryJoin subqueryJoin) {
+            join = subqueryJoin;
+            subqueryColumns = subqueryJoin.rightOutputFields();
+        } else if (plan instanceof HashJoin hashJoin && hashJoin.buildSideIsSeparateQuery()) {
+            join = hashJoin;
+            subqueryColumns = hashJoin.addedFields();
+        } else {
+            return null;
+        }
+        return subqueryColumns.stream().anyMatch(subqueryColumn -> subqueryColumn.id().equals(column.id())) ? join : null;
+    }
+
     private static boolean isExpandedNestedChild(LogicalPlan plan, FieldAttribute field) {
         Holder<Boolean> expanded = new Holder<>(false);
         plan.forEachDown(NestedExpand.class, expand -> {
@@ -735,13 +764,21 @@ public abstract class FullTextFunction extends Function
     }
 
     /**
-     * Resolves the given field expression to a {@link FieldAttribute} by following rename alias chains
-     * through {@link Project} nodes in the plan.
+     * Where the column that a full-text function searches comes from: a {@code field} of an index the query reads, or the
+     * {@code subqueryJoin} whose subquery supplies it. Neither is set when the column is computed.
      */
-    private FieldAttribute resolveToFieldAttribute(LogicalPlan plan, Expression field) {
+    private record SearchedColumn(@Nullable FieldAttribute field, @Nullable Join subqueryJoin) {}
+
+    /**
+     * Resolves the given field expression to a {@link SearchedColumn} (either a {@link FieldAttribute} or the supplying subquery
+     * {@link Join}) by following rename alias chains through {@link Project} nodes in the plan. A column that a {@code JOIN} on a
+     * subquery outputs from its subquery holds the subquery's result, not a field of the indices the main query reads, so the chain
+     * ends at that join.
+     */
+    private SearchedColumn resolveSearchedColumn(LogicalPlan plan, Expression field) {
         FieldAttribute fa = fieldAsFieldAttribute(field);
         if (fa != null) {
-            return fa;
+            return new SearchedColumn(fa, null);
         }
 
         Expression fieldExpression = field;
@@ -749,12 +786,24 @@ public abstract class FullTextFunction extends Function
             fieldExpression = convertFunction.field();
         }
         if (fieldExpression instanceof Attribute == false) {
-            return null;
+            return new SearchedColumn(null, null);
         }
+        // A conversion that changes how the values match, like TO_TEXT of a keyword, searches the converted values of each row.
+        boolean searchesConvertedValues = field instanceof AbstractConvertFunction convert
+            && isUnsafeAnalysisConversion(convert.dataType(), convert.field());
 
         Holder<Attribute> current = new Holder<>((Attribute) fieldExpression);
         Holder<FieldAttribute> resolved = new Holder<>();
+        Holder<Join> subqueryJoin = new Holder<>();
         plan.forEachDownMayReturnEarly((p, breakEarly) -> {
+            Join suppliedBy = subqueryJoinSupplying(p, current.get());
+            if (suppliedBy != null) {
+                if (searchesConvertedValues == false) {
+                    subqueryJoin.set(suppliedBy);
+                }
+                breakEarly.set(true);
+                return;
+            }
             // FILLNULL keeps the id of a column it fills until the optimizer expands it, but the column is no longer the field below.
             if (p instanceof FillNull fillNull && fillNull.fills(current.get())) {
                 breakEarly.set(true);
@@ -788,23 +837,22 @@ public abstract class FullTextFunction extends Function
                     return;
                 }
 
-                // Every branch must contain this field, not just one
+                // Every branch must contain this field, or a column that a JOIN on a subquery adds, not just one. The column of the
+                // last branch decides.
                 FieldAttribute candidate = null;
+                Join candidateJoin = null;
                 for (LogicalPlan branch : mergePlan.children()) {
-                    FieldAttribute match = branch.output()
-                        .stream()
-                        .filter(a -> a.name().equals(currentName) && a instanceof FieldAttribute)
-                        .map(a -> (FieldAttribute) a)
-                        .findFirst()
-                        .orElse(null);
-                    if (match == null) {
-                        candidate = null;
+                    Attribute match = branch.output().stream().filter(a -> a.name().equals(currentName)).findFirst().orElse(null);
+                    candidate = match instanceof FieldAttribute fieldAttribute ? fieldAttribute : null;
+                    candidateJoin = match == null || candidate != null ? null : joinSupplying(branch, match);
+                    if (candidate == null && candidateJoin == null) {
                         break;
                     }
-                    candidate = match;
                 }
                 if (candidate != null) {
                     resolved.set(candidate);
+                } else if (candidateJoin != null && searchesConvertedValues == false) {
+                    subqueryJoin.set(candidateJoin);
                 }
                 breakEarly.set(true);
                 return;
@@ -826,7 +874,28 @@ public abstract class FullTextFunction extends Function
             }
 
         });
-        return resolved.get();
+        return new SearchedColumn(resolved.get(), subqueryJoin.get());
+    }
+
+    /**
+     * The join in {@code plan} that adds {@code column} from a query of its own, or {@code null} if none does or a {@code FILLNULL}
+     * fills the column after the join.
+     */
+    @Nullable
+    private static Join joinSupplying(LogicalPlan plan, Attribute column) {
+        Holder<Join> join = new Holder<>();
+        plan.forEachDownMayReturnEarly((p, breakEarly) -> {
+            if (p instanceof FillNull fillNull && fillNull.fills(column)) {
+                breakEarly.set(true);
+            } else {
+                Join suppliedBy = subqueryJoinSupplying(p, column);
+                if (suppliedBy != null) {
+                    join.set(suppliedBy);
+                    breakEarly.set(true);
+                }
+            }
+        });
+        return join.get();
     }
 
     @Override
@@ -963,7 +1032,7 @@ public abstract class FullTextFunction extends Function
     }
 
     /**
-     * Whether wrapping {@code fieldAttribute} in a conversion to {@code targetType} (TEXT via {@code TO_TEXT},
+     * Whether wrapping {@code converted} in a conversion to {@code targetType} (TEXT via {@code TO_TEXT},
      * KEYWORD via {@code TO_STRING}, or DENSE_VECTOR via {@code TO_DENSE_VECTOR}) changes its matching semantics from what a Lucene
      * pushdown on the raw field would do. Only TEXT, KEYWORD and DENSE_VECTOR targets can differ this way
      * (analyzed vs. exact matching for TEXT/KEYWORD, DENSE_VECTOR supports very different kinds of operations), so any other
@@ -972,16 +1041,18 @@ public abstract class FullTextFunction extends Function
      * or a union-typed field whose per-branch conversions aren't uniformly a {@code targetType} - covering both
      * {@link UnionTypeEsField} representations (the modern {@code CompactMultiTypeEsField} and the legacy
      * {@code MultiTypeEsField}, the  latter still produced by cross-cluster searches against a remote cluster whose
-     * minimum transport version predates {@code compact_multi_type_es_field}).
+     * minimum transport version predates {@code compact_multi_type_es_field}). Only a field can be union-typed, so any other
+     * expression is safe when it already is {@code targetType}.
      */
-    private static boolean isUnsafeAnalysisConversion(DataType targetType, FieldAttribute fieldAttribute) {
+    private static boolean isUnsafeAnalysisConversion(DataType targetType, Expression converted) {
         if (targetType != TEXT && targetType != KEYWORD && targetType != DENSE_VECTOR) {
             return false;
         }
-        if (fieldAttribute.dataType() != targetType) {
+        if (converted.dataType() != targetType) {
             return true;
         }
-        return fieldAttribute.field() instanceof UnionTypeEsField unionTypeEsField
+        return converted instanceof FieldAttribute fieldAttribute
+            && fieldAttribute.field() instanceof UnionTypeEsField unionTypeEsField
             && unionTypeEsField.getConversionExpressions()
                 .stream()
                 .anyMatch(e -> e instanceof AbstractConvertFunction convertFunction && convertFunction.field().dataType() != targetType);

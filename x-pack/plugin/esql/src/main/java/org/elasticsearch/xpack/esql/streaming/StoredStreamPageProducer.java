@@ -56,6 +56,8 @@ public class StoredStreamPageProducer {
     private final SystemIndexStreamReader reader;
     private final BlockFactory blockFactory;
     private final ActionListener<ActionResponse.Empty> actionListener;
+    private final int maxBatchRows;
+    private final long maxBatchBytes;
 
     private final PageStreamPublisher publisher = new PageStreamPublisher();
     private final PageStreamPublisher.Producer producer = publisher.registerProducer();
@@ -84,6 +86,8 @@ public class StoredStreamPageProducer {
 
     /**
      * @param metadata the metadata of the stream, already checked: the stream exists, has not expired and belongs to the caller
+     * @param maxBatchRows the most rows one read of pages returns, the value of {@code esql.stream.max_batch_rows}
+     * @param maxBatchBytes the most bytes one read of pages returns, the value of {@code esql.stream.max_batch_bytes}
      */
     public StoredStreamPageProducer(
         CancellableTask task,
@@ -91,8 +95,12 @@ public class StoredStreamPageProducer {
         StreamMetadata metadata,
         SystemIndexStreamReader reader,
         BlockFactory blockFactory,
-        ActionListener<ActionResponse.Empty> actionListener
+        ActionListener<ActionResponse.Empty> actionListener,
+        int maxBatchRows,
+        long maxBatchBytes
     ) {
+        this.maxBatchRows = maxBatchRows;
+        this.maxBatchBytes = maxBatchBytes;
         this.task = task;
         this.request = request;
         this.latest = metadata;
@@ -109,7 +117,7 @@ public class StoredStreamPageProducer {
     public void start() {
         StreamMetadata metadata = latest;
         if (metadata.status() == StreamMetadata.Status.COMPLETE && metadata.completionInfo() != null) {
-            long totalRows = metadata.completionInfo().rows() == null ? Long.MAX_VALUE : metadata.completionInfo().rows();
+            long totalRows = metadata.completionInfo().rows();
             if (request.offset() > totalRows) {
                 failRequestBeforeStart(
                     new IllegalArgumentException("offset [" + request.offset() + "] is beyond the end of the result [" + totalRows + "]")
@@ -190,8 +198,8 @@ public class StoredStreamPageProducer {
         // the transport action rejects the negative value that carries an unset wait
         TimeValue waitTimeout = request.waitTimeout().millis() > 0 ? request.waitTimeout() : TimeValue.ZERO;
         TransportReadStreamPagesAction.Request read = nextSeq < 0
-            ? TransportReadStreamPagesAction.Request.fromRow(id, nextRow, waitTimeout)
-            : TransportReadStreamPagesAction.Request.fromSeq(id, nextSeq);
+            ? TransportReadStreamPagesAction.Request.fromRow(id, nextRow, maxBatchRows, maxBatchBytes, waitTimeout)
+            : TransportReadStreamPagesAction.Request.fromSeq(id, nextSeq, maxBatchRows, maxBatchBytes);
         reader.getStreamPages(read, ActionListener.wrap(this::onPages, this::failRequest));
     }
 

@@ -3044,16 +3044,12 @@ public class NumberFieldMapper extends FieldMapper {
         }
         final boolean recordsOffsets = offsetsFieldName != null && indexSettings.getMode().isStrictColumnar();
         Long nullSortableLong = nullValue != null ? type.toSortableLong(nullValue) : null;
-        final boolean perRow = source.kind() == EscfColumnKind.LONG
-            || source.kind() == EscfColumnKind.DOUBLE
-            || source.kind() == EscfColumnKind.STRING
-            || source.kind() == EscfColumnKind.UNION;
         MalformedSink malformedDocs = null;
         EscfColumnData outData;
         try (BatchMalformedValues malformed = ignoreMalformed() ? ctx.malformedValues(this, isSyntheticSource) : null) {
-            // Without a sink the first malformed value throws, so the batch falls back to the row path: for arrays, with
-            // ignore_malformed off, or when the field or index layout cannot record malformed values in a batch.
-            if (malformed != null && malformed.handled() && perRow) {
+            // Without a sink the first malformed value throws, so the batch falls back to the row path: with ignore_malformed off,
+            // or when the field or index layout cannot record malformed values in a batch. The converter ignores the sink for arrays.
+            if (malformed != null && malformed.handled()) {
                 malformedDocs = new MalformedSink();
             }
             outData = NumberColumnTransform.toSortableLongColumn(

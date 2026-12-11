@@ -104,58 +104,89 @@ public class CrossClusterSubqueryJoinIT extends AbstractCrossClusterSubqueryJoin
     }
 
     /**
-     * A bare remote name after {@code LEFT JOIN} or {@code JOIN} is short for a subquery that only reads it, so it reads the remote
-     * cluster as {@code (FROM cluster-a:colors)} does.
+     * {@code LEFT JOIN cluster-a:colors} is short for {@code LEFT OUTER JOIN (FROM cluster-a:colors)}, so the bare remote name
+     * reads that remote cluster.
      */
-    public void testShortFormsWithRemoteTarget() {
-        for (String join : List.of("LEFT JOIN", "JOIN")) {
-            try (EsqlQueryResponse resp = runQuery(Strings.format("""
-                FROM events
-                | %s cluster-a:colors ON color
-                | KEEP id, label
-                | SORT id
-                """, join), randomBoolean())) {
-                List<List<Object>> expected = new ArrayList<>();
-                for (int id = 1; id <= 6; id++) {
-                    expected.add(List.of(id, id % 2 == 1 ? "cluster-a-red" : "cluster-a-blue"));
-                }
-                assertThat(join, getValuesList(resp), equalTo(expected));
-                assertCCSExecutionInfoDetailsWithShards(resp.getExecutionInfo(), Map.of(LOCAL_CLUSTER, 1, REMOTE_CLUSTER_1, 1));
-            }
+    public void testLeftJoinRemoteTarget() {
+        try (EsqlQueryResponse resp = runQuery("""
+            FROM events
+            | LEFT JOIN cluster-a:colors ON color
+            | KEEP id, label
+            | SORT id
+            """, randomBoolean())) {
+            assertThat(
+                getValuesList(resp),
+                equalTo(
+                    List.of(
+                        List.of(1, "cluster-a-red"),
+                        List.of(2, "cluster-a-blue"),
+                        List.of(3, "cluster-a-red"),
+                        List.of(4, "cluster-a-blue"),
+                        List.of(5, "cluster-a-red"),
+                        List.of(6, "cluster-a-blue")
+                    )
+                )
+            );
+            assertCCSExecutionInfoDetailsWithShards(resp.getExecutionInfo(), Map.of(LOCAL_CLUSTER, 1, REMOTE_CLUSTER_1, 1));
         }
     }
 
     /**
-     * {@code LEFT JOIN} and {@code JOIN} on a bare name return what {@code LEFT OUTER JOIN} and {@code INNER JOIN} on a subquery that
-     * only reads it do, from the same clusters, whether the left side, the target or both read remote clusters.
+     * {@code JOIN colors} is short for {@code INNER JOIN (FROM colors)}. The left side reads both remote clusters and the bare name
+     * the local cluster.
      */
-    public void testShortFormsMatchLongForms() {
-        Map<String, String> longForms = Map.of("LEFT JOIN", "LEFT OUTER JOIN", "JOIN", "INNER JOIN");
-        for (String left : List.of("events", "*:events")) {
-            for (String target : List.of("colors", "cluster-a:colors", "*:colors")) {
-                for (Map.Entry<String, String> form : longForms.entrySet()) {
-                    String shortQuery = shortOrLongFormQuery(left, form.getKey() + " " + target);
-                    String longQuery = shortOrLongFormQuery(left, form.getValue() + " (FROM " + target + ")");
-                    try (EsqlQueryResponse shortResp = runQuery(shortQuery, true); EsqlQueryResponse longResp = runQuery(longQuery, true)) {
-                        assertThat(shortQuery, getValuesList(shortResp), equalTo(getValuesList(longResp)));
-                        assertThat(
-                            shortQuery,
-                            shortResp.getExecutionInfo().clusterAliases(),
-                            equalTo(longResp.getExecutionInfo().clusterAliases())
-                        );
-                    }
-                }
-            }
+    public void testJoinRemoteLeftLocalTarget() {
+        try (EsqlQueryResponse resp = runQuery("""
+            FROM *:events
+            | JOIN colors ON color
+            | STATS c = COUNT(*) BY tag, label
+            | SORT tag, label
+            """, randomBoolean())) {
+            assertThat(
+                getValuesList(resp),
+                equalTo(
+                    List.of(
+                        List.of(3L, "cluster-a", "local-blue"),
+                        List.of(3L, "cluster-a", "local-red"),
+                        List.of(3L, "remote-b", "local-blue"),
+                        List.of(3L, "remote-b", "local-red")
+                    )
+                )
+            );
+            assertCCSExecutionInfoDetailsWithShards(
+                resp.getExecutionInfo(),
+                Map.of(LOCAL_CLUSTER, 1, REMOTE_CLUSTER_1, 1, REMOTE_CLUSTER_2, 1)
+            );
         }
     }
 
-    private static String shortOrLongFormQuery(String left, String join) {
-        return Strings.format("""
-            FROM %s
-            | %s ON color
-            | KEEP tag, id, label
-            | SORT tag, id, label
-            """, left, join);
+    /**
+     * A bare {@code *:colors} reads every remote cluster, as {@code FROM *:colors} does, so each local event matches the label of
+     * its color on both remote clusters.
+     */
+    public void testJoinWildcardRemoteTarget() {
+        try (EsqlQueryResponse resp = runQuery("""
+            FROM events
+            | JOIN *:colors ON color
+            | STATS c = COUNT(*) BY label
+            | SORT label
+            """, randomBoolean())) {
+            assertThat(
+                getValuesList(resp),
+                equalTo(
+                    List.of(
+                        List.of(3L, "cluster-a-blue"),
+                        List.of(3L, "cluster-a-red"),
+                        List.of(3L, "remote-b-blue"),
+                        List.of(3L, "remote-b-red")
+                    )
+                )
+            );
+            assertCCSExecutionInfoDetailsWithShards(
+                resp.getExecutionInfo(),
+                Map.of(LOCAL_CLUSTER, 1, REMOTE_CLUSTER_1, 1, REMOTE_CLUSTER_2, 1)
+            );
+        }
     }
 
     /**

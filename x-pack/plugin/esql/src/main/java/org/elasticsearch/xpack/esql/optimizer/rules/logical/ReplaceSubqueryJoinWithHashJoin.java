@@ -40,7 +40,7 @@ import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.commonType
 
 /**
  * Replaces each {@link SubqueryJoin} with a {@link HashJoin} whose build side is the subquery. The session runs the subquery as a
- * sub-plan and swaps in its result, as it does for PromQL's joins (see {@link HashJoin#firstSubPlan}).
+ * sub-plan and swaps in its result, as it does for PromQL's joins (see {@link HashJoin#withSubPlanResult}).
  * <p>
  * The join runs next to the left side's rows, on the data nodes, when every node can read it (see
  * {@link HashJoin#ESQL_HASH_JOIN_ON_DATA_NODES}), and otherwise on the coordinator. The physical planner still runs it on the

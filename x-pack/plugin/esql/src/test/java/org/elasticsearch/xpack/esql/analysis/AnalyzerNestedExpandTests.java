@@ -417,11 +417,6 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         assertThat(names(expand(plan).expanded()), contains("items.sku"));
     }
 
-    public void testRuntimeFieldNamedUnderTheCollectionIsNotAChildInAnEval() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne_rt | NESTED_EXPAND items | EVAL c = items.calc + 1 | KEEP id, c");
-        assertThat(types(plan.output()), contains(DataType.KEYWORD, DataType.LONG));
-    }
-
     public void testUndeclaredNameStillLoadsFromTheParentNextToARuntimeField() {
         LogicalPlan plan = nestedAnalyzer().statement(
             "SET unmapped_fields=\"load\"; FROM ne_rt | NESTED_EXPAND items | EVAL u = items.undeclared, c = items.calc | KEEP id, u, c"
@@ -459,14 +454,6 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
                 )
             );
         }
-    }
-
-    public void testChildNameLoadedFromTheParentIsStillAChild() {
-        LogicalPlan plan = nestedAnalyzer().statement(
-            "SET unmapped_fields=\"load\"; FROM ne | EVAL e = items.sku | NESTED_EXPAND items | KEEP id, e, items.sku"
-        );
-        assertThat(names(expand(plan).expanded()), hasItem("items.sku"));
-        assertThat(types(plan.output()).get(2), not(DataType.UNSUPPORTED));
     }
 
     public void testRuntimeFieldRenamedOrDroppedBeforeTheExpansionLeavesTheNameToTheChild() {

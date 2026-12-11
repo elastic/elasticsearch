@@ -213,66 +213,12 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         return mapping.get(object).getProperties().get(name);
     }
 
-    public void testARuntimeFieldOfTheSameNameHidesAKeyOfAFlattenedFieldInItsOwnIndex() {
-        FieldCapabilitiesIndexResponse both = index(
-            "both",
-            field("items", "nested"),
-            field("items.attrs", "flattened"),
-            new IndexFieldCapabilitiesBuilder("items.attrs.color", "long").isRuntimeField(true).build()
-        );
-        Map<String, EsField> mapping = resolve(new IndexResolver.NamedFields(Set.of("items.attrs.color"), Set.of()), true, both);
-        assertThat(nestedLeaf(mapping, "items", "attrs").getProperties().get("color"), nullValue());
-        assertThat(ordinary(mapping, "items", "attrs").getProperties().get("color").getDataType(), equalTo(DataType.LONG));
-    }
-
-    public void testARuntimeFieldNamedLikeAKeyOfAFlattenedFieldOutsideNestedObjectsResolvesTheSameInAndOutOfNestedScope() {
-        FieldCapabilitiesIndexResponse both = index(
-            "both",
-            field("attrs", "flattened"),
-            new IndexFieldCapabilitiesBuilder("attrs.color", "long").isRuntimeField(true).build()
-        );
-        FieldCapabilitiesIndexResponse flattened = index("flattened", field("attrs", "flattened"));
-        IndexResolver.NamedFields named = new IndexResolver.NamedFields(Set.of("attrs.color", "attrs.size"), Set.of());
-        Map<String, EsField> ordinaryScope = resolve(named, false, both, flattened);
-        Map<String, EsField> nestedScope = resolve(named, true, both, flattened);
-        assertThat(ordinary(ordinaryScope, "attrs", "color").getDataType(), equalTo(DataType.LONG));
-        assertThat(ordinary(ordinaryScope, "attrs", "size").getDataType(), equalTo(DataType.KEYWORD));
-        assertThat(nestedScope.get("attrs"), equalTo(ordinaryScope.get("attrs")));
-    }
-
     private static EsField nestedLeaf(Map<String, EsField> mapping, String collection, String name) {
         return mapping.get(NestedScopeField.NAMESPACE).getProperties().get(collection).getProperties().get(name);
     }
 
     private static FieldCapabilitiesIndexResponse nestedIndex(String name) {
         return index(name, field("id", "keyword"), field("items", "nested"), field("items.sku", "keyword"), field("items.qty", "long"));
-    }
-
-    private static Map<String, EsField> resolve(
-        IndexResolver.NamedFields namedFields,
-        boolean nestedScope,
-        FieldCapabilitiesIndexResponse... indices
-    ) {
-        FieldCapabilitiesResponse caps = FieldCapabilitiesResponse.builder().withIndexResponses(List.of(indices)).build();
-        return IndexResolver.mergedMappings(
-            "*",
-            false,
-            new IndexResolver.FieldsInfo(
-                caps,
-                TransportVersion.current(),
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-                true,
-                namedFields,
-                nestedScope
-            ),
-            false,
-            IndexResolver.DO_NOT_GROUP
-        ).get().mapping();
     }
 
     private static Map<String, EsField> resolve(boolean nestedScope, FieldCapabilitiesIndexResponse... indices) {

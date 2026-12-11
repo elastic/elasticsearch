@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -41,6 +42,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
+import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
@@ -53,6 +55,7 @@ import org.hamcrest.Matcher;
 
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -76,6 +79,7 @@ import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.nullValue;
 
 /**
  * Unit tests for analysis of external datasets reached via {@code FROM <dataset>}. All such analyzer tests belong
@@ -815,17 +819,93 @@ public class AnalyzerExternalTests extends ESTestCase {
     }
 
     /**
-     * DESCRIBE reports a column that both reads of one dataset have as that dataset's column.
+     * DESCRIBE reports a column that both reads of one dataset have as that dataset's column, like a field both reads of
+     * an index have.
      */
     public void testDescribeSameDatasetTwice() {
-        LogicalPlan analyzed = analyzeUnionOf("sales");
+        Map<String, ColumnDescription> columns = describe(analyzeUnionOf("sales"), List.of());
 
-        Map<NameId, ColumnDescription> descriptions = ColumnDescription.collect(analyzed, List.of(), FoldContext.small());
+        assertThat(columns.get("id").origin(), equalTo("dataset"));
+        assertThat(columns.get("id").field(), equalTo("id"));
+    }
 
-        for (Attribute column : analyzed.output()) {
-            assertThat(descriptions.get(column.id()).origin(), equalTo("dataset"));
-            assertThat(descriptions.get(column.id()).field(), equalTo(column.name()));
+    /**
+     * DESCRIBE reports a column that two datasets have as their column, like a field two indices have.
+     */
+    public void testDescribeTwoDatasetsWithOneColumn() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+        Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
+        List<LogicalPlan> reads = new ArrayList<>();
+        for (String dataset : List.of("sales", "returns")) {
+            reads.add(
+                datasetRead(sources, dataset, List.of(datasetColumn("id", LONG, false), datasetColumn("name", KEYWORD, false)), List.of())
+            );
         }
+        TestAnalyzer testAnalyzer = analyzer().externalSourceResolution(new ExternalSourceResolution(sources));
+
+        Map<String, ColumnDescription> columns = describe(analyzeUnion(testAnalyzer, reads), List.of());
+
+        assertThat(columns.get("id").origin(), equalTo("dataset"));
+        assertThat(columns.get("id").field(), equalTo("id"));
+    }
+
+    /**
+     * A {@code METADATA} column is not a dataset column, so a branch that reads it and a branch that reads a data column
+     * of the same name do not make a dataset column, in either order.
+     */
+    public void testDescribeDataColumnAndMetadataOfOneName() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+        List<NamedExpression> metadata = List.of(MetadataAttribute.create(Source.EMPTY, MetadataAttribute.INDEX));
+        for (boolean metadataFirst : List.of(false, true)) {
+            Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
+            LogicalPlan data = datasetRead(sources, "sales", List.of(datasetColumn(MetadataAttribute.INDEX, KEYWORD, false)), List.of());
+            LogicalPlan withMetadata = datasetRead(sources, "returns", List.of(datasetColumn("id", LONG, false)), metadata);
+            TestAnalyzer testAnalyzer = analyzer().externalSourceResolution(new ExternalSourceResolution(sources));
+
+            Map<String, ColumnDescription> columns = describe(
+                analyzeUnion(testAnalyzer, metadataFirst ? List.of(withMetadata, data) : List.of(data, withMetadata)),
+                List.of()
+            );
+
+            assertThat(columns.get(MetadataAttribute.INDEX).field(), nullValue());
+            assertThat(columns.get(MetadataAttribute.INDEX).origin(), not(equalTo("dataset")));
+        }
+    }
+
+    /**
+     * DESCRIBE reports no field for a {@code METADATA} column of a dataset, as for one of an index.
+     */
+    public void testDescribeMetadataColumnHasNoField() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+        Map<String, ColumnDescription> columns = describe(
+            analyzeDataset(external(), S3_PATH, "FROM " + DATASET_NAME + " METADATA _file.path | KEEP emp_no, `_file.path`"),
+            List.of()
+        );
+
+        assertThat(columns.get(FileMetadataColumns.PATH).field(), nullValue());
+        assertThat(columns.get(FileMetadataColumns.PATH).origin(), equalTo("metadata"));
+        assertThat(columns.get("emp_no").field(), equalTo("emp_no"));
+        assertThat(columns.get("emp_no").origin(), equalTo("dataset"));
+    }
+
+    /**
+     * DESCRIBE reports a column that an index and a dataset both have as computed: it is neither the index's field nor the
+     * dataset's column.
+     */
+    public void testDescribeIndexAndDatasetWithOneColumn() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+        Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
+        LogicalPlan dataset = datasetRead(sources, "sales", List.of(datasetColumn("emp_no", INTEGER, false)), List.of());
+        LogicalPlan index = TEST_PARSER.parseQuery("FROM employees").collect(UnresolvedRelation.class).get(0);
+        TestAnalyzer testAnalyzer = analyzer().addEmployees().externalSourceResolution(new ExternalSourceResolution(sources));
+
+        Map<String, ColumnDescription> columns = describe(
+            analyzeUnion(testAnalyzer, List.of(index, dataset)),
+            testAnalyzer.buildContext().indexResolution().values()
+        );
+
+        assertThat(columns.get("emp_no").field(), nullValue());
+        assertThat(columns.get("emp_no").origin(), equalTo("computed"));
     }
 
     /**
@@ -851,6 +931,45 @@ public class AnalyzerExternalTests extends ESTestCase {
             );
 
         return analyzer().externalSourceResolution(resolution).buildAnalyzer().analyze(plan);
+    }
+
+    /**
+     * A read of {@code dataset} over {@code schema} that requests {@code metadata}, with its resolution added to {@code sources}.
+     */
+    private static LogicalPlan datasetRead(
+        Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources,
+        String dataset,
+        List<DatasetField> schema,
+        List<NamedExpression> metadata
+    ) {
+        Map<String, Object> config = datasetConfig(dataset);
+        sources.put(new ExternalSourceSpec(S3_PATH, config), resolvedSourceWith(schema));
+        return new UnresolvedExternalRelation(Source.EMPTY, Literal.keyword(Source.EMPTY, S3_PATH), config, metadata, dataset);
+    }
+
+    /**
+     * {@code reads} under one {@link UnionAll}, analyzed by {@code testAnalyzer}.
+     */
+    private static LogicalPlan analyzeUnion(TestAnalyzer testAnalyzer, List<LogicalPlan> reads) {
+        LogicalPlan plan = TEST_PARSER.parseQuery("FROM sales")
+            .transformUp(UnresolvedRelation.class, r -> new UnionAll(r.source(), reads, List.of()));
+        return testAnalyzer.buildAnalyzer().analyze(plan);
+    }
+
+    /**
+     * What DESCRIBE reports about each column of the analyzed {@code plan}, by column name.
+     */
+    private static Map<String, ColumnDescription> describe(LogicalPlan plan, Collection<IndexResolution> resolutions) {
+        Map<NameId, ColumnDescription> descriptions = ColumnDescription.collect(plan, resolutions, FoldContext.small());
+        Map<String, ColumnDescription> byName = new HashMap<>();
+        for (Attribute column : plan.output()) {
+            byName.put(column.name(), descriptions.get(column.id()));
+        }
+        return byName;
+    }
+
+    private static Map<String, Object> datasetConfig(String dataset) {
+        return Map.of("format", "csv", ExternalSourceResolver.DATASET_CONTEXT_KEY, Map.of("dataset", dataset));
     }
 
     public void testDatasetFieldsAsAttributes() {

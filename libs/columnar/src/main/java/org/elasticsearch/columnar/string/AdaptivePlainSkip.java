@@ -32,7 +32,7 @@ public record AdaptivePlainSkip(boolean enabled, int boundBytes, SkipEligibility
     public static final int MAX_BOUND_BYTES = 256;
 
     /** The bound length that a writer uses unless it is told otherwise. */
-    public static final int DEFAULT_BOUND_BYTES = 32;
+    public static final int DEFAULT_BOUND_BYTES = 64;
 
     /** Records the bounds with {@link #DEFAULT_BOUND_BYTES} and {@link SkipEligibility#DEFAULT}. */
     public static final AdaptivePlainSkip DEFAULT = of(true);

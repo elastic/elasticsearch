@@ -34,7 +34,10 @@ public class AdaptivePlainSkipTests extends ESTestCase {
         assertEquals(enabled, skip.enabled());
         assertEquals(bytes, skip.boundBytes());
         assertEquals(eligibility, skip.eligibility());
-        assertEquals(AdaptivePlainSkip.DEFAULT, skip.withEnabled(true).withBoundBytes(32).withEligibility(SkipEligibility.DEFAULT));
+        assertEquals(
+            AdaptivePlainSkip.DEFAULT,
+            skip.withEnabled(true).withBoundBytes(AdaptivePlainSkip.DEFAULT_BOUND_BYTES).withEligibility(SkipEligibility.DEFAULT)
+        );
         assertEquals(!enabled, skip.withEnabled(!enabled).enabled());
         assertEquals(bytes, skip.withEnabled(!enabled).boundBytes());
     }

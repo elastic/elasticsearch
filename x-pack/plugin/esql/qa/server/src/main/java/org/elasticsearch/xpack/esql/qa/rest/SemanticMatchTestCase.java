@@ -24,12 +24,33 @@ import java.util.Map;
 import static org.elasticsearch.test.ListMatcher.matchesList;
 import static org.elasticsearch.test.MapMatcher.matchesMap;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.core.StringContains.containsString;
 
 public abstract class SemanticMatchTestCase extends ESRestTestCase {
 
     @Rule(order = Integer.MIN_VALUE)
     public ProfileLogger profileLogger = new ProfileLogger();
+
+    public void testDenseSemanticMatchUsesLimit() throws IOException {
+        Request bulk = new Request("POST", "/test-semantic2/_bulk");
+        bulk.addParameter("refresh", "true");
+        bulk.setJsonEntity("""
+            {"index":{}}
+            {"semantic_text_field":"violins"}
+            """.repeat(30));
+        assertThat(entityAsMap(adminClient().performRequest(bulk)).get("errors"), equalTo(false));
+
+        String query = """
+            FROM test-semantic2 METADATA _score
+            | WHERE MATCH(semantic_text_field, "violins")
+            | SORT _score DESC
+            """;
+        for (int limit : List.of(25, 3)) {
+            var result = runEsqlQuery(query + "| LIMIT " + limit);
+            assertThat((List<?>) result.get("values"), hasSize(limit));
+        }
+    }
 
     public void testWithMultipleInferenceIds() throws IOException {
         assumeTrue("semantic text capability not available", EsqlCapabilities.Cap.SEMANTIC_TEXT_FIELD_CAPS.isEnabled());
@@ -172,7 +193,7 @@ public abstract class SemanticMatchTestCase extends ESRestTestCase {
                    }
                  }
             """;
-        createIndex(adminClient(), "test-semantic2", settings, mapping2);
+        createIndex(adminClient(), "test-semantic2", Settings.builder().put("index.number_of_shards", 1).build(), mapping2);
 
         String mapping3 = """
                  "properties": {

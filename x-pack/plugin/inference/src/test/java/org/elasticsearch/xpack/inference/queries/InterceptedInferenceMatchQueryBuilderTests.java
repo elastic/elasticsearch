@@ -9,11 +9,14 @@ package org.elasticsearch.xpack.inference.queries;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.index.query.MatchQueryBuilder;
+import org.elasticsearch.index.query.NestedQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.inference.InferenceResults;
 import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.plugins.internal.rewriter.QueryRewriteInterceptor;
+import org.elasticsearch.search.vectors.KnnVectorQueryBuilder;
+import org.elasticsearch.xpack.core.ml.inference.results.MlDenseEmbeddingResults;
 
 import java.util.List;
 import java.util.Map;
@@ -91,6 +94,29 @@ public class InterceptedInferenceMatchQueryBuilderTests extends AbstractIntercep
     protected void assertCoordinatorNodeRewriteOnNonInferenceField(QueryBuilder original, QueryBuilder rewritten) {
         assertThat(original, instanceOf(MatchQueryBuilder.class));
         assertThat(rewritten, equalTo(original));
+    }
+
+    public void testDenseMatchPreservesSmallSemanticK() throws Exception {
+        var mapperService = createMapperService(fieldMapping(b -> {
+            b.field("type", "semantic_text");
+            b.field("inference_id", DENSE_INFERENCE_ID);
+            b.field("model_settings", DENSE_INFERENCE_ID_SETTINGS);
+        }));
+        var context = createSearchExecutionContext(mapperService);
+        var results = new MlDenseEmbeddingResults("embedding", new double[DENSE_INFERENCE_ID_SETTINGS.dimensions()], false);
+        var intercepted = new InterceptedInferenceMatchQueryBuilder(
+            new MatchQueryBuilder("field", "violins").semanticK(3),
+            SemanticQueryBuilder.buildSingleResultInferenceResultsMap(results)
+        );
+
+        var transported = copyNamedWriteable(intercepted, writableRegistry(), QueryBuilder.class);
+        var semantic = transported.rewrite(context);
+        assertThat(semantic, instanceOf(SemanticQueryBuilder.class));
+        var nested = copyNamedWriteable(semantic, writableRegistry(), QueryBuilder.class).rewrite(context);
+        assertThat(nested, instanceOf(NestedQueryBuilder.class));
+        var child = ((NestedQueryBuilder) nested).query();
+        assertThat(child, instanceOf(KnnVectorQueryBuilder.class));
+        assertEquals(Integer.valueOf(3), ((KnnVectorQueryBuilder) child).k());
     }
 
     public void testInterceptAndRewrite() throws Exception {

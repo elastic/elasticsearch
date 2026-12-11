@@ -95,9 +95,9 @@ public class InterceptedInferenceMatchQueryBuilder extends InterceptedInferenceQ
         if (fieldType == null) {
             rewritten = new MatchNoneQueryBuilder();
         } else if (fieldType instanceof SemanticFieldMapper.SemanticFieldType) {
-            rewritten = new SemanticQueryBuilder(getField(), originalQuery.value().toString(), null, inferenceResultsMap).boost(
-                originalQuery.boost()
-            ).queryName(originalQuery.queryName());
+            rewritten = new SemanticQueryBuilder(getField(), originalQuery.value().toString(), null, inferenceResultsMap).semanticK(
+                originalQuery.semanticK()
+            ).boost(originalQuery.boost()).queryName(originalQuery.queryName());
         } else {
             rewritten = originalQuery;
         }

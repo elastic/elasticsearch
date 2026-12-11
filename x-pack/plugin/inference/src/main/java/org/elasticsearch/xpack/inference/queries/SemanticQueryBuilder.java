@@ -37,6 +37,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.stream.Collectors;
 
+import static org.elasticsearch.index.query.MatchQueryBuilder.ESQL_SEMANTIC_MATCH_K;
+import static org.elasticsearch.search.SearchService.DEFAULT_SIZE;
 import static org.elasticsearch.transport.RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
 import static org.elasticsearch.xcontent.ConstructingObjectParser.constructorArg;
 import static org.elasticsearch.xcontent.ConstructingObjectParser.optionalConstructorArg;
@@ -78,6 +80,7 @@ public class SemanticQueryBuilder extends LeafQueryBuilder<SemanticQueryBuilder>
         declareStandardFields(PARSER);
     }
 
+    private Integer semanticK;
     private final String fieldName;
     private final String query;
     private final Map<FullyQualifiedInferenceId, InferenceResults> inferenceResultsMap;
@@ -156,6 +159,9 @@ public class SemanticQueryBuilder extends LeafQueryBuilder<SemanticQueryBuilder>
             this.ccsRequest = false;
         }
 
+        if (in.getTransportVersion().supports(ESQL_SEMANTIC_MATCH_K)) {
+            semanticK = in.readOptionalVInt();
+        }
         this.inferenceInfoFuture = null;
     }
 
@@ -200,6 +206,9 @@ public class SemanticQueryBuilder extends LeafQueryBuilder<SemanticQueryBuilder>
                     + "."
             );
         }
+        if (out.getTransportVersion().supports(ESQL_SEMANTIC_MATCH_K)) {
+            out.writeOptionalVInt(semanticK);
+        }
     }
 
     private SemanticQueryBuilder(
@@ -208,6 +217,7 @@ public class SemanticQueryBuilder extends LeafQueryBuilder<SemanticQueryBuilder>
         PlainActionFuture<InferenceQueryUtils.InferenceInfo> inferenceInfoFuture,
         boolean ccsRequest
     ) {
+        this.semanticK = other.semanticK;
         this.fieldName = other.fieldName;
         this.query = other.query;
         this.boost = other.boost;
@@ -222,6 +232,11 @@ public class SemanticQueryBuilder extends LeafQueryBuilder<SemanticQueryBuilder>
     @Override
     public String getWriteableName() {
         return NAME;
+    }
+
+    SemanticQueryBuilder semanticK(Integer k) {
+        semanticK = k;
+        return this;
     }
 
     public String getFieldName() {
@@ -335,7 +350,12 @@ public class SemanticQueryBuilder extends LeafQueryBuilder<SemanticQueryBuilder>
                 );
             }
 
-            return semanticFieldType.semanticQuery(inferenceResults, searchExecutionContext.requestSize(), boost(), queryName());
+            Integer k = semanticK;
+            if (k == null && searchExecutionContext.requestSize() != null) {
+                // Keep enough neighbors for search aggregations, including requests with size zero.
+                k = Math.max(searchExecutionContext.requestSize(), DEFAULT_SIZE);
+            }
+            return semanticFieldType.semanticQuery(inferenceResults, k, boost(), queryName());
         } else if (lenient != null && lenient) {
             return new MatchNoneQueryBuilder();
         } else {
@@ -415,6 +435,7 @@ public class SemanticQueryBuilder extends LeafQueryBuilder<SemanticQueryBuilder>
     protected boolean doEquals(SemanticQueryBuilder other) {
         // Exclude inferenceInfoFuture from equality because it is transient
         return Objects.equals(fieldName, other.fieldName)
+            && Objects.equals(semanticK, other.semanticK)
             && Objects.equals(query, other.query)
             && Objects.equals(inferenceResultsMap, other.inferenceResultsMap)
             && Objects.equals(ccsRequest, other.ccsRequest);
@@ -422,6 +443,6 @@ public class SemanticQueryBuilder extends LeafQueryBuilder<SemanticQueryBuilder>
 
     @Override
     protected int doHashCode() {
-        return Objects.hash(fieldName, query, inferenceResultsMap, ccsRequest);
+        return Objects.hash(fieldName, query, inferenceResultsMap, ccsRequest, semanticK);
     }
 }

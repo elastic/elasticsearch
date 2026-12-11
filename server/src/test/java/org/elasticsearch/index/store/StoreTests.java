@@ -1332,12 +1332,47 @@ public class StoreTests extends ESTestCase {
                         + " [+* engine close queued, 2 store reference(s) held]"
                         + " [+* store closed by the shard closer, 1 store reference(s) held]"
                         + " [+* last store reference released]"
+                        + " [+* shard lock released]"
                 )
             );
             store.beforeClose();
             store.recordCloseEvent("engine close queued");
             store.close();
             store.decRef();
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    public void testTimeSpentWhileReleasingTheShardLockIsPartOfASlowClose() throws IOException {
+        final ShardId shardId = new ShardId("index", "_na_", 1);
+        final var indexSettings = IndexSettingsModule.newIndexSettings(
+            shardId.getIndex(),
+            Settings.EMPTY,
+            Settings.builder().put(Store.SLOW_CLOSE_LOG_THRESHOLD_SETTING.getKey(), TimeValue.timeValueMillis(200)).build()
+        );
+        // As the callback that runs while the lock is held, for instance to delete the files of the shard, is the only thing that takes
+        // time, the close is only slow if the time that it takes is counted.
+        final Store store = new Store(
+            shardId,
+            indexSettings,
+            newDirectory(random()),
+            new DummyShardLock(shardId),
+            lock -> safeSleep(400),
+            false
+        );
+
+        try (var mockLog = MockLog.capture(Store.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "slow close",
+                    Store.class.getCanonicalName(),
+                    Level.INFO,
+                    "slow shard close: shard lock released [*] after the close began, timeline: [+* close began, 1 store reference(s) held]"
+                        + " [+* last store reference released] [+* shard lock released]"
+                )
+            );
+            store.beforeClose();
+            store.close();
             mockLog.assertAllExpectationsMatched();
         }
     }

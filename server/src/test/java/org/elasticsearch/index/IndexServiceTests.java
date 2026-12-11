@@ -543,6 +543,7 @@ public class IndexServiceTests extends ESSingleNodeTestCase {
                     "slow shard close: shard lock released [*] after the close began, timeline:*close began*"
                         + "before-closed listeners done*engine close queued*engine close started*engine closed*"
                         + "after-closed listeners done, waiting for the other store references*last store reference released]"
+                        + " [+* shard lock released]"
                 )
             );
 

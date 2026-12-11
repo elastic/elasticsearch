@@ -10,11 +10,19 @@ package org.elasticsearch.xpack.esql.datasources;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.env.Environment;
+import org.elasticsearch.env.NodeEnvironment;
+import org.elasticsearch.env.TestEnvironment;
 import org.elasticsearch.telemetry.InstrumentType;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.RecordingMeterRegistry;
+import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.threadpool.ExecutorBuilder;
+import org.elasticsearch.threadpool.TestThreadPool;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.esql.datasources.cache.StorageProviderCache;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.AdmissionTracker;
@@ -31,6 +39,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
+import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -39,6 +48,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
@@ -48,8 +58,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.elasticsearch.xpack.esql.datasources.cache.StorageProviderCache.unwrap;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
 
 /**
  * Unit tests for {@link StorageProviderRegistry}: wrap-order, throttle-scope, and the {@code file://}
@@ -373,6 +385,93 @@ public class StorageProviderRegistryTests extends ESTestCase {
         public StorageObject newObject(StoragePath path, long length) {
             return leaf;
         }
+    }
+
+    /**
+     * With a disk cache on the node every dataset reads through it, whatever its data source's settings: one with storage settings,
+     * one with none, and the bare read by path that data nodes make.
+     */
+    public void testEveryDatasetIsCachedWhenTheNodeHasACache() throws Exception {
+        List<Map<String, Object>> seenByFactory = new ArrayList<>();
+        try (NodeEnvironment environment = singlePathEnvironment()) {
+            ThreadPool threadPool = new TestThreadPool(getTestName(), byteCachePools());
+            try (
+                DatasetByteCache cache = DatasetByteCache.create(
+                    BYTE_CACHE_ON,
+                    environment,
+                    threadPool,
+                    EsqlPlugin.EXTERNAL_CACHE_FILL_THREAD_POOL_NAME,
+                    MeterRegistry.NOOP
+                );
+                StorageProviderRegistry registry = new StorageProviderRegistry(Settings.EMPTY)
+            ) {
+                assertNotNull(cache);
+                registry.setByteCache(cache);
+                registry.registerFactory("stub", recordingFactory(seenByFactory));
+
+                StorageProvider configured = registry.createProvider("stub", Settings.EMPTY, datasource(Map.of("endpoint", "e")));
+                StorageProvider unconfigured = registry.createProvider("stub", Settings.EMPTY, Map.of());
+                StorageProvider byPath = registry.provider(StoragePath.of("stub://bucket/file.parquet"));
+
+                assertThat(unwrap(configured), instanceOf(ByteCachedStorageProvider.class));
+                assertThat(unwrap(unconfigured), instanceOf(ByteCachedStorageProvider.class));
+                assertThat(unwrap(byPath), instanceOf(ByteCachedStorageProvider.class));
+                assertThat(seenByFactory, equalTo(List.of(Map.of("endpoint", "e"))));
+            } finally {
+                terminate(threadPool);
+            }
+        }
+    }
+
+    /** On a node without a disk cache every dataset reads from storage as before. */
+    public void testWithoutANodeCacheReadsFromStorage() throws IOException {
+        try (StorageProviderRegistry registry = new StorageProviderRegistry(Settings.EMPTY)) {
+            registry.registerFactory("stub", recordingFactory(new ArrayList<>()));
+            StorageProvider configured = registry.createProvider("stub", Settings.EMPTY, datasource(Map.of("endpoint", "e")));
+            StorageProvider byPath = registry.provider(StoragePath.of("stub://bucket/file.parquet"));
+            assertThat(unwrap(configured), instanceOf(RetryableStorageProvider.class));
+            assertThat(unwrap(byPath), instanceOf(RetryableStorageProvider.class));
+        }
+    }
+
+    private static final Settings BYTE_CACHE_ON = Settings.builder()
+        .put(DatasetByteCache.MAX_SIZE.getKey(), ByteSizeValue.ofMb(2).getStringRep())
+        .put(DatasetByteCache.REGION_SIZE.getKey(), ByteSizeValue.ofMb(1).getStringRep())
+        .build();
+
+    private static ExecutorBuilder<?>[] byteCachePools() {
+        assumeTrue("the fill pool exists only with the cache's feature flag on", DatasetByteCache.FEATURE_FLAG.isEnabled());
+        return new EsqlPlugin().getExecutorBuilders(BYTE_CACHE_ON).toArray(ExecutorBuilder<?>[]::new);
+    }
+
+    /** The storage configuration planning passes on for a dataset whose data source has {@code settings}. */
+    private static Map<String, Object> datasource(Map<String, Object> settings) {
+        return Map.of(ExternalSourceResolver.DATASOURCE_CONFIG_KEY, settings);
+    }
+
+    /** A factory that records the configuration each provider is built from. */
+    private static StorageProviderFactory recordingFactory(List<Map<String, Object>> seen) {
+        return new StorageProviderFactory() {
+            @Override
+            public StorageProvider create(Settings settings) {
+                return new StubStorageProvider();
+            }
+
+            @Override
+            public Configured<StorageProvider> createTrackingConsumedKeys(Settings settings, Map<String, Object> config) {
+                seen.add(config);
+                return Configured.empty(new StubStorageProvider());
+            }
+        };
+    }
+
+    /** The cache runs only on a node with one data path. */
+    private NodeEnvironment singlePathEnvironment() throws IOException {
+        Settings settings = Settings.builder()
+            .put(Environment.PATH_HOME_SETTING.getKey(), createTempDir().toAbsolutePath())
+            .putList(Environment.PATH_DATA_SETTING.getKey(), createTempDir().toAbsolutePath().toString())
+            .build();
+        return new NodeEnvironment(settings, TestEnvironment.newEnvironment(settings));
     }
 
     /** Minimal no-op storage provider; only the scheme + lifecycle matter for the wrap-order assertion. */

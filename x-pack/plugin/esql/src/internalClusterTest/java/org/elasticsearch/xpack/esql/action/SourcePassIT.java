@@ -160,6 +160,16 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
         sameRows("WHERE NOT (a > b AND k == \"x\")");
     }
 
+    public void testANegatedDisjunctionWithANestedDisjunctionAndANegatedLeafMatchesTheSeparateFilter() {
+        sameRows("WHERE NOT (a > b OR (k == \"x\" OR mv > 10))");
+        sameRows("WHERE NOT (a > b OR NOT (k == \"x\"))");
+        sameRows("WHERE NOT (LENGTH(k) > 1 OR k == \"x\" OR a > b)");
+    }
+
+    public void testANegatedDisjunctionAboveAnEvalMatchesTheSeparateFilter() {
+        sameRowsIn(INDEX, "EVAL c = a + 1 | WHERE NOT (c > b OR k == \"x\") | KEEP id | SORT id | LIMIT 1000");
+    }
+
     public void testANegatedKeywordEqualityNeverReturnsADocWithoutTheField() {
         sameRows("WHERE NOT (k == \"x\")");
         sameRows("WHERE NOT (k == \"x\") AND a > b");

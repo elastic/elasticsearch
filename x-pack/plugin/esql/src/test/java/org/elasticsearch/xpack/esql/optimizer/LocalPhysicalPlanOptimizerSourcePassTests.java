@@ -14,6 +14,7 @@ import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -24,6 +25,7 @@ import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.core.util.TestUtils;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
+import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
@@ -51,9 +53,11 @@ import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 
@@ -520,17 +524,63 @@ public class LocalPhysicalPlanOptimizerSourcePassTests extends AbstractLocalPhys
         assertFalse(plan.anyMatch(FilterExec.class::isInstance));
     }
 
-    public void testANegatedCompositeMixingAResidualWithAnyLeafMovesIntoTheSourceAsAWhole() {
-        for (String where : List.of(
-            "NOT (emp_no > salary OR first_name == \"x\")",
-            "NOT (emp_no > salary AND first_name == \"x\")",
-            "NOT (emp_no > 10 AND salary > emp_no)",
-            "NOT (emp_no > salary OR NOT first_name == \"x\")"
-        )) {
+    public void testANegatedDisjunctionSplitsIntoANativeNegatedLeafAndAResidual() {
+        PhysicalPlan plan = withPass.plan("from test | where NOT (emp_no > salary OR first_name == \"x\") | keep emp_no, salary");
+
+        String query = source(plan).query().toString();
+        assertThat(query, containsString("first_name"));
+        assertThat(query, containsString("esql_single_value"));
+        assertThat(query, containsString("must_not"));
+        assertThat(source(plan).residualFilter().toString(), is("NOT (emp_no > salary)"));
+        assertFalse(plan.anyMatch(FilterExec.class::isInstance));
+    }
+
+    public void testANegatedDisjunctionOfANegatedLeafSplitsIntoThePositiveLeafAndAResidual() {
+        PhysicalPlan plan = withPass.plan("from test | where NOT (emp_no > salary OR NOT first_name == \"x\") | keep emp_no, salary");
+
+        assertThat(source(plan).query().toString(), containsString("first_name"));
+        assertThat(source(plan).query().toString(), not(containsString("must_not")));
+        assertThat(source(plan).residualFilter().toString(), is("NOT (emp_no > salary)"));
+        assertFalse(plan.anyMatch(FilterExec.class::isInstance));
+    }
+
+    public void testANestedNegatedDisjunctionSplitsEveryNativeLeaf() {
+        PhysicalPlan plan = withPass.plan(
+            "from test | where NOT (emp_no > salary OR (first_name == \"x\" OR last_name == \"y\")) | keep emp_no, salary"
+        );
+
+        String query = source(plan).query().toString();
+        assertThat(query, containsString("first_name"));
+        assertThat(query, containsString("last_name"));
+        assertThat(source(plan).residualFilter().toString(), is("NOT (emp_no > salary)"));
+        assertFalse(plan.anyMatch(FilterExec.class::isInstance));
+    }
+
+    public void testANegatedDisjunctionOfTwoResidualsKeepsBothNegatedInTheResidual() {
+        PhysicalPlan plan = withPass.plan("from test | where NOT (emp_no > salary OR salary > emp_no * 2) | keep emp_no, salary");
+
+        assertThat(source(plan).query(), nullValue());
+        List<Expression> conjuncts = Predicates.splitAnd(source(plan).residualFilter());
+        assertThat(conjuncts, hasSize(2));
+        assertThat(conjuncts, everyItem(instanceOf(Not.class)));
+        assertThat(conjuncts.stream().map(conjunct -> ((Not) conjunct).field()).toList(), everyItem(instanceOf(GreaterThan.class)));
+        assertFalse(plan.anyMatch(FilterExec.class::isInstance));
+    }
+
+    public void testANegatedConjunctionMixingAResidualWithANativeLeafStaysWholeInTheResidual() {
+        for (String where : List.of("NOT (emp_no > salary AND first_name == \"x\")", "NOT (emp_no > 10 AND salary > emp_no)")) {
             PhysicalPlan plan = withPass.plan("from test | where " + where + " | keep emp_no, salary");
-            assertThat(where, source(plan).residualFilter(), notNullValue());
+            assertThat(where, source(plan).query(), nullValue());
+            assertThat(where, source(plan).residualFilter().toString(), is(where));
             assertFalse(where, plan.anyMatch(FilterExec.class::isInstance));
         }
+    }
+
+    public void testWithoutThePragmaANegatedDisjunctionIsNotRewritten() {
+        PhysicalPlan plan = plannerOptimizer.plan("from test | where NOT (emp_no > salary OR first_name == \"x\") | keep emp_no, salary");
+
+        assertTrue(plan.anyMatch(FilterExec.class::isInstance));
+        assertThat(source(plan).query(), nullValue());
     }
 
     public void testANegatedRecheckTranslationLeavesNothingNativeAndRunsInTheResidual() {

@@ -402,7 +402,8 @@ public class Mapper {
     /**
      * Wraps a bare {@link FragmentExec} in an {@link ExchangeExec} so that ComputeService routes it to data nodes.
      * Subplans(from IN subquery) that contain only streaming operators (no pipeline breakers like Limit/Aggregate)
-     * map to a bare FragmentExec and need this wrapping before execution.
+     * map to a bare FragmentExec and need this wrapping before execution. So does the main plan of a query that returns
+     * unlimited results, as it has no implicit Limit to make the exchange.
      */
     public static PhysicalPlan ensureExchangeForSubPlan(PhysicalPlan plan) {
         if (plan instanceof FragmentExec) {

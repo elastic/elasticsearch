@@ -947,11 +947,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         );
     }
 
-    /**
-     * Uploads a merge blob to the object store, on the runner that the uploads of the other blobs share.
-     *
-     * @param blobContainer the container of the shard for the primary term of the blob
-     */
+    /// Uploads a merge blob to the object store, on the runner that the uploads of the other blobs share.
     public void uploadMergeBlob(BlobContainer blobContainer, BlobUploadSource source, ActionListener<UploadTiming> listener) {
         uploadBlob(blobContainer, source, Map.of(UPLOAD_KIND_ATTRIBUTE_KEY, MERGE_UPLOAD_KIND), listener);
     }
@@ -1899,9 +1895,6 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
      * Attribute of the upload duration histogram telling which kind of blob was uploaded.
      */
     static final String UPLOAD_KIND_ATTRIBUTE_KEY = "es_upload_kind";
-    /**
-     * Value of {@link #UPLOAD_KIND_ATTRIBUTE_KEY} for the merge blobs.
-     */
     static final String MERGE_UPLOAD_KIND = "merge";
 
     /**

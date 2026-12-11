@@ -28,22 +28,20 @@ import java.util.function.Predicate;
 
 import static org.elasticsearch.core.Strings.format;
 
-/**
- * Uploads a merge blob to the object store, retrying until it succeeds or {@link #shouldRetry} gives up.
- *
- * The cache is warmed on the first attempt, and a failure warming it does not fail the upload.
- *
- * Once the merge is aborted no attempt is made, and the upload fails with a {@link MergePolicy.MergeAbortedException}. A failure caused
- * by the abort is not retried. Otherwise the caller decides with a predicate whether a failed attempt is retried. An attempt in flight is
- * not interrupted.
- *
- * The task takes over the reference that the caller holds on the source, and releases it when it is finished.
- */
+/// Uploads a merge blob to the object store, retrying until it succeeds or [#shouldRetry] gives up.
+///
+/// The cache is warmed concurrently with the first upload attempt, and a failure warming it does not fail the upload.
+///
+/// Once the merge is aborted then no upload attempt is made, and the upload fails with a [MergePolicy.MergeAbortedException]. A failure
+/// caused by the abort is not retried. Otherwise the caller decides with a predicate whether a failed attempt is retried. An attempt in
+/// flight is not interrupted.
+///
+/// The task takes over the reference that the caller holds on the source, and releases it when it is finished.
 class MergeBlobUploadTask extends UploadRetryableAction<UploadTiming> {
 
     private static final Logger logger = LogManager.getLogger(MergeBlobUploadTask.class);
 
-    // the failures from this attempt are logged as warnings, to draw the attention to an upload that keeps failing
+    // failures from this attempt onwards are logged as warnings, to draw the attention to an upload that keeps failing
     static final int FIRST_ATTEMPT_LOGGED_AS_WARNING = 5;
 
     private final SharedBlobCacheWarmingService cacheWarmingService;
@@ -55,13 +53,11 @@ class MergeBlobUploadTask extends UploadRetryableAction<UploadTiming> {
     private final ShardId shardId;
     private final AtomicInteger attempts = new AtomicInteger();
 
-    /**
-     * @param blobContainer        the container the blob is written to, as for {@link ObjectStoreService#uploadMergeBlob}
-     * @param source               the source of the blob, whose reference the task takes over
-     * @param isMergeAborted       whether the merge is aborted, in which case no attempt is made nor retried
-     * @param shouldRetryPredicate whether a failed attempt is retried. It is only asked once per failure, and not for a failure caused
-     *                             by the abort
-     */
+    /// @param blobContainer        the container the blob is written to, as for [ObjectStoreService#uploadMergeBlob]
+    /// @param source               the source of the blob, whose reference the task takes over
+    /// @param isMergeAborted       whether the merge is aborted, in which case no attempt is made nor retried
+    /// @param shouldRetryPredicate whether a failed attempt is retried. It is only asked once per failure, and not for a failure caused
+    ///                             by the abort
     MergeBlobUploadTask(
         ThreadPool threadPool,
         SharedBlobCacheWarmingService cacheWarmingService,
@@ -73,6 +69,7 @@ class MergeBlobUploadTask extends UploadRetryableAction<UploadTiming> {
         ActionListener<UploadTiming> listener
     ) {
         super(logger, threadPool, listener);
+        assert source.hasReferences() : "the source must hold the reference the task takes over";
         this.cacheWarmingService = cacheWarmingService;
         this.objectStoreService = objectStoreService;
         this.blobContainer = blobContainer;
@@ -97,13 +94,14 @@ class MergeBlobUploadTask extends UploadRetryableAction<UploadTiming> {
         });
         final var uploadTiming = new AtomicReference<UploadTiming>();
         try (RefCountingListener refCountingListener = new RefCountingListener(attemptListener.map(ignored -> {
-            assert uploadTiming.get() != null : shardId + " merge blob [" + blobName() + "] uploaded without a timing";
-            return uploadTiming.get();
+            var uploadTimingValue = uploadTiming.get();
+            assert uploadTimingValue != null : shardId + " merge blob [" + blobName() + "] uploaded without a timing";
+            return uploadTimingValue;
         }))) {
             if (attempt == 1) {
                 cacheWarmingService.warmCacheBeforeUpload(source, refCountingListener.acquire().delegateResponse((l, e) -> {
                     logger.log(
-                        isMergeAborted.getAsBoolean() ? Level.TRACE : Level.WARN,
+                        isMergeAborted.getAsBoolean() ? Level.DEBUG : Level.WARN,
                         () -> format("%s unexpected error warming cache for merge blob [%s] upload", shardId, blobName()),
                         e
                     );

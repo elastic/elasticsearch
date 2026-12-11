@@ -25,6 +25,7 @@ import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
 import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService;
 import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService.LocalIOException;
 import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService.UploadTiming;
+import org.junit.After;
 import org.junit.Before;
 
 import java.io.IOException;
@@ -59,56 +60,14 @@ public class MergeBlobUploadTaskTests extends ESTestCase {
     private final DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
     private final ObjectStoreService objectStoreService = mock(ObjectStoreService.class);
     private final SharedBlobCacheWarmingService warmingService = mock(SharedBlobCacheWarmingService.class);
-    private final FakeSource source = new FakeSource();
+    private final UnreadableMergeBlobSource source = new UnreadableMergeBlobSource();
     private final BlobContainer blobContainer = mock(BlobContainer.class);
     private final AtomicInteger uploads = new AtomicInteger();
     private final AtomicInteger warmings = new AtomicInteger();
 
-    /**
-     * A source whose bytes are never read, as the object store service is a mock. It starts with the reference of its caller, which the
-     * task takes over.
-     */
-    private static class FakeSource extends AbstractRefCounted implements BlobUploadSource {
-        private final ShardId shardId = new ShardId("index", randomUUID(), 0);
-        private final MergeBlob blob = new MergeBlob(MergeBlob.blobName(StringHelper.randomId()), 1);
-
-        @Override
-        protected void closeInternal() {}
-
-        @Override
-        public ShardId shardId() {
-            return shardId;
-        }
-
-        @Override
-        public Blob blob() {
-            return blob;
-        }
-
-        @Override
-        public long length() {
-            return 1;
-        }
-
-        @Override
-        public InputStream openStream() {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public boolean supportsRangedStreams() {
-            return false;
-        }
-
-        @Override
-        public InputStream openRangedStream(long offset, long length) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public void getBytesByRange(long offset, long length, OutputStream output) {
-            throw new UnsupportedOperationException();
-        }
+    @After
+    public void assertSourceReleased() {
+        assertFalse("the task released the source", source.hasReferences());
     }
 
     @Before
@@ -329,5 +288,54 @@ public class MergeBlobUploadTaskTests extends ESTestCase {
         );
 
         assertNotNull(ExceptionsHelper.unwrap(safeAwaitFailure(future), MergePolicy.MergeAbortedException.class));
+    }
+
+    /**
+     * A source whose bytes are never read, as the object store service is a mock. It starts with the reference of its caller, which the
+     * task takes over.
+     */
+    private static class UnreadableMergeBlobSource extends AbstractRefCounted implements BlobUploadSource {
+        private final ShardId shardId = new ShardId(randomIdentifier(), randomUUID(), between(0, 5));
+        private final MergeBlob blob = new MergeBlob(MergeBlob.blobName(StringHelper.randomId()), randomLongBetween(1, 10));
+
+        private final long length = randomLongBetween(1, 1000);
+
+        @Override
+        protected void closeInternal() {}
+
+        @Override
+        public ShardId shardId() {
+            return shardId;
+        }
+
+        @Override
+        public Blob blob() {
+            return blob;
+        }
+
+        @Override
+        public long length() {
+            return length;
+        }
+
+        @Override
+        public InputStream openStream() {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean supportsRangedStreams() {
+            return false;
+        }
+
+        @Override
+        public InputStream openRangedStream(long offset, long length) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void getBytesByRange(long offset, long length, OutputStream output) {
+            throw new UnsupportedOperationException();
+        }
     }
 }

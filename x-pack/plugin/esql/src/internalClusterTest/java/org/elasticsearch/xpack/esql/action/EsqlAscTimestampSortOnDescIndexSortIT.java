@@ -47,19 +47,27 @@ public class EsqlAscTimestampSortOnDescIndexSortIT extends AbstractEsqlIntegTest
         assertThat(timestamps("SORT @timestamp ASC | LIMIT " + limit), equalTo(expectedTimestamps(docs, limit)));
     }
 
-    /** With a second key, the top n can include a document that is not at the end of the segment. */
+    /**
+     * Documents with the same timestamp are in the order they were indexed, so the ones with the smallest ids are before the end
+     * of the segment. The tail holds only the last ones, so with a second key the top n are not in it.
+     */
     public void testAscSortWithSecondKey() throws IOException {
-        List<Doc> docs = populate(randomBoolean());
-        int limit = randomIntBetween(1, 20);
-        List<List<Object>> expected = docs.stream()
-            .sorted(Comparator.comparing(Doc::timestamp, Comparator.nullsLast(Comparator.<Long>naturalOrder())).thenComparingInt(Doc::id))
-            .limit(limit)
-            .map(d -> List.<Object>of(d.id()))
-            .toList();
-        try (EsqlQueryResponse response = run("FROM " + INDEX + " | SORT @timestamp ASC, id ASC | LIMIT " + limit + " | KEEP id")) {
-            List<List<Object>> actual = new ArrayList<>();
-            getValuesList(response).forEach(row -> actual.add(List.of(((Number) row.get(0)).intValue())));
-            assertThat(actual, equalTo(expected));
+        createSingleShardIndex();
+        BulkRequestBuilder bulk = client().prepareBulk();
+        for (int id = 100; id < 150; id++) {
+            bulk.add(client().prepareIndex(INDEX).setId(Integer.toString(id)).setSource(Map.of("id", id, "@timestamp", 2_000_000L + id)));
+        }
+        for (int id = 0; id < 10; id++) {
+            bulk.add(client().prepareIndex(INDEX).setId(Integer.toString(id)).setSource(Map.of("id", id, "@timestamp", 1_000_000L)));
+        }
+        assertNoFailures(bulk.get());
+        client().admin().indices().prepareRefresh(INDEX).get();
+        assertNoFailures(client().admin().indices().prepareForceMerge(INDEX).setMaxNumSegments(1).get());
+
+        try (EsqlQueryResponse response = run("FROM " + INDEX + " | SORT @timestamp ASC, id ASC | LIMIT 3 | KEEP id")) {
+            List<Object> ids = new ArrayList<>();
+            getValuesList(response).forEach(row -> ids.add(row.get(0)));
+            assertThat(ids, equalTo(List.of(0, 1, 2)));
         }
     }
 
@@ -68,19 +76,7 @@ public class EsqlAscTimestampSortOnDescIndexSortIT extends AbstractEsqlIntegTest
      * So the first row can be at the start of the segment, not at the end.
      */
     public void testAscSortWithMultiValuedTimestamp() {
-        assertAcked(
-            client().admin()
-                .indices()
-                .prepareCreate(INDEX)
-                .setSettings(
-                    Settings.builder()
-                        .put("index.number_of_shards", 1)
-                        .put("index.number_of_replicas", 0)
-                        .put("index.sort.field", "@timestamp")
-                        .put("index.sort.order", "desc")
-                )
-                .setMapping("@timestamp", "type=date", "id", "type=integer")
-        );
+        createSingleShardIndex();
         BulkRequestBuilder bulk = client().prepareBulk();
         bulk.add(client().prepareIndex(INDEX).setId("0").setSource(Map.of("id", 0, "@timestamp", List.of(1_000_000L, 90_000_000L))));
         for (int id = 1; id <= 50; id++) {
@@ -123,6 +119,23 @@ public class EsqlAscTimestampSortOnDescIndexSortIT extends AbstractEsqlIntegTest
         docs.addAll(populate(otherIndex, randomFrom("asc", null), 0.1));
         int limit = randomIntBetween(1, 20);
         assertThat(timestamps(INDEX + "," + otherIndex, "SORT @timestamp ASC | LIMIT " + limit), equalTo(expectedTimestamps(docs, limit)));
+    }
+
+    /** Creates {@code INDEX} with one shard, sorted by descending {@code @timestamp}. */
+    private void createSingleShardIndex() {
+        assertAcked(
+            client().admin()
+                .indices()
+                .prepareCreate(INDEX)
+                .setSettings(
+                    Settings.builder()
+                        .put("index.number_of_shards", 1)
+                        .put("index.number_of_replicas", 0)
+                        .put("index.sort.field", "@timestamp")
+                        .put("index.sort.order", "desc")
+                )
+                .setMapping("@timestamp", "type=date", "id", "type=integer")
+        );
     }
 
     private List<Long> timestamps(String sortAndLimit) {

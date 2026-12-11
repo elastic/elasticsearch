@@ -13,6 +13,7 @@ import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.LayeredMap;
 import org.elasticsearch.common.util.Maps;
+import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.test.AbstractChunkedSerializingTestCase;
@@ -20,6 +21,8 @@ import org.elasticsearch.test.AbstractWireSerializingTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.threadpool.ThreadPool;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -78,32 +81,49 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
         final var clusterInfo = ClusterInfo.builder()
             .estimatedShardHeapUsages(Map.of(shardId, new ShardAndIndexHeapUsage(10, 100, 0)))
             .build();
-        final var unchanged = clusterInfo.updateWith(
-            Map.of(),
-            Map.of(),
-            Map.of(),
-            Map.of(),
-            Map.of(),
-            clusterInfo.getEstimatedShardHeapUsages(),
-            Map.of(),
-            Map.of(),
-            Map.of()
-        );
+        final var unchanged = clusterInfo.toBuilder().build();
         assertThat(unchanged.getEstimatedIndexHeapUsage(shardId.getIndex()), equalTo(100L));
 
-        final var updated = unchanged.updateWith(
-            Map.of(),
-            Map.of(),
-            Map.of(),
-            Map.of(),
-            Map.of(),
-            Map.of(shardId, new ShardAndIndexHeapUsage(10, 200, 0)),
-            Map.of(),
-            Map.of(),
-            Map.of()
-        );
+        final var updated = unchanged.toBuilder().estimatedShardHeapUsages(Map.of(shardId, new ShardAndIndexHeapUsage(10, 200, 0))).build();
         assertThat(updated.getEstimatedIndexHeapUsage(shardId.getIndex()), equalTo(200L));
         assertThat(clusterInfo.getEstimatedIndexHeapUsage(shardId.getIndex()), equalTo(100L));
+    }
+
+    @SuppressForbidden(reason = "reflectively compares every field, including private ones, to verify toBuilder() copies them all")
+    public void testToBuilderCopiesAllFields() throws IllegalAccessException {
+        final var clusterInfo = randomClusterInfo();
+        final var copy = clusterInfo.toBuilder().build();
+        assertThat(copy, equalTo(clusterInfo));
+        // Compare every field reflectively (including those derived and excluded from equals), so a newly added field that
+        // toBuilder() fails to copy is caught. This relies on randomClusterInfo() populating every field.
+        for (Field field : ClusterInfo.class.getDeclaredFields()) {
+            if (Modifier.isStatic(field.getModifiers()) == false) {
+                field.setAccessible(true);
+                assertThat(field.getName(), field.get(copy), equalTo(field.get(clusterInfo)));
+            }
+        }
+    }
+
+    public void testToBuilderRecomputesNodeIdsWhenDataPathReplaced() {
+        final var shardId = randomShardId();
+        final var original = ClusterInfo.builder().dataPath(Map.of(new ClusterInfo.NodeAndShard("node-1", shardId), "/data")).build();
+
+        final var updated = original.toBuilder().dataPath(Map.of(new ClusterInfo.NodeAndShard("node-2", shardId), "/data")).build();
+
+        assertThat(original.toBuilder().build().getNodeIdsForShard(shardId), equalTo(Set.of("node-1")));
+        assertThat(updated.getNodeIdsForShard(shardId), equalTo(Set.of("node-2")));
+    }
+
+    public void testToBuilderRecomputesIndexHeapUsagesWhenDefaultReplaced() {
+        final var index = new Index("index", "uuid");
+        final var original = ClusterInfo.builder()
+            .defaultShardHeapUsageForShardsWithoutMetrics(new ShardAndIndexHeapUsage(0, 50, 0))
+            .build();
+
+        final var updated = original.toBuilder().defaultShardHeapUsageForShardsWithoutMetrics(new ShardAndIndexHeapUsage(0, 70, 0)).build();
+
+        assertThat(original.toBuilder().build().getEstimatedIndexHeapUsage(index), equalTo(50L));
+        assertThat(updated.getEstimatedIndexHeapUsage(index), equalTo(70L));
     }
 
     public void testShardSizesAreCopiedUnlessLayered() {
@@ -178,6 +198,19 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
         assertThat(preSearchLoadMetricsCopy.getNodeSearchCapacities(), equalTo(Map.of()));
     }
 
+    public void testPerShardDemandsAreTransportVersionGated() throws Exception {
+        final var shardId = randomShardId();
+        final var perShardDemands = Map.of(shardId, new SearchCopyDemand(randomDouble(), randomDouble()));
+        final var clusterInfo = ClusterInfo.builder().perShardDemands(perShardDemands).build();
+
+        final var currentVersionCopy = copyInstance(clusterInfo, TransportVersion.current());
+        assertThat(currentVersionCopy.getPerShardDemands(), equalTo(perShardDemands));
+
+        final var prePerShardDemandsVersion = TransportVersionUtils.getPreviousVersion(ClusterInfo.PER_SHARD_DEMANDS_IN_CLUSTER_INFO);
+        final var prePerShardDemandsCopy = copyInstance(clusterInfo, prePerShardDemandsVersion);
+        assertThat(prePerShardDemandsCopy.getPerShardDemands(), equalTo(Map.of()));
+    }
+
     public void testSearchLoadsAreTransportVersionGated() throws Exception {
         final var clusterInfo = ClusterInfo.builder().shardSearchLoads(randomPerShardDoubles()).build();
 
@@ -221,7 +254,8 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
         var shardSearchLoads = instance.getShardSearchLoads();
         var searchCopyDemands = instance.getSearchCopyDemands();
         var nodeSearchCapacities = instance.getNodeSearchCapacities();
-        switch (between(0, 19)) {
+        var perShardDemands = instance.getPerShardDemands();
+        switch (between(0, 20)) {
             case 0 -> leastAvailableSpaceUsage = randomValueOtherThan(leastAvailableSpaceUsage, ClusterInfoTests::randomDiskUsage);
             case 1 -> mostAvailableSpaceUsage = randomValueOtherThan(mostAvailableSpaceUsage, ClusterInfoTests::randomDiskUsage);
             case 2 -> shardSizes = randomValueOtherThan(shardSizes, ClusterInfoTests::randomShardSizes);
@@ -260,6 +294,7 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
             case 17 -> shardSearchLoads = randomValueOtherThan(shardSearchLoads, ClusterInfoTests::randomPerShardDoubles);
             case 18 -> searchCopyDemands = randomValueOtherThan(searchCopyDemands, ClusterInfoTests::randomSearchCopyDemands);
             case 19 -> nodeSearchCapacities = randomValueOtherThan(nodeSearchCapacities, ClusterInfoTests::randomNodeSearchCapacities);
+            case 20 -> perShardDemands = randomValueOtherThan(perShardDemands, ClusterInfoTests::randomPerShardDemands);
             default -> throw new IllegalArgumentException();
         }
         return new ClusterInfo(
@@ -282,7 +317,8 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
             shardSearchLaneRequirements,
             shardSearchLoads,
             searchCopyDemands,
-            nodeSearchCapacities
+            nodeSearchCapacities,
+            perShardDemands
         );
     }
 
@@ -307,8 +343,18 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
             randomPerShardDoubles(),
             randomPerShardDoubles(),
             randomSearchCopyDemands(),
-            randomNodeSearchCapacities()
+            randomNodeSearchCapacities(),
+            randomPerShardDemands()
         );
+    }
+
+    private static Map<ShardId, SearchCopyDemand> randomPerShardDemands() {
+        final int numEntries = randomIntBetween(0, 128);
+        final Map<ShardId, SearchCopyDemand> demands = new HashMap<>(numEntries);
+        for (int i = 0; i < numEntries; i++) {
+            demands.put(randomShardId(), new SearchCopyDemand(randomDouble(), randomDouble()));
+        }
+        return demands;
     }
 
     private static Map<ClusterInfo.NodeAndShard, SearchCopyDemand> randomSearchCopyDemands() {

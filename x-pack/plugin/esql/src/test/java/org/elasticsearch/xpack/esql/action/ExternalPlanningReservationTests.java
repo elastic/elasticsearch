@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.action;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.test.ESTestCase;
 
 import java.util.concurrent.atomic.AtomicLong;
@@ -20,13 +21,22 @@ public class ExternalPlanningReservationTests extends ESTestCase {
     private static final class CountingBreaker extends NoopCircuitBreaker {
         private final AtomicLong outstanding = new AtomicLong();
         private volatile Runnable onCharge;
+        private final long cap;
 
         CountingBreaker() {
+            this(Long.MAX_VALUE);
+        }
+
+        CountingBreaker(long cap) {
             super("test");
+            this.cap = cap;
         }
 
         @Override
         public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+            if (outstanding.get() + bytes > cap) {
+                throw new CircuitBreakingException("too big", Durability.TRANSIENT);
+            }
             outstanding.addAndGet(bytes);
             Runnable hook = onCharge;
             if (hook != null) {
@@ -38,6 +48,73 @@ public class ExternalPlanningReservationTests extends ESTestCase {
         @Override
         public void addWithoutBreaking(long bytes) {
             outstanding.addAndGet(bytes);
+        }
+    }
+
+    public void testReservePageReturnsToPrePageOnRelease() {
+        CountingBreaker breaker = new CountingBreaker();
+        try (ExternalPlanningReservation reservation = new ExternalPlanningReservation(breaker)) {
+            ExternalPlanningReservation.Run run = reservation.openRun();
+            long before = breaker.outstanding.get();
+            Releasable page = run.reservePage(4096);
+            assertEquals(before + 4096, breaker.outstanding.get());
+            assertEquals(4096, run.held());
+            page.close();
+            assertEquals("page release returns the breaker to pre-page", before, breaker.outstanding.get());
+            assertEquals(0, run.held());
+            page.close();
+            assertEquals("page release is idempotent", before, breaker.outstanding.get());
+        }
+        assertEquals(0, breaker.outstanding.get());
+    }
+
+    /**
+     * Streamed STATS on a 2 GB heap: one page of split shells fits, two pages held at once do not.
+     * Releasing page N before reserving page N+1 is what lets the query complete.
+     */
+    public void testStreamedPagesCompleteWhenEagerTwoPagesWouldTrip() {
+        CountingBreaker breaker = new CountingBreaker(5000);
+        try (ExternalPlanningReservation reservation = new ExternalPlanningReservation(breaker)) {
+            ExternalPlanningReservation.Run run = reservation.openRun();
+            expectThrows(CircuitBreakingException.class, () -> {
+                run.reserve(3000);
+                run.reserve(3000);
+            });
+        }
+        CountingBreaker streamed = new CountingBreaker(5000);
+        try (ExternalPlanningReservation reservation = new ExternalPlanningReservation(streamed)) {
+            ExternalPlanningReservation.Run run = reservation.openRun();
+            Releasable page1 = run.reservePage(3000);
+            page1.close();
+            Releasable page2 = run.reservePage(3000);
+            page2.close();
+            assertEquals(0, streamed.outstanding.get());
+        }
+    }
+
+    public void testTwoLivePagesFitWhenCapCoversBoth() {
+        CountingBreaker breaker = new CountingBreaker(7000);
+        try (ExternalPlanningReservation reservation = new ExternalPlanningReservation(breaker)) {
+            ExternalPlanningReservation.Run run = reservation.openRun();
+            Releasable page1 = run.reservePage(3000);
+            Releasable page2 = run.reservePage(3000);
+            assertEquals("low-water overlap holds two pages", 6000, breaker.outstanding.get());
+            page1.close();
+            page2.close();
+            assertEquals(0, breaker.outstanding.get());
+        }
+    }
+
+    public void testTwoLivePagesTripWhenCapCoversOnlyOne() {
+        CountingBreaker breaker = new CountingBreaker(5000);
+        try (ExternalPlanningReservation reservation = new ExternalPlanningReservation(breaker)) {
+            ExternalPlanningReservation.Run run = reservation.openRun();
+            Releasable page1 = run.reservePage(3000);
+            expectThrows(CircuitBreakingException.class, () -> run.reservePage(3000));
+            page1.close();
+            Releasable page2 = run.reservePage(3000);
+            page2.close();
+            assertEquals(0, breaker.outstanding.get());
         }
     }
 

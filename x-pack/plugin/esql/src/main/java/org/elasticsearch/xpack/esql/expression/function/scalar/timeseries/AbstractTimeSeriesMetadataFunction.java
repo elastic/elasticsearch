@@ -281,7 +281,7 @@ public abstract class AbstractTimeSeriesMetadataFunction extends EsqlScalarFunct
                             if (single != null) {
                                 ordinals.incRef();
                                 single.incRef();
-                                return new OrdinalBytesRefVector(ordinals, single).asBlock();
+                                return new OrdinalBytesRefVector(ordinals, single).retain().asBlock();
                             }
                             int[] rows = new int[positions];
                             ordinals.copyTo(0, rows, 0, positions);
@@ -289,9 +289,62 @@ public abstract class AbstractTimeSeriesMetadataFunction extends EsqlScalarFunct
                         }
                     }
                 }
+                OrdinalBytesRefVector containerOrdinals = vector == null ? null : vector.asOrdinals();
+                if (constantArguments == false && containerOrdinals != null && containerOrdinals.isDense()) {
+                    BytesRefBlock perEntry = evalAligned(containerOrdinals, values);
+                    if (perEntry != null) {
+                        return perEntry;
+                    }
+                }
                 return eval(positions, containers, values, false);
             } finally {
                 Releasables.closeExpectNoException(values);
+            }
+        }
+
+        /**
+         * The arguments that vary by row are labels of the same series as the metadata, dictionary encoded over the very same
+         * ordinals (they were unpacked or filtered together): evaluate once per dictionary entry with each argument's entry,
+         * and answer a dictionary over those ordinals. Null when an argument is neither constant nor aligned.
+         */
+        private BytesRefBlock evalAligned(OrdinalBytesRefVector containers, Block[] arguments) {
+            IntVector ordinals = containers.getOrdinalsVector();
+            BytesRefVector entries = containers.getDictionaryVector();
+            int size = entries.getPositionCount();
+            Block[] perEntry = new Block[arguments.length];
+            try {
+                for (int i = 0; i < arguments.length; i++) {
+                    Block argument = arguments[i];
+                    Vector v = argument.asVector();
+                    if (argument.areAllValuesNull()) {
+                        perEntry[i] = driverContext.blockFactory().newConstantNullBlock(size);
+                    } else if (v != null && v.isConstant() && argument instanceof BytesRefBlock bytes) {
+                        perEntry[i] = driverContext.blockFactory().newConstantBytesRefBlockWith(bytes.getBytesRef(0, new BytesRef()), size);
+                    } else if (argument instanceof BytesRefBlock bytes
+                        && bytes.asOrdinals() != null
+                        && bytes.asOrdinals().asVector() != null
+                        && bytes.asOrdinals().asVector().getOrdinalsVector() == ordinals
+                        && bytes.asOrdinals().getDictionaryVector().getPositionCount() == size) {
+                            BytesRefVector dictionary = bytes.asOrdinals().getDictionaryVector();
+                            dictionary.incRef();
+                            perEntry[i] = dictionary.asBlock();
+                        } else {
+                            return null;
+                        }
+                }
+                try (BytesRefBlock result = eval(size, entries.asBlock(), perEntry, false)) {
+                    BytesRefVector single = result.asVector();
+                    if (single != null) {
+                        ordinals.incRef();
+                        single.incRef();
+                        return new OrdinalBytesRefVector(ordinals, single).retain().asBlock();
+                    }
+                    int[] rows = new int[ordinals.getPositionCount()];
+                    ordinals.copyTo(0, rows, 0, rows.length);
+                    return result.filter(true, rows, 0, rows.length);
+                }
+            } finally {
+                Releasables.closeExpectNoException(perEntry);
             }
         }
 
